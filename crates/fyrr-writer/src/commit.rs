@@ -9,7 +9,6 @@ use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::*;
 use fyrr_core::identity::*;
-use fyrr_core::limits::MAX_ENVELOPE_AGE;
 use fyrr_core::publication::*;
 use fyrr_core::write_contract;
 use fyrr_reader::embedding::{digest, identity};
@@ -17,10 +16,6 @@ use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_location, name
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance::index::DatasetIndexExt;
-use lance::index::vector::VectorIndexParams;
-use lance_index::optimize::OptimizeOptions;
-use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
-use lance_index::{IndexType, scalar::ScalarIndexParams};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -30,6 +25,7 @@ mod chain;
 mod copy;
 pub(crate) mod direct;
 mod group;
+mod indexes;
 mod lance_steps;
 mod log;
 mod namespace;
@@ -50,9 +46,11 @@ use fyrr_core::connector::LastEnvelope;
 #[cfg(test)]
 use fyrr_core::limits::{MAX_ENVELOPE_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
 pub(crate) use group::{
-    Outcome, VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, change_schema,
-    check_schema_change, commit_as, commit_one, drop_attribute_indexes, part_before,
-    vector_index_params,
+    Outcome, change_schema, check_schema_change, commit_as, commit_one, drop_attribute_indexes,
+    part_before,
+};
+pub(crate) use indexes::{
+    VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, vector_index_params,
 };
 use lance_steps::INDEXES;
 pub(crate) use lance_steps::{apply_staged, native_step, record_transaction};
@@ -1166,5 +1164,51 @@ mod chain_tests {
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod staged_tests {
+    use super::*;
+
+    /// A prepared fragment that is not a Lance fragment is not committed.
+    #[tokio::test]
+    async fn a_fragment_that_is_not_one_is_not_committed() {
+        let (config, root) = crate::lease::tests::created("staged-fragment").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "n",
+            arrow_schema::DataType::Int32,
+            false,
+        )]));
+        let rows = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let table = root.with_extension("rows");
+        let mut dataset = Dataset::write(
+            arrow_array::RecordBatchIterator::new([Ok(rows)], schema),
+            table.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut lineage = crate::maintenance::lineage(&lease, &head);
+        let fragments = vec![serde_json::json!({"not": "a fragment"})];
+        let staged = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            Vec::new(),
+            fragments,
+        )
+        .await;
+        assert_eq!(staged.err(), Some(WriterError::PreparedFragmentInvalid));
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(table).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

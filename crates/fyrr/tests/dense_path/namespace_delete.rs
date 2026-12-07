@@ -1,34 +1,10 @@
 //! Verified export deletion must not remove a concurrently published head.
-use super::coordination::{CommitProcess, publication};
+use super::hosts::{CommitProcess, publication};
+use super::namespaces::{export_namespace, quick_lease};
 use super::*;
 use fyrr_core::publication::{ContentManifest, ContentPointer};
 use object_store::{PutMode, UpdateVersion};
 use std::sync::{Arc, atomic::AtomicBool};
-
-pub(super) async fn export_namespace(
-    store: &dyn object_store::ObjectStore,
-    namespace: &object_store::path::Path,
-    export: &Path,
-) {
-    use futures::TryStreamExt;
-    let objects: Vec<_> = store.list(Some(namespace)).try_collect().await.unwrap();
-    for object in objects {
-        let relative = fyrr_reader::storage::relative_path(&object.location, namespace);
-        let path = export.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
-            path,
-            store
-                .get(&object.location)
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-    }
-}
 
 #[tokio::test]
 #[ignore = "real CLI namespace deletion race on local storage"]
@@ -44,12 +20,12 @@ async fn delete_rejects_publication_after_verification_on_real_s3() {
 
 async fn rejects_publication_after_verification(backend: Backend) {
     let setup = setup_sized(backend, 8);
-    let (_, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
-    let (gate, hook) = corrections::RequestGate::new(|request, body, after| {
+    let (gate, hook) = boundary::RequestGate::new(|request, body, after| {
         !after
             && ((request.starts_with("DELETE ") && request.contains("/head.json"))
                 || (request.starts_with("POST ")
@@ -63,10 +39,10 @@ async fn rejects_publication_after_verification(backend: Backend) {
         Backend::S3 => std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
     };
     let (endpoint, proxy) =
-        corrections::proxy_at_boundary(target, Arc::new(AtomicBool::new(false)), hook);
+        boundary::proxy_at_boundary(target, Arc::new(AtomicBool::new(false)), hook);
     // Drop the gate before joining proxy workers, including on assertion failure.
     let deletion_boundary = gate;
-    let fault = corrections::proxied(&commit, &endpoint);
+    let fault = boundary::proxied(&commit, &endpoint);
     let process = CommitProcess::spawn_command(
         &fault,
         &[
@@ -139,22 +115,22 @@ async fn rejects_publication_after_verification(backend: Backend) {
 #[ignore = "real CLI deletion excludes source workers"]
 async fn delete_blocks_source_workers_during_verification_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
-    let (_, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let commit = quick_lease(&commit);
     let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
-    let (gate, hook) = corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = boundary::RequestGate::new(|request, _, after| {
         after && request.starts_with("PUT ") && request.contains("/.namespace-delete.json")
     });
-    let (endpoint, proxy) = corrections::proxy_at_boundary(
+    let (endpoint, proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
     let deletion_boundary = gate;
-    let fault = corrections::proxied(&commit, &endpoint);
+    let fault = boundary::proxied(&commit, &endpoint);
     let process = CommitProcess::spawn_command(
         &fault,
         &[
@@ -191,8 +167,8 @@ async fn delete_blocks_source_workers_during_verification_on_local_storage() {
 #[ignore = "real CLI stale deletion fence and source recovery"]
 async fn stale_delete_fence_advances_head_before_source_write_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
-    let (_, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
-    let output = coordination::host_command(&commit)
+    let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    let output = hosts::host_command(&commit)
         .args([
             "writer",
             "namespace",
@@ -247,7 +223,7 @@ async fn stale_delete_fence_advances_head_before_source_write_on_local_storage()
 #[ignore = "real storage namespace deletion refuses an active source"]
 async fn delete_refuses_active_source_worker_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
-    let (_, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let (_, commit, root) = incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let export = root.join("export");
@@ -277,20 +253,21 @@ async fn delete_refuses_active_source_worker_on_local_storage() {
 async fn delete_refuses_envelope_arriving_after_export_listing() {
     use futures::TryStreamExt;
     let setup = setup_sized(Backend::Local, 8);
-    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let export = root.join("export");
     export_namespace(store.as_ref(), &namespace, &export).await;
-    let (gate, hook) = corrections::RequestGate::new(|request, _, after| {
+    let (gate, hook) = boundary::RequestGate::new(|request, _, after| {
         after && request.starts_with("GET ") && request.contains("/dataset.lance/data/")
     });
-    let (endpoint, proxy) = corrections::proxy_at_boundary(
+    let (endpoint, proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let fault = corrections::proxied(&commit, &endpoint);
+    let fault = boundary::proxied(&commit, &endpoint);
     let process = CommitProcess::spawn_command(
         &fault,
         &[
@@ -303,7 +280,7 @@ async fn delete_refuses_envelope_arriving_after_export_listing() {
         Arc::new(AtomicBool::new(false)),
     );
     gate.entered();
-    let mut envelope = incremental::envelopes(&worker)
+    let mut envelope = incremental_source::envelopes(&worker)
         .await
         .into_iter()
         .next()
@@ -348,17 +325,8 @@ async fn delete_refuses_envelope_arriving_after_export_listing() {
     drop(proxy);
 }
 
-/// A copy of `config` whose leases expire after 3 s, not a minute: a deletion
-/// waits for the leases that may still write.
-pub(super) fn quick_lease(config: &Path) -> PathBuf {
-    let text = std::fs::read_to_string(config).unwrap();
-    let copy = config.with_file_name("quick-lease.toml");
-    std::fs::write(&copy, text + "\n# fyrr-test-lease-ttl = 3s\n").unwrap();
-    copy
-}
-
 fn without_sources() -> (PathBuf, PathBuf, FixtureRoot) {
-    incremental::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8))
+    incremental_source::fixture_host_at(8, true, "dense-fixture", setup_sized(Backend::Local, 8))
 }
 
 /// A running `writer serve`, stopped on drop, also when an assertion fails.
@@ -381,7 +349,7 @@ impl Drop for Service {
 }
 
 fn delete_command(commit: &Path, args: &[&str]) -> Output {
-    coordination::host_command(commit)
+    hosts::host_command(commit)
         .args(["writer", "namespace"])
         .args(args)
         .output()
@@ -560,9 +528,9 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
     let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let marker = namespace.clone().join("marker");
     let listing = format!("list-type=2&prefix={namespace}/ ");
-    let listed: corrections::ResponseTransform = Arc::new(move |request, response| {
+    let listed: boundary::ResponseTransform = Arc::new(move |request, response| {
         if request.contains(&listing) {
-            corrections::rewrite_ok_body(response, |body| {
+            boundary::rewrite_ok_body(response, |body| {
                 let mut objects: Vec<Value> = serde_json::from_slice(body).unwrap();
                 objects.push(
                     json!({"location": marker.as_ref(), "size": 0, "e_tag": null,
@@ -575,8 +543,8 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let (proxy, guard) = corrections::proxy_transform(endpoint, stop.clone(), listed, None);
-    let marked = corrections::proxied(&commit, &proxy);
+    let (proxy, guard) = boundary::proxy_transform(endpoint, stop.clone(), listed, None);
+    let marked = boundary::proxied(&commit, &proxy);
     let args = ["writer", "namespace", "delete", "--delete-data", &name];
     let output = CommitProcess::spawn_command(&marked, &args, stop).finish_bounded();
     assert!(!output.status.success());
@@ -595,7 +563,7 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
 #[ignore = "real writer HTTP namespace deletion on local storage"]
 async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage() {
     use futures::TryStreamExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let (_, commit, root) = without_sources();
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let name = config.namespace.name.clone();
@@ -625,11 +593,11 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
             .output()
             .unwrap()
     };
-    let published = keys(coordination::host_command(&commit).args(["writer", "keys"]));
+    let published = keys(hosts::host_command(&commit).args(["writer", "keys"]));
     assert!(published.status.success(), "{}", report(&published));
     let stderr = root.join("service.stderr");
     let mut service = Service(
-        coordination::worker_command(&commit)
+        hosts::worker_command(&commit)
             .args(["writer", "serve", "--jobs", "1"])
             .env("FYRR_TEST_DELETE_ADMIN", &admin)
             .env("FYRR_TEST_DELETE_READ", &reader)
@@ -647,21 +615,19 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         .build()
         .unwrap();
     let url = format!("http://{address}/v1/namespaces/{name}");
-    let mut ready = false;
-    for _ in 0..100 {
-        let probe = client
-            .get(format!("http://{address}/admin/status"))
-            .bearer_auth("owned-fixture-operator-token-only");
-        if ready_request(&mut service.0, &stderr, probe)
-            .await
-            .is_some_and(|status| status.is_success())
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ready, "writer HTTP startup deadline");
+    wait_until_async(
+        "the writer answers HTTP",
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        async || {
+            let probe = client
+                .get(format!("http://{address}/admin/status"))
+                .bearer_auth("owned-fixture-operator-token-only");
+            let status = ready_request(&mut service.0, &stderr, probe).await;
+            status.filter(|status| status.is_success()).ok_or(status)
+        },
+    )
+    .await;
     let body = json!({"namespace": name});
     let status = |request: reqwest::RequestBuilder| async move {
         request.send().await.unwrap().status().as_u16()
@@ -707,15 +673,20 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
             .is_some()
     );
     // A source worker of the service may hold its cursor for a moment.
-    let until = Instant::now() + Duration::from_secs(60);
-    loop {
-        let code = status(client.delete(&url).bearer_auth(&admin).json(&body)).await;
-        if code == 200 {
-            break;
-        }
-        assert!(code == 503 && Instant::now() < until, "answered {code}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    wait_until_async(
+        "the namespace is deleted",
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+        async || {
+            let code = status(client.delete(&url).bearer_auth(&admin).json(&body)).await;
+            match code {
+                200 => Ok(()),
+                503 => Err(code),
+                _ => panic!("answered {code}"),
+            }
+        },
+    )
+    .await;
     let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     assert!(left.is_empty(), "{left:?}");
 }
@@ -740,7 +711,7 @@ async fn delete_run_again_after_the_fence_was_removed_syncs_the_directory_on_loc
     std::fs::create_dir_all(&directory).unwrap();
     let log = root.join("delete-again-syncs.jsonl");
     std::fs::write(&log, "").unwrap();
-    let again = coordination::host_command(&commit)
+    let again = hosts::host_command(&commit)
         .env("FYRR_TEST_SYNC_LOG", &log)
         .args(["writer", "namespace", "delete", "--delete-data", &name])
         .output()
@@ -792,7 +763,7 @@ async fn delete_run_again_syncs_an_emptied_subdirectory_before_the_fence_on_loca
     std::fs::create_dir_all(directory.join("policy")).unwrap();
     let log = root.join("delete-subdirectory-syncs.jsonl");
     std::fs::write(&log, "").unwrap();
-    let again = coordination::host_command(&commit)
+    let again = hosts::host_command(&commit)
         .env("FYRR_TEST_SYNC_LOG", &log)
         .args(["writer", "namespace", "delete", "--delete-data", &name])
         .output()

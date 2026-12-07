@@ -1,137 +1,15 @@
 //! All tools through independent stdio requests over the writer's real S3 publication
 //! (the `local: tools` row; `scripts/ci-rows-for-paths` selects it for this file).
-use super::http_mcp::Reader;
-use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, vector};
+use super::http_reader::Reader;
+use super::mcp::{Mcp, body, error, fixture, sync_fixture};
+use super::write_service::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, vector};
 use super::*;
 use std::collections::BTreeSet;
-use std::os::unix::fs::OpenOptionsExt;
-use std::process::Child;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-pub(super) struct Mcp {
-    child: Child,
-    input: std::process::ChildStdin,
-    output: std::sync::mpsc::Receiver<std::io::Result<String>>,
-    next: u64,
-    stderr_log: PathBuf,
-}
-impl Mcp {
-    pub(super) fn open(config: &Path) -> Self {
-        Self::open_with_env(config, &[])
-    }
-    /// Sends the reader process a signal by name, such as `STOP` or `CONT`.
-    pub(super) fn signal(&self, name: &str) {
-        let status = Command::new("kill")
-            .args([format!("-{name}"), self.child.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success(), "kill -{name}");
-    }
-    pub(super) fn open_logged(config: &Path, log: &Path) -> Self {
-        Self::open_options(config, &[], Some(log))
-    }
-    fn open_with_env(config: &Path, env: &[(&str, &Path)]) -> Self {
-        Self::open_options(config, env, None)
-    }
-    fn open_options(config: &Path, env: &[(&str, &Path)], log: Option<&Path>) -> Self {
-        let binary = crate::common::binary();
-        Self::open_binary(config, &binary, env, log)
-    }
-    fn open_binary(
-        config: &Path,
-        binary: &std::ffi::OsStr,
-        env: &[(&str, &Path)],
-        log: Option<&Path>,
-    ) -> Self {
-        static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
-        let stderr_log = log.map(Path::to_owned).unwrap_or_else(|| {
-            crate::common::target_tmp().join(format!(
-                "mcp-{}-{}.stderr",
-                std::process::id(),
-                NEXT_LOG.fetch_add(1, Ordering::Relaxed)
-            ))
-        });
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&stderr_log)
-            .unwrap();
-        let mut child = Command::new(binary)
-            .arg("--config")
-            .arg(config)
-            .args(["reader", "serve"])
-            .envs(env.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap();
-        let input = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (lines, output) = std::sync::mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            loop {
-                let mut line = String::new();
-                let result = stdout.read_line(&mut line).map(|_| line);
-                let done = !matches!(&result, Ok(line) if !line.is_empty());
-                if lines.send(result).is_err() || done {
-                    break;
-                }
-            }
-        });
-        let mut client = Self {
-            child,
-            input,
-            output,
-            next: 0,
-            stderr_log,
-        };
-        client.send(json!({"jsonrpc":"2.0","id":"ready","method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fyrr-tests","version":"1"}}}));
-        assert_eq!(client.read()["id"], "ready");
-        client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        client
-    }
-    pub(super) fn send(&mut self, value: Value) {
-        writeln!(self.input, "{value}").unwrap();
-        self.input.flush().unwrap();
-    }
-    pub(super) fn read(&mut self) -> Value {
-        let line = self
-            .output
-            .recv_timeout(std::time::Duration::from_secs(120))
-            .unwrap_or_else(|error| {
-                panic!(
-                    "MCP response watchdog: {error}; stderr: {}",
-                    std::fs::read_to_string(&self.stderr_log).unwrap_or_default()
-                )
-            })
-            .expect("MCP response read");
-        if line.is_empty() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let diagnostics = std::fs::read_to_string(&self.stderr_log).unwrap_or_default();
-            panic!("MCP ended: {diagnostics}");
-        }
-        serde_json::from_str(&line).unwrap()
-    }
-    pub(super) fn pid(&self) -> u32 {
-        self.child.id()
-    }
-    pub(super) fn call(&mut self, name: &str, args: Value) -> Value {
-        self.next += 1;
-        let id = self.next;
-        self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}));
-        let response = self.read();
-        assert_eq!(response["id"], id);
-        response["result"].clone()
-    }
-}
+use std::sync::atomic::Ordering;
 
 /// What the reader signs a cursor of the published namespace with.
 async fn cursor_signature(config: &Path, payload: &str) -> String {
-    let incarnation = super::coordination::publication(config).await.1.incarnation;
+    let incarnation = super::hosts::publication(config).await.1.incarnation;
     let loaded = fyrr_core::config::load(config).unwrap();
     fyrr_reader::storage::hash_principal(
         &loaded.config,
@@ -140,88 +18,6 @@ async fn cursor_signature(config: &Path, payload: &str) -> String {
     )
     .unwrap()[7..]
         .to_owned()
-}
-
-impl Drop for Mcp {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-pub(super) fn body(result: Value) -> Value {
-    assert_eq!(result["isError"], false, "{result}");
-    result["structuredContent"].clone()
-}
-pub(super) fn error(result: Value, code: &str) {
-    assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(result["structuredContent"]["code"], code);
-    let retryable = [
-        "authorization_unavailable",
-        "storage_unavailable",
-        "busy",
-        "rate_limited",
-    ]
-    .contains(&code);
-    assert_eq!(result["structuredContent"]["retryable"], retryable);
-}
-pub(super) fn fixture() -> (PathBuf, FixtureRoot, String) {
-    let (config, root) = setup();
-    let prefix = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .to_owned();
-    let text = format!(
-        "{prefix}\n[[sources]]\nid='allowed'\ntype='sentinel-docs'\npermissions='sync'\nintervals={{ permissions='30m' }}\n[sources.scope]\nfixture='{}'\n",
-        root.join("documents.json").display()
-    );
-    std::fs::write(&config, &text).unwrap();
-    let mut documents = Vec::new();
-    for row in 0..8 {
-        documents.push(json!({"id":format!("r{row}"),"text":format!("Résumé 👩🏽‍💻 exactneedle fixture document {row}. Final sentence."),"readers":["grp:allow"],"title":format!("label{row}"),"author":if row%2==0 {"Ada"} else {"Lin"},"project":"public-project","updated_at":format!("2026-09-{:02}T12:00:00.512000+00:00",20+row),"uri":"test://shared"}));
-    }
-    documents.push(json!({"id":"restricted","body_location":{"kind":"heading","label":"visible-section"},"first_text":"HIDDEN_LENGTH_AND_TEXT","text":"Résumé 👩🏽‍💻 exactneedle authorized passage.","readers":["grp:allow"],"first_readers":["grp:deny"],"title":"restricted","author":"Ada","updated_at":null}));
-    documents.push(json!({"id":"denied","text":"HIDDEN_LENGTH_AND_TEXT","readers":["grp:deny"],"title":"hidden-label","author":"hidden-author","project":"hidden-project"}));
-    documents.push(json!({"id":"split","note":"split metadata","text":"αβγδ exactneedle ".repeat(10000),"readers":["grp:allow"],"title":"split","author":"Ada","updated_at":null}));
-    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    for document in &documents {
-        for text in [
-            document["text"].as_str().unwrap(),
-            document
-                .get("first_text")
-                .and_then(Value::as_str)
-                .unwrap_or(document["text"].as_str().unwrap()),
-        ] {
-            for chunk in fyrr_writer::chunk::chunks(text) {
-                root.embedding.insert_both(chunk, vector.clone());
-            }
-        }
-    }
-    std::fs::write(
-        root.join("documents.json"),
-        serde_json::to_vec(&json!({"documents":documents,"cursor":"one"})).unwrap(),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
-    sync_fixture(&config);
-    success(&config, &["writer", "commit"]);
-    (config, root, text)
-}
-pub(super) fn sync_fixture(config: &Path) {
-    let result = super::coordination::worker_command(config)
-        .args(["writer", "sync", "--full"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        format!(
-            "{} {}",
-            String::from_utf8_lossy(&result.stderr),
-            String::from_utf8_lossy(&result.stdout)
-        )
-    );
 }
 
 #[tokio::test]
@@ -407,9 +203,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let renewed = root.join("renewed.toml");
     std::fs::write(
         &renewed,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:allow\",\"grp:extra\"]",
+            1,
         ),
     )
     .unwrap();
@@ -419,9 +216,10 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let revoked_page = root.join("revoked-page.toml");
     std::fs::write(
         &revoked_page,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -472,7 +270,7 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     let bound = root.join("bounded.toml");
     std::fs::write(
         &bound,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
     error(
@@ -554,7 +352,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
     // Another admitted subject cannot reuse the authenticated cursor.
     let fresh_split = body(fresh.call("fetch", json!({"source_id":"allowed","root_id":"split"})));
     let other = root.join("other.toml");
-    std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
+    std::fs::write(
+        &other,
+        text.replace_exactly("fixture-subject", "other-subject", 1),
+    )
+    .unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
         identity_only["publication_id"],
@@ -582,9 +384,10 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -603,13 +406,13 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
         args["deadline_ms"] = json!(fyrr_core::limits::mcp::MAX_DEADLINE_MS);
         success(&config, &["writer", "commit"]);
         let hold_background = Arc::new(AtomicBool::new(false));
-        let (gate, background_gate) = super::corrections::RequestGate::new(|_, _, _| true);
+        let (gate, background_gate) = super::boundary::RequestGate::new(|_, _, _| true);
         let background_thread = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let armed = Arc::new(AtomicBool::new(false));
         let heads = Arc::new(AtomicUsize::new(0));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let hook: super::corrections::BoundaryHook = Arc::new({
+        let hook: super::boundary::BoundaryHook = Arc::new({
             let (hold_background, background_thread) =
                 (hold_background.clone(), background_thread.clone());
             let (armed, heads, events, revoked) = (
@@ -662,14 +465,14 @@ async fn tools_every_admitted_result_and_error_rechecks_identity_on_storage() {
                 false
             }
         });
-        let (proxy, guard) = super::corrections::proxy_at_boundary(endpoint.clone(), stop, hook);
+        let (proxy, guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop, hook);
         let gate = gate;
         let proxied = root.join("proxy.toml");
         std::fs::write(
             &proxied,
-            text.replace(&endpoint, &proxy)
-                .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
-                .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+            text.replace_exactly(&endpoint, &proxy, 1)
+                .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
+                .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
         )
         .unwrap();
         let mut client = Mcp::open(&proxied);
@@ -822,9 +625,10 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     let other = root.join("other-retrieval.toml");
     std::fs::write(
         &other,
-        text.replace(
+        text.replace_exactly(
             "name = \"dense-fixture\"",
             "name = \"dense-fixture\"\nretrieval = { dense_weight = 0.25, source_cap = 0 }",
+            1,
         ),
     )
     .unwrap();
@@ -933,7 +737,11 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     }
     assert!(found_window, "continuation retains the per-document window");
     let other = root.join("other-list-subject.toml");
-    std::fs::write(&other, text.replace("fixture-subject", "other-subject")).unwrap();
+    std::fs::write(
+        &other,
+        text.replace_exactly("fixture-subject", "other-subject", 1),
+    )
+    .unwrap();
     let identity_only = success(&other, &["writer", "commit"]);
     assert_eq!(
         identity_only["publication_id"],
@@ -949,9 +757,10 @@ async fn tools_agent_multiquery_text_and_fetch_list_on_storage() {
     let revoked = root.join("list-revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -993,7 +802,7 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     assert_eq!(control["documents"].as_array().unwrap().len(), 1);
     assert!(control.to_string().contains("fixture document 0"));
     let loaded = fyrr_core::config::load(&config).unwrap();
-    let head = super::coordination::publication(&config).await.0;
+    let head = super::hosts::publication(&config).await.0;
     let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
         .await
         .unwrap();
@@ -1034,7 +843,7 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
         false
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (proxy, _guard) = super::corrections::proxy_at_boundary(
+    let (proxy, _guard) = super::boundary::proxy_at_boundary(
         endpoint.clone(),
         Arc::new(AtomicBool::new(false)),
         hook,
@@ -1042,9 +851,10 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     let proxied = root.join("unreadable-locator.toml");
     std::fs::write(
         &proxied,
-        text.replace(&endpoint, &proxy).replace(
+        text.replace_exactly(&endpoint, &proxy, 1).replace_exactly(
             &root.join("mirror").display().to_string(),
             &root.join("locator-mirror").display().to_string(),
+            1,
         ),
     )
     .unwrap();
@@ -1072,7 +882,7 @@ async fn phrase_fixture(positions: bool) -> (FixtureRoot, Writer, Reader) {
     let address = free_address();
     configure(&config, &address, "");
     if positions {
-        let text = std::fs::read_to_string(&config).unwrap().replacen(
+        let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[namespace]\n",
             "[namespace]\nfts_positions = true\n",
             1,
@@ -1234,7 +1044,7 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
     sync_fixture(&config);
     // The writer binds each key to its readers with the key's secret.
     for command in ["keys", "commit"] {
-        let output = super::coordination::host_command(&config)
+        let output = super::hosts::host_command(&config)
             .args(["writer", command])
             .env("FYRR_TEST_ALLOW_KEY", secret(ALLOW_KEY))
             .env("FYRR_TEST_BOTH_KEY", secret(BOTH_KEY))
@@ -1318,7 +1128,7 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
     let bound = root.join("bounded.toml");
     std::fs::write(
         &bound,
-        text.replace("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1"),
+        text.replace_exactly("nprobes = 1", "nprobes = 1\nfilter_count_max_rows = 1", 1),
     )
     .unwrap();
     error(
@@ -1340,7 +1150,7 @@ type Selects = fn(usize) -> bool;
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject_on_storage() {
-    use super::corrections::{BoundaryHook, proxy_at_boundary};
+    use super::boundary::{BoundaryHook, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     // A key per share of the documents, and the documents it reads. Document
     // 100 is of the source with fixed readers: no project, status or label.
@@ -1353,9 +1163,10 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let variable = |name: &str| format!("FYRR_TEST_COUNT_{}", name.to_uppercase());
     let (config, root) = setup();
     let text = std::fs::read_to_string(&config).unwrap();
-    let prefix = text.split("[[sources]]").next().unwrap().replace(
+    let prefix = text.split("[[sources]]").next().unwrap().replace_exactly(
         "stdio_readers = [\"grp:allow\"]",
         "stdio_readers = [\"grp:ten\"]",
+        1,
     );
     let mut text = format!(
         "{prefix}\n[[sources]]\nid='allowed'\ntype='sentinel-docs'\npermissions='sync'\nintervals={{ permissions='30m' }}\n[sources.scope]\nfixture='{}'\n\
@@ -1400,7 +1211,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let writer = {
         let keys = reads.map(|(name, _)| (variable(name), key(name)));
         move |config: &Path, command: &str| {
-            let output = super::coordination::host_command(config)
+            let output = super::hosts::host_command(config)
                 .args(["writer", command])
                 .envs(keys.clone())
                 .output()
@@ -1416,7 +1227,7 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace("readers=['grp:all']", "readers=['grp:none']"),
+        text.replace_exactly("readers=['grp:all']", "readers=['grp:none']", 1),
     )
     .unwrap();
     let armed = Arc::new(AtomicBool::new(false));
@@ -1440,9 +1251,9 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let proxied = root.join("proxied.toml");
     std::fs::write(
         &proxied,
-        text.replace(&endpoint, &proxy)
-            .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly(&endpoint, &proxy, 1)
+            .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
     let reader = Reader::start_appended(&proxied, &root, |address, base| {
@@ -1646,20 +1457,23 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     let fewer = root.join("fewer.toml");
     std::fs::write(
         &fewer,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:ten\"]",
             "stdio_readers = [\"grp:one\"]",
+            1,
         ),
     )
     .unwrap();
     writer(&fewer, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ask("aggregate") != Some(1) {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never changed"
-        );
-    }
+    wait_until(
+        "the rights change",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::ZERO,
+        || match ask("aggregate") {
+            Some(1) => Ok(()),
+            count => Err(count),
+        },
+    );
     assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("search"), Some(1));
     assert_eq!(ask("listing"), Some(1));
@@ -1681,14 +1495,16 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         assert!(roots(&listed("all", page).await).is_empty(), "{offset}");
     }
     writer(&config, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while counted("all", &Value::Null).await != 100 {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never returned"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the rights return",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let count = counted("all", &Value::Null).await;
+            (count == 100).then_some(()).ok_or(count)
+        },
+    )
+    .await;
 
     armed.store(true, Ordering::SeqCst);
     let refused = reqwest::Client::new()
@@ -1781,7 +1597,7 @@ async fn tools_fuzzy_checks_follow_the_grant_on_storage() {
     success(&config, &["writer", "namespace", "create"]);
     sync_fixture(&config);
     for command in ["keys", "commit"] {
-        let output = super::coordination::host_command(&config)
+        let output = super::hosts::host_command(&config)
             .args(["writer", command])
             .env("FYRR_TEST_FULL_KEY", secret(FULL_KEY))
             .env("FYRR_TEST_PARTIAL_KEY", secret(PARTIAL_KEY))

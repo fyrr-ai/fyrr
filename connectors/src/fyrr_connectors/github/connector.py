@@ -8,7 +8,6 @@ import re
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from typing import Any
 
 from .._http import MAX_ENTRIES
 from ..arrow import (
@@ -31,9 +30,9 @@ from ..connector import (
     SyncKind,
 )
 from ..validate import ContractViolation
-from . import render
+from . import conversation, render
 from .auth import AppAuth
-from .client import ApiError, Client, ResponseLimit, instant, object_id
+from .client import ApiError, Client
 from .config import RepositoryScope, Scope, Settings
 from .feeds import (
     ConversationRef,
@@ -112,130 +111,6 @@ class GitHub(Connector[Settings, Scope]):
                 if not any(root.startswith(prefix) for root in self.known):
                     raise ValueError("github_repository_not_installed")
 
-    def _parent(self, repo: Repository, ref: ConversationRef) -> dict[str, Any]:
-        endpoint = "pulls" if ref.kind == FeedKind.PR else "issues"
-        parent = self.client.get(repo.path + f"/{endpoint}/{ref.number}")
-        repo.verify(self.client)
-        if object_id(parent) != ref.id or parent.get("number") != ref.number:
-            raise ValueError("github_object_identity_changed")
-        # GitHub list payloads are hints. The fetched resource's repository
-        # binding is mandatory before any body is ingested.
-        if ref.kind == FeedKind.PR:
-            base = parent.get("base")
-            owner = base.get("repo") if isinstance(base, dict) else None
-            if not isinstance(owner, dict) or object_id(owner) != repo.id:
-                raise ValueError("github_object_parent_changed")
-        elif parent.get("repository_url") != self.client.origin + repo.path:
-            raise ValueError("github_object_parent_changed")
-        return parent
-
-    def _part(self, repo: Repository, ref: ConversationRef, entry: dict[str, Any], kind: str):
-        object_id(entry)
-        endpoint = "issues" if kind == "comment" else "pulls"
-        key = "issue_url" if kind == "comment" else "pull_request_url"
-        if entry.get(key) != self.client.origin + repo.path + f"/{endpoint}/{ref.number}":
-            raise ValueError("github_child_parent_changed")
-        keys = (
-            "id",
-            "body",
-            "created_at",
-            "updated_at",
-            "submitted_at",
-            "state",
-            "path",
-            "line",
-            "original_line",
-        )
-        user = entry.get("user")
-        return {
-            **{key: entry[key] for key in keys if key in entry},
-            "login": user.get("login") if isinstance(user, dict) else None,
-            "association": entry.get("author_association"),
-            "kind": kind,
-        }
-
-    def _conversation(
-        self, repo: Repository, ref: ConversationRef, before: dict[str, Any]
-    ) -> render.Rendered:
-        previous = None
-        for _ in range(3):
-            current = self._conversation_once(repo, ref, before)
-            if previous is not None and current.revision == previous.revision:
-                return current
-            previous = current
-        raise ValueError("github_children_changed_during_read")
-
-    def _conversation_once(
-        self, repo: Repository, ref: ConversationRef, before: dict[str, Any]
-    ) -> render.Rendered:
-        parts: list[dict[str, Any]] = []
-        text_bytes = len(render.opening(before, self.context.limits.document_max_bytes).encode())
-        metadata_bytes = 0
-
-        def keep(part: dict[str, Any]):
-            nonlocal text_bytes, metadata_bytes
-            text_bytes += len(
-                render.text(part.get("body"), self.context.limits.document_max_bytes).encode()
-            )
-            metadata_bytes += len(json.dumps(part).encode())
-            if (
-                text_bytes > self.context.limits.document_max_bytes
-                or metadata_bytes > self.context.limits.max_bytes
-                or len(parts) >= MAX_ENTRIES
-            ):
-                raise render.InvalidDocument
-            parts.append(part)
-
-        for entries in self.client.pages(
-            repo.path + f"/issues/{ref.number}/comments", repository=repo.id
-        ):
-            for entry in entries:
-                keep(self._part(repo, ref, entry, "comment"))
-        if ref.kind == FeedKind.PR:
-            submitted: set[int] = set()
-            for entries in self.client.pages(
-                repo.path + f"/pulls/{ref.number}/reviews", repository=repo.id
-            ):
-                for entry in entries:
-                    review_id = object_id(entry)
-                    if entry.get("state") == "PENDING":
-                        continue
-                    if (
-                        entry.get("state")
-                        not in (
-                            "APPROVED",
-                            "CHANGES_REQUESTED",
-                            "COMMENTED",
-                            "DISMISSED",
-                        )
-                        or instant(entry.get("submitted_at")) is None
-                    ):
-                        raise ValueError("github_review_invalid")
-                    submitted.add(review_id)
-                    keep(self._part(repo, ref, entry, "review"))
-            for entries in self.client.pages(
-                repo.path + f"/pulls/{ref.number}/comments", repository=repo.id
-            ):
-                for entry in entries:
-                    object_id(entry)
-                    comment_review_id = entry.get("pull_request_review_id")
-                    if comment_review_id is not None and (
-                        not isinstance(comment_review_id, int)
-                        or isinstance(comment_review_id, bool)
-                        or comment_review_id <= 0
-                    ):
-                        raise ValueError("github_review_invalid")
-                    if comment_review_id in submitted:
-                        keep(self._part(repo, ref, entry, "inline"))
-        if len(parts) > MAX_ENTRIES or len({(part["kind"], part["id"]) for part in parts}) != len(
-            parts
-        ):
-            raise ValueError("github_children_invalid")
-        after = self._parent(repo, ref)
-        if before != after:
-            raise ValueError("github_object_changed_during_read")
-        return render.conversation(repo, ref, after, parts, self.context.limits.document_max_bytes)
-
     def _upsert(self, root: str, rendered: render.Rendered) -> Upsert:
         return Upsert(
             root_id=root,
@@ -256,23 +131,6 @@ class GitHub(Connector[Settings, Scope]):
             sections=QUARANTINE,
             readers=self.context.readers if self.context.permissions == "fixed" else (),
         )
-
-    def _read(self, repo: Repository, ref: ConversationRef) -> Upsert | Delete | None:
-        try:
-            before = self._parent(repo, ref)
-        except ApiError as error:
-            if error.status != 404 and not error.moved:
-                raise
-            if Repository.read(self.client, repo.id) != repo:
-                raise ValueError("github_repository_moved_during_read") from None
-            if self._lookup(ref.root):
-                return Delete(root_id=ref.root, source_revision="absent")
-            return None
-        try:
-            rendered = self._conversation(repo, ref, before)
-        except (render.InvalidDocument, ResponseLimit):
-            return self._bad(ref.root, repo, "github-conversation", [ref.id, ref.number])
-        return self._upsert(ref.root, rendered)
 
     def content(self, cursor: str | None) -> Iterator[ContentBatch]:
         self._open()
@@ -350,9 +208,9 @@ class GitHub(Connector[Settings, Scope]):
                 raise ValueError("github_conversation_limit")
             # Hints are not deduplicated: a later canonical read can contradict an earlier one.
             for ref in refs:
-                yield from hand(self._read(repo, ref))
+                yield from hand(conversation.read(self, repo, ref))
             for ref in comment_hints(self.client, repo, item, previous.since):
-                yield from hand(self._read(repo, ref))
+                yield from hand(conversation.read(self, repo, ref))
             refresh = sorted(
                 (
                     ref
@@ -376,7 +234,7 @@ class GitHub(Connector[Settings, Scope]):
             # Fill the budget across the wrap: a short tail must not add a poll.
             candidates = (remaining + refresh[: max(0, budget - len(remaining))])[:budget]
             for ref in candidates:
-                yield from hand(self._read(repo, ref))
+                yield from hand(conversation.read(self, repo, ref))
             completed = budget >= len(remaining)
             next_rotate = (
                 (candidates[-1].id, int(candidates[-1].kind == FeedKind.PR))
@@ -463,7 +321,7 @@ class GitHub(Connector[Settings, Scope]):
         for ref in conversations(self.client, repo, item, None):
             # Canonical binding is checked even when no body is needed.
             try:
-                self._parent(repo, ref)
+                conversation.parent(self, repo, ref)
             except ApiError as error:
                 if error.status == 404 or error.moved:
                     continue
@@ -496,7 +354,7 @@ class GitHub(Connector[Settings, Scope]):
                 ):
                     continue
                 try:
-                    self._parent(repo, ref)
+                    conversation.parent(self, repo, ref)
                 except ApiError as error:
                     if error.status == 404 or error.moved:
                         continue

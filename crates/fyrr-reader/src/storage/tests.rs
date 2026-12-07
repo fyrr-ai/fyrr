@@ -1330,3 +1330,159 @@ async fn a_read_given_up_after_its_get_is_held() {
         .await
         .expect("held by the read given up");
 }
+
+/// A deletion file is named as Lance names it, by its own path when it has
+/// one; a deletion vector held inline in the manifest has no file.
+#[test]
+fn fragment_paths_name_deletion_files_as_lance_does() {
+    use lance_table::format::{DataFile, DeletionFile, DeletionFileType, Fragment};
+    let deletion = |path: Option<&str>, inline: Option<&'static [u8]>| DeletionFile {
+        read_version: 7,
+        id: 3,
+        file_type: DeletionFileType::Array,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        path: path.map(str::to_owned),
+        inline: inline.map(axum::body::Bytes::from_static),
+    };
+    let mut derived = Fragment::new(1);
+    derived.files = vec![DataFile::new_legacy_from_fields("one.lance", vec![0], None)];
+    derived.deletion_file = Some(deletion(None, None));
+    let mut named = Fragment::new(2);
+    named.deletion_file = Some(deletion(Some("_deletions/named.arrow"), None));
+    let mut inline = Fragment::new(4);
+    inline.files = vec![DataFile::new_legacy_from_fields(
+        "four.lance",
+        vec![0],
+        None,
+    )];
+    inline.deletion_file = Some(deletion(None, Some(&[1, 2, 3])));
+    assert_eq!(
+        fragment_paths(&[derived, named, inline]),
+        [
+            "_deletions/1-7-3.arrow",
+            "_deletions/named.arrow",
+            "data/four.lance",
+            "data/one.lance",
+        ]
+        .map(str::to_owned)
+        .into(),
+    );
+}
+
+/// `<prefix>:<hex>` of the HMAC-SHA256 under `key` of the scheme name, `scope`,
+/// `domain` and `value`, each framed by its length as a big-endian `u64`:
+/// the published hashing scheme, written apart from [`Hasher`].
+fn framed(key: &str, scope: &str, prefix: &str, domain: &str, value: &str) -> String {
+    use hmac::{KeyInit, Mac};
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    for part in ["fyrr-hmac-2", scope, domain, value] {
+        mac.update(&(part.len() as u64).to_be_bytes());
+        mac.update(part.as_bytes());
+    }
+    format!("{prefix}:{}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Generated values hashed under several keys, in several namespaces and
+/// kinds, each string also split three ways into namespace, kind and value
+/// (`("ab", "c")` and `("a", "bc")`): no two inputs share a MAC, whatever key,
+/// scope, kind or value differs, a hash is the same from a fresh and from a
+/// reused hasher, and every hash is the framed HMAC of the published scheme.
+/// The API-key hashes are the same MAC in domains of their own.
+#[test]
+fn every_hashed_input_has_its_own_framed_mac() {
+    use std::collections::HashMap;
+    // Variables of this process with distinct values stand for distinct keys.
+    let mut keys: Vec<(String, String)> = std::env::vars()
+        .filter(|(name, value)| !value.is_empty() && fyrr_core::config::valid_env_name(name))
+        .collect();
+    keys.sort();
+    keys.dedup_by(|a, b| a.1 == b.1);
+    keys.truncate(4);
+    assert!(keys.len() >= 2, "two distinct keys: {keys:?}");
+    let base = fyrr_core::config::parse(
+        "[namespace]\nname='acme'\n[storage]\nuri='s3://bucket'\n\
+         [embedding]\nendpoint='https://embed.invalid'\n",
+    )
+    .unwrap()
+    .config;
+    let mut rng = fyrr_core::testgen::Rng::new(1237);
+    // The input of each MAC: key variable, scope, domain, value.
+    let mut seen: HashMap<String, [String; 4]> = HashMap::new();
+    for case in 0..1_500 {
+        let (variable, key) = rng.pick(&keys).clone();
+        let mut config = base.clone();
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef {
+            env: variable.clone(),
+        });
+        let joined = rng.text(12);
+        let mut splits: Vec<[String; 3]> = Vec::new();
+        for _ in 0..3 {
+            let mut at = [rng.index(joined.len() + 1), rng.index(joined.len() + 1)];
+            at.sort_unstable();
+            let [first, second] = at.map(|at| joined.floor_char_boundary(at));
+            splits.push([
+                joined[..first].to_owned(),
+                joined[first..second].to_owned(),
+                joined[second..].to_owned(),
+            ]);
+        }
+        let kind = (*rng.pick(&["key", "usr", "grp", "tok", "cursor"])).to_owned();
+        splits.push([
+            rng.pick(&["acme", "acme2", ""]).to_string(),
+            kind,
+            rng.text(8),
+        ]);
+        for [scope, domain, value] in splits {
+            config.namespace.name.clone_from(&scope);
+            // A hasher that hashed another value first.
+            let hasher = Hasher::new(&config);
+            hasher.principal("grp", "another").unwrap();
+            let mut hashes = vec![(
+                domain.clone(),
+                domain.clone(),
+                hash_principal(&config, &domain, &value).unwrap(),
+                Some(hasher.principal(&domain, &value).unwrap()),
+            )];
+            if domain.is_empty() {
+                // An API key's hashes, with the value as its secret or name,
+                // and the value as a user's key.
+                for (domain, hash) in [
+                    ("api-key-secret", api_key_subject(&config, &value)),
+                    ("api-key-name", api_key_principal(&config, &value)),
+                    ("key", hash_principal(&config, "key", &value)),
+                ] {
+                    hashes.push(("key".into(), domain.into(), hash.unwrap(), None));
+                }
+                assert_eq!(
+                    api_key_deployment_hash(&config, &value).unwrap(),
+                    api_key_subject_in(&config, "", &value).unwrap(),
+                    "case {case}: {value:?}"
+                );
+            }
+            for (prefix, domain, hash, again) in hashes {
+                let input = [
+                    variable.clone(),
+                    scope.clone(),
+                    domain.clone(),
+                    value.clone(),
+                ];
+                let context = format!("case {case}: {input:?}");
+                let mac = hash.rsplit_once(':').unwrap().1.to_owned();
+                if let Some(other) = seen.insert(mac, input.clone())
+                    && other != input
+                {
+                    panic!("{context} has the MAC of {other:?}");
+                }
+                if let Some(again) = again {
+                    assert_eq!(again, hash, "{context}: a hasher used before");
+                }
+                assert_eq!(
+                    hash,
+                    framed(&key, &scope, &prefix, &domain, &value),
+                    "{context}"
+                );
+            }
+        }
+    }
+}

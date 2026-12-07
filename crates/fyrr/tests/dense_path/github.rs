@@ -1,5 +1,5 @@
 //! GitHub through the real worker and owned RustFS, using the one synthetic HTTP fake.
-use super::incremental::{publish, source_roots};
+use super::incremental_source::{publish, source_roots};
 use super::synthetic::{FIXED, SYNC, connector_fixture};
 use super::*;
 
@@ -125,7 +125,7 @@ async fn github_title_only_word_is_found_by_lexical_search_on_storage() {
     );
     synced(&worker, &fake, &["--kind", "content"]);
     publish(&commit);
-    let result = super::tools::Mcp::open(&worker).call(
+    let result = super::mcp::Mcp::open(&worker).call(
         "search",
         json!({"sources":["github"],"query":"quokka","limit":10,"output":"metadata"}),
     );
@@ -149,7 +149,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
     fake.topic(&root, 1, "fixture document 0");
     fake.server
         .call("collaborator", json!({"repo_id":1,"user_id":7}));
-    super::identity::link_account(&worker, "github", "github.com:7").await;
+    super::directory::link_account(&worker, "github", "github.com:7").await;
     synced(
         &worker,
         &fake,
@@ -163,7 +163,7 @@ async fn github_sync_silent_content_and_revoke_on_storage() {
         ],
     );
     publish(&commit);
-    let mut reader = super::tools::Mcp::open(&worker);
+    let mut reader = super::mcp::Mcp::open(&worker);
     for request in [
         json!({"sources":["github"],"query":"fixture query","limit":10}),
         json!({"sources":["github"],"query":"fixture document 0","limit":10}),

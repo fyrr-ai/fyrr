@@ -229,8 +229,8 @@ impl Run {
                 self.run(&["content", "permissions", "reconcile"], true);
             }
             Copied => {
-                let to = super::super::namespace_copy::elsewhere(&self.worker, "copy", None);
-                super::super::namespace_copy::copied(&self.worker, &to);
+                let to = super::super::namespaces::elsewhere(&self.worker, "copy", None);
+                super::super::namespaces::copied(&self.worker, &to);
                 self.worker.clone_from(&to);
                 self.commit = to;
                 self.content(None);
@@ -413,7 +413,7 @@ async fn incremental_a_superseded_listing_ends_no_rights_on_storage() {
 
 /// The tools that give the subject of `config` the document.
 fn found(config: &Path) -> Vec<&'static str> {
-    let mut client = super::super::tools::Mcp::open(config);
+    let mut client = super::super::mcp::Mcp::open(config);
     let filter = json!({"field":"team","op":"eq","value":"core"});
     let mut found = Vec::new();
     for (tool, name, arguments) in [
@@ -585,8 +585,8 @@ async fn incremental_a_purged_document_that_is_gone_returns_hidden_on_storage() 
                 run.run(&["content"], true);
             }
             Copied => {
-                let to = super::super::namespace_copy::elsewhere(&run.worker, "copy", None);
-                super::super::namespace_copy::copied(&run.worker, &to);
+                let to = super::super::namespaces::elsewhere(&run.worker, "copy", None);
+                super::super::namespaces::copied(&run.worker, &to);
                 run.worker.clone_from(&to);
                 run.commit = to;
                 run.content(None);
@@ -638,7 +638,7 @@ async fn incremental_a_listing_ends_no_rights_of_a_document_not_read_yet_on_stor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_storage() {
-    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use crate::dense_path::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     const GONE: [&str; 3] = [SYNCED, STATED, REVOKED_AFTER];
     const NEWER: &str = REVOKED_BEFORE;

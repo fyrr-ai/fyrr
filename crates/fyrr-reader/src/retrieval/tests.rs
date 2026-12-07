@@ -569,3 +569,83 @@ fn a_record_of_both_lanes_is_the_dense_row_with_the_sum_of_their_scores() {
         [(2, "y"), (3, "z"), (8, "w")]
     );
 }
+
+/// Generated ranked lists, each holding a document at most once (`queries`
+/// and `sub_queries` group by document), with every weight and rank constant a
+/// request may give: each document is one hit; its score is the sum, over the
+/// lists in request order, of the weight of the list over the rank constant
+/// plus its rank; its candidate is the one of the first list that gave it
+/// most; the hits are best first and, at an equal score, in document order.
+#[test]
+fn reciprocal_rank_fusion_matches_its_definition() {
+    use fyrr_core::mcp::FusionMethod;
+    let mut rng = fyrr_core::testgen::Rng::new(288);
+    let documents = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for case in 0..20_000 {
+        let lists: Vec<Vec<Candidate>> = (0..rng.between(1, 4))
+            .map(|list| {
+                let mut roots = documents.to_vec();
+                rng.shuffle(&mut roots);
+                roots.truncate(rng.index(documents.len() + 1));
+                roots
+                    .into_iter()
+                    .map(|root| Candidate {
+                        row_id: list,
+                        ..row(rng.pick(&["s", "t"]), root, "1", 0.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let fusion = Fusion {
+            method: FusionMethod::Rrf,
+            rank_constant: rng.chance(0.5).then(|| *rng.pick(&[1, 2, 60, u32::MAX])),
+            weights: rng.chance(0.7).then(|| {
+                lists
+                    .iter()
+                    .map(|_| {
+                        *rng.pick(&[
+                            0.0,
+                            0.5,
+                            1.0,
+                            1.0,
+                            3.0,
+                            fyrr_core::limits::mcp::MAX_FUSION_WEIGHT,
+                        ])
+                    })
+                    .collect()
+            }),
+        };
+        let constant = f64::from(fusion.rank_constant.unwrap_or(60));
+        // Per document: the score, the best part and the first list that gave it.
+        let mut expected: BTreeMap<(String, String), (f64, f64, usize)> = BTreeMap::new();
+        for (list, rows) in lists.iter().enumerate() {
+            let weight = fusion.weights.as_ref().map_or(1.0, |w| w[list]);
+            for (rank, row) in rows.iter().enumerate() {
+                let part = weight / (constant + rank as f64 + 1.0);
+                let entry = expected
+                    .entry((row.source.clone(), row.root.clone()))
+                    .or_insert((0.0, f64::NEG_INFINITY, list));
+                entry.0 += part;
+                if part > entry.1 {
+                    (entry.1, entry.2) = (part, list);
+                }
+            }
+        }
+        let fused = reciprocal_rank_fusion(lists.clone(), &fusion);
+        let context = format!("case {case}: {fusion:?} {lists:?}");
+        assert_eq!(fused.len(), expected.len(), "{context}");
+        for (list, hit) in &fused {
+            let (score, _, from) = expected[&(hit.source.clone(), hit.root.clone())];
+            assert_eq!(hit.score, score, "{context}");
+            assert_eq!((*list, hit.row_id), (from, from as u64), "{context}");
+        }
+        for pair in fused.windows(2) {
+            let (a, b) = (&pair[0].1, &pair[1].1);
+            assert!(
+                a.score > b.score
+                    || a.score == b.score && (&a.source, &a.root) < (&b.source, &b.root),
+                "{context}"
+            );
+        }
+    }
+}

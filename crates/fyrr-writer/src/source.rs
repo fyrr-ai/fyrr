@@ -274,6 +274,39 @@ mod tests {
     use fyrr_core::envelope::envelope_id;
     use std::collections::BTreeSet;
 
+    /// No source is retired past the last one a policy holds; one retired
+    /// already is retired again as before.
+    #[tokio::test]
+    async fn a_source_past_the_last_retired_one_is_refused() {
+        let (config, root) = crate::lease::tests::created("retired-limit").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let (store, namespace) = namespace_store(&config).unwrap();
+        let head = lease.head().await.unwrap();
+        let mut policy = commit::rewritable_policy(&config, store.as_ref(), &namespace, &head)
+            .await
+            .unwrap();
+        let retired_at = fyrr_core::clock::now();
+        policy.retired_sources = (0..MAX_RETIRED_SOURCES)
+            .map(|n| {
+                let retired = RetiredSource {
+                    retired_at,
+                    purged_at: None,
+                };
+                (format!("s{n}"), retired)
+            })
+            .collect();
+        commit::publish_policy(&config, &lease, head, policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark(&config, &lease, "one-more", false).await.unwrap_err(),
+            WriterError::RetiredSourcesFull
+        );
+        assert!(!mark(&config, &lease, "s0", false).await.unwrap());
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// An unreadable envelope is the source's when its chain names it or its
     /// ID states the source, and never one of a source whose ID only starts or
     /// ends like it (#966).

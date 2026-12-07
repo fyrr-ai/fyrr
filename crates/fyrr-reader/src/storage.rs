@@ -390,6 +390,17 @@ fn uses_instance_credentials(builder: &AmazonS3Builder) -> bool {
 /// Persist immutable native files before publishing a contract that names them.
 /// S3 already completes each upload before returning; local Lance rename does
 /// not flush file contents or parent directory entries.
+///
+/// Lance's `local_fsync` storage option does not replace this:
+/// - It flushes only the directories Lance creates. A directory made by a
+///   writer killed before its flush is never flushed again; this flushes
+///   every directory from each file up to the storage root, every time.
+/// - It does not check a file's size against the envelope that names it.
+/// - `durability_syncs` observes fyrr's flushes through `FYRR_TEST_SYNC_LOG`,
+///   not Lance's.
+/// - It flushes every object Lance writes. With it instead of this, the
+///   `prepare-once` scenario's three publications took 239, 423 and 144
+///   fsyncs instead of 84, 272 and 89; a connector page about as many (#779).
 pub async fn persist_native_files(
     config: &Config,
     files: Vec<fyrr_core::envelope::FileRef>,
@@ -1058,9 +1069,11 @@ pub const API_KEYS_FILE: &str = "api-keys.json";
 /// is listed while any object exists under it, so a namespace whose deletion
 /// has not finished is listed. More names than
 /// [`MAX_NAMESPACES`](fyrr_core::limits::listing::MAX_NAMESPACES) fail.
-// shortcut: the object-store library has no start-after or page size for a
-// delimited listing and matches a prefix by whole path segment, so the names
-// are all read and filtered here. Upgrade when it pages the delimited listing.
+// shortcut: `ObjectStore` has no start-after or page size for a delimited
+// listing and matches a prefix by whole path segment, so the names are all
+// read and filtered here. object_store 0.14's `PaginatedListStore` has both,
+// but only S3, Azure and GCS implement it, not `LocalFileSystem`, and a store
+// held as `dyn ObjectStore` does not reach it. Upgrade when both hold.
 pub async fn list_namespaces(
     store: &dyn ObjectStore,
     root: &Path,
@@ -1787,18 +1800,23 @@ pub fn manifest_chain(
 }
 
 pub fn data_paths(dataset: &Dataset) -> std::collections::BTreeSet<String> {
+    fragment_paths(&dataset.manifest().fragments)
+}
+
+/// The data and deletion files of `fragments`, relative to the dataset root.
+/// A deletion vector Lance keeps inline in the manifest has no file.
+fn fragment_paths(
+    fragments: &[lance_table::format::Fragment],
+) -> std::collections::BTreeSet<String> {
     let mut paths = std::collections::BTreeSet::new();
-    for fragment in dataset.manifest().fragments.iter() {
+    for fragment in fragments {
         for file in &fragment.files {
             paths.insert(format!("data/{}", file.path));
         }
-        if let Some(deletion) = &fragment.deletion_file {
-            paths.insert(format!(
-                "_deletions/{}-{}-{}.{}",
+        if let Some(deletion) = fragment.deletion_file.as_ref().filter(|d| !d.is_inline()) {
+            paths.insert(lance_table::io::deletion::relative_deletion_file_path(
                 fragment.id,
-                deletion.read_version,
-                deletion.id,
-                deletion.file_type.suffix()
+                deletion,
             ));
         }
     }

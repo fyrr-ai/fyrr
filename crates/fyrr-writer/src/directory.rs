@@ -408,4 +408,133 @@ mod tests {
         snapshot.users[0].active = false;
         assert!(bindings(&snapshot, &BTreeSet::new()).is_empty());
     }
+
+    /// Groups that all contain each other cost the expansion more than its
+    /// bound: it is refused by a code, though no cycle is followed twice.
+    #[test]
+    fn a_directory_whose_expansion_is_over_its_bound_is_refused() {
+        let names: Vec<String> = (0..260).map(|n| format!("g{n}")).collect();
+        let members = |count: usize| -> Vec<Vec<String>> {
+            (0..count).map(|_| names[..count].to_vec()).collect()
+        };
+        let expand_complete = |count: usize| {
+            let lists = members(count);
+            let groups: BTreeMap<&str, &[String]> = names[..count]
+                .iter()
+                .map(String::as_str)
+                .zip(lists.iter().map(Vec::as_slice))
+                .collect();
+            expand(&groups, &BTreeSet::new())
+        };
+        assert_eq!(
+            expand_complete(260).unwrap_err(),
+            WriterError::MembershipExpansionLimit
+        );
+        expand_complete(100).unwrap();
+    }
+
+    /// The groups of each active user by the rule written apart from the
+    /// expansion: a user is in a group it is a member of, and in every group
+    /// that has a group it is in as a member, to any depth.
+    fn closure(
+        groups: &BTreeMap<String, Vec<String>>,
+        users: &BTreeSet<&str>,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let mut held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        loop {
+            let mut grew = false;
+            for (group, members) in groups {
+                for member in members {
+                    let mut adds: Vec<String> = Vec::new();
+                    if users.contains(member.as_str()) {
+                        adds.push(member.clone());
+                    }
+                    // The users of a nested group are this group's users too.
+                    for (user, within) in &held {
+                        if within.contains(member) {
+                            adds.push(user.clone());
+                        }
+                    }
+                    for user in adds {
+                        grew |= held.entry(user).or_default().insert(group.clone());
+                    }
+                }
+            }
+            if !grew {
+                return held;
+            }
+        }
+    }
+
+    /// The expansion of `groups` for the active `users`.
+    fn expanded(
+        groups: &BTreeMap<String, Vec<String>>,
+        users: &BTreeSet<&str>,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let groups = groups
+            .iter()
+            .map(|(token, members)| (token.as_str(), members.as_slice()))
+            .collect();
+        expand(&groups, users).unwrap_or_else(|error| panic!("{groups:?} {users:?}: {error}"))
+    }
+
+    /// Generated directories, with cycles, self-membership, dangling and
+    /// inactive members: the expansion is the closure of the memberships,
+    /// whatever order the members come in, and one membership more or one
+    /// user activated never takes a group from a user.
+    #[test]
+    fn group_expansion_is_the_closure_of_the_memberships() {
+        let mut rng = fyrr_core::testgen::Rng::new(1618);
+        let names = |prefix: &str, count: usize| -> Vec<String> {
+            (0..count).map(|n| format!("{prefix}{n}")).collect()
+        };
+        let (all_users, all_groups) = (names("key:", 6), names("grp:", 7));
+        let mut members = all_users.clone();
+        members.extend(all_groups.clone());
+        members.push("grp:missing".into());
+        for case in 0..3_000 {
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for group in &all_groups[..rng.between(1, 7) as usize] {
+                let list = (0..rng.below(4))
+                    .map(|_| rng.pick(&members).clone())
+                    .collect();
+                groups.insert(group.clone(), list);
+            }
+            let users: BTreeSet<&str> = all_users
+                .iter()
+                .filter(|_| rng.chance(0.7))
+                .map(String::as_str)
+                .collect();
+            let context = format!("case {case}: {groups:?} active {users:?}");
+            let result = expanded(&groups, &users);
+            let mut shuffled = groups.clone();
+            for list in shuffled.values_mut() {
+                rng.shuffle(list);
+            }
+            assert_eq!(
+                expanded(&shuffled, &users),
+                result,
+                "{context}: {shuffled:?}"
+            );
+            let holds_all = |wider: &BTreeMap<String, BTreeSet<String>>| {
+                result.iter().all(|(user, within)| {
+                    wider.get(user).is_some_and(|more| more.is_superset(within))
+                })
+            };
+            let mut more = groups.clone();
+            let group = rng.pick(&all_groups[..groups.len()]).clone();
+            let member = rng.pick(&members).clone();
+            more.get_mut(&group).unwrap().push(member.clone());
+            let wider = expanded(&more, &users);
+            assert!(
+                holds_all(&wider),
+                "{context}: {member} joins {group}: {wider:?}"
+            );
+            let mut active = users.clone();
+            active.insert(rng.pick(&all_users).as_str());
+            let wider = expanded(&groups, &active);
+            assert!(holds_all(&wider), "{context}: active {active:?}: {wider:?}");
+            assert_eq!(result, closure(&groups, &users), "{context}");
+        }
+    }
 }

@@ -1176,3 +1176,117 @@ async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A text test done on the strings themselves.
+type TextTest = fn(&str, &str) -> bool;
+
+/// Generated text, quotes, backslashes, controls, NUL and every kind of
+/// whitespace and multibyte character among it, compared by every text test
+/// against generated rows: Lance selects exactly the rows that the test, done on
+/// the strings themselves, selects. No value is taken for SQL.
+#[tokio::test]
+async fn a_text_value_is_compared_as_written_whatever_it_holds() {
+    let mut rng = fyrr_core::testgen::Rng::new(1233);
+    let mut values: Vec<String> = (0..40).map(|_| rng.text(10)).collect();
+    // Values that differ from another by an edge: a prefix, a space, a quote.
+    for at in 0..12 {
+        let mut near = values[at].clone();
+        match at % 3 {
+            0 => near.truncate(near.floor_char_boundary(near.len() / 2)),
+            1 => near.push(' '),
+            _ => near.insert(0, '\''),
+        }
+        values.push(near);
+    }
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("source_id", DataType::Utf8, false),
+        Field::new("root_id", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(values.clone())),
+            Arc::new(StringArray::from(
+                (0..values.len())
+                    .map(|row| format!("root-{row}"))
+                    .collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    let uri = format!("memory://text-values-{}", std::process::id());
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &uri,
+        None,
+    )
+    .await
+    .unwrap();
+    let tests: [(&str, TextTest); 10] = [
+        ("eq", |row, value| row == value),
+        ("ne", |row, value| row != value),
+        ("lt", |row, value| row < value),
+        ("lte", |row, value| row <= value),
+        ("gt", |row, value| row > value),
+        ("gte", |row, value| row >= value),
+        ("starts_with", |row, value| row.starts_with(value)),
+        ("not_starts_with", |row, value| !row.starts_with(value)),
+        ("contains", |row, value| row.contains(value)),
+        ("not_contains", |row, value| !row.contains(value)),
+    ];
+    for case in 0..600 {
+        let value = match rng.below(4) {
+            0 => rng.pick(&values).clone(),
+            1 => {
+                let row = rng.pick(&values);
+                row[..row.floor_char_boundary(rng.index(row.len() + 1))].to_owned()
+            }
+            _ => rng.text(6),
+        };
+        let (op, test) = *rng.pick(&tests);
+        let (tree, expected): (_, BTreeSet<usize>) = if rng.chance(0.2) {
+            // A set of values, with this one among them.
+            let set = [value.clone(), rng.pick(&values).clone(), rng.text(4)];
+            let op = *rng.pick(&["in", "not_in"]);
+            let expected = (0..values.len())
+                .filter(|row| set.contains(&values[*row]) == (op == "in"))
+                .collect();
+            (
+                json!({"field": "source_id", "op": op, "value": set}),
+                expected,
+            )
+        } else {
+            let expected = (0..values.len())
+                .filter(|row| test(&values[*row], &value))
+                .collect();
+            (
+                json!({"field": "source_id", "op": op, "value": value}),
+                expected,
+            )
+        };
+        let context = format!("case {case}: {tree}");
+        // An empty prefix or substring is refused, never compiled.
+        let refused = value.is_empty()
+            && tree["op"]
+                .as_str()
+                .is_some_and(|op| op.ends_with("with") || op.ends_with("contains"));
+        let sql = match crate::filter_sql(&serde_json::from_value(tree).unwrap(), &attributes()) {
+            Ok(sql) => sql,
+            Err(_) if refused => continue,
+            Err(error) => panic!("{context}: {error:?}"),
+        };
+        let mut scan = dataset.scan();
+        scan.project(&["root_id"]).unwrap();
+        scan.filter(&sql).unwrap();
+        let batch = scan
+            .try_into_batch()
+            .await
+            .unwrap_or_else(|error| panic!("{context}: {sql:?}: {error}"));
+        let selected: BTreeSet<usize> = strings(&batch, "root_id")
+            .unwrap()
+            .iter()
+            .map(|root| root.unwrap()["root-".len()..].parse().unwrap())
+            .collect();
+        assert_eq!(selected, expected, "{context}: {sql:?}");
+    }
+}
