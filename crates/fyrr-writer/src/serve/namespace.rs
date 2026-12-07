@@ -571,13 +571,9 @@ impl Task {
     #[allow(clippy::print_stderr)]
     async fn pull(&mut self) {
         let shared = self.shared.clone();
-        if self.place.is_some() {
-            shared.scheduler.ready(&self.name, Readiness::Pulling);
-        }
-        {
-            let _pull = shared.park.read().await;
-            // A stop ends the pull's read and releases the lease; an error of its publication is
-            // logged as without a stop.
+        // A stop ends the pull's read and releases the lease; an error of its publication is
+        // logged as without a stop.
+        let pulled = async {
             let pulled = crate::directory_pull::pull_until(
                 &shared.config,
                 shared.timeout,
@@ -589,6 +585,19 @@ impl Task {
                     error.as_str()
                 );
             }
+        };
+        self.pulling(pulled).await;
+    }
+
+    /// Runs `pull` between two rounds, with its place, if it has one, skipped meanwhile.
+    async fn pulling(&mut self, pull: impl std::future::Future<Output = ()>) {
+        let shared = self.shared.clone();
+        if self.place.is_some() {
+            shared.scheduler.ready(&self.name, Readiness::Pulling);
+        }
+        {
+            let _pull = shared.park.read().await;
+            pull.await;
         }
         if self.place.is_some() {
             self.update(false);
@@ -729,6 +738,41 @@ pub(super) mod tests {
         assert!(!begins(&mut task, false).await);
         task.queue.close().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The permit freed while the configured namespace pulls goes to the place behind its own,
+    /// which is skipped; after the pull its place comes first, and the next pull waits for the
+    /// decision on a turn (R2.1, R3.1; Opus on #983: M3 and M6).
+    #[tokio::test]
+    async fn a_place_skipped_during_a_pull_comes_first_and_defers_the_next_pull() {
+        let (config, _) = crate::lease::tests::local_config("pulls");
+        let shared = shared(&config);
+        let scheduler = shared.scheduler.clone();
+        let (_, queue) = Queue::new();
+        let mut task = task(&shared, queue);
+        let holder = scheduler.maintain("holder").unwrap();
+        task.note(&Due {
+            step: true,
+            ..Default::default()
+        });
+        task.maintain(false).await;
+        assert!(task.place.is_some(), "it waits for the permit");
+        assert!(scheduler.maintain("other").is_none());
+        task.pulling(async { drop(holder) }).await;
+        let other = scheduler.maintain("other");
+        assert!(
+            other.is_some(),
+            "granted to the place behind it while it pulled"
+        );
+        assert!(task.defer_pull, "the next pull waits");
+        drop(other);
+        let stop = CancellationToken::new();
+        let granted = scheduler.granted(&task.name, &stop);
+        tokio::pin!(granted);
+        assert!(
+            futures::poll!(granted.as_mut()).is_ready(),
+            "its place first"
+        );
     }
 
     fn found(namespace: &str) -> Found {

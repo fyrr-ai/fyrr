@@ -684,6 +684,33 @@ mod tests {
         drop(scheduler.granted("e", &stop).await.unwrap());
     }
 
+    /// A place skipped during a pull goes before an older place that was not skipped, such as one
+    /// whose lease another process held: places go by the release they were skipped at, then by
+    /// arrival (R5.1; Opus on #983: M1).
+    #[tokio::test]
+    async fn a_place_skipped_during_a_pull_goes_before_an_older_one_that_was_not() {
+        let scheduler = Scheduler::new("a");
+        let holder = scheduler.maintain("holder").unwrap();
+        for name in ["c", "a", "r"] {
+            assert!(scheduler.maintain(name).is_none());
+        }
+        scheduler.ready("c", Readiness::Foreign);
+        scheduler.ready("a", Readiness::Pulling);
+        drop(holder);
+        let stop = stop();
+        let r = scheduler.granted("r", &stop).await.unwrap();
+        assert!(scheduler.skipped("a") && !scheduler.skipped("c"));
+        scheduler.ready("c", Readiness::Ready);
+        scheduler.ready("a", Readiness::Ready);
+        drop(r);
+        let a = scheduler.granted("a", &stop);
+        tokio::pin!(a);
+        let first = futures::poll!(a.as_mut());
+        assert!(matches!(first, std::task::Poll::Ready(Some(_))), "A first");
+        assert!(scheduler.maintain("c").is_none());
+        drop(first);
+    }
+
     /// Two places skipped at the same release: the older one, ready now, is granted before the younger
     /// one's reservation (Astra on #983).
     #[tokio::test]
