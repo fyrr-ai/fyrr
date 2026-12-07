@@ -243,6 +243,14 @@ pub(crate) fn local_config(name: &str) -> (Config, std::path::PathBuf) {
     (config, root)
 }
 
+/// A namespace `name` created on local storage, and the directory to remove.
+pub(crate) async fn created(name: &str) -> (Config, std::path::PathBuf) {
+    let (mut config, root) = local_config(name);
+    config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+    crate::commit::create(&config).await.unwrap();
+    (config, root)
+}
+
 /// Publishes a namespace: a source takes a cursor only in one that exists.
 pub(crate) async fn put_head(config: &Config) -> ServingHead {
     let mut head: ServingHead = serde_json::from_str(include_str!(
@@ -824,4 +832,24 @@ fn a_lease_at_its_last_epoch_is_not_taken_over() {
     };
     let taken = new_lease(Some(&previous), now, Duration::from_secs(1), b"seed").unwrap();
     assert_eq!(taken.epoch, u64::MAX);
+}
+
+/// A head that names another namespace is not this one's: no lease is taken on it.
+#[tokio::test]
+async fn a_head_of_another_namespace_is_not_leased() {
+    let (config, root) = created("head-namespace").await;
+    let (store, namespace) = namespace_store(&config).unwrap();
+    let path = namespace.join("head.json");
+    let stored = store.get(&path).await.unwrap().bytes().await.unwrap();
+    let mut head: ServingHead = fyrr_core::parse_contract(&stored).unwrap();
+    head.namespace = "other".into();
+    store
+        .put(&path, fyrr_core::write_contract(&head).into())
+        .await
+        .unwrap();
+    assert_eq!(
+        LeaseGuard::acquire(&config).await.err(),
+        Some(WriterError::PublicationNamespaceInvalid)
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
