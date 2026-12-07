@@ -153,7 +153,8 @@ the script's first line, such as a key it made, to every process.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
 top-level groups `g000`…, user N in groups N % groups and 7N % groups; each
-membership request is answered `delay_ms` late (default 0). A step's
+membership request is answered `delay_ms` late (default 0), and the service
+pulls every `sync_interval` (default `"15m"`). A step's
 `keycloak_events = [{ path = "/users/u00012/groups/count$", nth = 1, do = "remove",
 user = "u00012", group = "g002" }]` changes the realm (`remove`), answers 500
 (`fail`) or answers `seconds` later (`delay`) at the nth Keycloak request whose

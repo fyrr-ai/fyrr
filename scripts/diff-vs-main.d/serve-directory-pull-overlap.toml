@@ -1,13 +1,9 @@
 # From the review of #865 (Astra): a publication of another namespace is under
 # way, held 18 s, when the pull ends. On main the loop stood during the pull and
-# served the configured namespace's waiting write first; on the branch the other
-# namespace was served during the pull, and the configured one waits for that one
-# group (accepted by the owner, 2026-12-05: at most one running publication of
-# another namespace, one group while a pull runs).
-
-[[expect]]
-match = '^start the writer > inspect configured namespace while the other publication is still blocked \| state\.(head|history)'
-why = "accepted: the configured namespace waits for one running group of another namespace after the pull"
+# served the configured namespace's waiting write first. With one task per
+# namespace (#892) the configured task takes no publication permit: its write is
+# published as the pull ends, while the other namespace's publication is still
+# blocked, as on main.
 
 [fixture]
 sources = false
