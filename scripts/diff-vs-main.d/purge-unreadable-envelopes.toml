@@ -1,0 +1,113 @@
+# Two envelopes of one permissions chain that do not parse (#966): the walk
+# from the cursor stops at the newer one, so only its ID names the older. A
+# purge of the source deletes both; main left the older one behind, and then
+# failed every commit and status of the namespace with publication_invalid.
+
+[[expect]]
+match = '^commit after the purge \| exit: 1 -> 0$'
+why = "the namespace commits once its source is purged; main failed it with publication_invalid"
+required = true
+
+[[expect]]
+match = '^status after the purge \| exit: 1 -> 0$'
+why = "and its status reads"
+required = true
+
+[[expect]]
+match = '^commit after the purge \| state\.objects: .*"envelopes/env:incremental/permissions/5/0\.json".* -> (?!.*env:incremental/).*$'
+why = "no envelope of the purged source is left; main left the older unreadable one"
+required = true
+
+[[expect]]
+match = '^purge incremental \| (report\[0\]: \{"cursors": 3, "deleted_staging_files": 0, "envelopes": 7, .*\} -> \{"cursors": 3, "deleted_staging_files": 0, "envelopes": 8, .*\}|request DELETE_STREAM ok namespaces/diff-fixture: 11 -> 12|requests by kind DELETE_STREAM namespaces: 11 -> 12)$'
+why = "the purge deletes the older unreadable envelope too: 8 envelopes, not 7"
+
+[[expect]]
+match = '^(commit|status) after the purge \| '
+why = "main fails both steps with publication_invalid; here they commit and report, with the requests that takes"
+
+[fixture]
+documents = 4
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "sync permissions 2"
+input = { epoch = 2, permissions = [[
+    { id = "a", revision = "p2", readers = ["grp:group"] },
+    { id = "b", revision = "p2", readers = [] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "sync permissions 3"
+input = { epoch = 3, permissions = [[
+    { id = "a", revision = "p3", readers = ["grp:group"] },
+    { id = "b", revision = "p3", readers = [] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "cut permissions 5"
+storage = [{ do = "replace", target = 'envelopes/env:incremental/permissions/5/0\.json$', bytes = "half" }]
+snapshot = false
+
+[[step]]
+name = "cut permissions 6"
+storage = [{ do = "replace", target = 'envelopes/env:incremental/permissions/6/0\.json$', bytes = "half" }]
+snapshot = false
+
+[[step]]
+name = "commit with both cut"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "status with both cut"
+host = "commit"
+run = ["writer", "status"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "purge incremental"
+host = "commit"
+run = ["writer", "source", "purge", "incremental", "--confirm"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit after the purge"
+host = "commit"
+run = ["writer", "commit"]
+want = { base = 1, head = 0 }
+
+[[step]]
+name = "status after the purge"
+host = "commit"
+run = ["writer", "status"]
+want = { base = 1, head = 0 }
+snapshot = false
+
