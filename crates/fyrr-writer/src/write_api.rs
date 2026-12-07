@@ -17,7 +17,7 @@ use futures::StreamExt;
 use fyrr_core::attributes::AttributeSchema;
 use fyrr_core::config::{
     ApiKeyRole, Config, PermissionsMode, SourceConfig, SourceIntervals, is_api_key_secret,
-    is_namespace_name, prefix_allows,
+    is_namespace_name,
 };
 use fyrr_core::connector::{API_SOURCE_ID, ChangeOp, DocumentChange, DocumentMetadata, Section};
 use fyrr_core::envelope::{
@@ -100,15 +100,51 @@ pub(crate) struct WriteApi {
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
     removals: Arc<Removals>,
-    /// The last read of the published keys. The lock is held while they are read.
-    keys: Arc<Mutex<Option<KeysRead>>>,
+    /// The published keys, which the administration routes read as well.
+    keys: PublishedKeys,
 }
+
+/// The published API keys of the deployment, as the write API and the
+/// administration routes read them. The last read is shared; its lock is held
+/// while they are read.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PublishedKeys(Arc<Mutex<Option<KeysRead>>>);
 
 /// When a read of the published keys started, and what it found.
 type KeysRead = (
     tokio::time::Instant,
     Result<Arc<ApiKeysArtifact>, StorageError>,
 );
+
+impl PublishedKeys {
+    /// The published keys, from one read at a time. A read that started after
+    /// the request arrived is its answer, whether it failed or not, so requests
+    /// that arrive during a read share the next one.
+    pub(crate) async fn read(&self, config: &Config) -> Result<Arc<ApiKeysArtifact>, ApiError> {
+        let arrived = tokio::time::Instant::now();
+        let mut last = self.0.clone().lock_owned().await;
+        if let Some((started, keys)) = &*last
+            && *started >= arrived
+        {
+            return Ok(keys.clone()?);
+        }
+        let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+        let path =
+            fyrr_reader::storage::deployment_root(&root).join(fyrr_reader::storage::API_KEYS_FILE);
+        // Its own task: a caller that goes away does not start the read of the
+        // next one.
+        let keys = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let keys = fyrr_reader::storage::read_contract(store.as_ref(), &path).await;
+            let keys = keys.map(Arc::new);
+            *last = Some((started, keys.clone()));
+            keys
+        })
+        .await
+        .map_err(|_| ApiError(503, "unavailable"))?;
+        Ok(keys?)
+    }
+}
 
 /// What removes the data files of refused requests, beside their answers.
 #[derive(Debug, Default)]
@@ -143,36 +179,13 @@ impl WriteApi {
             order: Arc::default(),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
             removals: Arc::default(),
-            keys: Arc::default(),
+            keys: PublishedKeys::default(),
         }
     }
 
-    /// The published keys, from one read at a time. A read that started after
-    /// the request arrived is its answer, whether it failed or not, so requests
-    /// that arrive during a read share the next one.
-    async fn published_keys(&self, config: &Config) -> Result<Arc<ApiKeysArtifact>, ApiError> {
-        let arrived = tokio::time::Instant::now();
-        let mut last = self.keys.clone().lock_owned().await;
-        if let Some((started, keys)) = &*last
-            && *started >= arrived
-        {
-            return Ok(keys.clone()?);
-        }
-        let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-        let path =
-            fyrr_reader::storage::deployment_root(&root).join(fyrr_reader::storage::API_KEYS_FILE);
-        // Its own task: a caller that goes away does not start the read of the
-        // next one.
-        let keys = tokio::spawn(async move {
-            let started = tokio::time::Instant::now();
-            let keys = fyrr_reader::storage::read_contract(store.as_ref(), &path).await;
-            let keys = keys.map(Arc::new);
-            *last = Some((started, keys.clone()));
-            keys
-        })
-        .await
-        .map_err(|_| ApiError(503, "unavailable"))?;
-        Ok(keys?)
+    /// The published keys it reads, to share with the administration routes.
+    pub(crate) fn keys(&self) -> PublishedKeys {
+        self.keys.clone()
     }
 
     /// Waits, for a while, for the requests whose callers went away and for the
@@ -372,20 +385,16 @@ async fn authorize(
     namespace: &str,
     headers: &HeaderMap,
 ) -> Result<bool, ApiError> {
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+    // No length bound of its own: a published key of any length is taken.
+    let token = fyrr_reader::bearer(headers, usize::MAX)
         .filter(|token| is_api_key_secret(token))
         .ok_or(ApiError(401, "unauthorized"))?;
     let hash = fyrr_reader::storage::api_key_deployment_hash(config, token)?;
     // Read after each request arrived: a revoked key stops at the next one.
     // Without the published keys no key is known.
-    let keys = api.published_keys(config).await?;
+    let keys = api.keys.read(config).await?;
     let grant = keys.grant(&hash).ok_or(ApiError(401, "unauthorized"))?;
-    if grant.roles.contains(&ApiKeyRole::Write)
-        && prefix_allows(grant.namespace_prefix.as_deref(), namespace)
-    {
+    if grant.allows(&[ApiKeyRole::Write], Some(namespace)) {
         Ok(grant.roles.contains(&ApiKeyRole::Admin))
     } else {
         Err(ApiError(403, "forbidden"))

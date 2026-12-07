@@ -19,6 +19,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `embedding_provider_unavailable`). The same request fails again until the
   `[embedding]` endpoint, model or key is fixed. `429` and `5xx` are retried as before
   ([#922](https://github.com/fyrr-ai/fyrr/issues/922)).
+- The write API and the writer's administration and SCIM routes read the
+  `Authorization` header as the reader does: the scheme `Bearer` in any case
+  (`bearer <key>` was `401 unauthorized`), and a request with two
+  `Authorization` headers is `401 unauthorized` (the first one was used)
+  ([#776](https://github.com/fyrr-ai/fyrr/issues/776)).
 
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
   moves out, is refused. Lance cannot plan such a time.
