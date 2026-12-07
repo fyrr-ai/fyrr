@@ -32,7 +32,8 @@
         "stale_cursor",
         "busy",
         "rate_limited",
-        "scan_limit_exceeded"
+        "scan_limit_exceeded",
+        "embedding_provider_refused"
       ],
       "description": "Bounded tool error codes. Authorization denial is an\nempty success, `document_changed` is a result, and a failed query embedding\nis a degradation flag; none of them is an error."
     }

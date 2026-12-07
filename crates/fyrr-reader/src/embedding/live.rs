@@ -16,6 +16,16 @@ use tokio::time::Instant;
 /// Retries after the first attempt of a provider call.
 const MAX_RETRIES: u32 = 3;
 
+/// What a final answer other than `200` is: a refusal that asking again does not
+/// change (the request, the key, the model or the endpoint is wrong), or the
+/// provider failing.
+fn unanswered(status: u16) -> super::EmbeddingError {
+    match status {
+        400 | 401 | 403 | 404 | 422 => EmbeddingProviderRefused,
+        _ => EmbeddingProviderUnavailable,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Document,
@@ -342,7 +352,7 @@ impl EmbeddingClient {
             return Ok(());
         }
         if status != 200 {
-            return Err(EmbeddingProviderUnavailable);
+            return Err(unanswered(status));
         }
 
         let catalog: Catalog =
@@ -438,7 +448,7 @@ impl EmbeddingClient {
             .send("embeddings", Some(&body), maximum, stats, deadline)
             .await?;
         if status != 200 {
-            return Err(EmbeddingProviderUnavailable);
+            return Err(unanswered(status));
         }
 
         let response: Response =

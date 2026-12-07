@@ -1113,10 +1113,11 @@ pub enum ErrorCode {
     Busy,
     RateLimited,
     ScanLimitExceeded,
+    EmbeddingProviderRefused,
 }
 
 impl ErrorCode {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::InvalidArgument,
         Self::AuthorizationUnavailable,
         Self::StorageUnavailable,
@@ -1127,6 +1128,7 @@ impl ErrorCode {
         Self::Busy,
         Self::RateLimited,
         Self::ScanLimitExceeded,
+        Self::EmbeddingProviderRefused,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1141,6 +1143,7 @@ impl ErrorCode {
             Self::Busy => "busy",
             Self::RateLimited => "rate_limited",
             Self::ScanLimitExceeded => "scan_limit_exceeded",
+            Self::EmbeddingProviderRefused => "embedding_provider_refused",
         }
     }
 
@@ -1175,6 +1178,10 @@ impl ErrorCode {
             Self::RateLimited => "a per-user or per-group request limit was reached",
             Self::ScanLimitExceeded => {
                 "the scan of the request reads more rows than the reader's bound"
+            }
+            Self::EmbeddingProviderRefused => {
+                "the embedding provider refused the text of an exact search (400, 401, 403, \
+                 404 or 422): the reader's embedding endpoint, model or key needs a change"
             }
         }
     }
