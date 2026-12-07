@@ -162,19 +162,22 @@ fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, ApiError> {
     serde_json::from_str(raw.get()).map_err(|_| ApiError(400, "body_invalid"))
 }
 
-/// The `vector` of a row of the body as it is read: its numbers go straight to
-/// `f32`, as [`vector_in`] takes them from a tree of values, which this one never
-/// builds.
+/// The `vector` of a row of the body as it is read: a list's numbers go straight
+/// to `f32`, as [`vector_in`] takes them from a tree of values, which is built
+/// only for a map, the one value a tree reads as another (a raw value's key).
 enum RowVector {
     Absent,
     Null,
     Numbers(Vec<f32>),
-    /// Not a list of numbers.
+    /// A list with a value that is not a number, or a bool, number or string.
     Invalid,
+    /// A map, as a tree of values reads it.
+    Other(Value),
 }
 
 /// A number of a vector, as `Value::as_f64` reads it, or none for any other
-/// value, which is read through.
+/// value. A list or a map is read as a tree of values, with all that reading
+/// one checks, and a map may be a number there.
 struct Number(Option<f64>);
 impl<'de> Deserialize<'de> for Number {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -212,13 +215,10 @@ impl<'de> Deserialize<'de> for RowVector {
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
-                mut map: A,
+                map: A,
             ) -> Result<RowVector, A::Error> {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                    .is_some()
-                {}
-                Ok(RowVector::Invalid)
+                Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(RowVector::Other)
             }
             fn visit_bool<E>(self, _: bool) -> Result<RowVector, E> {
                 Ok(RowVector::Invalid)
@@ -240,7 +240,7 @@ impl<'de> Deserialize<'de> for RowVector {
     }
 }
 
-/// What [`AnyValue`] saw: a number, or any other value, read through.
+/// What [`AnyValue`] saw: a number, or any other value.
 enum Kind {
     Number(f64),
     Other,
@@ -273,16 +273,13 @@ impl<'de, T, F: FnOnce(Kind) -> T> serde::de::Visitor<'de> for AnyValue<F> {
     fn visit_unit<E>(self) -> Result<T, E> {
         Ok((self.0)(Kind::Other))
     }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
         Ok((self.0)(Kind::Other))
     }
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        while map
-            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-            .is_some()
-        {}
-        Ok((self.0)(Kind::Other))
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        let value = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+        Ok((self.0)(value.as_f64().map_or(Kind::Other, Kind::Number)))
     }
 }
 
@@ -370,6 +367,9 @@ impl Row {
                 Some(valid(vector, config.embedding.dimensions, config))
             }
             Some(RowVector::Invalid) => Some(Err(ApiError(400, "vector_invalid"))),
+            Some(RowVector::Other(value)) => {
+                (!value.is_null()).then(|| vector_in(value, config.embedding.dimensions, config))
+            }
         };
         let text = attributes.remove(text_key).map(|value| match value {
             Value::String(text) if !text.is_empty() => Ok(text),
@@ -729,7 +729,11 @@ mod tests {
 
     /// A row read with its vector apart is the row main read through a map of
     /// values: the same id, readers, text, vector to the bit, and attributes in
-    /// the same order, whatever the vector is and wherever it stands.
+    /// the same order, whatever the vector is and wherever it stands; and a row
+    /// main refused is refused for the same code. Main's reading checks every
+    /// value of a vector as a tree of values does: its depth, the range of its
+    /// numbers, the surrogates of its strings, and a raw value's key, which turns a
+    /// map into the value of its string.
     #[test]
     fn a_row_read_with_its_vector_apart_is_the_row_of_its_map() {
         let (mut config, _) = crate::lease::tests::local_config("row-vector");
@@ -745,43 +749,118 @@ mod tests {
                 row.attributes.into_iter().collect::<Vec<_>>(),
             )
         };
+        // What main's `keyed` answered: the row read as a map of values.
+        let main = |raw: &RawValue| {
+            let mut map: Map<String, Value> = read(raw).map_err(code)?;
+            let Some(Value::String(id)) = map.remove("id") else {
+                return Err((400, "id_missing"));
+            };
+            Ok((id, outcome(Row::new(map, &config, "text"))))
+        };
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let deep_number = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let raw = "$serde_json::private::RawValue";
         let vectors = [
-            "[1, 2.5, -0, 3e-45]",
-            "[1e38, 4e38, -1, 18446744073709551615]",
-            "[1, 2, 3]",
-            "[1, 2, 3, \"4\"]",
-            "[1, [2], 3, 4]",
-            "[1, null, 3, 4]",
-            "[1, {\"a\": 1}, 3, 4]",
-            "[]",
-            "null",
-            "\"ž\"",
-            "7",
-            "true",
-            "{\"vector\": [1, 2, 3, 4]}",
+            "[1, 2.5, -0, 3e-45]".to_owned(),
+            "[1e38, 4e38, -1, 18446744073709551615]".to_owned(),
+            "[1, 2, 3]".to_owned(),
+            "[1, 2, 3, \"4\"]".to_owned(),
+            "[1, [2], 3, 4]".to_owned(),
+            "[1, [], 3, 4]".to_owned(),
+            "[1, null, 3, 4]".to_owned(),
+            "[1, {\"a\": 1}, 3, 4]".to_owned(),
+            "[1, {\"a\": 1, \"a\": 2}, 3, 4]".to_owned(),
+            "[]".to_owned(),
+            "null".to_owned(),
+            "\"ž\"".to_owned(),
+            "7".to_owned(),
+            "true".to_owned(),
+            "{}".to_owned(),
+            "{\"vector\": [1, 2, 3, 4]}".to_owned(),
+            // What only reading a value as a tree refuses.
+            format!("[1, {deep}, 3, 4]"),
+            deep.clone(),
+            format!("{{\"a\": {deep}}}"),
+            format!("{}{}", "[".repeat(127), "]".repeat(127)),
+            format!("{}{}", "[".repeat(128), "]".repeat(128)),
+            "[1, [1e400], 3, 4]".to_owned(),
+            "[1e400, 2, 3, 4]".to_owned(),
+            "{\"a\": 1e400}".to_owned(),
+            "[1, [\"\\ud800\"], 3, 4]".to_owned(),
+            "[1, \"\\ud800\", 3, 4]".to_owned(),
+            "{\"a\": \"\\ud800\"}".to_owned(),
+            "{\"\\ud800\": 1}".to_owned(),
+            // A raw value's key: the map is the value its string holds.
+            format!("{{\"{raw}\": \"[1, 2, 3, 4]\"}}"),
+            format!("{{\"{raw}\": \"null\"}}"),
+            format!("{{\"{raw}\": \"[1, 2]\"}}"),
+            format!("{{\"{raw}\": \"[1, 2, 3, 4\"}}"),
+            format!("{{\"{raw}\": 1}}"),
+            format!("{{\"{raw}\": \"[1, 2, 3, 4]\", \"a\": 1}}"),
+            format!("[1, {{\"{raw}\": \"2\"}}, 3, 4]"),
+            format!("[1, {{\"{raw}\": \"[2]\"}}, 3, 4]"),
+            format!("[1, {{\"{raw}\": \"1e400\"}}, 3, 4]"),
+            // Numbers at and beyond the edges of a float.
+            "[-0.0, 1e-39, 1.4e-45, 1e-46]".to_owned(),
+            "[1e38, 3.4028235e38, -3.4028235e38, 1]".to_owned(),
+            "[3.5e38, 1, 2, 3]".to_owned(),
+            "[1e308, 1, 2, 3]".to_owned(),
+            "[-1e400, 1, 2, 3]".to_owned(),
+            "[18446744073709551615, -9223372036854775808, 0, 1]".to_owned(),
+            "[0.1, 0.30000000000000004, 1.0000000000000002, 16777217]".to_owned(),
+            "[1, 2, 3, 4, 5]".to_owned(),
+            "[1, 2, 3, \"NaN\"]".to_owned(),
+            "[1, 2, 3, NaN]".to_owned(),
+            "[1, 2, 3, null]".to_owned(),
+            "\"NaN\"".to_owned(),
+            "[1, 2, 3, \"\\ud800\"]".to_owned(),
+            "\"\\ud800\"".to_owned(),
+            "[1, {\"a\": \"\\ud800\"}, 3, 4]".to_owned(),
+            "[1, {\"\\ud800\": 1}, 3, 4]".to_owned(),
+            "{\"\\udc00\": 1}".to_owned(),
+            "[1, [-1e999], 3, 4]".to_owned(),
+            "[1, 2, 3, 4,]".to_owned(),
+            "[1, [2, 3, 4]]".to_owned(),
+            deep_number.clone(),
+            format!("{{\"a\":{deep_number}}}"),
+            format!("[1,{deep_number}]"),
         ];
-        for vector in vectors {
+        let mut differ = Vec::new();
+        for vector in &vectors {
             for row in [
                 format!(r#"{{"id":"ž","vector":{vector},"a":1,"text":"t","b":[1,2],"c":"č"}}"#),
                 format!(r#"{{"a":1,"id":"x","text":"t","b":2,"vector":{vector}}}"#),
                 format!(r#"{{"vector":[9],"id":"x","a":{{}},"vector":{vector},"z":null}}"#),
                 format!(r#"{{"id":"x","readers":["grp:a"],"vector":{vector},"vector":null}}"#),
+                format!(r#"{{"id":"x","vector":{vector},"vector":[1,2,3,4]}}"#),
+                format!(r#"{{"vector":{vector}}}"#),
+                format!(r#"{{"vector":{vector},"id":7}}"#),
+                format!(r#"{{"id":"x","text":"t","vector":[1,2,3,4],"vector":{vector}}}"#),
+                format!(r#"{{"id":"x","text":"t","\u0076ector":{vector},"b":2}}"#),
+                format!(r#"{{"id":"x","text":"t","\u0076ector":{vector},"vector":[1,2,3,4]}}"#),
+                format!(r#"{{"vector":{vector},"id":"x","text":"t","ü":[1],"vector":[4,3,2,1]}}"#),
                 r#"{"id":"x","b":1,"a":2}"#.to_owned(),
             ] {
-                let raw: Box<RawValue> = serde_json::from_str(&row).expect("raw");
-                let (id, read) = Row::keyed(raw, &config, "text").expect("keyed");
-                let mut map: Map<String, Value> = serde_json::from_str(&row).expect("map");
-                let Some(Value::String(main_id)) = map.remove("id") else {
-                    unreachable!()
+                // A body whose raw rows do not read is refused before either.
+                let Ok(raw) = serde_json::from_str::<Box<RawValue>>(&row) else {
+                    assert!(serde_json::from_str::<Map<String, Value>>(&row).is_err());
+                    continue;
                 };
-                assert_eq!(id, main_id, "{row}");
-                assert_eq!(
-                    outcome(read),
-                    outcome(Row::new(map, &config, "text")),
-                    "{row}"
-                );
+                let main = main(&raw);
+                let read = Row::keyed(raw, &config, "text")
+                    .map(|(id, row)| (id, outcome(row)))
+                    .map_err(code);
+                if read != main {
+                    differ.push(format!("{row}\n  main: {main:?}\n  read: {read:?}"));
+                }
             }
         }
+        assert!(
+            differ.is_empty(),
+            "{} rows differ:\n{}",
+            differ.len(),
+            differ.join("\n")
+        );
         // A row that is not an object is refused as main refused it.
         for row in ["null", "[1]", "\"row\"", "1"] {
             let raw: Box<RawValue> = serde_json::from_str(row).expect("raw");
