@@ -1137,6 +1137,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   envelope was left behind, and `fyrr writer commit` and `fyrr writer status` then failed
   with `publication_invalid` for the whole namespace until it was deleted by hand
   ([#966](https://github.com/fyrr-ai/fyrr/issues/966)).
+- The Notion connector publishes the pages beneath a synced block when a copy of that block
+  comes before it on the same page: a content sync that renders the page found them only
+  by search before ([#934](https://github.com/fyrr-ai/fyrr/issues/934)).
 
 - A write API request whose publication fails for a reason no retry passes, one answered
   without `Retry-After`, is answered at once instead of tried every 500 ms until its

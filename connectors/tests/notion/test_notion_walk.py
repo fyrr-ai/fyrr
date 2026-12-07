@@ -360,3 +360,190 @@ def test_a_row_edited_while_its_database_was_briefly_unreadable_is_published(
     notion.page("root", blocks=_note("Root, edited."))
     notion.fail(lambda path, _: path == f"/v1/databases/{ident('rows')}", 404, "x", times=1)
     assert "row-2" in index.sync()
+
+
+def _synced(notion: FakeNotion, copy_first: bool) -> None:
+    """Page `c` holds a synced block whose original has a column and a toggle with
+    a page in each, and a copy of it, before or after the original. Search shows
+    nothing, so no hint leads to the pages: only the walk finds them."""
+    notion.lag = True
+    notion.hidden.add(ident("root"))
+    original = block(
+        "synced_block",
+        "",
+        block("paragraph", "Shared text."),
+        block("column_list", "", block("column", "", name="col"), name="cols"),
+        block("toggle", "Open", name="tg"),
+        name="orig",
+    )
+    copy = block("synced_block", synced_from="c/orig", name="copy")
+    notion.page("c", "root", blocks=[copy, original] if copy_first else [original, copy])
+    notion.page("in-column", "c", under="col", blocks=_note("In a column."))
+    notion.page("in-toggle", "c", under="tg", blocks=_note("In a toggle."))
+    notion.page("deeper", "in-toggle", blocks=_note("Beneath it."))
+
+
+@pytest.mark.parametrize("copy_first", [True, False])
+def test_pages_under_a_synced_original_are_found_wherever_its_copy_is(
+    notion: FakeNotion, index: Index, copy_first: bool
+) -> None:
+    _synced(notion, copy_first)
+    published = index.sync()
+    assert {"in-column", "in-toggle", "deeper"} <= set(published)
+    # The page's text shows the synced blocks once, where the first of them is.
+    assert text(published["c"]) == "c\n\nShared text.\n\nOpen"
+    assert {"c", "in-column", "in-toggle", "deeper"} <= set(index.listing())
+
+
+def test_a_page_only_a_synced_copy_shows_that_fails_leaves_the_run_as_main_would(
+    notion: FakeNotion, index: Index
+) -> None:
+    # Main reads no page beneath the original in this run: a failure there
+    # leaves that page to a later run, and ends nothing.
+    _synced(notion, copy_first=True)
+    notion.fail(lambda path, _: ident("in-column") in path, 403, "restricted_resource", 10)
+    published = index.sync()
+    assert {"c", "in-toggle", "deeper"} <= set(published)
+    assert "in-column" not in published
+
+
+def _copy_first(notion: FakeNotion, bulk: int = 0) -> tuple[str, str]:
+    """`plan` shows a copy of its synced block before the original, whose toggle
+    holds `target`, after a page `bulk` of that many paragraphs if any; `ordinary`
+    hangs under the root. Search shows only `target`. The paths of the bodies of
+    `target` and `ordinary`."""
+    notion.page(
+        "plan",
+        "root",
+        blocks=[
+            block("synced_block", synced_from="plan/original"),
+            block("synced_block", "", block("toggle", "Open", name="container"), name="original"),
+        ],
+    )
+    if bulk:
+        notion.page("bulk", "plan", under="container", blocks=_note("Bulk") * bulk)
+    notion.page("target", "plan", under="container", blocks=_note("Target body"))
+    notion.page("ordinary", "root", blocks=_note("Ordinary body"))
+    notion.hidden.update(ident(name) for name in ("root", "plan", "ordinary"))
+    return f"/v1/blocks/{ident('target')}/children", f"/v1/blocks/{ident('ordinary')}/children"
+
+
+def _batches(index: Index) -> list[list[str]]:
+    count = len(index.batches)
+    index.sync()
+    return [list(batch) for batch in index.batches[count:]]
+
+
+@pytest.mark.parametrize("status", [503, 403])
+def test_a_page_a_copy_shows_that_fails_once_is_published_when_search_leads_to_it(
+    notion: FakeNotion, index: Index, status: int
+) -> None:
+    # The read of a page a copy showed is not one main makes: it changes no
+    # later read of the run.
+    target, ordinary = _copy_first(notion)
+    seen = [False]
+    notion.after(lambda path, _: path == ordinary, lambda: seen.__setitem__(0, True))
+    notion.fail(
+        lambda path, _: path == target and not seen[0], status, "x", times=RetryPolicy.attempts
+    )
+    assert _batches(index) == [["plan", "ordinary", "target"]]
+
+
+def test_a_page_a_copy_shows_moves_no_watermark(notion: FakeNotion, index: Index) -> None:
+    target, _ = _copy_first(notion)
+    notion.hidden.add(ident("target"))
+    notion.page("outside", blocks=_note("Outside scope"))
+    notion.lead = timedelta(0)
+    for name in ("target", "outside"):
+        notion._edited(ident(name))
+    notion.fail(lambda path, _: path == target, 503, "x", times=RetryPolicy.attempts)
+    index.sync()
+    assert json.loads(index.cursor or "")["since"] == "2026-01-01T00:15:00.000Z"
+
+
+def test_a_page_a_copy_shows_takes_no_node_the_walk_needs(
+    notion: FakeNotion, index: Index, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `target` moves under `ordinary` while the walk reads `plan`.
+    _copy_first(notion, bulk=100)
+    notion.hidden.update(ident(name) for name in ("bulk", "target"))
+    monkeypatch.setattr(tree, "MAX_NODES", 80)
+    container = f"/v1/blocks/{ident('plan/container')}/children"
+    notion.after(lambda path, _: path == container, lambda: notion.move("target", "ordinary"))
+    assert "target" in {name for batch in _batches(index) for name in batch}
+
+
+def test_a_page_a_copy_shows_comes_after_every_batch_of_the_run(
+    notion: FakeNotion, index: Index
+) -> None:
+    _copy_first(notion)
+    notion.hidden.add(ident("target"))
+    index.limits["max_rows"] = 1
+    notion.page("deleted", "root", blocks=_note("Published before"))
+    index.revisions[ident("deleted")] = "0" * 32
+    notion.trash("deleted")
+    run = index.run(cursor=index.cursor)
+    acknowledged = [list(index.apply(next(run))) for _ in range(4)]
+    run.close()
+    assert acknowledged == [["plan"], ["ordinary"], ["deleted"], ["target"]]
+
+
+def test_a_page_a_copy_shows_is_read_after_the_run_and_unshared_is_not_published(
+    notion: FakeNotion, index: Index
+) -> None:
+    _, ordinary = _copy_first(notion)
+    notion.after(lambda path, _: path == ordinary, lambda: notion.unshare("target"))
+    assert _batches(index) == [["plan", "ordinary"]]
+
+
+def test_a_row_a_copy_shows_that_leaves_the_roots_is_not_published(
+    notion: FakeNotion, index: Index
+) -> None:
+    # Its query answered while it was in scope; it moves out before it is read.
+    notion.hidden.add(ident("root"))
+    notion.lag = True
+    notion.page(
+        "plan",
+        "root",
+        blocks=[
+            block("synced_block", synced_from="plan/original"),
+            block("synced_block", "", block("toggle", "Open", name="container"), name="original"),
+        ],
+    )
+    notion.page("outside", blocks=_note("Outside the roots"))
+    database = notion.database("records", "plan", under="container")
+    notion.row("target", "records", blocks=_note("A row"))
+    source = notion.databases[database]["sources"][0]
+    query = f"/v1/data_sources/{source}/query"
+    notion.after(lambda path, _: path == query, lambda: notion.move("target", "outside"))
+    assert "target" not in {name for batch in _batches(index) for name in batch}
+
+
+def test_a_page_a_copy_shows_is_never_deleted_by_it(notion: FakeNotion, index: Index) -> None:
+    # `target`, published, is emptied beneath an original after its copy.
+    notion.hidden.add(ident("root"))
+    notion.page("target", "root", blocks=_note("Published target"))
+    index.sync()
+    notion.page(
+        "plan",
+        "root",
+        blocks=[
+            block("synced_block", synced_from="plan/original"),
+            block("synced_block", "", block("toggle", "Open", name="container"), name="original"),
+        ],
+    )
+    notion.lag = True
+    notion.move("target", "plan", "container")
+    notion.page("target", title="", blocks=[])
+    assert "target" not in {name for batch in _batches(index) for name in batch}
+    assert "target" in index.published()
+
+
+def test_a_page_a_copy_shows_past_the_retention_is_not_handed_over(
+    notion: FakeNotion, index: Index
+) -> None:
+    # The worker would make the upsert of a page edited that long ago a delete.
+    _copy_first(notion)
+    notion.hidden.add(ident("target"))
+    index.limits["retention_days"] = 30
+    assert "target" not in {name for batch in _batches(index) for name in batch}

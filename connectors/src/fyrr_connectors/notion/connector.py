@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from ..arrow import Delete, Metadata, Section, Upsert
@@ -181,6 +182,15 @@ class Notion(Connector[Settings, Scope]):
         emptied = Delete(root_id=ref.id, source_revision=_revision(page, "empty"))
         return (emptied if known is not None else None), children
 
+    def _retained(self, change: Upsert) -> bool:
+        """Whether the worker keeps `change` an upsert: past `retention_days`
+        it deletes the document instead. An hour short of that is too close."""
+        days = self.context.limits.retention_days
+        updated = change.metadata.updated_at
+        if days is None or updated is None:
+            return True
+        return updated > datetime.now(UTC) - timedelta(days=days) + timedelta(hours=1)
+
     def _done(self, ref: Ref, batch: tuple[str, ...]) -> bool:
         """Whether a row a continued walk passes over was handed over before."""
         self._lookup(batch)
@@ -313,6 +323,41 @@ class Notion(Connector[Settings, Scope]):
         state.since = earlier(self._unsettled, head)
         durable = state.encode()
         if batcher or durable != sent:
+            yield flush()
+        # The pages beneath a synced original that only a copy shown before it
+        # reached, which the walk passes by (#934). They are read after all else
+        # the run does, so that they change none of it: in batches after its last,
+        # with its cursor. Each page and its way up to a root are read again now.
+        # Only an upsert that stays one is handed over: what a page the run read
+        # already, one whose read fails, one that is not settled (the watermark
+        # stays the run's) or any delete asks for is left as the walk leaves it.
+        if self._tree.copied:
+            self._tree.refresh()
+        while self._tree.copied:
+            start = self._tree.copied.pop(next(iter(self._tree.copied)))
+            visits = self._tree.walk(start)
+            while True:
+                try:
+                    visit = next(visits, None)
+                    if visit is None:
+                        break
+                    if visit.ref.id in self._examined:
+                        continue
+                    self._tree.shown.add(visit.ref.id)
+                    self._lookup(visit.batch)
+                    # A row comes with the page its query read: not now.
+                    ref = self._tree.page(visit.ref.id)
+                    root = self._tree.scope(ref) if ref is not None else None
+                    if ref is None or ref.page is None or ref.at is None or root is None:
+                        continue
+                    change, visit.children = self._examine(ref, root, descend=True)
+                    if not settled(ref.page, ref.at):
+                        continue
+                except (ApiError, ValueError):
+                    break
+                if isinstance(change, Upsert) and self._retained(change):
+                    yield from hand(change)
+        if batcher:
             yield flush()
 
     def listing(self, cursor: str | None) -> Iterator[ListingBatch]:
