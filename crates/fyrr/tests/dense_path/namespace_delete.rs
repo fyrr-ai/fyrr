@@ -563,7 +563,7 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
 #[ignore = "real writer HTTP namespace deletion on local storage"]
 async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage() {
     use futures::TryStreamExt;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let (_, commit, root) = without_sources();
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let name = config.namespace.name.clone();
@@ -615,21 +615,19 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         .build()
         .unwrap();
     let url = format!("http://{address}/v1/namespaces/{name}");
-    let mut ready = false;
-    for _ in 0..100 {
-        let probe = client
-            .get(format!("http://{address}/admin/status"))
-            .bearer_auth("owned-fixture-operator-token-only");
-        if ready_request(&mut service.0, &stderr, probe)
-            .await
-            .is_some_and(|status| status.is_success())
-        {
-            ready = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(ready, "writer HTTP startup deadline");
+    wait_until_async(
+        "the writer answers HTTP",
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        async || {
+            let probe = client
+                .get(format!("http://{address}/admin/status"))
+                .bearer_auth("owned-fixture-operator-token-only");
+            let status = ready_request(&mut service.0, &stderr, probe).await;
+            status.filter(|status| status.is_success()).ok_or(status)
+        },
+    )
+    .await;
     let body = json!({"namespace": name});
     let status = |request: reqwest::RequestBuilder| async move {
         request.send().await.unwrap().status().as_u16()
@@ -675,15 +673,20 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
             .is_some()
     );
     // A source worker of the service may hold its cursor for a moment.
-    let until = Instant::now() + Duration::from_secs(60);
-    loop {
-        let code = status(client.delete(&url).bearer_auth(&admin).json(&body)).await;
-        if code == 200 {
-            break;
-        }
-        assert!(code == 503 && Instant::now() < until, "answered {code}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    wait_until_async(
+        "the namespace is deleted",
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+        async || {
+            let code = status(client.delete(&url).bearer_auth(&admin).json(&body)).await;
+            match code {
+                200 => Ok(()),
+                503 => Err(code),
+                _ => panic!("answered {code}"),
+            }
+        },
+    )
+    .await;
     let left: Vec<_> = store.list(Some(&namespace)).try_collect().await.unwrap();
     assert!(left.is_empty(), "{left:?}");
 }

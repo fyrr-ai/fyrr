@@ -1300,10 +1300,12 @@ mod providers {
             }
         }
         let mut supervisor = supervisor.spawn().unwrap();
-        let started = Instant::now();
-        while !pid_file.exists() && started.elapsed() < Duration::from_secs(30) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        common::wait_until(
+            "the provider starts its child",
+            Duration::from_secs(30),
+            Duration::from_millis(20),
+            || pid_file.exists().then_some(()).ok_or("no pid file"),
+        );
         // The worker is the supervisor's child, and leads its own process group.
         let children = |pid: u32| -> Vec<u32> {
             std::fs::read_dir(format!("/proc/{pid}/task"))
@@ -1319,7 +1321,6 @@ mod providers {
                 .collect()
         };
         let workers = children(supervisor.id());
-        assert!(pid_file.exists(), "the provider did not start its child");
         assert_eq!(workers.len(), 1, "{workers:?}");
         let group = workers[0];
         // Live members of the group: state and process group from `/proc/<pid>/stat`.
@@ -1573,7 +1574,7 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
         String::from_utf8_lossy(&result.stderr)
     );
     assert_clean(&sentinels, &result, &sandbox, "assembled membership");
-    let mut process = common::fyrr()
+    let process = common::fyrr()
         .args(args(vec!["writer", "serve", "--jobs", "1"]))
         .env("SCIM_TOKEN", &provider_token)
         .env("OP_TOKEN", &operator_token)
@@ -1589,45 +1590,48 @@ async fn identity_storage_inputs_credentials_missing_key_and_rotation_are_fail_c
             let _ = self.0.wait();
         }
     }
+    let mut process = Owned(process);
     let client = reqwest::Client::new();
     let url = format!("http://{address}/scim/v2/Users");
-    for _ in 0..100 {
-        if client
-            .get(&url)
-            .bearer_auth(&provider_token)
-            .send()
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        assert!(process.try_wait().unwrap().is_none());
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let mut process = Owned(process);
+    common::wait_until_async(
+        "the writer's SCIM endpoint answers",
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(50),
+        async || {
+            assert!(process.0.try_wait().unwrap().is_none());
+            client
+                .get(&url)
+                .bearer_auth(&provider_token)
+                .send()
+                .await
+                .map(drop)
+        },
+    )
+    .await;
     let response=client.post(&url).bearer_auth(&provider_token).json(&json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:User","urn:fyrr:params:scim:schemas:extension:identity:2.0:User"],"userName":email,"active":true,"emails":[{"value":email,"primary":true}],"urn:fyrr:params:scim:schemas:extension:identity:2.0:User":{"subjects":[{"issuer":issuer,"subject":subject}]}})).send().await.unwrap();
     assert_eq!(response.status(), 201);
     // A commit round of the running service shows in its metrics.
-    let mut body = String::new();
-    let mut status = 0;
-    for _ in 0..100 {
-        let response = client
-            .get(format!("http://{writer_metrics}/metrics"))
-            .send()
-            .await
-            .unwrap();
-        status = response.status().as_u16();
-        body = response.text().await.unwrap();
-        if body.contains("fyrr_writer_commit_rounds_total{outcome=") {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let (status, body) = common::wait_until_async(
+        "the writer's metrics show a commit round",
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(100),
+        async || {
+            let response = client
+                .get(format!("http://{writer_metrics}/metrics"))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap();
+            if body.contains("fyrr_writer_commit_rounds_total{outcome=") {
+                Ok((status, body))
+            } else {
+                Err((status, body))
+            }
+        },
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
-    assert!(
-        body.contains("fyrr_writer_commit_rounds_total{outcome="),
-        "{body}"
-    );
     assert!(sentinels.found_in(&body).is_empty(), "{body}");
     assert!(!body.contains("privacy-storage"), "{body}");
     let _ = Command::new("kill")

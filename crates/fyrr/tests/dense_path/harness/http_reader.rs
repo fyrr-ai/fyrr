@@ -227,43 +227,44 @@ impl Reader {
         appended: impl FnOnce(&std::net::SocketAddr, &str) -> String,
     ) -> Self {
         let mut reader = Self::spawn_appended(config, root, appended);
-        let startup_deadline = std::time::Instant::now() + Duration::from_secs(300);
-        while std::time::Instant::now() < startup_deadline {
-            if ready_request(
-                &mut reader.child,
-                &reader.stderr,
-                reader.client.get(format!("{}/readyz", reader.base)),
-            )
+        wait_until_async(
+            "the HTTP reader is ready",
+            Duration::from_secs(300),
+            Duration::from_millis(25),
+            async || {
+                let status = ready_request(
+                    &mut reader.child,
+                    &reader.stderr,
+                    reader.client.get(format!("{}/readyz", reader.base)),
+                )
+                .await;
+                status.filter(|status| *status == 200).ok_or(status)
+            },
+        )
+        .await;
+        let body: Value = reader
+            .client
+            .get(format!("{}/readyz", reader.base))
+            .send()
             .await
-            .is_some_and(|status| status == 200)
-            {
-                let body: Value = reader
-                    .client
-                    .get(format!("{}/readyz", reader.base))
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                let keys: std::collections::BTreeSet<_> = body
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                assert_eq!(
-                    keys,
-                    ["ready", "publication_id", "state", "warm_ready"]
-                        .into_iter()
-                        .collect(),
-                    "unauthenticated readiness excludes storage and memory counters"
-                );
-                return reader;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("HTTP reader startup");
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let keys: std::collections::BTreeSet<_> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["ready", "publication_id", "state", "warm_ready"]
+                .into_iter()
+                .collect(),
+            "unauthenticated readiness excludes storage and memory counters"
+        );
+        reader
     }
     fn spawn_appended(
         config: &Path,
@@ -359,14 +360,14 @@ impl Reader {
                 .unwrap()
                 .success()
         );
-        for _ in 0..300 {
-            if let Some(exit) = self.child.try_wait().unwrap() {
-                assert!(exit.success());
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("drain timeout");
+        let exit = wait_until_async(
+            "the reader drains and exits",
+            Duration::from_secs(3),
+            Duration::from_millis(10),
+            async || self.child.try_wait().unwrap().ok_or("running"),
+        )
+        .await;
+        assert!(exit.success(), "{exit}");
     }
 }
 

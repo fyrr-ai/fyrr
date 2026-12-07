@@ -1449,13 +1449,15 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
     )
     .unwrap();
     writer(&fewer, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while ask("aggregate") != Some(1) {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never changed"
-        );
-    }
+    wait_until(
+        "the rights change",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::ZERO,
+        || match ask("aggregate") {
+            Some(1) => Ok(()),
+            count => Err(count),
+        },
+    );
     assert_eq!(ask("listing"), Some(1));
     assert_eq!(ask("search"), Some(1));
     assert_eq!(ask("listing"), Some(1));
@@ -1477,14 +1479,16 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         assert!(roots(&listed("all", page).await).is_empty(), "{offset}");
     }
     writer(&config, "commit");
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while counted("all", &Value::Null).await != 100 {
-        assert!(
-            std::time::Instant::now() < until,
-            "the rights never returned"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the rights return",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let count = counted("all", &Value::Null).await;
+            (count == 100).then_some(()).ok_or(count)
+        },
+    )
+    .await;
 
     armed.store(true, Ordering::SeqCst);
     let refused = reqwest::Client::new()

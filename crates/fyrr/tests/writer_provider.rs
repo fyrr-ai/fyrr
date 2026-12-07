@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{Sandbox, embedding::Provider};
+use common::{Sandbox, embedding::Provider, wait_until};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -218,21 +218,14 @@ fn failures(log: &Path) -> Vec<Failure> {
         .collect()
 }
 
-/// Waits up to 120 s of real time until `count` workers have failed, and
-/// returns the last of them.
+/// Waits until `count` workers have failed, and returns the last of them.
 fn wait_for_failures(log: &Path, count: usize) -> Failure {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    loop {
-        if let Some(failure) = failures(log).into_iter().nth(count - 1) {
-            return failure;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "worker {count} never failed; service log:\n{}",
-            std::fs::read_to_string(log).unwrap()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    wait_until(&format!("worker {count} fails"), REAL_TIME, POLL, || {
+        failures(log)
+            .into_iter()
+            .nth(count - 1)
+            .ok_or_else(|| std::fs::read_to_string(log).unwrap())
+    })
 }
 
 /// Moves the test clock to `time`, unless real time already passed it.
@@ -290,14 +283,9 @@ fn saved_cursor(storage: &Path) -> Option<serde_json::Value> {
     None
 }
 
-/// Waits up to 120 s of real time until `done`, else fails naming `what`.
-fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !done() {
-        assert!(std::time::Instant::now() < deadline, "{what}");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
-}
+/// How long, in real time, a test waits for a worker, and how often it looks.
+const REAL_TIME: std::time::Duration = std::time::Duration::from_secs(120);
+const POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A running writer service, stopped when dropped, also when a check fails.
 struct Service(std::process::Child);
@@ -386,8 +374,9 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    wait_until("the other source never published", || {
-        publications(&log) > published
+    wait_until("the other source publishes", REAL_TIME, POLL, || {
+        let now = publications(&log);
+        (now > published).then_some(()).ok_or(now)
     });
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(failures(&log).len(), 2, "a new head made the source due");
@@ -398,16 +387,19 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     hold_until_retry(3, &failed, 240);
     let storage = fixture.sandbox.output().join("storage");
     let cursor = || saved_cursor(&storage).unwrap_or_default();
-    wait_until("the recovered source never ran", || {
-        cursor()["cursor"] == "printed"
+    wait_until("the recovered source runs", REAL_TIME, POLL, || {
+        let saved = cursor();
+        (saved["cursor"] == "printed").then_some(()).ok_or(saved)
     });
     // The cursor moves with each page, before the worker records the read as
     // complete. A clock step past the lease's expiry in between would lose
     // the lease and fail the read, so the clock moves only after the release.
-    wait_until("the recovered read never ended", || {
+    wait_until("the recovered read ends", REAL_TIME, POLL, || {
         let expires: chrono::DateTime<chrono::Utc> =
             serde_json::from_value(cursor()["lease"]["expires_at"].clone()).unwrap();
-        expires <= fyrr_core::clock::now()
+        (expires <= fyrr_core::clock::now())
+            .then_some(())
+            .ok_or(expires)
     });
     assert_eq!(failures(&log).len(), 3, "a recovered source failed");
     let read_at: chrono::DateTime<chrono::Utc> =

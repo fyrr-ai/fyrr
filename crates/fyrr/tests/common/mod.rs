@@ -19,6 +19,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -341,20 +342,101 @@ pub struct Parked(String);
 impl Parked {
     /// Waits until the loop waits at its turn boundary.
     pub async fn reached(&self) {
-        let began = std::time::Instant::now();
-        while !fyrr_core::clock::parked(&self.0) {
-            assert!(
-                began.elapsed() < std::time::Duration::from_secs(120),
-                "the loop {} did not park",
-                self.0
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        wait_until_async(
+            &format!("the loop {} parks", self.0),
+            Duration::from_secs(120),
+            Duration::from_millis(10),
+            async || {
+                fyrr_core::clock::parked(&self.0)
+                    .then_some(())
+                    .ok_or("running")
+            },
+        )
+        .await
     }
 }
 
 impl Drop for Parked {
     fn drop(&mut self) {
         let _ = fyrr_core::clock::resume(&self.0);
+    }
+}
+
+/// Calls `probe` every `interval` until it returns `Ok`, and returns that value.
+/// A probe that is not satisfied returns what it saw as its `Err`; once
+/// `timeout` has passed, the panic names `what` and that last observation.
+#[track_caller]
+pub fn wait_until<T, E: std::fmt::Debug>(
+    what: &str,
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl FnMut() -> Result<T, E>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match probe() {
+            Ok(value) => return value,
+            Err(last) if Instant::now() >= deadline => timed_out(what, timeout, last),
+            Err(_) => std::thread::sleep(interval),
+        }
+    }
+}
+
+/// [`wait_until`] for a probe that awaits.
+pub async fn wait_until_async<T, E: std::fmt::Debug>(
+    what: &str,
+    timeout: Duration,
+    interval: Duration,
+    mut probe: impl AsyncFnMut() -> Result<T, E>,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match probe().await {
+            Ok(value) => return value,
+            Err(last) if Instant::now() >= deadline => timed_out(what, timeout, last),
+            Err(_) => tokio::time::sleep(interval).await,
+        }
+    }
+}
+
+#[track_caller]
+fn timed_out(what: &str, timeout: Duration, last: impl std::fmt::Debug) -> ! {
+    panic!("timed out after {timeout:?} waiting until {what}; last observed: {last:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(20);
+    const POLL: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn wait_until_returns_what_the_probe_found() {
+        let mut polls = 0;
+        let found = wait_until("the third poll", SHORT * 10, Duration::ZERO, || {
+            polls += 1;
+            if polls == 3 { Ok(polls) } else { Err(polls) }
+        });
+        assert_eq!(found, 3);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "timed out after 20ms waiting until the flag is set; last observed: \"unset\""
+    )]
+    fn wait_until_names_what_it_awaited_and_the_last_observation() {
+        wait_until("the flag is set", SHORT, POLL, || Err::<(), _>("unset"));
+    }
+
+    #[tokio::test]
+    #[should_panic(
+        expected = "timed out after 20ms waiting until the service answers; last observed: 503"
+    )]
+    async fn wait_until_async_names_what_it_awaited_and_the_last_observation() {
+        wait_until_async("the service answers", SHORT, POLL, async || {
+            Err::<(), _>(503)
+        })
+        .await;
     }
 }

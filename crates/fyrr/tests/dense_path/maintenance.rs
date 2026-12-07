@@ -33,6 +33,24 @@ fn fetch(client: &mut mcp::Mcp, root: &str) -> Value {
     client.call("fetch", json!({"source_id":"incremental","root_id":root}))
 }
 
+/// Waits until the hook `fired` on a request of the running `process`.
+fn reached(fired: &AtomicBool, process: &mut hosts::CommitProcess, boundary: &str) {
+    wait_until(
+        &format!("{boundary} is reached"),
+        Duration::from_secs(90),
+        Duration::from_millis(5),
+        || {
+            if fired.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match process.child().try_wait().unwrap() {
+                Some(exit) => panic!("the process exited before {boundary}: {exit}"),
+                None => Err("running"),
+            }
+        },
+    )
+}
+
 #[tokio::test]
 #[ignore = "real CLI and RustFS; scripts/ci"]
 async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
@@ -471,22 +489,28 @@ async fn maintenance_crash_boundaries_on_storage() {
         let config = proxied(&commit, &endpoint);
         let args = ["writer", "maintain"];
         let mut process = hosts::CommitProcess::spawn_command(&config, &args, resume.clone());
-        let started = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                started.elapsed() < Duration::from_secs(90),
-                "boundary {boundary}/{after} was not reached"
+        let exited = wait_until(
+            &format!("maintain reaches boundary {boundary}/{after} or exits"),
+            Duration::from_secs(90),
+            Duration::from_millis(5),
+            || match fired.load(Ordering::SeqCst) {
+                true => Ok(false),
+                false => process
+                    .child()
+                    .try_wait()
+                    .unwrap()
+                    .map(|_| true)
+                    .ok_or("running"),
+            },
+        );
+        if exited {
+            let output = process.finish();
+            panic!(
+                "maintain {boundary}/{after} exited before boundary: status={}, stdout={}, stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
             );
-            if process.child().try_wait().unwrap().is_some() {
-                let output = process.finish();
-                panic!(
-                    "maintain {boundary}/{after} exited before boundary: status={}, stdout={}, stderr={}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(5));
         }
         process.child().kill().unwrap();
         assert!(!process.finish().status.success());
@@ -709,21 +733,27 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         &["writer", "source", "purge", "incremental", "--confirm"],
         resume.clone(),
     );
-    let began = Instant::now();
-    while !fired.load(Ordering::SeqCst) {
-        assert!(
-            began.elapsed() < Duration::from_secs(120),
-            "native publication not reached"
+    let exited = wait_until(
+        "the purge reaches its native publication or exits",
+        Duration::from_secs(120),
+        Duration::from_millis(5),
+        || match fired.load(Ordering::SeqCst) {
+            true => Ok(false),
+            false => purge
+                .child()
+                .try_wait()
+                .unwrap()
+                .map(|_| true)
+                .ok_or("running"),
+        },
+    );
+    if exited {
+        let ended = purge.finish();
+        panic!(
+            "the purge ended before publishing its native delete: {} {}",
+            String::from_utf8_lossy(&ended.stdout),
+            String::from_utf8_lossy(&ended.stderr)
         );
-        if purge.child().try_wait().unwrap().is_some() {
-            let ended = purge.finish();
-            panic!(
-                "the purge ended before publishing its native delete: {} {}",
-                String::from_utf8_lossy(&ended.stdout),
-                String::from_utf8_lossy(&ended.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
     purge.child().kill().unwrap();
     assert!(!purge.finish().status.success());
@@ -2329,11 +2359,15 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
             .matches(&format!("writer_service event={event}"))
             .count()
     };
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while events("idle") < 5 {
-        assert!(Instant::now() < deadline, "the service did not tick");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    wait_until(
+        "the service ticks idle five times",
+        Duration::from_secs(120),
+        Duration::from_millis(250),
+        || {
+            let idle = events("idle");
+            (idle >= 5).then_some(()).ok_or(idle)
+        },
+    );
     let _ = Command::new("kill")
         .args(["-TERM", &service.id().to_string()])
         .status();
@@ -3146,15 +3180,7 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
                 super::write_service::secret(super::write_service::READ_KEY),
             );
         let mut process = hosts::CommitProcess::from_command(maintain, resume.clone());
-        let began = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                began.elapsed() < Duration::from_secs(90)
-                    && process.child().try_wait().unwrap().is_none(),
-                "boundary {boundary} was not reached"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        reached(&fired, &mut process, &format!("boundary {boundary}"));
         process.child().kill().unwrap();
         let output = process.finish();
         assert!(!output.status.success());
@@ -3254,15 +3280,7 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         let faulty = proxied(&config, &endpoint);
         let args = ["writer", "maintain"];
         let mut process = hosts::CommitProcess::spawn_command(&faulty, &args, resume.clone());
-        let began = Instant::now();
-        while !fired.load(Ordering::SeqCst) {
-            assert!(
-                began.elapsed() < Duration::from_secs(90)
-                    && process.child().try_wait().unwrap().is_none(),
-                "boundary {boundary} {nth} was not reached"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        reached(&fired, &mut process, &format!("boundary {boundary} {nth}"));
         process.child().kill().unwrap();
         assert!(!process.finish().status.success());
         resume.store(true, Ordering::SeqCst);

@@ -81,16 +81,16 @@ impl Fixture {
     }
 
     async fn completed(&self) {
-        let began = Instant::now();
-        while publication(&self.config)
-            .await
-            .1
-            .maintenance_completed_at
-            .is_none()
-        {
-            assert!(began.elapsed() < LIMIT, "{}", self.log());
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until_async(
+            "the maintenance run completes",
+            LIMIT,
+            Duration::from_millis(100),
+            async || {
+                let completed = publication(&self.config).await.1.maintenance_completed_at;
+                completed.map(drop).ok_or_else(|| self.log())
+            },
+        )
+        .await;
         let shape = fragments(&self.config).await;
         assert!(shape.iter().all(|(_, deleted)| !deleted), "{shape:?}");
     }
@@ -115,11 +115,18 @@ impl Fixture {
     }
 
     async fn logged(&self, line: &str, count: usize) {
-        let began = Instant::now();
-        while self.log().matches(line).count() < count {
-            assert!(began.elapsed() < LIMIT, "{line}: {}", self.log());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_async(
+            &format!("the service logs {line} {count} times"),
+            LIMIT,
+            Duration::from_millis(20),
+            async || {
+                let log = self.log();
+                (log.matches(line).count() >= count)
+                    .then_some(())
+                    .ok_or(log)
+            },
+        )
+        .await
     }
 }
 
@@ -150,11 +157,13 @@ pub(super) fn until(flag: &AtomicBool) {
 }
 
 pub(super) async fn reached(flag: &AtomicBool) {
-    let began = Instant::now();
-    while !flag.load(Ordering::SeqCst) {
-        assert!(began.elapsed() < LIMIT, "the writer did not get there");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    wait_until_async(
+        "the writer gets there",
+        LIMIT,
+        Duration::from_millis(5),
+        async || flag.load(Ordering::SeqCst).then_some(()).ok_or("not there"),
+    )
+    .await
 }
 
 type Before = dyn Fn(&Watch, &str) + Send + Sync;
@@ -314,11 +323,17 @@ async fn maintenance_lets_a_write_to_another_namespace_pass_after_one_step_on_st
     let staged = data_files(&data);
     let body = row("b1");
     let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "shop-b", &body), async {
-        let began = Instant::now();
-        while data_files(&data) == staged {
-            assert!(began.elapsed() < LIMIT, "the rows are not written");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until_async(
+            "the rows are written",
+            LIMIT,
+            Duration::from_millis(20),
+            async || {
+                (data_files(&data) != staged)
+                    .then_some(())
+                    .ok_or("no new data file")
+            },
+        )
+        .await;
         // Answered after the request before it is handed to the committer.
         let empty = writer.post(WRITE_KEY, "shop-b", &json!({})).await;
         assert_eq!(empty.0, 400);
@@ -476,11 +491,17 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
     }));
     let progress = async {
         let sent_beyond = async |count: usize| {
-            let began = Instant::now();
-            while sent.load(Ordering::SeqCst) < count {
-                assert!(began.elapsed() < 4 * LIMIT, "{}", fixture.log());
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            wait_until_async(
+                &format!("{count} writes are sent"),
+                4 * LIMIT,
+                Duration::from_millis(20),
+                async || {
+                    (sent.load(Ordering::SeqCst) >= count)
+                        .then_some(())
+                        .ok_or_else(|| fixture.log())
+                },
+            )
+            .await;
             publication(&fixture.config).await.1
         };
         let due = sent_beyond(WRITES).await;
@@ -489,16 +510,21 @@ async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
         // The window after which versions are purgeable, an hour before the day, and an hour.
         fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
         let late = sent.load(Ordering::SeqCst);
-        let began = Instant::now();
-        while publication(&fixture.config)
-            .await
-            .1
-            .maintenance_completed_at
-            == due.maintenance_completed_at
-        {
-            assert!(began.elapsed() < LIMIT, "{}", fixture.log());
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_until_async(
+            "a late maintenance run completes",
+            LIMIT,
+            Duration::from_millis(50),
+            async || {
+                let completed = publication(&fixture.config)
+                    .await
+                    .1
+                    .maintenance_completed_at;
+                (completed != due.maintenance_completed_at)
+                    .then_some(())
+                    .ok_or_else(|| fixture.log())
+            },
+        )
+        .await;
         let waited = sent.load(Ordering::SeqCst) - late;
         stop.store(true, Ordering::SeqCst);
         // The text of the rows deleted before it was late has left storage.
@@ -663,18 +689,17 @@ async fn maintenance_goes_on_after_another_process_had_the_lease_on_storage() {
         .logged("writer_service event=committer_busy", 1)
         .await;
     lease.release().await.unwrap();
-    let mut maintain = host_command(&fixture.config);
-    let began = Instant::now();
-    while !maintain
-        .args(["writer", "maintain"])
-        .output()
-        .unwrap()
-        .status
-        .success()
-    {
-        assert!(began.elapsed() < LIMIT);
-        maintain = host_command(&fixture.config);
-    }
+    wait_until("writer maintain succeeds", LIMIT, Duration::ZERO, || {
+        let output = host_command(&fixture.config)
+            .args(["writer", "maintain"])
+            .output()
+            .unwrap();
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(report(&output))
+        }
+    });
     fixture.logged("writer_service event=maintained", 1).await;
     fixture.completed().await;
     drop(writer);
@@ -1078,11 +1103,17 @@ async fn maintenance_lets_a_write_pass_after_each_part_of_the_cleanup_on_storage
     let (_guard, writer) = fixture.serve(&watch).await;
     post(&writer, &json!({"deletes": ["t0-0"]})).await;
     for part in 0..PARTS.len() {
-        let began = Instant::now();
-        while lists[part].load(Ordering::SeqCst) == 0 {
-            assert!(began.elapsed() < LIMIT, "{part}: {}", fixture.log());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_until_async(
+            &format!("listing {part} is held"),
+            LIMIT,
+            Duration::from_millis(5),
+            async || {
+                (lists[part].load(Ordering::SeqCst) > 0)
+                    .then_some(())
+                    .ok_or_else(|| fixture.log())
+            },
+        )
+        .await;
         let found = publication(&fixture.config).await.1;
         assert_eq!(found.maintenance_completed_at, completed);
         let data = objects(&fixture.config, "dataset.lance/data").len();
@@ -1260,14 +1291,20 @@ async fn maintenance_lets_a_write_pass_at_the_end_of_the_history_on_storage() {
 
 /// Whether the manifest is read again before the run completes.
 async fn read_again(held: &AtomicBool, fixture: &Fixture) -> bool {
-    let began = Instant::now();
-    while !held.load(Ordering::SeqCst) {
-        let manifest = publication(&fixture.config).await.1;
-        if manifest.maintenance_completed_at.is_some() {
-            return false;
-        }
-        assert!(began.elapsed() < LIMIT, "{}", fixture.log());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    true
+    wait_until_async(
+        "the manifest is read again or the run completes",
+        LIMIT,
+        Duration::from_millis(20),
+        async || {
+            if held.load(Ordering::SeqCst) {
+                return Ok(true);
+            }
+            let manifest = publication(&fixture.config).await.1;
+            match manifest.maintenance_completed_at {
+                Some(_) => Ok(false),
+                None => Err(fixture.log()),
+            }
+        },
+    )
+    .await
 }

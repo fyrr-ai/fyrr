@@ -94,6 +94,7 @@ mod synthetic;
 mod write_service;
 
 use common::embedding::{FixtureRoot, configure as configure_embedding};
+use common::{wait_until, wait_until_async};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
 use fyrr_core::{Contract, parse_contract, write_contract};
 use fyrr_reader::embedding::digest;

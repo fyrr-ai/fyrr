@@ -129,7 +129,8 @@
     "title": "cli (full build)",
     "kind": "rust",
     "owns": {
-      "full:fyrr:test:integration/cli::": {"tier": "quick", "seconds": 3.157}
+      "full:fyrr:test:integration/cli::": {"tier": "quick", "seconds": 3.157},
+      "full:fyrr:test:integration/common::": {"tier": "quick", "seconds": 0.05}
     }
   },
   "local-storage-idle-writer": {
@@ -616,7 +617,8 @@
     "kind": "rust",
     "batch": true,
     "owns": {
-      "reader:fyrr:test:integration/cli::": {"tier": "quick", "seconds": 0.065}
+      "reader:fyrr:test:integration/cli::": {"tier": "quick", "seconds": 0.065},
+      "reader:fyrr:test:integration/common::": {"tier": "quick", "seconds": 0.05}
     }
   },
   "privacy-reader": {

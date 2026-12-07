@@ -15,6 +15,39 @@ use std::{
 const JWKS_VALIDITY: Duration = Duration::from_secs(300);
 /// Ends a wait for what never comes; no step is to be this fast.
 const WATCHDOG: Duration = Duration::from_secs(120);
+
+/// Waits until no head read of the reader is under way.
+async fn idle_heads(active: &AtomicUsize) {
+    wait_until_async(
+        "no head read is under way",
+        WATCHDOG,
+        Duration::from_millis(5),
+        async || {
+            let reads = active.load(Ordering::SeqCst);
+            (reads == 0).then_some(()).ok_or(reads)
+        },
+    )
+    .await
+}
+
+/// Waits until a head read after the `before`th has ended and no other is under way.
+async fn head_check_after(before: usize, completed: &AtomicUsize, active: &AtomicUsize) {
+    wait_until_async(
+        "a head read ends with no other under way",
+        WATCHDOG,
+        Duration::from_millis(5),
+        async || {
+            let state = (
+                completed.load(Ordering::SeqCst),
+                active.load(Ordering::SeqCst),
+            );
+            (state.0 != before && state.1 == 0)
+                .then_some(())
+                .ok_or(state)
+        },
+    )
+    .await
+}
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 fn advance(time: Duration) {
@@ -156,32 +189,29 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     reader.stop().await;
     reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     async fn blocked(entered: &AtomicBool) {
-        let started = std::time::Instant::now();
-        while !entered.load(Ordering::SeqCst) {
-            assert!(
-                started.elapsed() < WATCHDOG,
-                "real storage boundary was not reached"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until_async(
+            "the real storage boundary is reached",
+            WATCHDOG,
+            Duration::from_millis(10),
+            async || {
+                entered
+                    .load(Ordering::SeqCst)
+                    .then_some(())
+                    .ok_or("not reached")
+            },
+        )
+        .await
     }
     let arm = |n| {
         let (heads, completed, active, entered, gate) =
             (&heads, &completed_heads, &active_heads, &entered, &gate);
         async move {
             assert_eq!(gate.load(Ordering::SeqCst), 0);
-            let started = std::time::Instant::now();
             // Drain a cancelled request's proxy worker before observing the next
             // idle interval check. Only one reader is live at each gated phase.
-            while active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < WATCHDOG);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            idle_heads(active).await;
             let before = completed.load(Ordering::SeqCst);
-            while completed.load(Ordering::SeqCst) == before || active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < WATCHDOG);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            head_check_after(before, completed, active).await;
             // The completed background check leaves a clean ten-second window;
             // the two-second gate now belongs to the request's chosen head read.
             heads.store(0, Ordering::SeqCst);
@@ -557,21 +587,12 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // within their deadline and do no authorization or tool work.
     let mut auth_reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     // A read that the reader before this one was stopped in ends without an answer.
-    let started = std::time::Instant::now();
-    while active_heads.load(Ordering::SeqCst) != 0 {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    idle_heads(&active_heads).await;
     let checked = completed_heads.load(Ordering::SeqCst);
     advance(JWKS_VALIDITY);
     // The version check that the advance makes due reads the head; let it end
     // before the reads below are counted.
-    while completed_heads.load(Ordering::SeqCst) == checked
-        || active_heads.load(Ordering::SeqCst) != 0
-    {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    head_check_after(checked, &completed_heads, &active_heads).await;
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
     let before = issuer.requests.load(Ordering::SeqCst);
     let client = auth_reader.client.clone();
@@ -581,11 +602,16 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         client.post(url).bearer_auth(access).header("Accept", "application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query","deadline_ms":10000}}})).send().await.unwrap()
     });
-    let started = std::time::Instant::now();
-    while issuer.requests.load(Ordering::SeqCst) == before {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until_async(
+        "the reader asks the issuer for its keys",
+        WATCHDOG,
+        Duration::from_millis(10),
+        async || {
+            let requests = issuer.requests.load(Ordering::SeqCst);
+            (requests != before).then_some(()).ok_or(requests)
+        },
+    )
+    .await;
     let s3_before = heads.load(Ordering::SeqCst);
     let started = std::time::Instant::now();
     let short = auth_reader
@@ -623,13 +649,13 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         "active request must drain"
     );
     assert_eq!(draining.await.unwrap()["isError"], false);
-    for _ in 0..300 {
-        if reader.child.try_wait().unwrap().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(reader.child.try_wait().unwrap().is_some());
+    wait_until_async(
+        "the drained reader exits",
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        async || reader.child.try_wait().unwrap().ok_or("running"),
+    )
+    .await;
     for stderr in [head_stderr, initial_stderr, reader.stderr.clone()] {
         let log = std::fs::read_to_string(stderr).unwrap();
         for private in [

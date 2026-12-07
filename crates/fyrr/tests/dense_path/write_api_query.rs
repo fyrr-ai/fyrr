@@ -30,22 +30,27 @@ async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::ht
         )
     })
     .await;
-    for _ in 0..600 {
-        let ready: Value = reader
-            .client
-            .get(format!("{}/readyz", reader.base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if ready["warm_ready"] == true {
-            return reader;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the reader never warmed: {}", reader.stderr_text());
+    wait_until_async(
+        "the reader is warm",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || {
+            let ready: Value = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (ready["warm_ready"] == true)
+                .then_some(())
+                .ok_or_else(|| (ready, reader.stderr_text()))
+        },
+    )
+    .await;
+    reader
 }
 
 /// The document keys and the telemetry of the answer to `vector`.

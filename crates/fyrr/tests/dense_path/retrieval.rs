@@ -109,21 +109,21 @@ async fn retrieval_publication_rabitq_authorized_routing_on_storage() {
                             .unwrap()
                             .success()
                     );
-                    let started = std::time::Instant::now();
-                    loop {
-                        let result = client
-                            .call("search", json!({"query":"routing-only query", "limit":10}));
-                        assert_eq!(result["isError"], false, "{result}");
-                        if result["structuredContent"]["metadata"]["publication_id"] == publication
-                        {
-                            break;
-                        }
-                        assert!(
-                            started.elapsed() < std::time::Duration::from_secs(60),
-                            "live generation did not switch"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                    }
+                    wait_until(
+                        "the live generation switches",
+                        std::time::Duration::from_secs(60),
+                        std::time::Duration::from_millis(25),
+                        || {
+                            let result = client
+                                .call("search", json!({"query":"routing-only query", "limit":10}));
+                            assert_eq!(result["isError"], false, "{result}");
+                            let serving =
+                                &result["structuredContent"]["metadata"]["publication_id"];
+                            (*serving == publication)
+                                .then_some(())
+                                .ok_or(serving.clone())
+                        },
+                    );
                 }
             }
             let cohort_config = root.join(format!("{cohort}.toml"));

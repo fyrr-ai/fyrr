@@ -64,21 +64,22 @@ impl Seen {
     /// Waits until only the version check still reads, for two quiet
     /// windows in a row: background warming has ended.
     fn settle(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        let mut quiet = 0;
-        while quiet < 2 {
-            let mark = self.len();
-            std::thread::sleep(Duration::from_secs(3));
-            quiet = if self.since(mark).1.is_empty() {
-                quiet + 1
-            } else {
-                0
-            };
-            assert!(
-                std::time::Instant::now() < deadline,
-                "storage reads never settled"
-            );
-        }
+        let (mut quiet, mut mark) = (0, None);
+        wait_until(
+            "storage reads settle",
+            Duration::from_secs(120),
+            Duration::from_secs(3),
+            || {
+                let others = mark.map(|mark| self.since(mark).1);
+                quiet = if others.as_ref().is_some_and(Vec::is_empty) {
+                    quiet + 1
+                } else {
+                    0
+                };
+                mark = Some(self.len());
+                if quiet == 2 { Ok(()) } else { Err(others) }
+            },
+        )
     }
 }
 
@@ -256,11 +257,15 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
     success(&config, &["writer", "commit"]);
     let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(second, first);
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while served(&mut client).map(|(publication, _)| publication) != Ok(second.clone()) {
-        assert!(std::time::Instant::now() < deadline, "never switched");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    wait_until(
+        "the reader switches",
+        Duration::from_secs(60),
+        Duration::from_millis(250),
+        || match served(&mut client) {
+            Ok((publication, _)) if publication == second => Ok(()),
+            answer => Err(answer),
+        },
+    );
     // A switched generation serves at once and is warmed 30 s later.
     std::thread::sleep(Duration::from_secs(WARM_DELAY_SECS + 2));
     seen.settle();
@@ -434,22 +439,25 @@ async fn a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests(
 /// holds are older than two version checks, and a loaded host can delay its
 /// checks that long: that answer is asked for again, at most 1,200 times.
 async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
-    const RETRIES: usize = 1200;
-    let mut answer = (0, String::new());
-    for _ in 0..=RETRIES {
-        let response = send().send().await.unwrap();
-        let status = response.status().as_u16();
-        let body = response.text().await.unwrap();
-        let refused = status == 503
-            && serde_json::from_str::<Value>(&body).ok()
-                == Some(json!({"error": "storage_unavailable"}));
-        answer = (status, body);
-        if !refused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    answer
+    wait_until_async(
+        "an answer other than storage_unavailable",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let response = send().send().await.unwrap();
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap();
+            let refused = status == 503
+                && serde_json::from_str::<Value>(&body).ok()
+                    == Some(json!({"error": "storage_unavailable"}));
+            if refused {
+                Err(body)
+            } else {
+                Ok((status, body))
+            }
+        },
+    )
+    .await
 }
 
 /// `reader serve` over HTTP before its namespace has a content publication
@@ -501,22 +509,20 @@ async fn a_reader_started_before_the_first_commit_waits_for_it() {
     // The commit binds the declared key to the namespace, so it reads the key.
     with_budget_key(&config, &["writer", "commit"], &key);
     with_budget_key(&config, &["writer", "keys"], &key);
-    let ready = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
-        if readyz(&reader)
-            .await
-            .is_ok_and(|response| response.status() == 200)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < ready,
-            "{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+            let status = readyz(&reader).await.map(|response| response.status());
+            match status {
+                Ok(status) if status == 200 => Ok(()),
+                _ => Err((status, reader.stderr_text())),
+            }
+        },
+    )
+    .await;
     let (status, body) = reader
         .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
         .await;
@@ -561,15 +567,16 @@ async fn sighup_makes_a_waiting_reader_look_at_once() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(status(&mut reader).await, 503);
     reader.signal("HUP");
-    let ready = std::time::Instant::now() + Duration::from_secs(60);
-    while status(&mut reader).await != 200 {
-        assert!(
-            std::time::Instant::now() < ready,
-            "{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match status(&mut reader).await {
+            200 => Ok(()),
+            code => Err((code, reader.stderr_text())),
+        },
+    )
+    .await;
     reader.stop().await;
 }
 
@@ -627,21 +634,23 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
             .collect()
     };
     // Warming and the first reads end before probes are counted.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "storage reads never settled"
-        );
-        let mark = seen.len();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        quiet = if others(mark).is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
-    }
+    let (mut quiet, mut mark) = (0, None);
+    wait_until_async(
+        "storage reads settle",
+        Duration::from_secs(120),
+        Duration::from_secs(3),
+        async || {
+            let read = mark.map(others);
+            quiet = if read.as_ref().is_some_and(Vec::is_empty) {
+                quiet + 1
+            } else {
+                0
+            };
+            mark = Some(seen.len());
+            if quiet == 2 { Ok(()) } else { Err(read) }
+        },
+    )
+    .await;
     // Probes read nothing: the head reads are the version checks', one per interval.
     let (mark, started) = (seen.len(), std::time::Instant::now());
     for _ in 0..50 {
@@ -665,15 +674,16 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
         &["writer", "commit"],
         &format!("fyrr_key_{:064}", 6),
     );
-    let started = std::time::Instant::now();
-    while ready().await == 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "still ready {:?} after the check failed",
-            started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "not ready after the check failed",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        async || match ready().await {
+            status if status != 200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
     let strong = reader
         .client
         .post(format!(
@@ -688,35 +698,40 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
     assert_eq!(strong.status().as_u16(), 503);
     assert_eq!(ready().await, 503, "ready after a refused strong read");
     manifests.store(false, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await != 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "not ready again after the manifest became readable"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready again after the manifest became readable",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match ready().await {
+            200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
 
     outage.store(true, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await == 200 {
-        // Two intervals of validity, and the check that finds it gone.
-        assert!(
-            started.elapsed() < 4 * INTERVAL + Duration::from_secs(10),
-            "still ready {:?} into the outage",
-            started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // Two intervals of validity, and the check that finds it gone.
+    wait_until_async(
+        "not ready in the outage",
+        4 * INTERVAL + Duration::from_secs(10),
+        Duration::from_millis(100),
+        async || match ready().await {
+            status if status != 200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
     outage.store(false, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await != 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "not ready again after storage came back"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready again after storage came back",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match ready().await {
+            200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
 }
 
 /// A published one-document namespace with one API key, and its HTTP reader,
@@ -800,14 +815,16 @@ async fn readiness_follows_an_identity_only_change() {
             .filter(|seen| seen.starts_with("GET ") && seen.ends_with(&after.identity.object))
             .count()
     };
-    let started = std::time::Instant::now();
-    while readyz(&reader).await != 200 || identity_reads() == 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "not ready after an identity-only change"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready after an identity-only change",
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        async || {
+            let state = (readyz(&reader).await, identity_reads());
+            (state.0 == 200 && state.1 > 0).then_some(()).ok_or(state)
+        },
+    )
+    .await;
     // Later checks and probes keep it without a read, and so does a request.
     for _ in 0..5 {
         tokio::time::sleep(INTERVAL).await;
@@ -870,14 +887,18 @@ async fn a_request_during_the_checks_identity_read_reads_it_not_again() {
         &format!("fyrr_key_{:064}", 6),
     );
     let after = super::hosts::publication(&config).await.0;
-    let started = std::time::Instant::now();
-    while !entered.load(Ordering::SeqCst) {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "no check read the new identity"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "a check reads the new identity",
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        async || {
+            entered
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or("not read")
+        },
+    )
+    .await;
     // The check's read waits at the boundary; a request arrives.
     let request = tokio::spawn({
         let (client, base) = (reader.client.clone(), reader.base.clone());
@@ -969,11 +990,16 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
             .count()
     };
     // A loaded host can hold the version checks back: wait for the second read.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while keys_read() < 2 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    let keys = keys_read();
+    let keys = wait_until_async(
+        "the keys are read twice",
+        Duration::from_secs(120),
+        Duration::from_millis(250),
+        async || {
+            let keys = keys_read();
+            if keys >= 2 { Ok(keys) } else { Err(keys) }
+        },
+    )
+    .await;
     let allowed =
         usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap() + 2;
     assert!(
@@ -1031,21 +1057,23 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let (mark, started) = (seen.len(), std::time::Instant::now());
     let (status, body) = post("dense-fixture-two".to_owned()).await;
     assert_eq!(status, 200, "{body}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 {
-        let before = seen.len();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        quiet = if phase(before).1.is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
-        assert!(
-            std::time::Instant::now() < deadline,
-            "storage reads never settled"
-        );
-    }
+    let (mut quiet, mut before) = (0, None);
+    wait_until_async(
+        "storage reads settle",
+        Duration::from_secs(120),
+        Duration::from_secs(3),
+        async || {
+            let others = before.map(|before| phase(before).1);
+            quiet = if others.as_ref().is_some_and(Vec::is_empty) {
+                quiet + 1
+            } else {
+                0
+            };
+            before = Some(seen.len());
+            if quiet == 2 { Ok(()) } else { Err(others) }
+        },
+    )
+    .await;
     let (heads, others) = phase(mark);
     let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
     within(
@@ -1206,15 +1234,20 @@ impl Prewarmed {
     }
     /// Waits until the reader's log has `event`.
     async fn logged(&self, event: &str, seconds: u64) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-        while !self.reader.stderr_text().contains(event) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no {event}:\n{}",
-                self.reader.stderr_text()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until_async(
+            &format!("the reader logs {event}"),
+            Duration::from_secs(seconds),
+            Duration::from_millis(100),
+            async || {
+                let log = self.reader.stderr_text();
+                if log.contains(event) {
+                    Ok(())
+                } else {
+                    Err(log)
+                }
+            },
+        )
+        .await
     }
     async fn end(mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1807,35 +1840,36 @@ fn watch_idle(
     // service is idle once, after its first seconds, two seconds in a row
     // write nothing.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 || started.elapsed() < Duration::from_secs(5) {
-        let mark = seen.len();
-        std::thread::sleep(Duration::from_secs(1));
-        let writes = seen
-            .all(mark)
-            .iter()
-            .filter(|request| writes_storage(request))
-            .count();
-        quiet = if writes == 0 && seen.len() > mark {
-            quiet + 1
-        } else {
-            0
-        };
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the writer service exited"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the service never settled: {:?}\n{}",
-            seen.all(mark)
-                .into_iter()
-                .filter(|request| writes_storage(request))
-                .collect::<Vec<_>>(),
-            std::fs::read_to_string(log).unwrap_or_default()
-        );
-    }
+    let (mut quiet, mut mark) = (0, None);
+    wait_until(
+        "the service settles",
+        Duration::from_secs(120),
+        Duration::from_secs(1),
+        || {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the writer service exited"
+            );
+            let writes = mark.map(|mark| {
+                let writes: Vec<_> = seen
+                    .all(mark)
+                    .into_iter()
+                    .filter(|request| writes_storage(request))
+                    .collect();
+                (writes, seen.len() > mark)
+            });
+            quiet = match &writes {
+                Some((writes, read)) if writes.is_empty() && *read => quiet + 1,
+                _ => 0,
+            };
+            mark = Some(seen.len());
+            if quiet >= 2 && started.elapsed() >= Duration::from_secs(5) {
+                Ok(())
+            } else {
+                Err((writes, std::fs::read_to_string(log).unwrap_or_default()))
+            }
+        },
+    );
     let events = |event: &str| {
         std::fs::read_to_string(log)
             .unwrap()
@@ -1851,33 +1885,34 @@ fn watch_idle(
     // The window lasts `TICKS` seconds. A loaded host ticks late, so it ends
     // only after the service logged `TICKS` idle ticks.
     std::thread::sleep(Duration::from_secs(u64::try_from(TICKS).unwrap()));
-    loop {
-        // Requests first: a tick logged after them only adds to the budget.
-        let requests = seen.all(mark);
-        let window = settled.elapsed();
-        let (idle, published) = (
-            events("idle") - idle_before,
-            events("published") - published_before,
-        );
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the writer service exited"
-        );
-        if idle >= TICKS || published > 0 {
+    wait_until(
+        &format!("the committer ticks idle {TICKS} times or publishes"),
+        Duration::from_secs(120).saturating_sub(settled.elapsed()),
+        Duration::from_millis(100),
+        || {
+            // Requests first: a tick logged after them only adds to the budget.
+            let requests = seen.all(mark);
+            let window = settled.elapsed();
+            let (idle, published) = (
+                events("idle") - idle_before,
+                events("published") - published_before,
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the writer service exited"
+            );
+            if idle < TICKS && published == 0 {
+                return Err(idle);
+            }
             // The budget follows the window's length, not the logged ticks:
             // the 1 s coalescing timer starts a tick per second of it, one
             // more may be under way at its start, and the service's watch of
             // the head reads it every second whatever the committer does. A
             // committer that ticks faster than its timer exceeds it.
             let seconds = usize::try_from(window.as_secs()).unwrap();
-            return (settled, mark, requests, seconds + 1, published);
-        }
-        assert!(
-            window < Duration::from_secs(120),
-            "only {idle} idle ticks: the committer did not tick"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            Ok((settled, mark, requests, seconds + 1, published))
+        },
+    )
 }
 
 /// The budget of an idle window of `ticks`: no write, the ticks' reads, `held`
@@ -2052,14 +2087,19 @@ async fn a_writer_service_without_sources_or_committer_reads_nothing() {
             .unwrap(),
         stop.clone(),
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while !std::fs::read_to_string(&log)
-        .unwrap()
-        .contains("writer_service event=started")
-    {
-        assert!(std::time::Instant::now() < deadline, "not started");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service starts",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.contains("writer_service event=started") {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    );
     let mark = seen.len();
     std::thread::sleep(Duration::from_secs(u64::try_from(TICKS).unwrap()));
     let requests = seen.since(mark);
@@ -2145,16 +2185,20 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
         .count();
     let body = json!({"upserts": [{"id": "b", "text": "red hat"}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while std::fs::read_to_string(&log)
-        .unwrap()
-        .matches("writer_service event=published")
-        .count()
-        == before
-    {
-        assert!(std::time::Instant::now() < deadline, "never published");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service publishes",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            let published = text.matches("writer_service event=published").count();
+            if published == before {
+                Err(text)
+            } else {
+                Ok(())
+            }
+        },
+    );
     let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
     assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2470,16 +2514,19 @@ async fn sweep_stays_within_its_budget(idle: usize) {
         assert_eq!(writer.post(WRITE_KEY, name, &body).await.0, 200);
     }
     let log = root.join("service.stderr");
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while std::fs::read_to_string(&log)
-        .unwrap()
-        .matches("event=maintained")
-        .count()
-        < 2
-    {
-        assert!(std::time::Instant::now() < deadline, "not maintained");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service maintains both namespaces",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.matches("event=maintained").count() >= 2 {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    );
     drop(writer);
     // The look at a namespace reads nothing else of it. `put`: a local object has a tag.
     let mut of = fyrr_core::config::load(&config).unwrap().config;
@@ -2619,14 +2666,20 @@ async fn served_until(
     what: &str,
     done: impl Fn(&ContentManifest) -> bool,
 ) -> ContentManifest {
-    loop {
-        let (_, manifest) = super::hosts::publication(config).await;
-        if done(&manifest) {
-            return manifest;
-        }
-        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_until_async(
+        what,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        Duration::from_millis(250),
+        async || {
+            let (_, manifest) = super::hosts::publication(config).await;
+            if done(&manifest) {
+                Ok(manifest)
+            } else {
+                Err(manifest.sequence)
+            }
+        },
+    )
+    .await
 }
 
 /// A service that only serves keeps its namespace bounded: it maintains a
@@ -3964,11 +4017,12 @@ async fn a_reader_stopped_past_its_check_answers_from_the_new_publication() {
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     seen.settle();
     let mark = seen.len();
-    let until = Instant::now() + Duration::from_secs(8);
-    while seen.since(mark).0 == 0 {
-        assert!(Instant::now() < until, "no periodic check");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        "a periodic check reads the head",
+        Duration::from_secs(8),
+        Duration::from_millis(5),
+        || (seen.since(mark).0 > 0).then_some(()).ok_or("no head read"),
+    );
     let checked = Instant::now();
     std::thread::sleep(Duration::from_millis(200));
     client.signal("STOP");
@@ -4070,11 +4124,12 @@ async fn a_reader_stopped_a_second_past_its_check_answers_from_the_new_publicati
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     seen.settle();
     let mark = seen.len();
-    let until = Instant::now() + Duration::from_secs(8);
-    while seen.since(mark).0 == 0 {
-        assert!(Instant::now() < until, "no periodic check");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        "a periodic check reads the head",
+        Duration::from_secs(8),
+        Duration::from_millis(5),
+        || (seen.since(mark).0 > 0).then_some(()).ok_or("no head read"),
+    );
     let checked = Instant::now();
     // The reader runs and is idle: it reads the head again only at its next check.
     success(&config, &["writer", "commit"]);
@@ -4167,23 +4222,24 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     assert_eq!(ask("cached").await.unwrap().status(), 200);
     // Warming reads the head in the background: the reads counted are the
     // requests' ones, once the reader is warm.
-    let warm = std::time::Instant::now();
-    loop {
-        let ready: Value = reader
-            .client
-            .get(format!("{}/readyz", reader.base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if ready["warm_ready"] == true {
-            break;
-        }
-        assert!(warm.elapsed() < Duration::from_secs(120), "never warm");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is warm",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let ready: Value = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (ready["warm_ready"] == true).then_some(()).ok_or(ready)
+        },
+    )
+    .await;
     armed.store(true, Ordering::SeqCst);
     let mut calls = vec![tokio::spawn(ask(kinds[0]))];
     entered.recv_timeout(Duration::from_secs(60)).unwrap();

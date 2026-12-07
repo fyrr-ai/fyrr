@@ -12,11 +12,19 @@ use std::time::{Duration, Instant};
 /// Waits until no other data files than `before` are left: those of a refused
 /// request are removed beside its answer.
 async fn removed(config: &Path, before: &std::collections::BTreeSet<String>) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !objects(config, "dataset.lance/data").is_subset(before) {
-        assert!(Instant::now() < deadline, "the rows are not removed");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the rows are removed",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            let left: Vec<_> = objects(config, "dataset.lance/data")
+                .difference(before)
+                .cloned()
+                .collect();
+            if left.is_empty() { Ok(()) } else { Err(left) }
+        },
+    )
+    .await
 }
 
 /// Another process on the storage of the one that listens on `address`.
@@ -2404,11 +2412,21 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Waits up to `timeout` until the writer process, sent `TERM`, has exited.
+async fn exits(writer: &mut Writer, timeout: Duration) {
+    wait_until_async(
+        "the writer exits",
+        timeout,
+        Duration::from_millis(50),
+        async || writer.child.try_wait().unwrap().ok_or("running"),
+    )
+    .await;
+}
+
 /// Waits until the provider holds `count` embedding calls.
 /// Waits until the provider, which holds its calls, was asked for `text`:
 /// another call, such as a check of the model, does not count.
 async fn held(root: &FixtureRoot, text: &str) {
-    let deadline = Instant::now() + Duration::from_secs(30);
     let asked = || {
         root.embedding
             .state
@@ -2422,10 +2440,16 @@ async fn held(root: &FixtureRoot, text: &str) {
                     .is_some_and(|inputs| inputs.iter().any(|input| input == text))
             })
     };
-    while root.embedding.held() == 0 || !asked() {
-        assert!(Instant::now() < deadline, "no embedding of {text} is held");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        &format!("an embedding of {text} is held"),
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            let held = root.embedding.held();
+            (held > 0 && asked()).then_some(()).ok_or(held)
+        },
+    )
+    .await
 }
 
 /// A write that brings its vectors is prepared and published while a larger
@@ -2774,7 +2798,6 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     let waiting = tokio::spawn(send("stopped"));
     staged(&config, data, 1).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let stopping = Instant::now();
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
@@ -2785,10 +2808,7 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
         answer.json::<Value>().await.unwrap(),
         json!({"error": "unavailable"})
     );
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(stopping.elapsed() < Duration::from_secs(30), "it stops");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    exits(&mut writer, Duration::from_secs(30)).await;
     lease.release().await.unwrap();
     drop(writer);
     assert_eq!(objects(&config, "dataset.lance/data").len(), data);
@@ -2882,18 +2902,12 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
     // The first tick of the directory timer starts a pull, which waits for Keycloak.
     let mut writer = Writer::start_with(&config, &root, address, &token).await;
     keycloak.arrived(1);
-    let stopping = Instant::now();
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
         .unwrap();
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(
-            stopping.elapsed() < Duration::from_secs(14),
-            "it stops only at the read's own timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // It stops at the read's own timeout.
+    exits(&mut writer, Duration::from_secs(14)).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config)
         .await
@@ -2951,11 +2965,7 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
         .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     gate.release();
-    let stopping = Instant::now();
-    while writer.child.try_wait().unwrap().is_none() {
-        assert!(stopping.elapsed() < Duration::from_secs(60), "it stops");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    exits(&mut writer, Duration::from_secs(60)).await;
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(
         log.contains("writer_service event=directory_pull_failed code=storage_unavailable"),
@@ -3222,14 +3232,22 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
             .status()
             .unwrap();
         let mut held = true;
-        while writer.child.try_wait().unwrap().is_none() {
-            assert!(stopping.elapsed() < Duration::from_secs(20), "it stops");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if answered && held && stopping.elapsed() > Duration::from_secs(1) {
-                gate.release();
-                held = false;
-            }
-        }
+        wait_until_async(
+            "the writer exits",
+            Duration::from_secs(20),
+            Duration::from_millis(50),
+            async || {
+                if let Some(exit) = writer.child.try_wait().unwrap() {
+                    return Ok(exit);
+                }
+                if answered && held && stopping.elapsed() > Duration::from_secs(1) {
+                    gate.release();
+                    held = false;
+                }
+                Err("running")
+            },
+        )
+        .await;
         // A writer that stops waits for the removal, but not for long.
         assert_eq!(held, !answered);
         gate.release();
@@ -3866,13 +3884,20 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
         }
         let sequence = super::hosts::publication(&config).await.1.sequence;
         assert_eq!(sequence, 3 + u64::from(takeover), "{case}");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while lost != Some(false) && !objects(&config, "dataset.lance/data").is_disjoint(&rows) {
-            assert!(
-                Instant::now() < deadline,
-                "{case}: the rows are not removed"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        if lost != Some(false) {
+            wait_until_async(
+                &format!("{case}: the rows are removed"),
+                Duration::from_secs(30),
+                Duration::from_millis(20),
+                async || {
+                    let left: Vec<_> = objects(&config, "dataset.lance/data")
+                        .intersection(&rows)
+                        .cloned()
+                        .collect();
+                    if left.is_empty() { Ok(()) } else { Err(left) }
+                },
+            )
+            .await;
         }
         drop(writer);
         let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();

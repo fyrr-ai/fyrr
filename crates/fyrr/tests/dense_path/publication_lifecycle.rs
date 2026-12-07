@@ -416,17 +416,22 @@ async fn serve_isolates_failed_providers_while_publishing_on_storage() {
     command.args(["writer", "serve", "--jobs", "5"]);
     let mut process =
         super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !root.join("hanger/entered").exists()
-        || !super::incremental_source::roots(&super::incremental_source::rows(&commit).await)
-            .contains(&"healthy".to_owned())
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a failed provider blocked healthy publication"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the hanging provider is entered and the healthy one published",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let entered = root.join("hanger/entered").exists();
+            let roots =
+                super::incremental_source::roots(&super::incremental_source::rows(&commit).await);
+            if entered && roots.contains(&"healthy".to_owned()) {
+                Ok(())
+            } else {
+                Err((entered, roots))
+            }
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -443,7 +448,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let (worker, commit, root) = fixture();
     let text = std::fs::read_to_string(&worker).unwrap();
     std::fs::write(
@@ -497,15 +502,22 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
     .unwrap();
     let mut process =
         super::hosts::CommitProcess::spawn_command(&service, &["writer", "serve"], resume.clone());
-    let started = Instant::now();
-    while !fired.load(Ordering::SeqCst) {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "first group never reached publication"
-        );
-        assert!(process.child().try_wait().unwrap().is_none());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the first group reaches publication",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            if fired.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            process
+                .child()
+                .try_wait()
+                .unwrap()
+                .map_or(Err("running"), |exit| panic!("the service exited: {exit}"))
+        },
+    )
+    .await;
     // The source keeps appending envelopes from its own host while publication is blocked.
     struct Refiller {
         stop: Arc<AtomicBool>,
@@ -543,14 +555,16 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
             }
         })),
     };
-    let started = Instant::now();
-    while count.load(Ordering::SeqCst) < 2 {
-        assert!(
-            started.elapsed() < Duration::from_secs(45),
-            "backlog was not refilled"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the backlog is refilled twice",
+        Duration::from_secs(45),
+        Duration::from_millis(20),
+        async || {
+            let refills = count.load(Ordering::SeqCst);
+            (refills >= 2).then_some(()).ok_or(refills)
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -561,17 +575,13 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         "current group was abandoned"
     );
     resume.store(true, Ordering::SeqCst);
-    let released = Instant::now();
-    loop {
-        if process.child().try_wait().unwrap().is_some() {
-            break;
-        }
-        assert!(
-            released.elapsed() < Duration::from_secs(20),
-            "shutdown drained the continuously refilled backlog"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "shutdown ends without draining the continuously refilled backlog",
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        async || process.child().try_wait().unwrap().ok_or("running"),
+    )
+    .await;
     assert!(process.finish().status.success());
     let head = publication(&commit).await.0;
     assert_eq!(
@@ -638,25 +648,28 @@ async fn serve_runs_a_source_again_when_a_rejection_is_published_on_storage() {
     let mut process =
         super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
     // A replacement read ends with a complete-read envelope of a later generation.
-    let mut observed = false;
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        observed = envelopes(&worker).await.iter().any(|(_, e)| {
-            e.source_id == "incremental"
-                && e.kind == fyrr_core::connector::SyncKind::Permissions
-                && e.rejection_generation > 0
-                && fyrr_writer::apply::complete_read(e)
-        });
-        if observed {
-            break;
-        }
-    }
+    wait_until_async(
+        "the rejection makes the source read again",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(500),
+        async || {
+            let observed = envelopes(&worker).await.iter().any(|(_, e)| {
+                e.source_id == "incremental"
+                    && e.kind == fyrr_core::connector::SyncKind::Permissions
+                    && e.rejection_generation > 0
+                    && fyrr_writer::apply::complete_read(e)
+            });
+            observed
+                .then_some(())
+                .ok_or("no complete read of a later generation")
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
         .unwrap();
     let result = process.finish();
-    assert!(observed, "the rejection did not make the source read again");
     assert!(result.status.success(), "{}", report(&result));
 }
 
@@ -693,23 +706,26 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
     let mut process =
         super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
     let client = reqwest::Client::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut body = String::new();
-    while !body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no published round\n{body}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // The request and its body share the time left before the deadline.
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let request = client
-            .get(format!("http://{metrics}/metrics"))
-            .timeout(left);
-        if let Ok(response) = request.send().await {
-            body = response.text().await.unwrap_or_default();
-        }
-    }
+    let body = wait_until_async(
+        "the metrics show a published round",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let request = client
+                .get(format!("http://{metrics}/metrics"))
+                .timeout(std::time::Duration::from_secs(5));
+            let body = match request.send().await {
+                Ok(response) => response.text().await.unwrap_or_default(),
+                Err(error) => return Err(error.to_string()),
+            };
+            if body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ") {
+                Ok(body)
+            } else {
+                Err(body)
+            }
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
