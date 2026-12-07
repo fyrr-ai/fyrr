@@ -19,9 +19,11 @@ async fn sub_envelope_cursor_recovery(applied_without_response: bool) {
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config)
-            .unwrap()
-            .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            "[reader]",
+            "# fyrr-test-group-rows = 2\n[reader]",
+            1,
+        );
         std::fs::write(config, text).unwrap();
     }
     let text = "A".repeat(16384) + &"B".repeat(1000);
@@ -52,7 +54,7 @@ async fn sub_envelope_cursor_recovery(applied_without_response: bool) {
         &proxied,
         std::fs::read_to_string(&worker)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let output = super::hosts::worker_command(&proxied)
@@ -217,9 +219,11 @@ async fn incremental_permission_read_over_the_roots_of_an_envelope_publishes_who
 
     // Two roots to an envelope, two rows to a group.
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config)
-            .unwrap()
-            .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            "[reader]",
+            "# fyrr-test-group-rows = 2\n[reader]",
+            1,
+        );
         std::fs::write(config, text).unwrap();
     }
     // Five roots of a marker row each are three envelopes.
@@ -311,7 +315,7 @@ async fn crash_after_the_first_version(commit: &Path) {
         &proxied,
         std::fs::read_to_string(commit)
             .unwrap()
-            .replace(&endpoint, &proxy),
+            .replace_exactly(&endpoint, &proxy, 1),
     )
     .unwrap();
     let mut process = super::hosts::CommitProcess::spawn_command(
@@ -353,9 +357,10 @@ async fn incremental_permission_read_over_the_bytes_of_a_group_publishes_whole_o
     let granted = row_readers(&rows(&worker).await, "a");
     assert_eq!(granted.len(), 1);
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config).unwrap().replace(
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
             "[reader]",
             "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+            1,
         );
         std::fs::write(config, text).unwrap();
     }
@@ -454,9 +459,10 @@ async fn incremental_permission_read_whose_rewritten_rows_are_over_a_group_publi
     let (worker, commit, root) = published_large_rows(150_000).await;
     assert!(!row_readers(&rows(&worker).await, "a").is_empty());
     for config in [&worker, &commit] {
-        let config_text = std::fs::read_to_string(config).unwrap().replace(
+        let config_text = std::fs::read_to_string(config).unwrap().replace_exactly(
             "[reader]",
             "[writer]\ndocument_max_bytes='192KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+            1,
         );
         std::fs::write(config, config_text).unwrap();
     }
@@ -489,18 +495,20 @@ async fn incremental_a_replacement_of_a_root_over_a_group_publishes_in_steps_on_
 /// Lets `config` prepare documents of 400,000 characters, whose files are small
 /// (the text is one letter) and whose rows are over 256 KiB.
 fn large_documents(config: &Path) {
-    let text = std::fs::read_to_string(config).unwrap().replace(
+    let text = std::fs::read_to_string(config).unwrap().replace_exactly(
         "[reader]",
         "[writer]\ndocument_max_bytes='512KiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]",
+        1,
     );
     std::fs::write(config, text).unwrap();
 }
 
 /// Gives the committer of `config` a group of 256 KiB.
 fn small_group(config: &Path) {
-    let text = std::fs::read_to_string(config).unwrap().replace(
+    let text = std::fs::read_to_string(config).unwrap().replace_exactly(
         "[reader]",
         "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+        1,
     );
     std::fs::write(config, text).unwrap();
 }
@@ -620,9 +628,10 @@ async fn incremental_the_first_publication_writes_the_rows_of_a_permission_read_
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config)
             .unwrap()
-            .replace(
+            .replace_exactly(
                 "[reader]",
                 "[writer]\ndocument_max_bytes='192KiB'\n[writer.commit]\ngroup_max_bytes='256KiB'\n[reader]",
+                1,
             );
         std::fs::write(config, text).unwrap();
     }

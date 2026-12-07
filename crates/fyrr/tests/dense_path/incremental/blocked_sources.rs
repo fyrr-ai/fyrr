@@ -238,8 +238,7 @@ async fn incremental_status_names_a_lost_cursor_of_an_unlisted_source_on_storage
         "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
         root.join("input.json").display()
     );
-    assert!(text.contains(&block));
-    std::fs::write(&commit, text.replace(&block, "")).unwrap();
+    std::fs::write(&commit, text.replace_exactly(&block, "", 1)).unwrap();
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     store
@@ -495,8 +494,7 @@ async fn incremental_an_unreadable_removal_holds_its_source_beside_a_retired_one
         "[[sources]]\nid='incremental'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\nmembers='5m'\n[sources.scope]\nfixture='{}'\n",
         root.join("input.json").display()
     );
-    assert!(text.contains(&block));
-    std::fs::write(&commit, text.replace(&block, "")).unwrap();
+    std::fs::write(&commit, text.replace_exactly(&block, "", 1)).unwrap();
     input(
         &root,
         json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]],

@@ -153,7 +153,7 @@ async fn incremental_caught_revision_failure_fails_the_read_on_storage() {
                 &proxied,
                 std::fs::read_to_string(&worker)
                     .unwrap()
-                    .replace(&endpoint, &proxy),
+                    .replace_exactly(&endpoint, &proxy, 1),
             )
             .unwrap();
             let output = super::hosts::worker_command(&proxied)
@@ -221,7 +221,11 @@ async fn incremental_caught_refused_revision_request_fails_the_read_on_storage()
 async fn incremental_a_batch_of_sections_with_vectors_and_oversized_documents_on_storage() {
     let (worker, commit, root) = fixture();
     let text = std::fs::read_to_string(&worker).unwrap();
-    let text = text.replace("[reader]", "[writer]\ndocument_max_bytes='64KiB'\n[reader]");
+    let text = text.replace_exactly(
+        "[reader]",
+        "[writer]\ndocument_max_bytes='64KiB'\n[reader]",
+        1,
+    );
     std::fs::write(&worker, text).unwrap();
     let (kept, sections) = (24, 8);
     let mut docs: Vec<Value> = (0..kept)
@@ -458,10 +462,9 @@ async fn incremental_an_envelope_replaced_after_the_row_budget_is_seen_as_replac
         .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
         .unwrap();
     let text = std::fs::read_to_string(&worker).unwrap();
-    assert!(text.contains("id='incremental'\n"));
     std::fs::write(
         &worker,
-        text.replace("id='incremental'\n", "id='incremental'\nrow_error=100\n"),
+        text.replace_exactly("id='incremental'\n", "id='incremental'\nrow_error=100\n", 1),
     )
     .unwrap();
     input(
@@ -523,10 +526,9 @@ async fn incremental_an_envelope_replaced_then_gone_after_its_next_read_is_seen_
         .find(|(_, e)| e.kind == SyncKind::Content && e.source_id == "incremental")
         .unwrap();
     let text = std::fs::read_to_string(&worker).unwrap();
-    assert!(text.contains("id='incremental'\n"));
     std::fs::write(
         &worker,
-        text.replace("id='incremental'\n", "id='incremental'\nrow_error=100\n"),
+        text.replace_exactly("id='incremental'\n", "id='incremental'\nrow_error=100\n", 1),
     )
     .unwrap();
     input(
@@ -630,9 +632,10 @@ async fn incremental_waiting_envelopes_are_read_conditionally_on_real_s3() {
         std::fs::write(
             &config,
             match limit {
-                Some(limit) => text.replace(
+                Some(limit) => text.replace_exactly(
                     "id='incremental'\n",
                     &format!("id='incremental'\nrow_error={limit}\n"),
+                    1,
                 ),
                 None => text.clone(),
             },

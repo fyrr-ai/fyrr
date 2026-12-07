@@ -105,7 +105,7 @@ async fn incremental_one_commit_of_mixed_envelopes_is_served_as_each_says_on_sto
         add_source(config, "second");
         let text = std::fs::read_to_string(config).unwrap();
         let bound = "[writer]\ndocument_max_bytes='1KiB'\n[reader]";
-        std::fs::write(config, text.replace("[reader]", bound)).unwrap();
+        std::fs::write(config, text.replace_exactly("[reader]", bound, 1)).unwrap();
     }
     let (one, two) = ("fixture document 2", "fixture document 3");
     let reads = |readers: &[&str]| -> Vec<Value> {

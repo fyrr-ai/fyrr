@@ -190,8 +190,11 @@ async fn incremental_a_missing_cursor_blocks_its_source_on_storage() {
     assert_eq!(status["blocked_sources"], json!([]), "{status}");
     for config in [&worker, &commit] {
         let text = std::fs::read_to_string(config).unwrap();
-        assert!(text.contains("id='incremental'"));
-        std::fs::write(config, text.replace("id='incremental'", "id='fresh'")).unwrap();
+        std::fs::write(
+            config,
+            text.replace_exactly("id='incremental'", "id='fresh'", 1),
+        )
+        .unwrap();
     }
     worker_sync(
         &worker,
@@ -236,9 +239,11 @@ async fn incremental_a_new_cursor_follows_the_lease_generations_of_the_log_on_st
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let old = cursor_of(&worker, SyncKind::Permissions).await;
     let old_generation = old.lease.as_ref().unwrap().epoch;
-    let text = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
+    let text = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 1\n[reader]",
+        1,
+    );
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     let old_last = old.last.unwrap();

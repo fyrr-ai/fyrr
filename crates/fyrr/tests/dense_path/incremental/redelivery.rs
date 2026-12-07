@@ -114,13 +114,6 @@ impl Run {
         publish(&run.commit);
         run
     }
-    /// Documents of more than one chunk are taken.
-    fn long_documents(&self) {
-        for config in [&self.worker, &self.commit] {
-            let text = std::fs::read_to_string(config).unwrap();
-            std::fs::write(config, text.replace("'64B'", "'128KiB'")).unwrap();
-        }
-    }
     /// The embedding of a text without spaces, by chunk.
     fn embed(&self, text: &str) {
         for chunk in text.as_bytes().chunks(16_384) {
@@ -205,7 +198,11 @@ impl Run {
                 for config in [&mut self.worker, &mut self.commit] {
                     let text = std::fs::read_to_string(&*config).unwrap();
                     *config = config.with_file_name("copy.toml");
-                    std::fs::write(&*config, text.replace(&uri, &format!("{uri}-copy"))).unwrap();
+                    std::fs::write(
+                        &*config,
+                        text.replace_exactly(&uri, &format!("{uri}-copy"), 1),
+                    )
+                    .unwrap();
                 }
                 super::super::namespaces::copied(&from, &self.commit);
             }
@@ -626,7 +623,6 @@ async fn incremental_one_revision_with_two_row_counts_stops_no_commit_on_storage
         .collect();
     for published in [true, false] {
         let mut run = Run::start(published);
-        run.long_documents();
         for text in ["one", "first", "second", "short", &long] {
             run.embed(text);
         }
@@ -835,7 +831,6 @@ impl Deliveries {
 async fn incremental_scheduled_deliveries_of_two_sources_stop_no_commit_on_storage() {
     for (published, seed) in [(true, 5), (false, 1005)] {
         let run = Run::start(published);
-        run.long_documents();
         let mut schedule = Deliveries {
             run,
             dice: Dice(seed),

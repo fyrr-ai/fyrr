@@ -462,7 +462,7 @@ async fn incremental_a_returned_document_is_not_served_to_its_old_readers_on_sto
         let mut run = Run::new(true);
         let other = run.worker.with_file_name("other.toml");
         let text = std::fs::read_to_string(&run.worker).unwrap();
-        let text = text.replace("fixture@example.test", "other@example.test");
+        let text = text.replace_exactly("fixture@example.test", "other@example.test", 1);
         std::fs::write(&other, text).unwrap();
         let mut document = doc("c", "r1", "fixture document 2");
         document["readers"] = json!([]);
@@ -656,7 +656,7 @@ async fn incremental_a_listing_ends_the_rights_of_purged_documents_in_steps_on_s
     assert!(roots(&run.rows().await).is_empty(), "purged");
     let text = std::fs::read_to_string(&run.commit).unwrap();
     let bounds = "# fyrr-test-group-rows = 2\n[reader]";
-    std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
+    std::fs::write(&run.commit, text.replace_exactly("[reader]", bounds, 1)).unwrap();
     // Content and its rights are published while the listing is read.
     let (gate, hook) = RequestGate::new(|request, _, after| {
         !after && request.starts_with("PUT ") && request.contains("/envelopes/")
@@ -718,7 +718,7 @@ async fn incremental_a_listing_ends_the_rights_of_many_containers_on_storage() {
         ]);
         let text = std::fs::read_to_string(&run.commit).unwrap();
         let bounds = "[writer]\ndocument_max_bytes='64KiB'\n[writer.commit]\ngroup_max_bytes='1MiB'\n[reader]";
-        std::fs::write(&run.commit, text.replace("[reader]", bounds)).unwrap();
+        std::fs::write(&run.commit, text.replace_exactly("[reader]", bounds, 1)).unwrap();
         publish(&run.commit);
         run.listing(&[]);
         publish(&run.commit);

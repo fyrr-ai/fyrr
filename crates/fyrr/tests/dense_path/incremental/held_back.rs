@@ -292,9 +292,11 @@ async fn incremental_a_newer_read_rejected_for_its_age_never_goes_before_the_old
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     for config in [&worker, &commit] {
-        let text = std::fs::read_to_string(config)
-            .unwrap()
-            .replace("[reader]", "# fyrr-test-group-rows = 1\n[reader]");
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            "[reader]",
+            "# fyrr-test-group-rows = 1\n[reader]",
+            1,
+        );
         std::fs::write(config, text).unwrap();
     }
     for (epoch, id) in [(2, "a"), (3, "b")] {
@@ -386,9 +388,11 @@ async fn incremental_a_permissions_read_precedes_the_older_content_beside_a_repl
         .collect();
     assert!(!read.is_empty());
     // Groups of two rows: the content takes more than one.
-    let text = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("group-rows = 3", "group-rows = 2");
+    let text = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "group-rows = 3",
+        "group-rows = 2",
+        1,
+    );
     std::fs::write(&commit, text).unwrap();
     publish(&commit);
     let at = applied_by(&commit).await;
@@ -543,9 +547,11 @@ async fn pending_content_replacement(
 ) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
-    let text = std::fs::read_to_string(&commit)
-        .unwrap()
-        .replace("[reader]", "# fyrr-test-group-rows = 3\n[reader]");
+    let text = std::fs::read_to_string(&commit).unwrap().replace_exactly(
+        "[reader]",
+        "# fyrr-test-group-rows = 3\n[reader]",
+        1,
+    );
     std::fs::write(&commit, text).unwrap();
     let before = newest_content(&worker).await.sequence;
     let over = ["c", "d", "e", "f"]
@@ -606,9 +612,10 @@ async fn pending_content_replacement(
     // envelope beside the one before can hold: a part each. A batch holds as
     // many documents as an envelope holds rows.
     let rows = replaced.len() + 1;
-    let text = std::fs::read_to_string(&worker).unwrap().replace(
+    let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
         "[reader]",
         &format!("# fyrr-test-group-rows = {rows}\n[reader]"),
+        1,
     );
     std::fs::write(&worker, text).unwrap();
     let mut documents: Vec<_> = replaced
