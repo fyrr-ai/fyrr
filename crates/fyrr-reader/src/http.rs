@@ -516,8 +516,14 @@ impl ControlLimits {
         true
     }
 }
+/// The body of every error answer: `{"error": code}`.
+fn error_body(code: &str) -> axum::Json<fyrr_core::http_api::ErrorBody> {
+    axum::Json(fyrr_core::http_api::ErrorBody {
+        error: code.to_owned(),
+    })
+}
 fn error(status: StatusCode, code: ReaderError) -> Response {
-    retry_after((status, axum::Json(json!({"error":code.as_str()}))).into_response())
+    retry_after((status, error_body(code.as_str())).into_response())
 }
 /// Names a delay on every 429 (the rate window; a refresh names its own) and 503 (a short pause).
 fn retry_after(mut response: Response) -> Response {
@@ -1251,7 +1257,7 @@ async fn tool_json(request: Request) -> Response {
         | ErrorCode::IncompatibleIndex
         | ErrorCode::Busy => StatusCode::SERVICE_UNAVAILABLE,
     };
-    retry_after((status, axum::Json(json!({"error":code.as_str()}))).into_response())
+    retry_after((status, error_body(code.as_str())).into_response())
 }
 /// `POST /v1/namespaces/{namespace}/prewarm`: opens and warms the namespace in
 /// the background, for the caller the boundary has admitted. It takes no

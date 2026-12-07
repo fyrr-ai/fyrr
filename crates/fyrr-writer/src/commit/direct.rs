@@ -334,9 +334,9 @@ fn answer(begun: &mut Vec<Write>, outcome: &Outcome) {
     for write in begun.drain(..) {
         let id = &write.envelope.envelope_id;
         let answer = if outcome.rejected.contains(id) {
-            Err(ApiError(409, "rejected"))
+            Err(ApiError::REJECTED)
         } else if outcome.unread.contains(id) {
-            Err(ApiError(503, "unavailable"))
+            Err(ApiError::UNAVAILABLE)
         } else {
             Ok(outcome.applied.get(id).copied().unwrap_or_default())
         };
@@ -423,7 +423,7 @@ pub(crate) async fn direct(
         if !ApiError::from(error).retryable() {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
-                true => ApiError(503, "outcome_unknown"),
+                true => ApiError::OUTCOME_UNKNOWN,
                 false => error.into(),
             });
         }
@@ -524,7 +524,7 @@ async fn group(
                 answer(&mut held, &tried.outcome);
             }
             for write in held {
-                write.answer(Err(ApiError(503, "outcome_unknown")));
+                write.answer(Err(ApiError::OUTCOME_UNKNOWN));
             }
         }
         queue.tried.remove(name);

@@ -96,7 +96,7 @@ impl Conditions {
         let Some(mut condition) = self.given.remove(id) else {
             return Ok(());
         };
-        let invalid = || ApiError(400, "condition_invalid");
+        let invalid = || ApiError::CONDITION_INVALID;
         bind_row(&mut condition, row, attributes).ok_or_else(invalid)?;
         let filter: Filter = serde_json::from_value(condition).map_err(|_| invalid())?;
         fyrr_reader::filter_sql(&filter, attributes).map_err(|_| invalid())?;
@@ -157,9 +157,9 @@ impl From<fyrr_core::attributes::AttributeError> for ApiError {
 /// A row as `T`. It is read only when it is of a size a row can be.
 fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, ApiError> {
     if raw.get().len() > ROW_MAX_BYTES {
-        return Err(ApiError(413, "row_too_large"));
+        return Err(ApiError::ROW_TOO_LARGE);
     }
-    serde_json::from_str(raw.get()).map_err(|_| ApiError(400, "body_invalid"))
+    serde_json::from_str(raw.get()).map_err(|_| ApiError::BODY_INVALID)
 }
 
 /// The `vector` of a row of the body as it is read: a list's numbers go straight
@@ -348,12 +348,11 @@ impl Row {
     ) -> Self {
         let api = config.namespace.settings.write_api.as_ref();
         let readers = attributes.remove("readers").map(|value| {
-            let readers =
-                serde_json::from_value(value).map_err(|_| ApiError(400, "readers_invalid"))?;
+            let readers = serde_json::from_value(value).map_err(|_| ApiError::READERS_INVALID)?;
             // Everyone reads every row of an open namespace: the permission the
             // caller asks for would not hold.
             if api.is_some_and(|api| api.open) {
-                return Err(ApiError(400, "readers_not_enforced"));
+                return Err(ApiError::READERS_NOT_ENFORCED);
             }
             Ok(readers)
         });
@@ -366,14 +365,14 @@ impl Row {
             Some(RowVector::Numbers(vector)) => {
                 Some(valid(vector, config.embedding.dimensions, config))
             }
-            Some(RowVector::Invalid) => Some(Err(ApiError(400, "vector_invalid"))),
+            Some(RowVector::Invalid) => Some(Err(ApiError::VECTOR_INVALID)),
             Some(RowVector::Other(value)) => {
                 (!value.is_null()).then(|| vector_in(value, config.embedding.dimensions, config))
             }
         };
         let text = attributes.remove(text_key).map(|value| match value {
             Value::String(text) if !text.is_empty() => Ok(text),
-            _ => Err(ApiError(400, "text_missing")),
+            _ => Err(ApiError::TEXT_MISSING),
         });
         Self {
             readers: readers.transpose(),
@@ -394,7 +393,7 @@ impl Row {
         } = read(&raw)?;
         drop(raw);
         let Some(Value::String(id)) = row.remove("id") else {
-            return Err(ApiError(400, "id_missing"));
+            return Err(ApiError::ID_MISSING);
         };
         Ok((id, Self::with_vector(row, Some(vector), config, text_key)))
     }
@@ -404,7 +403,7 @@ impl Row {
 /// list of vectors of `dimensions` numbers, each one the element type stores.
 fn vectors_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>, ApiError> {
     let Value::Array(list) = value else {
-        return Err(ApiError(400, "vector_invalid"));
+        return Err(ApiError::VECTOR_INVALID);
     };
     let mut vectors = Vec::new();
     for vector in list {
@@ -418,13 +417,13 @@ fn vectors_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>
 #[allow(clippy::cast_possible_truncation)]
 fn vector_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>, ApiError> {
     let Value::Array(list) = value else {
-        return Err(ApiError(400, "vector_invalid"));
+        return Err(ApiError::VECTOR_INVALID);
     };
     let vector = list
         .iter()
         .map(|n| n.as_f64().map(|n| n as f32))
         .collect::<Option<Vec<_>>>()
-        .ok_or(ApiError(400, "vector_invalid"))?;
+        .ok_or(ApiError::VECTOR_INVALID)?;
     valid(vector, dimensions, config)
 }
 
@@ -432,7 +431,7 @@ fn vector_in(value: Value, dimensions: u32, config: &Config) -> Result<Vec<f32>,
 fn valid(vector: Vec<f32>, dimensions: u32, config: &Config) -> Result<Vec<f32>, ApiError> {
     fyrr_reader::embedding::validate(&vector, dimensions, config.namespace.settings.dense_element)
         .map(|()| vector)
-        .map_err(|_| ApiError(400, "vector_invalid"))
+        .map_err(|_| ApiError::VECTOR_INVALID)
 }
 
 /// What a patch `row` writes: the readers, the text with the vector of that
@@ -445,7 +444,7 @@ fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
         .map(|raw| -> Result<_, ApiError> {
             // The check an upsert's readers get in its change.
             fyrr_core::connector::check_readers("readers", &raw)
-                .map_err(|_| ApiError(400, "document_invalid"))?;
+                .map_err(|_| ApiError::DOCUMENT_INVALID)?;
             Ok(crate::apply::permission_readers(
                 config,
                 API_SOURCE_ID,
@@ -457,20 +456,20 @@ fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
     let (vector, text, attributes) = (row.vector?, row.text?, row.attributes);
     if let Some(text) = &text {
         if text.contains('\0') {
-            return Err(ApiError(400, "document_invalid"));
+            return Err(ApiError::DOCUMENT_INVALID);
         }
         if text.len() > crate::chunk::MAX_BYTES {
-            return Err(ApiError(413, "text_too_large"));
+            return Err(ApiError::TEXT_TOO_LARGE);
         }
     }
     // The vector goes with the text it stands for; a text without one would
     // need embedding, which a patch does not do.
     match (&text, &vector) {
-        (None, Some(_)) => return Err(ApiError(400, "vector_not_patchable")),
+        (None, Some(_)) => return Err(ApiError::VECTOR_NOT_PATCHABLE),
         (Some(_), None) if config.embedding.endpoint.is_empty() => {
-            return Err(ApiError(400, "embedding_not_configured"));
+            return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
-        (Some(_), None) => return Err(ApiError(400, "text_not_patchable")),
+        (Some(_), None) => return Err(ApiError::TEXT_NOT_PATCHABLE),
         _ => {}
     }
     // The stored vectors of the named vector attributes are kept as they are:
@@ -479,16 +478,16 @@ fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
     for name in attributes.keys() {
         let vectors = &config.namespace.settings.vectors;
         if vectors.contains_key(name) {
-            return Err(ApiError(400, "vector_not_patchable"));
+            return Err(ApiError::VECTOR_NOT_PATCHABLE);
         }
         if vectors.values().any(|v| v.from.as_deref() == Some(name)) {
-            return Err(ApiError(400, "text_not_patchable"));
+            return Err(ApiError::TEXT_NOT_PATCHABLE);
         }
     }
     let mut schema = config.namespace.settings.attributes.clone();
     for (name, value) in &attributes {
         if !schema.contains_key(name) {
-            return Err(ApiError(400, "attribute_undeclared"));
+            return Err(ApiError::ATTRIBUTE_UNDECLARED);
         }
         fyrr_core::attributes::resolve(&mut schema, name, value)?;
     }
@@ -512,7 +511,7 @@ pub(super) fn checked_filter_writes(
     let compiles = |filter: &Filter| {
         fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes)
             .map(drop)
-            .map_err(|_| ApiError(400, "filter_invalid"))
+            .map_err(|_| ApiError::FILTER_INVALID)
     };
     let delete = body.delete_where.take();
     let patch = body.patch_where.take();
@@ -528,7 +527,7 @@ pub(super) fn checked_filter_writes(
             let values = patch_values(Row::new(patch.set, config, text_key), config)?;
             // A text needs the vector of its own for each document.
             if values.text.is_some() {
-                return Err(ApiError(400, "text_not_patchable"));
+                return Err(ApiError::TEXT_NOT_PATCHABLE);
             }
             Ok(FilterPatch {
                 filter: patch.filter,
@@ -571,7 +570,7 @@ pub(super) fn checked(
     let mut unique = |id: &String| {
         ids.insert(id.clone())
             .then_some(())
-            .ok_or(ApiError(400, "duplicate_id"))
+            .ok_or(ApiError::DUPLICATE_ID)
     };
     body.deletes.0.iter().try_for_each(&mut unique)?;
     let mut rows = Vec::with_capacity(body.upserts.0.len());
@@ -590,15 +589,15 @@ pub(super) fn checked(
         let (id, row) = Row::keyed(raw, config, text_key)?;
         unique(&id)?;
         let readers = row.readers?.unwrap_or_default();
-        let text = row.text?.ok_or(ApiError(400, "text_missing"))?;
+        let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
         if text.len() > crate::chunk::MAX_BYTES {
             // A row is one record: no chunking.
-            return Err(ApiError(413, "text_too_large"));
+            return Err(ApiError::TEXT_TOO_LARGE);
         }
         // The row's own vector, or the provider's embedding of its text.
         let vector = row.vector?;
         if vector.is_none() && config.embedding.endpoint.is_empty() {
-            return Err(ApiError(400, "embedding_not_configured"));
+            return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
         let mut row = row.attributes;
         // A vector attribute left out or `null` is null. One that names the
@@ -615,12 +614,12 @@ pub(super) fn checked(
                     matches!(row.get(source), Some(Value::String(text)) if !text.is_empty())
                 });
             if embedded && config.embedding.endpoint.is_empty() {
-                return Err(ApiError(400, "embedding_not_configured"));
+                return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
             }
             column.push(own);
         }
         if row.keys().any(|name| !attributes.contains_key(name)) {
-            return Err(ApiError(400, "attribute_undeclared"));
+            return Err(ApiError::ATTRIBUTE_UNDECLARED);
         }
         conditions.bind(&id, Some(&row), attributes)?;
         columns.push(&row)?;
@@ -636,7 +635,7 @@ pub(super) fn checked(
         let (id, row) = Row::keyed(raw, config, text_key)?;
         // The check that the envelope makes of every id, made before anything is
         // published for the request.
-        fyrr_core::limits::check_id("id", &id).map_err(|_| ApiError(400, "document_invalid"))?;
+        fyrr_core::limits::check_id("id", &id).map_err(|_| ApiError::DOCUMENT_INVALID)?;
         unique(&id)?;
         let patch = patch_values(row, config)?;
         conditions.bind(&id, Some(&patch.attributes), attributes)?;
@@ -647,7 +646,7 @@ pub(super) fn checked(
         conditions.bind(id, None, attributes)?;
     }
     if !conditions.given.is_empty() {
-        return Err(ApiError(400, "condition_invalid"));
+        return Err(ApiError::CONDITION_INVALID);
     }
     // A null row of a vector column holds the room of a vector too, and a row of
     // a multi-vector column the room of the vectors it carries. The columns are
@@ -668,7 +667,7 @@ pub(super) fn checked(
     if numbers.saturating_mul(config.namespace.settings.dense_element.bytes())
         > config.writer.commit.group_max_bytes.as_u64()
     {
-        return Err(ApiError(413, "request_too_large"));
+        return Err(ApiError::REQUEST_TOO_LARGE);
     }
     // The columns follow the table's: the typed ones, then the vectors.
     let mut typed = columns.finish();
@@ -714,7 +713,7 @@ pub(super) fn inferred_attributes(
         for (name, value) in row {
             if !reserved(&name) && !schema.contains_key(&name) {
                 let value =
-                    serde_json::from_str(value.get()).map_err(|_| ApiError(400, "body_invalid"))?;
+                    serde_json::from_str(value.get()).map_err(|_| ApiError::BODY_INVALID)?;
                 fyrr_core::attributes::resolve(&mut schema, &name, &value)?;
             }
         }

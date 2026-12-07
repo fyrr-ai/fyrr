@@ -60,39 +60,59 @@ pub fn lease_ttl() -> std::time::Duration {
     fyrr_core::limits::LEASE_TTL
 }
 
-/// Fixed diagnostics shared by reader and writer storage operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StorageError {
-    StorageConfigurationInvalid,
-    StorageUnavailable,
-    PublicationInvalid,
-    AuthorizationUnavailable,
-    StaleCursor,
-    PublicationUnavailable,
-    TooManyNamespaces,
-    /// The local root was written by v0.1.x or an earlier build: it holds
-    /// `.fyrr-storage.lock` or `.fyrr-storage.stage`. [`code_hint`] says what to do.
-    StorageRootOld,
-    /// A stored contract was written by v0.1.x or an earlier build: an older
-    /// major, or a connector namespace without the typed connector columns.
-    /// [`code_hint`] says what to do.
-    NamespaceLayoutOld,
-}
-impl StorageError {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::StorageConfigurationInvalid => "storage_configuration_invalid",
-            Self::StorageUnavailable => "storage_unavailable",
-            Self::PublicationInvalid => "publication_invalid",
-            Self::AuthorizationUnavailable => "authorization_unavailable",
-            Self::StaleCursor => "stale_cursor",
-            Self::PublicationUnavailable => "publication_unavailable",
-            Self::TooManyNamespaces => "too_many_namespaces",
-            Self::StorageRootOld => "storage_root_old",
-            Self::NamespaceLayoutOld => "namespace_layout_old",
+/// The storage codes, the one list of them: `$callback! { $args Variant =>
+/// "wire", ... }`. [`StorageError`] is made from it, and so are the `From`
+/// impls of the reader's and the writer's codes, which spell each the same.
+#[macro_export]
+macro_rules! with_storage_errors {
+    ($callback:ident ! $args:tt) => {
+        $callback! { $args
+            StorageConfigurationInvalid => "storage_configuration_invalid",
+            StorageUnavailable => "storage_unavailable",
+            PublicationInvalid => "publication_invalid",
+            AuthorizationUnavailable => "authorization_unavailable",
+            StaleCursor => "stale_cursor",
+            PublicationUnavailable => "publication_unavailable",
+            TooManyNamespaces => "too_many_namespaces",
+            /// The local root was written by v0.1.x or an earlier build: it holds
+            /// `.fyrr-storage.lock` or `.fyrr-storage.stage`. [`code_hint`] says what to do.
+            StorageRootOld => "storage_root_old",
+            /// A stored contract was written by v0.1.x or an earlier build: an older
+            /// major, or a connector namespace without the typed connector columns.
+            /// [`code_hint`] says what to do.
+            NamespaceLayoutOld => "namespace_layout_old",
         }
-    }
+    };
 }
+
+/// `impl From<$from> for $to`, each variant to the one of the same name: for a
+/// list of `with_storage_errors!` or `with_embedding_errors!`.
+#[macro_export]
+macro_rules! from_same_variants {
+    (($from:path => $to:path) $($(#[$attr:meta])* $variant:ident => $wire:literal),* $(,)?) => {
+        impl From<$from> for $to {
+            fn from(error: $from) -> Self {
+                type Source = $from;
+                match error { $(Source::$variant => Self::$variant),* }
+            }
+        }
+    };
+}
+
+macro_rules! storage_error {
+    (() $($(#[$attr:meta])* $variant:ident => $wire:literal),* $(,)?) => {
+        /// Fixed diagnostics shared by reader and writer storage operations.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum StorageError { $($(#[$attr])* $variant),* }
+        impl StorageError {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $wire),* }
+            }
+        }
+    };
+}
+crate::with_storage_errors!(storage_error!());
+
 impl std::fmt::Display for StorageError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
