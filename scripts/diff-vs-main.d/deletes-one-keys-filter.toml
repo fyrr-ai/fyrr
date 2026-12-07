@@ -1,0 +1,81 @@
+# Deletes by one keys filter per source (#909): a permission read and a listing
+# delete the rows of all their changed roots with one `source_id IN (..) AND
+# root_id IN (..)` filter, where main joined one filter per root with OR; a
+# purge asks whether a row has a reader without copying its tokens and writes
+# its readable rows a run at a time, where main wrote them one by one. Roots
+# whose IDs need SQL quoting, a partial section revoke, a document denied
+# whole, a root left unchanged, steps of eight rows, and a listing that drops
+# three roots. The rows deleted and written, what is published and served, the
+# objects and the requests must be main's.
+
+[fixture]
+documents = 1
+config = { all = "# fyrr-test-group-rows = 8\n" }
+
+[[step]]
+name = "content, permissions and members"
+input = { epoch = 1, content = [[
+    { id = "o'brien", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["o'brien, one", "o'brien, two"], section_readers = [false, false] },
+    { id = "žluť \"2\"", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["žluť, one"] },
+    { id = "sections", revision = "r1", permission_revision = "p1", readers = ["grp:allow", "usr:gone"], texts = ["kept 0", "kept 1", "revoked 2", "kept 3", "revoked 4", "revoked 5", "kept 6"], section_readers = [["grp:allow"], ["grp:allow", "usr:gone"], ["usr:gone"], ["grp:allow"], ["usr:gone"], ["usr:gone"], ["grp:allow"]] },
+  ], [
+    { id = "unchanged", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["unchanged"] },
+    { id = "back\\slash", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["backslash"] },
+    { id = "plain-5", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["plain 5, one", "plain 5, two"], section_readers = [false, false] },
+  ], [
+    { id = "plain-6", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["plain 6"] },
+  ]], permissions = [[
+    { id = "o'brien", revision = "p1", readers = ["grp:allow"] },
+    { id = "žluť \"2\"", revision = "p1", readers = ["grp:allow"] },
+    { id = "sections", revision = "p1", readers = ["grp:allow", "usr:gone"] },
+  ], [
+    { id = "unchanged", revision = "p1", readers = ["grp:allow"] },
+    { id = "back\\slash", revision = "p1", readers = ["grp:allow"] },
+    { id = "plain-5", revision = "p1", readers = ["grp:allow"] },
+  ], [
+    { id = "plain-6", revision = "p1", readers = ["grp:allow"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "allow", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+
+[[step]]
+name = "commit content"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions of six roots change"
+input = { epoch = 2, permissions = [[
+    { id = "o'brien", revision = "p2", readers = [] },
+    { id = "žluť \"2\"", revision = "p2", readers = ["grp:allow", "usr:new"] },
+    { id = "sections", revision = "p2", readers = ["grp:allow"] },
+  ], [
+    { id = "unchanged", revision = "p1", readers = ["grp:allow"] },
+    { id = "back\\slash", revision = "p2", readers = ["grp:allow", "usr:new"] },
+    { id = "plain-5", revision = "p2", readers = ["usr:new"] },
+  ], [
+    { id = "plain-6", revision = "p2", readers = ["grp:allow", "usr:new"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+
+[[step]]
+name = "commit permissions"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "a listing without three roots"
+input = { epoch = 3, listing = [
+    { roots = ["o'brien", "sections", "unchanged"], last = false, complete = false },
+    { roots = ["plain-5"], last = true, complete = true },
+  ] }
+run = ["writer", "sync", "incremental", "--kind", "reconcile"]
+
+[[step]]
+name = "commit the listing"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "purge the denied rows"
+host = "commit"
+run = ["writer", "maintain"]

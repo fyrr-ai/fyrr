@@ -2254,17 +2254,29 @@ async fn purged(
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?
     {
+        // The first row of a run of readable rows.
+        let mut run = None;
         for row in 0..rows.num_rows() {
             if state.is_none() {
                 state = Some(apply::state(&rows, row)?);
             }
             // A partial section revoke retains admitted chunks and their canonical state.
-            if source.permissions != fyrr_core::config::PermissionsMode::Fixed
-                && !apply::tokens(&rows, row)?.is_empty()
-            {
-                readable = true;
-                steps.push(config, rows.slice(row, 1)).await?;
+            let admitted = source.permissions != fyrr_core::config::PermissionsMode::Fixed
+                && apply::has_readers(&rows, row)?;
+            readable |= admitted;
+            match (admitted, run) {
+                (true, None) => run = Some(row),
+                (false, Some(start)) => {
+                    steps.push(config, rows.slice(start, row - start)).await?;
+                    run = None;
+                }
+                _ => {}
             }
+        }
+        if let Some(start) = run {
+            steps
+                .push(config, rows.slice(start, rows.num_rows() - start))
+                .await?;
         }
     }
     if !readable {
@@ -3048,7 +3060,7 @@ pub async fn verify(config: &Config) -> Result<serde_json::Value> {
             }
             states.insert(key, state.clone());
             if source.starts_with("__fyrr_state_") {
-                if !apply::tokens(&batch, row)?.is_empty()
+                if apply::has_readers(&batch, row)?
                     || !apply::strings(&batch, "searchable_text")?
                         .value(row)
                         .is_empty()
