@@ -821,11 +821,38 @@ pub(crate) fn part_of<'a>(
     }
 }
 
-/// The roots that one scan of [`verify_publication`] or of the stored state of a
-/// content change reads. Each scan reads every fragment that no index covers yet,
+/// The most roots that one scan of [`verify_publication`] or of the stored state of
+/// a content change reads. Each scan reads every fragment that no index covers yet,
 /// which a publication of many documents has just written: 50,000 documents in
 /// pages of 1,000 read those fragments 50 times.
-pub(crate) const PAGE_ROOTS: usize = 10_000;
+const PAGE_ROOTS: usize = 10_000;
+/// The roots a page takes whatever their rows: a page of [`verify_publication`]
+/// holds what it found of each, the IDs of its rows too.
+const PAGE_MIN_ROOTS: usize = 1_000;
+/// The rows past which a page of more than [`PAGE_MIN_ROOTS`] roots ends: those of
+/// 1,000 documents of 50 rows each.
+const PAGE_ROWS: u64 = 50_000;
+
+/// `roots` in the pages that one scan each reads: at most [`PAGE_ROOTS`] roots,
+/// and past [`PAGE_MIN_ROOTS`] no more than [`PAGE_ROWS`] by the `rows` of each.
+/// No page holds fewer roots than one of 1,000 did.
+pub(crate) fn pages(roots: &[String], rows: impl Fn(&str) -> u64) -> Vec<&[String]> {
+    let mut pages = Vec::new();
+    let (mut start, mut held) = (0, 0);
+    for (at, root) in roots.iter().enumerate() {
+        let taken = at - start;
+        let more = rows(root);
+        if taken == PAGE_ROOTS || (taken >= PAGE_MIN_ROOTS && held + more > PAGE_ROWS) {
+            pages.push(&roots[start..at]);
+            (start, held) = (at, 0);
+        }
+        held += more;
+    }
+    if start < roots.len() {
+        pages.push(&roots[start..]);
+    }
+    pages
+}
 
 /// What a scan of [`verify_publication`] found of a root.
 #[derive(Default)]
@@ -875,7 +902,12 @@ pub async fn verify_publication(
     for (source_id, named) in named {
         let marker_source = state_source(source_id);
         let roots: Vec<_> = named.keys().map(|root| (*root).to_owned()).collect();
-        for page in roots.chunks(PAGE_ROOTS) {
+        // A root holds the rows its last replacement wrote, and its state row.
+        let rows = |root: &str| {
+            let said = named[root].iter().map(|(_, document)| document.records);
+            1 + u64::from(said.max().unwrap_or(0))
+        };
+        for page in pages(&roots, rows) {
             // The rows of a page are read in batches: a root of many rows is
             // never held whole.
             let mut scan = dataset.scan();
@@ -1045,6 +1077,28 @@ mod tests {
             hold_rows(&config, &mut held, &batch),
             Err(WriterError::EnvelopeBoundsInvalid)
         ));
+    }
+
+    /// A publication's own fragments, which no index covers yet, are read once a
+    /// page (#908): 50,000 roots of a row or a few are 5 pages, not 50. Roots of
+    /// many rows take 1,000 a page, as before, and past those a page ends at the
+    /// rows of 1,000 roots of 50 rows.
+    #[test]
+    fn a_page_reads_up_to_ten_thousand_roots_and_fifty_thousand_rows() {
+        let roots: Vec<_> = (0..50_000).map(|n| format!("r{n}")).collect();
+        let sizes = |rows: u64| -> Vec<usize> {
+            pages(&roots, |_| rows)
+                .iter()
+                .map(|page| page.len())
+                .collect()
+        };
+        assert_eq!(sizes(1), [10_000; 5]);
+        assert_eq!(sizes(5), [10_000; 5]);
+        assert_eq!(sizes(25), [2_000; 25]);
+        assert_eq!(sizes(50), [1_000; 50]);
+        assert_eq!(sizes(500), [1_000; 50]);
+        assert!(pages(&[], |_| 1).is_empty());
+        assert_eq!(pages(&roots[..3], |_| 1), [&roots[..3]]);
     }
 
     /// What a publication of envelopes of one document each, one more than a page of
