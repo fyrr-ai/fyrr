@@ -2,140 +2,153 @@
 //! parts and published whole, its rows written in steps.
 use super::*;
 
-#[tokio::test]
-#[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_sub_envelope_cursor_recovery_and_atomic_chunk_groups_on_storage() {
+/// A content read of `a`, two rows with groups of two, and `b` is put as an
+/// envelope per group, and the put of its second envelope fails: before storage
+/// has it, or once storage has it and the answer is lost
+/// (`applied_without_response`). The read fails; its first envelope starts at
+/// the cursor, does not move it, and publishes `a` whole. The next read
+/// publishes the rest with no envelope over a group, and a permission read of
+/// both roots is one envelope, published in one publication.
+async fn sub_envelope_cursor_recovery(applied_without_response: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    for applied_without_response in [false, true] {
-        let (worker, commit, root) = fixture();
-        initial(&root);
-        worker_sync(&worker, &["incremental", "--kind", "content"]);
-        publish(&commit);
-        for config in [&worker, &commit] {
-            let text = std::fs::read_to_string(config)
-                .unwrap()
-                .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
-            std::fs::write(config, text).unwrap();
-        }
-        let text = "A".repeat(16384) + &"B".repeat(1000);
-        let vector = root.embedding.vector("fixture query");
-        for chunk in fyrr_writer::chunk::chunks(&text) {
-            root.embedding.insert_both(chunk, vector.clone());
-        }
-
-        input(
-            &root,
-            json!({"epoch":2,"content":[[doc("a","r2",&text),doc("b","r2","fixture document 2")]]}),
-        );
-        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
-            request.starts_with("PUT ")
-                && request.contains("/envelopes/")
-                && after == applied_without_response
-                && serde_json::from_slice::<PreparedEnvelope>(body)
-                    .ok()
-                    .is_some_and(|e| {
-                        e.source_id == "incremental"
-                            && e.kind == SyncKind::Content
-                            && e.sequence == 3
-                    })
-        });
-        let (proxy, thread) =
-            super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-        let proxied = root.join("fault.toml");
-        std::fs::write(
-            &proxied,
-            std::fs::read_to_string(&worker)
-                .unwrap()
-                .replace(&endpoint, &proxy),
-        )
-        .unwrap();
-        let output = super::hosts::worker_command(&proxied)
-            .args(["writer", "sync", "incremental", "--kind", "content"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        stop.store(true, Ordering::SeqCst);
-        drop(thread);
-        let values = envelopes(&worker).await;
-        let first = values
-            .iter()
-            .find(|(_, e)| {
-                e.source_id == "incremental" && e.sequence == 2 && e.kind == SyncKind::Content
-            })
-            .unwrap();
-        assert!(!first.1.advances_cursor);
-        assert_eq!(first.1.cursor.start.as_deref(), Some("1-0"));
-        publish(&commit);
-        let batch = rows(&worker).await;
-        assert_eq!(
-            roots(&batch).iter().filter(|r| r.as_str() == "a").count(),
-            2,
-            "the replacement is atomic at each publication"
-        );
-        worker_sync(&worker, &["incremental", "--kind", "content"]);
-        publish(&commit);
-        let batch = rows(&worker).await;
-        assert_eq!(batch.num_rows(), 3);
-        assert!(
-            batch
-                .column_by_name("source_revision")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .iter()
-                .all(|r| r == Some("r2"))
-        );
-        for (_, envelope) in envelopes(&worker).await.into_iter().filter(|(_, e)| {
-            e.source_id == "incremental" && e.kind == SyncKind::Content && e.sequence > 1
-        }) {
-            let EnvelopePayload::Content(p) = envelope.payload else {
-                unreachable!()
-            };
-            let work = p.fragments.iter().map(|f| f.rows).sum::<u64>()
-                + p.documents
-                    .iter()
-                    .filter(|d| d.intent == fyrr_core::envelope::DocumentIntent::Delete)
-                    .count() as u64;
-            assert!(work <= 2);
-        }
-        input(
-            &root,
-            json!({"epoch":3,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p2","readers":[]}]]}),
-        );
-        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
-        publish(&commit);
-        let mut publications = std::collections::BTreeSet::new();
-        for (_, envelope) in envelopes(&worker)
-            .await
-            .into_iter()
-            .filter(|(_, e)| e.source_id == "incremental" && e.kind == SyncKind::Permissions)
-        {
-            let EnvelopePayload::Permissions(p) = &envelope.payload else {
-                unreachable!()
-            };
-            if p.documents.is_empty() {
-                continue;
-            }
-            assert_eq!(p.documents.len(), 2, "two roots fit one envelope");
-            let receipt = command(
-                &commit,
-                &["writer", "commit", "--receipt", &envelope.envelope_id],
-            );
-            publications.insert(receipt["publication_id"].as_str().unwrap().to_owned());
-        }
-        assert_eq!(
-            publications.len(),
-            1,
-            "two-chunk and one-chunk permission replacements exceed one group, \
-             and their read is published whole, its rows written in steps"
-        );
+    let (worker, commit, root) = fixture();
+    initial(&root);
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config)
+            .unwrap()
+            .replace("[reader]", "# fyrr-test-group-rows = 2\n[reader]");
+        std::fs::write(config, text).unwrap();
     }
+    let text = "A".repeat(16384) + &"B".repeat(1000);
+    let vector = root.embedding.vector("fixture query");
+    for chunk in fyrr_writer::chunk::chunks(&text) {
+        root.embedding.insert_both(chunk, vector.clone());
+    }
+
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("a","r2",&text),doc("b","r2","fixture document 2")]]}),
+    );
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
+        request.starts_with("PUT ")
+            && request.contains("/envelopes/")
+            && after == applied_without_response
+            && serde_json::from_slice::<PreparedEnvelope>(body)
+                .ok()
+                .is_some_and(|e| {
+                    e.source_id == "incremental" && e.kind == SyncKind::Content && e.sequence == 3
+                })
+    });
+    let (proxy, thread) = super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
+    let proxied = root.join("fault.toml");
+    std::fs::write(
+        &proxied,
+        std::fs::read_to_string(&worker)
+            .unwrap()
+            .replace(&endpoint, &proxy),
+    )
+    .unwrap();
+    let output = super::hosts::worker_command(&proxied)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    stop.store(true, Ordering::SeqCst);
+    drop(thread);
+    let values = envelopes(&worker).await;
+    let first = values
+        .iter()
+        .find(|(_, e)| {
+            e.source_id == "incremental" && e.sequence == 2 && e.kind == SyncKind::Content
+        })
+        .unwrap();
+    assert!(!first.1.advances_cursor);
+    assert_eq!(first.1.cursor.start.as_deref(), Some("1-0"));
+    publish(&commit);
+    let batch = rows(&worker).await;
+    assert_eq!(
+        roots(&batch).iter().filter(|r| r.as_str() == "a").count(),
+        2,
+        "the replacement is atomic at each publication"
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let batch = rows(&worker).await;
+    assert_eq!(batch.num_rows(), 3);
+    assert!(
+        batch
+            .column_by_name("source_revision")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .iter()
+            .all(|r| r == Some("r2"))
+    );
+    for (_, envelope) in envelopes(&worker).await.into_iter().filter(|(_, e)| {
+        e.source_id == "incremental" && e.kind == SyncKind::Content && e.sequence > 1
+    }) {
+        let EnvelopePayload::Content(p) = envelope.payload else {
+            unreachable!()
+        };
+        let work = p.fragments.iter().map(|f| f.rows).sum::<u64>()
+            + p.documents
+                .iter()
+                .filter(|d| d.intent == fyrr_core::envelope::DocumentIntent::Delete)
+                .count() as u64;
+        assert!(work <= 2);
+    }
+    input(
+        &root,
+        json!({"epoch":3,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p2","readers":[]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    let mut publications = std::collections::BTreeSet::new();
+    for (_, envelope) in envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.source_id == "incremental" && e.kind == SyncKind::Permissions)
+    {
+        let EnvelopePayload::Permissions(p) = &envelope.payload else {
+            unreachable!()
+        };
+        if p.documents.is_empty() {
+            continue;
+        }
+        assert_eq!(p.documents.len(), 2, "two roots fit one envelope");
+        let receipt = command(
+            &commit,
+            &["writer", "commit", "--receipt", &envelope.envelope_id],
+        );
+        publications.insert(receipt["publication_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        publications.len(),
+        1,
+        "two-chunk and one-chunk permission replacements exceed one group, \
+         and their read is published whole, its rows written in steps"
+    );
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_content_read_whose_envelope_put_fails_resumes_at_its_cursor_on_storage() {
+    sub_envelope_cursor_recovery(false).await;
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_content_read_whose_stored_envelope_lost_its_answer_resumes_at_its_cursor_on_storage()
+ {
+    sub_envelope_cursor_recovery(true).await;
 }
 
 /// Publishes once, and checks that `parts`, a whole read, are all applied by
