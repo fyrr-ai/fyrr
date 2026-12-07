@@ -621,16 +621,16 @@ struct Needs<'a> {
 /// The bearer token of a request, for every route of the reader, the write
 /// API and the writer's administration: one `Authorization` header of visible
 /// ASCII, the scheme `Bearer` in any case (RFC 9110, section 11.1), one space
-/// and a token of 1 to 16 KiB. Any other header, a second one included, is no
-/// token.
-pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+/// and a token of 1 to `max_bytes` bytes, which each route sets (the reader 16
+/// KiB). Any other header, a second one included, is no token.
+pub fn bearer(headers: &axum::http::HeaderMap, max_bytes: usize) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() {
         return None;
     }
     let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty() && token.len() <= MAX_BEARER_BYTES)
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty() && token.len() <= max_bytes)
         .then_some(token)
 }
 /// The route of a request for the metrics: a fixed word, never the namespace.
@@ -724,7 +724,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if request.uri().path() == "/mcp" || tool.is_some() {
-        let token = bearer(request.headers()).map(str::to_owned);
+        let token = bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned);
         let (mut parts, body) = request.into_parts();
         let bytes =
             match tokio::time::timeout(IO_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST_BYTES))
@@ -1280,7 +1280,7 @@ async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Respo
     let Ok(expected) = credential.resolve(&ProcessEnvironment) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     };
-    if !bearer(request.headers()).is_some_and(|value| {
+    if !bearer(request.headers(), MAX_BEARER_BYTES).is_some_and(|value| {
         constant_time_eq::constant_time_eq(value.as_bytes(), expected.expose().as_bytes())
     }) {
         return error(StatusCode::UNAUTHORIZED, Unauthorized);

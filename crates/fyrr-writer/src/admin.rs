@@ -32,6 +32,9 @@ impl std::fmt::Debug for AdminState {
         f.write_str("AdminState(<redacted>)")
     }
 }
+/// The longest bearer token the administration takes: a longer one is refused
+/// before it takes capacity or reads the published keys.
+const MAX_BEARER_BYTES: usize = 8192;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
 }
@@ -164,7 +167,8 @@ async fn admitted(
     request: Request,
     config: &Config,
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, axum::body::Bytes), ApiError> {
-    let Some(secret) = fyrr_reader::bearer(request.headers()).map(str::to_owned) else {
+    let Some(secret) = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned)
+    else {
         return Err(ApiError(401, "unauthorized"));
     };
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
@@ -276,7 +280,7 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
     } else {
         return error(ScimError::new(404, "notFound"));
     };
-    let supplied = fyrr_reader::bearer(request.headers());
+    let supplied = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES);
     if !matches!((expected,supplied),(Some(tag),Some(value)) if hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
     {
         // Unauthenticated, it is no SCIM request: nothing is logged, so that
