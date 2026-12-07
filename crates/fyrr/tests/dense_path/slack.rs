@@ -1,5 +1,5 @@
 //! Slack through the actual worker/reader and owned RustFS, using the one HTTP fake.
-use super::incremental::{publish, source_roots};
+use super::incremental_source::{publish, source_roots};
 use super::synthetic::{FIXED, SYNC, Server as Fake, connector_fixture, kind_stats};
 use super::*;
 
@@ -113,7 +113,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
         "slack:T001:C001:window:{}",
         message["ts"].as_str().unwrap().replace('.', "")
     );
-    super::identity::link_account(&worker, "slack", "slack.com:T001:U001").await;
+    super::directory::link_account(&worker, "slack", "slack.com:T001:U001").await;
     let every_kind = [
         "--kind",
         "permissions",
@@ -129,7 +129,7 @@ async fn slack_sync_silent_content_and_revoke_on_storage() {
     let report = synced(&worker, &every_kind);
     assert_split(&report);
     publish(&commit);
-    let mut reader = super::tools::Mcp::open(&worker);
+    let mut reader = super::mcp::Mcp::open(&worker);
     for request in [
         json!({"sources":["slack"],"query":"fixture query","limit":10}),
         json!({"sources":["slack"],"query":"fixture document 0","limit":10}),

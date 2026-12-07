@@ -163,7 +163,7 @@ impl Run {
                 self.input(json!({
                     "content":self.changes(changes),"pause_content_at":changes.len() - 1
                 }));
-                let mut sync = super::coordination::worker_command(&self.worker)
+                let mut sync = super::hosts::worker_command(&self.worker)
                     .args(["writer", "sync", "incremental", "--kind", "content"])
                     .spawn()
                     .unwrap();
@@ -206,7 +206,7 @@ impl Run {
                     *config = config.with_file_name("copy.toml");
                     std::fs::write(&*config, text.replace(&uri, &format!("{uri}-copy"))).unwrap();
                 }
-                super::super::namespace_copy::copied(&from, &self.commit);
+                super::super::namespaces::copied(&from, &self.commit);
             }
         }
     }
@@ -730,7 +730,7 @@ impl Deliveries {
     /// The command succeeds: nothing but storage may stop it.
     fn command(&mut self, config: &Path, args: &[&str]) {
         self.trace.push(format!("{args:?}"));
-        let output = super::coordination::worker_command(config)
+        let output = super::hosts::worker_command(config)
             .args(args)
             .output()
             .unwrap();

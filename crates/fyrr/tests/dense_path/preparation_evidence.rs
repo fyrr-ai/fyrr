@@ -10,11 +10,12 @@ use std::sync::{
 #[ignore = "real CLI multi-kind preparation on local storage"]
 async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
-    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
-    incremental::publish_initial(&worker, &commit, &root);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    incremental_source::publish_initial(&worker, &commit, &root);
     let config = fyrr_core::config::load(&worker).unwrap().config;
     let (_, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
-    let template = incremental::envelopes(&worker)
+    let template = incremental_source::envelopes(&worker)
         .await
         .into_iter()
         .find(|(_, e)| e.kind == fyrr_core::connector::SyncKind::Members)
@@ -67,7 +68,7 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
     let hook_late = seen_late.clone();
     let seen_gets = gets.clone();
     let seen_lists = lists.clone();
-    let hook: corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, body, after| {
         if after
             && request.starts_with("PUT ")
             && request.contains("/cursors/incremental-content.json")
@@ -100,13 +101,13 @@ async fn preparation_reuses_bodies_but_discovers_new_envelopes_on_local_storage(
         }
         false
     });
-    let (endpoint, proxy) = corrections::proxy_at_boundary(
+    let (endpoint, proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let proxied = corrections::proxied(&worker, &endpoint);
-    let output = coordination::worker_command(&proxied)
+    let proxied = boundary::proxied(&worker, &endpoint);
+    let output = hosts::worker_command(&proxied)
         .args([
             "writer",
             "sync",

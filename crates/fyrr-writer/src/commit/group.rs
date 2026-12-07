@@ -244,6 +244,7 @@ async fn publish_rejections(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commit::namespace::next_identity;
     use arrow_array::Array;
     use arrow_array::types::{Float16Type, Float32Type};
     use arrow_array::{ArrayRef, FixedSizeListArray, RecordBatch, RecordBatchIterator};
@@ -529,6 +530,37 @@ mod tests {
         // Read again, the rows are those staged.
         let staged = crate::apply::verified_staged(&config, &dataset, &envelopes[0], true);
         assert_eq!(staged.await.map(|rows| rows.num_rows()).ok(), Some(1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An identity is not built past its last generation.
+    #[tokio::test]
+    async fn an_identity_at_its_last_generation_is_not_built_again() {
+        let (config, root) = crate::lease::tests::created("identity-limit").await;
+        let (store, namespace) = namespace_store(&config).unwrap();
+        let mut head = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let policy = rewritable_policy(&config, store.as_ref(), &namespace, &head)
+            .await
+            .unwrap();
+        // A members read changes the inputs: the identity is built again.
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/members.json");
+        let members: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        head.identity.generation = u64::MAX;
+        let next = next_identity(
+            &config,
+            store.as_ref(),
+            &namespace,
+            &head,
+            &policy,
+            std::slice::from_ref(&members),
+            1,
+        )
+        .await;
+        assert_eq!(next.err(), Some(WriterError::IdentityGenerationOverflow));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -408,4 +408,28 @@ mod tests {
         snapshot.users[0].active = false;
         assert!(bindings(&snapshot, &BTreeSet::new()).is_empty());
     }
+
+    /// Groups that all contain each other cost the expansion more than its
+    /// bound: it is refused by a code, though no cycle is followed twice.
+    #[test]
+    fn a_directory_whose_expansion_is_over_its_bound_is_refused() {
+        let names: Vec<String> = (0..260).map(|n| format!("g{n}")).collect();
+        let members = |count: usize| -> Vec<Vec<String>> {
+            (0..count).map(|_| names[..count].to_vec()).collect()
+        };
+        let expand_complete = |count: usize| {
+            let lists = members(count);
+            let groups: BTreeMap<&str, &[String]> = names[..count]
+                .iter()
+                .map(String::as_str)
+                .zip(lists.iter().map(Vec::as_slice))
+                .collect();
+            expand(&groups, &BTreeSet::new())
+        };
+        assert_eq!(
+            expand_complete(260).unwrap_err(),
+            WriterError::MembershipExpansionLimit
+        );
+        expand_complete(100).unwrap();
+    }
 }

@@ -840,4 +840,18 @@ mod tests {
             fyrr_reader::storage::StorageError::AuthorizationUnavailable
         );
     }
+
+    /// The envelope after the last sequence is refused, not numbered again.
+    #[test]
+    fn a_cursor_at_its_last_sequence_puts_no_envelope() {
+        let (config, _) = crate::lease::tests::local_config("sequence-limit");
+        let mut state = initial_cursor(&config, "docs", SyncKind::Content);
+        state.sequence = u64::MAX;
+        assert_eq!(
+            next_id(&config, &state, SyncKind::Content, "docs").unwrap_err(),
+            WriterError::CursorSequenceOverflow
+        );
+        state.sequence = u64::MAX - 1;
+        next_id(&config, &state, SyncKind::Content, "docs").unwrap();
+    }
 }

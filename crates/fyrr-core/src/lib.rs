@@ -31,6 +31,8 @@ pub mod mcp;
 pub mod provider;
 pub mod publication;
 pub mod schemas;
+#[cfg(any(test, feature = "test-clock"))]
+pub mod testgen;
 pub mod units;
 pub mod version;
 

@@ -1,11 +1,11 @@
 //! Publication lifecycle through separate CLI hosts and the owned RustFS.
-use super::coordination::{host_command, publication, worker_sync};
-use super::incremental::{fixture, input, publish};
+use super::hosts::{host_command, publication, worker_sync};
+use super::incremental_source::{fixture, input, publish};
 use super::*;
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 fn doc(id: &str, revision: &str, text: &str) -> Value {
-    let mut value = super::incremental::doc(id, revision, text);
+    let mut value = super::incremental_source::doc(id, revision, text);
     value["readers"] = json!(["grp:allow"]);
     value["revision_order"] = json!(revision.trim_start_matches("r").parse::<u64>().unwrap());
     value
@@ -88,7 +88,7 @@ async fn audit(config: &Path, before: u64, after: u64) -> Value {
 #[ignore = "real CLI and RustFS; scripts/ci"]
 async fn broad_audit_detects_content_grant_and_key_changes_on_storage() {
     let (worker, commit, root) = fixture();
-    super::incremental::initial(&root);
+    super::incremental_source::initial(&root);
     worker_sync(
         &worker,
         &[
@@ -111,7 +111,7 @@ async fn broad_audit_detects_content_grant_and_key_changes_on_storage() {
 
     input(
         &root,
-        json!({"epoch":2,"content":[[super::incremental::doc("a","r2","fixture document 2")]]}),
+        json!({"epoch":2,"content":[[super::incremental_source::doc("a","r2","fixture document 2")]]}),
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
@@ -170,7 +170,7 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
             .unwrap();
         assert!(result.status.success(), "{}", report(&result));
         success(&commit, &["writer", "verify"]);
-        let mut client = super::tools::Mcp::open(&config);
+        let mut client = super::mcp::Mcp::open(&config);
         let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
         assert_eq!(result["isError"], false);
         assert_eq!(
@@ -198,7 +198,7 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
                 .unwrap();
             assert!(result.status.success(), "{}", report(&result));
             success(&commit, &["writer", "verify"]);
-            let mut client = super::tools::Mcp::open(&config);
+            let mut client = super::mcp::Mcp::open(&config);
             let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
             assert!(
                 result["structuredContent"]["documents"]
@@ -267,7 +267,7 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
 #[tokio::test]
 #[ignore = "real CLI service timer and RustFS; scripts/ci"]
 async fn serve_timer_disabled_committer_on_storage() {
-    use super::coordination::CommitProcess;
+    use super::hosts::CommitProcess;
     use std::io::{BufRead, BufReader};
     use std::sync::{Arc, atomic::AtomicBool, mpsc};
     use std::time::{Duration, Instant};
@@ -287,7 +287,7 @@ async fn serve_timer_disabled_committer_on_storage() {
     // or an admin listener, only the committer touches the head: no head watch
     // runs for workers the service does not have.
     let (sender, events) = mpsc::channel::<(Instant, Option<Vec<u8>>)>();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
         let write = !after && request.starts_with("PUT ");
         if request.contains("/head.json ") && (write || (after && request.starts_with("GET "))) {
             let _ = sender.send((Instant::now(), write.then(|| body.to_vec())));
@@ -301,11 +301,11 @@ async fn serve_timer_disabled_committer_on_storage() {
     };
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let (proxy, _guard) = super::corrections::proxy_at_boundary(endpoint.clone(), stop, hook);
+    let (proxy, _guard) = super::boundary::proxy_at_boundary(endpoint.clone(), stop, hook);
     // No source polling is needed for this timer proof; the backlog lives only in storage.
     let mut text = std::fs::read_to_string(&commit).unwrap();
     text.truncate(text.find("[[sources]]").unwrap());
-    let text = text.replace(&endpoint, &proxy)
+    let text = text.replace_exactly(&endpoint, &proxy, 1)
         + "\n[writer.commit]\ncoalescing_timer='2s'\n[writer.serve]\ncommitter=false\n";
     let service = root.join("committer-host/service.toml");
     std::fs::write(&service, &text).unwrap();
@@ -362,7 +362,11 @@ async fn serve_timer_disabled_committer_on_storage() {
         publication(&commit).await.0.content.unwrap().publication_id,
         initial.publication_id
     );
-    std::fs::write(&service, text.replace("committer=false", "committer=true")).unwrap();
+    std::fs::write(
+        &service,
+        text.replace_exactly("committer=false", "committer=true", 1),
+    )
+    .unwrap();
     let (process, log, started) = serve();
     let deadline = Instant::now() + Duration::from_secs(60);
     let published = loop {
@@ -411,22 +415,27 @@ async fn serve_isolates_failed_providers_while_publishing_on_storage() {
         &root,
         json!({"epoch":1,"content":[[doc("healthy","r1","fixture document 1")]]}),
     );
-    let mut command = super::coordination::worker_command(&service);
+    let mut command = super::hosts::worker_command(&service);
     // The default worker timeout keeps the hanging provider hung while the healthy one publishes.
     command.args(["writer", "serve", "--jobs", "5"]);
     let mut process =
-        super::coordination::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !root.join("hanger/entered").exists()
-        || !super::incremental::roots(&super::incremental::rows(&commit).await)
-            .contains(&"healthy".to_owned())
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a failed provider blocked healthy publication"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+        super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
+    wait_until_async(
+        "the hanging provider is entered and the healthy one published",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let entered = root.join("hanger/entered").exists();
+            let roots =
+                super::incremental_source::roots(&super::incremental_source::rows(&commit).await);
+            if entered && roots.contains(&"healthy".to_owned()) {
+                Ok(())
+            } else {
+                Err((entered, roots))
+            }
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -443,7 +452,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     };
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let (worker, commit, root) = fixture();
     let text = std::fs::read_to_string(&worker).unwrap();
     std::fs::write(
@@ -461,7 +470,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
     let resume = Arc::new(AtomicBool::new(false));
     let observed = fired.clone();
     let release = resume.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
         let selected = !after
             && request.starts_with("PUT ")
             && request.contains("/head.json")
@@ -481,7 +490,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
     let proxy_stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let (proxy, thread) =
-        super::corrections::proxy_at_boundary(endpoint.clone(), proxy_stop.clone(), hook);
+        super::boundary::proxy_at_boundary(endpoint.clone(), proxy_stop.clone(), hook);
     let mut _guard = thread;
     _guard.resume = resume.clone();
     let service = root.join("committer-host/shutdown.toml");
@@ -491,24 +500,28 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         &service,
         format!(
             "{}\n# fyrr-test-group-rows = 1\n[writer.commit]\ncoalescing_timer='1s'\n",
-            text.replace(&endpoint, &proxy)
+            text.replace_exactly(&endpoint, &proxy, 1)
         ),
     )
     .unwrap();
-    let mut process = super::coordination::CommitProcess::spawn_command(
-        &service,
-        &["writer", "serve"],
-        resume.clone(),
-    );
-    let started = Instant::now();
-    while !fired.load(Ordering::SeqCst) {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "first group never reached publication"
-        );
-        assert!(process.child().try_wait().unwrap().is_none());
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let mut process =
+        super::hosts::CommitProcess::spawn_command(&service, &["writer", "serve"], resume.clone());
+    wait_until_async(
+        "the first group reaches publication",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+        async || {
+            if fired.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            process
+                .child()
+                .try_wait()
+                .unwrap()
+                .map_or(Err("running"), |exit| panic!("the service exited: {exit}"))
+        },
+    )
+    .await;
     // The source keeps appending envelopes from its own host while publication is blocked.
     struct Refiller {
         stop: Arc<AtomicBool>,
@@ -546,14 +559,16 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
             }
         })),
     };
-    let started = Instant::now();
-    while count.load(Ordering::SeqCst) < 2 {
-        assert!(
-            started.elapsed() < Duration::from_secs(45),
-            "backlog was not refilled"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "the backlog is refilled twice",
+        Duration::from_secs(45),
+        Duration::from_millis(20),
+        async || {
+            let refills = count.load(Ordering::SeqCst);
+            (refills >= 2).then_some(()).ok_or(refills)
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -564,17 +579,13 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
         "current group was abandoned"
     );
     resume.store(true, Ordering::SeqCst);
-    let released = Instant::now();
-    loop {
-        if process.child().try_wait().unwrap().is_some() {
-            break;
-        }
-        assert!(
-            released.elapsed() < Duration::from_secs(20),
-            "shutdown drained the continuously refilled backlog"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until_async(
+        "shutdown ends without draining the continuously refilled backlog",
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        async || process.child().try_wait().unwrap().ok_or("running"),
+    )
+    .await;
     assert!(process.finish().status.success());
     let head = publication(&commit).await.0;
     assert_eq!(
@@ -603,7 +614,7 @@ async fn delta_shutdown_finishes_only_current_group_on_storage() {
 #[tokio::test]
 #[ignore = "real CLI service and local storage; scripts/ci"]
 async fn serve_runs_a_source_again_when_a_rejection_is_published_on_storage() {
-    use super::incremental::{envelopes, initial, publish_initial};
+    use super::incremental_source::{envelopes, initial, publish_initial};
     use fyrr_core::envelope::EnvelopePayload;
     use object_store::ObjectStoreExt;
     use std::sync::{Arc, atomic::AtomicBool};
@@ -636,30 +647,33 @@ async fn serve_runs_a_source_again_when_a_rejection_is_published_on_storage() {
     text.push_str("\n[writer.commit]\ncoalescing_timer='1s'\n");
     let service = root.join("service.toml");
     std::fs::write(&service, text).unwrap();
-    let mut command = super::coordination::worker_command(&service);
+    let mut command = super::hosts::worker_command(&service);
     command.args(["writer", "serve"]);
     let mut process =
-        super::coordination::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
+        super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
     // A replacement read ends with a complete-read envelope of a later generation.
-    let mut observed = false;
-    for _ in 0..120 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        observed = envelopes(&worker).await.iter().any(|(_, e)| {
-            e.source_id == "incremental"
-                && e.kind == fyrr_core::connector::SyncKind::Permissions
-                && e.rejection_generation > 0
-                && fyrr_writer::apply::complete_read(e)
-        });
-        if observed {
-            break;
-        }
-    }
+    wait_until_async(
+        "the rejection makes the source read again",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(500),
+        async || {
+            let observed = envelopes(&worker).await.iter().any(|(_, e)| {
+                e.source_id == "incremental"
+                    && e.kind == fyrr_core::connector::SyncKind::Permissions
+                    && e.rejection_generation > 0
+                    && fyrr_writer::apply::complete_read(e)
+            });
+            observed
+                .then_some(())
+                .ok_or("no complete read of a later generation")
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
         .unwrap();
     let result = process.finish();
-    assert!(observed, "the rejection did not make the source read again");
     assert!(result.status.success(), "{}", report(&result));
 }
 
@@ -691,28 +705,31 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
         &root,
         json!({"epoch":1,"content":[[doc("healthy","r1","fixture document 1")]]}),
     );
-    let mut command = super::coordination::worker_command(&service);
+    let mut command = super::hosts::worker_command(&service);
     command.args(["writer", "serve", "--jobs", "1"]);
     let mut process =
-        super::coordination::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
+        super::hosts::CommitProcess::from_command(command, Arc::new(AtomicBool::new(true)));
     let client = reqwest::Client::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut body = String::new();
-    while !body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ") {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no published round\n{body}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // The request and its body share the time left before the deadline.
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let request = client
-            .get(format!("http://{metrics}/metrics"))
-            .timeout(left);
-        if let Ok(response) = request.send().await {
-            body = response.text().await.unwrap_or_default();
-        }
-    }
+    let body = wait_until_async(
+        "the metrics show a published round",
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(100),
+        async || {
+            let request = client
+                .get(format!("http://{metrics}/metrics"))
+                .timeout(std::time::Duration::from_secs(5));
+            let body = match request.send().await {
+                Ok(response) => response.text().await.unwrap_or_default(),
+                Err(error) => return Err(error.to_string()),
+            };
+            if body.contains("fyrr_writer_commit_rounds_total{outcome=\"published\"} ") {
+                Ok(body)
+            } else {
+                Err(body)
+            }
+        },
+    )
+    .await;
     Command::new("kill")
         .args(["-TERM", &process.child().id().to_string()])
         .status()
@@ -742,7 +759,7 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
 #[ignore = "real writer executable on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
-    use super::write_api::{WRITE_KEY, Writer, configure, vector};
+    use super::write_service::{WRITE_KEY, Writer, configure, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");

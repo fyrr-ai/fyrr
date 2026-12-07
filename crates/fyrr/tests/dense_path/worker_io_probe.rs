@@ -24,11 +24,12 @@ fn copy_tree(source: &Path, target: &Path) {
 #[ignore = "diagnostic: threaded provider around a real revision callback"]
 async fn revision_callback_thread_progress_measurement_on_local_storage() {
     let setup = setup_sized(Backend::Local, 8);
-    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
-    incremental::publish_initial(&worker, &commit, &root);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    incremental_source::publish_initial(&worker, &commit, &root);
     let config = fyrr_core::config::load(&worker).unwrap().config;
     let (_, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
-    let template = incremental::envelopes(&worker)
+    let template = incremental_source::envelopes(&worker)
         .await
         .into_iter()
         .find(|(_, envelope)| {
@@ -136,7 +137,7 @@ Incremental.catch_revision_failure = _io_probe
     let observed = reads.clone();
     // The callback asks storage for each of the 64 waiting envelopes: a GET
     // that carries the e-tag of the kind's listing, where the scan kept the body.
-    let hook: corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !after
             && (request.starts_with("GET ") || request.starts_with("HEAD "))
             && request.contains("/envelopes/")
@@ -147,17 +148,17 @@ Incremental.catch_revision_failure = _io_probe
         }
         false
     });
-    let (endpoint, proxy) = corrections::proxy_at_boundary(
+    let (endpoint, proxy) = boundary::proxy_at_boundary(
         "local-storage".into(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let proxied = corrections::proxied(&worker, &endpoint);
-    incremental::input(
+    let proxied = boundary::proxied(&worker, &endpoint);
+    incremental_source::input(
         &root,
         json!({"epoch":2,"permissions":[[]],"_io_probe":metrics}),
     );
-    let output = coordination::worker_command(&proxied)
+    let output = hosts::worker_command(&proxied)
         .env("PYTHONPATH", &providers)
         .args([
             "writer",

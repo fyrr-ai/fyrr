@@ -17,7 +17,7 @@ fn fixture() -> (PathBuf, FixtureRoot) {
         serde_json::to_vec(&json!({"documents":documents,"cursor":"one"})).unwrap(),
     )
     .unwrap();
-    coordination::command(&config, &["writer", "namespace", "create"]);
+    hosts::command(&config, &["writer", "namespace", "create"]);
     (config, root)
 }
 
@@ -25,8 +25,8 @@ fn fixture() -> (PathBuf, FixtureRoot) {
 #[ignore = "real CLI sync, commit and fetch on local storage"]
 async fn connector_maps_are_stored_in_their_rows_and_fetched_with_them() {
     let (config, _root) = fixture();
-    coordination::worker_sync(&config, &["metadata", "--kind", "content", "--full"]);
-    coordination::command(&config, &["writer", "commit"]);
+    hosts::worker_sync(&config, &["metadata", "--kind", "content", "--full"]);
+    hosts::command(&config, &["writer", "commit"]);
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let listed = store
@@ -37,7 +37,7 @@ async fn connector_maps_are_stored_in_their_rows_and_fetched_with_them() {
         listed.objects.is_empty() && listed.common_prefixes.is_empty(),
         "connector maps were written beside the dataset"
     );
-    let rows = incremental::source_rows(&config, "metadata").await;
+    let rows = incremental_source::source_rows(&config, "metadata").await;
     assert_eq!(rows.num_rows(), 32);
     let roots = rows
         .column_by_name("root_id")
@@ -56,7 +56,7 @@ async fn connector_maps_are_stored_in_their_rows_and_fetched_with_them() {
         let map: Value = serde_json::from_slice(maps.value(row)).unwrap();
         assert_eq!(map, json!({"note": format!("shared-note-{}", n % 8)}));
     }
-    let fetched = super::tools::Mcp::open(&config).call(
+    let fetched = super::mcp::Mcp::open(&config).call(
         "fetch",
         json!({"source_id": "metadata", "root_id": "doc-11"}),
     );

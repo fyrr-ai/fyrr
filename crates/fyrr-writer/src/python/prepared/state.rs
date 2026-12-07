@@ -522,4 +522,76 @@ mod tests {
         drop(cache);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// An envelope body is taken from the index only while its object is
+    /// the one the index read: one written again since is refused.
+    #[test]
+    fn an_envelope_written_again_since_it_was_read_is_refused() {
+        use object_store::ObjectStoreExt;
+        let (_, root) = crate::lease::tests::local_config("rewritten-envelope");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='rewritten'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [[sources]]\nid='own'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        rt.block_on(crate::commit::create(&config)).unwrap();
+        let lease = rt
+            .block_on(crate::sync_lease::CursorLease::acquire(
+                &config,
+                "own",
+                SyncKind::Content,
+            ))
+            .unwrap();
+        let credentials = Vec::new();
+        let preparation = Preparation {
+            config: &config,
+            source: &config.sources[0],
+            kind: SyncKind::Content,
+            rt: &rt,
+            lease: &lease,
+            credentials: &credentials,
+        };
+        // An envelope of another source, under a name that is no envelope ID.
+        let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../../../fixtures/contracts/prepared-envelope/content.json"
+        ))
+        .unwrap();
+        envelope.namespace = config.namespace.name.clone();
+        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &envelope.namespace,
+            &envelope.source_id,
+            envelope.kind,
+            envelope.sequence,
+            envelope.rejection_generation,
+            envelope.cursor.start.as_deref(),
+            envelope.lease_generation,
+        );
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let path = namespace.join("envelopes").join("written.json");
+        let put = || {
+            rt.block_on(store.put(&path, fyrr_core::write_contract(&envelope).into()))
+                .unwrap()
+        };
+        put();
+        let head = rt
+            .block_on(fyrr_reader::storage::optional_head(&config))
+            .unwrap()
+            .unwrap();
+        let mut cache = CommandCache::default();
+        assert!(preparation.scan(&mut cache, &head).is_ok());
+        put();
+        assert_eq!(
+            preparation.scan(&mut cache, &head).err(),
+            Some(WriterError::RestoreHistoryIdentityChanged)
+        );
+        drop(cache);
+        rt.block_on(lease.release()).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
