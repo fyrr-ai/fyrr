@@ -4,7 +4,10 @@
 # write whose texts are embedded makes two: the model check and the embedding.
 # Main gives every request a limit of its own and accepts every write; the branch
 # refuses the third with `503 embedding_spend_limit_exceeded`, without
-# `Retry-After`. A write that brings its vector embeds nothing and is accepted.
+# `Retry-After`, and the next, which adds the attribute `review_field` (an int),
+# too, which publishes nothing: no schema change (review of #977). A write that
+# brings its vector embeds nothing and is accepted, also with a string
+# `review_field`, which main, having published the int, refuses.
 
 storage = ["local"]
 
@@ -14,8 +17,18 @@ why = "the process's limit is used up by the first two writes: the third is refu
 required = true
 
 [[expect]]
-match = '^(third write|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
-why = "the third write is not published: one document, its rows and its publication fewer, and what the snapshots and requests read of them"
+match = '^a write that adds an attribute \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
+why = "refused as the third; it publishes neither its row nor the attribute it adds"
+required = true
+
+[[expect]]
+match = '^a write with its vector \| (status: 400 -> 200|answer\.error: "attribute_type_mismatch" -> -|answer\.(upserted|deleted): - -> \d+)$'
+why = "main published review_field as an int with the write before; here it is not in the schema, and the string value is taken"
+required = true
+
+[[expect]]
+match = '^(third write|a write that adds an attribute|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
+why = "the refused writes are not published: their documents, rows, publications and attribute fewer, and what the snapshots and requests read of them; the string review_field published here instead"
 
 [fixture]
 sources = false
@@ -64,8 +77,12 @@ name = "third write"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "three", text = "the third text to embed" }] } }
 
 [[step]]
+name = "a write that adds an attribute"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "five", text = "a text that adds an attribute", review_field = 7 }] } }
+
+[[step]]
 name = "a write with its vector"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "four", text = "a text with its vector", vector = { "$vector" = 0 } }] } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "four", text = "a text with its vector", vector = { "$vector" = 0 }, review_field = "seven" }] } }
 
 [[step]]
 name = "stop the writer"

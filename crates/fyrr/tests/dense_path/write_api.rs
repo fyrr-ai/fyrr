@@ -4581,8 +4581,27 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
         (503, json!({"error": "embedding_spend_limit_exceeded"})),
         "the limit stays used up"
     );
-    let supplied =
-        json!({"upserts": [{"id": "v", "text": "brings its vector", "vector": vector(0, 1024)}]});
+    // A refused write that adds an attribute publishes nothing (review of #977).
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let before = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap();
+    let adds = json!({"upserts": [{"id": "r", "text": texts[7], "review_field": 7}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &adds).await,
+        (503, json!({"error": "embedding_spend_limit_exceeded"}))
+    );
+    let after = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.as_ref().map(|head| (&head.content, &head.policy)),
+        before.as_ref().map(|head| (&head.content, &head.policy)),
+        "the refused write published its attribute"
+    );
+    let supplied = json!({"upserts": [
+        {"id": "v", "text": "brings its vector", "vector": vector(0, 1024), "review_field": "seven"},
+    ]});
     assert_eq!(
         writer.post(WRITE_KEY, "dense-fixture", &supplied).await.0,
         200
