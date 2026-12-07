@@ -1,0 +1,95 @@
+# #918 (R2-10, E595-04): the reader writes and hashes a download off its
+# runtime, publishes the checksum and the blob there, and a start removes a
+# checksum left without its blob. A reader that downloads the namespace into
+# its mirror, and a second one that starts on that mirror and verifies it,
+# answer, read and keep the same as on main.
+
+[[expect]]
+match = '^query from the mirror \| metrics\.fyrr_reader_(mirror_bytes|object_store_bytes_total): '
+why = "on S3 the bytes the query adds to the mirror vary from run to run: main against main added 9665 or 27531"
+
+[fixture]
+documents = 8
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+metrics_listen = "127.0.0.1:{port2}"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query"
+# The reader prewarms the namespace in the background: on S3 a query that
+# starts at once races it, and main against main read 17 or 34 objects.
+sleep = 10
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+# On S3 the reader's prewarm races the query for the same files.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "start a reader on its mirror"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "query from the mirror"
+# The reader prewarms the namespace in the background: on S3 a query that
+# starts at once races it, and main against main read 17 or 34 objects.
+sleep = 10
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "stop the second reader"
+stop = "reader"
+snapshot = false
