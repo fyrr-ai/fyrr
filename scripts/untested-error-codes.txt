@@ -48,8 +48,6 @@ WriterError::lineage_invalid
 WriterError::listing_invalid
 WriterError::metrics_listen_unavailable
 WriterError::native_update_failed
-WriterError::prepared_fragment_invalid
-WriterError::prepared_schema_invalid
 WriterError::provider_invalid
 WriterError::restore_commit_failed
 WriterError::restore_history_identity_changed
