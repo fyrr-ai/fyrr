@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import time
-from bisect import bisect_left, bisect_right, insort
+from bisect import insort
 from dataclasses import replace
 
 from .._http import MAX_ENTRIES
@@ -33,6 +33,7 @@ from .auth import Identity
 from .client import ApiError, Client
 from .config import Scope, Settings
 from .feeds import Channel, ChannelCursor, Cursor, catalog, history, rotation
+from .listing import listing_ids
 from .permissions import AccessSnapshot, container
 from .windows import Message, WindowAnchor, build
 
@@ -471,135 +472,12 @@ class Slack(Connector[Settings, Scope]):
         }
         yield flush(self.state.encode())
 
-    def _listing_channel(self, channel, state, latest):
-        payloads = history(self.client, channel, 0, latest)
-        known_threads = set(self._refs(channel, "thread"))
-        messages = self._messages(payloads, known_threads)
-        windows = build(messages, [WindowAnchor(*a) for a in state.anchors])
-        roots = {
-            root(self.identity.workspace, channel.id, "window", item.start) for item in windows
-        }
-        for stamp in sorted(
-            {item.thread for item in messages if item.thread is not None} | known_threads
-        ):
-            thread = threads.read(
-                self.client, channel, stamp, self.scope.bots, self.context.limits.document_max_bytes
-            )
-            if thread and any(item.eligible for item in thread.messages):
-                roots.add(root(self.identity.workspace, channel.id, "thread", stamp))
-        # A re-keyed span or a new thread does not justify deleting its old
-        # published window until the canonical replacement is acknowledged.
-        candidates = {
-            root(self.identity.workspace, channel.id, "window", item.start): self._change(
-                channel, "window", item.start, item.messages
-            )
-            for item in windows
-        }
-        ordered = sorted((item for item in messages if item.eligible), key=lambda item: item.ts)
-        stamps = [item.ts for item in ordered]
-        owners = {
-            item.ts: root(self.identity.workspace, channel.id, "window", window.start)
-            for window in windows
-            for item in window.messages
-        }
-        examined = 0
-        for key in self.known:
-            parts = decode(key, self.identity.workspace)
-            if not parts or parts[:2] != (channel.id, "window") or key in roots:
-                continue
-            match = re.fullmatch(r"[0-9a-f]{64}:([0-9]{1,18})", self.known[key])
-            if not match:
-                roots.add(key)  # Unknown old span: no destructive inference.
-                continue
-            end = int(match[1])
-            live = ordered[bisect_left(stamps, parts[2]) : bisect_right(stamps, end)]
-            examined += len(live)
-            if examined > MAX_ENTRIES:
-                raise ValueError("slack_replacement_scan_limit")
-            replacements = {owners[item.ts] for item in live if item.ts in owners}
-            for stamp in {item.thread for item in live if item.thread is not None}:
-                thread = threads.read(
-                    self.client,
-                    channel,
-                    stamp,
-                    self.scope.bots,
-                    self.context.limits.document_max_bytes,
-                )
-                target = root(self.identity.workspace, channel.id, "thread", stamp)
-                if thread:
-                    candidates[target] = self._change(channel, "thread", stamp, thread.messages)
-                    replacements.add(target)
-            if live and (
-                not replacements
-                or any(
-                    target not in candidates
-                    or not isinstance(candidates[target], Upsert)
-                    or any(section.text == "\0" for section in candidates[target].sections)
-                    or self.known.get(target) != candidates[target].source_revision
-                    for target in replacements
-                )
-            ):
-                roots.add(key)
-        # A pending root born after the listing's as-of fence cannot be deleted.
-        for key in self.known:
-            parts = decode(key, self.identity.workspace)
-            if (
-                parts
-                and parts[0] == channel.id
-                and parts[2] > latest
-                and history(self.client, channel, parts[2], parts[2])
-            ):
-                roots.add(key)
-        if Channel.read(self.client, channel.id) != channel:
-            raise ValueError("slack_channel_changed_during_listing")
-        return roots
-
-    def _listing_ids(self):
-        previous = None
-        latest = self.client.now
-        for _ in range(3):
-            roots = set()
-            for identity, channel in list(self.channels.items()):
-                try:
-                    roots.update(
-                        self._listing_channel(
-                            channel, self.state.channels.get(identity, ChannelCursor()), latest
-                        )
-                    )
-                except ApiError as error:
-                    if not error.gone or identity not in self.known_ids:
-                        raise
-                    self.channels.pop(identity)
-                    self.gone.add(identity)
-            for identity, channel in list(self.channels.items()):
-                try:
-                    if Channel.read(self.client, identity) != channel:
-                        raise ValueError("slack_channel_changed_during_listing")
-                except ApiError as error:
-                    if not error.gone or identity not in self.known_ids:
-                        raise
-                    self.channels.pop(identity)
-                    self.gone.add(identity)
-            current, gone = catalog(self.client, self.scope, self.known_ids)
-            self.gone.update(gone)
-            # An authoritative loss during this pass remains out of scope even
-            # if conversations.list still returns its stale public metadata.
-            current = {key: value for key, value in current.items() if key not in self.gone}
-            self.channels = {key: value for key, value in self.channels.items() if key not in gone}
-            roots = {key for key in roots if key.split(":")[2] not in self.gone}
-            if current != self.channels:
-                raise ValueError("slack_catalog_changed_during_listing")
-            if roots == previous:
-                return roots
-            previous = roots
-        raise ValueError("slack_listing_did_not_converge")
-
     def listing(self, cursor):
         # Reconcile has its own cursor. Published root anchors are not a content
         # cursor: reconstruct the bounded seed ledger from live first messages.
         self._open()
         yield from self.listing_batches(
-            cursor, sorted(self._listing_ids()), lambda: self.context.next_revisions is not None
+            cursor, sorted(listing_ids(self)), lambda: self.context.next_revisions is not None
         )
 
     def _access(self):
@@ -615,7 +493,7 @@ class Slack(Connector[Settings, Scope]):
         if self.context.permissions == "fixed":
             return
         access = self._access()
-        roots = self._listing_ids() | set(self.known)
+        roots = listing_ids(self) | set(self.known)
         if len(roots) > MAX_ENTRIES:
             raise ValueError("slack_permission_snapshot_limit")
         grants = {
