@@ -603,3 +603,88 @@ async fn read_resources(
         json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":total,"startIndex":start,"itemsPerPage":page.len(),"Resources":page}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::config::{SecretRef, WriteApiSettings, WriterAdminConfig};
+
+    /// Operator tokens stored in the namespace: one long enough, one not.
+    const LONG: &str = "FYRR_ADMIN_LONG";
+    const SHORT: &str = "FYRR_ADMIN_SHORT";
+
+    fn reference(env: &str) -> SecretRef {
+        SecretRef { env: env.into() }
+    }
+
+    /// A namespace on local storage with an encryption key and the two stored tokens.
+    async fn stored_tokens() -> Config {
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_THREAD_ENCRYPTION_KEY".into(), "ab".repeat(32))
+        });
+        let (mut config, _) = crate::lease::tests::local_config("admin-codes");
+        config.identity.encryption_key = Some(reference("FYRR_THREAD_ENCRYPTION_KEY"));
+        let long = "a-token-of-sixteen-or-more";
+        crate::secrets::tests::store_credential(&mut config, LONG, long).await;
+        crate::secrets::tests::store_credential(&mut config, SHORT, "short").await;
+        config
+    }
+
+    /// `base` with an admin listener on `listen`, whose operator token is `token`.
+    fn listening(base: &Config, listen: &str, token: &str, tls_terminated: bool) -> Config {
+        let mut config = base.clone();
+        config.writer.serve.admin = Some(WriterAdminConfig {
+            listen: listen.into(),
+            operator_token: reference(token),
+            tls_terminated,
+        });
+        config
+    }
+
+    async fn refused(config: &Config) -> WriterError {
+        let (writes, _held) = tokio::sync::mpsc::unbounded_channel();
+        start(config, tokio_util::sync::CancellationToken::new(), writes)
+            .await
+            .expect_err("the service does not start")
+    }
+
+    /// What `fyrr writer serve` checks before it listens: each refusal has
+    /// its own closed code. Configuration validation refuses most of these
+    /// first, so only the function that listens reaches them all.
+    #[tokio::test]
+    async fn the_admin_listener_refuses_what_it_cannot_serve_with_a_code_each() {
+        let base = stored_tokens().await;
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap().to_string();
+        let local = |token| listening(&base, "127.0.0.1:0", token, false);
+        let mut scim = local(LONG);
+        scim.identity.directory.provider = DirectoryProvider::Scim;
+        let mut unset = scim.clone();
+        unset.identity.directory.credentials = None;
+        scim.identity.directory.credentials = Some(reference(LONG));
+        let mut uncommitted = local(LONG);
+        uncommitted.namespace.settings.write_api =
+            Some(serde_json::from_value::<WriteApiSettings>(json!({})).unwrap());
+        uncommitted.writer.serve.committer = false;
+        for (config, code) in [
+            (uncommitted, WriterError::WriteApiNeedsCommitter),
+            (
+                listening(&base, "not an address", LONG, false),
+                WriterError::AdminListenInvalid,
+            ),
+            (
+                listening(&base, "0.0.0.0:0", LONG, false),
+                WriterError::AdminTlsRequired,
+            ),
+            (local(SHORT), WriterError::AdminCredentialInvalid),
+            (unset, WriterError::CredentialUnavailable),
+            (scim, WriterError::AdminCredentialsMustDiffer),
+            (
+                listening(&base, &taken, LONG, false),
+                WriterError::AdminListenUnavailable,
+            ),
+        ] {
+            assert_eq!(refused(&config).await, code);
+        }
+    }
+}

@@ -1157,4 +1157,213 @@ mod tests {
         assert_eq!(codes.len(), errors.len());
         assert!(errors.iter().all(|e| e.to_string() == e.code()));
     }
+
+    use crate::testgen::Rng;
+
+    /// Generated names near the rule are accepted exactly as documented: not
+    /// reserved (a built-in column or a leading `_`), then a lowercase ASCII
+    /// letter and lowercase letters, digits and `_`, at most the bound.
+    #[test]
+    fn names_are_accepted_exactly_by_the_documented_rule() {
+        let mut rng = Rng::new(359);
+        let valid = ['a', 'q', 'z', '0', '9', '_'];
+        for case in 0..30_000 {
+            let chars = rng.size(MAX_NAME_BYTES);
+            // Valid characters at every length, then at most one that is not.
+            let mut name: Vec<char> = (0..chars).map(|_| *rng.pick(&valid)).collect();
+            if rng.chance(0.4) && !name.is_empty() {
+                let at = rng.index(name.len());
+                name[at] = rng.char_from(&['A', '-', ' ', 'é', '_', '0']);
+            }
+            let name: String = if rng.chance(0.05) {
+                rng.pick(&BUILT_IN_COLUMNS).to_string()
+            } else {
+                name.into_iter().collect()
+            };
+            let documented = if name.starts_with('_') || BUILT_IN_COLUMNS.contains(&name.as_str()) {
+                Err(AttributeError::NameReserved)
+            } else if name.len() <= MAX_NAME_BYTES
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                Ok(())
+            } else {
+                Err(AttributeError::NameInvalid)
+            };
+            assert_eq!(check_name(&name), documented, "case {case}: {name:?}");
+        }
+    }
+
+    /// A UUID parses exactly when it is 36 characters with dashes at 8, 13, 18
+    /// and 23 and hexadecimal digits of either case elsewhere; it parses to the
+    /// bytes its digits spell and is written back in lowercase, and every 16
+    /// bytes are written as a UUID that parses back to them.
+    #[test]
+    fn uuids_parse_exactly_by_the_documented_form_and_round_trip() {
+        let mut rng = Rng::new(487);
+        for case in 0..30_000 {
+            let bytes: [u8; 16] = std::array::from_fn(|_| rng.next_u64().to_le_bytes()[0]);
+            assert_eq!(parse_uuid(&format_uuid(bytes)), Some(bytes), "case {case}");
+            let mut chars: Vec<char> = format_uuid(bytes).chars().collect();
+            for _ in 0..rng.below(3) {
+                let at = rng.index(chars.len() + 1);
+                match rng.below(4) {
+                    0 if at < chars.len() => chars[at] = chars[at].to_ascii_uppercase(),
+                    1 if at < chars.len() => {
+                        chars.remove(at);
+                    }
+                    2 => chars.insert(at, rng.char_from(&['-', 'a', 'G', '0'])),
+                    _ if at < chars.len() => chars[at] = rng.char_from(&['-', 'b', 'x', '+']),
+                    _ => {}
+                }
+            }
+            let text: String = chars.into_iter().collect();
+            let dashes = [8, 13, 18, 23];
+            let documented = text.chars().count() == 36
+                && text.chars().enumerate().all(|(at, c)| {
+                    if dashes.contains(&at) {
+                        c == '-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                });
+            let parsed = parse_uuid(&text);
+            assert_eq!(parsed.is_some(), documented, "case {case}: {text:?}");
+            if let Some(parsed) = parsed {
+                assert_eq!(
+                    format_uuid(parsed),
+                    text.to_ascii_lowercase(),
+                    "case {case}"
+                );
+            }
+        }
+    }
+
+    fn generated_type(rng: &mut Rng) -> AttributeType {
+        let elements = [
+            ElementType::String,
+            ElementType::Int,
+            ElementType::Float,
+            ElementType::Bool,
+            ElementType::Datetime,
+            ElementType::Uint,
+            ElementType::Uuid,
+        ];
+        if rng.chance(0.3) {
+            AttributeType::Array(*rng.pick(&elements))
+        } else if rng.chance(0.1) {
+            AttributeType::Bytes
+        } else {
+            rng.pick(&elements).scalar()
+        }
+    }
+
+    fn generated_value(rng: &mut Rng, depth: u32) -> serde_json::Value {
+        use serde_json::Value;
+        match rng.below(if depth == 0 { 11 } else { 9 }) {
+            0 => Value::Null,
+            1 => json!(rng.chance(0.5)),
+            2 => {
+                let any = rng.next_u64() as i64;
+                json!(*rng.pick(&[0, -1, 7, i64::MIN, i64::MAX, any]))
+            }
+            3 => {
+                let any = rng.next_u64();
+                json!(*rng.pick(&[i64::MAX as u64 + 1, u64::MAX, any]))
+            }
+            4 => json!(*rng.pick(&[0.0, -0.0, 1.5, -2.5e300, f64::MIN_POSITIVE, 2.0])),
+            5 => json!(if rng.chance(0.2) {
+                "x".repeat(MAX_VALUE_BYTES - 1 + rng.index(3))
+            } else {
+                rng.text(8)
+            }),
+            6 => json!(format_uuid(std::array::from_fn(|_| rng
+                .next_u64()
+                .to_le_bytes()[0]))),
+            7 => json!(*rng.pick(&[
+                "2026-01-02T03:04:05Z",
+                "2026-01-02T03:04:05.123456789+14:00",
+                "9999-12-31T23:59:59Z",
+                "0000-01-01T00:00:00Z",
+                "2026-13-01T00:00:00Z",
+                "2026-01-02 03:04:05Z",
+            ])),
+            8 => json!(*rng.pick(&["", "AAEC", "AA==", "AA=", "!!", "YQ"])),
+            9 => Value::Array(
+                (0..rng.below(4))
+                    .map(|_| generated_value(rng, depth + 1))
+                    .collect(),
+            ),
+            _ => json!({ "k": generated_value(rng, depth + 1) }),
+        }
+    }
+
+    /// Whether a value resolved for an attribute of `kind` is of that type.
+    fn of_type(kind: AttributeType, value: &AttributeValue) -> bool {
+        use AttributeValue as V;
+        match (kind, value) {
+            (_, V::Null) => true,
+            (AttributeType::Array(element), V::Array(items)) => {
+                items
+                    .iter()
+                    .all(|item| !matches!(item, V::Null | V::Array(_)))
+                    && items.iter().all(|item| of_type(element.scalar(), item))
+            }
+            (AttributeType::String, V::String(_))
+            | (AttributeType::Int, V::Int(_))
+            | (AttributeType::Float, V::Float(_))
+            | (AttributeType::Bool, V::Bool(_))
+            | (AttributeType::Datetime, V::Datetime(_))
+            | (AttributeType::Uint, V::Uint(_))
+            | (AttributeType::Uuid, V::Uuid(_))
+            | (AttributeType::Bytes, V::Bytes(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Over generated schemas, names and values: a refused value leaves the
+    /// schema as it was; an accepted one only adds its own attribute, never
+    /// changes a declared type, is of the attribute's type, and resolves again
+    /// to the same value with the schema it left.
+    #[test]
+    fn resolving_only_adds_its_own_attribute_and_is_stable() {
+        let mut rng = Rng::new(590);
+        let names = ["a", "b", "c", "d", "e", "_x", "Bad", "source_id"];
+        for case in 0..20_000 {
+            let mut schema: AttributeSchema = (0..rng.below(4))
+                .map(|_| (rng.pick(&names[..5]).to_string(), generated_type(&mut rng)))
+                .collect();
+            if rng.chance(0.05) {
+                schema.extend((0..MAX_ATTRIBUTES).map(|n| (format!("f{n}"), AttributeType::Int)));
+            }
+            let name = *rng.pick(&names);
+            let value = generated_value(&mut rng, 0);
+            let before = schema.clone();
+            let context = format!("case {case}: {name} = {value} in {before:?}");
+            match resolve(&mut schema, name, &value) {
+                Err(_) => assert_eq!(schema, before, "{context}"),
+                Ok(typed) => {
+                    for (key, kind) in &before {
+                        assert_eq!(schema.get(key), Some(kind), "{context}");
+                    }
+                    assert!(
+                        schema
+                            .keys()
+                            .all(|key| key == name || before.contains_key(key)),
+                        "{context}"
+                    );
+                    if let Some(kind) = schema.get(name) {
+                        assert!(of_type(*kind, &typed), "{context}: {typed:?}");
+                    } else {
+                        assert_eq!(typed, AttributeValue::Null, "{context}");
+                    }
+                    let after = schema.clone();
+                    assert_eq!(resolve(&mut schema, name, &value), Ok(typed), "{context}");
+                    assert_eq!(schema, after, "{context}");
+                }
+            }
+        }
+    }
 }

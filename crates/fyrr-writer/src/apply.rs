@@ -1397,4 +1397,17 @@ mod tests {
         }
         std::fs::remove_dir_all(&directory).ok();
     }
+
+    /// An envelope of another kind than the stage that takes it is refused.
+    #[tokio::test]
+    async fn an_envelope_of_another_kind_is_refused() {
+        let (config, _) = crate::lease::tests::local_config("other-kind");
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+        let envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            initial_deletes(&config, &envelope, 1).await.unwrap_err(),
+            WriterError::EnvelopeInvalid
+        );
+    }
 }

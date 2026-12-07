@@ -578,4 +578,69 @@ mod tests {
         );
         assert_eq!(longest_lists(&config, Some(&none), &[&lists(1)]), none);
     }
+
+    fn fixture_manifest() -> ContentManifest {
+        serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap()
+    }
+
+    /// A served manifest of another chunk profile is not built on.
+    #[tokio::test]
+    async fn a_manifest_of_another_chunk_profile_is_not_built_on() {
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/profile");
+        let head: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        let at = Path::from(format!(
+            "{root}/{}",
+            head.content.as_ref().unwrap().manifest
+        ));
+        let mut manifest = fixture_manifest();
+        assert_ne!(manifest.chunk_profile, chunk_identity());
+        for (profile, refused) in [
+            (
+                manifest.chunk_profile.clone(),
+                Some(WriterError::ChunkProfileMismatch),
+            ),
+            (chunk_identity(), None),
+        ] {
+            manifest.chunk_profile = profile;
+            store
+                .put(&at, write_contract(&manifest).into())
+                .await
+                .unwrap();
+            assert_eq!(previous_manifest(&store, &root, &head).await.err(), refused);
+        }
+    }
+
+    /// A file of the table that storage does not show is not published
+    /// without its size.
+    #[tokio::test]
+    async fn a_file_storage_does_not_show_is_not_inventoried() {
+        let directory = std::env::temp_dir().join(format!("inventory-{}", std::process::id()));
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            directory.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/inventory");
+        let manifest = fixture_manifest();
+        assert_eq!(
+            file_inventory(&store, &root, &dataset, Some(&manifest), &[], &[])
+                .await
+                .err(),
+            Some(WriterError::FileInventoryUnavailable)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }

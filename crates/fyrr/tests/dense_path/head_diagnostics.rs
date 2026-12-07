@@ -20,7 +20,7 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
     let release = Arc::new(Mutex::new(None));
     let observed = Arc::new(AtomicBool::new(false));
     let watch = release.clone();
-    let hook: super::corrections::BoundaryHook = Arc::new(move |request, body, after| {
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
         if !after && request.starts_with("PUT ") && request.contains("/head.json") {
             let head: fyrr_core::publication::ServingHead =
                 fyrr_core::parse_contract(body).unwrap();
@@ -34,7 +34,7 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         false
     });
     let hit = observed.clone();
-    let transform: super::corrections::ResponseTransform = Arc::new(move |request, response| {
+    let transform: super::boundary::ResponseTransform = Arc::new(move |request, response| {
         if request.starts_with("PUT ")
             && request.contains("/head.json")
             && release
@@ -61,17 +61,16 @@ fn conditional_head_failure_classifies_untrusted_storage_error_on_real_s3() {
         }
     });
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (proxy, guard) = super::corrections::proxy_transform(
+    let (proxy, guard) = super::boundary::proxy_transform(
         endpoint.clone(),
         Arc::new(AtomicBool::new(false)),
         transform,
         Some(hook),
     );
     let text = std::fs::read_to_string(&config).unwrap();
-    assert!(text.contains(&endpoint));
-    let metered = sandbox.input("fyrr.toml", &text.replace(&endpoint, &proxy));
+    let metered = sandbox.input("fyrr.toml", &text.replace_exactly(&endpoint, &proxy, 1));
     let output = sandbox.run_command(
-        super::coordination::host_command(&metered),
+        super::hosts::host_command(&metered),
         ["writer", "commit"],
         &[],
     );
@@ -122,7 +121,7 @@ async fn ec2_metadata_opt_out_preserves_other_credential_sources_on_real_s3() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let command = |path: &Path, disabled: bool| {
-        let mut command = super::coordination::host_command(path);
+        let mut command = super::hosts::host_command(path);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AWS_") {
                 command.env_remove(key);

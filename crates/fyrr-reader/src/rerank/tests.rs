@@ -180,6 +180,42 @@ async fn payload_and_deadline_skip_before_spend_or_http() {
     assert_eq!(reranker.spent.load(Ordering::Relaxed), 0);
 }
 
+/// A provider that cannot be reached fails the call, charged as sent; a key
+/// whose variable is not set fails it before it is charged.
+#[tokio::test]
+async fn an_unreachable_provider_or_an_unset_key_fails_the_call() {
+    let mut config: RerankConfig =
+        serde_json::from_value(serde_json::json!({"endpoint":"http://127.0.0.1:9/rerank",
+        "model":"test",
+        "candidates":1,
+        "weight":1.0,
+        "deadline":"5s",
+        "spend_limit_microusd":100,
+        "max_call_cost_microusd":10}))
+        .unwrap();
+    let reranker = Reranker::new().unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let text = || vec!["text".to_owned()];
+    let ready = || std::future::ready(Ok(()));
+    assert_eq!(
+        reranker
+            .scores(&config, "q", text(), deadline, ready())
+            .await,
+        Err(ReaderError::RerankProviderFailed)
+    );
+    assert_eq!(reranker.spent.load(Ordering::Relaxed), 10);
+    config.api_key = Some(fyrr_core::config::SecretRef {
+        env: "FYRR_TEST_UNSET_RERANK_KEY".into(),
+    });
+    assert_eq!(
+        reranker
+            .scores(&config, "q", text(), deadline, ready())
+            .await,
+        Err(ReaderError::RerankProviderFailed)
+    );
+    assert_eq!(reranker.spent.load(Ordering::Relaxed), 10);
+}
+
 #[test]
 fn clients_that_share_a_counter_share_the_limit() {
     let config: RerankConfig =

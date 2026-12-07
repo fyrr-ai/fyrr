@@ -43,7 +43,7 @@ pub(super) fn read_ok(worker: &Path) {
 
 /// Whether `u` reads `a`.
 pub(super) fn reads(worker: &Path) -> bool {
-    crate::dense_path::tools::Mcp::open(worker)
+    crate::dense_path::mcp::Mcp::open(worker)
         .call("fetch", json!({"source_id":"incremental","root_id":"a"}))["structuredContent"]["documents"]
         .as_array()
         .is_some_and(|d| !d.is_empty())
@@ -95,7 +95,7 @@ pub(super) fn cut(
     let seen = Arc::new(AtomicUsize::new(0));
     let count = seen.clone();
     let lost = std::sync::Mutex::new(None::<String>);
-    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+    let hook: crate::dense_path::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         if !request.starts_with("PUT ") {
             return false;
         }
@@ -116,12 +116,12 @@ pub(super) fn cut(
         }
         at >= writes && cut != Cut::Answer
     });
-    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = crate::dense_path::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let output = command(&crate::dense_path::corrections::proxied(config, &endpoint));
+    let output = command(&crate::dense_path::boundary::proxied(config, &endpoint));
     drop(proxy);
     fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
     (output, seen.load(Ordering::SeqCst) > writes)
@@ -375,7 +375,7 @@ async fn incremental_a_lost_members_cursor_passes_over_no_removal_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_lost_members_cursor_waits_for_a_publication_in_flight_on_storage() {
-    use crate::dense_path::corrections::{RequestGate, proxied, proxy_at_boundary};
+    use crate::dense_path::boundary::{RequestGate, proxied, proxy_at_boundary};
     let (worker, commit, root) = published();
     input(&root, snapshot(2, false));
     read_ok(&worker);
@@ -617,8 +617,8 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
         let from = cursor_of(&worker, SyncKind::Members).await;
         assert_eq!(from.rejection_generation > 0, lost.is_some());
         assert_eq!(from.completed_generation > 0, lost == Some(true));
-        let to = crate::dense_path::namespace_copy::elsewhere(&worker, "members-copy", None);
-        crate::dense_path::namespace_copy::copied(&worker, &to);
+        let to = crate::dense_path::namespaces::elsewhere(&worker, "members-copy", None);
+        crate::dense_path::namespaces::copied(&worker, &to);
         assert!(cursor_of(&to, SyncKind::Members).await.last.is_none());
         settled(&to, &[]);
         let content = |epoch: u64, change: Value| {
@@ -779,17 +779,17 @@ pub(super) async fn named(config: &Path) -> (BTreeSet<String>, ServingHead) {
 pub(super) fn refusing(
     config: &Path,
     part: &'static str,
-) -> (PathBuf, crate::dense_path::corrections::ProxyGuard) {
-    let hook: crate::dense_path::corrections::BoundaryHook = Arc::new(move |request, _, after| {
+) -> (PathBuf, crate::dense_path::boundary::ProxyGuard) {
+    let hook: crate::dense_path::boundary::BoundaryHook = Arc::new(move |request, _, after| {
         let line = request.lines().next().unwrap_or_default();
         !after && line.starts_with("PUT ") && line.contains(part)
     });
-    let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = crate::dense_path::boundary::proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    let config = crate::dense_path::corrections::proxied(config, &endpoint);
+    let config = crate::dense_path::boundary::proxied(config, &endpoint);
     (config, proxy)
 }
 
@@ -811,7 +811,7 @@ async fn delete(config: &Path, objects: &BTreeSet<String>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_storage() {
-    use crate::dense_path::identity::{publish_held, pull, snapshot as directory, stored, user};
+    use crate::dense_path::directory::{publish_held, pull, snapshot as directory, stored, user};
     let (worker, commit, root) = published();
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let before = input_objects(&worker).await;
@@ -836,7 +836,7 @@ async fn incremental_a_late_delete_hits_no_identity_input_of_a_later_holder_on_s
         .push(user(&loaded.config, "fixture@example.test"));
     let (refused, proxy) = refusing(&commit, "/identity/");
     let dies_committing = || {
-        let died = crate::dense_path::coordination::host_command(&refused)
+        let died = crate::dense_path::hosts::host_command(&refused)
             .args(["writer", "commit"])
             .output()
             .unwrap();

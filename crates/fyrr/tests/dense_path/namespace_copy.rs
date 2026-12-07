@@ -4,59 +4,12 @@
 //! namespace and the next run completes it, and a key that is not the source's
 //! is refused. A destination that overlaps the source's storage is refused, also
 //! on S3.
+use super::namespaces::{copied, copy, elsewhere, storage_of, walk};
 use super::*;
 use futures::TryStreamExt;
 use fyrr_core::config::StorageBackend;
 use fyrr_core::connector::CursorState;
 use std::collections::BTreeSet;
-
-pub(super) fn storage_of(config: &Path) -> PathBuf {
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let Some(StorageBackend::Local { root }) = loaded.config.storage.backend() else {
-        panic!("local fixture");
-    };
-    root
-}
-
-/// The configuration of the same namespace in another local storage, with the
-/// key of `config` unless `key` names another variable.
-pub(super) fn elsewhere(config: &Path, suffix: &str, key: Option<&str>) -> PathBuf {
-    let storage = storage_of(config).display().to_string();
-    let mut text = std::fs::read_to_string(config)
-        .unwrap()
-        .replace(&storage, &format!("{storage}-{suffix}"));
-    if let Some(key) = key {
-        text = text.replace(
-            "hashing_key = { env = \"FYRR_TEST_SECRET\" }",
-            &format!("hashing_key = {{ env = \"{key}\" }}"),
-        );
-    }
-    let path = config.with_file_name(format!("{suffix}.toml"));
-    std::fs::write(&path, text).unwrap();
-    path
-}
-
-fn copy(config: &Path, to: &Path) -> Output {
-    std::process::Command::new(crate::common::binary())
-        .arg("--config")
-        .arg(config)
-        .args(["writer", "namespace", "copy", "--to-config"])
-        .arg(to)
-        .env("FYRR_TEST_OTHER_KEY", "another key")
-        .output()
-        .unwrap()
-}
-
-pub(super) fn copied(config: &Path, to: &Path) -> Value {
-    let output = copy(config, to);
-    assert!(
-        output.status.success(),
-        "copy to {}: {}",
-        to.display(),
-        report(&output)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
-}
 
 /// `writer sync` prints a line for each source.
 fn sync(config: &Path) {
@@ -67,17 +20,6 @@ fn sync(config: &Path) {
 fn refused(output: &Output, code: &str) {
     assert!(!output.status.success(), "{code}: {}", report(output));
     assert!(report(output).contains(code), "{code}: {}", report(output));
-}
-
-pub(super) fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
 }
 
 /// Every object of a namespace with its size and time of change.
@@ -112,7 +54,7 @@ fn visible(config: &Path) {
         hits.iter().all(|hit| hit["source_id"] != "denied"),
         "the access of the copy is the source's: {search}"
     );
-    let mut client = super::tools::Mcp::open(config);
+    let mut client = super::mcp::Mcp::open(config);
     let denied = client.call("fetch", json!({"source_id": "denied", "root_id": "0.txt"}));
     assert_eq!(
         denied["structuredContent"]["documents"],
@@ -137,7 +79,7 @@ fn visible(config: &Path) {
 }
 
 fn fetched(config: &Path, root_id: &str) -> String {
-    let mut client = super::tools::Mcp::open(config);
+    let mut client = super::mcp::Mcp::open(config);
     let found = client.call("fetch", json!({"source_id": "allowed", "root_id": root_id}));
     found["structuredContent"]["documents"].to_string()
 }
@@ -179,7 +121,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     let text = std::fs::read_to_string(&keyed).unwrap();
     std::fs::write(
         &keyed,
-        text.replacen("[storage]\n", "[storage]\nkms_key_id = \"alias/x\"\n", 1),
+        text.replace_exactly("[storage]\n", "[storage]\nkms_key_id = \"alias/x\"\n", 1),
     )
     .unwrap();
     refused(&copy(&config, &keyed), "storage.kms_key_id");
@@ -190,7 +132,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
 
     // The source is quiet: a copy reads it and changes none of its objects.
     let before = objects(&storage);
-    let (source_head, source_manifest) = super::coordination::publication(&config).await;
+    let (source_head, source_manifest) = super::hosts::publication(&config).await;
     let backup = elsewhere(&config, "b", None);
     let done = copied(&config, &backup);
     assert_eq!(done["copied"], true, "{done}");
@@ -208,7 +150,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     );
 
     // One version, found with the same access, and as whole as the source.
-    let (head, manifest) = super::coordination::publication(&backup).await;
+    let (head, manifest) = super::hosts::publication(&backup).await;
     assert_eq!(manifest.sequence, source_manifest.sequence);
     assert_ne!(head.incarnation, source_head.incarnation);
     // The same index segments, with the partition counts of the source's, and the
@@ -227,8 +169,8 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     success(&backup, &["reader", "check"]);
     assert_eq!(success(&backup, &["writer", "verify"])["verified"], true);
     assert_eq!(
-        super::coordination::pinned_count(&backup).await,
-        super::coordination::pinned_count(&config).await
+        super::hosts::pinned_count(&backup).await,
+        super::hosts::pinned_count(&config).await
     );
     visible(&backup);
 
@@ -350,7 +292,7 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
         let path = root.join(path);
         std::fs::write(
             &path,
-            text.replace(&format!("\"{base}\""), &format!("\"{uri}\"")),
+            text.replace_exactly(&format!("\"{base}\""), &format!("\"{uri}\""), 1),
         )
         .unwrap();
         path
@@ -414,7 +356,7 @@ async fn overlapping_destinations_are_refused(backend: Backend) {
 
     // The same prefix of another bucket, which does not exist.
     if uri.starts_with("s3://") {
-        let to = at("to.toml", &uri.replacen("s3://", "s3://other-", 1));
+        let to = at("to.toml", &uri.replace_exactly("s3://", "s3://other-", 1));
         refused(&copy(&config, &to), "storage_unavailable");
     }
     // Other storages, although the one name starts with the other.
@@ -436,4 +378,51 @@ async fn overlapping_destinations_are_refused_on_local_storage() {
 #[ignore = "real executable and RustFS fixture; scripts/ci"]
 async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
+}
+
+/// A copy of what cannot be copied whole is refused by a code of its own, and
+/// writes nothing: identity inputs are sealed for the storage they are in, and
+/// a data file of the published version that is not the size it was
+/// published at is not the file that version names.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_is_refused_for_a_source_with_identity_inputs_or_a_changed_file_on_local_storage() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let to = elsewhere(&commit, "refused", None);
+    refused(&copy(&commit, &to), "copy_inputs_unsupported");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let (_, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    let mut files = Vec::new();
+    walk(
+        &storage_of(&commit).join("namespaces/dense-fixture"),
+        &mut files,
+    );
+    let data = files
+        .iter()
+        .find(|file| file.to_string_lossy().contains("/data/"))
+        .expect("a data file");
+    let size = std::fs::metadata(data).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(data)
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    let to = elsewhere(&commit, "refused", None);
+    refused(&copy(&commit, &to), "copy_incomplete");
+    std::fs::remove_dir_all(storage_of(&to)).ok();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

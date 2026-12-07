@@ -626,6 +626,97 @@ mod tests {
         assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
     }
 
+    fn scratch_config(scratch: &Scratch, embedding: &str) -> Config {
+        fyrr_core::config::parse(&format!(
+            "[namespace]\nname='refused'\n[storage]\nuri='file://{0}/storage'\n\
+             [embedding]\n{embedding}\nlocal_cache='{0}/cache'\n",
+            scratch.0.display()
+        ))
+        .unwrap()
+        .config
+    }
+
+    /// A cache directory that others may read is refused: the vectors of the
+    /// documents stay the writer's.
+    #[test]
+    fn a_cache_directory_others_may_read_is_refused() {
+        let scratch = Scratch::new();
+        let config = scratch_config(&scratch, "endpoint=''");
+        let opened = WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap();
+        let (scope, _) = opened.shared.clone().unwrap();
+        fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterError::EmbeddingLocalCacheConfigurationInvalid
+        );
+    }
+
+    /// A text to embed without an endpoint, a key whose variable is not set
+    /// and a profile of no dimensions are refused before any request.
+    #[tokio::test]
+    async fn an_embedding_no_provider_could_answer_is_refused_before_a_request() {
+        let scratch = Scratch::new();
+        let config = scratch_config(&scratch, "endpoint=''");
+        let mut embedding = WriterEmbedding::open(&config, "source").await.unwrap();
+        embedding.start().await.unwrap();
+        assert_eq!(
+            embedding.embed(&["text"]).await.unwrap_err(),
+            WriterError::EmbeddingConfigurationInvalid
+        );
+        // Nothing listens on the port: a request would fail otherwise.
+        let mut config = scratch_config(
+            &scratch,
+            "endpoint='http://127.0.0.1:9/v1'\ndimensions=512\n\
+             spend={limit_microusd=10,max_call_microusd=1}\n\
+             api_key={env='FYRR_TEST_UNSET_EMBEDDING_KEY'}",
+        );
+        let mut embedding = WriterEmbedding::open(&config, "source").await.unwrap();
+        assert_eq!(
+            embedding.start().await.unwrap_err(),
+            WriterError::EmbeddingCredentialsUnavailable
+        );
+        config.embedding.api_key = None;
+        config.embedding.dimensions = 0;
+        let mut embedding = WriterEmbedding::open(&config, "source").await.unwrap();
+        assert_eq!(
+            embedding.start().await.unwrap_err(),
+            WriterError::EmbeddingProfileInvalid
+        );
+        assert_eq!(embedding.stats.calls, 0);
+    }
+
+    #[test]
+    #[ignore = "child of the embedding cap test"]
+    fn unparsable_cap_child_process() {
+        let scratch = Scratch::new();
+        let config = scratch_config(&scratch, "endpoint=''");
+        assert_eq!(
+            WriterEmbedding::open_shared(&config, "source", Arc::default()).unwrap_err(),
+            WriterError::EmbeddingSpendConfigurationInvalid
+        );
+    }
+
+    /// The spend cap a sync gives its worker is a number of microdollars;
+    /// anything else is refused before the worker embeds.
+    #[test]
+    fn an_unparsable_cap_is_refused() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "embedding::tests::unparsable_cap_child_process",
+            ])
+            .env("FYRR_WRITER_EMBEDDING_CAP", "ten")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[tokio::test]
     #[ignore = "diagnostic: local embedding cache on one runtime thread"]
     async fn local_cache_runtime_io_measurement() {

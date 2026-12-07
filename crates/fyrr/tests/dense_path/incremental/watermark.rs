@@ -495,8 +495,8 @@ async fn incremental_copies_and_new_namespaces_start_without_a_watermark_on_stor
         }
         publish(&commit);
     }
-    let to = super::super::namespace_copy::elsewhere(&worker, "watermark-copy", None);
-    super::super::namespace_copy::copied(&worker, &to);
+    let to = super::super::namespaces::elsewhere(&worker, "watermark-copy", None);
+    super::super::namespaces::copied(&worker, &to);
     assert_eq!(stored(&to).await["chains"], json!({}));
     assert_eq!(open(&to).await, [""; 0]);
     for kind in kinds {
@@ -524,7 +524,7 @@ async fn incremental_copies_and_new_namespaces_start_without_a_watermark_on_stor
     let export = root.join("export");
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    super::super::namespace_delete::export_namespace(store.as_ref(), &ns, &export).await;
+    super::super::namespaces::export_namespace(store.as_ref(), &ns, &export).await;
     command(
         &commit,
         &[
@@ -983,18 +983,18 @@ async fn incremental_a_purge_deletes_the_files_no_kept_version_names_on_storage(
     for deletes in 0.. {
         let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = seen.clone();
-        let hook: crate::dense_path::corrections::BoundaryHook =
+        let hook: crate::dense_path::boundary::BoundaryHook =
             std::sync::Arc::new(move |request, _, after| {
                 !after
                     && request.starts_with("DELETE ")
                     && count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= deletes
             });
-        let (endpoint, proxy) = crate::dense_path::corrections::proxy_at_boundary(
+        let (endpoint, proxy) = crate::dense_path::boundary::proxy_at_boundary(
             std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hook,
         );
-        let config = crate::dense_path::corrections::proxied(&commit, &endpoint);
+        let config = crate::dense_path::boundary::proxied(&commit, &endpoint);
         let output = host_command(&config).args(purge).output().unwrap();
         drop(proxy);
         fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
