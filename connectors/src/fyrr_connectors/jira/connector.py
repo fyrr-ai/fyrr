@@ -413,6 +413,53 @@ class Jira(Connector[Settings, Scope]):
             identity: IssueBinding.from_revision(revision)
             for identity, revision in self.ids.items()
         }
+        projects = self._access_projects(graph, descriptors)
+        before_hash = graph.membership_hash()
+        holder_types = graph.holder_type_hash()
+        upper = self.client.now
+        lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
+        candidates = issues.candidates(self, lower, upper)
+        rotated, marker, complete = rotation(
+            self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
+        )
+        for identity in rotated:
+            candidates.setdefault(identity, None)
+        # A policy change must revoke direct users now, not on the next rotation.
+        if self.state.policies != before_hash or self.state.holder_types != holder_types:
+            self._access_revoked(graph, descriptors, projects, candidates, holder_types)
+        documents = self._access_documents(graph, descriptors, candidates, lower)
+        for identity, binding in descriptors.items():
+            if binding and binding.project in self.gone:
+                documents[identity] = DocumentPermission(
+                    root_id=self._root(identity),
+                    permission_revision=digest(["gone"]),
+                    readers=(),
+                    containers=(),
+                )
+        if not self._projects_held():
+            raise ValueError("jira_project_changed_during_read")
+        groups = graph.finish()
+        grants = self._access_grants(graph, projects)
+        self.state.updated = upper
+        if lower == 0:
+            self.state.full = upper
+        self.state.marker = marker
+        self.state.step = self.client.now
+        if complete or not self.state.start:
+            self.state.start = self.client.now
+        self.state.policies = graph.membership_hash()
+        self.state.holder_types = holder_types
+        return (
+            tuple(documents.values()),
+            tuple(grants),
+            groups,
+            graph.directory.users(self.settings),
+        )
+
+    def _access_projects(self, graph, descriptors):
+        """The projects of the scope and of what is published, with their policies
+        and the audiences of the published bindings in `graph`; the ones gone are
+        noted."""
         bound = {b.project for b in descriptors.values() if b}
         projects = set(self.scope.projects) | bound
         if self.scope.projects:
@@ -433,67 +480,64 @@ class Jira(Connector[Settings, Scope]):
             graph.audience(binding.project, binding.level)
             for target in binding.targets:
                 graph.audience(binding.project, binding.level, target)
-        before_hash = graph.membership_hash()
-        holder_types = graph.holder_type_hash()
-        upper = self.client.now
-        lower = 0 if not self.state.full or upper - self.state.full >= 43200 else self.state.updated
-        candidates = issues.candidates(self, lower, upper)
-        rotated, marker, complete = rotation(
-            self.ids, self.state.marker, upper - self.state.step if self.state.step else 900
-        )
-        for identity in rotated:
-            candidates.setdefault(identity, None)
-        # A policy change must revoke direct users now, not on the next rotation.
-        if self.state.policies != before_hash or self.state.holder_types != holder_types:
-            for project in sorted(projects - self.gone):
-                graph.project(project)
-                if self.state.holder_types != holder_types:
-                    candidates.update(issues.candidates(self, extra=f"project = {project}"))
-                    continue
-                levels = set(graph.levels[project]) | {
-                    b.level
-                    for b in descriptors.values()
-                    if b and b.project == project and b.level is not None
-                }
-                for level in levels:
-                    candidates.update(
-                        issues.candidates(self, extra=f"project = {project} AND level = {level}")
+        return projects
+
+    def _access_revoked(self, graph, descriptors, projects, candidates, holder_types):
+        """Adds to `candidates` every issue a changed policy may revoke a reader
+        of: a policy change must revoke direct users now, not on the next rotation."""
+        for project in sorted(projects - self.gone):
+            graph.project(project)
+            if self.state.holder_types != holder_types:
+                candidates.update(issues.candidates(self, extra=f"project = {project}"))
+                continue
+            levels = set(graph.levels[project]) | {
+                b.level
+                for b in descriptors.values()
+                if b and b.project == project and b.level is not None
+            }
+            for level in levels:
+                candidates.update(
+                    issues.candidates(self, extra=f"project = {project} AND level = {level}")
+                )
+            # Previously dynamic bindings also need a record when their holder disappears.
+            old = [
+                identity
+                for identity, b in descriptors.items()
+                if b and b.project == project and b.dynamic and b.level is None
+            ]
+            for offset in range(0, len(old), 100):
+                values = old[offset : offset + 100]
+                candidates.update(
+                    issues.candidates(
+                        self,
+                        extra="project = "
+                        + str(project)
+                        + " AND id in ("
+                        + ",".join(map(str, values))
+                        + ")",
                     )
-                # Previously dynamic bindings also need a record when their holder disappears.
-                old = [
-                    identity
-                    for identity, b in descriptors.items()
-                    if b and b.project == project and b.dynamic and b.level is None
-                ]
-                for offset in range(0, len(old), 100):
-                    values = old[offset : offset + 100]
-                    candidates.update(
-                        issues.candidates(
-                            self,
-                            extra="project = "
-                            + str(project)
-                            + " AND id in ("
-                            + ",".join(map(str, values))
-                            + ")",
-                        )
+                )
+            terms = []
+            for holder in graph.rules[project]:
+                kind = holder["type"]
+                if kind in ("reporter", "assignee"):
+                    terms.append(kind + " IS NOT EMPTY")
+                elif kind in ("userCF", "groupCF"):
+                    value = field_id(holder)
+                    terms.append("cf[" + value[12:] + "] IS NOT EMPTY")
+            if terms:
+                candidates.update(
+                    issues.candidates(
+                        self,
+                        extra=f"project = {project} AND level IS EMPTY AND ("
+                        + " OR ".join(terms)
+                        + ")",
                     )
-                terms = []
-                for holder in graph.rules[project]:
-                    kind = holder["type"]
-                    if kind in ("reporter", "assignee"):
-                        terms.append(kind + " IS NOT EMPTY")
-                    elif kind in ("userCF", "groupCF"):
-                        value = field_id(holder)
-                        terms.append("cf[" + value[12:] + "] IS NOT EMPTY")
-                if terms:
-                    candidates.update(
-                        issues.candidates(
-                            self,
-                            extra=f"project = {project} AND level IS EMPTY AND ("
-                            + " OR ".join(terms)
-                            + ")",
-                        )
-                    )
+                )
+
+    def _access_documents(self, graph, descriptors, candidates, lower):
+        """The permissions of the issues of `candidates`, each read canonically,
+        and of those changed meanwhile, until a read finds none changed."""
         observed = {}
         documents = {}
         for _ in range(3):
@@ -515,7 +559,7 @@ class Jira(Connector[Settings, Scope]):
                         )
                     ):
                         raise ValueError("jira_published_visibility_stale")
-                    targets, dynamic, groups = self._content_binding(issue, comments)
+                    targets, dynamic, _groups = self._content_binding(issue, comments)
                     project = number(issue["fields"]["project"]["id"])
                     level = render.number_level(issue["fields"])
                     graph.audience(project, level)
@@ -562,17 +606,10 @@ class Jira(Connector[Settings, Scope]):
             candidates = late
         else:
             raise ValueError("jira_permission_discovery_did_not_converge")
-        for identity, binding in descriptors.items():
-            if binding and binding.project in self.gone:
-                documents[identity] = DocumentPermission(
-                    root_id=self._root(identity),
-                    permission_revision=digest(["gone"]),
-                    readers=(),
-                    containers=(),
-                )
-        if not self._projects_held():
-            raise ValueError("jira_project_changed_during_read")
-        groups = graph.finish()
+        return documents
+
+    def _access_grants(self, graph, projects):
+        """The grant of each project: its policy, or nobody once it is gone."""
         grants = []
         for project in sorted(projects | set(graph.rules)):
             readers = () if project in self.gone else (policy_token(self.identity.cloud, project),)
@@ -584,21 +621,7 @@ class Jira(Connector[Settings, Scope]):
                     readers=readers,
                 )
             )
-        self.state.updated = upper
-        if lower == 0:
-            self.state.full = upper
-        self.state.marker = marker
-        self.state.step = self.client.now
-        if complete or not self.state.start:
-            self.state.start = self.client.now
-        self.state.policies = graph.membership_hash()
-        self.state.holder_types = holder_types
-        return (
-            tuple(documents.values()),
-            tuple(grants),
-            groups,
-            graph.directory.users(self.settings),
-        )
+        return grants
 
     def permissions(self, cursor):
         if self.context.permissions == "fixed":
