@@ -29,7 +29,7 @@ fn failed_worker(at: chrono::DateTime<chrono::Utc>, retry_at: chrono::DateTime<c
 
 /// Workers have their existing independent process deadlines even during commits.
 #[allow(clippy::print_stderr)]
-pub async fn run(
+pub(crate) async fn run(
     loaded: &LoadedConfig,
     path: &Path,
     jobs: usize,

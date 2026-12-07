@@ -20,7 +20,7 @@ use serde::Serialize;
 
 /// Bounds of one content batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Limits {
+pub(crate) struct Limits {
     pub max_rows: u64,
     /// The bytes of an envelope, counted across every Arrow buffer.
     pub max_bytes: u64,
@@ -31,7 +31,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn for_source(
+    pub(crate) fn for_source(
         config: &fyrr_core::config::Config,
         source: &fyrr_core::config::SourceConfig,
     ) -> Self {
@@ -48,7 +48,7 @@ impl Limits {
 /// What one sync kind produced; counts only, never values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct KindStats {
+pub(crate) struct KindStats {
     pub batches: u64,
     pub upserts: u64,
     pub deletes: u64,
@@ -73,7 +73,7 @@ pub struct KindStats {
 
 /// Checks batches of one sync kind of one source, in order.
 #[derive(Debug)]
-pub struct BatchChecker {
+pub(crate) struct BatchChecker {
     source_id: String,
     kind: SyncKind,
     pub(crate) limits: Limits,
@@ -87,7 +87,7 @@ pub struct BatchChecker {
 /// as it is, or a description, which it reports as `batch_rejected`. A
 /// description never selects a code.
 #[derive(Debug)]
-pub enum BatchRejection {
+pub(crate) enum BatchRejection {
     Code(WriterError),
     Invalid(String),
 }
@@ -116,7 +116,12 @@ impl std::fmt::Display for BatchRejection {
 }
 
 impl BatchChecker {
-    pub fn new(source_id: &str, kind: SyncKind, limits: Limits, cursor: Option<String>) -> Self {
+    pub(crate) fn new(
+        source_id: &str,
+        kind: SyncKind,
+        limits: Limits,
+        cursor: Option<String>,
+    ) -> Self {
         Self {
             source_id: source_id.to_owned(),
             kind,
@@ -130,7 +135,7 @@ impl BatchChecker {
     /// Checks one batch: `header` is the contract JSON (content rows
     /// excluded), `rows` the Arrow rows of a content batch. Returns the
     /// batch, a content one with the changes of its rows.
-    pub fn check(
+    pub(crate) fn check(
         &mut self,
         header: &str,
         rows: Option<&RecordBatch>,
@@ -138,7 +143,7 @@ impl BatchChecker {
         self.check_inner(header, rows, false)
     }
 
-    pub fn check_prepared(
+    pub(crate) fn check_prepared(
         &mut self,
         header: &str,
         rows: Option<&RecordBatch>,
@@ -310,7 +315,7 @@ pub(crate) fn rows_bytes(rows: &RecordBatch) -> Option<u64> {
 
 /// Reads document-change rows after checking their schema (contract name,
 /// known major, every field's type and nullability).
-pub fn document_changes(rows: &RecordBatch) -> Result<Vec<DocumentChange>, String> {
+pub(crate) fn document_changes(rows: &RecordBatch) -> Result<Vec<DocumentChange>, String> {
     check_document_changes_schema(rows.schema().as_ref()).map_err(|error| error.to_string())?;
     let columns = Columns::new(rows)?;
     (0..rows.num_rows())

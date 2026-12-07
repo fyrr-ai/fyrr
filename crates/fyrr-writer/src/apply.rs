@@ -6,7 +6,7 @@ mod row_state;
 
 /// What the content of a publication wrote.
 #[derive(Debug, Default)]
-pub struct Written {
+pub(crate) struct Written {
     /// The rows that each document, by source and root, was last replaced with.
     pub rows: BTreeMap<(String, String), u32>,
     /// The changes, by envelope and root, whose condition was not met in an
@@ -17,21 +17,21 @@ pub struct Written {
 /// How many of the patches and the changes with a condition of an envelope a
 /// publication applied and serves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Applied {
+pub(crate) struct Applied {
     pub patched: u64,
     pub upserted: u64,
     pub deleted: u64,
 }
 
-pub use content_apply::content;
-pub use row_state::{
-    DocumentState, PermissionState, container_token, keys_filter, permission_readers, reader_token,
-    rows_filter, state, state_source, states, strings, tokens,
+pub(crate) use content_apply::content;
+pub(crate) use row_state::{
+    DocumentState, PermissionState, container_token, keys_filter, rows_filter, states,
 };
 pub(crate) use row_state::{
     OWN_READERS, SourceTokens, effective_readers, has_readers, marker_row, own_readers, with_patch,
     with_state, with_typed,
 };
+pub use row_state::{permission_readers, reader_token, state, state_source, strings, tokens};
 
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, ListArray, RecordBatch, RecordBatchIterator, StringArray,
@@ -51,7 +51,7 @@ use std::sync::Arc;
 /// `rejected`, what the commit in progress refuses. An envelope already in
 /// `rejected` is left as it is. A write of the API leaves no marker: its request is
 /// answered by the process that refuses it.
-pub async fn reject(
+pub(crate) async fn reject(
     config: &Config,
     envelope: &PreparedEnvelope,
     reason: &str,
@@ -112,7 +112,7 @@ fn unread(envelope: &PreparedEnvelope, retry: bool) -> WriterError {
         false => WriterError::ChangedRowsInvalid,
     }
 }
-pub async fn verify_files(
+pub(crate) async fn verify_files(
     config: &Config,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
@@ -150,7 +150,7 @@ pub async fn verify_files(
 /// once the table exists, a table that holds connector maps in their rows.
 /// Anything else was written before table 2.0, and its namespace is
 /// recreated, never upgraded.
-pub fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -> Result<()> {
+pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -> Result<()> {
     if payload.table_schema_version.major != TABLE_SCHEMA_VERSION.major
         || dataset.is_some_and(|dataset| dataset.schema().field("connector_map").is_none())
     {
@@ -321,7 +321,7 @@ fn of_strings(kind: &arrow_schema::DataType) -> bool {
     }
 }
 /// Genesis deletes need the same published tombstone authority as later Updates.
-pub async fn initial_deletes(
+pub(crate) async fn initial_deletes(
     config: &Config,
     envelope: &PreparedEnvelope,
     sequence: u64,
@@ -354,7 +354,7 @@ pub async fn initial_deletes(
 
 /// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
 /// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
-pub async fn verified_staged(
+pub(crate) async fn verified_staged(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
@@ -415,7 +415,7 @@ pub fn complete_read(envelope: &PreparedEnvelope) -> bool {
 /// time, and written in steps of at most a group's rows and bytes, a row alone
 /// being a step, so that an envelope is never refused for what it rewrites: the
 /// steps are staged as one change of the dataset.
-pub async fn permissions(
+pub(crate) async fn permissions(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
@@ -648,7 +648,7 @@ impl Steps {
 /// read of the listing, are kept: a delivery in the served revision is taken
 /// without a new publication sequence, and so is one that is quarantined. None when a
 /// part of it is not there: it deletes nothing, and the commit refuses it.
-pub async fn reconcile(
+pub(crate) async fn reconcile(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
     dataset: &Dataset,
@@ -840,7 +840,7 @@ struct Found {
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
 /// Returns what it applied of each envelope that has patches or conditions: one that
 /// a later envelope of this publication replaced or deleted is not counted.
-pub async fn verify_publication(
+pub(crate) async fn verify_publication(
     config: &Config,
     dataset: &Dataset,
     envelopes: &[PreparedEnvelope],

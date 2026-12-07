@@ -9,11 +9,12 @@ mod permissions;
 mod table;
 pub use crate::sync_lease::initial_cursor;
 use bounds::pages;
+pub(crate) use bounds::quarantine_reason;
 #[cfg(test)]
 use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
-pub use bounds::{ContentChange, check_atomic, quarantine_reason};
+pub use bounds::{ContentChange, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
-pub use envelope::non_content;
+pub(crate) use envelope::non_content;
 use envelope::{build_envelope, link, next_id, put_envelope, record};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
@@ -21,14 +22,14 @@ pub use objects::put_immutable;
 pub(crate) use objects::{bind_files, generation_object, put_generation};
 use page::content_page;
 pub(crate) use permissions::PermissionRepeats;
-pub use permissions::{HeldPermissions, permission_end, permission_parts};
+pub(crate) use permissions::{HeldPermissions, permission_end, permission_parts};
 #[cfg(test)]
 use permissions::{LIST_OPEN, item_bytes, permission_envelope};
 pub(crate) use table::{
     AttributeColumns, named_vector_column, named_vector_type, nullable_vector_column, string_lists,
     vector_column,
 };
-pub use table::{schema, schema_with};
+pub(crate) use table::{schema, schema_with};
 
 use crate::embedding::WriterEmbedding;
 use arrow_array::{
@@ -57,7 +58,7 @@ use object_store::PutOptions;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::sync::Arc;
 
-pub fn store_params(config: &Config) -> Result<ObjectStoreParams> {
+pub(crate) fn store_params(config: &Config) -> Result<ObjectStoreParams> {
     Ok(ObjectStoreParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             config
@@ -72,7 +73,7 @@ pub fn store_params(config: &Config) -> Result<ObjectStoreParams> {
     })
 }
 
-pub fn chunk_identity() -> ChunkProfileIdentity {
+pub(crate) fn chunk_identity() -> ChunkProfileIdentity {
     ChunkProfileIdentity {
         name: "whole-unit-v5".into(),
         max_unit_bytes: 16384,
@@ -159,7 +160,7 @@ pub(crate) async fn atomic(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn content(
+pub(crate) async fn content(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
     batch: &ConnectorBatch,

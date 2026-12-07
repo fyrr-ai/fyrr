@@ -181,7 +181,7 @@ pub fn permission_readers(
     readers.dedup();
     Ok(readers)
 }
-pub fn container_token(config: &Config, source: &str, id: &str) -> Result<String> {
+pub(crate) fn container_token(config: &Config, source: &str, id: &str) -> Result<String> {
     fyrr_reader::storage::hash_principal(config, "tok", &format!("container:{source}:{id}"))
         .map_err(WriterError::from)
 }
@@ -193,7 +193,7 @@ pub fn state_source(source: &str) -> String {
         &digest(source.as_bytes())[7..39]
     )
 }
-pub fn keys_filter(source: &str, roots: &[String]) -> String {
+pub(crate) fn keys_filter(source: &str, roots: &[String]) -> String {
     format!(
         "source_id IN ({},{}) AND root_id IN ({})",
         sql(source),
@@ -202,7 +202,7 @@ pub fn keys_filter(source: &str, roots: &[String]) -> String {
     )
 }
 /// The content rows of the documents `roots`, without their tombstones.
-pub fn rows_filter(source: &str, roots: &[String]) -> String {
+pub(crate) fn rows_filter(source: &str, roots: &[String]) -> String {
     format!(
         "source_id = {} AND root_id IN ({})",
         sql(source),
@@ -249,7 +249,7 @@ pub fn state(batch: &RecordBatch, row: usize) -> Result<DocumentState> {
         .ok_or(WriterError::DocumentStateInvalid)?;
     serde_json::from_value(value.clone()).map_err(|_| WriterError::DocumentStateInvalid)
 }
-pub async fn states(
+pub(crate) async fn states(
     dataset: &Dataset,
     source: &str,
     roots: &[String],

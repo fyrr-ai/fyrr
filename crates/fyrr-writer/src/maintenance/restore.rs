@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// of connector sources fails with `restore_unsupported` and recovers by a sync or
 /// `writer namespace copy`. So does one with a retired source, whose purged rows a
 /// restore would bring back.
-pub async fn restore(config: &Config, publication: &str) -> Result<serde_json::Value> {
+pub(crate) async fn restore(config: &Config, publication: &str) -> Result<serde_json::Value> {
     if !fyrr_core::limits::prefixed_hex(publication, "pub-", 32) {
         return Err(WriterError::PublicationIdInvalid);
     }
@@ -52,7 +52,7 @@ pub async fn restore(config: &Config, publication: &str) -> Result<serde_json::V
 /// is pending after that manifest: the next commit could publish an older right than the
 /// head's version holds. Everything is judged before the lease, so a refusal writes
 /// nothing, and again under it.
-pub async fn restore_missing_head(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn restore_missing_head(config: &Config) -> Result<serde_json::Value> {
     let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(serde_json::json!({"restored": false}));
     };

@@ -29,7 +29,7 @@ static SOURCE_ID: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// The worker's JSON result for one source.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SourceReport {
+pub(crate) struct SourceReport {
     pub kinds: Vec<KindReport>,
     /// A failure before any kind ran (configuration, provider loading).
     pub error: Option<Diagnostic>,
@@ -38,7 +38,7 @@ pub struct SourceReport {
 /// One sync kind of a source.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct KindReport {
+pub(crate) struct KindReport {
     pub kind: SyncKind,
     pub stats: KindStats,
     pub error: Option<Diagnostic>,
@@ -90,7 +90,7 @@ impl SourceReport {
 
 /// Lists the installed providers' entry points in a worker process, which
 /// starts a Python host and so verifies the installation.
-pub fn inventory(memory: u64) -> Result<serde_json::Value, String> {
+pub(crate) fn inventory(memory: u64) -> Result<serde_json::Value, String> {
     let outcome = Running::spawn_with_memory(&Job::Discover, worker::DISCOVERY_TIMEOUT, memory)
         .and_then(Running::wait)
         .map_err(|_| "cannot start the Python worker")?;
@@ -111,16 +111,16 @@ pub fn inventory(memory: u64) -> Result<serde_json::Value, String> {
 
 /// How many metadata workers run at once where no `--jobs` is given: the
 /// default of `--jobs`.
-pub const DISCOVERY_JOBS: usize = 4;
+pub(crate) const DISCOVERY_JOBS: usize = 4;
 
 /// Discovers every installed provider in worker processes, at most `jobs` at once.
-pub fn discover(memory: u64, jobs: usize) -> Result<Discovery, String> {
+pub(crate) fn discover(memory: u64, jobs: usize) -> Result<Discovery, String> {
     discover_matching(memory, jobs, |_| true)
 }
 
 /// Discovers only the installed providers that `config`'s sources name, selected
 /// or not; every registration of such a name is kept, so duplicates still fail.
-pub fn discover_configured(config: &Config, jobs: usize) -> Result<Discovery, String> {
+pub(crate) fn discover_configured(config: &Config, jobs: usize) -> Result<Discovery, String> {
     discover_matching(
         config.writer.worker_memory_max_bytes.as_u64(),
         jobs,
@@ -195,7 +195,7 @@ fn discover_matching(
 
 /// Source selection and worker limits shared by both sync modes.
 #[derive(Debug, Clone)]
-pub struct SyncOptions<'a> {
+pub(crate) struct SyncOptions<'a> {
     pub config_path: &'a Path,
     pub sources: &'a [String],
     pub kinds: &'a [SyncKind],
@@ -270,7 +270,7 @@ fn sync_job(
 /// Exit: 0 all sources passed, 1 any failed, 2 unknown source, 78 invalid
 /// configuration.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn dry_run(loaded: &LoadedConfig, options: &SyncOptions<'_>) -> ExitCode {
+pub(crate) fn dry_run(loaded: &LoadedConfig, options: &SyncOptions<'_>) -> ExitCode {
     let config = &loaded.config;
     let sources = match resolve_sources(config, options.sources) {
         Ok(sources) => sources,
@@ -517,7 +517,7 @@ fn print_report(plan: &Plan<'_>, report: &SourceReport) {
 
 /// The worker side: runs the given kinds of one source in Python hosts of
 /// this process and sends one structured report on its result channel.
-pub fn worker_sync(
+pub(crate) fn worker_sync(
     loaded: &LoadedConfig,
     source_id: &str,
     kinds: &[SyncKind],
@@ -589,7 +589,7 @@ fn sync_source(
 
 /// Real preparation shares the existing source-isolated worker supervisor.
 #[allow(clippy::print_stdout, clippy::print_stderr)]
-pub fn prepared(
+pub(crate) fn prepared(
     loaded: &LoadedConfig,
     options: &SyncOptions<'_>,
     full: bool,

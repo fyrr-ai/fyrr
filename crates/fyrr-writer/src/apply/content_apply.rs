@@ -6,7 +6,7 @@ use std::collections::HashSet;
 /// A refusal of the envelope adds its ID to `rejected`; the documents it replaces
 /// and those its filters may write in place of a change are added to `written`.
 /// Returns the roots it changes, their new rows and whether it narrows who reads them.
-pub async fn content(
+pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,

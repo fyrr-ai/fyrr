@@ -61,7 +61,12 @@ pub const SEAL_MAX: u64 = 16 * 1024 * 1024;
 /// stored never makes it unreadable.
 pub const DIRECTORY_READ_MAX: u64 = fyrr_core::directory::MAX_DIRECTORY_BYTES;
 /// Seals `plaintext`, at most `max` bytes.
-pub fn seal(config: &Config, path: &Path, plaintext: &[u8], max: u64) -> Result<EncryptedSecret> {
+pub(crate) fn seal(
+    config: &Config,
+    path: &Path,
+    plaintext: &[u8],
+    max: u64,
+) -> Result<EncryptedSecret> {
     if plaintext.len() as u64 > max {
         return Err(WriterError::SecretInputTooLarge);
     }
@@ -231,7 +236,11 @@ fn credential_path(root: &Path, name: &str) -> Path {
         &fyrr_reader::embedding::digest(name.as_bytes())[7..]
     ))
 }
-pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<serde_json::Value> {
+pub(crate) async fn credential_put(
+    config: &Config,
+    name: &str,
+    from: &str,
+) -> Result<serde_json::Value> {
     if name.is_empty() || name.len() > 256 || from.is_empty() || from.len() > 256 {
         return Err(WriterError::CredentialReferenceInvalid);
     }
@@ -284,7 +293,7 @@ pub async fn credential_put(config: &Config, name: &str, from: &str) -> Result<s
     .await
 }
 
-pub async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
+pub(crate) async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
     if let Some(name) = config.writer.credentials.get(&reference.env) {
         let (store, root) = fyrr_reader::storage::namespace_store(config)?;
         String::from_utf8(
@@ -305,12 +314,12 @@ pub async fn resolve(config: &Config, reference: &SecretRef) -> Result<String> {
     }
 }
 /// Resolved credential values, as (environment variable, value).
-pub type Credentials = Vec<(String, String)>;
+pub(crate) type Credentials = Vec<(String, String)>;
 
 /// The stored credentials that `source` references, for its provider process's
 /// environment. Invoked only inside the already isolated worker, before any
 /// provider runs.
-pub fn worker_credentials(
+pub(crate) fn worker_credentials(
     config: &Config,
     source: &str,
     runtime: &tokio::runtime::Runtime,

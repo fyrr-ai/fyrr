@@ -103,7 +103,7 @@ impl PermissionRepeats {
 /// root, only its cursors, and the configuration makes room for it. What the
 /// committer rewrites for the roots is its own to bound, in steps.
 #[derive(Debug)]
-pub struct HeldPermissions {
+pub(crate) struct HeldPermissions {
     /// Each root with what it adds to an envelope, as estimated: the estimate
     /// only proposes a part, which is measured as it encodes.
     pub(super) documents:
@@ -139,7 +139,7 @@ pub(super) fn item_bytes<T: serde::Serialize>(item: &T) -> u64 {
 pub(super) const LIST_OPEN: u64 = 4;
 
 impl HeldPermissions {
-    pub fn new(limits: crate::batch::Limits) -> Self {
+    pub(crate) fn new(limits: crate::batch::Limits) -> Self {
         Self {
             documents: Default::default(),
             container_grants: Default::default(),
@@ -151,7 +151,7 @@ impl HeldPermissions {
 
     /// Holds `batch`, its readers as tokens. A root that does not fit a part
     /// alone, as the next part would be put, refuses the read.
-    pub fn push(
+    pub(crate) fn push(
         &mut self,
         config: &Config,
         source: &str,
@@ -334,7 +334,7 @@ impl HeldPermissions {
 /// only by the envelope that ends the read, which chains after the parts, so
 /// the committer publishes the read whole or not at all. A read that fails
 /// leaves its parts inert.
-pub async fn permission_parts(
+pub(crate) async fn permission_parts(
     config: &Config,
     source: &str,
     held: &mut HeldPermissions,
@@ -352,7 +352,7 @@ pub async fn permission_parts(
 /// replacement keeps the connector cursor when the read produced no batch. Any
 /// other read that holds no changes moves only the cursor in `state`, which the
 /// caller writes as the read ends.
-pub async fn permission_end(
+pub(crate) async fn permission_end(
     config: &Config,
     source: &str,
     held: &mut HeldPermissions,

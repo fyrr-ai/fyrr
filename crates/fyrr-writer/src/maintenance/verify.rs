@@ -11,7 +11,7 @@ use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Explicit full-content scan; ordinary commits still verify only changed rows.
-pub async fn verify(config: &Config) -> Result<serde_json::Value> {
+pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     let head = fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;

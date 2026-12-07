@@ -108,12 +108,16 @@ pub(crate) fn named_vector_column<'a>(
     ))
 }
 
-pub fn schema(dimensions: u32, element: DenseElement) -> Arc<Schema> {
+pub(crate) fn schema(dimensions: u32, element: DenseElement) -> Arc<Schema> {
     schema_with(dimensions, element, Vec::new())
 }
 
 /// The built-in columns and then `extra`: a namespace's attribute columns.
-pub fn schema_with(dimensions: u32, element: DenseElement, extra: Vec<Field>) -> Arc<Schema> {
+pub(crate) fn schema_with(
+    dimensions: u32,
+    element: DenseElement,
+    extra: Vec<Field>,
+) -> Arc<Schema> {
     let strings = DataType::List(Arc::new(Field::new("item", DataType::Utf8, false)));
     let mut fields = vec![
         Field::new("source_id", DataType::Utf8, false),
