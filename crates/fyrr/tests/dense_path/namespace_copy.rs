@@ -379,3 +379,50 @@ async fn overlapping_destinations_are_refused_on_local_storage() {
 async fn overlapping_destinations_are_refused_on_real_s3() {
     overlapping_destinations_are_refused(Backend::S3).await;
 }
+
+/// A copy of what cannot be copied whole is refused by a code of its own, and
+/// writes nothing: identity inputs are sealed for the storage they are in, and
+/// a data file of the published version that is not the size it was
+/// published at is not the file that version names.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_is_refused_for_a_source_with_identity_inputs_or_a_changed_file_on_local_storage() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let to = elsewhere(&commit, "refused", None);
+    refused(&copy(&commit, &to), "copy_inputs_unsupported");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    let (_, commit, root) = incremental_source::fixture_host_at(
+        8,
+        true,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    let mut files = Vec::new();
+    walk(
+        &storage_of(&commit).join("namespaces/dense-fixture"),
+        &mut files,
+    );
+    let data = files
+        .iter()
+        .find(|file| file.to_string_lossy().contains("/data/"))
+        .expect("a data file");
+    let size = std::fs::metadata(data).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(data)
+        .unwrap()
+        .set_len(size - 1)
+        .unwrap();
+    let to = elsewhere(&commit, "refused", None);
+    refused(&copy(&commit, &to), "copy_incomplete");
+    std::fs::remove_dir_all(storage_of(&to)).ok();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
