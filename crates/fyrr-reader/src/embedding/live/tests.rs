@@ -21,6 +21,9 @@ struct Fake {
     release: tokio::sync::Semaphore,
     /// The client addresses that sent requests: one per TCP connection.
     peers: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
+    /// Statuses the embedding and the model catalog answer with instead, if any.
+    status: std::sync::atomic::AtomicU16,
+    catalog_status: std::sync::atomic::AtomicU16,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -34,6 +37,8 @@ impl Default for Fake {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
             peers: Mutex::default(),
+            status: 0.into(),
+            catalog_status: 0.into(),
         }
     }
 }
@@ -57,6 +62,14 @@ async fn server() -> Server {
             .lock()
             .unwrap()
             .push(std::time::Instant::now());
+        let status = fake.status.load(Ordering::Relaxed);
+        if status != 0 {
+            let status = StatusCode::from_u16(status).unwrap();
+            return (
+                status,
+                Json(serde_json::json!({"error":"private provider body"})),
+            );
+        }
         let case = fake.case.load(Ordering::Relaxed);
         if case == 10 {
             fake.entered.notify_one();
@@ -107,6 +120,14 @@ async fn server() -> Server {
     ) -> (StatusCode, Json<serde_json::Value>) {
         fake.peers.lock().unwrap().insert(peer);
         fake.probes.fetch_add(1, Ordering::Relaxed);
+        let status = fake.catalog_status.load(Ordering::Relaxed);
+        if status != 0 {
+            let status = StatusCode::from_u16(status).unwrap();
+            return (
+                status,
+                Json(serde_json::json!({"error":"private provider body"})),
+            );
+        }
         if fake.no_catalog.load(Ordering::Relaxed) {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({})));
         }
@@ -565,4 +586,45 @@ fn the_publications_of_a_process_share_one_reranker() {
     drop(first);
     assert!(gone.upgrade().is_none());
     assert!(spent.reranker().is_ok());
+}
+
+/// A refusal of the provider (400, 401, 403, 404, 422) is a code of its own, final
+/// at its first answer, in the model check and in the embedding; 429 and 5xx stay
+/// `embedding_provider_unavailable`, after the retries.
+#[tokio::test]
+async fn a_refusal_of_the_provider_is_final_and_named() {
+    use EmbeddingError::{EmbeddingProviderRefused as Refused, EmbeddingProviderUnavailable};
+    let server = server().await;
+    let config = config(&server);
+    let posts = || server.fake.posts.lock().unwrap().len();
+    for (status, error, attempts) in [
+        (400, Refused, 1),
+        (401, Refused, 1),
+        (403, Refused, 1),
+        (404, Refused, 1),
+        (422, Refused, 1),
+        (429, EmbeddingProviderUnavailable, 4),
+        (500, EmbeddingProviderUnavailable, 4),
+        (503, EmbeddingProviderUnavailable, 4),
+    ] {
+        // The model check passes; the embedding answers `status`.
+        server.fake.status.store(status, Ordering::Relaxed);
+        let client = EmbeddingClient::new(&config, None).unwrap();
+        let before = posts();
+        let embedded = client
+            .embed(&["query"], Role::Query, &mut ProviderStats::default())
+            .await;
+        assert_eq!(embedded.unwrap_err(), error, "{status}");
+        assert_eq!(posts() - before, attempts, "{status}");
+        server.fake.status.store(0, Ordering::Relaxed);
+        // The catalog answers `status`; a 404 there means there is none.
+        if status == 404 {
+            continue;
+        }
+        server.fake.catalog_status.store(status, Ordering::Relaxed);
+        let client = EmbeddingClient::new(&config, None).unwrap();
+        let checked = client.verify_model(&mut ProviderStats::default()).await;
+        assert_eq!(checked.unwrap_err(), error, "catalog {status}");
+        server.fake.catalog_status.store(0, Ordering::Relaxed);
+    }
 }
