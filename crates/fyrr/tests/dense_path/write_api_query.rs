@@ -3,7 +3,9 @@
 //! and multi-vector attributes.
 use super::mcp::{Mcp, body, error};
 use super::write_service::ask;
-use super::write_service::{WRITE_KEY, Writer, configure, embed, started, vector};
+use super::write_service::{
+    READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
+};
 use super::*;
 use std::time::Duration;
 
@@ -2728,7 +2730,7 @@ async fn identity_write_api_names_a_refusal_of_the_embedding_provider_on_storage
             .await,
         (424, json!({"error": "embedding_provider_refused"}))
     );
-    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let lexical = ask(&reader, json!({"query": "alpha", "limit": 2})).await;
     assert_eq!(lexical.0, 200, "{}", lexical.1);
     assert_eq!(lexical.1["hits"][0]["root_id"], "a");
