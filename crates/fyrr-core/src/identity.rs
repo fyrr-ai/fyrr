@@ -368,9 +368,9 @@ impl Contract for ApiKeysArtifact {
 }
 
 /// Prefix of a hashed reader token.
-pub const TOKEN_PREFIX: &str = "tok:";
+pub(crate) const TOKEN_PREFIX: &str = "tok:";
 /// Prefix of a hashed principal key.
-pub const KEY_PREFIX: &str = "key:";
+pub(crate) const KEY_PREFIX: &str = "key:";
 
 /// `<prefix><64 lowercase hex>`: the artifact never holds raw identities or
 /// tokens, so `usr:…`, `grp:…` or an e-mail is refused.

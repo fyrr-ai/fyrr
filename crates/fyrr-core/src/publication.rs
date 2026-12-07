@@ -26,7 +26,7 @@ pub const PUBLICATION_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(4, 1)
 /// The version of the content manifest.
 pub const MANIFEST_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(6, 0);
 /// The version of the policy artifact.
-pub const POLICY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(5, 0);
+pub(crate) const POLICY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(5, 0);
 
 /// The index and retrieval settings a namespace is created with and keeps for
 /// its life. The process configuration only supplies them when the namespace is

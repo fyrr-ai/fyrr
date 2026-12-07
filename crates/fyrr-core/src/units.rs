@@ -37,10 +37,10 @@ impl ConfigDuration {
     pub const fn from_secs(secs: u64) -> Self {
         Self(secs * 1_000)
     }
-    pub const fn from_mins(mins: u64) -> Self {
+    pub(crate) const fn from_mins(mins: u64) -> Self {
         Self(mins * 60_000)
     }
-    pub const fn from_hours(hours: u64) -> Self {
+    pub(crate) const fn from_hours(hours: u64) -> Self {
         Self(hours * 3_600_000)
     }
     pub const fn from_days(days: u64) -> Self {

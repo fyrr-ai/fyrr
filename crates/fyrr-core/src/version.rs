@@ -93,7 +93,7 @@ impl JsonSchema for SchemaVersion {
 }
 
 /// The top-level members of a contract document, each as it is written.
-pub type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
+pub(crate) type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
 
 /// A versioned contract document with a top-level `schema_version` field.
 pub trait Contract: Serialize + DeserializeOwned {
@@ -147,7 +147,7 @@ pub enum ContractError {
 }
 
 /// Checks that `found` is readable by a build that writes `current`.
-pub fn check_compatible(
+pub(crate) fn check_compatible(
     contract: &'static str,
     current: SchemaVersion,
     found: SchemaVersion,
