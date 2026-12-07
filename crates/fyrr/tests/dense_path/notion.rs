@@ -5,8 +5,8 @@
 //! Page texts are `fixture document N`. A standalone page is indexed as its
 //! title above that text, which the fixture's embedding service knows by the
 //! vector of the text itself. The writer's `document_max_bytes` is 64 bytes.
-use super::coordination::{earlier_release, worker_command};
-use super::incremental::{publish, source_roots};
+use super::hosts::{earlier_release, worker_command};
+use super::incremental_source::{publish, source_roots};
 use super::synthetic::{FIXED, connector_fixture};
 use super::*;
 
@@ -112,7 +112,7 @@ async fn notion_full_sync_indexes_the_title_of_a_page_published_without_it_on_st
     root.embedding
         .insert_both("Rename the quokka marshaller\n\nfixture document 9", vector);
     let search = || {
-        let result = super::tools::Mcp::open(&worker).call(
+        let result = super::mcp::Mcp::open(&worker).call(
             "search",
             json!({"sources": ["notion"], "query": "quokka", "limit": 10, "output": "metadata"}),
         );

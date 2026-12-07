@@ -1080,4 +1080,234 @@ mod tests {
             .check(&part("l", 1, json!("l0")), None)
             .expect("resumed");
     }
+
+    /// The documented rule of text: some, at most `most` bytes, no Unicode
+    /// whitespace at either end and no C0 or C1 control character.
+    fn text_ok(value: &str, most: usize) -> bool {
+        let control = |c: char| u32::from(c) < 0x20 || (0x7f..=0x9f).contains(&u32::from(c));
+        let edge = |c: Option<char>| c.is_some_and(char::is_whitespace);
+        !value.is_empty()
+            && value.len() <= most
+            && !edge(value.chars().next())
+            && !edge(value.chars().next_back())
+            && !value.chars().any(control)
+    }
+
+    /// Whether a row is one the contract takes, by its documented rules.
+    fn row_ok(row: &Row) -> bool {
+        let reader = |value: &String| {
+            text_ok(value, fyrr_core::limits::MAX_READER_REF_BYTES)
+                && ["usr:", "grp:"]
+                    .iter()
+                    .any(|kind| value.strip_prefix(kind).is_some_and(|id| !id.is_empty()))
+        };
+        let attribute = |value: &String| {
+            text_ok(value, fyrr_core::limits::MAX_ATTRIBUTE_BYTES)
+                && value.split_once('=').is_some_and(|(key, rest)| {
+                    !rest.is_empty()
+                        && (1..=fyrr_core::limits::MAX_ATTRIBUTE_KEY_BYTES).contains(&key.len())
+                        && key.chars().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || ".-_".contains(c)
+                        })
+                })
+        };
+        text_ok(&row.root_id, fyrr_core::limits::MAX_ID_BYTES)
+            && row.readers.iter().all(reader)
+            && row
+                .title
+                .as_ref()
+                .is_none_or(|title| text_ok(title, fyrr_core::limits::MAX_METADATA_VALUE_BYTES))
+            && row.attributes.iter().all(attribute)
+            && !row.sections.is_empty()
+    }
+
+    /// A generated value: mostly `valid`, else text of letters around `edge`
+    /// bytes, `valid` with whitespace or a control character after it, or any
+    /// text.
+    fn field(rng: &mut fyrr_core::testgen::Rng, valid: &str, edge: usize) -> String {
+        if rng.chance(0.85) {
+            return valid.to_owned();
+        }
+        match rng.below(3) {
+            0 => {
+                let chars = rng.size(edge);
+                rng.text_from(&['a', 'é', '中', '-'], chars)
+            }
+            1 => format!("{valid}{}", rng.char_from(&[' ', '\n', '\0', '\u{85}'])),
+            _ => rng.text(edge),
+        }
+    }
+
+    /// A generated row: an id, readers, a title and attributes that are
+    /// valid, empty, too long or hold whitespace and control characters, a
+    /// root of an earlier row now and then, and no section or some.
+    fn generated_row(rng: &mut fyrr_core::testgen::Rng, roots: &[String]) -> Row {
+        use fyrr_core::limits::{MAX_ID_BYTES, MAX_METADATA_VALUE_BYTES, MAX_READER_REF_BYTES};
+        let root_id = if !roots.is_empty() && rng.chance(0.1) {
+            rng.pick(roots).clone()
+        } else {
+            let valid = format!("doc-{}", rng.below(1_000));
+            field(rng, &valid, MAX_ID_BYTES)
+        };
+        let readers = (0..rng.below(3))
+            .map(|_| field(rng, "grp:eng", MAX_READER_REF_BYTES))
+            .collect();
+        let title = rng
+            .chance(0.7)
+            .then(|| field(rng, "Title", MAX_METADATA_VALUE_BYTES));
+        let attributes = (0..rng.below(3)).map(|_| field(rng, "k=v", 32)).collect();
+        let sections = (0..rng.below(4).min(2)).map(|_| rng.text(16)).collect();
+        Row {
+            op: "upsert",
+            root_id,
+            readers,
+            title,
+            sections,
+            attributes,
+            connector_map: None,
+        }
+    }
+
+    /// What a check answered: the changes it read, or why it refused.
+    fn answer(rows: &RecordBatch) -> Result<Vec<DocumentChange>, String> {
+        match checker().check(&header(None, "c1"), Some(rows)) {
+            Ok(ConnectorBatch {
+                body: BatchBody::DocumentChanges { changes },
+                ..
+            }) => Ok(changes),
+            Ok(other) => panic!("{other:?}"),
+            Err(rejection) => Err(rejection.to_string()),
+        }
+    }
+
+    /// Generated content batches: one is taken exactly when every row meets
+    /// the documented rules and no root comes twice, and its changes read
+    /// back the rows' values. A refusal names the first row at fault, and a
+    /// prepared read refuses a repeated root by its code. The columns in any
+    /// order read the same; a column repeated is refused.
+    #[test]
+    fn generated_rows_are_taken_exactly_by_the_documented_rules() {
+        let mut rng = fyrr_core::testgen::Rng::new(2718);
+        let mut taken = 0;
+        for case in 0..2_000 {
+            let mut rows: Vec<Row> = Vec::new();
+            for _ in 0..rng.between(1, 5) {
+                let roots: Vec<String> = rows.iter().map(|row| row.root_id.clone()).collect();
+                rows.push(generated_row(&mut rng, &roots));
+            }
+            let batch = build(&rows);
+            let context = format!(
+                "case {case}: {:?}",
+                rows.iter()
+                    .map(|row| (
+                        &row.root_id,
+                        &row.readers,
+                        &row.title,
+                        &row.attributes,
+                        &row.sections
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let answered = answer(&batch);
+            // The columns in another order.
+            let mut order: Vec<usize> = (0..batch.num_columns()).collect();
+            rng.shuffle(&mut order);
+            let schema = batch.schema();
+            let reordered = RecordBatch::try_new(
+                Arc::new(
+                    Schema::new(
+                        order
+                            .iter()
+                            .map(|at| schema.field(*at).clone())
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_metadata(schema.metadata().clone()),
+                ),
+                order.iter().map(|at| batch.column(*at).clone()).collect(),
+            )
+            .unwrap();
+            assert_eq!(answer(&reordered), answered, "{context}: columns {order:?}");
+            // One column twice, the second of other rows' values.
+            let at = rng.index(batch.num_columns());
+            let mut fields: Vec<Field> =
+                schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+            fields.push(schema.field(at).clone());
+            let mut columns = batch.columns().to_vec();
+            let column = batch.column(at);
+            columns.push(
+                arrow_select::concat::concat(&[
+                    &column.slice(1, column.len() - 1),
+                    &column.slice(0, 1),
+                ])
+                .unwrap(),
+            );
+            let repeated = RecordBatch::try_new(
+                Arc::new(Schema::new(fields).with_metadata(schema.metadata().clone())),
+                columns,
+            )
+            .unwrap();
+            assert!(
+                answer(&repeated).is_err(),
+                "{context}: {} twice",
+                schema.field(at).name()
+            );
+            // The first row at fault: invalid, or a root that came before.
+            let fault = (0..rows.len()).find(|at| {
+                !row_ok(&rows[*at])
+                    || rows[..*at]
+                        .iter()
+                        .any(|row| row.root_id == rows[*at].root_id)
+            });
+            match (fault, answered) {
+                (None, Ok(changes)) => {
+                    taken += 1;
+                    assert_eq!(changes.len(), rows.len(), "{context}");
+                    for (change, row) in changes.iter().zip(&rows) {
+                        let metadata = change.metadata.as_ref().unwrap();
+                        let sections: Vec<&String> = change
+                            .sections
+                            .iter()
+                            .map(|section| &section.text)
+                            .collect();
+                        assert_eq!(
+                            (
+                                &change.root_id,
+                                &change.readers,
+                                &metadata.title,
+                                &change.attributes
+                            ),
+                            (&row.root_id, &row.readers, &row.title, &row.attributes),
+                            "{context}"
+                        );
+                        assert_eq!(
+                            sections,
+                            row.sections.iter().collect::<Vec<_>>(),
+                            "{context}"
+                        );
+                    }
+                }
+                (Some(fault), Err(error)) => {
+                    assert!(
+                        error.starts_with(&format!("changes[{fault}]: ")),
+                        "{context}: {error}, fault at {fault}"
+                    );
+                }
+                (fault, answered) => panic!("{context}: fault {fault:?}, answered {answered:?}"),
+            }
+            let repeats = (1..rows.len())
+                .any(|at| rows[..at].iter().any(|row| row.root_id == rows[at].root_id));
+            if repeats {
+                let prepared = checker()
+                    .check_prepared(&header(None, "c1"), Some(&batch))
+                    .map(drop)
+                    .map_err(|rejection| rejection.to_string());
+                assert_eq!(
+                    prepared,
+                    Err("duplicate_document_change".to_owned()),
+                    "{context}"
+                );
+            }
+        }
+        assert!((200..1_800).contains(&taken), "{taken} taken");
+    }
 }

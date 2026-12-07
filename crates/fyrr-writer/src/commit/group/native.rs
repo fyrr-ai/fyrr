@@ -505,4 +505,29 @@ mod tests {
             let _ = std::fs::remove_dir_all(&directory);
         }
     }
+
+    /// A table whose columns name one twice is not created.
+    #[tokio::test]
+    async fn a_table_that_names_a_column_twice_is_not_created() {
+        let (mut config, root) = crate::lease::tests::created("schema-twice").await;
+        let settings = &mut config.namespace.settings;
+        settings.attributes.insert(
+            "summary".into(),
+            fyrr_core::attributes::AttributeType::String,
+        );
+        settings.vectors =
+            serde_json::from_value(serde_json::json!({"summary": {"dimensions": 8}})).unwrap();
+        let lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut work = super::ContentWork::open(&config, &lease, &head, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            work.overwrite(Vec::new()).await.err(),
+            Some(crate::WriterError::PreparedSchemaInvalid)
+        );
+        drop(work);
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

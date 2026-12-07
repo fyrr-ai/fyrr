@@ -5,9 +5,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 fn command(config: &Path, args: &[&str], log: &Path, worker: bool) {
     let mut command = if worker {
-        coordination::worker_command(config)
+        hosts::worker_command(config)
     } else {
-        coordination::host_command(config)
+        hosts::host_command(config)
     };
     let output = command
         .env("FYRR_TEST_SYNC_LOG", log)
@@ -351,7 +351,7 @@ async fn purged_fragments_are_durable_before_their_envelope_is_unlinked() {
         true,
     );
     command(&config, &["writer", "commit"], &log, false);
-    let mut envelope = incremental::envelopes(&config)
+    let mut envelope = incremental_source::envelopes(&config)
         .await
         .into_iter()
         .find(|(_, e)| {

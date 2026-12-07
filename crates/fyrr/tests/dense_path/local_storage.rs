@@ -57,7 +57,7 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     success(&config, &["writer", "commit"]);
 
     // The control objects and the Lance dataset share the root.
-    let (head, manifest) = super::coordination::publication(&config).await;
+    let (head, manifest) = super::hosts::publication(&config).await;
     head.validate().unwrap();
     manifest.validate().unwrap();
     let namespace = storage.join("namespaces/dense-fixture");
@@ -68,7 +68,7 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
         "Lance committed its versions locally"
     );
     assert_eq!(
-        super::coordination::pinned_count(&config).await,
+        super::hosts::pinned_count(&config).await,
         1536,
         "both sources' rows are published"
     );
@@ -110,7 +110,7 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     assert!(report(&refused).contains("authorization_unavailable"));
     assert!(!refused.status.success());
 
-    let mut client = super::tools::Mcp::open(&config);
+    let mut client = super::mcp::Mcp::open(&config);
     let found = client.call("search", json!({"query": "fixture query", "limit": 20}));
     assert_eq!(found["isError"], false, "{found}");
     assert_eq!(found["structuredContent"]["hits"], search["hits"]);
@@ -144,9 +144,11 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     let s3_key = root.join("s3-key.toml");
     std::fs::write(
         &s3_key,
-        std::fs::read_to_string(&config)
-            .unwrap()
-            .replace("[embedding]", "region = \"eu-central-1\"\n[embedding]"),
+        std::fs::read_to_string(&config).unwrap().replace_exactly(
+            "[embedding]",
+            "region = \"eu-central-1\"\n[embedding]",
+            1,
+        ),
     )
     .unwrap();
     let refused = run(&s3_key, &["config", "check"]);
@@ -169,7 +171,11 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
     // Keep this lifecycle proof small while writing real Lance document data.
     std::fs::write(
         &config,
-        text.replace("[sources.scope]", "[sources.scope]\ninclude = [\"0.txt\"]"),
+        text.replace_exactly(
+            "[sources.scope]",
+            "[sources.scope]\ninclude = [\"0.txt\"]",
+            2,
+        ),
     )
     .unwrap();
     success(&config, &["writer", "namespace", "create"]);
@@ -310,8 +316,8 @@ async fn local_storage_reaps_abandoned_uploads_but_protects_live_staging() {
 #[tokio::test]
 #[ignore = "real executable and long local publication history; scripts/ci"]
 async fn lifetime_history_keeps_maintenance_and_receipts_available() {
-    use super::coordination::{command, publication, worker_sync};
-    use super::incremental::{envelopes, input, publish, publish_initial, roots, rows};
+    use super::hosts::{command, publication, worker_sync};
+    use super::incremental_source::{envelopes, input, publish, publish_initial, roots, rows};
     use fyrr_core::connector::SyncKind;
     use object_store::ObjectStoreExt;
 
@@ -328,7 +334,7 @@ async fn lifetime_history_keeps_maintenance_and_receipts_available() {
         1,
     );
     let (worker, commit, root) =
-        super::incremental::fixture_host_at(1, true, "dense-fixture", setup);
+        super::incremental_source::fixture_host_at(1, true, "dense-fixture", setup);
     publish_initial(&worker, &commit, &root);
     let (mut head, template) = publication(&commit).await;
     let oldest = template.envelope_ids.first().unwrap().clone();

@@ -243,4 +243,194 @@ mod tests {
             assert_eq!(bad.parse::<SchemaVersion>(), Err(MalformedVersion), "{bad}");
         }
     }
+
+    /// The documented grammar, written apart from the parser: two decimal
+    /// numbers of ASCII digits joined by one dot, each `0` or without a leading
+    /// zero, each at most `u16::MAX`.
+    fn documented(text: &str) -> Option<SchemaVersion> {
+        let number = |part: &str| -> Option<u16> {
+            let canonical = !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            if !canonical {
+                return None;
+            }
+            part.bytes().try_fold(0u16, |value, b| {
+                value.checked_mul(10)?.checked_add(u16::from(b - b'0'))
+            })
+        };
+        let parts: Vec<&str> = text.split('.').collect();
+        match parts[..] {
+            [major, minor] => Some(SchemaVersion::new(number(major)?, number(minor)?)),
+            _ => None,
+        }
+    }
+
+    /// Generated text near the grammar parses exactly as the grammar says, and
+    /// every version writes the one text that parses back to it.
+    #[test]
+    fn versions_parse_exactly_by_the_documented_grammar_and_round_trip() {
+        let mut rng = crate::testgen::Rng::new(53);
+        let alphabet = ['0', '1', '6', '9', '5', '.', '.', '+', '-', ' '];
+        for case in 0..50_000 {
+            let text = if rng.chance(0.3) {
+                // Around the bound of each number.
+                let number = |rng: &mut crate::testgen::Rng| {
+                    *rng.pick(&[0, 1, 9, 10, 65_535, 65_536, 99_999, 4_294_967_296_u64])
+                };
+                format!("{}.{}", number(&mut rng), number(&mut rng))
+            } else {
+                let chars = rng.size(7);
+                rng.text_from(&alphabet, chars)
+            };
+            let parsed = text.parse::<SchemaVersion>().ok();
+            assert_eq!(parsed, documented(&text), "case {case}: {text:?}");
+            if let Some(version) = parsed {
+                assert_eq!(version.to_string(), text, "case {case}: not canonical");
+            }
+            let version = SchemaVersion::new(rng.next_u64() as u16, rng.next_u64() as u16);
+            assert_eq!(version.to_string().parse(), Ok(version), "case {case}");
+        }
+    }
+
+    /// Planted in document values; no refusal may repeat any part of it.
+    const MARKER: &str = "QXZJWKVY";
+
+    fn echoes_marker(message: &str) -> bool {
+        MARKER.as_bytes().windows(4).any(|part| {
+            message.contains(std::str::from_utf8(part).unwrap_or_else(|_| unreachable!()))
+        })
+    }
+
+    /// The `n`th string of `value`, an object key or a string value, in the
+    /// order of a walk; the count of strings when there are fewer.
+    fn replace_string(value: &mut serde_json::Value, n: &mut usize, with: &str) -> bool {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                if *n == 0 {
+                    *text = with.to_owned();
+                    return true;
+                }
+                *n -= 1;
+            }
+            Value::Array(items) => {
+                return items.iter_mut().any(|item| replace_string(item, n, with));
+            }
+            Value::Object(members) => {
+                let keys: Vec<String> = members.keys().cloned().collect();
+                for key in keys {
+                    if *n == 0 {
+                        let member = members.remove(&key).unwrap_or(Value::Null);
+                        members.insert(with.to_owned(), member);
+                        return true;
+                    }
+                    *n -= 1;
+                    let member = members.get_mut(&key).unwrap_or_else(|| unreachable!());
+                    if replace_string(member, n, with) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Mutations of every golden document of `T`: a key or a string value
+    /// replaced by one that carries the marker (with whitespace, controls,
+    /// multibyte text, or past every bound), and then some bytes deleted,
+    /// replaced, inserted or cut off. A document is refused or read, never
+    /// panics; a refusal repeats no part of the marker; a document read writes
+    /// a document that reads back as the same. Returns the documents tried.
+    fn fuzz<T: Contract + PartialEq + fmt::Debug>(rng: &mut crate::testgen::Rng) -> usize {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let directory = root.join("../../fixtures/contracts").join(T::NAME);
+        let mut tried = 0;
+        for entry in std::fs::read_dir(&directory).unwrap_or_else(|e| panic!("{directory:?}: {e}"))
+        {
+            let path = entry.unwrap_or_else(|e| panic!("{e}")).path();
+            let golden: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{e}")))
+                    .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            for case in 0..400 {
+                let planted = match rng.below(4) {
+                    0 => MARKER.repeat(1 + rng.size(8_000) / MARKER.len()),
+                    1 => format!("{}{MARKER}{}", rng.text(3), rng.text(3)),
+                    _ => format!("x{MARKER}"),
+                };
+                let mut document = golden.clone();
+                let mut at = rng.index(400);
+                if !replace_string(&mut document, &mut at, &planted) {
+                    let mut last = rng.index(400 - at);
+                    replace_string(&mut document, &mut last, &planted);
+                }
+                let mut bytes = serde_json::to_vec(&document).unwrap_or_else(|e| panic!("{e}"));
+                if rng.chance(0.4) {
+                    for _ in 0..rng.between(1, 3) {
+                        let at = rng.index(bytes.len());
+                        match rng.below(4) {
+                            0 => drop(bytes.remove(at)),
+                            1 => bytes[at] = rng.next_u64().to_le_bytes()[0],
+                            2 => bytes.insert(at, *rng.pick(b"\"{}[],:0e-.\\ \x00\xff")),
+                            _ => bytes.truncate(at),
+                        }
+                        if bytes.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                let shown = String::from_utf8_lossy(&bytes);
+                match parse_contract::<T>(&bytes) {
+                    Err(error) => assert!(
+                        !echoes_marker(&error.to_string()),
+                        "{path:?} case {case}: {error} for {shown}"
+                    ),
+                    Ok(read) => {
+                        let written = write_contract(&read);
+                        assert_eq!(
+                            parse_contract::<T>(&written).as_ref(),
+                            Ok(&read),
+                            "{path:?} case {case}: {shown}"
+                        );
+                    }
+                }
+                tried += 1;
+            }
+        }
+        assert!(tried > 0, "no golden documents of {}", T::NAME);
+        tried
+    }
+
+    #[test]
+    fn mutated_contract_documents_are_refused_without_their_values_or_read_back() {
+        let mut rng = crate::testgen::Rng::new(171);
+        let tried = [
+            fuzz::<crate::connector::ConnectorBatch>(&mut rng),
+            fuzz::<crate::connector::CursorState>(&mut rng),
+            fuzz::<crate::envelope::PreparedEnvelope>(&mut rng),
+            fuzz::<crate::envelope::RejectionMarker>(&mut rng),
+            fuzz::<crate::publication::ContentManifest>(&mut rng),
+            fuzz::<crate::publication::ServingHead>(&mut rng),
+            fuzz::<crate::publication::PolicyArtifact>(&mut rng),
+            fuzz::<crate::publication::HistoryCut>(&mut rng),
+            fuzz::<crate::identity::IdentityArtifact>(&mut rng),
+            fuzz::<crate::identity::ApiKeysArtifact>(&mut rng),
+            fuzz::<crate::directory::DirectorySnapshot>(&mut rng),
+            fuzz::<crate::secret::EncryptedSecret>(&mut rng),
+            fuzz::<crate::provider::ProviderInfo>(&mut rng),
+        ];
+        // Every contract with golden documents is fuzzed (`compat` holds old
+        // versions of these).
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let contracts = std::fs::read_dir(root.join("../../fixtures/contracts"))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
+            .count();
+        assert_eq!(tried.len(), contracts);
+    }
 }

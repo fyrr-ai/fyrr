@@ -1,138 +1,5 @@
 //! Operation events from the actual local store, adapted to existing boundary assertions.
 use super::*;
-use base64::Engine;
-use fyrr_reader::storage::test_store::boundary::{Event, Reply};
-use std::io::Read;
-use std::os::unix::net::{UnixListener, UnixStream};
-
-pub(super) fn controller(state: Arc<BoundaryState>, stop: Arc<AtomicBool>) -> (String, ProxyGuard) {
-    use std::os::unix::fs::DirBuilderExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let directory = std::env::temp_dir().join(format!(
-        "fyrr-observe-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
-    let path = directory.join("socket");
-    let listener = UnixListener::bind(&path).unwrap();
-    let endpoint = format!("local-store:{}", path.display());
-    let stopped = stop.clone();
-    let thread = std::thread::spawn(move || {
-        let mut workers = Vec::new();
-        loop {
-            let (stream, _) = listener.accept().unwrap();
-            if stopped.load(Ordering::SeqCst) {
-                break;
-            }
-            let state = state.clone();
-            workers.push(std::thread::spawn(move || serve(stream, &state)));
-        }
-        for worker in workers {
-            worker.join().unwrap();
-        }
-    });
-    (
-        endpoint,
-        ProxyGuard {
-            wake: Some(Wake::Local(path)),
-            stop,
-            resume: Arc::new(AtomicBool::new(false)),
-            thread: Some(thread),
-        },
-    )
-}
-
-fn read_event(stream: &mut UnixStream) -> std::io::Result<Option<Event>> {
-    let mut length = [0; 4];
-    if stream.read_exact(&mut length).is_err() {
-        return Ok(None);
-    }
-    let length = u32::from_be_bytes(length) as usize;
-    assert!(
-        length <= 64 * 1024 * 1024,
-        "oversized operation observation"
-    );
-    let mut bytes = vec![0; length];
-    if let Err(error) = stream.read_exact(&mut bytes) {
-        // A killed process or a cancelled operation ends within a frame as well
-        // as between two.
-        if error.kind() == std::io::ErrorKind::UnexpectedEof {
-            return Ok(None);
-        }
-        return Err(error);
-    }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(std::io::Error::other)
-}
-
-fn serve(mut stream: UnixStream, state: &BoundaryState) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .unwrap();
-    loop {
-        let Some(event) = read_event(&mut stream).unwrap() else {
-            return;
-        };
-        // These are operation labels, not evidence of an S3 HTTP exchange. A local
-        // enumeration has one completion event and never invents continuation pages.
-        let request = if event.method == "LIST" {
-            format!("GET /local?list-type=2&prefix={}/ HTTP/1.1\r\n", event.path)
-        } else {
-            format!("{} /local/{} HTTP/1.1\r\n", event.method, event.path)
-        };
-        let body = base64::engine::general_purpose::STANDARD
-            .decode(&event.body)
-            .unwrap();
-        let mut reply = Reply::default();
-        if !event.after {
-            reply.fail = state.before(&request, &body);
-            reply.capture_objects = event.method == "LIST" && state.transform.is_some();
-        } else {
-            let observed = match &event.objects {
-                Some(objects) => serde_json::to_vec(objects).unwrap(),
-                None => body.clone(),
-            };
-            let status = match event.status {
-                200 => "200 OK",
-                404 => "404 Not Found",
-                412 => "412 Precondition Failed",
-                403 => "403 Forbidden",
-                _ => "500 Internal Server Error",
-            };
-            let mut response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                observed.len(),
-            )
-            .into_bytes();
-            response.extend_from_slice(&observed);
-            reply.fail = state.after(&request, &body, &mut response);
-            let start = response.windows(4).position(|b| b == b"\r\n\r\n").unwrap() + 4;
-            let changed = &response[start..];
-            if changed != observed {
-                if event.objects.is_some() {
-                    reply.objects = Some(serde_json::from_slice(changed).unwrap());
-                } else {
-                    reply.body = Some(base64::engine::general_purpose::STANDARD.encode(changed));
-                }
-            }
-        }
-        let bytes = serde_json::to_vec(&reply).unwrap();
-        // A cancelled/killed CLI can disconnect while a gate is held.
-        if stream
-            .write_all(&(bytes.len() as u32).to_be_bytes())
-            .is_err()
-            || stream.write_all(&bytes).is_err()
-            || event.after
-        {
-            return;
-        }
-    }
-}
 
 #[tokio::test]
 #[ignore = "real CLI operation boundaries on local storage; scripts/ci"]
@@ -149,9 +16,13 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
         hook,
     );
     let observed = root.join("observed.toml");
-    std::fs::write(&observed, original.replace("local-storage", &proxy)).unwrap();
+    std::fs::write(
+        &observed,
+        original.replace_exactly("local-storage", &proxy, 1),
+    )
+    .unwrap();
     let gate = gate;
-    let child = super::super::coordination::CommitProcess::spawn_command(
+    let child = super::super::hosts::CommitProcess::spawn_command(
         &observed,
         &["writer", "namespace", "create"],
         controller.resume.clone(),
@@ -188,7 +59,7 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
     drop(controller);
 
     // A commit with nothing to commit never takes the lease: give it a document.
-    super::super::mirror_identity::sync_texts(&config, &root, &[("kept.txt", "kept text")]);
+    super::super::mirror::sync_texts(&config, &root, &[("kept.txt", "kept text")]);
     let (gate, hook) = RequestGate::new(|request, _, after| {
         !after && request.starts_with("PUT ") && request.contains("/head.json ")
     });
@@ -197,9 +68,13 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
         Arc::new(AtomicBool::new(false)),
         hook,
     );
-    std::fs::write(&observed, original.replace("local-storage", &proxy)).unwrap();
+    std::fs::write(
+        &observed,
+        original.replace_exactly("local-storage", &proxy, 1),
+    )
+    .unwrap();
     let gate = gate;
-    let mut child = super::super::coordination::CommitProcess::spawn_command(
+    let mut child = super::super::hosts::CommitProcess::spawn_command(
         &observed,
         &["writer", "commit"],
         controller.resume.clone(),
@@ -219,9 +94,9 @@ async fn local_operation_boundaries_preserve_durability_and_release_killed_write
 #[tokio::test]
 #[ignore = "native local Lance reads through the real mirror; scripts/ci"]
 async fn local_native_observer_preserves_warm_mirror_reads() {
-    let (worker, commit, root) = super::super::incremental::fixture_on(Backend::Local);
-    super::super::incremental::initial(&root);
-    super::super::coordination::worker_sync(
+    let (worker, commit, root) = super::super::incremental_source::fixture_on(Backend::Local);
+    super::super::incremental_source::initial(&root);
+    super::super::hosts::worker_sync(
         &worker,
         &[
             "incremental",
@@ -233,7 +108,7 @@ async fn local_native_observer_preserves_warm_mirror_reads() {
             "members",
         ],
     );
-    super::super::incremental::publish(&commit);
+    super::super::incremental_source::publish(&commit);
     let native = Arc::new(Mutex::new(Vec::new()));
     let count = native.clone();
     let hook: BoundaryHook = Arc::new(move |request, _, after| {
@@ -252,21 +127,20 @@ async fn local_native_observer_preserves_warm_mirror_reads() {
         &config,
         std::fs::read_to_string(&worker)
             .unwrap()
-            .replace("local-storage", &proxy),
+            .replace_exactly("local-storage", &proxy, 1),
     )
     .unwrap();
-    let mut reader = super::super::tools::Mcp::open(&config);
+    let mut reader = super::super::mcp::Mcp::open(&config);
     let first = reader.call("search", json!({"query":"fixture query","limit":10}));
-    let first = super::super::tools::body(first);
+    let first = super::super::mcp::body(first);
     assert!(!first["hits"].as_array().unwrap().is_empty());
     let initial = native.lock().unwrap().clone();
     assert!(
         !initial.is_empty(),
         "the observer must see actual native backing reads"
     );
-    let second = super::super::tools::body(
-        reader.call("search", json!({"query":"fixture query","limit":10})),
-    );
+    let second =
+        super::super::mcp::body(reader.call("search", json!({"query":"fixture query","limit":10})));
     assert_eq!(second["hits"], first["hits"]);
     // Scope the assertion to this request, as the existing mirror proofs do.
     // The independent version checker can still open native index metadata.

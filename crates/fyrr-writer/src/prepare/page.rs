@@ -702,6 +702,17 @@ mod tests {
         let mut columns = RowColumns::default();
         let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
         assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 2);
+        // A row of a document without its revision is not staged.
+        let mut unrevised = change.clone();
+        unrevised.source_revision = None;
+        let rows = DocumentRows::new(&page, &unrevised).unwrap();
+        let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
+        assert_eq!(
+            RowColumns::default()
+                .append(&page, &rows, &mut embedded)
+                .unwrap_err(),
+            WriterError::DocumentRevisionMissing
+        );
 
         let reader = crate::apply::reader_token(&config, "s", "usr:other").unwrap();
         let container = crate::apply::container_token(&config, "s", "space-1").unwrap();
@@ -721,5 +732,70 @@ mod tests {
                 own.map(|own| serde_json::json!(own)).as_ref()
             );
         }
+    }
+
+    /// A local-files document is read by the source's readers alone: one
+    /// with others is not staged.
+    #[tokio::test]
+    async fn a_local_files_document_with_other_readers_is_refused() {
+        let (_, storage) = crate::lease::tests::local_config("files");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='files'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='files'\ntype='local-files'\npermissions='fixed'\n\
+             readers=['grp:allow']\n",
+            storage.display()
+        ))
+        .unwrap()
+        .config;
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "doc", "source_revision": "r1",
+            "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
+            "readers": ["grp:other"],
+            "sections": [{"text": "text", "location": {"kind": "heading", "label": "a"}}],
+        }))
+        .unwrap();
+        let mut cache = WriterEmbedding::open_shared(&config, "files", Arc::default()).unwrap();
+        let changes = vec![ContentChange::Write(Box::new(change), None)];
+        let refused = stage(
+            &config,
+            &config.sources[0],
+            changes,
+            &None,
+            &mut cache,
+            false,
+            &[],
+            &Arc::default(),
+        )
+        .await;
+        assert_eq!(refused.err(), Some(WriterError::LocalFilesReadersInvalid));
+        std::fs::remove_dir_all(storage).ok();
+    }
+
+    /// The column a vector attribute is embedded from is a text column, and
+    /// the attribute a vector column: rows with others are not staged.
+    #[tokio::test]
+    async fn an_embedded_attribute_of_another_type_is_refused() {
+        let mut config = fyrr_core::config::parse(
+            "[namespace]\nname='vectors'\n[storage]\nuri='file:///nonexistent'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+        )
+        .unwrap()
+        .config;
+        config.namespace.settings.vectors = serde_json::from_value(
+            serde_json::json!({"summary": {"dimensions": 8, "from": "title"}}),
+        )
+        .unwrap();
+        let mut cache = WriterEmbedding::open_shared(&config, "_api", Arc::default()).unwrap();
+        let attributes: Vec<(String, ArrayRef)> = vec![
+            ("summary".into(), Arc::new(StringArray::from(vec!["x"]))),
+            ("title".into(), Arc::new(StringArray::from(vec!["text"]))),
+        ];
+        assert_eq!(
+            embed_sources(&config, &mut cache, &attributes)
+                .await
+                .unwrap_err(),
+            WriterError::PreparedRowsInvalid
+        );
     }
 }

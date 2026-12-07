@@ -762,6 +762,94 @@ mod tests {
             }
         }
     }
+    /// A user's membership pages that hold fewer groups than its count read
+    /// before them fail the pull as incomplete; as many as it counts do not.
+    #[tokio::test]
+    async fn memberships_short_of_their_count_are_incomplete() {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/users/u/groups",
+                get(|| async { Json(Vec::<Value>::new()) }),
+            )
+            .route("/users/u/groups/count", get(|| async { Json(0) }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = KeycloakRead {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            base: format!("http://{address}").parse().unwrap(),
+            token: "fixture-token".into(),
+        };
+        let complete = memberships(&api, "u", 0).await;
+        let short = memberships(&api, "u", 1).await;
+        server.abort();
+        let _ = server.await;
+        assert_eq!(complete, Ok(Vec::new()));
+        assert_eq!(short, Err(WriterError::DirectoryPullIncomplete));
+    }
+
+    /// A Keycloak pull checks its settings before any request: an empty realm
+    /// names no endpoint, and without verified domains no user could be kept.
+    /// A snapshot file that cannot be opened is unavailable.
+    #[tokio::test]
+    async fn a_pull_refuses_what_it_cannot_read_before_any_request() {
+        let (mut config, root) = crate::lease::tests::local_config("directory-settings");
+        let directory = &mut config.identity.directory;
+        directory.provider = DirectoryProvider::Keycloak;
+        // Nothing listens on the port: a request would fail otherwise.
+        directory.endpoint = Some("http://127.0.0.1:9".into());
+        directory.realm = Some(String::new());
+        directory.verified_domains = vec!["example.test".into()];
+        let started = fyrr_core::clock::now();
+        assert!(matches!(
+            keycloak(&config, started).await,
+            Err(WriterError::DirectoryEndpointInvalid)
+        ));
+        config.identity.directory.realm = Some("r".into());
+        config.identity.directory.verified_domains.clear();
+        assert!(matches!(
+            keycloak(&config, started).await,
+            Err(WriterError::DirectoryVerifiedDomainsRequired)
+        ));
+        config.identity.directory.snapshot_file = Some(root.join("missing.json"));
+        assert!(matches!(
+            read_snapshot(&config).await,
+            Err(WriterError::DirectorySnapshotUnavailable)
+        ));
+    }
+
+    /// A pull under the namespace lease refuses a provider it does not read,
+    /// and ends a read that outlasts its timeout.
+    #[tokio::test]
+    async fn a_pull_refuses_an_unread_provider_and_a_read_past_its_timeout() {
+        let (mut config, root) = crate::lease::tests::local_config("directory-pull");
+        crate::lease::tests::put_head(&config).await;
+        config.identity.directory.provider = DirectoryProvider::Scim;
+        assert_eq!(
+            pull_until(&config, std::time::Duration::from_secs(5), None).await,
+            Err(WriterError::DirectoryPullUnsupported)
+        );
+        // A pipe without a writer: the read waits until one opens it.
+        let path = root.join("snapshot.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        config.identity.directory.provider = DirectoryProvider::Snapshot;
+        config.identity.directory.snapshot_file = Some(path.clone());
+        let pulled = pull_until(&config, std::time::Duration::from_millis(20), None).await;
+        // Ends the read the timeout left waiting.
+        drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+        assert_eq!(pulled, Err(WriterError::DirectoryPullTimeout));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[allow(clippy::print_stdout)] // Report the observed timeout boundary.
     #[tokio::test]
     async fn snapshot_blocked_read_does_not_block_the_runtime_deadline() {

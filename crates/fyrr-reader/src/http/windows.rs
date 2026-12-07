@@ -81,22 +81,8 @@ impl<K: Ord + Clone, V> Windows<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyrr_core::testgen::Rng;
     use std::time::Duration;
-
-    /// splitmix64, as in the reader's other generated tests.
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = self.0;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        }
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
 
     /// Against main's map and its `retain`, with the moments of a request
     /// read from a clock that moves forward by 0 to 20 s at a time, so that
@@ -105,7 +91,7 @@ mod tests {
     fn windows_keep_mains_map() {
         let window = super::super::RATE_WINDOW;
         for seed in 0..64 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let origin = Instant::now();
             let (mut at, mut main, mut windows) = (
                 origin,
@@ -204,7 +190,7 @@ mod tests {
     fn or_insert_queues_one_start_per_entry() {
         let window = super::super::RATE_WINDOW;
         for seed in 0..16 {
-            let mut rng = Rng(seed);
+            let mut rng = Rng::new(seed);
             let (mut at, mut windows) = (Instant::now(), Windows::<u8, u32>::default());
             for step in 0..2_000 {
                 at += Duration::from_secs(rng.below(8));

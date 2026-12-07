@@ -93,31 +93,7 @@ mod on_main {
     }
 }
 
-/// splitmix64: a seeded stream of numbers without a new dependency.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
-    }
-    fn between(&mut self, low: u64, high: u64) -> u64 {
-        low + self.below(high - low + 1)
-    }
-    fn chance(&mut self, p: f64) -> bool {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 100.0 < p * 100.0
-    }
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for i in (1..items.len()).rev() {
-            items.swap(i, self.below(i as u64 + 1) as usize);
-        }
-    }
-}
+use fyrr_core::testgen::Rng;
 
 /// How a scan hands its rows over: Lance's scans are ascending, a scalar
 /// index or a partition file need not be.
@@ -566,7 +542,7 @@ fn a_partition_table_past_its_budget_refuses() {
 #[test]
 fn row_mask_steps_match_main() {
     for seed in 0..32 {
-        let mut rng = Rng(seed);
+        let mut rng = Rng::new(seed);
         let ns = namespace(&mut rng);
         for density in [0.0, 0.01, 0.1, 0.5, 1.0] {
             grant(seed, &mut rng, &ns, density);

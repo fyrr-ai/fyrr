@@ -821,10 +821,59 @@ pub(crate) fn part_of<'a>(
     }
 }
 
-/// The roots that one scan of [`verify_publication`] reads: a document of each
-/// envelope of a group (`MAX_PENDING_CONTENT_ENVELOPES`), whose fragments no index
-/// covers yet.
-const PAGE_ROOTS: usize = 1_000;
+/// The most roots that one scan of [`verify_publication`] or of the stored state of
+/// a content change reads. Each scan reads every fragment that no index covers yet,
+/// which a publication of many documents has just written: 50,000 documents in
+/// pages of 1,000 read those fragments 50 times.
+const PAGE_ROOTS: usize = 10_000;
+/// The roots a page takes whatever their rows: a page of [`verify_publication`]
+/// holds what it found of each, the IDs of its rows too.
+const PAGE_MIN_ROOTS: usize = 1_000;
+/// The rows past which a page of more than [`PAGE_MIN_ROOTS`] roots ends: those of
+/// 1,000 documents of 50 rows each.
+const PAGE_ROWS: u64 = 50_000;
+
+/// `roots` in the pages that one scan each reads: at most [`PAGE_ROOTS`] roots,
+/// and past [`PAGE_MIN_ROOTS`] no more than [`PAGE_ROWS`] by the `rows` of each.
+/// No page holds fewer roots than one of 1,000 did.
+pub(crate) fn pages(roots: &[String], rows: impl Fn(&str) -> u64) -> Vec<&[String]> {
+    let mut pages = Vec::new();
+    let (mut start, mut held) = (0, 0);
+    for (at, root) in roots.iter().enumerate() {
+        let taken = at - start;
+        let more = rows(root);
+        if taken == PAGE_ROOTS || (taken >= PAGE_MIN_ROOTS && held + more > PAGE_ROWS) {
+            pages.push(&roots[start..at]);
+            (start, held) = (at, 0);
+        }
+        held += more;
+    }
+    if start < roots.len() {
+        pages.push(&roots[start..]);
+    }
+    pages
+}
+
+/// The pages of `roots`, of one source, that [`verify_publication`] reads, by what
+/// the publication `named` of each. A root that a replacement names holds the rows
+/// the largest of them wrote, and its state row. One that only a patch, a delete or
+/// permissions name holds every row it has stored, which the publication does not
+/// say: it counts as many as fill a page of [`PAGE_MIN_ROOTS`] roots.
+fn verified_pages<'a>(
+    roots: &'a [String],
+    named: &BTreeMap<&str, Vec<(&PreparedEnvelope, &EnvelopeDocument)>>,
+) -> Vec<&'a [String]> {
+    pages(roots, |root| {
+        let replaced = named[root]
+            .iter()
+            .filter(|(_, document)| document.intent == DocumentIntent::Replace)
+            .map(|(_, document)| document.records)
+            .max();
+        replaced.map_or(PAGE_ROWS / PAGE_MIN_ROOTS as u64, |records| {
+            1 + u64::from(records)
+        })
+    })
+}
 
 /// What a scan of [`verify_publication`] found of a root.
 #[derive(Default)]
@@ -874,7 +923,7 @@ pub(crate) async fn verify_publication(
     for (source_id, named) in named {
         let marker_source = state_source(source_id);
         let roots: Vec<_> = named.keys().map(|root| (*root).to_owned()).collect();
-        for page in roots.chunks(PAGE_ROOTS) {
+        for page in verified_pages(&roots, &named) {
             // The rows of a page are read in batches: a root of many rows is
             // never held whole.
             let mut scan = dataset.scan();
@@ -1044,6 +1093,69 @@ mod tests {
             hold_rows(&config, &mut held, &batch),
             Err(WriterError::EnvelopeBoundsInvalid)
         ));
+    }
+
+    /// A publication's own fragments, which no index covers yet, are read once a
+    /// page (#908): 50,000 roots of a row or a few are 5 pages, not 50. Roots of
+    /// many rows take 1,000 a page, as before, and past those a page ends at the
+    /// rows of 1,000 roots of 50 rows.
+    #[test]
+    fn a_page_reads_up_to_ten_thousand_roots_and_fifty_thousand_rows() {
+        let roots: Vec<_> = (0..50_000).map(|n| format!("r{n}")).collect();
+        let sizes = |rows: u64| -> Vec<usize> {
+            pages(&roots, |_| rows)
+                .iter()
+                .map(|page| page.len())
+                .collect()
+        };
+        assert_eq!(sizes(1), [10_000; 5]);
+        assert_eq!(sizes(5), [10_000; 5]);
+        assert_eq!(sizes(25), [2_000; 25]);
+        assert_eq!(sizes(50), [1_000; 50]);
+        assert_eq!(sizes(500), [1_000; 50]);
+        assert!(pages(&[], |_| 1).is_empty());
+        assert_eq!(pages(&roots[..3], |_| 1), [&roots[..3]]);
+    }
+
+    /// A page of [`verify_publication`] takes 10,000 roots that a replacement of a
+    /// row names, but 1,000 that only permissions, a patch or a delete name: those
+    /// hold every row they have stored. A replacement of many rows takes 1,000 too.
+    #[test]
+    fn a_verified_page_counts_the_stored_rows_of_a_root_no_replacement_names() {
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
+        let envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let EnvelopePayload::Content(payload) = &envelope.payload else {
+            panic!("a content envelope");
+        };
+        let document = |intent, records| EnvelopeDocument {
+            intent,
+            records,
+            ..payload.documents[0].clone()
+        };
+        let roots: Vec<_> = (0..20_000).map(|n| format!("r{n}")).collect();
+        let sizes = |said: &[EnvelopeDocument]| -> Vec<usize> {
+            let named = (roots.iter())
+                .map(|root| (root.as_str(), said.iter().map(|d| (&envelope, d)).collect()))
+                .collect();
+            verified_pages(&roots, &named)
+                .iter()
+                .map(|page| page.len())
+                .collect()
+        };
+        assert_eq!(sizes(&[document(DocumentIntent::Replace, 1)]), [10_000; 2]);
+        assert_eq!(sizes(&[]), [1_000; 20], "permissions alone");
+        assert_eq!(sizes(&[document(DocumentIntent::Patch, 0)]), [1_000; 20]);
+        assert_eq!(sizes(&[document(DocumentIntent::Delete, 0)]), [1_000; 20]);
+        assert_eq!(
+            sizes(&[document(DocumentIntent::Replace, 100)]),
+            [1_000; 20]
+        );
+        let replaced_and_patched = [
+            document(DocumentIntent::Patch, 0),
+            document(DocumentIntent::Replace, 1),
+        ];
+        assert_eq!(sizes(&replaced_and_patched), [10_000; 2]);
     }
 
     /// What a publication of envelopes of one document each, one more than a page of
@@ -1396,5 +1508,18 @@ mod tests {
             assert_eq!(sizes, [2, 2, 1], "no column of a step is over its bound");
         }
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// An envelope of another kind than the stage that takes it is refused.
+    #[tokio::test]
+    async fn an_envelope_of_another_kind_is_refused() {
+        let (config, _) = crate::lease::tests::local_config("other-kind");
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+        let envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            initial_deletes(&config, &envelope, 1).await.unwrap_err(),
+            WriterError::EnvelopeInvalid
+        );
     }
 }

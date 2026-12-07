@@ -1,9 +1,8 @@
 //! Pinned local issuer, real reader executable and storage: no model/API calls.
-use super::coordination::{host_command, worker_sync};
+use super::hosts::{host_command, worker_sync};
+use super::http_reader::{Issuer, Reader, fixture};
 use super::*;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use fyrr_core::directory::{DirectoryGroup, DirectorySnapshot, DirectoryUser};
-use reqwest::Client;
+use fyrr_core::directory::{DirectoryGroup, DirectorySnapshot};
 use std::{
     sync::{
         Arc, Mutex,
@@ -16,359 +15,43 @@ use std::{
 const JWKS_VALIDITY: Duration = Duration::from_secs(300);
 /// Ends a wait for what never comes; no step is to be this fast.
 const WATCHDOG: Duration = Duration::from_secs(120);
+
+/// Waits until no head read of the reader is under way.
+async fn idle_heads(active: &AtomicUsize) {
+    wait_until_async(
+        "no head read is under way",
+        WATCHDOG,
+        Duration::from_millis(5),
+        async || {
+            let reads = active.load(Ordering::SeqCst);
+            (reads == 0).then_some(()).ok_or(reads)
+        },
+    )
+    .await
+}
+
+/// Waits until a head read after the `before`th has ended and no other is under way.
+async fn head_check_after(before: usize, completed: &AtomicUsize, active: &AtomicUsize) {
+    wait_until_async(
+        "a head read ends with no other under way",
+        WATCHDOG,
+        Duration::from_millis(5),
+        async || {
+            let state = (
+                completed.load(Ordering::SeqCst),
+                active.load(Ordering::SeqCst),
+            );
+            (state.0 != before && state.1 == 0)
+                .then_some(())
+                .ok_or(state)
+        },
+    )
+    .await
+}
 const JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 fn advance(time: Duration) {
     fyrr_core::clock::advance(time).unwrap();
-}
-
-pub(super) struct Issuer {
-    pub(super) url: String,
-    key: PathBuf,
-    jwks: Value,
-    state: Arc<Mutex<(u16, Value)>>,
-    requests: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Issuer {
-    pub(super) async fn new(root: &Path) -> Self {
-        let key = root.join("jwt-key.pem");
-        assert!(
-            Command::new("openssl")
-                .args([
-                    "genpkey",
-                    "-algorithm",
-                    "RSA",
-                    "-pkeyopt",
-                    "rsa_keygen_bits:2048",
-                    "-out"
-                ])
-                .arg(&key)
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
-        let modulus = Command::new("openssl")
-            .args(["rsa", "-noout", "-modulus", "-in"])
-            .arg(&key)
-            .output()
-            .unwrap();
-        let hex = String::from_utf8(modulus.stdout).unwrap();
-        let hex = hex.trim().strip_prefix("Modulus=").unwrap();
-        let n: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
-        let jwks = json!({"keys":[{"kty":"RSA","kid":"good","use":"sig","key_ops":["verify"],"alg":"RS256","n":URL_SAFE_NO_PAD.encode(n),"e":"AQAB"}]});
-        let state = Arc::new(Mutex::new((200, jwks.clone())));
-        let requests = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let captured = state.clone();
-        let counted = requests.clone();
-        let router = axum::Router::new().route(
-            "/jwks",
-            axum::routing::get(move || {
-                let captured = captured.clone();
-                let counted = counted.clone();
-                async move {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    let (status, value) = captured.lock().unwrap().clone();
-                    if status == 408 {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
-                    }
-                    (
-                        axum::http::StatusCode::from_u16(status).unwrap(),
-                        [(axum::http::header::LOCATION, "/jwks")],
-                        axum::Json(value),
-                    )
-                }
-            }),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        Self {
-            url,
-            key,
-            jwks,
-            state,
-            requests,
-            task,
-        }
-    }
-    pub(super) fn token(&self, subject: &str, patch: Value, header_patch: Value) -> String {
-        let mut header = json!({"alg":"RS256","typ":"at+jwt","kid":"good"});
-        for (k, v) in header_patch.as_object().unwrap() {
-            header[k] = v.clone();
-        }
-        let now = fyrr_core::clock::now().timestamp();
-        let mut claims = json!({"iss":self.url,"aud":"fyrr-http-test","scope":"fyrr:read","sub":subject,"iat":now,"nbf":now-1,"exp":now+86400});
-        for (k, v) in patch.as_object().unwrap() {
-            claims[k] = v.clone();
-        }
-        let payload = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(header.to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
-        );
-        let mut signer = Command::new("openssl")
-            .args(["dgst", "-sha256", "-sign"])
-            .arg(&self.key)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        signer
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.as_bytes())
-            .unwrap();
-        let signed = signer.wait_with_output().unwrap();
-        assert!(signed.status.success(), "{}", report(&signed));
-        format!("{payload}.{}", URL_SAFE_NO_PAD.encode(signed.stdout))
-    }
-}
-impl Drop for Issuer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-pub(super) struct Reader {
-    child: std::process::Child,
-    pub(super) base: String,
-    pub(super) client: Client,
-    stderr: PathBuf,
-}
-impl Reader {
-    /// Everything the reader process has written to stderr so far.
-    pub(super) fn stderr_text(&self) -> String {
-        String::from_utf8_lossy(&std::fs::read(&self.stderr).unwrap_or_default()).into_owned()
-    }
-    fn search_task(&self, token: &str, id: u64, deadline: u32) -> tokio::task::JoinHandle<Value> {
-        let client = self.client.clone();
-        let url = format!("{}/mcp", self.base);
-        let token = token.to_owned();
-        tokio::spawn(async move {
-            let response = client.post(url).bearer_auth(token)
-                // Transport must outlast the requested MCP deadline.
-                .timeout(Duration::from_millis((u64::from(deadline) + 5000).max(15000)))
-                .header("Accept", "application/json, text/event-stream")
-                .header("MCP-Protocol-Version", "2025-11-25")
-                .json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query","sources":["incremental"],"deadline_ms":deadline}}}))
-                .send().await.unwrap();
-            assert_eq!(response.status(), 200);
-            response.json::<Value>().await.unwrap()["result"].clone()
-        })
-    }
-    pub(super) async fn start(
-        config: &Path,
-        root: &Path,
-        issuer: &Issuer,
-        user_limit: u32,
-        group_limit: u32,
-    ) -> Self {
-        Self::start_configured(config, root, issuer, user_limit, group_limit, false, true).await
-    }
-    pub(super) async fn start_configured(
-        config: &Path,
-        root: &Path,
-        issuer: &Issuer,
-        user_limit: u32,
-        group_limit: u32,
-        keycloak: bool,
-        operator: bool,
-    ) -> Self {
-        let operator = if operator {
-            "operator_credential={env='FYRR_HTTP_OPERATOR'}\n"
-        } else {
-            ""
-        };
-        Self::start_appended(config, root, |address, base| {
-            format!("\n[identity.oidc]\nissuer='{}'\naudience='fyrr-http-test'\njwks_url='{}/jwks'\nkeycloak={keycloak}\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n{operator}user_requests_per_minute={user_limit}\ngroup_requests_per_minute={group_limit}\n",issuer.url,issuer.url)
-        })
-        .await
-    }
-    /// Starts `reader serve` on `config` with HTTP and its defaults.
-    pub(super) async fn start_http(config: &Path, root: &Path) -> Self {
-        Self::start_appended(config, root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-        .await
-    }
-    /// Starts `reader serve` on `config` with HTTP and its defaults, and
-    /// returns at once, whether it answers or not.
-    pub(super) fn spawn_http(config: &Path, root: &Path) -> Self {
-        Self::spawn_appended(config, root, |address, base| {
-            format!("\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n")
-        })
-    }
-    /// How the reader process ended, if it has.
-    pub(super) fn exited(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.try_wait().unwrap()
-    }
-    /// Sends the signal `name` (`HUP`, `TERM`) to the reader process.
-    pub(super) fn signal(&self, name: &str) {
-        assert!(
-            Command::new("kill")
-                .args([format!("-{name}"), self.child.id().to_string()])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    /// Starts `reader serve` on `config` with the text `appended` builds for
-    /// the reserved listen address and public base URL.
-    pub(super) async fn start_appended(
-        config: &Path,
-        root: &Path,
-        appended: impl FnOnce(&std::net::SocketAddr, &str) -> String,
-    ) -> Self {
-        let mut reader = Self::spawn_appended(config, root, appended);
-        let startup_deadline = std::time::Instant::now() + Duration::from_secs(300);
-        while std::time::Instant::now() < startup_deadline {
-            if ready_request(
-                &mut reader.child,
-                &reader.stderr,
-                reader.client.get(format!("{}/readyz", reader.base)),
-            )
-            .await
-            .is_some_and(|status| status == 200)
-            {
-                let body: Value = reader
-                    .client
-                    .get(format!("{}/readyz", reader.base))
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                let keys: std::collections::BTreeSet<_> = body
-                    .as_object()
-                    .unwrap()
-                    .keys()
-                    .map(String::as_str)
-                    .collect();
-                assert_eq!(
-                    keys,
-                    ["ready", "publication_id", "state", "warm_ready"]
-                        .into_iter()
-                        .collect(),
-                    "unauthenticated readiness excludes storage and memory counters"
-                );
-                return reader;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("HTTP reader startup");
-    }
-    fn spawn_appended(
-        config: &Path,
-        root: &Path,
-        appended: impl FnOnce(&std::net::SocketAddr, &str) -> String,
-    ) -> Self {
-        let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = reserve.local_addr().unwrap();
-        drop(reserve);
-        let base = format!("http://{address}");
-        let config_http = root.join(format!("http-{address}.toml"));
-        let config_text = std::fs::read_to_string(config).unwrap();
-        std::fs::write(
-            &config_http,
-            format!("{config_text}{}", appended(&address, &base)),
-        )
-        .unwrap();
-        let stderr = root.join(format!("http-{address}.stderr"));
-        let child = host_command(&config_http)
-            .args(["reader", "serve"])
-            .env("FYRR_HTTP_OPERATOR", "owned-http-operator-canary")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap();
-        Self {
-            child,
-            base,
-            client: Client::builder()
-                .timeout(Duration::from_secs(15))
-                // An early 413 can close a socket still retained by the client pool.
-                .pool_max_idle_per_host(0)
-                .build()
-                .unwrap(),
-            stderr,
-        }
-    }
-    /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
-    pub(super) async fn post(
-        &self,
-        key: impl std::fmt::Display,
-        path: &str,
-        body: &Value,
-    ) -> (u16, Value) {
-        let response = self
-            .client
-            .post(format!("{}/v1/namespaces/{path}", self.base))
-            .bearer_auth(key)
-            .json(body)
-            .send()
-            .await
-            .unwrap();
-        (
-            response.status().as_u16(),
-            response.json::<Value>().await.unwrap(),
-        )
-    }
-    pub(super) async fn rpc(
-        &self,
-        token: &str,
-        id: u64,
-        method: &str,
-        params: Value,
-    ) -> reqwest::Response {
-        self.client
-            .post(format!("{}/mcp", self.base))
-            .bearer_auth(token)
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", "2025-11-25")
-            .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
-            .send()
-            .await
-            .unwrap()
-    }
-    pub(super) async fn call(&self, token: &str, id: u64, name: &str, args: Value) -> Value {
-        let r = self
-            .rpc(
-                token,
-                id,
-                "tools/call",
-                json!({"name":name,"arguments":args}),
-            )
-            .await;
-        assert_eq!(r.status(), 200);
-        r.json::<Value>().await.unwrap()["result"].clone()
-    }
-    pub(super) async fn stop(&mut self) {
-        let pid = self.child.id().to_string();
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &pid])
-                .status()
-                .unwrap()
-                .success()
-        );
-        for _ in 0..300 {
-            if let Some(exit) = self.child.try_wait().unwrap() {
-                assert!(exit.success());
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("drain timeout");
-    }
 }
 
 /// A head read that storage has not answered yet. It belongs to the thread that
@@ -400,7 +83,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     let active_heads = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(AtomicBool::new(false));
     let stall_before = Arc::new(AtomicBool::new(false));
-    let publication_hook = Arc::new(Mutex::new(None::<super::corrections::BoundaryHook>));
+    let publication_hook = Arc::new(Mutex::new(None::<super::boundary::BoundaryHook>));
     let hook = {
         let gate = gate.clone();
         let heads = heads.clone();
@@ -446,9 +129,9 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
                 }
             }
             false
-        }) as super::corrections::BoundaryHook
+        }) as super::boundary::BoundaryHook
     };
-    let (endpoint, proxy) = super::corrections::proxy_at_boundary(
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary(
         loaded
             .config
             .storage
@@ -463,7 +146,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     let config = root.join("http-faulted.toml");
     let text = std::fs::read_to_string(&worker)
         .unwrap()
-        .replace(
+        .replace_exactly(
             loaded
                 .config
                 .storage
@@ -471,14 +154,16 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
                 .as_deref()
                 .unwrap_or("local-storage"),
             &endpoint,
+            1,
         )
-        .replace(
+        .replace_exactly(
             "[reader]",
             "[reader]\nconcurrency=1\nversion_check_interval='10s'",
+            1,
         )
         // This boundary test isolates request head reads from physical warming.
         // Mirror warming is exercised by the maintenance tests.
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0");
+        .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1);
     std::fs::write(&config, text).unwrap();
     let mut reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     let token = issuer.token("subject-0", json!({}), json!({}));
@@ -506,32 +191,29 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     reader.stop().await;
     reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     async fn blocked(entered: &AtomicBool) {
-        let started = std::time::Instant::now();
-        while !entered.load(Ordering::SeqCst) {
-            assert!(
-                started.elapsed() < WATCHDOG,
-                "real storage boundary was not reached"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until_async(
+            "the real storage boundary is reached",
+            WATCHDOG,
+            Duration::from_millis(10),
+            async || {
+                entered
+                    .load(Ordering::SeqCst)
+                    .then_some(())
+                    .ok_or("not reached")
+            },
+        )
+        .await
     }
     let arm = |n| {
         let (heads, completed, active, entered, gate) =
             (&heads, &completed_heads, &active_heads, &entered, &gate);
         async move {
             assert_eq!(gate.load(Ordering::SeqCst), 0);
-            let started = std::time::Instant::now();
             // Drain a cancelled request's proxy worker before observing the next
             // idle interval check. Only one reader is live at each gated phase.
-            while active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < WATCHDOG);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            idle_heads(active).await;
             let before = completed.load(Ordering::SeqCst);
-            while completed.load(Ordering::SeqCst) == before || active.load(Ordering::SeqCst) != 0 {
-                assert!(started.elapsed() < WATCHDOG);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            head_check_after(before, completed, active).await;
             // The completed background check leaves a clean ten-second window;
             // the two-second gate now belongs to the request's chosen head read.
             heads.store(0, Ordering::SeqCst);
@@ -579,9 +261,10 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         drop(unread);
         reader.stop().await;
         let checked_config = root.join("http-every-check.toml");
-        let checked_text = std::fs::read_to_string(&config).unwrap().replace(
+        let checked_text = std::fs::read_to_string(&config).unwrap().replace_exactly(
             "[reader]\n",
             "# fyrr-test-version-check = every\n[reader]\n",
+            1,
         );
         std::fs::write(&checked_config, checked_text).unwrap();
         reader = Reader::start(&checked_config, &root, &issuer, 1000, 1000).await;
@@ -675,7 +358,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     assert_eq!(running.await.unwrap()["isError"], false);
     assert_eq!(queued.await.unwrap()["isError"], false);
     let hold_publication = || {
-        let (gate, hook) = super::corrections::RequestGate::new(|_, _, _| true);
+        let (gate, hook) = super::boundary::RequestGate::new(|_, _, _| true);
         *publication_hook.lock().unwrap() = Some(hook);
         gate
     };
@@ -699,7 +382,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         "authorization_unavailable"
     );
     // Hold the old admitted head response, publish a revoke, then release it.
-    let previous_identity = super::coordination::publication(&commit).await.0.identity;
+    let previous_identity = super::hosts::publication(&commit).await.0.identity;
     let held = hold_publication();
     arm(3).await;
     let inflight = reader.search_task(&token, 6, 30000);
@@ -708,7 +391,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     snapshot.users[1].active = false;
     publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
-        super::coordination::publication(&commit).await.0.identity,
+        super::hosts::publication(&commit).await.0.identity,
         previous_identity,
         "the directory change must be published before releasing the head read"
     );
@@ -727,7 +410,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // Rebinding and removal must refuse, without caching A under S/G+1.
     let subject = snapshot.users[0].subjects[0].clone();
     stall_before.store(true, Ordering::SeqCst);
-    let previous_identity = super::coordination::publication(&commit).await.0.identity;
+    let previous_identity = super::hosts::publication(&commit).await.0.identity;
     let held = hold_publication();
     arm(3).await;
     let rebinding = reader.search_task(&token, 40, 30000);
@@ -737,7 +420,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     snapshot.users[2].subjects.push(subject.clone());
     publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
-        super::coordination::publication(&commit).await.0.identity,
+        super::hosts::publication(&commit).await.0.identity,
         previous_identity,
         "the directory change must be published before releasing the head read"
     );
@@ -783,7 +466,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
             .unwrap()
             .is_empty()
     );
-    let previous_identity = super::coordination::publication(&commit).await.0.identity;
+    let previous_identity = super::hosts::publication(&commit).await.0.identity;
     let held = hold_publication();
     arm(3).await;
     let unbinding = reader.search_task(&token, 43, 30000);
@@ -794,7 +477,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     snapshot.users[2].subjects.retain(|s| s != &subject);
     publish_directory(&commit, &root, &mut snapshot);
     assert_ne!(
-        super::coordination::publication(&commit).await.0.identity,
+        super::hosts::publication(&commit).await.0.identity,
         previous_identity,
         "the directory change must be published before releasing the head read"
     );
@@ -907,21 +590,12 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     // within their deadline and do no authorization or tool work.
     let mut auth_reader = Reader::start(&config, &root, &issuer, 1000, 1000).await;
     // A read that the reader before this one was stopped in ends without an answer.
-    let started = std::time::Instant::now();
-    while active_heads.load(Ordering::SeqCst) != 0 {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    idle_heads(&active_heads).await;
     let checked = completed_heads.load(Ordering::SeqCst);
     advance(JWKS_VALIDITY);
     // The version check that the advance makes due reads the head; let it end
     // before the reads below are counted.
-    while completed_heads.load(Ordering::SeqCst) == checked
-        || active_heads.load(Ordering::SeqCst) != 0
-    {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    head_check_after(checked, &completed_heads, &active_heads).await;
     *issuer.state.lock().unwrap() = (408, issuer.jwks.clone());
     let before = issuer.requests.load(Ordering::SeqCst);
     let client = auth_reader.client.clone();
@@ -931,11 +605,16 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         client.post(url).bearer_auth(access).header("Accept", "application/json, text/event-stream")
             .json(&json!({"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query","deadline_ms":10000}}})).send().await.unwrap()
     });
-    let started = std::time::Instant::now();
-    while issuer.requests.load(Ordering::SeqCst) == before {
-        assert!(started.elapsed() < WATCHDOG);
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until_async(
+        "the reader asks the issuer for its keys",
+        WATCHDOG,
+        Duration::from_millis(10),
+        async || {
+            let requests = issuer.requests.load(Ordering::SeqCst);
+            (requests != before).then_some(()).ok_or(requests)
+        },
+    )
+    .await;
     let s3_before = heads.load(Ordering::SeqCst);
     let started = std::time::Instant::now();
     let short = auth_reader
@@ -973,13 +652,13 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         "active request must drain"
     );
     assert_eq!(draining.await.unwrap()["isError"], false);
-    for _ in 0..300 {
-        if reader.child.try_wait().unwrap().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(reader.child.try_wait().unwrap().is_some());
+    wait_until_async(
+        "the drained reader exits",
+        Duration::from_secs(3),
+        Duration::from_millis(10),
+        async || reader.child.try_wait().unwrap().ok_or("running"),
+    )
+    .await;
     for stderr in [head_stderr, initial_stderr, reader.stderr.clone()] {
         let log = std::fs::read_to_string(stderr).unwrap();
         for private in [
@@ -994,120 +673,6 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
     drop(proxy_guard);
 }
 
-impl Drop for Reader {
-    fn drop(&mut self) {
-        if self.child.try_wait().unwrap().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-pub(super) async fn fixture(issuer: &Issuer) -> (PathBuf, PathBuf, FixtureRoot, DirectorySnapshot) {
-    fixture_for_issuer(&issuer.url, Backend::selected()).await
-}
-pub(super) async fn fixture_for_issuer(
-    issuer_url: &str,
-    backend: Backend,
-) -> (PathBuf, PathBuf, FixtureRoot, DirectorySnapshot) {
-    fixture_with_documents(issuer_url, backend, Vec::new()).await
-}
-/// `fixture_for_issuer` with documents of its own, each an incremental document
-/// with `id`, `revision`, `texts` and `readers`; its sections must carry
-/// `section_readers` to be told apart.
-pub(super) async fn fixture_with_documents(
-    issuer_url: &str,
-    backend: Backend,
-    extra: Vec<Value>,
-) -> (PathBuf, PathBuf, FixtureRoot, DirectorySnapshot) {
-    static NAMESPACE: AtomicUsize = AtomicUsize::new(0);
-    let namespace = format!("http-fixture-{}", NAMESPACE.fetch_add(1, Ordering::SeqCst));
-    let (worker, commit, root) =
-        super::incremental::fixture_host_at(768, true, &namespace, setup_on(backend));
-    let loaded = fyrr_core::config::load(&commit).unwrap();
-    let config = &loaded.config;
-    let mut docs = Vec::new();
-    let mut perms = Vec::new();
-    let mut users = Vec::new();
-    let mut canonical = Vec::new();
-    for i in 0..4 {
-        let email = format!("http-{i}@example.test");
-        let id = format!("u{i}");
-        let doc = format!("{}-http-{i}", config.namespace.name);
-        let mut document = super::incremental::doc(&doc, "r1", &format!("fixture document {i}"));
-        document["readers"] = json!([format!("usr:{id}")]);
-        docs.push(document);
-        perms.push(json!({"id":doc,"revision":"p1","readers":[format!("usr:{id}")]}));
-        users.push(
-            json!({"id":id,"email":email,"email_verification":"verified_corporate","active":true}),
-        );
-        canonical.push(DirectoryUser {
-            key: principal_hash(config, "key", &email),
-            token: principal_hash(config, "tok", &format!("usr:{email}")),
-            active: true,
-            aliases: vec![],
-            subjects: vec![
-                fyrr_writer::directory::subject_key(config, issuer_url, &format!("subject-{i}"))
-                    .unwrap(),
-            ],
-        });
-    }
-    for document in extra {
-        // The fixture knows a vector only for the text it is given.
-        for (n, text) in document["texts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let vector: Vec<f32> = (0..1024)
-                .map(|d| (((n + 2000) * (d + 7)) as f32).sin())
-                .collect();
-            root.embedding.insert_both(text.as_str().unwrap(), vector);
-        }
-        perms.push(json!({"id":document["id"],"revision":"p1","readers":document["readers"]}));
-        docs.push(document);
-    }
-    super::incremental::input(
-        &root,
-        json!({"epoch":1,"content":[docs],"permissions":[perms],"members":[{"users":users,"groups":[]}]}),
-    );
-    worker_sync(
-        &worker,
-        &[
-            "incremental",
-            "--kind",
-            "content",
-            "--kind",
-            "permissions",
-            "--kind",
-            "members",
-        ],
-    );
-    super::incremental::publish(&commit);
-    let mut snapshot = DirectorySnapshot {
-        users: canonical,
-        ..super::identity::snapshot(config, "snapshot")
-    };
-    snapshot.groups.push(DirectoryGroup {
-        token: principal_hash(config, "tok", "grp:team"),
-        members: snapshot.users.iter().map(|u| u.key.clone()).collect(),
-    });
-    snapshot.groups.push(DirectoryGroup {
-        token: principal_hash(config, "tok", "grp:allow"),
-        members: vec![snapshot.users[2].key.clone()],
-    });
-    let path = root.join("http-directory.json");
-    std::fs::write(&path, write_contract(&snapshot)).unwrap();
-    for file in [&worker, &commit] {
-        std::fs::write(file,format!("{}\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\nsync_interval='5m'\n",std::fs::read_to_string(file).unwrap(),path.display())).unwrap();
-    }
-    let pull = host_command(&commit)
-        .args(["writer", "sync", "--directory"])
-        .output()
-        .unwrap();
-    assert!(pull.status.success(), "{}", report(&pull));
-    (worker, commit, root, snapshot)
-}
 /// Publishes the directory `snapshot` as of now.
 #[track_caller]
 fn publish_directory(commit: &Path, root: &Path, snapshot: &mut DirectorySnapshot) {
@@ -1126,7 +691,7 @@ async fn identity_http_subject_in_more_groups_than_the_default_token_limit_on_st
     let issuer = Issuer::new(&issuer_root).await;
     let (worker, commit, root, mut snapshot) = fixture(&issuer).await;
     for path in [&worker, &commit] {
-        let text = std::fs::read_to_string(path).unwrap().replacen(
+        let text = std::fs::read_to_string(path).unwrap().replace_exactly(
             "[identity]\n",
             "[identity]\nmax_tokens_per_user = 6000\n",
             1,
@@ -1161,9 +726,11 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     let (worker, commit, root, mut snapshot) = fixture(&issuer).await;
     std::fs::write(
         &worker,
-        std::fs::read_to_string(&worker)
-            .unwrap()
-            .replace("[reader]", "# fyrr-test-version-check = held\n[reader]"),
+        std::fs::read_to_string(&worker).unwrap().replace_exactly(
+            "[reader]",
+            "# fyrr-test-version-check = held\n[reader]",
+            1,
+        ),
     )
     .unwrap();
     let namespace = fyrr_core::config::load(&worker)
@@ -1599,7 +1166,7 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     input["content"][0][3]["revision"] = json!("r2");
     std::fs::write(root.join("input.json"), serde_json::to_vec(&input).unwrap()).unwrap();
     worker_sync(&worker, &["incremental", "--kind", "content"]);
-    let updated = super::incremental::publish(&commit);
+    let updated = super::incremental_source::publish(&commit);
     let serving: Value = reader
         .client
         .get(format!("{}/readyz", reader.base))
