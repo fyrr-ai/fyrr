@@ -35,6 +35,13 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   read as before
   ([#915](https://github.com/fyrr-ai/fyrr/issues/915)).
 
+- The embedding spend limit of the write API (`[embedding] spend` `limit_microusd`) is
+  shared by every request of a `writer serve` process, as a reader's queries share
+  theirs, instead of starting again with each request. Once it is used up, a write whose
+  texts need embedding is answered `503 embedding_spend_limit_exceeded` without
+  `Retry-After` (it was `503 unavailable`) until the limit is raised or the process
+  starts again ([#922](https://github.com/fyrr-ai/fyrr/issues/922)).
+
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
   moves out, is refused. Lance cannot plan such a time.
   - **Reader:** `400 invalid_argument`, before it reads anything. It answered

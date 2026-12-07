@@ -94,6 +94,9 @@ pub(crate) struct WriteApi {
     /// The turn on the writer's embedding cache of a namespace, which one
     /// request at a time may use: the one that embeds texts.
     embedding: Arc<Mutex<()>>,
+    /// What the embedding calls of every request of the process reserved,
+    /// against `[embedding.spend] limit_microusd`: one limit for the process.
+    spent: Arc<std::sync::atomic::AtomicU64>,
     /// The order in which requests prepared at once are published.
     order: Arc<order::Order>,
     /// Its own capacity: a request that waits for its answer for minutes does
@@ -176,6 +179,7 @@ impl WriteApi {
             units,
             gate: Arc::default(),
             embedding: Arc::default(),
+            spent: Arc::default(),
             order: Arc::default(),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
             removals: Arc::default(),
@@ -225,7 +229,11 @@ impl ApiError {
     /// Whether a later try may pass: what `Retry-After` asks for. A retry of
     /// `newer_release_required` meets the same writer.
     pub(crate) fn retryable(self) -> bool {
-        self.0 == 503 && self.1 != "newer_release_required"
+        self.0 == 503
+            && !matches!(
+                self.1,
+                "newer_release_required" | "embedding_spend_limit_exceeded"
+            )
     }
 }
 impl From<WriterError> for ApiError {
@@ -251,6 +259,8 @@ impl From<WriterError> for ApiError {
             WriterError::StorageRootOld => Self(409, "storage_root_old"),
             WriterError::NewerReleaseRequired => Self(503, "newer_release_required"),
             WriterError::EmbeddingProviderRefused => Self(424, "embedding_provider_refused"),
+            // Until the limit is raised or the process starts again.
+            WriterError::EmbeddingSpendLimitExceeded => Self(503, "embedding_spend_limit_exceeded"),
             _ => Self(503, "unavailable"),
         }
     }
@@ -367,6 +377,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         room,
         gate: api.gate.clone(),
         cache: api.embedding.clone(),
+        spent: api.spent.clone(),
         turn,
     };
     let done = tokio::spawn(async move {
@@ -425,6 +436,7 @@ struct Admitted {
     gate: Arc<RwLock<()>>,
     /// The turn on the embedding cache.
     cache: Arc<Mutex<()>>,
+    spent: Arc<std::sync::atomic::AtomicU64>,
     /// Its place among the requests that arrived.
     turn: order::Turn,
 }
