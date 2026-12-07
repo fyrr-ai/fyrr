@@ -215,3 +215,27 @@ async fn a_restore_whose_native_commit_is_refused_is_named_on_local_storage() {
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A provider that passed the check of a sync and fails when its source's
+/// worker loads it, as one replaced in between does, is named.
+#[test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+fn a_provider_that_fails_in_its_sync_worker_is_named_on_local_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let fixture = root.join("documents.json");
+    std::fs::write(&fixture, r#"{"documents": [], "cursor": "one"}"#).unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[sources]]\nid='replaced'\ntype='sentinel-replaced'\npermissions='fixed'\n\
+             readers=['grp:allow']\n[sources.scope]\nfixture='{}'\n",
+            fixture.display()
+        ),
+    )
+    .unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    refuses(&config, &["writer", "sync", "replaced"], "provider_invalid");
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
