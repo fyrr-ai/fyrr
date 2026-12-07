@@ -15,6 +15,10 @@ required = true
 match = '^stopped \| answer\.error: "authorization_unavailable" -> "deadline_exceeded"$'
 why = "the same: the deadline's code, not the cleanup's verdict"
 
+[[expect]]
+match = '^warm up \| answer\.metadata\.telemetry\.(s3_requests|s3_bytes|stage_s3_(requests|bytes)\.[a-z_]+): '
+why = "the reader warms its files in the background while the first query runs: its storage counts depend on that race"
+
 [fixture]
 documents = 8
 reader = "concurrency = 1\n"
@@ -76,6 +80,7 @@ snapshot = false
 [[step]]
 name = "plain"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 60000 }, want = 200 }
+requests = false
 snapshot = false
 
 [[step]]
