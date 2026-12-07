@@ -331,6 +331,23 @@ impl CursorLease {
     }
 }
 
+pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorState {
+    CursorState {
+        schema_version: fyrr_core::connector::CURSOR_CONTRACT_VERSION,
+        namespace: config.namespace.name.clone(),
+        source_id: source.into(),
+        kind,
+        cursor: None,
+        sequence: 0,
+        rejection_generation: 0,
+        // No read has completed yet: the kind is due at once.
+        updated_at: chrono::DateTime::UNIX_EPOCH,
+        lease: None,
+        last: None,
+        completed_generation: 0,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
