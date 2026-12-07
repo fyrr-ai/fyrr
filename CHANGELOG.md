@@ -9,6 +9,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** an embedding provider that refuses a request (`400`, `401`, `403`, `404`
+  or `422`) is reported with the new code `embedding_provider_refused`, which is not
+  retryable, instead of `embedding_provider_unavailable`: over HTTP `424` without
+  `Retry-After` (a reader query, a write API request), in MCP a tool error with
+  `retryable: false`, and in `writer sync` and the worker reports. The same request fails
+  again until the `[embedding]` endpoint, model or key is fixed. `429` and `5xx` stay
+  `embedding_provider_unavailable` and are retried
+  ([#922](https://github.com/fyrr-ai/fyrr/issues/922)).
+
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
   moves out, is refused. Lance cannot plan such a time.
   - **Reader:** `400 invalid_argument`, before it reads anything. It answered

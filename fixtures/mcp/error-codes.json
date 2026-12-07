@@ -48,5 +48,10 @@
     "code": "scan_limit_exceeded",
     "retryable": false,
     "meaning": "the scan of the request reads more rows than the reader's bound"
+  },
+  {
+    "code": "embedding_provider_refused",
+    "retryable": false,
+    "meaning": "the embedding provider refused the request (400, 401, 403, 404 or 422): the reader's embedding configuration or credentials need a change"
   }
 ]

@@ -791,6 +791,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | `busy` | `503` | The in-flight limit, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
+| `embedding_provider_refused` | `424` | The embedding provider answered `400`, `401`, `403`, `404` or `422` to the query's embedding: its endpoint, model or key in `[embedding]` is wrong. The same request fails again until the configuration is fixed. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
 | `too_many_namespaces` | `400` | The [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
 
@@ -1086,5 +1087,6 @@ request was accepted does not cancel it.
 | `conditional_delete_unsupported`, `namespace_not_empty` | `409` | Of the `DELETE` of a namespace: the store has no conditional delete, and nothing is deleted; or a listed object is not removed by a delete ([failures](cli.md#namespace-deletion-failures)). |
 | `namespace_layout_old`, `storage_root_old` | `409` | The namespace or the local storage root was written under an older contract major; recreate it ([compatibility](operations.md#compatibility)). Not retried: no `Retry-After`. |
 | `newer_release_required` | `503` | A newer release wrote the namespace, and this writer is older: it writes nothing until it is [upgraded](operations.md#compatibility). Not retried: no `Retry-After`. |
+| `embedding_provider_refused` | `424` | The embedding provider answered `400`, `401`, `403`, `404` or `422` to the request's texts: the writer's `[embedding]` endpoint, model or key is wrong. Nothing is written. Not retried: no `Retry-After`. |
 | `attribute_type_change_refused`, `attribute_removal_refused`, `namespace_not_published` | `409` | The settings give an attribute of the namespace another type, or remove it, or change the schema of a namespace that has no publication yet. |
 | `busy`, `unavailable`, `outcome_unknown` | `503` | The writer is busy, storage or the published keys cannot be read (or the serving head or the policy of the namespace, which is damaged or of a newer major), or the answer did not come within 10 minutes: `busy` when the request was withdrawn, with nothing written, and `outcome_unknown` when its publication had begun, or is no longer in the kept history; `Retry-After` is 1. |

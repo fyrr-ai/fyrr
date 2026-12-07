@@ -15,7 +15,13 @@ fn every_reader_error_preserves_legacy_mcp_mapping() {
     for &error in crate::embedding::EmbeddingError::ALL {
         let mapped = ReaderError::from(error);
         assert_eq!(mapped.as_str(), error.as_str());
-        assert_eq!(mapped.mcp_code(), ErrorCode::StorageUnavailable);
+        let code = match error {
+            crate::embedding::EmbeddingError::EmbeddingProviderRefused => {
+                ErrorCode::EmbeddingProviderRefused
+            }
+            _ => ErrorCode::StorageUnavailable,
+        };
+        assert_eq!(mapped.mcp_code(), code);
     }
     for (storage, reader, wire) in [
         (

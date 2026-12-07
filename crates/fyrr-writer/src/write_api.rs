@@ -237,6 +237,7 @@ impl From<WriterError> for ApiError {
             WriterError::NamespaceLayoutOld => Self(409, "namespace_layout_old"),
             WriterError::StorageRootOld => Self(409, "storage_root_old"),
             WriterError::NewerReleaseRequired => Self(503, "newer_release_required"),
+            WriterError::EmbeddingProviderRefused => Self(424, "embedding_provider_refused"),
             _ => Self(503, "unavailable"),
         }
     }
