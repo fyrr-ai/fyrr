@@ -1,0 +1,255 @@
+//! Lance datasets: opening a published version, the sessions they share,
+//! and the files and fragments a manifest names.
+
+#[cfg(feature = "test-store")]
+use super::test_store;
+use super::{StorageError, diagnostics};
+use fyrr_core::config::StorageOptions;
+use fyrr_core::config::{Config, ProcessEnvironment};
+use lance::Dataset;
+use lance::dataset::builder::DatasetBuilder;
+use object_store::path::Path;
+use std::sync::Arc;
+
+/// The bytes of the data files of a fragment. A file whose size Lance did not record
+/// counts as all the bytes there are.
+pub fn data_bytes(fragment: &lance::table::format::Fragment) -> u64 {
+    fragment
+        .files
+        .iter()
+        .map(|file| {
+            file.file_size_bytes
+                .get()
+                .map_or(u64::MAX, std::num::NonZero::get)
+        })
+        .fold(0, u64::saturating_add)
+}
+
+pub fn native_store_params(
+    mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
+) -> lance_io::object_store::ObjectStoreParams {
+    let mirror = diagnostics::native_wrapper(mirror);
+    #[cfg(feature = "test-store")]
+    let mirror = test_store::native_wrapper(mirror);
+    lance_io::object_store::ObjectStoreParams {
+        object_store_wrapper: mirror,
+        ..Default::default()
+    }
+}
+
+/// The Lance URI of the namespace's dataset. A local dataset uses Lance's
+/// `file-object-store` scheme: unlike `file`, it sends every read and write
+/// through `object_store`, so the reader's mirror sees each request as on S3.
+pub fn dataset_uri(config: &Config) -> String {
+    let uri = fyrr_core::layout::NamespaceLayout::new(&config.storage.uri, &config.namespace.name)
+        .dataset_uri();
+    match uri.strip_prefix("file://") {
+        Some(path) => format!("file-object-store://{path}"),
+        None => uri,
+    }
+}
+
+/// SQL string literal escaping shared by writer keys and reader predicates.
+pub fn sql(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Opens the dataset at `uri` pinned to exactly `version`.
+pub async fn open_version(
+    uri: &str,
+    options: StorageOptions,
+    version: u64,
+    shared: Option<(
+        Arc<lance::session::Session>,
+        Option<Arc<crate::mirror::MirrorStore>>,
+    )>,
+) -> lance::Result<Dataset> {
+    let (session, mirror) = shared.unzip();
+    let wrapper = mirror
+        .flatten()
+        .map(|mirror| mirror as Arc<dyn lance_io::object_store::WrappingObjectStore>);
+    let mut builder = DatasetBuilder::from_uri(uri)
+        .with_store_params(native_store_params(wrapper))
+        .with_storage_options(options.into_map().into_iter().collect())
+        .with_version(version);
+    if let Some(session) = session {
+        builder = builder.with_session(session);
+    }
+    builder.load().await
+}
+
+/// `dataset` read through `mirror`: the same opened version, metadata and
+/// session, with the reads of this handle counted in `mirror` alone. Its
+/// `refs` still read through the generation's store; the reader reads no
+/// tags or branches.
+pub(crate) async fn read_through(
+    dataset: &Dataset,
+    options: StorageOptions,
+    mirror: Arc<crate::mirror::MirrorStore>,
+) -> lance::Result<Dataset> {
+    let params = lance_io::object_store::ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(
+            lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                options.into_map().into_iter().collect(),
+            ),
+        )),
+        ..native_store_params(Some(
+            mirror as Arc<dyn lance_io::object_store::WrappingObjectStore>,
+        ))
+    };
+    let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        dataset.session().store_registry(),
+        dataset.uri(),
+        &params,
+    )
+    .await?;
+    Ok(dataset.with_object_store(store, Some(params)))
+}
+
+/// The Lance session of each namespace this process writes, by dataset URI,
+/// least recently used first, with the incarnation it belongs to. Lance keys
+/// index metadata by dataset URI and version, which a namespace created again
+/// at the same URI reuses for other rows, so a session never serves another
+/// incarnation.
+type HeldSession = (String, String, Arc<lance::session::Session>);
+static SESSIONS: std::sync::Mutex<Vec<HeldSession>> = std::sync::Mutex::new(Vec::new());
+const SESSIONS_MAX: usize = 4;
+const SESSION_INDEX_BYTES: usize = 32 * 1024 * 1024;
+const SESSION_METADATA_BYTES: usize = 16 * 1024 * 1024;
+
+/// The session that every open and commit of `incarnation` at `uri` shares.
+/// The indexes it caches hold I/O tasks of the runtime that opened them, so a
+/// process that drops its runtime opens with [`pinned_with`] instead.
+pub fn session(uri: &str, incarnation: &str) -> Result<Arc<lance::session::Session>, StorageError> {
+    let mut held = SESSIONS
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let at = held.iter().position(|(held, ..)| held == uri);
+    let session = match at.map(|at| held.remove(at)) {
+        Some((_, of, session)) if of == incarnation => session,
+        _ => Arc::new(lance::session::Session::new(
+            SESSION_INDEX_BYTES,
+            SESSION_METADATA_BYTES,
+            Arc::default(),
+        )),
+    };
+    if held.len() >= SESSIONS_MAX {
+        held.remove(0);
+    }
+    held.push((uri.to_owned(), incarnation.to_owned(), session.clone()));
+    Ok(session)
+}
+
+pub async fn pinned(
+    config: &Config,
+    head: &fyrr_core::publication::ServingHead,
+) -> Result<Dataset, StorageError> {
+    let session = session(&dataset_uri(config), &head.incarnation)?;
+    pinned_with(config, head, Some(session)).await
+}
+
+/// [`pinned`] with `session`, or with one of its own.
+pub async fn pinned_with(
+    config: &Config,
+    head: &fyrr_core::publication::ServingHead,
+    session: Option<Arc<lance::session::Session>>,
+) -> Result<Dataset, StorageError> {
+    open_version(
+        &dataset_uri(config),
+        config
+            .storage
+            .object_store_options(&ProcessEnvironment)
+            .map_err(|_| StorageError::StorageConfigurationInvalid)?,
+        head.content
+            .as_ref()
+            .ok_or(StorageError::PublicationUnavailable)?
+            .lance_version,
+        session.map(|session| (session, None)),
+    )
+    .await
+    .map_err(|_| StorageError::StorageUnavailable)
+}
+
+pub fn roots_filter(source: &str, roots: &[String]) -> String {
+    format!(
+        "source_id={} AND root_id IN ({})",
+        sql(source),
+        roots.iter().map(|r| sql(r)).collect::<Vec<_>>().join(",")
+    )
+}
+pub fn data_paths(dataset: &Dataset) -> std::collections::BTreeSet<String> {
+    fragment_paths(&dataset.manifest().fragments)
+}
+
+/// The data and deletion files of `fragments`, relative to the dataset root.
+/// A deletion vector Lance keeps inline in the manifest has no file.
+pub(super) fn fragment_paths(
+    fragments: &[lance_table::format::Fragment],
+) -> std::collections::BTreeSet<String> {
+    let mut paths = std::collections::BTreeSet::new();
+    for fragment in fragments {
+        for file in &fragment.files {
+            paths.insert(format!("data/{}", file.path));
+        }
+        if let Some(deletion) = fragment.deletion_file.as_ref().filter(|d| !d.is_inline()) {
+            paths.insert(lance_table::io::deletion::relative_deletion_file_path(
+                fragment.id,
+                deletion,
+            ));
+        }
+    }
+    paths
+}
+/// The size of each file of a manifest's inventory, by its path.
+pub fn file_sizes(files: &[fyrr_core::envelope::FileRef]) -> std::collections::HashMap<&str, u64> {
+    files
+        .iter()
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect()
+}
+
+/// The live rows of a fragment and the bytes of its data files, whose sizes
+/// `sizes` holds; deletion files and indexes count no bytes.
+// shortcut: a fragment whose row count its Lance manifest does not state counts
+// no rows; Lance states it for every fragment it writes. Upgrade when a
+// dataset written by another tool is served.
+pub fn fragment_extent(
+    fragment: &lance_table::format::Fragment,
+    sizes: &std::collections::HashMap<&str, u64>,
+) -> (u64, u64) {
+    let rows = fragment.num_rows().unwrap_or(0) as u64;
+    let bytes = fragment
+        .files
+        .iter()
+        .map(|file| {
+            sizes
+                .get(format!("data/{}", file.path).as_str())
+                .copied()
+                .unwrap_or(0)
+        })
+        .sum();
+    (rows, bytes)
+}
+
+pub fn relative_path(path: &Path, root: &Path) -> String {
+    path.prefix_match(root).map_or_else(
+        || path.to_string(),
+        |parts| {
+            parts
+                .map(|part| part.as_ref().to_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        },
+    )
+}
+
+pub fn coverage(
+    indexes: &[lance_table::format::IndexMetadata],
+    name: &str,
+) -> std::collections::BTreeSet<u32> {
+    indexes
+        .iter()
+        .filter(|i| i.name == name)
+        .flat_map(|i| i.fragment_bitmap.iter().flat_map(|bitmap| bitmap.iter()))
+        .collect()
+}

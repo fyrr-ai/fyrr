@@ -1,0 +1,412 @@
+//! Opening the object store of a namespace: the local root, the S3 stores
+//! this process holds, and the key a namespace is reached by.
+
+#[cfg(feature = "test-store")]
+use super::test_store;
+use super::{StorageError, conditional, diagnostics, local};
+use fyrr_core::config::{Config, ProcessEnvironment, StorageBackend};
+use object_store::{
+    ObjectStore,
+    aws::{AmazonS3Builder, AmazonS3ConfigKey},
+    path::Path,
+};
+use std::sync::Arc;
+
+// object_store 0.14 falls back to IMDS after these sources. Respect the AWS
+// opt-out only for that fallback; let the builder validate partial credentials.
+pub(super) fn uses_instance_credentials(builder: &AmazonS3Builder) -> bool {
+    use AmazonS3ConfigKey as Key;
+    let has = |key| builder.get_config_value(&key).is_some();
+    builder.get_config_value(&Key::SkipSignature).as_deref() != Some("true")
+        && !has(Key::AccessKeyId)
+        && !has(Key::SecretAccessKey)
+        && !(has(Key::WebIdentityTokenFile) && has(Key::RoleArn))
+        && !has(Key::ContainerCredentialsRelativeUri)
+        && !(has(Key::ContainerCredentialsFullUri) && has(Key::ContainerAuthorizationTokenFile))
+}
+
+/// Opens the local root; one that releases before 0.2.0 wrote is `StorageRootOld`.
+pub(super) fn open_local(root: &std::path::Path) -> Result<local::LocalStore, StorageError> {
+    local::LocalStore::open(root).map_err(|error| {
+        if error
+            .get_ref()
+            .is_some_and(|source| source.is::<local::OldRoot>())
+        {
+            StorageError::StorageRootOld
+        } else {
+            StorageError::StorageUnavailable
+        }
+    })
+}
+
+/// Namespace-scoped storage access. Only the writer calls mutating store methods.
+pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), StorageError> {
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            let store = open_local(&root)?;
+            let root = store
+                .root()
+                .clone()
+                .join("namespaces")
+                .join(config.namespace.name.as_str());
+            let store: Arc<dyn ObjectStore> = Arc::new(store);
+            #[cfg(feature = "test-store")]
+            let store = test_store::boundary::wrap(store);
+            Ok((diagnostics::wrap(store, true, &root), root))
+        }
+        Some(StorageBackend::S3 { .. }) => {
+            let (store, root, _) = s3_namespace_store(config)?;
+            Ok((diagnostics::wrap(Arc::new(store), false, &root), root))
+        }
+        None => Err(StorageError::StorageConfigurationInvalid),
+    }
+}
+
+pub(super) fn s3_namespace_store(
+    config: &Config,
+) -> Result<
+    (
+        object_store::aws::AmazonS3,
+        Path,
+        object_store::client::HttpClient,
+    ),
+    StorageError,
+> {
+    let (built, root) = s3_store(config)?;
+    let (store, client) = (*built).clone();
+    Ok((store, root, client))
+}
+
+/// An S3 store with the client of its conditional deletes.
+type BuiltStore = Arc<(
+    object_store::aws::AmazonS3,
+    object_store::client::HttpClient,
+)>;
+
+/// The proxy variables the HTTP client of an S3 store reads when it is built,
+/// unless `AWS_PROXY_URL` is set.
+const PROXY_VARIABLES: [&str; 8] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The variables of `vars` that an S3 store client reads, sorted: the `AWS_`
+/// ones its builder reads and the proxy ones its HTTP client reads.
+pub(super) fn client_variables(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<_> = vars
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| key.starts_with("AWS_") || PROXY_VARIABLES.contains(&key))
+        })
+        .collect();
+    env.sort();
+    env
+}
+
+/// [`client_variables`] of the process.
+fn client_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    client_variables(std::env::vars_os())
+}
+
+/// What the S3 store of `config` is built from, its secrets resolved from `env`
+/// and `aws` the variables of [`client_variables`].
+pub(super) fn s3_inputs(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<StoreInputs, StorageError> {
+    let Some(StorageBackend::S3 { bucket, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let options = config
+        .storage
+        .object_store_options(env)
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?
+        .into_map();
+    Ok(StoreInputs {
+        bucket: bucket.to_owned(),
+        options,
+        env: aws,
+    })
+}
+
+/// The builder of the S3 store of `inputs`: what `AmazonS3Builder::from_env`
+/// reads, then the bucket and the configured options. The store and the key of
+/// what this process keeps of it both come from it.
+pub(super) fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, StorageError> {
+    let mut builder = AmazonS3Builder::new();
+    for (key, value) in &inputs.env {
+        if let (Some(key), Some(value)) = (key.to_str(), value.to_str())
+            && key.starts_with("AWS_")
+            && let Ok(key) = key.to_ascii_lowercase().parse()
+        {
+            builder = builder.with_config(key, value);
+        }
+    }
+    builder = builder.with_bucket_name(&inputs.bucket);
+    for (key, value) in &inputs.options {
+        builder = builder.with_config(
+            key.parse()
+                .map_err(|_| StorageError::StorageConfigurationInvalid)?,
+            value,
+        );
+    }
+    Ok(builder)
+}
+
+pub(super) fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
+    let holds = HOLDING.get().is_some_and(|holding| {
+        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+    });
+    s3_store_of(config, holds.then_some(Holder::Process))
+}
+
+/// The S3 store of `config`, the one `holder` holds when it holds one.
+fn s3_store_of(
+    config: &Config,
+    holder: Option<Holder>,
+) -> Result<(BuiltStore, Path), StorageError> {
+    let Some(StorageBackend::S3 { prefix, .. }) = config.storage.backend() else {
+        return Err(StorageError::StorageConfigurationInvalid);
+    };
+    let root = Path::from(prefix)
+        .join("namespaces")
+        .join(config.namespace.name.as_str());
+    let inputs = s3_inputs(config, &ProcessEnvironment, client_environment())?;
+    if let Some(holder) = holder
+        && let Some(held) = held_store(holder, &inputs)?
+    {
+        return Ok((held, root));
+    }
+    let started = store_clock();
+    let builder = s3_builder(&inputs)?;
+    let instance_disabled = std::env::var("AWS_EC2_METADATA_DISABLED")
+        .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+        && uses_instance_credentials(&builder);
+    let transport = conditional::Transport::default();
+    let store = builder
+        .with_http_connector(transport.clone())
+        .build()
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+    if instance_disabled {
+        return Err(StorageError::StorageUnavailable);
+    }
+    let client = transport
+        .client()
+        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+    let built = Arc::new((store, client));
+    if let Some(holder) = holder {
+        return Ok((hold_store(holder, inputs, built, started)?, root));
+    }
+    Ok((built, root))
+}
+
+/// Everything an S3 store is built from: the bucket, the resolved options with
+/// their secrets, and the variables of [`client_variables`]. A changed secret
+/// is another store.
+#[derive(Clone, PartialEq)]
+pub(super) struct StoreInputs {
+    pub(super) bucket: String,
+    pub(super) options: std::collections::BTreeMap<String, String>,
+    pub(super) env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl StoreInputs {
+    /// A digest of every input, each with its length, in a fixed order: any
+    /// difference is another digest, and no input is kept.
+    pub(super) fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let Self {
+            bucket,
+            options,
+            env,
+        } = self;
+        let mut hash = Sha256::new();
+        hash_field(&mut hash, bucket.as_bytes());
+        hash_field(&mut hash, &(options.len() as u64).to_le_bytes());
+        for (key, value) in options {
+            hash_field(&mut hash, key.as_bytes());
+            hash_field(&mut hash, value.as_bytes());
+        }
+        hash_field(&mut hash, &(env.len() as u64).to_le_bytes());
+        for (key, value) in env {
+            hash_field(&mut hash, key.as_encoded_bytes());
+            hash_field(&mut hash, value.as_encoded_bytes());
+        }
+        format!("sha256:{}", hex::encode(hash.finalize()))
+    }
+}
+
+/// Feeds `bytes` to `hash` after their length, so that no two sequences of
+/// fields give the same input.
+fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
+    use sha2::Digest;
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+/// Who a held S3 store serves: every call on the runtime of [`hold_stores`], or
+/// only the reads of [`unopened_store`] on one runtime. Each drives its
+/// connections on that one runtime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Holder {
+    Process,
+    Unopened(tokio::runtime::Id),
+}
+
+/// The S3 stores this process holds, least recently used first, with when each
+/// build started and whom it serves; a call that no holder serves builds its
+/// own store.
+type HeldStore = (StoreInputs, BuiltStore, std::time::Instant, Holder);
+pub(super) static STORES: std::sync::Mutex<Vec<HeldStore>> = std::sync::Mutex::new(Vec::new());
+const STORES_MAX: usize = 8;
+/// How long a held store serves. A client reads the trusted CA certificates
+/// when it is built, so a rotated bundle (a remounted secret, an updated
+/// `/etc/ssl/certs`) reaches the process within this time, without a restart.
+pub(super) const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+static HOLDING: std::sync::OnceLock<tokio::runtime::Id> = std::sync::OnceLock::new();
+
+/// Keeps each S3 store this process builds on `runtime`, with its connections
+/// and the credentials it fetched. A pooled connection is driven by the runtime
+/// of the request that opened it, and fails when that runtime ends, so a call
+/// on any other runtime builds its own store. Only a process that drives its
+/// requests from one runtime gains from it: the writer has one per process. The
+/// reader opens a namespace on its main runtime and serves it on the
+/// namespace's own (`serve/scheduler.rs`), so it never calls this.
+pub fn hold_stores(runtime: tokio::runtime::Id) {
+    let _ = HOLDING.set(runtime);
+}
+
+/// The time held stores are aged by; tests move it on.
+pub(super) fn store_clock() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    #[cfg(test)]
+    let now = now
+        + std::time::Duration::from_secs(
+            STORE_CLOCK_SKEW.load(std::sync::atomic::Ordering::Relaxed),
+        );
+    now
+}
+#[cfg(test)]
+pub(super) static STORE_CLOCK_SKEW: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a store whose build started at `started` still serves.
+fn young(started: std::time::Instant) -> bool {
+    store_clock().saturating_duration_since(started) < STORE_MAX_AGE
+}
+
+/// The store `holder` holds for `inputs`, unless it is older than
+/// [`STORE_MAX_AGE`]: then it is let go and built again.
+fn held_store(holder: Holder, inputs: &StoreInputs) -> Result<Option<BuiltStore>, StorageError> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    let Some(at) = held
+        .iter()
+        .position(|(of, .., by)| of == inputs && *by == holder)
+    else {
+        return Ok(None);
+    };
+    let entry = held.remove(at);
+    if !young(entry.2) {
+        return Ok(None);
+    }
+    let found = entry.1.clone();
+    held.push(entry);
+    Ok(Some(found))
+}
+
+/// Holds `built` for `holder`, whose build started at `started`, unless another
+/// call held a store for `inputs` meanwhile that still serves: that one is
+/// returned, and `built` let go. A slower build, maybe of an older trust, never
+/// replaces it.
+pub(super) fn hold_store(
+    holder: Holder,
+    inputs: StoreInputs,
+    built: BuiltStore,
+    started: std::time::Instant,
+) -> Result<BuiltStore, StorageError> {
+    let mut held = STORES
+        .lock()
+        .map_err(|_| StorageError::StorageUnavailable)?;
+    if let Some(at) = held
+        .iter()
+        .position(|(of, .., by)| *of == inputs && *by == holder)
+    {
+        if young(held[at].2) {
+            return Ok(held[at].1.clone());
+        }
+        held.remove(at);
+    }
+    if held.len() >= STORES_MAX {
+        held.remove(0);
+    }
+    held.push((inputs, built.clone(), started, holder));
+    Ok(built)
+}
+
+/// [`namespace_store`] for the requests of an HTTP reader to a namespace it
+/// has not opened: on S3 the store kept for them on the calling runtime, so a
+/// request neither builds a client nor connects anew. Only these requests use
+/// it, all on the runtime that serves HTTP; an open builds its own store, as
+/// it serves the namespace on the namespace's own runtime.
+pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), StorageError> {
+    let Some(StorageBackend::S3 { .. }) = config.storage.backend() else {
+        return namespace_store(config);
+    };
+    let holder = tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|runtime| Holder::Unopened(runtime.id()));
+    let (built, root) = s3_store_of(config, holder)?;
+    Ok((
+        diagnostics::wrap(Arc::new(built.0.clone()), false, &root),
+        root,
+    ))
+}
+
+/// What the objects of `config`'s namespace are reached by: a digest of every
+/// input its store client is built from, and the namespace. What a process
+/// keeps of a namespace is keyed by it, never by how a store names itself.
+pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
+    location_in(config, &ProcessEnvironment, client_environment())
+}
+
+/// [`namespace_location`] with secrets from `env` and `aws` the variables of
+/// [`client_variables`]: a digest of every input the store client of `config`
+/// is built from, and of the namespace. For S3 that is the URI and
+/// [`StoreInputs::digest`] (the bucket, every option fyrr sets from the
+/// configuration, client options among them, and every variable the client
+/// reads, name and value); for local storage the URI and the bytes of the root
+/// directory. Each input is fed in a fixed order with its length, so
+/// any difference in any of them is another key, and none is kept.
+pub(super) fn location_in(
+    config: &Config,
+    env: &dyn fyrr_core::config::Environment,
+    aws: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<String, StorageError> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash_field(&mut hash, config.namespace.name.as_bytes());
+    hash_field(&mut hash, config.storage.uri.as_bytes());
+    match config.storage.backend() {
+        Some(StorageBackend::Local { root }) => {
+            hash_field(&mut hash, b"local");
+            hash_field(&mut hash, root.as_os_str().as_encoded_bytes());
+        }
+        Some(StorageBackend::S3 { .. }) => {
+            hash_field(&mut hash, b"s3");
+            hash_field(&mut hash, s3_inputs(config, env, aws)?.digest().as_bytes());
+        }
+        None => return Err(StorageError::StorageConfigurationInvalid),
+    }
+    Ok(format!("sha256:{}", hex::encode(hash.finalize())))
+}

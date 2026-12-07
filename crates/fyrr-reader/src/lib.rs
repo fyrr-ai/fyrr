@@ -28,6 +28,7 @@ mod error;
 mod excerpt;
 mod file_digest;
 mod generation;
+mod hashing;
 mod http;
 pub mod listener;
 pub mod metrics;

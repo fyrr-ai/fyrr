@@ -1,4 +1,14 @@
 use super::*;
+use crate::embedding::digest;
+use fyrr_core::config::Config;
+use fyrr_core::parse_contract;
+use fyrr_core::publication::GenerationPointer;
+use object_store::{
+    ObjectStore, ObjectStoreExt,
+    aws::{AmazonS3Builder, AmazonS3ConfigKey},
+    path::Path,
+};
+use std::sync::Arc;
 #[test]
 fn ec2_metadata_opt_out_preserves_other_credential_sources() {
     use AmazonS3ConfigKey as Key;
