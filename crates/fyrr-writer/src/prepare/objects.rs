@@ -1,0 +1,173 @@
+//! Immutable and generation objects a preparation writes, and the files it binds.
+
+use crate::{Result, WriterError};
+use fyrr_core::envelope::*;
+use fyrr_core::{Contract, write_contract};
+use fyrr_reader::embedding::digest;
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, path::Path};
+
+pub async fn put_immutable<T: Contract>(
+    store: &dyn ObjectStore,
+    path: &Path,
+    value: &T,
+) -> Result<()> {
+    value
+        .validate()
+        .map_err(|_| WriterError::PublicationInvalid)?;
+    put_encoded(store, path, write_contract(value)).await
+}
+
+/// Puts `bytes`, the encoding of a checked contract, once: an object that is
+/// already there must hold exactly these bytes.
+pub(super) async fn put_encoded(
+    store: &dyn ObjectStore,
+    path: &Path,
+    bytes: Vec<u8>,
+) -> Result<()> {
+    // One buffer: the payload shares it, and the comparison reads it.
+    let payload = object_store::PutPayload::from(bytes);
+    match store
+        .put_opts(
+            path,
+            payload.clone(),
+            PutOptions {
+                mode: PutMode::Create,
+                ..Default::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(object_store::Error::AlreadyExists { .. })
+        | Err(object_store::Error::Precondition { .. }) => {
+            let existing = store.get(path).await?.bytes().await?;
+            // A payload made from one buffer is one part.
+            if payload.as_ref() == std::slice::from_ref(&existing) {
+                Ok(())
+            } else {
+                Err(WriterError::ImmutableObjectConflict)
+            }
+        }
+        Err(_) => Err(WriterError::StorageUnavailable),
+    }
+}
+
+/// The key, relative to the namespace root, and the digest of a generation.
+pub(crate) fn generation_object<T: Contract>(
+    kind: &str,
+    generation: u64,
+    value: &T,
+) -> (String, String) {
+    named(kind, generation, &write_contract(value))
+}
+
+/// The key and the digest of a generation encoded as `bytes`.
+pub(super) fn named(kind: &str, generation: u64, bytes: &[u8]) -> (String, String) {
+    let digest = digest(bytes);
+    (format!("{kind}/{generation}-{}.json", &digest[7..]), digest)
+}
+
+pub(crate) async fn put_generation<T: Contract>(
+    store: &dyn ObjectStore,
+    root: &Path,
+    kind: &str,
+    generation: u64,
+    value: &T,
+) -> Result<fyrr_core::publication::GenerationPointer> {
+    value
+        .validate()
+        .map_err(|_| WriterError::PublicationInvalid)?;
+    // Encoded once: the digest names the bytes that are put.
+    let bytes = write_contract(value);
+    let (object, digest) = named(kind, generation, &bytes);
+    put_encoded(store, &Path::from(format!("{root}/{object}")), bytes).await?;
+    Ok(fyrr_core::publication::GenerationPointer {
+        generation,
+        object,
+        digest,
+    })
+}
+
+pub(crate) async fn bind_files(
+    store: &dyn ObjectStore,
+    root: &Path,
+    paths: &[String],
+) -> object_store::Result<(Vec<FileRef>, String)> {
+    let mut files = Vec::new();
+    let mut bound = Vec::new();
+    for path in paths {
+        let (file_digest, size_bytes) =
+            streamed_digest(store, &Path::from(format!("{root}/dataset.lance/{path}"))).await?;
+        bound.extend_from_slice(file_digest.as_bytes());
+        files.push(FileRef {
+            path: path.clone(),
+            size_bytes,
+        });
+    }
+    Ok((files, digest(&bound)))
+}
+
+/// What a read of a file takes at a time: the file is hashed as it is read,
+/// never held whole.
+pub(super) const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The digest and length of the object at `location`, read with one `GET` and
+/// hashed part by part. A read that ends before the length the `GET` answered
+/// fails, as a whole read of it did.
+pub(super) async fn streamed_digest(
+    store: &dyn ObjectStore,
+    location: &Path,
+) -> object_store::Result<(String, u64)> {
+    use futures::TryStreamExt;
+    let read = store.get(location).await?;
+    let expected = read.range.end - read.range.start;
+    let short = |read: u64| object_store::Error::Generic {
+        store: "fyrr staged file",
+        source: format!("{read} of {expected} bytes read").into(),
+    };
+    let (digest, read) = match read.payload {
+        object_store::GetResultPayload::File(file, path) => {
+            let start = read.range.start;
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Seek, SeekFrom};
+                let failed = |error: std::io::Error| object_store::Error::Generic {
+                    store: "fyrr staged file",
+                    source: format!("{}: {error}", path.display()).into(),
+                };
+                let mut file = file;
+                file.seek(SeekFrom::Start(start)).map_err(failed)?;
+                let mut file = file.take(expected);
+                let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+                let mut buffer = vec![0; DIGEST_CHUNK_BYTES];
+                loop {
+                    let n = match file.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(failed(error)),
+                    };
+                    hash.update(&buffer[..n]);
+                    read += n as u64;
+                }
+                Ok((hash.finish(), read))
+            })
+            .await
+            .map_err(|error| object_store::Error::Generic {
+                store: "fyrr staged file",
+                source: Box::new(error),
+            })??
+        }
+        object_store::GetResultPayload::Stream(mut stream) => {
+            let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+            while let Some(part) = stream.try_next().await? {
+                hash.update(&part);
+                read += part.len() as u64;
+            }
+            (hash.finish(), read)
+        }
+    };
+    if read != expected {
+        return Err(short(read));
+    }
+    Ok((digest, read))
+}
