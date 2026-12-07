@@ -1036,12 +1036,23 @@ async fn incremental_an_unreadable_listing_blocks_only_its_source_on_storage() {
     ));
 }
 
-/// A purge reads the envelopes and the cursors of the namespace once.
+/// A purge reads the cursors of the namespace once, and once each the envelopes
+/// whose ID names its source or none (#971): none of another source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_purge_reads_the_source_once_on_storage() {
     let (worker, commit, _root) = published();
-    let envelopes = envelopes(&worker).await.len();
+    let all = envelopes(&worker).await;
+    let envelopes = all
+        .iter()
+        .filter(|(path, _)| {
+            path.filename()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(fyrr_core::envelope::chain_position)
+                .is_none_or(|at| at.source_id == "incremental")
+        })
+        .count();
+    assert!(envelopes < all.len(), "other sources have envelopes");
     let seen = counted(&commit, |config| {
         crate::dense_path::coordination::host_command(config)
             .args(["writer", "source", "purge", "incremental"])

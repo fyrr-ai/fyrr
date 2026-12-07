@@ -203,6 +203,7 @@ fn error_codes_match_the_spec_list() {
             "busy",
             "rate_limited",
             "scan_limit_exceeded",
+            "embedding_provider_refused",
         ]
     );
     let retryable: Vec<&str> = ErrorCode::ALL
