@@ -75,7 +75,7 @@ impl MirrorStore {
     /// Removes a complete copy and its checksum; the caller holds the global locks.
     fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
         Self::remove_partial(&file.with_extension("checksum")).map_err(|_| Self::failure())?;
-        crate::sync::lock(&self.verified).remove(file);
+        crate::sync::lock(&self.shared.verified).remove(file);
         Verifications::forget(file);
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
@@ -115,7 +115,7 @@ impl MirrorStore {
     ) -> Result<GetResult> {
         let stated = self
             .blob_name(&self.prefix, location.as_ref())
-            .and_then(|name| self.manifest_size(&self.directory.join(name)));
+            .and_then(|name| self.manifest_size(&self.shared.directory.join(name)));
         let Some(size) = stated else {
             return self.answer(location, options, paged, fill).await;
         };
@@ -200,7 +200,7 @@ impl MirrorStore {
         // Test-only gate on a real native data-file read, including mirror hits.
         #[cfg(test)]
         if !options.head && location.as_ref().contains("/data/") {
-            self.sample_read.wait_once().await;
+            self.shared.sample_read.wait_once().await;
         }
         let counters = self.counters.read().expect("counter scope lock").clone();
         if !self.immutable(location)
@@ -221,7 +221,7 @@ impl MirrorStore {
         let Some(name) = self.blob_name(&self.prefix, location.as_ref()) else {
             return self.pass_through(location, options, &counters).await;
         };
-        let file = self.directory.join(name);
+        let file = self.shared.directory.join(name);
         let size = self
             .manifest_size(&file)
             .filter(|_| paged && self.ranged_class(location));
@@ -231,7 +231,7 @@ impl MirrorStore {
             return Ok(Self::head_result(location, &file, size));
         }
         // A fill is answered without a request instead.
-        if crate::sync::lock(&self.oversized).contains(&file) && fill.is_none() {
+        if crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
         while let Some((opened, metadata)) = self
@@ -248,7 +248,7 @@ impl MirrorStore {
             // in its place meanwhile is checked as this one was: served if it
             // has the manifest's length, discarded otherwise. The copy is held
             // open until then, so its inode is not reused.
-            let _lock = self.lock.lock().await;
+            let _lock = self.shared.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
             if file
                 .symlink_metadata()
@@ -264,10 +264,10 @@ impl MirrorStore {
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
-            && (size > self.whole_bytes || !self.whole_fits(&file, size).await?)
+            && (size > self.shared.whole_bytes || !self.whole_fits(&file, size).await?)
         {
-            if size > self.max_bytes {
-                Self::remember_oversized(&self.oversized, file);
+            if size > self.shared.max_bytes {
+                Self::remember_oversized(&self.shared.oversized, file);
                 return self.pass_through(location, options, &counters).await;
             }
             // An object that fits the mirror whole but not with its page map
@@ -309,7 +309,7 @@ impl MirrorStore {
         // pinned manifest does.
         let expected = fill.map(|f| f.size).or(stated);
         let temporary = file.with_extension("partial");
-        let _lock = self.lock.lock().await;
+        let _lock = self.shared.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
         if let Some((opened, metadata)) = self
             .open_verified_blob(&file)
@@ -348,15 +348,15 @@ impl MirrorStore {
             let paged_room = evict
                 && std::fs::symlink_metadata(file.with_extension("sparse"))
                     .is_ok_and(|pages| pages.len() >= size);
-            let room = if size > self.max_bytes {
-                Self::remember_oversized(&self.oversized, file.clone());
+            let room = if size > self.shared.max_bytes {
+                Self::remember_oversized(&self.shared.oversized, file.clone());
                 false
             } else if paged_room {
                 true
             } else if evict {
                 self.make_room(size)?
             } else {
-                self.used_bytes()?.saturating_add(size) <= self.max_bytes
+                self.used_bytes()?.saturating_add(size) <= self.shared.max_bytes
             };
             if !room {
                 if fill.is_some() {
@@ -388,14 +388,14 @@ impl MirrorStore {
         if expected.is_some_and(|size| size != metadata.size) {
             return Err(Self::failure());
         }
-        if metadata.size > self.max_bytes {
-            Self::remember_oversized(&self.oversized, file);
+        if metadata.size > self.shared.max_bytes {
+            Self::remember_oversized(&self.shared.oversized, file);
             return self.pass_through(location, options, counters).await;
         }
         let mut output = if let Some(reserved) = reserved {
             reserved
         } else {
-            let _lock = self.lock.lock().await;
+            let _lock = self.shared.lock.lock().await;
             let _host = self.host_lock().await.map_err(|_| Self::failure())?;
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             // The complete file supersedes any pages of the same object; their
@@ -450,7 +450,7 @@ impl MirrorStore {
         }
         #[cfg(test)]
         tests::pause("downloaded");
-        let lock = self.lock.clone().lock_owned().await;
+        let lock = self.shared.lock.clone().lock_owned().await;
         let host = self.host_lock().await.map_err(|_| Self::failure())?;
         let mirror = self.clone();
         let blob = file.clone();
@@ -469,13 +469,14 @@ impl MirrorStore {
             #[cfg(test)]
             tests::pause("proof");
             #[cfg(test)]
-            mirror.write_hold.wait(true);
+            mirror.shared.write_hold.wait(true);
             std::fs::rename(&temporary, &blob)?;
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
             #[cfg(test)]
             tests::pause("published");
-            crate::sync::lock(&mirror.verified).insert(blob, CachedFile::of(&output.metadata()?));
+            crate::sync::lock(&mirror.shared.verified)
+                .insert(blob, CachedFile::of(&output.metadata()?));
             Ok(())
         })
         .await
@@ -502,7 +503,7 @@ impl MirrorStore {
         chunks: Vec<axum::body::Bytes>,
     ) -> Result<(std::fs::File, Sha256)> {
         #[cfg(test)]
-        let hold = self.write_hold.clone();
+        let hold = self.shared.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
             #[cfg(test)]
             hold.wait(false);
@@ -551,12 +552,12 @@ impl MirrorStore {
     // the directory and the leases, and not again while nothing it found has
     // changed.
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
-        if self.used_bytes()?.saturating_add(incoming) <= self.max_bytes {
+        if self.used_bytes()?.saturating_add(incoming) <= self.shared.max_bytes {
             return Ok(true);
         }
-        if let Some(used) = crate::sync::lock(&self.usage).full_scan() {
-            self.reported.set(used);
-            return Ok(used.saturating_add(incoming) <= self.max_bytes);
+        if let Some(used) = crate::sync::lock(&self.shared.usage).full_scan() {
+            self.shared.reported.set(used);
+            return Ok(used.saturating_add(incoming) <= self.shared.max_bytes);
         }
         self.make_room_by_eviction(incoming)
     }
@@ -568,21 +569,22 @@ impl MirrorStore {
     /// warming replaces them, without a scan of the mirror. Population checks
     /// the room again.
     async fn whole_fits(&self, file: &std::path::Path, size: u64) -> Result<bool> {
-        if size > self.max_bytes || file.with_extension("sparse").symlink_metadata().is_ok() {
+        if size > self.shared.max_bytes || file.with_extension("sparse").symlink_metadata().is_ok()
+        {
             return Ok(false);
         }
         // `used_bytes` records sizes and removes dead partials: global locks.
-        let _lock = self.lock.lock().await;
+        let _lock = self.shared.lock.lock().await;
         let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-        Ok(self.used_bytes()?.saturating_add(size) <= self.max_bytes)
+        Ok(self.used_bytes()?.saturating_add(size) <= self.shared.max_bytes)
     }
     // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
     // `.map`). A dead partial stays counted until the eviction path or a sweep
     // removes it, which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
-        watch::Usage::refresh(&self.directory, &self.usage);
+        watch::Usage::refresh(&self.shared.directory, &self.shared.usage);
         let (changed, mut sizes) = {
-            let mut usage = crate::sync::lock(&self.usage);
+            let mut usage = crate::sync::lock(&self.shared.usage);
             (usage.begin_count(), std::mem::take(&mut usage.sizes))
         };
         let counted = match changed {
@@ -591,22 +593,22 @@ impl MirrorStore {
                 .try_for_each(|name| self.examine(name, &mut sizes)),
             None => self.list(&mut sizes),
         };
-        let mut usage = crate::sync::lock(&self.usage);
+        let mut usage = crate::sync::lock(&self.shared.usage);
         usage.sizes = sizes;
         if counted.is_err() {
             usage.count_failed();
         }
         counted?;
         let used = usage.sizes.values().map(|&(_, size)| size).sum();
-        self.reported.set(used);
+        self.shared.reported.set(used);
         Ok(used)
     }
     /// Brings the size of `name`, reported changed, up to date: a dead
     /// partial is removed, as a listing removes it.
     fn examine(&self, name: &str, sizes: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
-        self.room_probes.stats.fetch_add(1, Ordering::SeqCst);
-        let path = self.directory.join(name);
+        self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+        let path = self.shared.directory.join(name);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -641,9 +643,12 @@ impl MirrorStore {
     // same name and inode.
     fn list(&self, known: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
-        self.room_probes.listings.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .room_probes
+            .listings
+            .fetch_add(1, Ordering::SeqCst);
         let mut seen = BTreeMap::new();
-        for entry in std::fs::read_dir(&self.directory).map_err(|_| Self::failure())? {
+        for entry in std::fs::read_dir(&self.shared.directory).map_err(|_| Self::failure())? {
             let entry = entry.map_err(|_| Self::failure())?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let partial = Self::cache_name(&name, ".partial");
@@ -658,7 +663,7 @@ impl MirrorStore {
                 continue;
             }
             #[cfg(test)]
-            self.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+            self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
             let path = entry.path();
             if partial {
                 let lock = Self::private_file(&path.with_extension("download"), true)
@@ -693,11 +698,11 @@ impl MirrorStore {
     // evicted oldest first until the incoming bytes fit.
     fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
         #[cfg(test)]
-        self.room_probes.scans.fetch_add(1, Ordering::SeqCst);
+        self.shared.room_probes.scans.fetch_add(1, Ordering::SeqCst);
         let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
         let mut used = 0;
-        for entry in std::fs::read_dir(&self.directory).map_err(|_| Self::failure())? {
+        for entry in std::fs::read_dir(&self.shared.directory).map_err(|_| Self::failure())? {
             let entry = entry.map_err(|_| Self::failure())?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -751,7 +756,7 @@ impl MirrorStore {
         }
         entries.sort_by_key(|entry| entry.0);
         for (_, path, size) in entries {
-            if used + incoming <= self.max_bytes {
+            if used + incoming <= self.shared.max_bytes {
                 break;
             }
             let blob = path.with_extension("blob");
@@ -773,19 +778,19 @@ impl MirrorStore {
                 continue;
             }
             Self::remove_partial(&path.with_extension("checksum")).map_err(|_| Self::failure())?;
-            crate::sync::lock(&self.verified).remove(&path);
+            crate::sync::lock(&self.shared.verified).remove(&path);
             Verifications::forget(&path);
             std::fs::remove_file(path).map_err(|_| Self::failure())?;
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
             used -= size;
         }
-        self.reported.set(used);
-        let fits = used + incoming <= self.max_bytes;
+        self.shared.reported.set(used);
+        let fits = used + incoming <= self.shared.max_bytes;
         if !fits {
             // Every unpinned file is gone. Its own removals taken in, the
             // scan stands until something it found changes.
-            watch::Usage::refresh(&self.directory, &self.usage);
-            crate::sync::lock(&self.usage).record_full(used, held);
+            watch::Usage::refresh(&self.shared.directory, &self.shared.usage);
+            crate::sync::lock(&self.shared.usage).record_full(used, held);
         }
         Ok(fits)
     }

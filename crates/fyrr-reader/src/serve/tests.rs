@@ -282,7 +282,7 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
 async fn recall_sampler_cancellation_during_native_scan_reuses_worker() {
     let (reader, args, _) = reader().await;
     let hooks = reader.test_hooks.clone();
-    let read = reader.mirror.sample_read.clone();
+    let read = reader.mirror.sample_read();
     hooks.sample_plan.store(true, Ordering::SeqCst);
     let service = start(reader).await.unwrap();
     let mut events = service.sample_events.subscribe();
