@@ -1,14 +1,10 @@
-ReaderError::embedding_dimension_mismatch
-ReaderError::embedding_profile_mismatch
 ReaderError::index_rows_invalid
 ReaderError::partition_map_unavailable
 ReaderError::search_result_invalid
 ReaderError::serialization_failed
 WriterError::admin_service_failed
 WriterError::compaction_plan_failed
-WriterError::embedding_dimension_mismatch
 WriterError::embedding_memory_budget_exhausted
-WriterError::embedding_profile_mismatch
 WriterError::encryption_unavailable
 WriterError::lineage_invalid
 WriterError::listing_invalid

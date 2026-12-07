@@ -167,8 +167,6 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("embedding_batch_invalid", false),
         ("embedding_invalid", false),
         ("embedding_profile_invalid", false),
-        ("embedding_profile_mismatch", false),
-        ("embedding_dimension_mismatch", false),
         ("embedding_unavailable", false),
     ];
     assert_eq!(WriterError::ALL.len(), expected.len());

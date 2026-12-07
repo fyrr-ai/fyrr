@@ -37,8 +37,6 @@ errors! {
     EmbeddingBatchInvalid => "embedding_batch_invalid",
     EmbeddingInvalid => "embedding_invalid",
     EmbeddingProfileInvalid => "embedding_profile_invalid",
-    EmbeddingProfileMismatch => "embedding_profile_mismatch",
-    EmbeddingDimensionMismatch => "embedding_dimension_mismatch",
     EmbeddingUnavailable => "embedding_unavailable",
 }
 

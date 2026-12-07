@@ -186,8 +186,6 @@ writer_errors! {
     EmbeddingBatchInvalid => ("embedding_batch_invalid", false),
     EmbeddingInvalid => ("embedding_invalid", false),
     EmbeddingProfileInvalid => ("embedding_profile_invalid", false),
-    EmbeddingProfileMismatch => ("embedding_profile_mismatch", false),
-    EmbeddingDimensionMismatch => ("embedding_dimension_mismatch", false),
     EmbeddingUnavailable => ("embedding_unavailable", false),
 }
 
@@ -209,8 +207,6 @@ impl From<fyrr_reader::embedding::EmbeddingError> for WriterError {
             E::EmbeddingBatchInvalid => Self::EmbeddingBatchInvalid,
             E::EmbeddingInvalid => Self::EmbeddingInvalid,
             E::EmbeddingProfileInvalid => Self::EmbeddingProfileInvalid,
-            E::EmbeddingProfileMismatch => Self::EmbeddingProfileMismatch,
-            E::EmbeddingDimensionMismatch => Self::EmbeddingDimensionMismatch,
             E::EmbeddingUnavailable => Self::EmbeddingUnavailable,
         }
     }
