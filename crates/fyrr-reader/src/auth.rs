@@ -358,7 +358,9 @@ mod time_tests {
         let second = chrono::Duration::seconds;
         let mut trust = super::Trust {
             keys: None,
-            fetched: Some(at(second(299))),
+            // Short of the validity by more than a loaded host may take
+            // between this line and the check below.
+            fetched: Some(at(second(290))),
             attempted: None,
         };
         assert!(trust.fresh());
