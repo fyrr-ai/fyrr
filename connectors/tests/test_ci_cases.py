@@ -122,5 +122,5 @@ def test_every_error_code_is_named_by_a_test_or_listed(tmp_path):
     )
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
     listed.write_text("ReaderError::gamma_failed\nWriterError::alpha_failed\n")
-    with pytest.raises(ValueError, match="remove them.*WriterError::alpha_failed"):
+    with pytest.raises(ValueError, match=r"remove them.*WriterError::alpha_failed"):
         ci_cases.check_error_codes(tmp_path, listed)
