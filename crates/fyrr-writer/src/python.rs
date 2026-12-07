@@ -153,17 +153,13 @@ pub fn prepared_sync(
         let mut cache = prepared::CommandCache::default();
         let mut failed = false;
         for kind in kinds {
-            match prepared_kind(
-                loaded,
-                source_id,
+            let run = prepared::KindRun {
                 kind,
                 full,
-                due || (requested.is_empty() && kind == SyncKind::Reconcile),
+                due: due || (requested.is_empty() && kind == SyncKind::Reconcile),
                 permission_stream,
-                &mut cache,
-                credentials,
-                runtime,
-            ) {
+            };
+            match prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime) {
                 Ok(value) => {
                     failed |= value.get("error").is_some();
                     reports.push(value);
