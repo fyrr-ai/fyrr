@@ -28,8 +28,6 @@ WriterError::config_invalid
 WriterError::copy_incomplete
 WriterError::copy_inputs_unsupported
 WriterError::copy_source_changed
-WriterError::credential_invalid
-WriterError::credential_reference_invalid
 WriterError::cursor_sequence_overflow
 WriterError::delete_stage_failed
 WriterError::directory_endpoint_invalid
@@ -50,9 +48,6 @@ WriterError::embedding_profile_invalid
 WriterError::embedding_profile_mismatch
 WriterError::embedding_response_invalid
 WriterError::embedding_spend_configuration_invalid
-WriterError::encryption_key_invalid
-WriterError::encryption_key_missing
-WriterError::encryption_key_rotated
 WriterError::encryption_unavailable
 WriterError::envelope_invalid
 WriterError::envelope_namespace_invalid
@@ -86,7 +81,6 @@ WriterError::restore_working_space_exhausted
 WriterError::retired_sources_full
 WriterError::revision_view_invalid
 WriterError::runtime_unavailable
-WriterError::secret_input_too_large
 WriterError::signal_unavailable
 WriterError::source_invalid
 WriterError::transaction_invalid
