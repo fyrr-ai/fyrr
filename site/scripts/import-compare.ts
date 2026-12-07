@@ -28,7 +28,11 @@ const previousCells = new Map<string, Detail['results']>();
 for (const row of current.details ?? []) previousCells.set(detailKey(row), { ...previousCells.get(detailKey(row)), ...row.results });
 // A run without a date, a version or any recorded observation is an empty site placeholder.
 const observed = (value: unknown): boolean => Number.isFinite(value) || value !== null && typeof value === 'object' && Object.values(value).some(observed);
-const unmeasured = (system: Run) => !system.date && Object.keys(system.version).length === 0 && Object.values(system.metrics).every(metric => metric.status === 'n/e') && !observed([system.ingest_diagnostics, system.default_ingest_baseline]);
+// Footprint fields that describe a product or price its documented deployment,
+// rather than record a workload. Every other footprint number is an observation.
+const descriptive = new Set(['services', 'containers', 'processes', 'external_services', 'concurrency', 'notes', 'monthly_cost_estimate', 'minimum_deployment_cost_estimate']);
+const unmeasured = (system: Run) => !system.date && Object.keys(system.version).length === 0 && Object.values(system.metrics).every(metric => metric.status === 'n/e')
+  && !observed([system.ingest_diagnostics, system.default_ingest_baseline, system.ingest_coverage, Object.entries(system.footprint).filter(([key]) => !descriptive.has(key))]);
 // Replace an empty site fixture when the product's actual attempt has another
 // variant identity. Retain every real measured or interrupted historical run.
 const retained = current.systems.filter(system => {

@@ -421,10 +421,7 @@ impl Preparation<'_> {
                 },
             )?;
             // A caught callback failure still forbids a complete read.
-            if let Some(code) = *callback_failure
-                .lock()
-                .map_err(|_| WriterError::RevisionViewInvalid)?
-            {
+            if let Some(code) = *crate::lock(callback_failure) {
                 return Err(code);
             }
             // A read that replaces one that may hold a removal is a whole snapshot too.
@@ -451,10 +448,7 @@ impl Preparation<'_> {
             self.members_end(&held, state, context)?;
             Ok(checker.stats)
         })();
-        if let Some(code) = *callback_failure
-            .lock()
-            .map_err(|_| WriterError::RevisionViewInvalid)?
-        {
+        if let Some(code) = *crate::lock(callback_failure) {
             return Err(code);
         }
         outcome

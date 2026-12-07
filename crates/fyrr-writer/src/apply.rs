@@ -792,9 +792,9 @@ pub(crate) async fn reconcile(
 fn listing_scan(dataset: &Dataset, source: &str) -> Result<lance::dataset::scanner::Scanner> {
     let mut scan = dataset.scan();
     scan.project(&["source_id", "root_id", "metadata_json"])
-        .map_err(|_| WriterError::ListingInvalid)?
+        .map_err(|_| WriterError::ChangedRowsInvalid)?
         .filter(&crate::source::rows_filter(source))
-        .map_err(|_| WriterError::ListingInvalid)?
+        .map_err(|_| WriterError::ChangedRowsInvalid)?
         .materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly)
         .batch_size_bytes(STEP_BYTES);
     Ok(scan)

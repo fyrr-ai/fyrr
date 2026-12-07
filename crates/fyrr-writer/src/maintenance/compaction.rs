@@ -106,7 +106,7 @@ pub(super) async fn compaction_tasks(
     };
     let plan = plan_compaction(dataset, &options)
         .await
-        .map_err(|_| WriterError::CompactionPlanFailed)?;
+        .map_err(|_| WriterError::CompactionFailed)?;
     if !joins {
         return Ok(plan.compaction_tasks().collect());
     }
