@@ -95,6 +95,7 @@ namespace = "diff-fixture"
 publish = true                # commit the local files first
 sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
+incremental_type = "incremental-unordered"  # its provider (default `incremental-test`)
 reader = "concurrency = 1\n"   # more keys of `[reader]`
 mirror_max_bytes = 40000       # the reader's mirror budget (default 16 MiB)
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host

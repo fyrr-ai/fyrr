@@ -1016,7 +1016,7 @@ readers = ["grp:deny"]
 paths = ["{sources}"]
 [[sources]]
 id = "incremental"
-type = "incremental-test"
+type = "{fixture.get("incremental_type") or "incremental-test"}"
 permissions = "sync"
 {fixture.get("incremental", "")}[sources.intervals]
 permissions = "5m"
@@ -2096,6 +2096,7 @@ SCENARIO = {
         **dict.fromkeys(
             [
                 *("documents", "namespace", "publish", "sources", "incremental"),
+                "incremental_type",
                 *("reader", "mirror_max_bytes", "append", "env", "copy", "sibling"),
             ]
         ),

@@ -35,6 +35,11 @@
       },
       "description": "The sync kinds the connector implements; always includes `content`."
     },
+    "revision_orders": {
+      "type": "boolean",
+      "description": "Whether the connector may state a `revision_order` on a document change.\nOne that states `false` never does: within one content read of it, the\nchange it sends last of a document published or pending when the read\nbegan wins, and a change with an order fails its batch. A document the\nread writes first, and every document of a provider that states `true` or\nnothing, follows its revisions as they were before the read.",
+      "default": true
+    },
     "connector": {
       "type": "string",
       "description": "The connector class as `module.path:Class`.",

@@ -293,6 +293,16 @@ def info() -> dict:
     return provider_info(name="incremental-test", connector=Incremental, min_sdk_version="0.1.0")
 
 
+def unordered_info() -> dict:
+    """The same connector, declared to state no revision order. Set on the metadata,
+    not through `provider_info`, so that an SDK without the argument loads it too
+    (`scripts/diff-vs-main` runs these providers with the base's SDK)."""
+    info = provider_info(
+        name="incremental-unordered", connector=Incremental, min_sdk_version="0.1.0"
+    )
+    return {**info, "revision_orders": False}
+
+
 def content_only_info() -> dict:
     return provider_info(
         name="incremental-content-only", connector=ContentOnly, min_sdk_version="0.1.0"

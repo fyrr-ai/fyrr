@@ -556,6 +556,7 @@ mod tests {
             rt: &rt,
             lease: &lease,
             credentials: &credentials,
+            revision_orders: true,
         };
         // An envelope of another source, under a name that is no envelope ID.
         let mut envelope: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(

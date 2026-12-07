@@ -11,4 +11,5 @@ sentinel-replaced = fyrr_test_providers:replaced_info
 sentinel-review = fyrr_test_providers:review_info
 sentinel-nested = fyrr_test_providers:nested_info
 incremental-test = fyrr_test_providers.incremental:info
+incremental-unordered = fyrr_test_providers.incremental:unordered_info
 incremental-content-only = fyrr_test_providers.incremental:content_only_info

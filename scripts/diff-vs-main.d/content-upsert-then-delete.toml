@@ -1,0 +1,55 @@
+# #915: in one content read, the document is read at r2 and then deleted. The
+# source sent the delete last, so the read ends with the document gone. On main the
+# delete carried the prior revision published before the read (r1), the commit
+# refused it after r2 and r2 stayed served.
+
+storage = ["local"]
+
+[[expect]]
+match = '^commit the (read|permissions) \| '
+why = "the delete the source sent last is published and `a` is gone; main refuses it (`revision_conflict`) and keeps serving r2"
+
+[[expect]]
+match = '^permissions read again \| request (GET|HEAD) ok (dataset\.lance/_versions/\d+\.manifest|policy/\d+-\{hex\}\.json): '
+why = "the same reads of the head's manifest and policy, under the numbers the publications above leave"
+
+[fixture]
+documents = 8
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "one read"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 r2"] }],
+  [{ id = "a", delete = true }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 3, permissions = [[{ id = "a", revision = "p2", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]

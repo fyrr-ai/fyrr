@@ -1,0 +1,66 @@
+# #915: in one content read, a document is read (unchanged), then gone (a
+# delete), then read again at the revision that is published, each in its own
+# batch. On main the last read was judged unchanged against the revisions
+# pending before the read began, so it was staged as presence only, which the
+# delete before it had ended: the commit deletes the document. Here an upsert
+# follows what the earlier batches of the read staged: the document is written
+# again and stays, and the next permissions read gives it its readers again (main
+# has no document left to give them to).
+
+[[expect]]
+match = '^read, gone, read again \| '
+why = "the last batch writes `a`'s rows again (an embedding cache hit and a data file) instead of presence only"
+
+[[expect]]
+match = '^(commit the read|permissions read again|commit the permissions|writer status) \| '
+why = "the document the source read last stays published and is read once the permissions read names its readers; main rejects the last batch (`revision_conflict`), the delete before it removes `a`, and the reader never serves it"
+
+[fixture]
+documents = 8
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "read, gone, read again"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r1", texts = ["fixture document 0"] }],
+  [{ id = "a", delete = true }],
+  [{ id = "a", revision = "r1", texts = ["fixture document 0"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+# A document that returns after a delete has no readers until a permissions read
+# names them again.
+[[step]]
+name = "permissions read again"
+input = { epoch = 3, permissions = [[{ id = "a", revision = "p2", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "writer status"
+host = "commit"
+run = ["writer", "status"]
+snapshot = false

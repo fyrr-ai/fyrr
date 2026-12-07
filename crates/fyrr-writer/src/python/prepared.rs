@@ -34,16 +34,21 @@ struct Preparation<'a> {
     rt: &'a std::sync::Arc<tokio::runtime::Runtime>,
     lease: &'a std::sync::Arc<crate::sync_lease::CursorLease>,
     credentials: &'a Credentials,
+    /// Whether the provider may state a revision order (`ProviderInfo::revision_orders`).
+    revision_orders: bool,
 }
 
 /// One kind of a source's read: whether it starts over, whether it runs only
-/// when due, and whether permissions travel with content.
+/// when due, whether permissions travel with content, and whether the
+/// provider may state a revision order.
 #[derive(Clone, Copy)]
 pub(super) struct KindRun {
     pub(super) kind: SyncKind,
     pub(super) full: bool,
     pub(super) due: bool,
     pub(super) permission_stream: bool,
+    /// Whether the provider may state a revision order (`ProviderInfo::revision_orders`).
+    pub(super) revision_orders: bool,
 }
 
 #[allow(clippy::print_stdout)]
@@ -75,6 +80,7 @@ pub(super) fn prepared_kind(
             rt,
             lease,
             credentials,
+            revision_orders: run.revision_orders,
         };
         preparation.prepare(cache, run, &mut embedding, &mut next_due)
     });
@@ -171,6 +177,7 @@ impl Preparation<'_> {
             full,
             due,
             permission_stream,
+            ..
         } = run;
         let (preparation, config, source, rt, lease) =
             (self, self.config, self.source, self.rt, self.lease);
@@ -320,6 +327,7 @@ impl Preparation<'_> {
                 revisions: &revisions,
                 cache,
                 budget,
+                staged: (!self.revision_orders).then(content::Staged::default),
             })
         } else {
             None

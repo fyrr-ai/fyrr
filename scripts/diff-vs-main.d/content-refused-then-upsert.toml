@@ -1,0 +1,44 @@
+# #915, from the review of #954 (Opus): in one content read, the provider sends r2
+# with an expected prior revision that does not hold, then r3 without one. The
+# commit refuses r2, so r3 follows r1, as on main, and is served. 50c8ff66 staged
+# the refused r2, gave r3 the prior r2, and the commit refused r3 too: r1 stayed.
+
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "4094c38c"
+head = "50c8ff66"
+finds = [
+  { match = '^commit the read \| state\.rows\.incremental/a', why = "r3 is refused after the refused r2 and r1 stays served" },
+]
+
+[fixture]
+documents = 8
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "refused r2, then r3"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", expected_prior_revision = "never", texts = ["fixture document 0 r2"] }],
+  [{ id = "a", revision = "r3", texts = ["fixture document 0 r3"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]

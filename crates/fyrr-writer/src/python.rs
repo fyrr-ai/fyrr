@@ -123,8 +123,9 @@ pub fn prepared_sync(
             .enumerate()
             .find(|(_, s)| s.id == source_id)
             .ok_or(WriterError::SourceInvalid)?;
-        // Whether the provider delivers permissions through its own stream.
-        let (kinds, permission_stream) = with_host(credentials, |host| {
+        // Whether the provider delivers permissions through its own stream, and
+        // whether it may state a revision order.
+        let (kinds, permission_stream, revision_orders) = with_host(credentials, |host| {
             let discovery = crate::providers::parse_discovery(
                 discover_provider(host, &source.provider)?.as_bytes(),
             )?;
@@ -146,6 +147,7 @@ pub fn prepared_sync(
             Ok((
                 crate::providers::select_kinds(defaults, requested).0,
                 info.sync_kinds.contains(&SyncKind::Permissions),
+                info.revision_orders,
             ))
         })
         .map_err(|_| WriterError::ProviderInvalid)?;
@@ -158,6 +160,7 @@ pub fn prepared_sync(
                 full,
                 due: due || (requested.is_empty() && kind == SyncKind::Reconcile),
                 permission_stream,
+                revision_orders,
             };
             match prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime) {
                 Ok(value) => {

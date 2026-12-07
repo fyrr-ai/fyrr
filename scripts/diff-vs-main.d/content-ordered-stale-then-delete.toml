@@ -1,0 +1,55 @@
+# #915, from the review of #954 round 2 (Fable): `a` is published at r1, order 5;
+# one content read delivers r0 with order 4, then deletes `a` without an order. The
+# commit skips r0 (its order is not above 5), so the delete follows r1 and `a` is
+# gone, as on main. 4c22323e staged r0 as the delete's prior, the commit refused
+# the delete, and r1 stayed served for good.
+storage = ["local"]
+
+[origin]
+pr = 954
+base = "496e09f4"
+head = "4c22323e"
+finds = [
+  { match = '^commit the (read|permissions) \| state\.rows\.incremental/a', why = "the delete is refused and r1 stays served" },
+]
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "publish a"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", revision_order = 5, texts = ["fixture document 0"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "stale r0, gone"
+input = { epoch = 3, content = [
+  [{ id = "a", revision = "r0", revision_order = 4, texts = ["fixture document 0 r0"] }],
+  [{ id = "a", delete = true }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the read"
+host = "commit"
+run = ["writer", "commit"]
+
+
+[[step]]
+name = "permissions read again"
+input = { epoch = 9, permissions = [[{ id = "a", revision = "p9", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]
+

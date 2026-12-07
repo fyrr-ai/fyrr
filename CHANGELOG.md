@@ -24,6 +24,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`bearer <key>` was `401 unauthorized`), and a request with two
   `Authorization` headers is `401 unauthorized` (the first one was used)
   ([#776](https://github.com/fyrr-ai/fyrr/issues/776)).
+- Provider metadata has `revision_orders` (default `true`; `provider_info(revision_orders=...)`
+  in the connector SDK 0.1.4). A provider that states `false` never sets `revision_order`:
+  within one content read, the change it sends last of a document that was published or
+  pending when the read began wins, so such a document sent, deleted and sent again in one
+  read stays, and one sent and then deleted is gone. A document the read writes first is
+  read as before for the rest of the read. A change with an order from such a provider
+  fails its batch (`batch_invalid`). Every bundled
+  provider but Google Drive states `false`. A provider that omits it, or states `true`, is
+  read as before
+  ([#915](https://github.com/fyrr-ai/fyrr/issues/915)).
 
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
   moves out, is refused. Lance cannot plan such a time.
