@@ -239,6 +239,10 @@ not create.
   on an unowned case, a stale entry, or an exact entry its prefix already covers.
   It also fails on a file in `crates/*/tests/` that the `integration.rs` beside
   it does not declare.
+  It also fails on a code of `WriterError` or `ReaderError` that no test names
+  and that `scripts/untested-error-codes.txt` does not list, and on a listed
+  code that a test names now. Name a new code in the test that raises it; the
+  list only shrinks.
 - **Contracts.** `schemas/`, the SDK's schema copies and `fixtures/mcp/` are
   generated from the Rust types. Regenerate them with
   `FYRR_UPDATE_GOLDEN=1 cargo test --locked -p fyrr-core --test integration generated::`

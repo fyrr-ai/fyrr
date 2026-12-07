@@ -2,6 +2,7 @@
 
 import importlib.machinery
 import importlib.util
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -84,3 +85,33 @@ def test_a_case_module_takes_shared_helpers_from_the_harness_only(tmp_path):
     (tmp_path / "reads.rs").write_text("use super::writes::put;\n")
     with pytest.raises(ValueError, match=r"reads\.rs: writes"):
         ci_cases.check_shared_helpers(tmp_path)
+
+
+def test_every_error_code_is_named_by_a_test_or_listed(tmp_path):
+    files = {
+        "crates/fyrr-writer/src/error.rs": (
+            'writer_errors! {\n    Alpha => ("alpha_failed", false),\n'
+            '    Beta => ("beta_failed", true),\n}\n'
+        ),
+        "crates/fyrr-reader/src/error.rs": 'errors! {\n    Gamma => ("gamma_failed", Busy),\n}\n',
+        # A code in production code is not a test of it; one in a test module is.
+        "crates/fyrr-writer/src/lib.rs": (
+            'fn raise() -> &\'static str { "alpha_failed" }\n#[cfg(test)]\nmod tests {\n'
+            '    fn raises() { assert_eq!(code(), "beta_failed"); }\n}\n'
+        ),
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    listed = tmp_path / "untested.txt"
+    with pytest.raises(ValueError, match=r"ReaderError::gamma_failed.*WriterError::alpha_failed"):
+        ci_cases.check_error_codes(tmp_path, listed)
+    listed.write_text("WriterError::alpha_failed\nReaderError::gamma_failed\n")
+    ci_cases.check_error_codes(tmp_path, listed)
+    listed.write_text(
+        "WriterError::alpha_failed\nReaderError::gamma_failed\nWriterError::beta_failed\n"
+    )
+    with pytest.raises(ValueError, match="WriterError::beta_failed"):
+        ci_cases.check_error_codes(tmp_path, listed)

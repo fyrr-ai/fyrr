@@ -606,3 +606,81 @@ async fn read_resources(
         json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":total,"startIndex":start,"itemsPerPage":page.len(),"Resources":page}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::config::{SecretRef, WriteApiSettings, WriterAdminConfig};
+
+    /// Variables that cargo sets for every test run: one long enough for an
+    /// operator token and one that is not.
+    const LONG: &str = "CARGO_MANIFEST_DIR";
+    const SHORT: &str = "CARGO_PKG_NAME";
+
+    fn reference(env: &str) -> SecretRef {
+        SecretRef { env: env.into() }
+    }
+
+    /// A namespace on local storage with an encryption key and an admin listener.
+    fn config(listen: &str, token: &str, tls_terminated: bool) -> Config {
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_THREAD_ENCRYPTION_KEY".into(), "ab".repeat(32))
+        });
+        let (mut config, _) = crate::lease::tests::local_config("admin-codes");
+        config.identity.encryption_key = Some(reference("FYRR_THREAD_ENCRYPTION_KEY"));
+        config.writer.serve.admin = Some(WriterAdminConfig {
+            listen: listen.into(),
+            operator_token: reference(token),
+            tls_terminated,
+        });
+        config
+    }
+
+    async fn refused(config: &Config) -> WriterError {
+        let (writes, _held) = tokio::sync::mpsc::unbounded_channel();
+        start(config, tokio_util::sync::CancellationToken::new(), writes)
+            .await
+            .expect_err("the service does not start")
+    }
+
+    /// What `fyrr writer serve` checks before it listens: each refusal has
+    /// its own closed code. Configuration validation refuses most of these
+    /// first, so only the function that listens reaches them all.
+    #[tokio::test]
+    async fn the_admin_listener_refuses_what_it_cannot_serve_with_a_code_each() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap().to_string();
+        let mut scim = config("127.0.0.1:0", LONG, false);
+        scim.identity.directory.provider = DirectoryProvider::Scim;
+        let mut unset = scim.clone();
+        unset.identity.directory.credentials = None;
+        scim.identity.directory.credentials = Some(reference(LONG));
+        let mut uncommitted = config("127.0.0.1:0", LONG, false);
+        uncommitted.namespace.settings.write_api =
+            Some(serde_json::from_value::<WriteApiSettings>(json!({})).unwrap());
+        uncommitted.writer.serve.committer = false;
+        for (config, code) in [
+            (uncommitted, WriterError::WriteApiNeedsCommitter),
+            (
+                config("not an address", LONG, false),
+                WriterError::AdminListenInvalid,
+            ),
+            (
+                config("0.0.0.0:0", LONG, false),
+                WriterError::AdminTlsRequired,
+            ),
+            (
+                config("127.0.0.1:0", SHORT, false),
+                WriterError::AdminCredentialInvalid,
+            ),
+            (unset, WriterError::CredentialUnavailable),
+            (scim, WriterError::AdminCredentialsMustDiffer),
+            (
+                config(&taken, LONG, false),
+                WriterError::AdminListenUnavailable,
+            ),
+        ] {
+            assert_eq!(refused(&config).await, code);
+        }
+    }
+}

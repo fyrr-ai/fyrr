@@ -71,6 +71,91 @@ def check_shared_helpers(tests=ROOT / "crates/fyrr/tests/dense_path"):
         raise ValueError(f"case modules that name another case module: {named}")
 
 
+# The closed error enums: their file, name and the pattern of `Variant => ("wire code"`.
+ERROR_ENUMS = (
+    (
+        "crates/fyrr-writer/src/error.rs",
+        "WriterError",
+        r'(?m)^\s+(\w+) => \("(\w+)", (?:true|false)\),',
+    ),
+    ("crates/fyrr-reader/src/error.rs", "ReaderError", r'(?m)^\s+(\w+) => \(\s*"(\w+)",'),
+)
+# Tests that name every code of an enum to pin its wire strings, not to raise one.
+ERROR_LISTINGS = {"crates/fyrr-writer/src/error/tests.rs"}
+UNTESTED_ERRORS = ROOT / "scripts/untested-error-codes.txt"
+RUST_TOKENS = re.compile(
+    r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'|//[^\n]*|/\*.*?\*/|[{}]', re.S
+)
+
+
+def inline_tests(source):
+    """The text of the `#[cfg(test)] mod name { ... }` blocks of a Rust file."""
+    blocks = []
+    for opening in re.finditer(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))? )?mod \w+ \{", source):
+        depth, end = 1, opening.end()
+        for token in RUST_TOKENS.finditer(source, opening.end()):
+            depth += (token.group() == "{") - (token.group() == "}")
+            if not depth:
+                end = token.start()
+                break
+        blocks.append(source[opening.end() : end])
+    return blocks
+
+
+def test_sources(root):
+    """Every file's text that is test code: whole test files, and the test modules of the rest."""
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root, text=True).split("\0")
+    found = {}
+    for name in tracked:
+        path = root / name
+        if (
+            not name.startswith(("crates/", "connectors/tests/", "clients/", "scripts/"))
+            or name in ERROR_LISTINGS
+        ):
+            continue
+        if path.suffix not in {".rs", ".py", ".ts", ".toml", ".json"} or not path.is_file():
+            continue
+        text = path.read_text()
+        if (
+            path.suffix != ".rs"
+            or "/tests/" in name
+            or path.name == "tests.rs"
+            or path.stem.endswith("_tests")
+        ):
+            found[name] = text
+        else:
+            found[name] = "\n".join(inline_tests(text))
+    return found
+
+
+def check_error_codes(root=ROOT, untested_file=UNTESTED_ERRORS):
+    """Every code of a closed error enum is named by a test: its wire string, or
+    `Enum::Variant`, in code rather than a comment. The codes that no test names yet are listed in
+    `scripts/untested-error-codes.txt`; the list only shrinks."""
+    words, qualified, bare = set(), set(), {}
+    for name, text in test_sources(root).items():
+        if name.endswith(".rs"):
+            text = re.sub(r"//[^\n]*", "", text)
+        words.update(found := set(re.findall(r"\w+", text)))
+        qualified.update(re.findall(r"\b(\w+)::(\w+)\b", text))
+        for _, enum, _ in ERROR_ENUMS:
+            if re.search(rf"\buse [^;]*\b{enum}::", text):
+                bare.setdefault(enum, set()).update(found)
+    untested = set()
+    for path, enum, pattern in ERROR_ENUMS:
+        for variant, code in re.findall(pattern, (root / path).read_text()):
+            if not (code in words or (enum, variant) in qualified or variant in bare.get(enum, ())):
+                untested.add(f"{enum}::{code}")
+    listed = set(untested_file.read_text().split()) if untested_file.exists() else set()
+    if untested - listed:
+        raise ValueError(f"error codes that no test names; add a test: {sorted(untested - listed)}")
+    if listed - untested:
+        stale = sorted(listed - untested)
+        raise ValueError(
+            f"error codes a test names now; remove them from {untested_file.name}: {stale}"
+        )
+
+
 def selected_cases(cases):
     tier = os.environ.get("FYRR_CI_TIER", "full")
     if tier not in {"quick", "full"}:
@@ -704,6 +789,7 @@ def main():
     if mode == "check":
         check_test_modules()
         check_shared_helpers()
+        check_error_codes()
         validate(manifest, inventory())
     elif mode == "metadata":
         for row, spec in manifest.items():
