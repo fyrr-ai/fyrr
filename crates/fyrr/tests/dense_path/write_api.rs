@@ -4693,3 +4693,63 @@ async fn identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds
     assert_eq!(root.embedding.calls() - made, calls, "main's calls");
     assert_eq!(inputs() - embedded, TEXTS, "every text embedded once");
 }
+
+/// A write whose texts are both sections and the source of a vector attribute,
+/// beyond what the cache holds, embeds them before it publishes an attribute
+/// as main would after: the sections, then the attribute, each looking at the
+/// cache as it is then (review of #977). So it makes main's calls, leaves main's
+/// cache, and a later write of the text main embedded again makes no call.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_embeds_ahead_step_by_step_as_main_does_on_storage() {
+    // One vector more than the cache holds at 1024 dimensions.
+    const TEXTS: usize = 21_846;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let texts: Vec<String> = (0..TEXTS).map(|n| format!("t{n}")).collect();
+    for (n, text) in texts.iter().enumerate() {
+        root.embedding.insert_both(text, vector(n, 1024));
+    }
+    let writer = Writer::start(&config, &root, address).await;
+    let settings = json!({
+        "attributes": {"caption": "string"},
+        "vectors": {"caption_vec": {"dimensions": 1024, "from": "caption"}},
+    });
+    let seed = json!({"settings": settings, "upserts": [
+        {"id": "seed", "text": "seed", "vector": vector(0, 1024), "caption": "seed", "caption_vec": vector(0, 1024)},
+    ]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &seed).await.0, 200);
+    let rows: Vec<Value> = (texts.iter().enumerate())
+        .map(|(n, text)| json!({"id": format!("e{n}"), "text": text, "caption": text, "review_field": 7}))
+        .collect();
+    let posts = || root.embedding.state.requests.lock().unwrap().len();
+    let (calls, posted) = (root.embedding.calls(), posts());
+    let write = json!({ "upserts": rows });
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &write).await.0, 200);
+    // Main's calls: the model check, one per 32 sections, and one for the
+    // caption the cache no longer holds when the attribute is embedded.
+    let evicted = TEXTS - 21_845;
+    assert_eq!(
+        root.embedding.calls() - calls,
+        1 + TEXTS.div_ceil(32) + evicted
+    );
+    assert_eq!(posts() - posted, TEXTS.div_ceil(32) + evicted);
+    let again: Vec<String> = {
+        let requests = root.embedding.state.requests.lock().unwrap();
+        let last = requests.last().unwrap()["input"]
+            .as_array()
+            .unwrap()
+            .clone();
+        last.iter()
+            .map(|text| text.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(again.len(), evicted, "{again:?}");
+    // That caption is in the cache again, as main left it: a later write of it
+    // makes no call.
+    let calls = root.embedding.calls();
+    let later = json!({"upserts": [{"id": "later", "text": again[0], "caption": again[0]}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &later).await.0, 200);
+    assert_eq!(root.embedding.calls() - calls, 0);
+}

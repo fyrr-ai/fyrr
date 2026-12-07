@@ -33,10 +33,10 @@ pub(crate) struct WriterEmbedding {
     shared: Option<(PathBuf, Arc<tokio::sync::Mutex<()>>)>,
     /// The turn on a shared cache, from its opening until [`Self::release`].
     turn: Option<tokio::sync::OwnedMutexGuard<()>>,
-    /// Vectors embedded ahead ([`Self::embed_ahead`]), by cache key: what
-    /// [`Self::embed`] gives before it looks at the cache, which may have
-    /// dropped them since.
-    ahead: BTreeMap<String, Vec<f32>>,
+    /// The calls made ahead ([`Self::embed_ahead`]), in order: the texts of each
+    /// and the vectors it gave, which the same call of [`Self::embed`] gives
+    /// again without a look at the cache or the provider.
+    ahead: VecDeque<(Vec<String>, Vec<Vec<f32>>)>,
     pub hits: u64,
     pub misses: u64,
     pub stats: ProviderStats,
@@ -152,7 +152,7 @@ impl WriterEmbedding {
             client: None,
             cap,
             spent: None,
-            ahead: BTreeMap::new(),
+            ahead: VecDeque::new(),
             local: None,
             shared: Some((local, Arc::default())),
             turn: None,
@@ -163,6 +163,13 @@ impl WriterEmbedding {
     }
 
     pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if let Some((made, _)) = self.ahead.front()
+            && made.len() == texts.len()
+            && made.iter().zip(texts).all(|(made, text)| made == text)
+            && let Some((_, vectors)) = self.ahead.pop_front()
+        {
+            return Ok(vectors);
+        }
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -186,10 +193,6 @@ impl WriterEmbedding {
             .collect::<Vec<_>>();
         for (text, key) in texts.iter().zip(&keys) {
             if vectors.contains_key(key) || missing.contains_key(key) {
-                continue;
-            }
-            if let Some(vector) = self.ahead.get(key) {
-                vectors.insert(key.clone(), vector.clone());
                 continue;
             }
             let vector = read_vector(
@@ -232,17 +235,20 @@ impl WriterEmbedding {
             .collect()
     }
 
-    /// Embeds the texts of `calls`, one [`Self::embed`] each, and keeps their
-    /// vectors for the next [`Self::embed`] of the same texts: those make no
-    /// provider call, whatever the cache holds by then.
+    /// Makes `calls` of [`Self::embed`] now, as they will be made later, with
+    /// their looks at the cache, calls of the provider and writes to the cache,
+    /// and keeps what each gave: the later calls of the same texts, in the same
+    /// order, give it again and do nothing else, whatever the cache holds by then.
     pub async fn embed_ahead(&mut self, calls: &[Vec<&str>]) -> Result<()> {
+        let mut made = Vec::with_capacity(calls.len());
         for texts in calls {
             let vectors = self.embed(texts).await?;
-            for (text, vector) in texts.iter().zip(vectors) {
-                let key = cache_key(&self.config, text, Role::Document);
-                self.ahead.insert(key, vector);
-            }
+            made.push((
+                texts.iter().map(|text| (*text).to_owned()).collect(),
+                vectors,
+            ));
         }
+        self.ahead.extend(made);
         Ok(())
     }
 
