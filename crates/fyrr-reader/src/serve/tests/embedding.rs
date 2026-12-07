@@ -1086,63 +1086,6 @@ async fn a_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage() 
     wire.close().await;
 }
 
-/// A request whose deadline passes while it binds, as when its grant changed
-/// and its admission is built again, is answered at its deadline, before the
-/// cleanup after it ends (#399 N126): main answered once the cleanup gave up,
-/// a second later. The next request binds again and answers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real S3 publication and a stdio deadline while binding, with a slow cleanup"]
-async fn a_deadline_while_binding_is_answered_before_a_slow_cleanup_on_storage() {
-    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
-    let mut config = fyrr_core::config::load(std::path::Path::new(&path))
-        .unwrap()
-        .config;
-    config.reader.concurrency = 1;
-    config.embedding.reader_live = false;
-    let mut reader = PreparedReader::open(&config).await.unwrap();
-    reader.prewarm().await.unwrap();
-    let mut head = reader.head.clone();
-    let hooks = reader.test_hooks.clone();
-    let service = start(reader).await.unwrap();
-    let mut wire = EmbeddingWire::open(service).await;
-    let args = json!({"query":"exactneedle","limit":4,"output":"metadata"});
-    wire.call(1, "search", args.clone()).await;
-    let first = wire.reply().await;
-    assert_ne!(first["result"]["isError"], true, "{first}");
-    // A new grant makes the next request build its admission again; its scan
-    // is held past the deadline, and the cleanup after it never opens.
-    retire_allowed_source(&config, &mut head).await;
-    hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
-    hooks.cleanup.enabled.store(true, Ordering::SeqCst);
-    let mut late = args.clone();
-    late["deadline_ms"] = json!(1000);
-    let sent = std::time::Instant::now();
-    wire.call(2, "search", late).await;
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        hooks.admission_scan.entered.notified(),
-    )
-    .await
-    .expect("the binding reaches its admission scan");
-    let stopped = wire.reply().await;
-    let answered = sent.elapsed();
-    assert_eq!(stopped["id"], 2);
-    assert!(
-        answered < Duration::from_millis(1700),
-        "answered {answered:?} after the call"
-    );
-    assert_eq!(
-        stopped["result"]["structuredContent"]["code"], "deadline_exceeded",
-        "{stopped}"
-    );
-    wire.call(3, "search", args).await;
-    let next = wire.reply().await;
-    assert_eq!(next["id"], 3);
-    assert_ne!(next["result"]["isError"], true, "{next}");
-    assert!(!hooks.cleanup.enabled.load(Ordering::SeqCst));
-    wire.close().await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3, MCP stdio lifecycle and a failed native task"]
 async fn stdio_terminates_after_scheduler_failure_on_storage() {

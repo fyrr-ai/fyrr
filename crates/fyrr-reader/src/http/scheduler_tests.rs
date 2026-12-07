@@ -148,6 +148,9 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
 /// The first request of a valid subject whose permission computation outlasts
 /// the deadline answers `deadline_exceeded`: its admission never finished, but
 /// the rights it started under did not change. The next request binds again.
+/// It is answered at its deadline, before the cleanup after its binding ends,
+/// here held for its whole second (#399 N126): main answered once the cleanup
+/// gave up, a second later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and a held first admission past the deadline"]
 async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storage() {
@@ -186,11 +189,17 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
     })
     .await
     .expect("the reader warms its namespace");
-    // The admission scan is held, and never released, past the deadline.
+    // The admission scan is held, and never released, past the deadline; so
+    // is the cleanup after it.
     hooks
         .admission_scan
         .enabled
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    hooks
+        .cleanup
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let sent = std::time::Instant::now();
     let mut reply = tokio::spawn({
         let (service, subject) = (service.clone(), subject.clone());
         let call = search(Some(1000));
@@ -218,7 +227,14 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         .await
         .unwrap()
         .unwrap();
+    let answered = sent.elapsed();
     assert_eq!(stopped, Err(DeadlineExceeded));
+    // An answer that waited for the held cleanup comes 2 s after the call at
+    // the earliest.
+    assert!(
+        answered < Duration::from_millis(1700),
+        "answered {answered:?} after the call"
+    );
     let next = service.call_json(
         search(None),
         Some(subject),
@@ -230,6 +246,13 @@ async fn a_first_admission_past_the_deadline_answers_deadline_exceeded_on_storag
         .await
         .unwrap();
     assert!(next.is_ok(), "{next:?}");
+    // With one worker the next request ran once the cleanup had ended.
+    assert!(
+        !hooks
+            .cleanup
+            .enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
 }
 
 /// A request the scheduler has taken is answered by the scheduler, also once
