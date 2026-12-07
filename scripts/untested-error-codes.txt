@@ -28,7 +28,6 @@ WriterError::config_invalid
 WriterError::copy_incomplete
 WriterError::copy_inputs_unsupported
 WriterError::copy_source_changed
-WriterError::cursor_sequence_overflow
 WriterError::delete_stage_failed
 WriterError::directory_endpoint_invalid
 WriterError::directory_pull_incomplete
@@ -57,7 +56,6 @@ WriterError::fragment_write_failed
 WriterError::identity_generation_overflow
 WriterError::index_build_failed
 WriterError::index_merge_failed
-WriterError::lease_epoch_overflow
 WriterError::lease_invalid
 WriterError::lineage_invalid
 WriterError::listing_invalid
@@ -73,8 +71,6 @@ WriterError::prepared_schema_invalid
 WriterError::provider_invalid
 WriterError::publication_id_invalid
 WriterError::publication_namespace_invalid
-WriterError::publication_sequence_overflow
-WriterError::rejection_generation_overflow
 WriterError::restore_commit_failed
 WriterError::restore_history_identity_changed
 WriterError::restore_working_space_exhausted

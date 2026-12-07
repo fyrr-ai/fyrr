@@ -1003,4 +1003,26 @@ pub(crate) mod tests {
         assert!(order(1, 100_000).unwrap() < order(2, 0).unwrap());
         assert!(order(1 << 31, 0).is_err(), "never wraps");
     }
+
+    /// No publication follows the last sequence, and none whose sequence does
+    /// not fit the order a write takes in it.
+    #[test]
+    fn a_publication_past_the_last_sequence_is_refused() {
+        let (config, _) = crate::lease::tests::local_config("direct-sequence-limit");
+        let mut head: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        head.content.as_mut().unwrap().sequence = u64::MAX;
+        assert_eq!(
+            next_sequence(&head).unwrap_err(),
+            WriterError::PublicationSequenceOverflow
+        );
+        let mut write = envelope(&config);
+        assert_eq!(
+            in_order(&mut write, 1 << 31, 0).unwrap_err(),
+            WriterError::PublicationSequenceOverflow
+        );
+        in_order(&mut write, (1 << 31) - 1, 0).unwrap();
+    }
 }

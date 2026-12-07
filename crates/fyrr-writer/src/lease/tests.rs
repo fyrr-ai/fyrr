@@ -803,3 +803,25 @@ async fn a_lease_taken_over_is_not_held_in_storage_nor_released_on_local_storage
     second.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A lease at the last epoch is refused a takeover, not wrapped to an epoch that
+/// a former holder may still hold.
+#[test]
+fn a_lease_at_its_last_epoch_is_not_taken_over() {
+    let now = fyrr_core::clock::now();
+    let held = Lease {
+        holder: "holder".into(),
+        epoch: u64::MAX,
+        expires_at: now,
+    };
+    assert_eq!(
+        new_lease(Some(&held), now, Duration::from_secs(1), b"seed").unwrap_err(),
+        WriterError::LeaseEpochOverflow
+    );
+    let previous = Lease {
+        epoch: u64::MAX - 1,
+        ..held
+    };
+    let taken = new_lease(Some(&previous), now, Duration::from_secs(1), b"seed").unwrap();
+    assert_eq!(taken.epoch, u64::MAX);
+}
