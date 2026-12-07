@@ -724,7 +724,7 @@ pub(super) async fn content_state(
     } else {
         &["root_id", "record_id", "readers", "metadata_json"]
     };
-    for page in roots.chunks(256) {
+    for page in roots.chunks(PAGE_ROOTS) {
         let mut scan = dataset.scan();
         scan.project(columns)
             .map_err(|_| WriterError::ChangedRowsInvalid)?

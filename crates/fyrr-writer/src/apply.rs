@@ -821,10 +821,11 @@ pub(crate) fn part_of<'a>(
     }
 }
 
-/// The roots that one scan of [`verify_publication`] reads: a document of each
-/// envelope of a group (`MAX_PENDING_CONTENT_ENVELOPES`), whose fragments no index
-/// covers yet.
-const PAGE_ROOTS: usize = 1_000;
+/// The roots that one scan of [`verify_publication`] or of the stored state of a
+/// content change reads. Each scan reads every fragment that no index covers yet,
+/// which a publication of many documents has just written: 50,000 documents in
+/// pages of 1,000 read those fragments 50 times.
+pub(crate) const PAGE_ROOTS: usize = 10_000;
 
 /// What a scan of [`verify_publication`] found of a root.
 #[derive(Default)]
