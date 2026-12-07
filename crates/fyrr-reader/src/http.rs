@@ -618,19 +618,20 @@ struct Needs<'a> {
     prewarm: bool,
     namespace: Option<&'a str>,
 }
-fn bearer(request: &Request) -> Result<&str, ()> {
-    let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
-    let value = values.next().ok_or(())?;
+/// The bearer token of a request, for every route of the reader, the write
+/// API and the writer's administration: one `Authorization` header of visible
+/// ASCII, the scheme `Bearer` in any case (RFC 9110, section 11.1), one space
+/// and a token of 1 to 16 KiB. Any other header, a second one included, is no
+/// token.
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?;
     if values.next().is_some() {
-        return Err(());
+        return None;
     }
-    let value = value.to_str().map_err(|_| ())?;
-    let (scheme, token) = value.split_once(' ').ok_or(())?;
-    if !scheme.eq_ignore_ascii_case("Bearer") || token.is_empty() || token.len() > MAX_BEARER_BYTES
-    {
-        return Err(());
-    }
-    Ok(token)
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty() && token.len() <= MAX_BEARER_BYTES)
+        .then_some(token)
 }
 /// The route of a request for the metrics: a fixed word, never the namespace.
 fn route_label(request: &Request) -> &'static str {
@@ -723,7 +724,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
     }
     if request.uri().path() == "/mcp" || tool.is_some() {
-        let token = bearer(&request).map(str::to_owned);
+        let token = bearer(request.headers()).map(str::to_owned);
         let (mut parts, body) = request.into_parts();
         let bytes =
             match tokio::time::timeout(IO_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST_BYTES))
@@ -839,7 +840,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
 async fn authenticate_mcp(
     state: &HttpState,
     h: &fyrr_core::config::HttpConfig,
-    token: Result<String, ()>,
+    token: Option<String>,
     message: &Option<rmcp::model::ClientJsonRpcMessage>,
     deadline: tokio::time::Instant,
     expected: &str,
@@ -869,13 +870,13 @@ async fn authenticate_mcp(
         match (token, &state.auth) {
             // Only a reader whose own configuration declares API keys takes
             // this path; any other reader treats the bearer as an OIDC token.
-            (Ok(token), _)
+            (Some(token), _)
                 if !state.config.identity.api_keys.is_empty()
                     && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
             {
                 crate::auth::api_key(&state.config, namespace, &token)
             }
-            (Ok(token), Some(auth)) => auth.authenticate(&token).await,
+            (Some(token), Some(auth)) => auth.authenticate(&token).await,
             _ => Err(Unauthorized),
         }
     })
@@ -1279,7 +1280,7 @@ async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Respo
     let Ok(expected) = credential.resolve(&ProcessEnvironment) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     };
-    if !bearer(&request).is_ok_and(|value| {
+    if !bearer(request.headers()).is_some_and(|value| {
         constant_time_eq::constant_time_eq(value.as_bytes(), expected.expose().as_bytes())
     }) {
         return error(StatusCode::UNAUTHORIZED, Unauthorized);

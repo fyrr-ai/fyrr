@@ -19,7 +19,9 @@
 
 Every route but `GET /metrics` takes `Authorization: Bearer <token>`: an
 [API key](identity.md#identityapi_keys), or where a section says so an OIDC
-access token. A key holds roles (`read`, `write`, `list`, `admin`); a key
+access token. The request has one `Authorization` header; its scheme matches
+in any case, one space follows it, and the token has at most 16 KiB. Any
+other form is no token: `401 unauthorized`. A key holds roles (`read`, `write`, `list`, `admin`); a key
 whose role or `namespace_prefix` does not fit the route answers
 `403 forbidden`. A write request with `conditions`, `delete_where` or
 `patch_where` needs the `admin` role besides `write`. `{namespace}` is a

@@ -226,6 +226,8 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
          metrics = { port = 3, prefixes = ["fyrr_reader_filter_mask_"] } }
 http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer
 http = { async = "A", measure = true, ... }  # and the server's storage requests until it is answered
+http = { ..., headers = [["Authorization", "Bearer a"], ["Authorization", "Bearer b"]] }  # pairs, in order
+http = { ..., response_headers = ["WWW-Authenticate", "Retry-After"] }  # recorded with the answer (null: absent)
 http = { raw = "POST ... HTTP/1.1\nContent-Length: 2048\n\n{", hold = 0.5 }  # sent, then dropped
 parallel = [{ ... }, { ... }]  # sent at once; answers in order
 ```
