@@ -95,7 +95,7 @@ pub fn run(command: &ReaderCommand, config: &Path) -> ExitCode {
                 let output = reader.search(&args).await?;
                 println!(
                     "{}",
-                    serde_json::to_string(&output).map_err(|_| SerializationFailed)?
+                    serde_json::to_string(&output).map_err(|_| StorageUnavailable)?
                 );
                 Ok(())
             }

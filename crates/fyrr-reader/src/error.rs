@@ -81,7 +81,6 @@ errors! {
     // More readable rows than `reader.filter_count_max_rows`.
     ScanLimitExceeded => ("scan_limit_exceeded", ScanLimitExceeded),
     SearchResultInvalid => ("search_result_invalid", StorageUnavailable),
-    SerializationFailed => ("serialization_failed", StorageUnavailable),
     StaleCursor => ("stale_cursor", StaleCursor),
     StorageConfigurationInvalid => ("storage_configuration_invalid", StorageUnavailable),
     StorageRootOld => ("storage_root_old", StorageUnavailable),

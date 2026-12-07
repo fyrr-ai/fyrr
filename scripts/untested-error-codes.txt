@@ -1,7 +1,6 @@
 ReaderError::index_rows_invalid
 ReaderError::partition_map_unavailable
 ReaderError::search_result_invalid
-ReaderError::serialization_failed
 WriterError::compaction_plan_failed
 WriterError::embedding_memory_budget_exhausted
 WriterError::encryption_unavailable
