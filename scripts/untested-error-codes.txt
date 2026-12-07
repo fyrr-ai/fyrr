@@ -33,7 +33,6 @@ WriterError::directory_pull_timeout
 WriterError::directory_pull_unsupported
 WriterError::directory_snapshot_unavailable
 WriterError::directory_verified_domains_required
-WriterError::document_revision_missing
 WriterError::embedding_batch_invalid
 WriterError::embedding_configuration_invalid
 WriterError::embedding_credentials_unavailable
@@ -45,7 +44,6 @@ WriterError::embedding_profile_mismatch
 WriterError::embedding_response_invalid
 WriterError::embedding_spend_configuration_invalid
 WriterError::encryption_unavailable
-WriterError::envelope_invalid
 WriterError::envelope_namespace_invalid
 WriterError::file_inventory_unavailable
 WriterError::fragment_write_failed
@@ -54,11 +52,9 @@ WriterError::index_build_failed
 WriterError::index_merge_failed
 WriterError::lineage_invalid
 WriterError::listing_invalid
-WriterError::local_files_readers_invalid
 WriterError::metrics_listen_unavailable
 WriterError::native_update_failed
 WriterError::prepared_fragment_invalid
-WriterError::prepared_rows_invalid
 WriterError::prepared_schema_invalid
 WriterError::provider_invalid
 WriterError::publication_id_invalid
