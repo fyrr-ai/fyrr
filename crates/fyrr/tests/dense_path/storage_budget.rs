@@ -2,8 +2,9 @@
 //! on an object store, so each phase of a reader's life has a budget here: a
 //! change that adds requests fails this test until the budget is raised on
 //! purpose.
-use super::corrections::{BoundaryHook, proxy_at_boundary};
-use super::mirror_identity::{EXTRA, KEPT, served, sync_texts};
+use super::boundary::writes_storage;
+use super::boundary::{BoundaryHook, proxy_at_boundary};
+use super::mirror::{EXTRA, KEPT, served, sync_texts};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -63,21 +64,22 @@ impl Seen {
     /// Waits until only the version check still reads, for two quiet
     /// windows in a row: background warming has ended.
     fn settle(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
-        let mut quiet = 0;
-        while quiet < 2 {
-            let mark = self.len();
-            std::thread::sleep(Duration::from_secs(3));
-            quiet = if self.since(mark).1.is_empty() {
-                quiet + 1
-            } else {
-                0
-            };
-            assert!(
-                std::time::Instant::now() < deadline,
-                "storage reads never settled"
-            );
-        }
+        let (mut quiet, mut mark) = (0, None);
+        wait_until(
+            "storage reads settle",
+            Duration::from_secs(120),
+            Duration::from_secs(3),
+            || {
+                let others = mark.map(|mark| self.since(mark).1);
+                quiet = if others.as_ref().is_some_and(Vec::is_empty) {
+                    quiet + 1
+                } else {
+                    0
+                };
+                mark = Some(self.len());
+                if quiet == 2 { Ok(()) } else { Err(others) }
+            },
+        )
     }
 }
 
@@ -87,11 +89,11 @@ fn behind(
     path: PathBuf,
     text: &str,
     hook: BoundaryHook,
-) -> (PathBuf, Arc<AtomicBool>, super::corrections::ProxyGuard) {
+) -> (PathBuf, Arc<AtomicBool>, super::boundary::ProxyGuard) {
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let (observed, observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    std::fs::write(&path, text.replace(&endpoint, &observed)).unwrap();
+    std::fs::write(&path, text.replace_exactly(&endpoint, &observed, 1)).unwrap();
     (path, stop, observer)
 }
 
@@ -99,10 +101,11 @@ fn behind(
 fn checked_every(config: &Path, interval: &str) -> String {
     std::fs::read_to_string(config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace(
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly(
             "[reader]",
             &format!("[reader]\nversion_check_interval = '{interval}'"),
+            1,
         )
 }
 
@@ -117,7 +120,7 @@ fn publish_kept(config: &Path, root: &FixtureRoot) {
 
 /// Runs `args` with the API key `budget` that `config` declares.
 fn with_budget_key(config: &Path, args: &[&str], key: &str) {
-    let output = super::coordination::host_command(config)
+    let output = super::hosts::host_command(config)
         .args(args)
         .env("FYRR_BUDGET_KEY", key)
         .output()
@@ -225,7 +228,7 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
 
     // Open, the first search and warming.
     let started = std::time::Instant::now();
-    let mut client = super::tools::Mcp::open(&reader);
+    let mut client = super::mcp::Mcp::open(&reader);
     let first = served(&mut client).unwrap().0;
     seen.settle();
     let allowed = head_reads_allowed(started.elapsed(), 1);
@@ -253,16 +256,17 @@ async fn a_running_reader_stays_within_its_storage_request_budget() {
     let (mark, started) = (seen.len(), std::time::Instant::now());
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config)
-        .await
-        .1
-        .publication_id;
+    let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(second, first);
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while served(&mut client).map(|(publication, _)| publication) != Ok(second.clone()) {
-        assert!(std::time::Instant::now() < deadline, "never switched");
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    wait_until(
+        "the reader switches",
+        Duration::from_secs(60),
+        Duration::from_millis(250),
+        || match served(&mut client) {
+            Ok((publication, _)) if publication == second => Ok(()),
+            answer => Err(answer),
+        },
+    );
     // A switched generation serves at once and is warmed 30 s later.
     std::thread::sleep(Duration::from_secs(WARM_DELAY_SECS + 2));
     seen.settle();
@@ -299,15 +303,15 @@ async fn open_requests(attributes: usize) -> usize {
         .map(|n| (format!("attribute_{n}"), kinds[n % kinds.len()]))
         .collect();
     let declared: Vec<_> = declared.iter().map(|(n, k)| (n.as_str(), *k)).collect();
-    let text = super::index_errors::declare(&config, &declared)
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("[reader]", "[reader]\nversion_check_interval = '1s'");
+    let text = super::hosts::declare(&config, &declared)
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1);
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
     let seen = Seen::default();
     let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
-    let mut client = super::tools::Mcp::open(&reader);
+    let mut client = super::mcp::Mcp::open(&reader);
     served(&mut client).unwrap();
     seen.settle();
     let allowed = head_reads_allowed(started.elapsed(), 1);
@@ -362,12 +366,12 @@ const _: () =
 async fn vector_open_requests(vectors: usize) -> usize {
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
-    super::write_api::configure(&config, &address, "open = true");
+    super::write_service::configure(&config, &address, "open = true");
     let text = checked_every(&config, "1s");
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector.clone());
-    let writer = super::write_api::Writer::start(&config, &root, address).await;
+    let writer = super::write_service::Writer::start(&config, &root, address).await;
     let mut row = json!({"id": "kept", "text": "ledger", "vector": vector});
     let mut declared = serde_json::Map::new();
     for n in 0..vectors {
@@ -377,7 +381,7 @@ async fn vector_open_requests(vectors: usize) -> usize {
     }
     let answer = writer
         .post(
-            super::write_api::WRITE_KEY,
+            super::write_service::WRITE_KEY,
             "dense-fixture",
             &json!({"settings": {"vectors": declared}, "upserts": [row]}),
         )
@@ -387,11 +391,11 @@ async fn vector_open_requests(vectors: usize) -> usize {
     let seen = Seen::default();
     let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
-    let mut client = super::tools::Mcp::open(&reader);
+    let mut client = super::mcp::Mcp::open(&reader);
     served(&mut client).unwrap();
     for n in 0..vectors {
         let value: Vec<f32> = (0..8).map(|d| (((n + 1) * (d + 3)) as f32).sin()).collect();
-        let hits = super::tools::body(client.call(
+        let hits = super::mcp::body(client.call(
             "search",
             json!({"vector": value, "vector_attribute": format!("v{n}"), "output": "metadata"}),
         ));
@@ -436,22 +440,25 @@ async fn a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests(
 /// holds are older than two version checks, and a loaded host can delay its
 /// checks that long: that answer is asked for again, at most 1,200 times.
 async fn answered(send: impl Fn() -> reqwest::RequestBuilder) -> (u16, String) {
-    const RETRIES: usize = 1200;
-    let mut answer = (0, String::new());
-    for _ in 0..=RETRIES {
-        let response = send().send().await.unwrap();
-        let status = response.status().as_u16();
-        let body = response.text().await.unwrap();
-        let refused = status == 503
-            && serde_json::from_str::<Value>(&body).ok()
-                == Some(json!({"error": "storage_unavailable"}));
-        answer = (status, body);
-        if !refused {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    answer
+    wait_until_async(
+        "an answer other than storage_unavailable",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let response = send().send().await.unwrap();
+            let status = response.status().as_u16();
+            let body = response.text().await.unwrap();
+            let refused = status == 503
+                && serde_json::from_str::<Value>(&body).ok()
+                    == Some(json!({"error": "storage_unavailable"}));
+            if refused {
+                Err(body)
+            } else {
+                Ok((status, body))
+            }
+        },
+    )
+    .await
 }
 
 /// `reader serve` over HTTP before its namespace has a content publication
@@ -473,8 +480,8 @@ async fn a_reader_started_before_the_first_commit_waits_for_it() {
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
     success(&config, &["writer", "namespace", "create"]);
-    let mut reader = super::http_mcp::Reader::spawn_http(&config, &root);
-    let readyz = |reader: &super::http_mcp::Reader| {
+    let mut reader = super::http_reader::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_reader::Reader| {
         reader.client.get(format!("{}/readyz", reader.base)).send()
     };
     // Several version checks pass with no publication: the reader keeps waiting.
@@ -503,22 +510,20 @@ async fn a_reader_started_before_the_first_commit_waits_for_it() {
     // The commit binds the declared key to the namespace, so it reads the key.
     with_budget_key(&config, &["writer", "commit"], &key);
     with_budget_key(&config, &["writer", "keys"], &key);
-    let ready = std::time::Instant::now() + Duration::from_secs(120);
-    loop {
-        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
-        if readyz(&reader)
-            .await
-            .is_ok_and(|response| response.status() == 200)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < ready,
-            "{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+            let status = readyz(&reader).await.map(|response| response.status());
+            match status {
+                Ok(status) if status == 200 => Ok(()),
+                _ => Err((status, reader.stderr_text())),
+            }
+        },
+    )
+    .await;
     let (status, body) = reader
         .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
         .await;
@@ -544,11 +549,11 @@ async fn sighup_makes_a_waiting_reader_look_at_once() {
     );
     std::fs::write(&config, &text).unwrap();
     success(&config, &["writer", "namespace", "create"]);
-    let mut reader = super::http_mcp::Reader::spawn_http(&config, &root);
-    let readyz = |reader: &super::http_mcp::Reader| {
+    let mut reader = super::http_reader::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_reader::Reader| {
         reader.client.get(format!("{}/readyz", reader.base)).send()
     };
-    let status = async |reader: &mut super::http_mcp::Reader| loop {
+    let status = async |reader: &mut super::http_reader::Reader| loop {
         assert!(reader.exited().is_none(), "{}", reader.stderr_text());
         if let Ok(response) = readyz(reader).await {
             return response.status().as_u16();
@@ -563,15 +568,16 @@ async fn sighup_makes_a_waiting_reader_look_at_once() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(status(&mut reader).await, 503);
     reader.signal("HUP");
-    let ready = std::time::Instant::now() + Duration::from_secs(60);
-    while status(&mut reader).await != 200 {
-        assert!(
-            std::time::Instant::now() < ready,
-            "{}",
-            reader.stderr_text()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match status(&mut reader).await {
+            200 => Ok(()),
+            code => Err((code, reader.stderr_text())),
+        },
+    )
+    .await;
     reader.stop().await;
 }
 
@@ -609,7 +615,7 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
         })
     };
     let (observed, _stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ready = || async {
         reader
             .client
@@ -629,21 +635,23 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
             .collect()
     };
     // Warming and the first reads end before probes are counted.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "storage reads never settled"
-        );
-        let mark = seen.len();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        quiet = if others(mark).is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
-    }
+    let (mut quiet, mut mark) = (0, None);
+    wait_until_async(
+        "storage reads settle",
+        Duration::from_secs(120),
+        Duration::from_secs(3),
+        async || {
+            let read = mark.map(others);
+            quiet = if read.as_ref().is_some_and(Vec::is_empty) {
+                quiet + 1
+            } else {
+                0
+            };
+            mark = Some(seen.len());
+            if quiet == 2 { Ok(()) } else { Err(read) }
+        },
+    )
+    .await;
     // Probes read nothing: the head reads are the version checks', one per interval.
     let (mark, started) = (seen.len(), std::time::Instant::now());
     for _ in 0..50 {
@@ -667,15 +675,16 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
         &["writer", "commit"],
         &format!("fyrr_key_{:064}", 6),
     );
-    let started = std::time::Instant::now();
-    while ready().await == 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "still ready {:?} after the check failed",
-            started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "not ready after the check failed",
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+        async || match ready().await {
+            status if status != 200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
     let strong = reader
         .client
         .post(format!(
@@ -690,35 +699,40 @@ async fn readiness_reads_no_storage_and_follows_the_version_check() {
     assert_eq!(strong.status().as_u16(), 503);
     assert_eq!(ready().await, 503, "ready after a refused strong read");
     manifests.store(false, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await != 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "not ready again after the manifest became readable"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready again after the manifest became readable",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match ready().await {
+            200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
 
     outage.store(true, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await == 200 {
-        // Two intervals of validity, and the check that finds it gone.
-        assert!(
-            started.elapsed() < 4 * INTERVAL + Duration::from_secs(10),
-            "still ready {:?} into the outage",
-            started.elapsed()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    // Two intervals of validity, and the check that finds it gone.
+    wait_until_async(
+        "not ready in the outage",
+        4 * INTERVAL + Duration::from_secs(10),
+        Duration::from_millis(100),
+        async || match ready().await {
+            status if status != 200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
     outage.store(false, Ordering::SeqCst);
-    let started = std::time::Instant::now();
-    while ready().await != 200 {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "not ready again after storage came back"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready again after storage came back",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match ready().await {
+            200 => Ok(()),
+            status => Err(status),
+        },
+    )
+    .await;
 }
 
 /// A published one-document namespace with one API key, and its HTTP reader,
@@ -731,8 +745,8 @@ async fn readiness_fixture(
     PathBuf,
     String,
     FixtureRoot,
-    super::http_mcp::Reader,
-    super::corrections::ProxyGuard,
+    super::http_reader::Reader,
+    super::boundary::ProxyGuard,
 ) {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
@@ -749,11 +763,11 @@ async fn readiness_fixture(
         &format!("{reader_only}{text}"),
         hook,
     );
-    let reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let reader = super::http_reader::Reader::start_http(&observed, &root).await;
     (config, text, root, reader, observer)
 }
 
-async fn readyz(reader: &super::http_mcp::Reader) -> u16 {
+async fn readyz(reader: &super::http_reader::Reader) -> u16 {
     reader
         .client
         .get(format!("{}/readyz", reader.base))
@@ -775,13 +789,14 @@ async fn readiness_follows_an_identity_only_change() {
     let (config, text, _root, reader, _observer) =
         readiness_fixture(seen.hook(), "# fyrr-test-artifact-cache = off\n").await;
     assert_eq!(readyz(&reader).await, 200);
-    let before = super::coordination::publication(&config).await.0;
+    let before = super::hosts::publication(&config).await.0;
     // Another reader of the key changes the identity, not the content.
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "readers=['usr:budget']",
             "readers=['usr:budget','usr:other']",
+            1,
         ),
     )
     .unwrap();
@@ -790,7 +805,7 @@ async fn readiness_follows_an_identity_only_change() {
         &["writer", "commit"],
         &format!("fyrr_key_{:064}", 6),
     );
-    let after = super::coordination::publication(&config).await.0;
+    let after = super::hosts::publication(&config).await.0;
     assert!(after.identity.generation > before.identity.generation);
     assert_eq!(
         after.content.map(|content| content.sequence),
@@ -802,14 +817,16 @@ async fn readiness_follows_an_identity_only_change() {
             .filter(|seen| seen.starts_with("GET ") && seen.ends_with(&after.identity.object))
             .count()
     };
-    let started = std::time::Instant::now();
-    while readyz(&reader).await != 200 || identity_reads() == 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "not ready after an identity-only change"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "ready after an identity-only change",
+        Duration::from_secs(20),
+        Duration::from_millis(100),
+        async || {
+            let state = (readyz(&reader).await, identity_reads());
+            (state.0 == 200 && state.1 > 0).then_some(()).ok_or(state)
+        },
+    )
+    .await;
     // Later checks and probes keep it without a read, and so does a request.
     for _ in 0..5 {
         tokio::time::sleep(INTERVAL).await;
@@ -860,9 +877,10 @@ async fn a_request_during_the_checks_identity_read_reads_it_not_again() {
     hold.store(true, Ordering::SeqCst);
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "readers=['usr:budget']",
             "readers=['usr:budget','usr:other']",
+            1,
         ),
     )
     .unwrap();
@@ -871,15 +889,19 @@ async fn a_request_during_the_checks_identity_read_reads_it_not_again() {
         &["writer", "commit"],
         &format!("fyrr_key_{:064}", 6),
     );
-    let after = super::coordination::publication(&config).await.0;
-    let started = std::time::Instant::now();
-    while !entered.load(Ordering::SeqCst) {
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "no check read the new identity"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let after = super::hosts::publication(&config).await.0;
+    wait_until_async(
+        "a check reads the new identity",
+        Duration::from_secs(20),
+        Duration::from_millis(20),
+        async || {
+            entered
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or("not read")
+        },
+    )
+    .await;
     // The check's read waits at the boundary; a request arrives.
     let request = tokio::spawn({
         let (client, base) = (reader.client.clone(), reader.base.clone());
@@ -922,7 +944,7 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     );
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
-    let keys = super::coordination::host_command(&config)
+    let keys = super::hosts::host_command(&config)
         .args(["writer", "keys"])
         .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
         .env("FYRR_BUDGET_OUTSIDE", format!("fyrr_key_{:064}", 8))
@@ -933,12 +955,16 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let second = root.join("second.toml");
     std::fs::write(
         &second,
-        text.replace("name = \"dense-fixture\"", "name = \"dense-fixture-two\""),
+        text.replace_exactly(
+            "name = \"dense-fixture\"",
+            "name = \"dense-fixture-two\"",
+            1,
+        ),
     )
     .unwrap();
     success(&second, &["writer", "namespace", "create"]);
     sync_texts(&second, &root, &[("kept.txt", KEPT)]);
-    let committed = super::coordination::host_command(&second)
+    let committed = super::hosts::host_command(&second)
         .args(["writer", "commit"])
         .env("FYRR_BUDGET_KEY", format!("fyrr_key_{:064}", 6))
         .output()
@@ -948,7 +974,7 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let seen = Seen::default();
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let started = std::time::Instant::now();
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     // Requests that carry a key nobody published read no keys.
     let secret = format!("fyrr_key_{:064}", 7);
     for _ in 0..20 {
@@ -971,11 +997,16 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
             .count()
     };
     // A loaded host can hold the version checks back: wait for the second read.
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while keys_read() < 2 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    let keys = keys_read();
+    let keys = wait_until_async(
+        "the keys are read twice",
+        Duration::from_secs(120),
+        Duration::from_millis(250),
+        async || {
+            let keys = keys_read();
+            if keys >= 2 { Ok(keys) } else { Err(keys) }
+        },
+    )
+    .await;
     let allowed =
         usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap() + 2;
     assert!(
@@ -1033,21 +1064,23 @@ async fn an_http_reader_with_api_keys_reads_them_once_per_version_check() {
     let (mark, started) = (seen.len(), std::time::Instant::now());
     let (status, body) = post("dense-fixture-two".to_owned()).await;
     assert_eq!(status, 200, "{body}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 {
-        let before = seen.len();
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        quiet = if phase(before).1.is_empty() {
-            quiet + 1
-        } else {
-            0
-        };
-        assert!(
-            std::time::Instant::now() < deadline,
-            "storage reads never settled"
-        );
-    }
+    let (mut quiet, mut before) = (0, None);
+    wait_until_async(
+        "storage reads settle",
+        Duration::from_secs(120),
+        Duration::from_secs(3),
+        async || {
+            let others = before.map(|before| phase(before).1);
+            quiet = if others.as_ref().is_some_and(Vec::is_empty) {
+                quiet + 1
+            } else {
+                0
+            };
+            before = Some(seen.len());
+            if quiet == 2 { Ok(()) } else { Err(others) }
+        },
+    )
+    .await;
     let (heads, others) = phase(mark);
     let intervals = usize::try_from(started.elapsed().as_millis() / INTERVAL.as_millis()).unwrap();
     within(
@@ -1084,10 +1117,10 @@ struct Prewarmed {
     root: FixtureRoot,
     second: PathBuf,
     seen: Seen,
-    hold: super::corrections::Hold,
+    hold: super::boundary::Hold,
     stop: Arc<AtomicBool>,
-    _observer: super::corrections::ProxyGuard,
-    reader: super::http_mcp::Reader,
+    _observer: super::boundary::ProxyGuard,
+    reader: super::http_reader::Reader,
 }
 impl Prewarmed {
     const NAME: &str = "dense-fixture-two";
@@ -1106,9 +1139,13 @@ impl Prewarmed {
         assert!(keys.status.success(), "{}", report(&keys));
         let second = root.join("second.toml");
         let named = format!("name = \"{}\"", Self::NAME);
-        std::fs::write(&second, text.replace("name = \"dense-fixture\"", &named)).unwrap();
+        std::fs::write(
+            &second,
+            text.replace_exactly("name = \"dense-fixture\"", &named, 1),
+        )
+        .unwrap();
         success(&second, &["writer", "namespace", "create"]);
-        let (seen, hold) = (Seen::default(), super::corrections::Hold::default());
+        let (seen, hold) = (Seen::default(), super::boundary::Hold::default());
         let observe = seen.hook();
         let hook: BoundaryHook = Arc::new(move |request, body, after| {
             request.contains(&format!("/namespaces/{}/", Self::NAME))
@@ -1118,7 +1155,7 @@ impl Prewarmed {
             behind(root.join("observed.toml"), &first, hold.hook(hook));
         sync_texts(&second, &root, &[("kept.txt", KEPT)]);
         let reader =
-            super::http_mcp::Reader::start_appended(&observed, &root, super::api_keys::key_http)
+            super::http_reader::Reader::start_appended(&observed, &root, super::api_key::key_http)
                 .await;
         let test = Self {
             root,
@@ -1144,7 +1181,7 @@ impl Prewarmed {
             .collect()
     }
     fn writer(config: &Path) -> std::process::Command {
-        let mut command = super::coordination::host_command(config);
+        let mut command = super::hosts::host_command(config);
         command.arg("writer");
         for n in [6, 8] {
             command.env(format!("FYRR_BUDGET_KEY_{n}"), format!("fyrr_key_{n:064}"));
@@ -1165,7 +1202,7 @@ impl Prewarmed {
     /// The files of the second namespace's vector index, which its open does
     /// not read and its warming reads first.
     async fn vector_files(&self) -> String {
-        let (_, manifest) = super::coordination::publication(&self.second).await;
+        let (_, manifest) = super::hosts::publication(&self.second).await;
         let vector = manifest
             .indexes
             .iter()
@@ -1208,15 +1245,20 @@ impl Prewarmed {
     }
     /// Waits until the reader's log has `event`.
     async fn logged(&self, event: &str, seconds: u64) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
-        while !self.reader.stderr_text().contains(event) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "no {event}:\n{}",
-                self.reader.stderr_text()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until_async(
+            &format!("the reader logs {event}"),
+            Duration::from_secs(seconds),
+            Duration::from_millis(100),
+            async || {
+                let log = self.reader.stderr_text();
+                if log.contains(event) {
+                    Ok(())
+                } else {
+                    Err(log)
+                }
+            },
+        )
+        .await
     }
     async fn end(mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1378,7 +1420,7 @@ async fn a_version_published_during_a_prewarm_is_warmed_in_its_place() {
         &[("kept.txt", KEPT), ("extra.txt", EXTRA)],
     );
     test.bind(&[6]);
-    let published = super::coordination::publication(&test.second).await.1;
+    let published = super::hosts::publication(&test.second).await.1;
     // Its check goes on although no request asks, and ends the warming. The
     // configured namespace is a publication behind: the line is the second's.
     let ready = format!(
@@ -1411,7 +1453,7 @@ async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
 
     let seen = Seen::default();
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = || {
         reader
             .client
@@ -1469,7 +1511,7 @@ async fn warming_fills_the_vector_index_files_before_the_others() {
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
     success(&config, &["writer", "commit"]);
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     let vector = manifest
         .indexes
         .iter()
@@ -1489,7 +1531,7 @@ async fn warming_fills_the_vector_index_files_before_the_others() {
         })
     };
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     seen.settle();
     let files = files.lock().unwrap().clone();
     let last = files
@@ -1520,7 +1562,7 @@ async fn listing_namespaces_is_one_delimited_listing() {
 
     let seen = Seen::default();
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = || {
         reader
             .client
@@ -1585,7 +1627,7 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
         })
     };
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |consistency: Option<&str>| {
         let mut body = json!({"query":"ledger"});
         if let Some(level) = consistency {
@@ -1655,10 +1697,7 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     // A write acknowledged before the request: the held view lacks it, a strong read has it.
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     with_budget_key(&config, &["writer", "commit"], &key);
-    let second = super::coordination::publication(&config)
-        .await
-        .1
-        .publication_id;
+    let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(second, first);
     let (status, body, _) = ask(Some("cached")).await;
     assert_eq!(status, 200);
@@ -1697,7 +1736,7 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
 
     let seen = Seen::default();
     let held = Arc::new(AtomicBool::new(false));
-    let (gate, hook) = super::corrections::RequestGate::new({
+    let (gate, hook) = super::boundary::RequestGate::new({
         let held = held.clone();
         move |request, _, after| {
             !after && request.contains("/head.json ") && held.load(Ordering::SeqCst)
@@ -1714,12 +1753,12 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &observed,
-        text.replace("local-storage", &endpoint)
-            .replace("# fyrr-test-head-check = every", "")
-            .replace("[reader]", "[reader]\nversion_check_interval = '1s'"),
+        text.replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1),
     )
     .unwrap();
-    let mut client = super::tools::Mcp::open(&observed);
+    let mut client = super::mcp::Mcp::open(&observed);
     let reads = |hits: &str, source: &str| hits.contains(&format!("\"source_id\":\"{source}\""));
     assert!(reads(&served(&mut client).unwrap().1, "allowed"));
 
@@ -1730,9 +1769,10 @@ async fn revoke_binds_a_request_two_intervals_later_while_the_version_check_wait
     let revoked = root.join("revoked.toml");
     std::fs::write(
         &revoked,
-        text.replace(
+        text.replace_exactly(
             "stdio_readers = [\"grp:allow\"]",
             "stdio_readers = [\"grp:deny\"]",
+            1,
         ),
     )
     .unwrap();
@@ -1780,13 +1820,6 @@ const PUBLICATIONS: usize = 4;
 /// past the minute after the last worker ended, when one used to be started
 /// again whatever its intervals.
 const RESPAWN_WINDOW_SECS: u64 = 70;
-/// Whether a request changes storage: an idle service takes no lease and
-/// writes nothing, not even the head.
-pub(super) fn writes_storage(request: &str) -> bool {
-    !["GET ", "HEAD ", "LIST ", "LISTDIR "]
-        .iter()
-        .any(|read| request.starts_with(read))
-}
 
 /// Idle ticks of the committer measured once the service has settled: more
 /// than `IDLE_TICK_BUDGET`, so that one more request per tick exceeds the tick
@@ -1819,35 +1852,36 @@ fn watch_idle(
     // service is idle once, after its first seconds, two seconds in a row
     // write nothing.
     let started = std::time::Instant::now();
-    let deadline = started + Duration::from_secs(120);
-    let mut quiet = 0;
-    while quiet < 2 || started.elapsed() < Duration::from_secs(5) {
-        let mark = seen.len();
-        std::thread::sleep(Duration::from_secs(1));
-        let writes = seen
-            .all(mark)
-            .iter()
-            .filter(|request| writes_storage(request))
-            .count();
-        quiet = if writes == 0 && seen.len() > mark {
-            quiet + 1
-        } else {
-            0
-        };
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the writer service exited"
-        );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the service never settled: {:?}\n{}",
-            seen.all(mark)
-                .into_iter()
-                .filter(|request| writes_storage(request))
-                .collect::<Vec<_>>(),
-            std::fs::read_to_string(log).unwrap_or_default()
-        );
-    }
+    let (mut quiet, mut mark) = (0, None);
+    wait_until(
+        "the service settles",
+        Duration::from_secs(120),
+        Duration::from_secs(1),
+        || {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the writer service exited"
+            );
+            let writes = mark.map(|mark| {
+                let writes: Vec<_> = seen
+                    .all(mark)
+                    .into_iter()
+                    .filter(|request| writes_storage(request))
+                    .collect();
+                (writes, seen.len() > mark)
+            });
+            quiet = match &writes {
+                Some((writes, read)) if writes.is_empty() && *read => quiet + 1,
+                _ => 0,
+            };
+            mark = Some(seen.len());
+            if quiet >= 2 && started.elapsed() >= Duration::from_secs(5) {
+                Ok(())
+            } else {
+                Err((writes, std::fs::read_to_string(log).unwrap_or_default()))
+            }
+        },
+    );
     let events = |event: &str| {
         std::fs::read_to_string(log)
             .unwrap()
@@ -1863,33 +1897,34 @@ fn watch_idle(
     // The window lasts `TICKS` seconds. A loaded host ticks late, so it ends
     // only after the service logged `TICKS` idle ticks.
     std::thread::sleep(Duration::from_secs(u64::try_from(TICKS).unwrap()));
-    loop {
-        // Requests first: a tick logged after them only adds to the budget.
-        let requests = seen.all(mark);
-        let window = settled.elapsed();
-        let (idle, published) = (
-            events("idle") - idle_before,
-            events("published") - published_before,
-        );
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the writer service exited"
-        );
-        if idle >= TICKS || published > 0 {
+    wait_until(
+        &format!("the committer ticks idle {TICKS} times or publishes"),
+        Duration::from_secs(120).saturating_sub(settled.elapsed()),
+        Duration::from_millis(100),
+        || {
+            // Requests first: a tick logged after them only adds to the budget.
+            let requests = seen.all(mark);
+            let window = settled.elapsed();
+            let (idle, published) = (
+                events("idle") - idle_before,
+                events("published") - published_before,
+            );
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "the writer service exited"
+            );
+            if idle < TICKS && published == 0 {
+                return Err(idle);
+            }
             // The budget follows the window's length, not the logged ticks:
             // the 1 s coalescing timer starts a tick per second of it, one
             // more may be under way at its start, and the service's watch of
             // the head reads it every second whatever the committer does. A
             // committer that ticks faster than its timer exceeds it.
             let seconds = usize::try_from(window.as_secs()).unwrap();
-            return (settled, mark, requests, seconds + 1, published);
-        }
-        assert!(
-            window < Duration::from_secs(120),
-            "only {idle} idle ticks: the committer did not tick"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+            Ok((settled, mark, requests, seconds + 1, published))
+        },
+    )
 }
 
 /// The budget of an idle window of `ticks`: no write, the ticks' reads, `held`
@@ -1924,14 +1959,14 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replacen(
-            "[[sources]]",
-            "[writer.commit]\ncoalescing_timer = \"1s\"\n[[sources]]",
-            1,
-        );
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    // Before the first of the sources.
+    let (head, sources) = text.split_once("[[sources]]").unwrap();
+    let text = format!("{head}[writer.commit]\ncoalescing_timer = \"1s\"\n[[sources]]{sources}");
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -2016,9 +2051,10 @@ async fn an_idle_writer_service_stays_within_its_storage_request_budget() {
 fn idle_committer(commit: &Path, root: &Path) -> (Vec<String>, usize, usize) {
     let seen = Seen::default();
     let text = std::fs::read_to_string(commit).unwrap();
-    let text = text.split("[[sources]]").next().unwrap().replace(
+    let text = text.split("[[sources]]").next().unwrap().replace_exactly(
         "[writer.commit]\n",
         "[writer.serve]\nmaintenance=false\n[writer.commit]\ncoalescing_timer='1s'\n",
+        1,
     );
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let log = root.join("service.log");
@@ -2064,14 +2100,19 @@ async fn a_writer_service_without_sources_or_committer_reads_nothing() {
             .unwrap(),
         stop.clone(),
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while !std::fs::read_to_string(&log)
-        .unwrap()
-        .contains("writer_service event=started")
-    {
-        assert!(std::time::Instant::now() < deadline, "not started");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service starts",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.contains("writer_service event=started") {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    );
     let mark = seen.len();
     std::thread::sleep(Duration::from_secs(u64::try_from(TICKS).unwrap()));
     let requests = seen.since(mark);
@@ -2085,7 +2126,7 @@ async fn a_writer_service_without_sources_or_committer_reads_nothing() {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -2093,8 +2134,8 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
@@ -2127,7 +2168,7 @@ async fn an_idle_writer_service_without_sources_reads_the_head_once_a_tick() {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -2135,8 +2176,8 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt", "red hat"]);
@@ -2157,16 +2198,20 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
         .count();
     let body = json!({"upserts": [{"id": "b", "text": "red hat"}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while std::fs::read_to_string(&log)
-        .unwrap()
-        .matches("writer_service event=published")
-        .count()
-        == before
-    {
-        assert!(std::time::Instant::now() < deadline, "never published");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service publishes",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            let published = text.matches("writer_service event=published").count();
+            if published == before {
+                Err(text)
+            } else {
+                Ok(())
+            }
+        },
+    );
     let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
     assert_idle_window(requests, ticks, published, 0);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2180,14 +2225,14 @@ async fn an_idle_writer_service_stays_idle_after_it_publishes_a_new_version() {
 #[tokio::test]
 #[ignore = "real executable and real S3; scripts/ci"]
 async fn an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3() {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::S3);
     let address = free_address();
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1)
         + "[writer.serve]\nmaintenance=false\n";
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
@@ -2231,8 +2276,8 @@ async fn an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3() {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_after_a_purge_stays_within_its_storage_request_budget() {
-    use super::coordination::{command, worker_sync};
-    use super::incremental::{doc, fixture, input, publish, publish_initial, small_groups};
+    use super::hosts::{command, worker_sync};
+    use super::incremental_source::{doc, fixture, input, publish, publish_initial, small_groups};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     for epoch in 2..7 {
@@ -2286,14 +2331,14 @@ const IDLE_IDENTITY_READS: [&str; 5] = [
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
-    use super::coordination::worker_sync;
-    use super::incremental::{fixture, input, publish, publish_initial};
+    use super::hosts::worker_sync;
+    use super::incremental_source::{fixture, input, publish, publish_initial};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let mut directory = super::identity::snapshot(&loaded.config, "snapshot");
-    directory.hashing = super::identity::artifact(&commit).await.1.hashing;
-    directory.users.push(super::identity::user(
+    let mut directory = super::directory::snapshot(&loaded.config, "snapshot");
+    directory.hashing = super::directory::artifact(&commit).await.1.hashing;
+    directory.users.push(super::directory::user(
         &loaded.config,
         "fixture@example.test",
     ));
@@ -2302,13 +2347,11 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
     let text = std::fs::read_to_string(&commit).unwrap();
     // The service's committer ticks by `[writer.commit]`, which this fixture has not.
     assert!(!text.contains("[writer.commit]"));
-    let text = text.replacen(
-        "[[sources]]",
-        &format!(
-            "[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n[writer.commit]\n[[sources]]",
-            file.display()
-        ),
-        1,
+    // Before the first of the sources: `idle_committer` reads only what precedes them.
+    let (head, sources) = text.split_once("[[sources]]").unwrap();
+    let text = format!(
+        "{head}[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n[writer.commit]\n[[sources]]{sources}",
+        file.display()
     );
     std::fs::write(&commit, text).unwrap();
     success(&commit, &["writer", "sync", "--directory"]);
@@ -2320,7 +2363,7 @@ async fn an_idle_writer_service_with_a_directory_reads_no_identity_input() {
     );
     worker_sync(&worker, &["incremental", "--kind", "members"]);
     publish(&commit);
-    let identity = super::identity::artifact(&commit).await.1;
+    let identity = super::directory::artifact(&commit).await.1;
     let inputs = identity.inputs.unwrap_or_default();
     assert!(inputs.len() >= 2, "{inputs:?}");
     let (requests, ticks, published) = idle_committer(&commit, &root);
@@ -2353,8 +2396,8 @@ const NOT_DUE_REQUESTS: [(&str, usize); 4] = [
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_sync_with_nothing_due_reads_the_policy_once() {
-    use super::coordination::worker_command;
-    use super::incremental::{fixture, publish_initial};
+    use super::hosts::worker_command;
+    use super::incremental_source::{fixture, publish_initial};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     // The first run reads what is due since the fixture, its listing too.
@@ -2418,8 +2461,8 @@ const HELD_BACK_TICK_BUDGET: usize = 6;
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_request_budget() {
-    use super::coordination::worker_sync;
-    use super::incremental::{
+    use super::hosts::worker_sync;
+    use super::incremental_source::{
         doc, fixture, input, many_readers, publish, publish_initial, small_groups,
     };
     let (worker, commit, root) = fixture();
@@ -2463,7 +2506,7 @@ async fn an_idle_writer_service_reads_each_of_100_idle_namespaces_once_an_hour()
 }
 
 async fn sweep_stays_within_its_budget(idle: usize) {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     use object_store::ObjectStoreExt;
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
@@ -2472,8 +2515,8 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     std::fs::write(&config, &text).unwrap();
     embed(&root, &["blue shirt"]);
     let writer = Writer::start(&config, &root, address).await;
@@ -2482,16 +2525,19 @@ async fn sweep_stays_within_its_budget(idle: usize) {
         assert_eq!(writer.post(WRITE_KEY, name, &body).await.0, 200);
     }
     let log = root.join("service.stderr");
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    while std::fs::read_to_string(&log)
-        .unwrap()
-        .matches("event=maintained")
-        .count()
-        < 2
-    {
-        assert!(std::time::Instant::now() < deadline, "not maintained");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_until(
+        "the service maintains both namespaces",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        || {
+            let text = std::fs::read_to_string(&log).unwrap();
+            if text.matches("event=maintained").count() >= 2 {
+                Ok(())
+            } else {
+                Err(text)
+            }
+        },
+    );
     drop(writer);
     // The look at a namespace reads nothing else of it. `put`: a local object has a tag.
     let mut of = fyrr_core::config::load(&config).unwrap().config;
@@ -2506,7 +2552,7 @@ async fn sweep_stays_within_its_budget(idle: usize) {
         for n in 1..idle {
             let name = format!("shop-{n}");
             let to = from.as_ref().replace("/shop-0/", &format!("/{name}/"));
-            let text = text.replace("\"shop-0\"", &format!("\"{name}\""));
+            let text = text.replace_exactly("\"shop-0\"", &format!("\"{name}\""), 1);
             store.put(&to.into(), text.into()).await.unwrap();
         }
     }
@@ -2578,7 +2624,7 @@ async fn sweep_stays_within_its_budget(idle: usize) {
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_budget_of_one() {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -2586,8 +2632,8 @@ async fn an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_b
     configure(&config, &address, "open = true");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("coalescing_timer='10m'", "coalescing_timer='1s'");
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let mut writer = Writer::start(&service, &root, address).await;
@@ -2631,14 +2677,20 @@ async fn served_until(
     what: &str,
     done: impl Fn(&ContentManifest) -> bool,
 ) -> ContentManifest {
-    loop {
-        let (_, manifest) = super::coordination::publication(config).await;
-        if done(&manifest) {
-            return manifest;
-        }
-        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    wait_until_async(
+        what,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        Duration::from_millis(250),
+        async || {
+            let (_, manifest) = super::hosts::publication(config).await;
+            if done(&manifest) {
+                Ok(manifest)
+            } else {
+                Err(manifest.sequence)
+            }
+        },
+    )
+    .await
 }
 
 /// A service that only serves keeps its namespace bounded: it maintains a
@@ -2649,7 +2701,7 @@ async fn served_until(
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_writer_service_maintains_the_namespace_it_serves() {
-    use super::write_api::{WRITE_KEY, Writer, configure, embed};
+    use super::write_service::{WRITE_KEY, Writer, configure, embed};
     // One deadline for the whole case, its budget in CI.
     let deadline = std::time::Instant::now() + Duration::from_secs(600);
     let (config, root) = setup_on(Backend::Local);
@@ -2693,7 +2745,7 @@ async fn a_writer_service_maintains_the_namespace_it_serves() {
     .await;
     // A replaced document leaves a deletion in its fragment.
     write(0, revised).await;
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert!(
         manifest
             .files
@@ -2751,9 +2803,11 @@ async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -2840,10 +2894,14 @@ const FIRST_READS: [(&str, [usize; 2]); 6] = [
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
     let setup = setup_sized(Backend::Local, 8);
-    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let template = incremental::envelopes(&worker).await.swap_remove(0).1;
+    let template = incremental_source::envelopes(&worker)
+        .await
+        .swap_remove(0)
+        .1;
     let others = (0..128).map(|n| {
         let mut envelope = template.clone();
         envelope.source_id = "other".into();
@@ -2867,12 +2925,12 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
     let stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
-    let observed = corrections::proxied(&worker, &proxy);
+    let observed = boundary::proxied(&worker, &proxy);
     let mut found = Vec::new();
     // `error` is what refuses the read.
     let mut sync = |kinds: &[&str], error: Option<&str>| {
         let mark = seen.len();
-        let output = coordination::worker_command(&observed)
+        let output = hosts::worker_command(&observed)
             .args(["writer", "sync", "incremental"])
             .args(kinds.iter().flat_map(|kind| ["--kind", kind]))
             .output()
@@ -2892,8 +2950,8 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
     };
     let content = |epoch: u64| {
         let text = format!("fixture document {epoch}");
-        let content = json!([[incremental::doc("a", &format!("r{epoch}"), &text)]]);
-        incremental::input(&root, json!({"epoch":epoch,"content":content}));
+        let content = json!([[incremental_source::doc("a", &format!("r{epoch}"), &text)]]);
+        incremental_source::input(&root, json!({"epoch":epoch,"content":content}));
     };
     let permissions = |epoch: u64| {
         let readers = if epoch.is_multiple_of(2) {
@@ -2902,9 +2960,9 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
             "grp:odd"
         };
         let root_rights = json!({"id":"a","revision":format!("p{epoch}"),"readers":[readers]});
-        incremental::input(&root, json!({"epoch":epoch,"permissions":[[root_rights]]}));
+        incremental_source::input(&root, json!({"epoch":epoch,"permissions":[[root_rights]]}));
     };
-    let plain = |kind| coordination::worker_sync(&worker, &["incremental", "--kind", kind]);
+    let plain = |kind| hosts::worker_sync(&worker, &["incremental", "--kind", kind]);
     let cursor = |kind| {
         ns.clone()
             .join("cursors")
@@ -2940,7 +2998,7 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
         .put(&cursor("permissions"), kept.into())
         .await
         .unwrap();
-    incremental::publish(&commit);
+    incremental_source::publish(&commit);
     for epoch in [7, 8, 9] {
         content(epoch);
         plain("content");
@@ -2955,7 +3013,7 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
         .put(&cursor("permissions"), kept.into())
         .await
         .unwrap();
-    incremental::input(&root, json!({"epoch":10}));
+    incremental_source::input(&root, json!({"epoch":10}));
     sync(&["content", "permissions", "members"], None);
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
@@ -2964,8 +3022,8 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
         "[listings, reads] of {:?}",
         FIRST_READS.map(|(read, _)| read)
     );
-    incremental::publish(&commit);
-    let rows = incremental::rows(&worker).await;
+    incremental_source::publish(&commit);
+    let rows = incremental_source::rows(&worker).await;
     let revisions = fyrr_writer::apply::strings(&rows, "source_revision").unwrap();
     assert_eq!(revisions.value(0), "r10");
     std::fs::remove_dir_all(root).unwrap();
@@ -2977,18 +3035,19 @@ async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times() {
     let setup = setup_sized(Backend::Local, 8);
-    let (worker, commit, root) = incremental::fixture_host_at(8, true, "dense-fixture", setup);
-    incremental::publish_initial(&worker, &commit, &root);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    incremental_source::publish_initial(&worker, &commit, &root);
     let seen = Seen::default();
     let stop = Arc::new(AtomicBool::new(false));
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
-    incremental::input(
+    incremental_source::input(
         &root,
         json!({"epoch":2,"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]]}),
     );
-    coordination::worker_sync(
-        &corrections::proxied(&worker, &proxy),
+    hosts::worker_sync(
+        &boundary::proxied(&worker, &proxy),
         &["incremental", "--kind", "permissions"],
     );
     let mut writes = seen.all(0);
@@ -3050,7 +3109,7 @@ fn merged_vector(row: usize) -> Vec<f32> {
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_request_budget() {
-    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+    use super::write_service::{READ_KEY, WRITE_KEY, Writer, configure, secret};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
@@ -3058,9 +3117,10 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replace(
+        text.replace_exactly(
             "mirror_max_bytes = 16777216",
             "mirror_max_bytes = 268435456",
+            1,
         ),
     )
     .unwrap();
@@ -3087,7 +3147,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     }
     drop(writer);
     let segments = || async {
-        super::coordination::publication(&config)
+        super::hosts::publication(&config)
             .await
             .1
             .indexes
@@ -3098,7 +3158,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     assert_eq!(segments().await, MERGED_REQUESTS, "one segment per request");
     // With the key that the HTTP reader below is asked with: the identity it
     // publishes binds the keys it has.
-    let maintained = super::coordination::worker_command(&config)
+    let maintained = super::hosts::worker_command(&config)
         .args(["writer", "maintain"])
         .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
         .output()
@@ -3109,7 +3169,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     // A reader process that opens and answers one search runs no background
     // warming, so the files it reads are those of the query and its admission.
     root.embedding.insert_both("zzprobe", merged_vector(5));
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let uuids: Vec<_> = manifest
@@ -3143,7 +3203,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     // The requests of one cold search of `config` to each file of the vector index.
     let cold = |config: &Path, name: &str| -> Vec<usize> {
         let log = root.join(format!("{name}.jsonl"));
-        let search = super::coordination::worker_command(config)
+        let search = super::hosts::worker_command(config)
             .args(["reader", "search", "zzprobe", "--limit", "10"])
             .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
             .output()
@@ -3192,11 +3252,16 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &small,
-        text.replace("mirror_max_bytes = 268435456", "mirror_max_bytes = 1000000")
-            .replace(
-                &root.join("mirror").display().to_string(),
-                &root.join("mirror-small").display().to_string(),
-            ),
+        text.replace_exactly(
+            "mirror_max_bytes = 268435456",
+            "mirror_max_bytes = 1000000",
+            1,
+        )
+        .replace_exactly(
+            &root.join("mirror").display().to_string(),
+            &root.join("mirror-small").display().to_string(),
+            1,
+        ),
     )
     .unwrap();
     let requests = cold(&small, "cold-query-small");
@@ -3219,20 +3284,22 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
     ] {
         let seen = Seen::default();
         let text = text
-            .replace("# fyrr-test-head-check = every", "")
-            .replace(
+            .replace_exactly("# fyrr-test-head-check = every", "", 1)
+            .replace_exactly(
                 "mirror_max_bytes = 268435456",
                 &format!("mirror_max_bytes = {mirror}"),
+                1,
             )
-            .replace(
+            .replace_exactly(
                 &root.join("mirror").display().to_string(),
                 &root
                     .join(format!("mirror-http-{}", phase.replace(' ', "-")))
                     .display()
                     .to_string(),
+                1,
             );
         let (observed, stop, _observer) = behind(root.join("http.toml"), &text, seen.hook());
-        let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+        let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
         let of_vector = || {
             seen.since(0)
                 .1
@@ -3241,7 +3308,7 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
                 .count()
         };
         let ask = async |name: &str, arguments: Value| {
-            super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await)
+            super::mcp::body(reader.call(&secret(READ_KEY), 1, name, arguments).await)
         };
         if phase != "at once" {
             let fetch = json!({"source_id": "_api", "root_id": "r5"});
@@ -3298,22 +3365,22 @@ struct Counted {
     vector: Vec<String>,
     seen: Seen,
     stop: Arc<AtomicBool>,
-    _observer: super::corrections::ProxyGuard,
+    _observer: super::boundary::ProxyGuard,
 }
 
 async fn counted() -> Counted {
-    use super::write_api::{WRITE_KEY, Writer, configure};
+    use super::write_service::{WRITE_KEY, Writer, configure};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
     configure(&config, &address, "");
     let text = std::fs::read_to_string(&config)
         .unwrap()
-        .replace("# fyrr-test-head-check = every", "")
-        .replace("mirror_max_bytes = 16777216", "mirror_max_bytes = 0")
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1)
         // Text alone has no dense lane.
-        .replace("reader_live = true", "reader_live = false")
+        .replace_exactly("reader_live = true", "reader_live = false", 1)
         // The longest interval of a reader: no check of its own during the test.
-        .replace("[reader]", "[reader]\nversion_check_interval = '30s'");
+        .replace_exactly("[reader]", "[reader]\nversion_check_interval = '30s'", 1);
     std::fs::write(&config, &text).unwrap();
     let writer = Writer::start(&config, &root, address).await;
     let upserts: Vec<Value> = (0..COUNTED_ROWS)
@@ -3337,7 +3404,7 @@ async fn counted() -> Counted {
         (200, json!({"upserted": COUNTED_ROWS, "deleted": 0}))
     );
     drop(writer);
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     let vector: Vec<String> = manifest
         .indexes
         .iter()
@@ -3360,8 +3427,8 @@ async fn counted() -> Counted {
 
 impl Counted {
     /// A reader process that has answered nothing yet.
-    async fn reader(&self) -> super::http_mcp::Reader {
-        let reader = super::http_mcp::Reader::start_http(&self.config, &self.root).await;
+    async fn reader(&self) -> super::http_reader::Reader {
+        let reader = super::http_reader::Reader::start_http(&self.config, &self.root).await;
         self.seen.settle();
         reader
     }
@@ -3380,7 +3447,7 @@ impl Counted {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn a_count_and_a_listing_read_no_vector_index() {
-    use super::write_api::{READ_KEY, secret};
+    use super::write_service::{READ_KEY, secret};
     let counted = counted().await;
     let mut reader = counted.reader().await;
     let count = json!([{"op": "count"}]);
@@ -3423,7 +3490,7 @@ async fn a_count_and_a_listing_read_no_vector_index() {
     ];
     for ((phase, budget), (name, arguments, expected)) in COUNT_BUDGETS.into_iter().zip(counts) {
         let mark = counted.seen.len();
-        let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
+        let answer = super::mcp::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
         if name == "aggregate" {
             assert_eq!(answer["groups"][0]["values"], json!([expected]), "{phase}");
         } else if name == "search" {
@@ -3462,7 +3529,7 @@ const ROOT_REQUESTS: usize = 6;
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn only_a_dense_search_walks_the_vector_index() {
-    use super::write_api::{READ_KEY, secret};
+    use super::write_service::{READ_KEY, secret};
     let counted = counted().await;
     let near = merged_vector(4);
     let named = json!({"vector": near[..8], "vector_attribute": "image"});
@@ -3480,7 +3547,7 @@ async fn only_a_dense_search_walks_the_vector_index() {
             "fetch" => ("fetch", "documents"),
             _ => ("search", "hits"),
         };
-        let answer = super::tools::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
+        let answer = super::mcp::body(reader.call(&secret(READ_KEY), 1, name, arguments).await);
         assert_eq!(answer[rows][0]["root_id"], "r4", "{phase}: {answer}");
         let (_, others) = counted.seen.since(mark);
         let of_vector = counted.of_vector(&others);
@@ -3503,15 +3570,17 @@ async fn only_a_dense_search_walks_the_vector_index() {
 /// of one row to every namespace the round names, `conditional` or not, and what
 /// follows the answers. A round of none is an idle window.
 async fn requests_per_round(rounds: &[&[&str]], conditional: bool) -> Vec<Vec<String>> {
-    use super::write_api::{ADMIN_KEY, Writer, configure, embed};
+    use super::write_service::{ADMIN_KEY, Writer, configure, embed};
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
     let address = free_address();
     configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     let seen = Seen::default();
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, seen.hook());
     let writer = Writer::start(&service, &root, address).await;
@@ -3684,7 +3753,7 @@ async fn api_write_stays_within_its_budget(conditional: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() {
-    use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, secret};
+    use super::write_service::{READ_KEY, WRITE_KEY, Writer, configure, secret};
     const UNKNOWN: usize = 999;
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
@@ -3794,9 +3863,11 @@ async fn status_and_receipts_read_the_chain_no_more_than_main() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -3860,9 +3931,11 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .replace("# fyrr-test-head-check = every", "");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
     std::fs::write(&config, &text).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     root.embedding.insert_both("ledger", vector);
@@ -3878,8 +3951,8 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
         success(&config, &["writer", "commit"]);
     }
     // A copy has the rows of its source and none of its envelopes.
-    let copy = super::namespace_copy::elsewhere(&config, "copy", None);
-    super::namespace_copy::copied(&config, &copy);
+    let copy = super::namespaces::elsewhere(&config, "copy", None);
+    super::namespaces::copied(&config, &copy);
     for _ in 0..2 {
         success(&copy, &["writer", "maintain"]);
     }
@@ -3893,7 +3966,7 @@ async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
     let read = |config: &Path| {
         let mark = seen.len();
         let status = success(
-            &super::corrections::proxied(config, &observed),
+            &super::boundary::proxied(config, &observed),
             &["writer", "status"],
         );
         assert_eq!(status["envelopes"], 0);
@@ -3966,24 +4039,22 @@ async fn a_reader_stopped_past_its_check_answers_from_the_new_publication() {
         &checked_every(&config, "6s"),
         hook,
     );
-    let mut client = super::tools::Mcp::open(&observed);
+    let mut client = super::mcp::Mcp::open(&observed);
     let first = served(&mut client).unwrap().0;
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     seen.settle();
     let mark = seen.len();
-    let until = Instant::now() + Duration::from_secs(8);
-    while seen.since(mark).0 == 0 {
-        assert!(Instant::now() < until, "no periodic check");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        "a periodic check reads the head",
+        Duration::from_secs(8),
+        Duration::from_millis(5),
+        || (seen.since(mark).0 > 0).then_some(()).ok_or("no head read"),
+    );
     let checked = Instant::now();
     std::thread::sleep(Duration::from_millis(200));
     client.signal("STOP");
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config)
-        .await
-        .1
-        .publication_id;
+    let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(first, second);
     delay.store(true, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(6300).saturating_sub(checked.elapsed()));
@@ -4011,12 +4082,12 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
     let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
     let held = Arc::new(AtomicBool::new(false));
     let toggle = held.clone();
-    let (gate, hook) = super::corrections::RequestGate::new(move |request, _, after| {
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
         !after && request.contains("/head.json ") && toggle.load(Ordering::SeqCst)
     });
-    let text = text.replace("[reader]", "[reader]\nconcurrency=1");
+    let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=1", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |level: &str| {
         reader
             .client
@@ -4075,23 +4146,21 @@ async fn a_reader_stopped_a_second_past_its_check_answers_from_the_new_publicati
         &checked_every(&config, "6s"),
         hook,
     );
-    let mut client = super::tools::Mcp::open(&observed);
+    let mut client = super::mcp::Mcp::open(&observed);
     let first = served(&mut client).unwrap().0;
     sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
     seen.settle();
     let mark = seen.len();
-    let until = Instant::now() + Duration::from_secs(8);
-    while seen.since(mark).0 == 0 {
-        assert!(Instant::now() < until, "no periodic check");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_until(
+        "a periodic check reads the head",
+        Duration::from_secs(8),
+        Duration::from_millis(5),
+        || (seen.since(mark).0 > 0).then_some(()).ok_or("no head read"),
+    );
     let checked = Instant::now();
     // The reader runs and is idle: it reads the head again only at its next check.
     success(&config, &["writer", "commit"]);
-    let second = super::coordination::publication(&config)
-        .await
-        .1
-        .publication_id;
+    let second = super::hosts::publication(&config).await.1.publication_id;
     assert_ne!(first, second);
     let committed = checked.elapsed();
     assert!(
@@ -4173,9 +4242,9 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     let (_config, root, text, namespace, key) = keyed("readers=['usr:budget']");
     let armed = Arc::new(AtomicBool::new(false));
     let (hook, entered, release) = held_head_reads(armed.clone(), 2);
-    let text = text.replace("[reader]", "[reader]\nconcurrency=2");
+    let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=2", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
-    let mut reader = super::http_mcp::Reader::start_http(&observed, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
     let ask = |level: &str| {
         reader
             .client
@@ -4187,23 +4256,24 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     assert_eq!(ask("cached").await.unwrap().status(), 200);
     // Warming reads the head in the background: the reads counted are the
     // requests' ones, once the reader is warm.
-    let warm = std::time::Instant::now();
-    loop {
-        let ready: Value = reader
-            .client
-            .get(format!("{}/readyz", reader.base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if ready["warm_ready"] == true {
-            break;
-        }
-        assert!(warm.elapsed() < Duration::from_secs(120), "never warm");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_until_async(
+        "the reader is warm",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            let ready: Value = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (ready["warm_ready"] == true).then_some(()).ok_or(ready)
+        },
+    )
+    .await;
     armed.store(true, Ordering::SeqCst);
     let mut calls = vec![tokio::spawn(ask(kinds[0]))];
     entered.recv_timeout(Duration::from_secs(60)).unwrap();
@@ -4283,7 +4353,7 @@ fn maintain_requests(publications: usize) -> [Maintained; 2] {
     let seen = Seen::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
-    let proxied = super::corrections::proxied(&config, &observed);
+    let proxied = super::boundary::proxied(&config, &observed);
     let run = || {
         let mark = seen.len();
         success(&proxied, &["writer", "maintain"]);
@@ -4367,7 +4437,7 @@ async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
     let seen = Seen::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
-    let proxied = super::corrections::proxied(&config, &observed);
+    let proxied = super::boundary::proxied(&config, &observed);
     let envelopes = |args: &[&str]| {
         let mark = seen.len();
         success(&proxied, args);

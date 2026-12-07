@@ -30,6 +30,9 @@ pub struct MirrorStore {
     sweep_runs: Arc<AtomicU64>,
     #[cfg(test)]
     room_probes: Arc<RoomProbes>,
+    /// Holds the next write of a download until released, for tests.
+    #[cfg(test)]
+    write_hold: Arc<WriteHold>,
     /// Makes reading a checksum proof fail, for tests.
     #[cfg(test)]
     checksum_read_fails: Arc<AtomicBool>,
@@ -66,6 +69,30 @@ pub struct MirrorStore {
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
     requests: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Holds the next write of a download, or with `publication` its next
+/// publication once the checksum is written, on the thread that does it,
+/// until the test releases it.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct WriteHold {
+    entered: AtomicBool,
+    publication: AtomicBool,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+#[cfg(test)]
+impl WriteHold {
+    fn wait(&self, publication: bool) {
+        if self.publication.load(Ordering::SeqCst) != publication {
+            return;
+        }
+        let release = crate::sync::lock(&self.release).take();
+        if let Some(release) = release {
+            self.entered.store(true, Ordering::SeqCst);
+            let _ = release.recv();
+        }
+    }
 }
 
 /// Counts the directory work of `make_room`, for tests.
@@ -478,6 +505,10 @@ impl MirrorStore {
                         Self::remove_idle_download(&entry.path())
                             .map_err(|_| StorageUnavailable)?;
                     }
+                    if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum") {
+                        Self::remove_orphan_checksum(&entry.path())
+                            .map_err(|_| StorageUnavailable)?;
+                    }
                 }
             }
             Err(std::fs::TryLockError::WouldBlock) => {} // A live download owns its partial.
@@ -494,6 +525,8 @@ impl MirrorStore {
             sweep_runs: Arc::default(),
             #[cfg(test)]
             room_probes: Arc::default(),
+            #[cfg(test)]
+            write_hold: Arc::default(),
             #[cfg(test)]
             checksum_read_fails: Arc::default(),
             #[cfg(test)]
@@ -748,6 +781,9 @@ impl MirrorStore {
             if Self::cache_name(&name, ".download") {
                 Self::remove_idle_download(&entry.path())?;
             }
+            if Self::cache_name(&name, ".checksum") {
+                Self::remove_orphan_checksum(&entry.path())?;
+            }
             if Self::cache_name(&name, ".blob") && !allowed.contains(&name) {
                 expired.insert(entry.path());
             }
@@ -792,6 +828,18 @@ impl MirrorStore {
             Ok(()) => Self::remove_partial(path),
             Err(std::fs::TryLockError::WouldBlock) => Ok(()),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+    /// Removes a checksum whose blob is not there: one written by a process
+    /// that died before it renamed the blob. Both happen under the global
+    /// locks, which the caller holds, so no live download leaves one.
+    fn remove_orphan_checksum(checksum: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(checksum.with_extension("blob")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Self::remove_partial(checksum)
+            }
+            Err(error) => Err(error),
+            Ok(_) => Ok(()),
         }
     }
     fn remove_partial(file: &std::path::Path) -> std::io::Result<()> {

@@ -1763,3 +1763,6 @@ pub fn secure_url(value: &str) -> Option<url::Url> {
         && (url.scheme() == "https" || (url.scheme() == "http" && loopback)))
         .then_some(url)
 }
+
+#[cfg(test)]
+mod tests;

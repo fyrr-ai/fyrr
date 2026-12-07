@@ -9,6 +9,22 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
+  `422`) is reported with the new code `embedding_provider_refused`, which is not
+  retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`
+  over HTTP (it was `503 storage_unavailable`) and a tool error with `retryable: false` in
+  MCP (it was `storage_unavailable`); a search without `exact` still answers from the
+  lexical lane with `degraded: ["dense"]`. A write API request whose texts it refuses
+  answers `424` (it was `503 unavailable`), and `writer sync` reports the code (it was
+  `embedding_provider_unavailable`). The same request fails again until the
+  `[embedding]` endpoint, model or key is fixed. `429` and `5xx` are retried as before
+  ([#922](https://github.com/fyrr-ai/fyrr/issues/922)).
+- The write API and the writer's administration and SCIM routes read the
+  `Authorization` header as the reader does: the scheme `Bearer` in any case
+  (`bearer <key>` was `401 unauthorized`), and a request with two
+  `Authorization` headers is `401 unauthorized` (the first one was used)
+  ([#776](https://github.com/fyrr-ai/fyrr/issues/776)).
+
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
   moves out, is refused. Lance cannot plan such a time.
   - **Reader:** `400 invalid_argument`, before it reads anything. It answered
@@ -1131,6 +1147,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- A content batch whose Arrow schema names a field twice, at the top or inside
+  `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
+  read the first column of that name and ignored the other, which another reader of the
+  same batch could take instead.
 - `fyrr writer source purge` deletes every envelope of the source that does not parse,
   also an older one behind another unreadable envelope of the same chain, which the
   chain no longer names: it finds them by the source their ID states. Before, such an

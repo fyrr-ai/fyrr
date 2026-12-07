@@ -413,4 +413,113 @@ pub(crate) mod tests {
         ));
         assert_eq!(read(DIRECTORY_READ_MAX).await.unwrap(), envelope);
     }
+
+    /// Stores `value` as the credential that the variable `env` names in
+    /// `config`, as `fyrr writer credentials put` does, so that no test depends
+    /// on the process environment.
+    pub(crate) async fn store_credential(config: &mut Config, env: &str, value: &str) {
+        let name = env.to_lowercase();
+        config.writer.credentials.insert(env.into(), name.clone());
+        let (store, root) = fyrr_reader::storage::namespace_store(config).unwrap();
+        let path = credential_path(&root, &name);
+        let sealed = seal(config, &path, value.as_bytes(), SEAL_MAX).unwrap();
+        store
+            .put(&path, write_contract(&sealed).into())
+            .await
+            .unwrap();
+    }
+
+    /// A namespace on local storage whose encryption key is the variable `name`,
+    /// set for this thread to `value`, or left unset.
+    fn sealing(name: &str, value: Option<&str>) -> Config {
+        THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.remove(name);
+            if let Some(value) = value {
+                keys.insert(name.into(), value.into());
+            }
+        });
+        let (mut config, _) = crate::lease::tests::local_config("secret-codes");
+        config.identity.encryption_key = Some(SecretRef { env: name.into() });
+        config
+    }
+
+    /// Each way the key can be wrong has its own code, and a secret is refused
+    /// before it is sealed when it is over its bound.
+    #[test]
+    fn a_secret_is_refused_by_its_key_and_by_its_size_with_a_code_each() {
+        let path = Path::from("secrets/probe.json");
+        let (mut unconfigured, _) = crate::lease::tests::local_config("secret-codes");
+        unconfigured.identity.encryption_key = None;
+        for (config, code) in [
+            (unconfigured, WriterError::EncryptionKeyMissing),
+            (
+                sealing("FYRR_CODES_UNSET", None),
+                WriterError::EncryptionKeyMissing,
+            ),
+            (
+                sealing("FYRR_CODES_NOT_HEX", Some("not hex")),
+                WriterError::EncryptionKeyInvalid,
+            ),
+            (
+                sealing("FYRR_CODES_SHORT", Some(&"ab".repeat(16))),
+                WriterError::EncryptionKeyInvalid,
+            ),
+        ] {
+            assert_eq!(seal(&config, &path, b"x", SEAL_MAX).unwrap_err(), code);
+        }
+        let keyed = sealing("FYRR_CODES_KEY", Some(&"ab".repeat(32)));
+        assert_eq!(
+            seal(&keyed, &path, &[0; 9], 8).unwrap_err(),
+            WriterError::SecretInputTooLarge
+        );
+        seal(&keyed, &path, &[0; 8], 8).unwrap();
+    }
+
+    /// What was sealed under one key is not opened under another: the key was
+    /// rotated, and the envelope names that rather than a corrupt input.
+    #[test]
+    fn a_secret_sealed_under_another_key_is_refused_as_rotated() {
+        let path = Path::from("secrets/probe.json");
+        let first = sealing("FYRR_CODES_FIRST", Some(&"ab".repeat(32)));
+        let second = sealing("FYRR_CODES_SECOND", Some(&"cd".repeat(32)));
+        let envelope = seal(&first, &path, b"secret", SEAL_MAX).unwrap();
+        assert_eq!(open(&first, &path, &envelope).unwrap(), b"secret");
+        assert_eq!(
+            open(&second, &path, &envelope).unwrap_err(),
+            WriterError::EncryptionKeyRotated
+        );
+    }
+
+    /// A credential is named by its reference and its source, and what the
+    /// store holds under it is text.
+    #[tokio::test]
+    async fn a_credential_without_a_reference_or_that_is_not_text_is_refused() {
+        let config = sealing("FYRR_CODES_CREDENTIALS", Some(&"ab".repeat(32)));
+        for (name, from) in [("", "FYRR_X"), ("name", ""), (&"n".repeat(257), "FYRR_X")] {
+            assert_eq!(
+                credential_put(&config, name, from).await.unwrap_err(),
+                WriterError::CredentialReferenceInvalid,
+                "{name:?} {from:?}"
+            );
+        }
+        let mut config = config;
+        config
+            .writer
+            .credentials
+            .insert("FYRR_STORED".into(), "stored".into());
+        let (store, root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let path = credential_path(&root, "stored");
+        let sealed = seal(&config, &path, &[0xff, 0xfe], SEAL_MAX).unwrap();
+        store
+            .put(&path, write_contract(&sealed).into())
+            .await
+            .unwrap();
+        let stored = SecretRef {
+            env: "FYRR_STORED".into(),
+        };
+        assert_eq!(
+            resolve(&config, &stored).await.unwrap_err(),
+            WriterError::CredentialInvalid
+        );
+    }
 }

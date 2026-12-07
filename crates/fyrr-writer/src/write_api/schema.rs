@@ -319,4 +319,85 @@ mod tests {
         assert_eq!(resolve(json!({})).await, Err((400, "settings_invalid")));
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    fn generated_json(rng: &mut fyrr_core::testgen::Rng, depth: u32) -> Value {
+        match rng.below(if depth < 3 { 7 } else { 5 }) {
+            0 => Value::Null,
+            1 => json!(rng.chance(0.5)),
+            2 => json!(*rng.pick(&[0, 1, -1, i64::MAX])),
+            3 => json!(rng.text(3)),
+            4 => json!(1.5),
+            5 => Value::Array(
+                (0..rng.below(3))
+                    .map(|_| generated_json(rng, depth + 1))
+                    .collect(),
+            ),
+            _ => Value::Object(
+                (0..rng.below(4))
+                    .map(|_| {
+                        let key = rng.pick(&["a", "b", "c", "embedding"]).to_string();
+                        (key, generated_json(rng, depth + 1))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether every member that `patch` sets reads in `merged` as the patch
+    /// sets it: an object member by member, anything else as a whole.
+    fn sets(merged: &Value, patch: &Value) -> bool {
+        match (merged, patch) {
+            (Value::Object(merged), Value::Object(patch)) => patch
+                .iter()
+                .all(|(key, value)| merged.get(key).is_some_and(|m| sets(m, value))),
+            (_, Value::Object(_)) => false,
+            _ => merged == patch,
+        }
+    }
+
+    /// Whether `merged` holds every member of `base` that `patch` does not set,
+    /// at every depth, and no member that neither has.
+    fn keeps(merged: &Value, base: &Value, patch: &Value) -> bool {
+        let (Value::Object(merged), Value::Object(base), Value::Object(patch)) =
+            (merged, base, patch)
+        else {
+            return true;
+        };
+        merged
+            .keys()
+            .all(|key| base.contains_key(key) || patch.contains_key(key))
+            && base.iter().all(|(key, value)| match patch.get(key) {
+                None => merged.get(key) == Some(value),
+                Some(set) => merged.get(key).is_some_and(|m| keeps(m, value, set)),
+            })
+    }
+
+    /// Generated settings laid over generated settings: every member the
+    /// request sets reads as it sets it, every other member of the base is
+    /// kept, laying the same request over again changes nothing, and an empty
+    /// request or the base itself changes nothing.
+    #[test]
+    fn a_request_laid_over_settings_sets_its_members_and_keeps_the_rest() {
+        let mut rng = fyrr_core::testgen::Rng::new(10);
+        for case in 0..20_000 {
+            let base = generated_json(&mut rng, 0);
+            let patch = generated_json(&mut rng, 0);
+            let mut merged = base.clone();
+            merge(&mut merged, &patch);
+            let context = format!("case {case}: {patch} over {base} is {merged}");
+            assert!(sets(&merged, &patch), "{context}");
+            assert!(keeps(&merged, &base, &patch), "{context}");
+            let mut again = merged.clone();
+            merge(&mut again, &patch);
+            assert_eq!(again, merged, "{context}");
+            let mut itself = base.clone();
+            merge(&mut itself, &base);
+            assert_eq!(itself, base, "{context}");
+            if base.is_object() {
+                let mut empty = base.clone();
+                merge(&mut empty, &json!({}));
+                assert_eq!(empty, base, "{context}");
+            }
+        }
+    }
 }

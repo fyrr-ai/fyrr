@@ -724,7 +724,9 @@ pub(super) async fn content_state(
     } else {
         &["root_id", "record_id", "readers", "metadata_json"]
     };
-    for page in roots.chunks(256) {
+    // A page bounds only its filter here: what each scan reads is kept for all
+    // of `roots`, so a root counts as one row.
+    for page in crate::apply::pages(roots, |_| 1) {
         let mut scan = dataset.scan();
         scan.project(columns)
             .map_err(|_| WriterError::ChangedRowsInvalid)?
@@ -1194,5 +1196,60 @@ mod tests {
             held - 1
         );
         std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    /// A filter that matches more documents than one write may change changes
+    /// none: the write is refused by its own code, and one that matches exactly
+    /// as many is not.
+    #[tokio::test]
+    async fn a_filter_matching_more_documents_than_a_write_may_change_is_refused() {
+        use fyrr_core::limits::write::MAX_FILTER_WRITE_DOCUMENTS as BOUND;
+        let (mut config, storage) = crate::lease::tests::local_config("filter-bound");
+        config
+            .namespace
+            .settings
+            .attributes
+            .insert("version".into(), fyrr_core::attributes::AttributeType::Int);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("version", DataType::Int64, true),
+        ]));
+        let rows = BOUND + 1;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    fyrr_core::connector::API_SOURCE_ID;
+                    rows
+                ])),
+                Arc::new(StringArray::from_iter_values(
+                    (0..rows).map(|r| format!("r{r}")),
+                )),
+                Arc::new(arrow_array::Int64Array::from_iter_values(0..rows as i64)),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            storage.join("rows.lance").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let below = |bound: usize| {
+            serde_json::from_value(
+                serde_json::json!({"field": "version", "op": "lt", "value": bound}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            matching(&config, &dataset, &below(rows)).await.unwrap(),
+            Err(WriterError::FilterMatchesTooMany)
+        );
+        let allowed = matching(&config, &dataset, &below(BOUND)).await.unwrap();
+        assert_eq!(allowed.unwrap().len(), BOUND);
+        std::fs::remove_dir_all(storage).ok();
     }
 }

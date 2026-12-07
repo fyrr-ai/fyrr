@@ -6,8 +6,8 @@ use super::members::{
     sync, truncate,
 };
 use super::*;
-use crate::dense_path::corrections::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
-use crate::dense_path::identity::{publish_held, snapshot as directory, user};
+use crate::dense_path::boundary::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
+use crate::dense_path::directory::{publish_held, snapshot as directory, user};
 use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
 use fyrr_writer::WriterError;
 use std::sync::{
@@ -135,7 +135,7 @@ fn maintain_at(
     hook: BoundaryHook,
 ) -> (
     std::thread::JoinHandle<std::process::Output>,
-    crate::dense_path::corrections::ProxyGuard,
+    crate::dense_path::boundary::ProxyGuard,
 ) {
     let (endpoint, proxy) = proxy_at_boundary(
         std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
@@ -379,9 +379,8 @@ async fn incremental_maintain_keeps_the_identity_inputs_of_a_head_in_the_grace_o
             false
         }),
     );
-    let held =
-        crate::dense_path::maintenance::reader_config(&fixture.worker, &fixture.root, "held");
-    let mut reader = crate::dense_path::tools::Mcp::open(&proxied(&held, &endpoint));
+    let held = crate::dense_path::hosts::reader_config(&fixture.worker, &fixture.root, "held");
+    let mut reader = crate::dense_path::mcp::Mcp::open(&proxied(&held, &endpoint));
     let mut fetch = || {
         let answer = reader.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
         let documents = answer["structuredContent"]["documents"].as_array();

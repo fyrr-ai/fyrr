@@ -1,0 +1,551 @@
+//! What a permission read publishes of the rights of a document: revokes,
+//! removals, reads that change nothing, section readers and readers stated in
+//! content.
+use super::*;
+
+/// A permission read that takes the last reader off a row refuses the running
+/// session pinned to the publication before it (`row_acl_sequence`), although
+/// the identity did not change, until its next version check, up to 30 s later.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_row_revoke_refuses_the_session_pinned_before_it_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let mut client = super::mcp::Mcp::open(&worker);
+    let fetch = json!({"source_id":"incremental","root_id":"a"});
+    let before = client.call("fetch", fetch.clone());
+    assert_eq!(
+        before["structuredContent"]["documents"][0]["root_id"], "a",
+        "{before}"
+    );
+    let (head, _) = publication(&commit).await;
+
+    input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p2","readers":[]},{"id":"b","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    let answer = client.call("fetch", fetch);
+    let (after, manifest) = publication(&commit).await;
+    assert_eq!(after.identity, head.identity);
+    let content = &answer["structuredContent"];
+    // A check that came due meanwhile has switched the session.
+    let switched = content["metadata"]["publication_id"] == manifest.publication_id;
+    assert!(
+        content["code"] == "authorization_unavailable" || switched,
+        "{answer}"
+    );
+}
+
+/// A member read that repeats the published snapshot writes no envelope and
+/// publishes nothing.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_idle_member_reread_publishes_nothing_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let before = publication(&commit).await;
+    let staged = envelopes(&worker).await.len();
+    let mut repeated: Value =
+        serde_json::from_slice(&std::fs::read(root.join("input.json")).unwrap()).unwrap();
+    repeated["epoch"] = json!(2);
+    input(&root, repeated);
+    worker_sync(&worker, &["incremental", "--kind", "members"]);
+    assert_eq!(envelopes(&worker).await.len(), staged, "no envelope");
+    publish(&commit);
+    let after = publication(&commit).await;
+    assert_eq!(after.0.content, before.0.content);
+    assert_eq!(after.0.identity, before.0.identity);
+    assert_eq!(after.1.publication_id, before.1.publication_id);
+}
+
+/// A permission read that repeats the published rights, its documents and its
+/// container grants, writes no envelope and publishes nothing; its cursor still
+/// moves. A read that repeats only some of them writes the others.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_idle_permission_reread_publishes_nothing_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let read = |epoch: u64, readers: Value| {
+        json!({"epoch":epoch,
+            "permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]},{"id":"b","revision":"p1","readers":["grp:group"]}]],
+            "container_grants":[[{"container_id":"folder","container_kind":"folder","permission_revision":"c1","readers":readers}]]})
+    };
+    // The documents repeat what is published, the grant is new.
+    let staged = envelopes(&worker).await.len();
+    input(&root, read(2, json!(["grp:group", "grp:child"])));
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    let written: Vec<_> = envelopes(&worker)
+        .await
+        .into_iter()
+        .filter(|(_, e)| e.kind == SyncKind::Permissions)
+        .filter_map(|(_, e)| match e.payload {
+            fyrr_core::envelope::EnvelopePayload::Permissions(p) => Some(p),
+            _ => None,
+        })
+        .filter(|p| !p.complete_read)
+        .collect();
+    assert_eq!(
+        envelopes(&worker).await.len(),
+        staged + 2,
+        "a part and its end"
+    );
+    assert!(
+        written
+            .iter()
+            .any(|p| p.documents.is_empty() && p.container_grants.len() == 1),
+        "only the grant is written"
+    );
+    publish(&commit);
+    let before = publication(&commit).await;
+    let staged = envelopes(&worker).await.len();
+    let cursor = cursor_of(&worker, SyncKind::Permissions).await;
+    // The same read again, its grant readers in another order, changes nothing.
+    input(
+        &root,
+        read(3, json!(["grp:child", "grp:group", "grp:child"])),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    assert_eq!(envelopes(&worker).await.len(), staged, "no envelope");
+    let moved = cursor_of(&worker, SyncKind::Permissions).await;
+    assert_ne!(moved.cursor, cursor.cursor, "the cursor moves");
+    assert_eq!(moved.last, cursor.last);
+    publish(&commit);
+    let after = publication(&commit).await;
+    assert_eq!(after.0.content, before.0.content);
+    assert_eq!(after.0.identity, before.0.identity);
+    assert_eq!(after.1.publication_id, before.1.publication_id);
+}
+
+/// A grant and its removal inside one read: the removal names the published
+/// revision again, and still publishes, since it follows the grant.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_grant_removed_inside_one_read_publishes_the_removal_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p0","readers":[]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    assert!(row_readers(&rows(&worker).await, "a").is_empty());
+    input(
+        &root,
+        json!({"epoch":3,"permissions":[
+            [{"id":"a","revision":"p1","readers":["grp:group"]}],
+            [{"id":"a","revision":"p0","readers":[]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    assert!(
+        row_readers(&rows(&worker).await, "a").is_empty(),
+        "the removal is published"
+    );
+}
+
+/// A removal after the envelopes of the reads before it were cleaned up: the
+/// rights it is compared with are the published rows, not the log.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_removal_after_cleanup_publishes_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let granted = row_readers(&rows(&worker).await, "a");
+    let read = |epoch: u64, revision: &str, readers: Value| {
+        input(
+            &root,
+            json!({"epoch":epoch,"permissions":[[{"id":"a","revision":revision,"readers":readers}]]}),
+        );
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+        publish(&commit);
+    };
+    read(2, "p2", json!([]));
+    assert!(row_readers(&rows(&worker).await, "a").is_empty());
+    read(3, "p3", json!(["grp:group"]));
+    assert_eq!(row_readers(&rows(&worker).await, "a"), granted);
+    fyrr_core::clock::advance(std::time::Duration::from_secs(4 * 86_400)).unwrap();
+    command(&commit, &["writer", "maintain"]);
+    read(4, "p2", json!([]));
+    assert!(
+        row_readers(&rows(&worker).await, "a").is_empty(),
+        "the removal is published"
+    );
+}
+
+/// Content that narrows the readers of a document leaves it without a
+/// permission revision: a permission read that sends the same revision again
+/// restores its rights.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_same_revision_restores_rights_narrowed_by_content_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let granted = row_readers(&rows(&worker).await, "a");
+    assert!(!granted.is_empty());
+    // Readers that share none of the published ones narrow them to nobody.
+    let mut narrowing = doc("a", "r2", "fixture document 0");
+    narrowing["readers"] = json!(["grp:child"]);
+    input(&root, json!({"epoch":2,"content":[[narrowing]]}));
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert!(row_readers(&rows(&worker).await, "a").is_empty());
+    input(
+        &root,
+        json!({"epoch":3,"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    publish(&commit);
+    assert_eq!(
+        row_readers(&rows(&worker).await, "a"),
+        granted,
+        "the rights are restored"
+    );
+}
+
+/// The readers of the plain and of the restricted section of the two-section
+/// documents below.
+fn section_readers(batch: &arrow_array::RecordBatch, id: &str) -> [BTreeSet<String>; 2] {
+    let texts = batch
+        .column_by_name("searchable_text")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let acl = batch
+        .column_by_name("readers")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::ListArray>()
+        .unwrap();
+    ["fixture document 5", "fixture document 6"].map(|text| {
+        let row = (0..batch.num_rows())
+            .find(|row| roots(batch)[*row] == id && texts.value(*row) == text)
+            .unwrap();
+        let readers = acl.value(row);
+        let readers = readers.as_any().downcast_ref::<StringArray>().unwrap();
+        readers
+            .iter()
+            .map(|v| v.unwrap().to_owned())
+            .collect::<BTreeSet<_>>()
+    })
+}
+
+/// A section with its own readers stays restricted to them within the
+/// document's readers, whichever of content and permissions arrives first.
+#[tokio::test]
+#[ignore = "real CLI and RustFS; scripts/ci"]
+async fn incremental_section_readers_survive_a_later_permission_state_on_storage() {
+    let (worker, commit, root) = fixture_host(768, false);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let token = |reader: &str| {
+        fyrr_writer::apply::reader_token(&loaded.config, "incremental", reader).unwrap()
+    };
+    let (group, other) = (token("grp:group"), token("grp:other"));
+    let set = |tokens: &[&String]| tokens.iter().map(|t| (*t).clone()).collect::<BTreeSet<_>>();
+    let content = |id: &str, revision: &str, prior: Option<&str>| {
+        let mut change = json!({"id":id,"revision":revision,"readers":[],
+            "texts":["fixture document 5","fixture document 6"],
+            "section_readers":[null,["grp:other"]]});
+        if let Some(prior) = prior {
+            change["expected_prior_revision"] = json!(prior);
+        }
+        change
+    };
+    let permission = |id: &str, revision: &str, readers: Value| json!({"id":id,"revision":revision,"readers":readers});
+    let apply = |epoch: u64, kind: &str, value: Value| {
+        let mut data = json!({"epoch":epoch});
+        data[kind] = json!([[value]]);
+        input(&root, data);
+        worker_sync(&worker, &["incremental", "--kind", kind]);
+        publish(&commit);
+    };
+
+    // Content first in an empty namespace, with no permission state.
+    apply(1, "content", content("s", "r1", None));
+    let batch = rows(&worker).await;
+    let metadata = batch
+        .column_by_name("metadata_json")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert!(
+        metadata
+            .iter()
+            .all(|row| !row.unwrap().contains("no_permission_statement")),
+        "the staging marker is not published"
+    );
+    assert_eq!(section_readers(&batch, "s"), [set(&[]), set(&[])]);
+    apply(
+        2,
+        "permissions",
+        permission("s", "p1", json!(["grp:group", "grp:other"])),
+    );
+    let both = [set(&[&group, &other]), set(&[&other])];
+    assert_eq!(
+        section_readers(&rows(&worker).await, "s"),
+        both,
+        "the restricted section keeps its own readers"
+    );
+    // The document loses and regains the section's reader.
+    apply(
+        3,
+        "permissions",
+        permission("s", "p2", json!(["grp:group"])),
+    );
+    assert_eq!(
+        section_readers(&rows(&worker).await, "s"),
+        [set(&[&group]), set(&[])]
+    );
+    apply(
+        4,
+        "permissions",
+        permission("s", "p3", json!(["grp:group", "grp:other"])),
+    );
+    assert_eq!(section_readers(&rows(&worker).await, "s"), both);
+    // A content edit states nothing about permissions.
+    apply(5, "content", content("s", "r2", Some("r1")));
+    assert_eq!(section_readers(&rows(&worker).await, "s"), both);
+    // Permissions first, then content.
+    apply(
+        6,
+        "permissions",
+        permission("t", "p1", json!(["grp:group", "grp:other"])),
+    );
+    apply(7, "content", content("t", "r1", None));
+    assert_eq!(section_readers(&rows(&worker).await, "t"), both);
+}
+
+/// A sync provider without a permission stream states readers only in
+/// content: there an empty reader set means nobody, and content never widens
+/// the applied state again. Only a provider with a permission
+/// stream makes no statement that way.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_content_only_provider_empty_readers_narrow_to_nobody_on_storage() {
+    let (worker, commit, root) = fixture();
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap();
+        assert!(text.contains("type='incremental-test'"));
+        std::fs::write(
+            config,
+            text.replace("type='incremental-test'", "type='incremental-content-only'"),
+        )
+        .unwrap();
+    }
+    let content = |epoch: u64, change: Value| {
+        input(&root, json!({"epoch":epoch,"content":[[change]]}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        publish(&commit);
+    };
+    let step = |epoch: u64, revision: &str, prior: Option<&str>, readers: Option<Value>| {
+        let mut change = doc("a", revision, "fixture document 0");
+        if let Some(prior) = prior {
+            change["expected_prior_revision"] = json!(prior);
+        }
+        if let Some(readers) = readers {
+            change["readers"] = readers;
+        }
+        content(epoch, change);
+    };
+    step(1, "r1", None, None);
+    assert_eq!(
+        row_readers(&rows(&worker).await, "a").len(),
+        1,
+        "the reader stated in content"
+    );
+    step(2, "r2", Some("r1"), Some(json!([])));
+    assert!(
+        row_readers(&rows(&worker).await, "a").is_empty(),
+        "empty content readers mean nobody"
+    );
+    step(3, "r3", Some("r2"), None);
+    assert!(
+        row_readers(&rows(&worker).await, "a").is_empty(),
+        "content readers never widen the applied state"
+    );
+    // Nor what a delete ended.
+    let returned = doc("b", "r1", "fixture document 1");
+    content(4, returned.clone());
+    assert_eq!(row_readers(&rows(&worker).await, "b").len(), 1);
+    content(5, json!({"id":"b","delete":true,"revision":"gone"}));
+    content(6, returned);
+    assert!(row_readers(&rows(&worker).await, "b").is_empty());
+}
+
+/// A permission read is published whole or not at all: one that fails on a
+/// later batch writes nothing and leaves the stored cursor, and the next read
+/// publishes the whole change as one envelope that follows the one before.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_failed_permission_read_keeps_rights_and_the_next_read_publishes_whole_on_storage()
+ {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let readers = row_readers(&rows(&worker).await, "a");
+    assert_eq!(readers.len(), 1);
+    let staged = permission_envelopes(&worker).await;
+    let before = cursor_of(&worker, SyncKind::Permissions).await;
+    assert_eq!(
+        before.last.as_ref().map(|last| &last.id),
+        staged.last().map(|e| &e.envelope_id)
+    );
+    let revoke = |epoch: u64, fail: Option<u64>| {
+        let mut input = json!({"epoch":epoch,"permissions":[
+            [{"id":"a","revision":"p2","readers":[]}],
+            [{"id":"b","revision":"p2","readers":[]}]]});
+        if let Some(batch) = fail {
+            input["fail_permissions_at"] = json!(batch);
+        }
+        input
+    };
+    input(&root, revoke(2, Some(1)));
+    let failed = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "permissions"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(permission_envelopes(&worker).await.len(), staged.len());
+    let kept = cursor_of(&worker, SyncKind::Permissions).await;
+    assert_eq!(
+        (&kept.cursor, kept.sequence, &kept.last),
+        (&before.cursor, before.sequence, &before.last)
+    );
+    publish(&commit);
+    let batch = rows(&worker).await;
+    assert_eq!(row_readers(&batch, "a"), readers);
+    assert_eq!(row_readers(&batch, "b"), readers);
+
+    input(&root, revoke(3, None));
+    worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    let all = permission_envelopes(&worker).await;
+    assert_eq!(
+        all.len(),
+        staged.len() + 2,
+        "a part and the envelope that ends the read"
+    );
+    let [.., part, read] = &all[..] else {
+        unreachable!()
+    };
+    assert_eq!(
+        part_shape(&all[all.len() - 2..]),
+        [(2, false, false), (0, true, true)]
+    );
+    assert_eq!(read.cursor.start, before.cursor);
+    assert_eq!(part.previous.as_ref(), before.last.as_ref().map(|l| &l.id));
+    assert_eq!(read.previous.as_ref(), Some(&part.envelope_id));
+    let confirmed = cursor_of(&worker, SyncKind::Permissions).await;
+    assert_eq!(confirmed.cursor.as_deref(), Some("3-1"));
+    assert_eq!(confirmed.last.unwrap().id, read.envelope_id);
+    publish(&commit);
+    let batch = rows(&worker).await;
+    assert!(row_readers(&batch, "a").is_empty());
+    assert!(row_readers(&batch, "b").is_empty());
+}
+
+/// A permissions envelope for many roots reads their rows a page of roots at a
+/// time, not with a scan of its own for each: its commit makes fewer storage
+/// reads than roots. Every record gets its own root's readers, those of a root
+/// of more records than one step of a scan reads too, and a reader taken away
+/// leaves every record of that root.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_storage() {
+    use arrow_array::cast::AsArray;
+    let (n, records_of_p0) = (300, 129);
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let ids: Vec<usize> = (0..n).collect();
+    let batches = |document: &dyn Fn(usize) -> Value| -> Vec<Vec<Value>> {
+        ids.chunks(200)
+            .map(|chunk| chunk.iter().map(|i| document(*i)).collect())
+            .collect()
+    };
+    let vector =
+        |i: usize| -> Vec<f32> { (0..1024).map(|d| ((i * 1024 + d) as f32).sin()).collect() };
+    let content = batches(&|i| {
+        // p0 holds `records` records, one a section; the rest one each.
+        let sections = if i == 0 { records_of_p0 } else { 1 };
+        let texts: Vec<String> = (0..sections)
+            .map(|s| format!("document {i} section {s}"))
+            .collect();
+        let vectors: Vec<Vec<f32>> = (0..sections)
+            .map(|s| vector(i * records_of_p0 + s))
+            .collect();
+        json!({"id": format!("p{i}"), "revision": "r1", "texts": texts, "vectors": vectors,
+               "section_readers": vec![Value::Null; sections]})
+    });
+    input(&root, json!({"epoch":2,"content":content}));
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    // What each root is granted at `epoch`: p0 loses a reader at 4, p1 has
+    // another one throughout.
+    let granted = |epoch: u64, i: usize| -> Vec<&'static str> {
+        match (epoch, i) {
+            (4, 0) => vec!["grp:group"],
+            (_, 1) => vec!["grp:group", "usr:other"],
+            _ => vec!["grp:group", "usr:extra"],
+        }
+    };
+    let grant = |epoch: u64| {
+        let permissions = batches(
+            &|i| json!({"id": format!("p{i}"), "revision": format!("p{epoch}"), "readers": granted(epoch, i)}),
+        );
+        input(&root, json!({"epoch":epoch,"permissions":permissions}));
+        worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    };
+    let loaded = fyrr_core::config::load(&commit).unwrap().config;
+    // Every record of every `p` root holds the tokens of what its root was granted.
+    let check = async |epoch: u64| {
+        let rows = rows(&commit).await;
+        let roots = rows.column_by_name("root_id").unwrap().as_string::<i32>();
+        let readers = rows.column_by_name("readers").unwrap().as_list::<i32>();
+        let mut records = std::collections::BTreeMap::<usize, usize>::new();
+        for row in 0..rows.num_rows() {
+            let Some(at) = roots.value(row).strip_prefix('p') else {
+                continue;
+            };
+            let at: usize = at.parse().unwrap();
+            let tokens = readers.value(row);
+            let tokens = tokens.as_string::<i32>();
+            let tokens: std::collections::BTreeSet<String> = (0..tokens.len())
+                .map(|t| tokens.value(t).to_owned())
+                .collect();
+            let expected: std::collections::BTreeSet<String> = granted(epoch, at)
+                .into_iter()
+                .map(|reader| {
+                    fyrr_writer::apply::reader_token(&loaded, "incremental", reader).unwrap()
+                })
+                .collect();
+            assert_eq!(tokens, expected, "p{at} at {epoch}");
+            *records.entry(at).or_default() += 1;
+        }
+        assert_eq!(records.len(), n, "{epoch}");
+        assert_eq!(records[&0], records_of_p0, "{epoch}");
+    };
+    grant(3);
+    let log = root.join("objects.jsonl");
+    let output = super::hosts::host_command(&commit)
+        .args(["writer", "commit"])
+        .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let gets = text
+        .lines()
+        .filter(|line| line.contains("\"method\":\"GET\""))
+        .count();
+    assert!(
+        0 < gets && gets < n,
+        "the commit of {n} roots' permissions made {gets} GETs"
+    );
+    check(3).await;
+    grant(4);
+    publish(&commit);
+    check(4).await;
+}

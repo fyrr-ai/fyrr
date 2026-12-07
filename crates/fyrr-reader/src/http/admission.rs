@@ -1,6 +1,6 @@
 //! HTTP principal admission shares the reader's control store.
 use super::*;
-use fyrr_core::config::{ApiKeyRole, prefix_allows};
+use fyrr_core::config::ApiKeyRole;
 use fyrr_core::identity::{ApiKeysArtifact, IndexedIdentity};
 use fyrr_core::publication::{GenerationPointer, ServingHead};
 use object_store::{ObjectStore, path::Path};
@@ -115,12 +115,7 @@ impl Admission {
         roles: &[ApiKeyRole],
         name: &str,
     ) -> Result<(), ReaderError> {
-        let prefix = self.scope(subject, roles).await?;
-        if prefix_allows(prefix.as_deref(), name) {
-            Ok(())
-        } else {
-            Err(Forbidden)
-        }
+        self.admit(subject, roles, Some(name)).await.map(drop)
     }
     /// The `namespace_prefix` that limits `subject` (none: no limit), when it
     /// holds one of `roles`; otherwise as [`Self::grant`].
@@ -129,20 +124,32 @@ impl Admission {
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
     ) -> Result<Option<String>, ReaderError> {
-        let (allowed, prefix) = if let Some(hash) = &subject.api_key {
-            let keys = self
-                .api_keys
-                .held(self.store.as_ref(), &self.keys_root)
-                .await?;
-            let grant = keys.grant(hash).ok_or(Unauthorized)?;
-            (
-                roles.iter().any(|role| grant.roles.contains(role)),
-                grant.namespace_prefix.clone(),
-            )
-        } else {
-            (roles.contains(&ApiKeyRole::Read), None)
+        self.admit(subject, roles, None).await
+    }
+    /// [`Self::grant`] in `namespace`, or [`Self::scope`] without one.
+    async fn admit(
+        &self,
+        subject: &crate::auth::AuthenticatedSubject,
+        roles: &[ApiKeyRole],
+        namespace: Option<&str>,
+    ) -> Result<Option<String>, ReaderError> {
+        let Some(hash) = &subject.api_key else {
+            return if roles.contains(&ApiKeyRole::Read) {
+                Ok(None)
+            } else {
+                Err(Forbidden)
+            };
         };
-        if allowed { Ok(prefix) } else { Err(Forbidden) }
+        let keys = self
+            .api_keys
+            .held(self.store.as_ref(), &self.keys_root)
+            .await?;
+        let grant = keys.grant(hash).ok_or(Unauthorized)?;
+        if grant.allows(roles, namespace) {
+            Ok(grant.namespace_prefix.clone())
+        } else {
+            Err(Forbidden)
+        }
     }
     /// The namespaces `subject` may list: those of the deployment that start
     /// with `prefix` and with the `namespace_prefix` of its key, from one

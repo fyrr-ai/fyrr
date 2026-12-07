@@ -21,6 +21,9 @@ struct Fake {
     release: tokio::sync::Semaphore,
     /// The client addresses that sent requests: one per TCP connection.
     peers: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
+    /// Statuses the embedding and the model catalog answer with instead, if any.
+    status: std::sync::atomic::AtomicU16,
+    catalog_status: std::sync::atomic::AtomicU16,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -34,6 +37,8 @@ impl Default for Fake {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Semaphore::new(0),
             peers: Mutex::default(),
+            status: 0.into(),
+            catalog_status: 0.into(),
         }
     }
 }
@@ -57,6 +62,14 @@ async fn server() -> Server {
             .lock()
             .unwrap()
             .push(std::time::Instant::now());
+        let status = fake.status.load(Ordering::Relaxed);
+        if status != 0 {
+            let status = StatusCode::from_u16(status).unwrap();
+            return (
+                status,
+                Json(serde_json::json!({"error":"private provider body"})),
+            );
+        }
         let case = fake.case.load(Ordering::Relaxed);
         if case == 10 {
             fake.entered.notify_one();
@@ -107,6 +120,14 @@ async fn server() -> Server {
     ) -> (StatusCode, Json<serde_json::Value>) {
         fake.peers.lock().unwrap().insert(peer);
         fake.probes.fetch_add(1, Ordering::Relaxed);
+        let status = fake.catalog_status.load(Ordering::Relaxed);
+        if status != 0 {
+            let status = StatusCode::from_u16(status).unwrap();
+            return (
+                status,
+                Json(serde_json::json!({"error":"private provider body"})),
+            );
+        }
         if fake.no_catalog.load(Ordering::Relaxed) {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({})));
         }
@@ -553,6 +574,87 @@ async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_m
     );
 }
 
+/// A query cache is refused, with the reader's code, for a configuration no
+/// call could honor: a batch of no texts, a spend limit of nothing and a
+/// profile of no dimensions.
+#[tokio::test]
+async fn a_query_cache_refuses_a_configuration_no_call_could_honor() {
+    use crate::ReaderError;
+    let server = server().await;
+    let spent = crate::provider::Spent::default();
+    let refused = |config: &EmbeddingConfig| {
+        spent
+            .query_embeddings(config, Arc::new(Semaphore::new(1 << 16)))
+            .unwrap_err()
+    };
+    let mut batch = config(&server);
+    batch.batch_size = 0;
+    assert_eq!(refused(&batch), ReaderError::EmbeddingConfigurationInvalid);
+    let mut spend = config(&server);
+    spend.spend = Some(SpendConfig {
+        limit_microusd: 0,
+        max_call_microusd: 1,
+    });
+    assert_eq!(
+        refused(&spend),
+        ReaderError::EmbeddingSpendConfigurationInvalid
+    );
+    let mut profile = config(&server);
+    profile.dimensions = 0;
+    assert_eq!(refused(&profile), ReaderError::EmbeddingProfileInvalid);
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
+}
+
+/// A live query embedding that fails answers every query of its call without
+/// a vector, each with the reader's code of the failure.
+#[tokio::test]
+async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
+    use crate::ReaderError;
+    let server = server().await;
+    let config = config(&server);
+    let spent = crate::provider::Spent::default();
+    let embedded = async |config: &EmbeddingConfig, memory: u32, queries: &[&str]| {
+        let embeddings = spent
+            .query_embeddings(config, Arc::new(Semaphore::new(memory as usize)))
+            .unwrap();
+        let mut work = embeddings.prepare(queries).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        embeddings
+            .complete(&mut work, queries, true, deadline, DenseElement::F32)
+            .await;
+        work.vectors
+    };
+    // More distinct queries than one call embeds.
+    let many: Vec<String> = (0..17).map(|n| format!("query {n}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(
+        embedded(&config, 1 << 16, &many).await,
+        vec![Err(ReaderError::EmbeddingBatchInvalid); 17]
+    );
+    // A key whose variable is not set.
+    let mut keyed = config.clone();
+    keyed.api_key = Some(fyrr_core::config::SecretRef {
+        env: "FYRR_TEST_UNSET_EMBEDDING_KEY".into(),
+    });
+    assert_eq!(
+        embedded(&keyed, 1 << 16, &["query"]).await,
+        [Err(ReaderError::EmbeddingCredentialsUnavailable)]
+    );
+    // Memory for the query's copies, but not for reading the model catalog.
+    assert_eq!(
+        embedded(&config, 16, &["query"]).await,
+        [Err(ReaderError::EmbeddingMemoryBudgetExhausted)]
+    );
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
+    // A response with one vector fewer than the queries it answers.
+    server.fake.case.store(2, Ordering::Relaxed);
+    assert_eq!(
+        embedded(&config, 1 << 16, &["first", "second"]).await,
+        vec![Err(ReaderError::EmbeddingResponseInvalid); 2]
+    );
+    assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+}
+
 /// Every publication and namespace of a process reranks with one client, where
 /// each publication built its own (#922, R4-07).
 #[test]
@@ -565,4 +667,45 @@ fn the_publications_of_a_process_share_one_reranker() {
     drop(first);
     assert!(gone.upgrade().is_none());
     assert!(spent.reranker().is_ok());
+}
+
+/// A refusal of the provider (400, 401, 403, 404, 422) is a code of its own, final
+/// at its first answer, in the model check and in the embedding; 429 and 5xx stay
+/// `embedding_provider_unavailable`, after the retries.
+#[tokio::test]
+async fn a_refusal_of_the_provider_is_final_and_named() {
+    use EmbeddingError::{EmbeddingProviderRefused as Refused, EmbeddingProviderUnavailable};
+    let server = server().await;
+    let config = config(&server);
+    let posts = || server.fake.posts.lock().unwrap().len();
+    for (status, error, attempts) in [
+        (400, Refused, 1),
+        (401, Refused, 1),
+        (403, Refused, 1),
+        (404, Refused, 1),
+        (422, Refused, 1),
+        (429, EmbeddingProviderUnavailable, 4),
+        (500, EmbeddingProviderUnavailable, 4),
+        (503, EmbeddingProviderUnavailable, 4),
+    ] {
+        // The model check passes; the embedding answers `status`.
+        server.fake.status.store(status, Ordering::Relaxed);
+        let client = EmbeddingClient::new(&config, None).unwrap();
+        let before = posts();
+        let embedded = client
+            .embed(&["query"], Role::Query, &mut ProviderStats::default())
+            .await;
+        assert_eq!(embedded.unwrap_err(), error, "{status}");
+        assert_eq!(posts() - before, attempts, "{status}");
+        server.fake.status.store(0, Ordering::Relaxed);
+        // The catalog answers `status`; a 404 there means there is none.
+        if status == 404 {
+            continue;
+        }
+        server.fake.catalog_status.store(status, Ordering::Relaxed);
+        let client = EmbeddingClient::new(&config, None).unwrap();
+        let checked = client.verify_model(&mut ProviderStats::default()).await;
+        assert_eq!(checked.unwrap_err(), error, "catalog {status}");
+        server.fake.catalog_status.store(0, Ordering::Relaxed);
+    }
 }

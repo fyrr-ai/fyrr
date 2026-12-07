@@ -44,6 +44,8 @@ errors! {
     EmbeddingProfileInvalid => ("embedding_profile_invalid", StorageUnavailable),
     EmbeddingProfileMismatch => ("embedding_profile_mismatch", StorageUnavailable),
     EmbeddingProviderUnavailable => ("embedding_provider_unavailable", StorageUnavailable),
+    // The provider refused the request: asking again does not help.
+    EmbeddingProviderRefused => ("embedding_provider_refused", EmbeddingProviderRefused),
     EmbeddingResponseInvalid => ("embedding_response_invalid", StorageUnavailable),
     EmbeddingSpendConfigurationInvalid => (
         "embedding_spend_configuration_invalid",

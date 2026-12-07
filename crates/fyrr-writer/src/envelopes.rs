@@ -1,13 +1,17 @@
 //! Envelope diagnostics and bounded cleanup. The cursors confirm what the log
 //! holds.
+use crate::apply;
 use crate::commit::State;
+use crate::maintenance::age;
 use crate::{Result, WriterError};
+use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope, chain_position};
-use fyrr_core::limits::MAX_ENVELOPE_AGE;
-use fyrr_reader::storage::{namespace_store, optional_head};
+use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
+use fyrr_core::publication::{ContentManifest, ServingHead};
+use fyrr_reader::storage::{namespace_store, optional_head, pinned};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -272,6 +276,123 @@ pub async fn status(config: &Config) -> Result<serde_json::Value> {
     Ok(
         serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?}),
     )
+}
+
+/// A bounded, conservative warning, with no source/document identifiers or counts.
+pub(crate) async fn purge_warnings(
+    config: &Config,
+    head: &ServingHead,
+    served: Option<&ContentManifest>,
+) -> Result<Vec<&'static str>> {
+    let check = async {
+        let Some(current) = served else {
+            return Ok(false);
+        };
+        let (store, root) = namespace_store(config)?;
+        let threshold = config
+            .writer
+            .purge_window
+            .as_duration()
+            .saturating_sub(VERSION_GRACE);
+        let old = |at: chrono::DateTime<Utc>| age(at).is_some_and(|age| age >= threshold);
+        if old(current
+            .maintenance_completed_at
+            .unwrap_or(current.committed_at))
+        {
+            return Ok(true);
+        }
+        let dataset = pinned(config, head).await?;
+        // `empty`, not `array_length`: Lance reads the lengths of a list by a path
+        // of its own, which opens every data file once more.
+        let rows = dataset
+            .scan()
+            .project(&["metadata_json", "source_revision"])?
+            // `starts_with`, not `LIKE`, whose `_` would match any character.
+            .filter(&format!(
+                "empty(readers) AND NOT starts_with(source_id, '{}')",
+                fyrr_core::connector::STATE_SOURCE_PREFIX
+            ))?
+            .limit(Some(64), None)?
+            .try_into_batch()
+            .await?;
+        if rows.num_rows() == 64 {
+            return Ok(true);
+        }
+        let revoked_at: BTreeSet<_> = (0..rows.num_rows())
+            .map(|row| apply::state(&rows, row).map(|s| s.publication_sequence))
+            .collect::<Result<_, _>>()?;
+        let mut probes = 0;
+        let files: BTreeSet<_> = current.files.iter().map(|f| f.path.clone()).collect();
+        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &root).await?;
+        let mut previous = if cut.as_ref() == Some(&current.publication_id) {
+            None
+        } else {
+            current.previous_publication_id.clone()
+        };
+        for _ in 0..64 {
+            let Some(id) = previous else {
+                return Ok(false);
+            };
+            // A maintenance that cut the history meanwhile ends the walk.
+            let older = fyrr_reader::storage::read_older_manifest(
+                store.as_ref(),
+                &root,
+                &format!("publications/{id}.json"),
+                cut.as_ref(),
+            )
+            .await;
+            let manifest = match older {
+                Ok(Some(manifest)) => manifest,
+                Ok(None) => return Ok(false),
+                // What a lost manifest kept is not known.
+                Err(fyrr_reader::storage::StorageError::PublicationInvalid) => return Ok(true),
+                Err(error) => return Err(error.into()),
+            };
+            if old(manifest.committed_at) {
+                if revoked_at.contains(&manifest.sequence) {
+                    return Ok(true);
+                }
+                // Old payloads retained for restore also need to be removed before
+                // the deadline. Check existence, never count their rows or files.
+                for file in manifest.files.iter().filter(|f| !files.contains(&f.path)) {
+                    if probes == 64 {
+                        return Ok(true);
+                    }
+                    probes += 1;
+                    match store
+                        .head(&Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                        .await
+                    {
+                        Ok(_) => return Ok(true),
+                        Err(object_store::Error::NotFound { .. }) => {}
+                        Err(_) => return Err(WriterError::StorageUnavailable),
+                    }
+                }
+            }
+            // Maintenance deleted the history before the cut.
+            previous = if cut.as_ref() == Some(&manifest.publication_id) {
+                None
+            } else {
+                manifest.previous_publication_id
+            };
+        }
+        // More history than the bounded probe can certify is conservatively warned.
+        Ok::<_, WriterError>(previous.is_some())
+    };
+    let risk = match tokio::time::timeout(
+        config.writer.maintenance.step_max_duration.as_duration(),
+        check,
+    )
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => true,
+    };
+    Ok(if risk {
+        vec!["physical_purge_deadline_at_risk"]
+    } else {
+        Vec::new()
+    })
 }
 
 /// The envelopes of purged sources, found by reads alone.

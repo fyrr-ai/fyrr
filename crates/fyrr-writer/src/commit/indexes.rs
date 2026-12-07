@@ -1,0 +1,316 @@
+//! The indexes a first publication builds, and the parameters of each.
+
+use crate::commit::{INDEXES, native_step, record_transaction, stage};
+use crate::lease::LeaseGuard;
+use crate::{Result, WriterError};
+use fyrr_core::attributes::{AttributeIndexes, AttributeType, stale_analyzers};
+use fyrr_core::config::Config;
+use fyrr_core::publication::{CommitLineage, ContentManifest};
+use lance::Dataset;
+use lance::dataset::NewColumnTransform;
+use lance::index::DatasetIndexExt;
+use lance::index::vector::VectorIndexParams;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::inverted::DocumentGranularity;
+use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
+use lance_index::{IndexType, scalar::ScalarIndexParams};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// Vectors per partition that k-means trains on, in the first build and in the maintenance step
+/// that trains a larger model (`vector_index_params`). At 4,096 partitions, Lance's 256 trained
+/// for 229-277 s and 128 for 132-287 s of a 300 s step on a loaded host (#319); 64 trains on
+/// 262,144 vectors.
+pub(crate) const VECTOR_SAMPLE_RATE: usize = 64;
+
+pub(crate) fn vector_index_params(
+    rows: usize,
+    rq_bits: u8,
+    partition_rows: u32,
+    metric: fyrr_core::config::DenseMetric,
+) -> VectorIndexParams {
+    VectorIndexParams::with_ivf_rq_params(
+        fyrr_reader::embedding::distance_type(metric),
+        IvfBuildParams {
+            // At most Lance's ceiling of 4,096, the most a maintenance step trains: a first
+            // build of more rows than that many partitions hold has larger partitions.
+            num_partitions: Some(rows.div_ceil(partition_rows as usize).clamp(
+                1,
+                lance_index::vector::ivf::builder::recommended_num_partitions(usize::MAX, 1),
+            )),
+            target_partition_size: Some(partition_rows as usize),
+            sample_rate: VECTOR_SAMPLE_RATE,
+            ..Default::default()
+        },
+        RQBuildParams::new(rq_bits),
+    )
+}
+
+#[allow(clippy::print_stderr)]
+pub(super) async fn build_indexes(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    lineage: &mut CommitLineage,
+    first: bool,
+    previous_manifest: Option<&ContentManifest>,
+    stage_timings: bool,
+) -> Result<()> {
+    if !first {
+        crate::maintenance::encode_uncovered(config, lease, dataset, lineage).await?;
+        let before = dataset.version().version;
+        native_step(
+            lease,
+            dataset.optimize_indices(&OptimizeOptions::append()),
+            WriterError::IndexBuildFailed,
+        )
+        .await?;
+        record_transaction(dataset, lineage, before).await?;
+    }
+    let fts_changed = previous_manifest.is_none_or(|m| {
+        let (built, wanted) = (&m.settings.namespace, &config.namespace.settings);
+        built.analyzer != wanted.analyzer || built.fts_positions != wanted.fts_positions
+    });
+    let count = if first {
+        dataset.count_rows(None).await?
+    } else {
+        0
+    };
+    if first {
+        // Boxed: the build's future is already at the compiler's depth limit.
+        Box::pin(add_attribute_columns(config, lease, dataset, lineage)).await?;
+    }
+    let vector = vector_index_params(
+        count,
+        config.namespace.settings.dense_rq_bits,
+        config.namespace.settings.dense_partition_rows,
+        config.namespace.settings.dense_metric,
+    );
+    let scalar = ScalarIndexParams::default();
+    let fts = fts_params(config)?;
+    for &(column, name, kind) in INDEXES {
+        if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
+            continue;
+        }
+        let params: &dyn lance_index::IndexParams = match name {
+            "vector_idx" => &vector,
+            "fts_idx" => &fts,
+            _ => &scalar,
+        };
+        let start = std::time::Instant::now();
+        let before = dataset.version().version;
+        native_step(
+            lease,
+            dataset.create_index(&[column], kind, Some(name.into()), params, true),
+            WriterError::IndexBuildFailed,
+        )
+        .await
+        .inspect_err(|_error| {
+            if stage_timings {
+                eprintln!("writer_stage stage={name} status=failed");
+            }
+        })?;
+        record_transaction(dataset, lineage, before).await?;
+        stage(stage_timings, name, start);
+    }
+    // Boxed for the same reason.
+    Box::pin(build_vector_indexes(config, lease, dataset, lineage)).await?;
+    if first {
+        // Boxed for the same reason.
+        Box::pin(build_attribute_indexes(
+            config,
+            lease,
+            dataset,
+            lineage,
+            &AttributeIndexes::new(),
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+/// Builds the vector index of each named vector attribute that has none and
+/// whose column holds a vector. An attribute that no row has a vector for yet
+/// has no index, and a search of it scans: the next commit that brings one
+/// builds it, and `optimize_indices` indexes every later row.
+async fn build_vector_indexes(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    lineage: &mut CommitLineage,
+) -> Result<()> {
+    if config.namespace.settings.vectors.is_empty() {
+        return Ok(());
+    }
+    let present: BTreeSet<_> = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    for name in config.namespace.settings.vectors.keys() {
+        let index = fyrr_core::attributes::vector_index_name(name);
+        if present.contains(&index) {
+            continue;
+        }
+        let rows = dataset
+            // Backticks make the name a column whatever it spells (`null`, `order`).
+            .count_rows(Some(format!("`{name}` IS NOT NULL")))
+            .await?;
+        if rows == 0 {
+            continue;
+        }
+        // shortcut: a multi-vector attribute sizes its partitions by the rows
+        // that hold vectors, not by the vectors, so it has fewer partitions than
+        // its vectors would fill (Lance caps them by the vectors it counts);
+        // size them by the vectors if a search of such a column proves slow.
+        let params = vector_index_params(
+            rows,
+            config.namespace.settings.dense_rq_bits,
+            config.namespace.settings.dense_partition_rows,
+            config.namespace.settings.dense_metric,
+        );
+        let before = dataset.version().version;
+        native_step(
+            lease,
+            dataset.create_index(
+                &[name.as_str()],
+                IndexType::Vector,
+                Some(index),
+                &params,
+                true,
+            ),
+            WriterError::IndexBuildFailed,
+        )
+        .await?;
+        record_transaction(dataset, lineage, before).await?;
+    }
+    Ok(())
+}
+
+/// Builds the indexes the attributes are to have that the table does not have
+/// yet: all of them in a first publication, the ones switched on since in
+/// maintenance. A full-text index that `built` (the options its manifest
+/// records) shows built with another analyzer is built again: the table keeps
+/// the old index until this work is published, and a reader serves that
+/// publication's version, so the old one serves meanwhile. Until an index is
+/// built, a filter on its attribute is a scan. Returns the attributes whose
+/// full-text index is built again.
+pub(crate) async fn build_attribute_indexes(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    lineage: &mut CommitLineage,
+    built: &AttributeIndexes,
+) -> Result<Vec<String>> {
+    let present: BTreeSet<_> = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    let stale: BTreeSet<_> =
+        stale_analyzers(&config.namespace.settings.attribute_indexes, built).collect();
+    let scalar = ScalarIndexParams::default();
+    let mut rebuilt = Vec::new();
+    for (column, name, kind) in fyrr_reader::search::attribute_indexes(
+        &config.namespace.settings.attributes,
+        &config.namespace.settings.attribute_indexes,
+    ) {
+        let again = kind == IndexType::Inverted && stale.contains(column.as_str());
+        if present.contains(&name) && !again {
+            continue;
+        }
+        let mut fts;
+        let params: &dyn lance_index::IndexParams = if kind == IndexType::Inverted {
+            // Without an analyzer of its own the index takes the namespace's
+            // settings, but not its positions: a phrase reads `searchable_text` only.
+            fts = match config
+                .namespace
+                .settings
+                .attribute_indexes
+                .get(&column)
+                .and_then(|options| options.analyzer.as_ref())
+            {
+                Some(analyzer) => with_workers(config, fyrr_reader::analyzer_params(analyzer)?),
+                None => fts_params(config)?.with_position(false),
+            };
+            // A string array has one document per element: a match never spans two.
+            if matches!(
+                config.namespace.settings.attributes.get(&column),
+                Some(AttributeType::Array(_))
+            ) {
+                fts = fts.document_granularity(DocumentGranularity::ListElement);
+            }
+            &fts
+        } else {
+            &scalar
+        };
+        let before = dataset.version().version;
+        native_step(
+            lease,
+            dataset.create_index(&[column.as_str()], kind, Some(name), params, true),
+            WriterError::IndexBuildFailed,
+        )
+        .await?;
+        record_transaction(dataset, lineage, before).await?;
+        if again {
+            rebuilt.push(column);
+        }
+    }
+    Ok(rebuilt)
+}
+
+/// Adds a nullable column for each declared attribute. Lance records it in the
+/// table's metadata: no data file is written, and rows read as null until a
+/// value is written.
+pub(crate) async fn add_attribute_columns(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    lineage: &mut CommitLineage,
+) -> Result<()> {
+    // A namespace written through the API created them with its table.
+    let fields: Vec<_> = config
+        .namespace
+        .settings
+        .attributes
+        .iter()
+        .filter(|(name, _)| dataset.schema().field(name).is_none())
+        .map(|(name, kind)| arrow_schema::Field::new(name, kind.arrow_type(), true))
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let before = dataset.version().version;
+    native_step(
+        lease,
+        dataset.add_columns(
+            NewColumnTransform::AllNulls(Arc::new(arrow_schema::Schema::new(fields))),
+            None,
+            None,
+        ),
+        WriterError::IndexBuildFailed,
+    )
+    .await?;
+    record_transaction(dataset, lineage, before).await
+}
+
+/// Parameters of the full-text index. They leave the partition size to Lance,
+/// which uses one size for builds and index merges.
+fn fts_params(config: &Config) -> Result<lance_index::scalar::InvertedIndexParams> {
+    Ok(with_workers(
+        config,
+        fyrr_reader::fts_params(&config.namespace)?,
+    ))
+}
+
+fn with_workers(
+    config: &Config,
+    fts: lance_index::scalar::InvertedIndexParams,
+) -> lance_index::scalar::InvertedIndexParams {
+    match config.writer.threads {
+        Some(threads) => fts.num_workers(crate::threads::pools(threads).fts_workers),
+        None => fts,
+    }
+}

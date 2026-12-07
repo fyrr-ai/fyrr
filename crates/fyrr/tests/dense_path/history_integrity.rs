@@ -5,10 +5,10 @@ use futures::{StreamExt, TryStreamExt};
 #[tokio::test]
 #[ignore = "local storage publication and corrupt immutable history; scripts/ci"]
 async fn history_cycles_are_refused_on_storage() {
-    let (config, root, _) = super::tools::fixture();
+    let (config, root, _) = super::mcp::fixture();
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
-    let (head, template) = super::coordination::publication(&config).await;
+    let (head, template) = super::hosts::publication(&config).await;
     let valid = fyrr_reader::storage::manifest_chain(
         store.clone(),
         namespace.clone(),
@@ -99,7 +99,7 @@ async fn history_cycles_are_refused_on_storage() {
             .unwrap();
     }
     assert_eq!(
-        super::coordination::publication(&config).await.0,
+        super::hosts::publication(&config).await.0,
         head,
         "read-only history validation must not change the serving head"
     );
@@ -120,22 +120,22 @@ async fn history_checks_order_before_recovery_on_storage() {
 
 async fn history_order_case(command: &str, ancestor_sequence: u64) {
     let (config, root) = if command == "maintain" {
-        let (config, root, _) = super::tools::fixture();
+        let (config, root, _) = super::mcp::fixture();
         (config, root)
     } else {
         let (config, root) = setup_on(Backend::Local);
         let address = free_address();
-        super::write_api::configure(&config, &address, "");
-        super::write_api::embed(&root, &["alpha"]);
-        let writer = super::write_api::Writer::start(&config, &root, address).await;
+        super::write_service::configure(&config, &address, "");
+        super::write_service::embed(&root, &["alpha"]);
+        let writer = super::write_service::Writer::start(&config, &root, address).await;
         let body = json!({"upserts": [{"id": "a", "text": "alpha", "readers": ["grp:allow"]}]});
-        let key = super::write_api::WRITE_KEY;
+        let key = super::write_service::WRITE_KEY;
         assert_eq!(writer.post(key, "dense-fixture", &body).await.0, 200);
         (config, root)
     };
     let loaded = fyrr_core::config::load(&config).unwrap().config;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
-    let (head, template) = super::coordination::publication(&config).await;
+    let (head, template) = super::hosts::publication(&config).await;
     let mut native = fyrr_reader::storage::open_version(
         &fyrr_reader::storage::dataset_uri(&loaded),
         loaded
@@ -190,7 +190,7 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
     } else {
         vec!["writer", command]
     };
-    let output = super::coordination::host_command(&config)
+    let output = super::hosts::host_command(&config)
         .args(args)
         .output()
         .unwrap();
@@ -203,7 +203,7 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
         stderr.contains("publication_invalid"),
         "{command}: {stderr}"
     );
-    let after = super::coordination::publication(&config).await.0;
+    let after = super::hosts::publication(&config).await.0;
     assert_eq!(
         native.latest_version_id().await.unwrap(),
         unpublished,
@@ -219,8 +219,8 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
         )
         .await
         .unwrap();
-    super::coordination::command(&config, &["writer", "commit"]);
-    assert!(super::coordination::publication(&config).await.1.sequence > template.sequence);
+    super::hosts::command(&config, &["writer", "commit"]);
+    assert!(super::hosts::publication(&config).await.1.sequence > template.sequence);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -230,21 +230,22 @@ async fn history_order_case(command: &str, ancestor_sequence: u64) {
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn a_refused_restore_publishes_nothing_on_storage() {
-    use super::coordination::{host_command, publication};
+    use super::hosts::{host_command, publication};
     let (config, root) = setup_on(Backend::Local);
     let address = free_address();
-    super::write_api::configure(&config, &address, "");
+    super::write_service::configure(&config, &address, "");
     // Only the writes publish.
-    let text = std::fs::read_to_string(&config).unwrap().replace(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[writer.serve.admin]",
         "[writer.serve]\nmaintenance=false\n[writer.serve.admin]",
+        1,
     );
     std::fs::write(&config, text).unwrap();
-    super::write_api::embed(&root, &["alpha", "bravo"]);
+    super::write_service::embed(&root, &["alpha", "bravo"]);
     let write = async |id: &str, text: &str| {
-        let writer = super::write_api::Writer::start(&config, &root, address).await;
+        let writer = super::write_service::Writer::start(&config, &root, address).await;
         let body = json!({"upserts": [{"id": id, "text": text, "readers": ["grp:allow"]}]});
-        let key = super::write_api::WRITE_KEY;
+        let key = super::write_service::WRITE_KEY;
         assert_eq!(writer.post(key, "dense-fixture", &body).await.0, 200);
     };
     let loaded = fyrr_core::config::load(&config).unwrap().config;
@@ -289,7 +290,9 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     let restored = success(&config, &["writer", "restore", &first.publication_id]);
     assert_eq!(restored["from_publication"], first.publication_id);
     assert_eq!(
-        super::write_api::stored(&config, "true").await.num_rows(),
+        super::write_service::stored(&config, "true")
+            .await
+            .num_rows(),
         1,
         "the rows before the second write"
     );

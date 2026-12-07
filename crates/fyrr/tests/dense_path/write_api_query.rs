@@ -1,55 +1,63 @@
 //! Queries of documents written through the write API: dense, full-text and
 //! hybrid ranking, sub-queries, boosts, caps, reranking, excerpts and named
 //! and multi-vector attributes.
-use super::tools::{Mcp, body, error};
-use super::write_api::{READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector};
+use super::mcp::{Mcp, body, error};
+use super::write_service::ask;
+use super::write_service::{
+    READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
+};
 use super::*;
 use std::time::Duration;
 
 /// A reader of vectors of `dimensions` numbers that probes every partition. It
 /// answers once it has mirrored the namespace, so that its dense lane takes the
 /// partition-map path.
-async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::http_mcp::Reader {
+async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::http_reader::Reader {
     let text = std::fs::read_to_string(config).unwrap();
-    assert!(text.contains("nprobes = 1\n") && text.contains("[embedding]\n"));
     let variant = root.join("warm.toml");
     std::fs::write(
         &variant,
-        text.replace(
+        text.replace_exactly(
             "[embedding]\n",
             &format!("[embedding]\ndimensions = {dimensions}\n"),
+            1,
         )
-        .replace("nprobes = 1\n", "nprobes = 65536\n"),
+        .replace_exactly("nprobes = 1\n", "nprobes = 65536\n", 1),
     )
     .unwrap();
-    let reader = super::http_mcp::Reader::start_appended(&variant, root, |address, base| {
+    let reader = super::http_reader::Reader::start_appended(&variant, root, |address, base| {
         format!(
             "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\n\
              user_requests_per_minute=1000\ngroup_requests_per_minute=1000\n"
         )
     })
     .await;
-    for _ in 0..600 {
-        let ready: Value = reader
-            .client
-            .get(format!("{}/readyz", reader.base))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        if ready["warm_ready"] == true {
-            return reader;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the reader never warmed: {}", reader.stderr_text());
+    wait_until_async(
+        "the reader is warm",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || {
+            let ready: Value = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (ready["warm_ready"] == true)
+                .then_some(())
+                .ok_or_else(|| (ready, reader.stderr_text()))
+        },
+    )
+    .await;
+    reader
 }
 
 /// The document keys and the telemetry of the answer to `vector`.
 async fn indexed_answer(
-    reader: &super::http_mcp::Reader,
+    reader: &super::http_reader::Reader,
     vector: &[f32],
     limit: usize,
 ) -> (Vec<String>, Value) {
@@ -212,7 +220,7 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nanalyzer = { language = \"english\", ascii_folding = true }\n",
         1,
@@ -232,7 +240,7 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let post = async |body: Value| ask(&reader, body).await;
     let ask = async |query: &str, fields: Value| {
         let mut body = json!({"query": query, "vector": vector(0, 1024)});
@@ -330,7 +338,7 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
         (200, json!({"upserted": 2, "deleted": 0}))
     );
     // The index of the text is built with the analyzer.
-    let (head, _) = super::coordination::publication(&config).await;
+    let (head, _) = super::hosts::publication(&config).await;
     let loaded = fyrr_core::config::load(&config).unwrap();
     let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
         .await
@@ -343,7 +351,7 @@ async fn identity_write_api_text_follows_the_namespace_analyzer_on_storage() {
     assert!(params.contains("\"base_tokenizer\":\"icu\""), "{params}");
     assert!(params.contains("\"language\":\"German\""), "{params}");
 
-    let mut reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
     let post = async |body: Value| -> Value {
         let answer = ask(&reader, body).await;
         assert_eq!(answer.0, 200);
@@ -461,13 +469,6 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
     }
 }
 
-/// `POST /v1/namespaces/dense-fixture/query` as the read key.
-pub(super) async fn ask(reader: &super::http_mcp::Reader, body: Value) -> (u16, Value) {
-    reader
-        .post(secret(READ_KEY), "dense-fixture/query", &body)
-        .await
-}
-
 fn roots(answer: &(u16, Value)) -> Vec<String> {
     assert_eq!(answer.0, 200, "{}", answer.1);
     answer.1["hits"]
@@ -503,7 +504,7 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let search = |fusion: Value| {
         let mut body = json!({"queries": ["alpha", "bravo"], "limit": 4, "output": "metadata"});
         if !fusion.is_null() {
@@ -673,7 +674,7 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let tag = |value: &str| json!({"field": "tag", "op": "eq", "value": value});
     let sub = |query: &str, filter: Value, limit: u32| {
         let mut sub = json!({"query": query, "limit": limit});
@@ -892,7 +893,7 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let with = |mut body: Value, contains: Value| {
         body["output"] = json!("metadata");
         body["contains"] = contains;
@@ -1082,7 +1083,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     // The documents the text lane scored, best first.
     let lexical = async |query: &str, attributes: Value, query_match: &str| {
         let mut body = json!({"query": query, "output": "metadata", "fields": {"scores": true},
@@ -1311,7 +1312,7 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
     });
     let body = json!({"settings": settings, "upserts": upserts});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let refused = async |body: Value| {
         assert_eq!(
             ask(&reader, body.clone()).await,
@@ -1504,7 +1505,7 @@ async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_s
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask_with = async |mut body: Value, boosts: Value| {
         body["output"] = json!("metadata");
         if !boosts.is_null() {
@@ -1654,7 +1655,7 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask_with = async |mut body: Value, members: Value| {
         body["output"] = json!("metadata");
         for (name, member) in members.as_object().into_iter().flatten() {
@@ -1776,7 +1777,7 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_storage() {
-    let provider = super::rerank::Provider::open().await;
+    let provider = super::rerank_provider::Provider::open().await;
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     // Room for six provider calls of at most 10 millionths of a dollar.
@@ -1816,7 +1817,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let search = |rerank: Value| {
         let mut body = json!({"query": "alpha", "limit": 4, "output": "metadata"});
         if !rerank.is_null() {
@@ -2019,7 +2020,7 @@ async fn identity_write_api_searches_named_vector_attributes_on_storage() {
     );
 
     // The manifest records them, with an index of each.
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert_eq!(manifest.schema_version.major, 6);
     assert_eq!(
         manifest
@@ -2266,7 +2267,7 @@ async fn multi_vector_case(element: &str, background: usize) {
         (200, json!({"upserted": count, "deleted": 0})),
         "{element} {background}"
     );
-    let (_, manifest) = super::coordination::publication(&config).await;
+    let (_, manifest) = super::hosts::publication(&config).await;
     assert!(manifest.settings.namespace.vectors["tokens"].multi);
     assert!(
         manifest
@@ -2341,7 +2342,7 @@ async fn multi_vector_case(element: &str, background: usize) {
     }
     // A sub-query of the JSON query route takes them as `search` does, and
     // refuses the same.
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let sub = |vectors: Value| {
         json!({
             "sub_queries": [{"vectors": vectors, "vector_attribute": "tokens", "limit": 10}],
@@ -2434,7 +2435,7 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "");
-    let text = std::fs::read_to_string(&config).unwrap().replacen(
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
         "[namespace]\n",
         "[namespace]\nfts_positions = true\n",
         1,
@@ -2464,7 +2465,7 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
             .await,
         (200, json!({"upserted": 5, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let with = |mut body: Value, phrase: Value| {
         body["output"] = json!("metadata");
         body["phrase"] = phrase;
@@ -2545,7 +2546,7 @@ async fn identity_write_api_refuses_a_phrase_on_a_namespace_without_positions_on
             .await,
         (200, json!({"upserted": 1, "deleted": 0}))
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let body = json!({"query": "alpha", "output": "metadata"});
     assert_eq!(roots(&ask(&reader, body.clone()).await), ["a"]);
     for ranking in [
@@ -2580,7 +2581,7 @@ async fn identity_write_api_gives_each_sub_query_its_own_excerpt_of_a_shared_rec
             .0,
         200
     );
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let excerpts = |answer: &(u16, Value)| -> Vec<Value> {
         assert_eq!(answer.0, 200, "{}", answer.1);
         answer.1["hits"]
@@ -2672,7 +2673,7 @@ async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_gra
         upsert(&[target(base)], "usr:x").await;
         families.push(others);
     }
-    let reader = super::http_mcp::Reader::start_http(&config, &root).await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
     let ask_fuzzy = async |body: Value| {
         let mut body = body;
         body["query_fuzziness"] = json!(1);
@@ -2697,5 +2698,59 @@ async fn identity_write_api_gives_near_word_places_of_ungranted_documents_to_gra
     assert_eq!(
         ask_fuzzy(json!({"query": bases[0]})).await,
         [] as [String; 0]
+    );
+}
+
+/// A provider that refuses a text (`401`) is named (#922): an `exact` search for
+/// it is `424 embedding_provider_refused` without `Retry-After` over HTTP and a
+/// tool error that is not retryable in MCP, while the same search without
+/// `exact` answers from the lexical lane; a write whose text must be embedded is
+/// refused `424` alike.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_names_a_refusal_of_the_embedding_provider_on_storage() {
+    let (config, root, writer) = started("").await;
+    let readers = ["usr:x", "grp:allow"];
+    let upserts = json!({"upserts": [
+        {"id": "a", "text": "alpha", "vector": vector(0, 1024), "readers": readers},
+        {"id": "b", "text": "bravo", "vector": vector(1, 1024), "readers": readers},
+    ]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &upserts).await,
+        (200, json!({"upserted": 2, "deleted": 0}))
+    );
+    root.embedding.refuse("alpha");
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [{"id": "c", "text": "alpha"}]})
+            )
+            .await,
+        (424, json!({"error": "embedding_provider_refused"}))
+    );
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let lexical = ask(&reader, json!({"query": "alpha", "limit": 2})).await;
+    assert_eq!(lexical.0, 200, "{}", lexical.1);
+    assert_eq!(lexical.1["hits"][0]["root_id"], "a");
+    assert_eq!(lexical.1["metadata"]["degraded"], json!(["dense"]));
+    let refused = reader
+        .client
+        .post(format!("{}/v1/namespaces/dense-fixture/query", reader.base))
+        .bearer_auth(secret(READ_KEY))
+        .json(&json!({"query": "alpha", "exact": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 424);
+    assert!(refused.headers().get("retry-after").is_none());
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body, json!({"error": "embedding_provider_refused"}));
+    reader.stop().await;
+    let mut client = Mcp::open(&config);
+    error(
+        client.call("search", json!({"query": "alpha", "exact": true})),
+        "embedding_provider_refused",
     );
 }

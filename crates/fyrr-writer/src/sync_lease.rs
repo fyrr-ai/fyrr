@@ -331,6 +331,23 @@ impl CursorLease {
     }
 }
 
+pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorState {
+    CursorState {
+        schema_version: fyrr_core::connector::CURSOR_CONTRACT_VERSION,
+        namespace: config.namespace.name.clone(),
+        source_id: source.into(),
+        kind,
+        cursor: None,
+        sequence: 0,
+        rejection_generation: 0,
+        // No read has completed yet: the kind is due at once.
+        updated_at: chrono::DateTime::UNIX_EPOCH,
+        lease: None,
+        last: None,
+        completed_generation: 0,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -498,5 +515,26 @@ pub(crate) mod tests {
             );
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A cursor made to follow a chain whose rejection generation is the last
+    /// one is refused, not wrapped to a generation an older envelope carries.
+    #[test]
+    fn a_cursor_cannot_follow_a_chain_at_its_last_rejection_generation() {
+        let (config, _) = crate::lease::tests::local_config("follow-limit");
+        let mut state = crate::prepare::initial_cursor(&config, "docs", SyncKind::Content);
+        let chain = |rejection_generation| crate::commit::ChainLog {
+            left: false,
+            generation: 0,
+            watermark: None,
+            sequence: 0,
+            rejection_generation,
+        };
+        assert_eq!(
+            follow(&mut state, chain(u32::MAX)).unwrap_err(),
+            WriterError::RejectionGenerationOverflow
+        );
+        follow(&mut state, chain(u32::MAX - 1)).unwrap();
+        assert_eq!(state.rejection_generation, u32::MAX);
     }
 }

@@ -36,18 +36,69 @@ struct Preparation<'a> {
     credentials: &'a Credentials,
 }
 
-#[allow(clippy::print_stdout, clippy::too_many_arguments)]
+/// One kind of a source's read: whether it starts over, whether it runs only
+/// when due, and whether permissions travel with content.
+#[derive(Clone, Copy)]
+pub(super) struct KindRun {
+    pub(super) kind: SyncKind,
+    pub(super) full: bool,
+    pub(super) due: bool,
+    pub(super) permission_stream: bool,
+}
+
+#[allow(clippy::print_stdout)]
 pub(super) fn prepared_kind(
     loaded: &fyrr_core::config::LoadedConfig,
     source_id: &str,
-    kind: fyrr_core::connector::SyncKind,
-    full: bool,
-    due: bool,
-    permission_stream: bool,
+    run: KindRun,
     cache: &mut CommandCache,
     credentials: &Credentials,
     rt: &Arc<tokio::runtime::Runtime>,
 ) -> Result<serde_json::Value> {
+    let KindRun { kind, due, .. } = run;
+    let (config, source) = kind_config(loaded, source_id, kind, rt)?;
+    // A kind that is not due takes no lease and lists no envelopes: the head
+    // and its cursor, which are read, show it. The lease decides the rest.
+    if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
+        return Ok(scheduled(
+            default_report(ReportDefaults::NotDue(kind)),
+            Some(next),
+        ));
+    }
+    let mut embedding = None;
+    let mut next_due = None;
+    let result = crate::sync_lease::CursorLease::with(rt, &config, &source.id, kind, |lease| {
+        let preparation = Preparation {
+            config: &config,
+            source: &source,
+            kind,
+            rt,
+            lease,
+            credentials,
+        };
+        preparation.prepare(cache, run, &mut embedding, &mut next_due)
+    });
+    let result = match result {
+        Ok(value) => Ok(scheduled(value, next_due)),
+        Err(crate::sync_lease::ScopeError::Operation(code)) => Err(code),
+        Err(crate::sync_lease::ScopeError::Lease(code)) => return Err(code),
+    };
+    match (result, embedding) {
+        (Err(code), Some(cache)) => Ok(serde_json::json!({"kind":kind,"error":code,
+            "paid_calls":cache.stats.embedding_calls,"provider_calls":cache.stats.calls,
+            "reserved_microusd":cache.stats.reserved_microusd})),
+        (result, _) => result,
+    }
+}
+
+/// The namespace's own settings and the source, from one head and its policy,
+/// once the source is not retired and the namespace takes the kind.
+fn kind_config(
+    loaded: &fyrr_core::config::LoadedConfig,
+    source_id: &str,
+    kind: SyncKind,
+    rt: &Arc<tokio::runtime::Runtime>,
+) -> Result<(fyrr_core::config::Config, fyrr_core::config::SourceConfig)> {
     // One head and its policy give the namespace's own settings, not this
     // file's, which define what is prepared, a retirement and the read-only
     // switch.
@@ -101,33 +152,36 @@ pub(super) fn prepared_kind(
             Some(_) => {}
         }
     }
-    // A kind that is not due takes no lease and lists no envelopes: the head
-    // and its cursor, which are read, show it. The lease decides the rest.
-    if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
-        return Ok(scheduled(
-            default_report(ReportDefaults::NotDue(kind)),
-            Some(next),
-        ));
-    }
-    let mut embedding = None;
-    let mut next_due = None;
-    let result = crate::sync_lease::CursorLease::with(rt, &config, &source.id, kind, |lease| {
-        let preparation = Preparation {
-            config: &config,
-            source: &source,
+    Ok((config, source))
+}
+
+impl Preparation<'_> {
+    /// The read of the kind under its cursor lease: what waits is scanned, the
+    /// provider read and its envelopes written, and the cursor moved. Sets
+    /// `embedding` once a content read opened its cache, and `next_due`.
+    fn prepare(
+        &self,
+        cache: &mut CommandCache,
+        run: KindRun,
+        embedding: &mut Option<WriterEmbedding>,
+        next_due: &mut Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<serde_json::Value> {
+        let KindRun {
             kind,
-            rt,
-            lease,
-            credentials,
-        };
+            full,
+            due,
+            permission_stream,
+        } = run;
+        let (preparation, config, source, rt, lease) =
+            (self, self.config, self.source, self.rt, self.lease);
         let head = rt
-            .block_on(fyrr_reader::storage::optional_head(&config))?
+            .block_on(fyrr_reader::storage::optional_head(config))?
             .ok_or(WriterError::NamespaceUnavailable)?;
         let mut pending = preparation.scan(cache, &head)?;
         let dataset = if head.content.is_some() {
             Some(Arc::new(
                 // A session of its own: what it caches lives only as long as this kind.
-                rt.block_on(fyrr_reader::storage::pinned_with(&config, &head, None))?,
+                rt.block_on(fyrr_reader::storage::pinned_with(config, &head, None))?,
             ))
         } else {
             None
@@ -135,7 +189,7 @@ pub(super) fn prepared_kind(
         if kind == SyncKind::Content
             && let Some(content) = &head.content
         {
-            let (store, root) = fyrr_reader::storage::namespace_store(&config)?;
+            let (store, root) = fyrr_reader::storage::namespace_store(config)?;
             let manifest = rt.block_on(fyrr_reader::storage::read_manifest(
                 store.as_ref(),
                 &root,
@@ -153,7 +207,7 @@ pub(super) fn prepared_kind(
         let (mut state, skip_not_due, replaces_rejection) =
             preparation.cursor_state(&pending, due)?;
         if skip_not_due {
-            next_due = state::next_due(&source, kind, &state);
+            *next_due = state::next_due(source, kind, &state);
             return Ok(default_report(ReportDefaults::NotDue(kind)));
         }
         preparation.backpressure(&pending, full)?;
@@ -182,24 +236,26 @@ pub(super) fn prepared_kind(
         let callback_failure = Arc::new(Mutex::new(None));
         let stats = preparation.read(
             &mut state,
-            &base,
-            &pending,
+            ReadContext {
+                base: &base,
+                pending: &pending,
+                permission_stream,
+                replaces_rejection,
+            },
             RevisionView {
                 dataset: &dataset,
                 pending: revisions,
                 revisions: revision_batches,
                 failure: &callback_failure,
             },
-            &mut embedding,
-            permission_stream,
-            replaces_rejection,
+            embedding,
         )?;
         // A completed read, even one that found nothing, moves the schedule and
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
         rt.block_on(lease.write(state.clone()))?;
-        next_due = state::next_due(&source, kind, &state);
-        let Some(cache) = &embedding else {
+        *next_due = state::next_due(source, kind, &state);
+        let Some(cache) = &*embedding else {
             return Ok(default_report(ReportDefaults::Kind { kind, stats }));
         };
         Ok(serde_json::json!({
@@ -211,17 +267,6 @@ pub(super) fn prepared_kind(
             "provider_calls": cache.stats.calls,
             "reserved_microusd": cache.stats.reserved_microusd
         }))
-    });
-    let result = match result {
-        Ok(value) => Ok(scheduled(value, next_due)),
-        Err(crate::sync_lease::ScopeError::Operation(code)) => Err(code),
-        Err(crate::sync_lease::ScopeError::Lease(code)) => return Err(code),
-    };
-    match (result, embedding) {
-        (Err(code), Some(cache)) => Ok(serde_json::json!({"kind":kind,"error":code,
-            "paid_calls":cache.stats.embedding_calls,"provider_calls":cache.stats.calls,
-            "reserved_microusd":cache.stats.reserved_microusd})),
-        (result, _) => result,
     }
 }
 
@@ -236,26 +281,46 @@ fn scheduled(
     report
 }
 
+/// What a read of one kind writes against: the head it is based on, what of
+/// the source waits to be published, whether permissions travel with content,
+/// and whether the read replaces a rejected generation.
+#[derive(Clone, Copy)]
+struct ReadContext<'a> {
+    base: &'a Option<BaseHead>,
+    pending: &'a state::Pending,
+    permission_stream: bool,
+    replaces_rejection: bool,
+}
+
 impl Preparation<'_> {
-    #[allow(clippy::too_many_arguments)]
     fn read(
         &self,
         state: &mut CursorState,
-        base: &Option<BaseHead>,
-        pending: &state::Pending,
+        context: ReadContext<'_>,
         view: RevisionView<'_>,
         embedding: &mut Option<WriterEmbedding>,
-        permission_stream: bool,
-        replaces_rejection: bool,
     ) -> Result<KindStats> {
+        let ReadContext {
+            base,
+            pending,
+            replaces_rejection,
+            ..
+        } = context;
         let dataset = view.dataset;
+        let revisions = view.pending.clone();
         let mut content = if self.kind == SyncKind::Content {
             let cache = embedding.insert(
                 self.rt
                     .block_on(WriterEmbedding::open(self.config, &self.source.id))?,
             );
             self.rt.block_on(cache.start())?;
-            Some((cache, self.row_budget(dataset, &view.pending)?))
+            let budget = self.row_budget(dataset, &view.pending)?;
+            Some(content::ContentStage {
+                dataset,
+                revisions: &revisions,
+                cache,
+                budget,
+            })
         } else {
             None
         };
@@ -264,7 +329,6 @@ impl Preparation<'_> {
         } else {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
-        let revisions = view.pending.clone();
         let callback_failure = view.failure;
         let outcome = (|| -> Result<KindStats> {
             let mut host =
@@ -312,25 +376,14 @@ impl Preparation<'_> {
                 policy,
                 errors,
                 |mut batch, stats| {
-                    if let Some((cache, budget)) = &mut content {
+                    if let Some(stage) = &mut content {
                         // The checker made the changes of the rows; the batch goes on
                         // without them, as its header was.
                         let BatchBody::DocumentChanges { changes } = &mut batch.body else {
                             return Err(WriterError::BatchInvalid);
                         };
                         let changes = std::mem::take(changes);
-                        self.prepare_batch(
-                            &batch,
-                            changes,
-                            stats,
-                            state,
-                            base,
-                            dataset,
-                            &revisions,
-                            cache,
-                            permission_stream,
-                            budget,
-                        )
+                        self.prepare_batch(&batch, changes, stats, state, context, stage)
                     } else if self.kind == SyncKind::Members {
                         // The whole snapshot is held until the read completes: an
                         // unchanged one writes nothing.
@@ -395,78 +448,7 @@ impl Preparation<'_> {
             // A members read ends with a complete-read envelope only when it
             // replaces a rejected generation: it alone consumes the rejection
             // markers. Any other members read writes nothing beyond its parts.
-            if !held.is_empty() {
-                // Only a whole snapshot, parts 0 to last, can be compared.
-                let parts: Vec<_> = held
-                    .iter()
-                    .filter_map(|batch| match &batch.body {
-                        fyrr_core::connector::BatchBody::PrincipalSnapshot(part) => Some(part),
-                        _ => None,
-                    })
-                    .collect();
-                let whole = parts.len() == held.len()
-                    && parts.iter().enumerate().all(|(i, part)| {
-                        usize::try_from(part.part).is_ok_and(|n| n == i)
-                            && part.snapshot_id == parts[0].snapshot_id
-                            && part.last == (i + 1 == parts.len())
-                    });
-                let unchanged = !replaces_rejection
-                    && whole
-                    && !pending.confirmed_waits
-                    && self
-                        .rt
-                        .block_on(crate::membership::published_members_equal(
-                            self.config,
-                            &self.source.id,
-                            &held,
-                        ))?;
-                if unchanged {
-                    if let Some(last) = held.last() {
-                        state.cursor = Some(last.cursor.end.clone());
-                    }
-                } else {
-                    for batch in &held {
-                        self.rt.block_on(crate::prepare::non_content(
-                            self.config,
-                            &self.source.id,
-                            batch,
-                            state,
-                            self.lease,
-                            base.clone(),
-                            false,
-                        ))?;
-                    }
-                }
-            }
-            if replaces_rejection && self.kind == SyncKind::Members {
-                let batch = ConnectorBatch {
-                    schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
-                    source_id: self.source.id.clone(),
-                    kind: self.kind,
-                    cursor: fyrr_core::connector::CursorStep {
-                        start: state.cursor.clone(),
-                        end: state.cursor.clone().unwrap_or_else(|| "complete".into()),
-                    },
-                    body: fyrr_core::connector::BatchBody::PrincipalSnapshot(
-                        fyrr_core::connector::PrincipalSnapshotPart {
-                            snapshot_id: format!("complete-{}", state.sequence),
-                            part: 0,
-                            last: false,
-                            users: Vec::new(),
-                            groups: Vec::new(),
-                        },
-                    ),
-                };
-                self.rt.block_on(crate::prepare::non_content(
-                    self.config,
-                    &self.source.id,
-                    &batch,
-                    state,
-                    self.lease,
-                    base.clone(),
-                    true,
-                ))?;
-            }
+            self.members_end(&held, state, context)?;
             Ok(checker.stats)
         })();
         if let Some(code) = *callback_failure
@@ -476,5 +458,95 @@ impl Preparation<'_> {
             return Err(code);
         }
         outcome
+    }
+
+    /// The end of a members read: the whole snapshot it held is written only
+    /// when it changes the published members, and a read that replaces a
+    /// rejected generation ends with a complete-read envelope.
+    fn members_end(
+        &self,
+        held: &[ConnectorBatch],
+        state: &mut CursorState,
+        context: ReadContext<'_>,
+    ) -> Result<()> {
+        let ReadContext {
+            base,
+            pending,
+            replaces_rejection,
+            ..
+        } = context;
+        if !held.is_empty() {
+            // Only a whole snapshot, parts 0 to last, can be compared.
+            let parts: Vec<_> = held
+                .iter()
+                .filter_map(|batch| match &batch.body {
+                    fyrr_core::connector::BatchBody::PrincipalSnapshot(part) => Some(part),
+                    _ => None,
+                })
+                .collect();
+            let whole = parts.len() == held.len()
+                && parts.iter().enumerate().all(|(i, part)| {
+                    usize::try_from(part.part).is_ok_and(|n| n == i)
+                        && part.snapshot_id == parts[0].snapshot_id
+                        && part.last == (i + 1 == parts.len())
+                });
+            let unchanged = !replaces_rejection
+                && whole
+                && !pending.confirmed_waits
+                && self
+                    .rt
+                    .block_on(crate::membership::published_members_equal(
+                        self.config,
+                        &self.source.id,
+                        held,
+                    ))?;
+            if unchanged {
+                if let Some(last) = held.last() {
+                    state.cursor = Some(last.cursor.end.clone());
+                }
+            } else {
+                for batch in held {
+                    self.rt.block_on(crate::prepare::non_content(
+                        self.config,
+                        &self.source.id,
+                        batch,
+                        state,
+                        self.lease,
+                        base.clone(),
+                        false,
+                    ))?;
+                }
+            }
+        }
+        if replaces_rejection && self.kind == SyncKind::Members {
+            let batch = ConnectorBatch {
+                schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+                source_id: self.source.id.clone(),
+                kind: self.kind,
+                cursor: fyrr_core::connector::CursorStep {
+                    start: state.cursor.clone(),
+                    end: state.cursor.clone().unwrap_or_else(|| "complete".into()),
+                },
+                body: fyrr_core::connector::BatchBody::PrincipalSnapshot(
+                    fyrr_core::connector::PrincipalSnapshotPart {
+                        snapshot_id: format!("complete-{}", state.sequence),
+                        part: 0,
+                        last: false,
+                        users: Vec::new(),
+                        groups: Vec::new(),
+                    },
+                ),
+            };
+            self.rt.block_on(crate::prepare::non_content(
+                self.config,
+                &self.source.id,
+                &batch,
+                state,
+                self.lease,
+                base.clone(),
+                true,
+            ))?;
+        }
+        Ok(())
     }
 }
