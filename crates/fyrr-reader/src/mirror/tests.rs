@@ -1673,19 +1673,24 @@ async fn a_damaged_or_unrecorded_page_is_fetched_again() {
     assert_eq!(f.mirror.totals().requests, requests);
 }
 
+/// An object whose bytes changed, at its size or longer, fails closed and
+/// drops the pages kept of it.
 #[tokio::test]
 async fn a_changed_object_fails_closed_and_drops_its_pages() {
-    let f = PagedFixture::new("pages-changed", 1 << 20).await;
-    f.read(0..100).await.unwrap();
-    f.source
-        .put(&f.path, PagedFixture::bytes(1).into())
-        .await
-        .unwrap();
-    assert!(f.read(50_000..50_100).await.is_err());
-    assert!(!f.exists("sparse") && !f.exists("map"));
-    // A size that differs from the manifest fails too.
-    f.source.put(&f.path, vec![0; 10].into()).await.unwrap();
-    assert!(f.read(0..5).await.is_err());
+    for (name, changed) in [
+        ("pages-changed", PagedFixture::bytes(1)),
+        ("pages-size", vec![0; 2 * PAGED_SIZE]),
+    ] {
+        let f = PagedFixture::new(name, 1 << 20).await;
+        f.read(0..100).await.unwrap();
+        assert!(f.exists("sparse"), "{name}");
+        f.source.put(&f.path, changed.into()).await.unwrap();
+        assert!(f.read(50_000..50_100).await.is_err(), "{name}");
+        assert!(!f.exists("sparse") && !f.exists("map"), "{name}");
+        // A size that differs from the manifest fails too.
+        f.source.put(&f.path, vec![0; 10].into()).await.unwrap();
+        assert!(f.read(0..5).await.is_err(), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -1774,58 +1779,52 @@ async fn pages_of_a_new_map_generation_are_verified_again() {
     );
 }
 
-#[tokio::test]
-async fn a_size_change_drops_the_kept_pages() {
-    let f = PagedFixture::new("pages-size", 1 << 20).await;
-    f.read(0..100).await.unwrap();
-    assert!(f.exists("sparse"));
-    // A longer object: the range is still served, with another size.
-    f.source
-        .put(&f.path, vec![0; 2 * PAGED_SIZE].into())
-        .await
-        .unwrap();
-    assert!(f.read(50_000..50_100).await.is_err());
-    assert!(!f.exists("sparse") && !f.exists("map"));
-}
-
+/// A complete copy that fails verification is downloaded again whole by the
+/// next read of a new process, also when the mirror's free room is less than
+/// its size: its own room is released first.
 #[tokio::test]
 async fn a_damaged_complete_file_is_downloaded_again() {
-    let f = PagedFixture::new("pages-damaged-blob", 1 << 20).await;
-    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&f.blob)
-        .unwrap()
-        .write_all(b"rot")
-        .unwrap();
-    // A new process verifies the complete file before trusting it.
-    let restarted = Arc::new({
-        let mut restarted = MirrorStore::new(f.directory.clone(), 1 << 20).unwrap();
-        Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
-        restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
-        restarted
-    });
-    let _lease = restarted.pin(&f.files).await.unwrap();
-    let store = restarted.wrap("s3$bucket", f.source.clone());
-    let expected = PagedFixture::bytes(0);
-    assert_eq!(
-        store.get_range(&f.path, 0..10).await.unwrap().to_vec(),
-        expected[..10]
-    );
-    assert_eq!(
-        store
-            .get_range(&f.path, 5_000..5_010)
-            .await
+    for (name, max_bytes) in [
+        ("pages-damaged-blob", 1 << 20),
+        ("pages-damaged-tight", 150_000),
+    ] {
+        let f = PagedFixture::new(name, max_bytes).await;
+        f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f.blob)
             .unwrap()
-            .to_vec(),
-        expected[5_000..5_010]
-    );
-    assert_eq!(
-        restarted.totals().requests,
-        1,
-        "one whole download heals it"
-    );
-    assert!(!f.exists("sparse"));
+            .write_all(b"rot")
+            .unwrap();
+        // A new process verifies the complete file before trusting it.
+        let restarted = Arc::new({
+            let mut restarted = MirrorStore::new(f.directory.clone(), max_bytes).unwrap();
+            Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
+            restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
+            restarted
+        });
+        let _lease = restarted.pin(&f.files).await.unwrap();
+        let store = restarted.wrap("s3$bucket", f.source.clone());
+        let expected = PagedFixture::bytes(0);
+        for range in [0..10_usize, 5_000..5_010, 90_000..90_100] {
+            assert_eq!(
+                store
+                    .get_range(&f.path, range.start as u64..range.end as u64)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+                expected[range],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            restarted.totals().requests,
+            1,
+            "{name}: one whole download heals it"
+        );
+        assert!(!f.exists("sparse"), "{name}");
+        assert!(restarted.verified_file(&f.blob).await.unwrap(), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -2283,46 +2282,6 @@ async fn an_evicting_fill_without_room_makes_no_request() {
     assert_eq!((totals.requests, totals.bytes), (1, 100_000));
     assert_eq!(blob_bytes(&directory), 100_000);
     std::fs::remove_dir_all(directory).unwrap();
-}
-
-/// A complete copy that fails verification is replaced by the next read even
-/// when the mirror's free room is less than its size: its own room is
-/// released first.
-#[tokio::test]
-async fn a_damaged_complete_file_on_a_tight_mirror_is_replaced() {
-    let f = PagedFixture::new("pages-damaged-tight", 150_000).await;
-    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&f.blob)
-        .unwrap()
-        .write_all(b"rot")
-        .unwrap();
-    let restarted = Arc::new({
-        let mut restarted = MirrorStore::new(f.directory.clone(), 150_000).unwrap();
-        Arc::get_mut(&mut restarted.shared).unwrap().whole_bytes = 0;
-        restarted.bind_dataset("s3://bucket/dataset.lance").unwrap();
-        restarted
-    });
-    let _lease = restarted.pin(&f.files).await.unwrap();
-    let store = restarted.wrap("s3$bucket", f.source.clone());
-    let expected = PagedFixture::bytes(0);
-    for range in [0..10_usize, 5_000..5_010, 90_000..90_100] {
-        assert_eq!(
-            store
-                .get_range(&f.path, range.start as u64..range.end as u64)
-                .await
-                .unwrap()
-                .to_vec(),
-            expected[range]
-        );
-    }
-    assert_eq!(
-        restarted.totals().requests,
-        1,
-        "one whole download heals it"
-    );
-    assert!(restarted.verified_file(&f.blob).await.unwrap());
 }
 
 /// A pinned file read past a mirror without room for it has the size its

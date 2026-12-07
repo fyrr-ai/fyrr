@@ -916,45 +916,46 @@ fn keeps_none(location: &str) {
     }
 }
 
-/// Signed and anonymous access with one static key are two locations.
+/// Signed and anonymous access with one static key, two container
+/// authorization tokens, and a proxy: each pair is two locations, and neither
+/// keeps an input.
 #[test]
-fn anonymous_access_is_another_location() {
+fn another_signature_token_or_proxy_is_another_location() {
     let key = [
         ("AWS_ACCESS_KEY_ID", "AKIAKEYONE"),
         ("AWS_SECRET_ACCESS_KEY", "secret-one"),
     ];
-    let signed = s3_location(&key);
-    let anonymous = s3_location(&[key[0], key[1], ("AWS_SKIP_SIGNATURE", "true")]);
-    assert_ne!(signed, anonymous);
-    keeps_none(&signed);
-    keeps_none(&anonymous);
-}
-
-/// Two container authorization tokens are two locations.
-#[test]
-fn another_container_token_is_another_location() {
-    let token = |file: &str| {
-        s3_location(&[
+    let token = |file| {
+        [
             (
                 "AWS_CONTAINER_CREDENTIALS_FULL_URI",
                 "http://169.254.170.23/v1/credentials",
             ),
             ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", file),
-        ])
+        ]
     };
-    assert_ne!(token("/var/run/one"), token("/var/run/two"));
-    keeps_none(&token("/var/run/one"));
-}
-
-/// A proxy is another location.
-#[test]
-fn a_proxy_is_another_location() {
-    let proxied = s3_location(&[(
+    let proxy = [(
         "AWS_PROXY_URL",
         "http://proxy-user:proxy-pass@proxy.example:3128",
-    )]);
-    assert_ne!(s3_location(&[]), proxied);
-    keeps_none(&proxied);
+    )];
+    for (case, one, other) in [
+        (
+            "anonymous",
+            &key[..],
+            &[key[0], key[1], ("AWS_SKIP_SIGNATURE", "true")][..],
+        ),
+        (
+            "container token",
+            &token("/var/run/one")[..],
+            &token("/var/run/two")[..],
+        ),
+        ("proxy", &[][..], &proxy[..]),
+    ] {
+        let (one, other) = (s3_location(one), s3_location(other));
+        assert_ne!(one, other, "{case}");
+        keeps_none(&one);
+        keeps_none(&other);
+    }
 }
 
 /// A root that is no UTF-8 is keyed by its bytes.

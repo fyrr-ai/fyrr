@@ -664,6 +664,12 @@ mod tests {
             assert_eq!(resolve(&mut schema, name, &value), Ok(typed));
             assert_eq!(schema[name], kind);
         }
+        // A null is valid and infers nothing.
+        assert_eq!(
+            resolve(&mut schema, "f", &json!(null)),
+            Ok(AttributeValue::Null)
+        );
+        assert!(!schema.contains_key("f"));
     }
 
     #[test]
@@ -697,16 +703,6 @@ mod tests {
             );
         }
         assert_eq!(schema.len(), 3);
-    }
-
-    #[test]
-    fn a_null_is_valid_and_infers_nothing() {
-        let mut schema = AttributeSchema::new();
-        assert_eq!(
-            resolve(&mut schema, "a", &json!(null)),
-            Ok(AttributeValue::Null)
-        );
-        assert!(schema.is_empty());
     }
 
     #[test]
@@ -836,14 +832,23 @@ mod tests {
         }
     }
 
+    /// A string at the value bound is taken; one byte more, in a string, an
+    /// array element or a bytes value, is too large.
     #[test]
-    fn an_array_element_and_a_bytes_value_are_bounded() {
+    fn a_value_is_bounded_at_its_edge() {
         let mut schema = schema(&[
+            ("a", AttributeType::String),
             ("tags", AttributeType::Array(ElementType::String)),
             ("blob", AttributeType::Bytes),
         ]);
-        let over = "x".repeat(MAX_VALUE_BYTES + 1);
-        for (name, value) in [("tags", json!(["a", over])), ("blob", json!(over))] {
+        let at = "x".repeat(MAX_VALUE_BYTES);
+        assert!(resolve(&mut schema, "a", &json!(at)).is_ok());
+        let over = format!("{at}x");
+        for (name, value) in [
+            ("a", json!(over)),
+            ("tags", json!(["a", over])),
+            ("blob", json!(over)),
+        ] {
             assert_eq!(
                 resolve(&mut schema, name, &value),
                 Err(AttributeError::ValueTooLarge),
@@ -886,27 +891,6 @@ mod tests {
         for name in ["a", "a1", "a_b", "created_at"] {
             assert_eq!(check_name(name), Ok(()), "{name}");
         }
-    }
-
-    #[test]
-    fn the_name_bound_holds_at_its_edge() {
-        let at = "a".repeat(MAX_NAME_BYTES);
-        assert_eq!(check_name(&at), Ok(()));
-        assert_eq!(
-            check_name(&format!("{at}a")),
-            Err(AttributeError::NameInvalid)
-        );
-    }
-
-    #[test]
-    fn the_value_bound_holds_at_its_edge() {
-        let mut schema = schema(&[("a", AttributeType::String)]);
-        let at = "x".repeat(MAX_VALUE_BYTES);
-        assert!(resolve(&mut schema, "a", &json!(at)).is_ok());
-        assert_eq!(
-            resolve(&mut schema, "a", &json!(format!("{at}x"))),
-            Err(AttributeError::ValueTooLarge)
-        );
     }
 
     #[test]
