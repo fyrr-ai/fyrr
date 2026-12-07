@@ -501,12 +501,13 @@ fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
 
 /// The checked writes by filter of the request. The filters are compiled as
 /// the committer will compile them, so that one it cannot is refused here; the
-/// documents they match are found by the committer. The revision is set with
-/// the sequence of the envelope.
+/// documents they match are found by the committer. They carry `revision`, the
+/// request's.
 pub(super) fn checked_filter_writes(
     body: &mut Payload,
     config: &Config,
     text_key: &str,
+    revision: &str,
 ) -> Result<Option<FilterWrites>, ApiError> {
     let compiles = |filter: &Filter| {
         fyrr_reader::filter_sql(filter, &config.namespace.settings.attributes)
@@ -536,7 +537,7 @@ pub(super) fn checked_filter_writes(
         })
         .transpose()?;
     Ok(Some(FilterWrites {
-        source_revision: format!("rev-{}", u64::MAX),
+        source_revision: revision.to_owned(),
         revision_order: i64::MAX,
         delete,
         patch,

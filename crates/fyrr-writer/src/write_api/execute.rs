@@ -22,7 +22,10 @@ fn api_source() -> SourceConfig {
 }
 
 /// The request's documents as the changes of one envelope, checked as the
-/// connector path checks what it quarantines: a request is refused whole.
+/// connector path checks what it quarantines: a request is refused whole. Every
+/// document it writes carries `revision`, the request's; the committer sets
+/// their order.
+#[allow(clippy::too_many_arguments)]
 fn changes(
     config: &Config,
     rows: Vec<Upsert>,
@@ -31,13 +34,13 @@ fn changes(
     mut conditions: BTreeMap<String, Filter>,
     filter_writes: Option<FilterWrites>,
     attributes: &[(String, arrow_array::ArrayRef)],
+    revision: &str,
 ) -> Result<Vec<ContentChange>, ApiError> {
     let change = |op, root_id: String| DocumentChange {
         op,
         root_id,
-        // The revision is set with the sequence of the envelope; until then the
-        // longest it can be, so that the bounds checked now are those of the envelope.
-        source_revision: (op == ChangeOp::Upsert).then(|| format!("rev-{}", u64::MAX)),
+        // A delete states it only once checked: its size never refuses it.
+        source_revision: (op == ChangeOp::Upsert).then(|| revision.to_owned()),
         revision_order: Some(i64::MAX),
         expected_prior_revision: None,
         permission_revision: None,
@@ -93,8 +96,8 @@ fn changes(
         ContentChange::Present(EnvelopeDocument {
             root_id,
             intent: DocumentIntent::Patch,
-            // Set with the sequence of the envelope, as an upsert's are.
-            source_revision: Some(format!("rev-{}", u64::MAX)),
+            // The only unchanged observations of this source are its patches.
+            source_revision: Some(revision.to_owned()),
             revision_order: Some(i64::MAX),
             expected_prior_revision: None,
             permission_revision: None,
@@ -105,6 +108,14 @@ fn changes(
     }));
     changes.extend(filter_writes.map(|writes| ContentChange::Where(Box::new(writes))));
     crate::prepare::check_atomic(config, &source, &changes, attributes)?;
+    // A delete states it too: its marker tells that this request wrote it.
+    for change in &mut changes {
+        if let ContentChange::Write(change, _) = change
+            && change.op == ChangeOp::Delete
+        {
+            change.source_revision = Some(revision.to_owned());
+        }
+    }
     Ok(changes)
 }
 
@@ -182,6 +193,7 @@ async fn check(
     mut settings: NamespaceSettings,
     added: AttributeSchema,
     body: Payload,
+    revision: &str,
 ) -> Result<CheckedRequest, ApiError> {
     settings.namespace.attributes.extend(added.clone());
     let config = process.with_settings(&settings).ok_or(match head {
@@ -193,7 +205,8 @@ async fn check(
     // Only an upsert builds a fragment, so only it needs the table's columns.
     let table = head.filter(|_| !body.upserts.0.is_empty());
     let order = attribute_order(&config, table).await?;
-    off_runtime(move || checked_request(config, settings, added, body, order)).await?
+    let revision = revision.to_owned();
+    off_runtime(move || checked_request(config, settings, added, body, order, &revision)).await?
 }
 
 /// `work` on a blocking thread. A panic in it answers as one in the request's
@@ -213,6 +226,7 @@ fn checked_request(
     added: AttributeSchema,
     mut body: Payload,
     order: Vec<String>,
+    revision: &str,
 ) -> Result<CheckedRequest, ApiError> {
     let text_key = config
         .namespace
@@ -221,7 +235,7 @@ fn checked_request(
         .as_ref()
         .map_or("text", |api| api.text_attribute.as_str());
     let (rows, attributes, patches, conditions) = checked(&mut body, &config, text_key, order)?;
-    let filter_writes = checked_filter_writes(&mut body, &config, text_key)?;
+    let filter_writes = checked_filter_writes(&mut body, &config, text_key, revision)?;
     let (upserted, deleted) = (rows.len() as u64, body.deletes.0.len() as u64);
     if upserted + deleted + patches.len() as u64 == 0
         && filter_writes.is_none()
@@ -245,6 +259,7 @@ fn checked_request(
             conditions,
             filter_writes,
             &attributes,
+            revision,
         )?,
         settings,
         config,
@@ -389,7 +404,11 @@ pub(super) async fn execute(
     // What the request touches, once its rows are checked: a request that
     // arrived after it and touches the same is published after it.
     let anything = existing.is_none() || requested.is_some() || !added.is_empty();
-    let mut request = check(config, existing.as_ref(), settings, added, body).await?;
+    // The write's ID, and with it the revision every document it writes
+    // carries, so that its rows are checked with the revision they are written with.
+    let envelope_id = new_id()?;
+    let revision = format!("rev-{}", &envelope_id[4..20]);
+    let mut request = check(config, existing.as_ref(), settings, added, body, &revision).await?;
     turn.touches(touches(anything, &request.changes));
     // Other requests prepare meanwhile: the cache is this request's only
     // while it embeds.
@@ -421,15 +440,13 @@ pub(super) async fn execute(
         durable(config).await?;
         return Ok(request.answer(Applied::default()));
     }
-    let envelope_id = new_id()?;
-    let revision = format!("rev-{}", &envelope_id[4..20]);
     let staged = Arc::<Staged>::default();
     let published = async {
         let envelope = crate::prepare::atomic(
             config,
             &api_source(),
             envelope_id,
-            with_revision(changes, &revision),
+            changes,
             &mut embedding,
             &attributes,
             &staged,
@@ -472,25 +489,6 @@ fn new_id() -> Result<String> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
     Ok(format!("env-{}", hex::encode(id)))
-}
-
-/// `changes` with the revision of their request, which every document it writes
-/// carries. The committer sets their order.
-fn with_revision(mut changes: Vec<ContentChange>, revision: &str) -> Vec<ContentChange> {
-    for change in &mut changes {
-        let stated = match change {
-            // A delete states it too: its marker tells that this request wrote it.
-            ContentChange::Write(change, _) => &mut change.source_revision,
-            // The only unchanged observations of this source are its patches.
-            ContentChange::Present(document) => &mut document.source_revision,
-            ContentChange::Where(writes) => {
-                revision.clone_into(&mut writes.source_revision);
-                continue;
-            }
-        };
-        *stated = Some(revision.to_owned());
-    }
-    changes
 }
 
 /// Removes the data files of a write that failed, unless it is not known to be
@@ -646,10 +644,17 @@ mod tests {
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
             let checked = tokio::spawn(async move {
-                check(&config, Some(&head), settings, AttributeSchema::new(), body)
-                    .await
-                    .map(|request| request.upserted)
-                    .map_err(|ApiError(status, code)| (status, code))
+                check(
+                    &config,
+                    Some(&head),
+                    settings,
+                    AttributeSchema::new(),
+                    body,
+                    "rev-0",
+                )
+                .await
+                .map(|request| request.upserted)
+                .map_err(|ApiError(status, code)| (status, code))
             })
             .await
             .unwrap();
