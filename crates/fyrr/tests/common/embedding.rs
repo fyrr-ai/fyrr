@@ -20,6 +20,8 @@ pub struct State {
     released: tokio::sync::Notify,
     vectors: Mutex<BTreeMap<(String, String), Vec<f32>>>,
     rejected: Mutex<BTreeSet<String>>,
+    /// Texts the provider refuses with `401`, as for a key it does not take.
+    refused: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,11 @@ impl Provider {
 
     pub fn reject(&self, text: &str) {
         self.state.rejected.lock().unwrap().insert(text.into());
+    }
+
+    /// The provider answers `401` to a call that embeds `text`.
+    pub fn refuse(&self, text: &str) {
+        self.state.refused.lock().unwrap().insert(text.into());
     }
 
     pub fn insert(&self, role: &str, text: &str, vector: Vec<f32>) {
@@ -204,6 +211,17 @@ async fn embeddings(
             .unwrap();
     }
     let dimension = if mode == 2 { 512 } else { requested_dimension };
+    let refused = service.state.refused.lock().unwrap().clone();
+    if inputs
+        .iter()
+        .any(|input| input.as_str().is_some_and(|text| refused.contains(text)))
+    {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "fixture_input_refused",
+        )
+            .into_response();
+    }
     let mut rows = Vec::new();
     for index in (0..inputs.len()).rev() {
         let text = inputs[index].as_str().unwrap();

@@ -1180,8 +1180,8 @@ impl ErrorCode {
                 "the scan of the request reads more rows than the reader's bound"
             }
             Self::EmbeddingProviderRefused => {
-                "the embedding provider refused the request (400, 401, 403, 404 or 422): \
-                 the reader's embedding configuration or credentials need a change"
+                "the embedding provider refused the text of an exact search (400, 401, 403, \
+                 404 or 422): the reader's embedding endpoint, model or key needs a change"
             }
         }
     }

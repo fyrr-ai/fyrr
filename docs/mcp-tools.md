@@ -361,7 +361,7 @@ A failed tool call returns `isError: true` with a structured error
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. |
-| `embedding_provider_refused` | no | The embedding provider refused the request (400, 401, 403, 404 or 422): the reader's embedding configuration or credentials need a change. |
+| `embedding_provider_refused` | no | The embedding provider refused the text of an exact search (400, 401, 403, 404 or 422): the reader's embedding endpoint, model or key needs a change. |
 
 HTTP boundary refusals (authentication, rate, size and connection limits)
 are HTTP statuses with a body `{"error":"<code>"}`, not tool results.

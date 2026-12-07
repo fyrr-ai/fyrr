@@ -791,7 +791,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | `busy` | `503` | The in-flight limit, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
-| `embedding_provider_refused` | `424` | The embedding provider answered `400`, `401`, `403`, `404` or `422` to the query's embedding: its endpoint, model or key in `[embedding]` is wrong. The same request fails again until the configuration is fixed. |
+| `embedding_provider_refused` | `424` | An `exact` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. Without `exact` the query answers from the lexical lane, with `degraded: ["dense"]`. |
 | `forbidden` | `403` | An API key lacks the role the route needs or may not act in this namespace. This code is not a tool error: only the HTTP boundary answers it. |
 | `too_many_namespaces` | `400` | The [namespace list](#listing-namespaces) matches more than 10,000 names. Only the HTTP boundary answers it. |
 

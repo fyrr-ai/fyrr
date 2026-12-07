@@ -9,13 +9,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
-- **Breaking:** an embedding provider that refuses a request (`400`, `401`, `403`, `404`
-  or `422`) is reported with the new code `embedding_provider_refused`, which is not
-  retryable, instead of `embedding_provider_unavailable`: over HTTP `424` without
-  `Retry-After` (a reader query, a write API request), in MCP a tool error with
-  `retryable: false`, and in `writer sync` and the worker reports. The same request fails
-  again until the `[embedding]` endpoint, model or key is fixed. `429` and `5xx` stay
-  `embedding_provider_unavailable` and are retried
+- **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
+  `422`) is reported with the new code `embedding_provider_refused`, which is not
+  retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`
+  over HTTP (it was `503 storage_unavailable`) and a tool error with `retryable: false` in
+  MCP (it was `storage_unavailable`); a search without `exact` still answers from the
+  lexical lane with `degraded: ["dense"]`. A write API request whose texts it refuses
+  answers `424` (it was `503 unavailable`), and `writer sync` reports the code (it was
+  `embedding_provider_unavailable`). The same request fails again until the
+  `[embedding]` endpoint, model or key is fixed. `429` and `5xx` are retried as before
   ([#922](https://github.com/fyrr-ai/fyrr/issues/922)).
 
 - A filter time whose year in UTC falls outside 0000–9999, also one that only its offset
