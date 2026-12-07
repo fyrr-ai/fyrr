@@ -235,11 +235,10 @@ pub(crate) async fn purge(
                 &dataset,
                 head,
                 work,
-                &[],
-                true,
-                false,
-                None,
-                None,
+                commit::PublishOptions {
+                    acl_changed: true,
+                    ..commit::PublishOptions::default()
+                },
             )
             .await?;
         }

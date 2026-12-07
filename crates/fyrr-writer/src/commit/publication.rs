@@ -5,45 +5,40 @@ use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
 use lance_index::metrics::NoOpMetricsCollector;
 
+/// What a publication records besides its dataset, head and lineage. The default
+/// applies no envelope, changes no rights, completes no maintenance, carries the
+/// manifest before's indexes and reads that manifest again.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PublishOptions<'a> {
+    /// The envelopes it applies; the head names those it rejects.
+    pub(crate) applied: &'a [&'a PreparedEnvelope],
+    pub(crate) acl_changed: bool,
+    pub(crate) maintenance_completed: bool,
+    /// The options of the indexes that stand as they were built: the manifest
+    /// before's by default. An index that is not in it was built by this work,
+    /// with the analyzer of the settings.
+    pub(crate) carry: Option<&'a AttributeIndexes>,
+    /// The manifest a caller has read with [`rewritable_manifest`], and the head
+    /// pointer it read it by.
+    pub(crate) checked: Option<(&'a ContentPointer, &'a ContentManifest)>,
+}
+
 /// Publish native work through the same immutable manifest and fenced head CAS.
-/// `applied` are the envelopes it applies; the head names those it rejects.
-/// `carry` holds the options of the indexes that stand as they were built: the
-/// manifest before's by default. An index that is not in it was built by this
-/// work, with the analyzer of the settings. `checked` is the manifest a
-/// caller has read with [`rewritable_manifest`], and the head pointer it read it by.
 /// It returns the manifest it wrote, and the pointer the head names it by.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish(
     config: &Config,
     lease: &LeaseGuard,
     dataset: &Dataset,
     mut head: ServingHead,
     lineage: CommitLineage,
-    applied: &[&PreparedEnvelope],
-    acl_changed: bool,
-    maintenance_completed: bool,
-    carry: Option<&AttributeIndexes>,
-    checked: Option<(&ContentPointer, &ContentManifest)>,
+    options: PublishOptions<'_>,
 ) -> Result<(ContentPointer, ContentManifest)> {
     // Reading the manifest again stopped a writer whose lease ran out, as the
     // next one may have removed it: without that read, the lease stops it first.
-    if checked.is_some() {
+    if options.checked.is_some() {
         lease.head().await?;
     }
-    let manifest = write_manifest(
-        config,
-        dataset,
-        &mut head,
-        &lineage,
-        1,
-        applied,
-        acl_changed,
-        maintenance_completed,
-        carry,
-        checked,
-        None,
-    )
-    .await?;
+    let manifest = write_manifest(config, dataset, &mut head, &lineage, 1, options, None).await?;
     verify_lineage(dataset, &lineage).await?;
     let pointer = head
         .content
@@ -59,20 +54,22 @@ pub(crate) async fn publish(
 /// namespace's first head is written by its copy. `first_sequence` is the
 /// sequence of the first publication of a head that has none; a copy continues
 /// its source's, which the rows' publication sequences are compared against.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest(
     config: &Config,
     dataset: &Dataset,
     head: &mut ServingHead,
     lineage: &CommitLineage,
     first_sequence: u64,
-    applied: &[&PreparedEnvelope],
-    acl_changed: bool,
-    maintenance_completed: bool,
-    carry: Option<&AttributeIndexes>,
-    checked: Option<(&ContentPointer, &ContentManifest)>,
+    options: PublishOptions<'_>,
     copied_from: Option<&ContentManifest>,
 ) -> Result<ContentManifest> {
+    let PublishOptions {
+        applied,
+        acl_changed,
+        maintenance_completed,
+        carry,
+        checked,
+    } = options;
     let (store, root) = namespace_store(config)?;
     // A manifest is immutable: the one checked by the pointer the head still holds is it.
     let read;
@@ -537,11 +534,10 @@ mod tests {
             &dataset,
             head,
             lineage,
-            &[],
-            false,
-            false,
-            None,
-            checked,
+            PublishOptions {
+                checked,
+                ..PublishOptions::default()
+            },
         )
         .await;
         assert_eq!(published.err(), Some(WriterError::LeaseLost));

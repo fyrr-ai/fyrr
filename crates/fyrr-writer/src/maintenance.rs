@@ -862,13 +862,15 @@ async fn publish(
         dataset,
         head,
         work,
-        &[],
-        acl_changed,
-        maintenance_completed,
-        carry,
-        checked
-            .as_ref()
-            .map(|(pointer, manifest)| (pointer, &**manifest)),
+        commit::PublishOptions {
+            acl_changed,
+            maintenance_completed,
+            carry,
+            checked: checked
+                .as_ref()
+                .map(|(pointer, manifest)| (pointer, &**manifest)),
+            ..commit::PublishOptions::default()
+        },
     )
     .await?;
     commit::hold_published(config, incarnation, &pointer, manifest)
