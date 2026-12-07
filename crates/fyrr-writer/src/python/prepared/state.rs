@@ -188,6 +188,10 @@ pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
     .map_err(|_| WriterError::PublicationInvalid)
 }
 
+/// A content envelope of this source: its path, ID, the ID before it and its
+/// bytes.
+type OwnContent = (Path, String, Option<String>, u64);
+
 /// An envelope body kept in the command's index: the stamp of the listing that
 /// showed it, and the body with the e-tag of the GET that read it.
 pub(super) type Kept = (String, fyrr_reader::storage::Held<PreparedEnvelope>);
@@ -214,7 +218,6 @@ pub(super) struct Pending {
 impl Preparation<'_> {
     pub(super) fn scan(&self, cache: &mut CommandCache, head: &ServingHead) -> Result<Pending> {
         let mut content_paths = Vec::new();
-        let mut source_pending = false;
         cache.refresh(self.config, self.rt, head)?;
         let index = &cache.index(self.config)?;
         let Snapshot { published, .. } = cache
@@ -246,6 +249,54 @@ impl Preparation<'_> {
         };
         let mut content_count = 0;
         let mut content_bytes = 0;
+        let (mut own_content, listed, mut source_pending) =
+            self.listed_envelopes(objects, store.as_ref(), index, published)?;
+        // Content of this source counts only on the chain from its cursor: an
+        // envelope that no cursor write confirmed never publishes.
+        if unlisted || !own_content.is_empty() {
+            let on_chain = self.chain_content(
+                &cursor,
+                unlisted,
+                (store.as_ref(), &root),
+                index,
+                published,
+                &mut own_content,
+            )?;
+            for (path, id, _, bytes) in own_content {
+                if !on_chain.contains(&id) {
+                    continue;
+                }
+                source_pending = true;
+                content_count += 1;
+                content_bytes += bytes;
+                content_paths.push(path);
+            }
+        }
+        Ok(Pending {
+            source_pending,
+            content_paths,
+            confirmed_waits: (cursor.last.as_ref())
+                .is_some_and(|last| !published.contains(&last.id)),
+            store,
+            bodies: index.clone(),
+            listed: Arc::new(listed),
+            content_count,
+            content_bytes,
+            rewind: rewind(published, &self.source.id, self.kind, &cursor),
+        })
+    }
+
+    /// The envelopes of this source among the listed `objects` that no
+    /// publication took: its content as (path, ID, previous, bytes), the paths
+    /// of the content read, and whether another kind of it, but members, waits.
+    fn listed_envelopes(
+        &self,
+        objects: Vec<object_store::ObjectMeta>,
+        store: &dyn ObjectStore,
+        index: &crate::scratch::index::Index,
+        published: &crate::commit::Taken,
+    ) -> Result<(Vec<OwnContent>, std::collections::BTreeSet<String>, bool)> {
+        let mut source_pending = false;
         // The content of this source, decided once the chain its cursor
         // confirmed is known: (path, ID, previous, bytes).
         let mut own_content = Vec::new();
@@ -272,7 +323,7 @@ impl Preparation<'_> {
                 // it: the worker of that source fails when it walks it.
                 let held: fyrr_reader::storage::Held<PreparedEnvelope> = match self
                     .rt
-                    .block_on(fyrr_reader::storage::Held::read(store.as_ref(), &path))
+                    .block_on(fyrr_reader::storage::Held::read(store, &path))
                 {
                     Ok(held) => held,
                     Err(fyrr_reader::storage::StorageError::PublicationInvalid) => continue,
@@ -301,88 +352,78 @@ impl Preparation<'_> {
                 source_pending = true;
             }
         }
-        // Content of this source counts only on the chain from its cursor: an
-        // envelope that no cursor write confirmed never publishes.
-        if unlisted || !own_content.is_empty() {
-            let state = if self.kind == SyncKind::Content {
-                Some(cursor.clone())
-            } else {
-                match self.rt.block_on(crate::sync_lease::CursorLease::peek(
-                    self.config,
-                    &self.source.id,
-                    SyncKind::Content,
-                )) {
-                    // A broken content chain holds its content, not another read.
-                    Err(WriterError::CursorInvalid) if unlisted => None,
-                    state => state?,
-                }
+        Ok((own_content, listed, source_pending))
+    }
+
+    /// The IDs of the content on the chain the content cursor confirmed, from
+    /// its last envelope back to one a publication took. A link that no
+    /// listing showed is read by ID and added to `own_content`.
+    fn chain_content(
+        &self,
+        cursor: &CursorState,
+        unlisted: bool,
+        (store, root): (&dyn ObjectStore, &Path),
+        index: &crate::scratch::index::Index,
+        published: &crate::commit::Taken,
+        own_content: &mut Vec<OwnContent>,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let state = if self.kind == SyncKind::Content {
+            Some(cursor.clone())
+        } else {
+            match self.rt.block_on(crate::sync_lease::CursorLease::peek(
+                self.config,
+                &self.source.id,
+                SyncKind::Content,
+            )) {
+                // A broken content chain holds its content, not another read.
+                Err(WriterError::CursorInvalid) if unlisted => None,
+                state => state?,
+            }
+        };
+        let links: BTreeMap<_, _> = own_content
+            .iter()
+            .map(|(_, id, previous, ..)| (id.clone(), previous.clone()))
+            .collect();
+        let mut on_chain = std::collections::BTreeSet::new();
+        let mut next = state.and_then(|state| state.last).map(|last| last.id);
+        while let Some(id) = next.take() {
+            // Nothing before one that a publication took is pending.
+            if published.contains(&id) || !on_chain.insert(id.clone()) {
+                break;
+            }
+            if let Some(previous) = links.get(&id) {
+                next.clone_from(previous);
+                continue;
+            }
+            // A link that no listing showed is read by ID, as the committer
+            // reads it, unless this command read it before.
+            let path = root.clone().join("envelopes").join(format!("{id}.json"));
+            let cached: Option<Kept> =
+                index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
+            let envelope = match cached {
+                Some((_, held)) => held.value,
+                None => match self
+                    .rt
+                    .block_on(crate::commit::stored_link(store, root, &id))
+                {
+                    Ok(Some(envelope)) => envelope,
+                    Ok(None) => break,
+                    Err(WriterError::PublicationInvalid) if unlisted => break,
+                    Err(error) => return Err(error),
+                },
             };
-            let links: BTreeMap<_, _> = own_content
-                .iter()
-                .map(|(_, id, previous, ..)| (id.clone(), previous.clone()))
-                .collect();
-            let mut on_chain = std::collections::BTreeSet::new();
-            let mut next = state.and_then(|state| state.last).map(|last| last.id);
-            while let Some(id) = next.take() {
-                // Nothing before one that a publication took is pending.
-                if published.contains(&id) || !on_chain.insert(id.clone()) {
-                    break;
-                }
-                if let Some(previous) = links.get(&id) {
-                    next.clone_from(previous);
-                    continue;
-                }
-                // A link that no listing showed is read by ID, as the committer
-                // reads it, unless this command read it before.
-                let path = root.clone().join("envelopes").join(format!("{id}.json"));
-                let cached: Option<Kept> =
-                    index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
-                let envelope = match cached {
-                    Some((_, held)) => held.value,
-                    None => match self.rt.block_on(crate::commit::stored_link(
-                        store.as_ref(),
-                        &root,
-                        &id,
-                    )) {
-                        Ok(Some(envelope)) => envelope,
-                        Ok(None) => break,
-                        Err(WriterError::PublicationInvalid) if unlisted => break,
-                        Err(error) => return Err(error),
-                    },
-                };
-                let EnvelopePayload::Content(payload) = &envelope.payload else {
-                    break;
-                };
-                own_content.push((
-                    path,
-                    id.clone(),
-                    envelope.previous.clone(),
-                    content_bytes_of(payload),
-                ));
-                next = envelope.previous;
-            }
-            for (path, id, _, bytes) in own_content {
-                if !on_chain.contains(&id) {
-                    continue;
-                }
-                source_pending = true;
-                content_count += 1;
-                content_bytes += bytes;
-                content_paths.push(path);
-            }
+            let EnvelopePayload::Content(payload) = &envelope.payload else {
+                break;
+            };
+            own_content.push((
+                path,
+                id.clone(),
+                envelope.previous.clone(),
+                content_bytes_of(payload),
+            ));
+            next = envelope.previous;
         }
-        Ok(Pending {
-            source_pending,
-            content_paths,
-            confirmed_waits: (cursor.last.as_ref())
-                .is_some_and(|last| !published.contains(&last.id)),
-            store,
-            bodies: index.clone(),
-            listed: Arc::new(listed),
-            content_count,
-            content_bytes,
-            rewind: rewind(published, &self.source.id, self.kind, &cursor),
-        })
+        Ok(on_chain)
     }
 
     /// The cursor state, whether the kind is not due, and whether this read
