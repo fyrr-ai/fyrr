@@ -319,6 +319,7 @@ pub(super) async fn execute(
         room,
         gate,
         cache,
+        spent,
         turn,
     } = held;
     let requested = match &body.settings {
@@ -409,7 +410,7 @@ pub(super) async fn execute(
     let revision = format!("rev-{}", &envelope_id[4..20]);
     // Other requests prepare meanwhile: the cache is this request's only
     // while it embeds.
-    let mut embedding = WriterEmbedding::open_shared(config, API_SOURCE_ID, cache)?;
+    let mut embedding = WriterEmbedding::open_shared(config, API_SOURCE_ID, cache, spent)?;
     let staged = Arc::<Staged>::default();
     let published = async {
         let envelope = crate::prepare::atomic(

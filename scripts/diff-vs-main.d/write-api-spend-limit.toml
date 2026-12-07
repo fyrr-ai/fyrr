@@ -1,0 +1,73 @@
+# #922 (E595-10): the embedding spend limit of the write API is the `writer serve`
+# process's, as the reader's and `writer sync`'s are, not each request's. The
+# process's limit is 40 (`FYRR_WRITER_EMBEDDING_CAP`), a call reserves 10, and a
+# write whose texts are embedded makes two: the model check and the embedding.
+# Main gives every request a limit of its own and accepts every write; the branch
+# refuses the third with `503 embedding_spend_limit_exceeded`, without
+# `Retry-After`. A write that brings its vector embeds nothing and is accepted.
+
+storage = ["local"]
+
+[[expect]]
+match = '^third write \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
+why = "the process's limit is used up by the first two writes: the third is refused, not retried"
+required = true
+
+[[expect]]
+match = '^(third write|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
+why = "the third write is not published: one document, its rows and its publication fewer, and what the snapshots and requests read of them"
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+env = { FYRR_WRITER_EMBEDDING_CAP = "40" }
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "first write"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "one", text = "the first text to embed" }] } }
+
+[[step]]
+name = "second write"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "two", text = "the second text to embed" }] } }
+
+[[step]]
+name = "third write"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "three", text = "the third text to embed" }] } }
+
+[[step]]
+name = "a write with its vector"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "four", text = "a text with its vector", vector = { "$vector" = 0 } }] } }
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]

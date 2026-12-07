@@ -4530,3 +4530,71 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
         "the delete is published"
     );
 }
+
+/// The embedding spend limit of the write API is the `writer serve` process's
+/// (#922), as the reader's is: once the calls of its requests reserved
+/// `limit_microusd`, a write whose texts need embedding is refused,
+/// `503 embedding_spend_limit_exceeded` without `Retry-After`, until the process
+/// starts again. A write that brings its vectors embeds nothing and is accepted.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let limited = text.replace(
+        "spend = { limit_microusd = 1000000, max_call_microusd = 10 }",
+        "spend = { limit_microusd = 40, max_call_microusd = 10 }",
+    );
+    assert_ne!(limited, text);
+    std::fs::write(&config, limited).unwrap();
+    let texts: Vec<String> = (0..8).map(|n| format!("text to embed {n}")).collect();
+    embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let write = |n: usize| json!({"upserts": [{"id": format!("d{n}"), "text": texts[n]}]});
+    let writer = Writer::start(&config, &root, address).await;
+    // Each write would fit a limit of its own: the process's runs out.
+    let mut accepted = 0;
+    let refused = loop {
+        assert!(accepted < 6, "the writes of a process have no common limit");
+        let response = writer
+            .documents("dense-fixture")
+            .bearer_auth(secret(WRITE_KEY))
+            .json(&write(accepted))
+            .send()
+            .await
+            .unwrap();
+        if response.status() != 200 {
+            break response;
+        }
+        accepted += 1;
+    };
+    assert!(accepted >= 1, "a single write needs more than the limit");
+    assert_eq!(refused.status(), 503);
+    assert!(refused.headers().get("retry-after").is_none());
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body, json!({"error": "embedding_spend_limit_exceeded"}));
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &write(accepted + 1))
+            .await,
+        (503, json!({"error": "embedding_spend_limit_exceeded"})),
+        "the limit stays used up"
+    );
+    let supplied =
+        json!({"upserts": [{"id": "v", "text": "brings its vector", "vector": vector(0, 1024)}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &supplied).await.0,
+        200
+    );
+    drop(writer);
+    // A process that starts again has the whole limit.
+    let writer = Writer::start(&config, &root, address).await;
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &write(accepted))
+            .await
+            .0,
+        200
+    );
+}

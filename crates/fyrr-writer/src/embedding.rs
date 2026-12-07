@@ -24,6 +24,8 @@ pub(crate) struct WriterEmbedding {
     element: DenseElement,
     client: Option<EmbeddingClient>,
     cap: Option<u64>,
+    /// What the calls of the scope reserve, when other requests share its limit.
+    spent: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// The cache of the scope, opened at once or, when other requests of the
     /// process share it, at the first text to embed.
     local: Option<LocalCache>,
@@ -59,13 +61,16 @@ impl WriterEmbedding {
     /// process use too: the cache is opened, and `lock` taken until
     /// [`Self::release`], only once there is a text to embed. A request whose
     /// rows bring their vectors never waits for one that embeds.
+    /// Their calls are charged to `spent` too: the spend limit is theirs together.
     pub(crate) fn open_shared(
         config: &Config,
         source: &str,
         lock: Arc<tokio::sync::Mutex<()>>,
+        spent: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
         let mut opened = Self::unopened(config, source)?;
         opened.shared = opened.shared.take().map(|(root, _)| (root, lock));
+        opened.spent = Some(spent);
         Ok(opened)
     }
 
@@ -142,6 +147,7 @@ impl WriterEmbedding {
             element: config.namespace.settings.dense_element,
             client: None,
             cap,
+            spent: None,
             local: None,
             shared: Some((local, Arc::default())),
             turn: None,
@@ -192,7 +198,7 @@ impl WriterEmbedding {
         }
         let missing = missing.into_iter().collect::<Vec<_>>();
         for batch in missing.chunks(self.config.batch_size as usize) {
-            let client = initialize_client(&self.config, self.cap, &mut self.client)?;
+            let client = initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?;
             let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let embedded = client
                 .embed(&input, Role::Document, &mut self.stats)
@@ -223,7 +229,7 @@ impl WriterEmbedding {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }
-        initialize_client(&self.config, self.cap, &mut self.client)?
+        initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?
             .verify_model(&mut self.stats)
             .await
             .map_err(WriterError::from)
@@ -233,6 +239,7 @@ impl WriterEmbedding {
 fn initialize_client<'a>(
     config: &EmbeddingConfig,
     cap: Option<u64>,
+    spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
     slot: &'a mut Option<EmbeddingClient>,
 ) -> Result<&'a EmbeddingClient> {
     match slot {
@@ -252,7 +259,11 @@ fn initialize_client<'a>(
             if spend.limit_microusd < spend.max_call_microusd {
                 return Err(WriterError::EmbeddingSpendLimitExceeded);
             }
-            Ok(slot.insert(EmbeddingClient::new(&config, None).map_err(WriterError::from)?))
+            let client = EmbeddingClient::new(&config, None).map_err(WriterError::from)?;
+            Ok(slot.insert(match spent {
+                Some(spent) => client.charging(spent.clone()),
+                None => client,
+            }))
         }
     }
 }
@@ -601,8 +612,11 @@ mod tests {
         .unwrap()
         .config;
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        let mut first = WriterEmbedding::open_shared(&config, "_api", lock.clone()).unwrap();
-        let mut beside = WriterEmbedding::open_shared(&config, "_api", lock).unwrap();
+        let spent = Arc::default();
+        let mut first =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        let mut beside = WriterEmbedding::open_shared(&config, "_api", lock, spent).unwrap();
         let (root, _) = first.shared.clone().unwrap();
         // The text is cached: no provider is asked.
         let key = cache_key(&config.embedding, "cached", Role::Document);
