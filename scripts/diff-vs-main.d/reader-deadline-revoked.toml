@@ -1,0 +1,106 @@
+# A request its deadline stops while its user leaves the group that admits it
+# (#399 N126), the review's probe C3: the third read of the head in the step
+# commits the change and takes 9 s, so the 6 s deadline passes, and the cleanup
+# reads the new head. Main refuses the request as `authorization_unavailable`
+# (503); this change answers `deadline_exceeded` (408), the owner's decision with
+# #939 (`docs/guarantees.md`). The later requests answer as on main. Required:
+# main against main fails.
+
+[[expect]]
+match = '^stopped \| status: 503 -> 408$'
+why = "a request its deadline stops answers 408 deadline_exceeded, also after its rights changed"
+required = true
+
+[[expect]]
+match = '^stopped \| answer\.error: "authorization_unavailable" -> "deadline_exceeded"$'
+why = "the same: the deadline's code, not the cleanup's verdict"
+
+[fixture]
+documents = 8
+reader = "concurrency = 1\n"
+config = { all = "# fyrr-test-head-check = every\n" }
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077", FYRR_TEST_OTHER_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[[identity.api_keys]]
+name = "other"
+key = { env = "FYRR_TEST_OTHER_KEY" }
+readers = ["grp:none"]
+[reader.http]
+listen = "127.0.0.1:{port1}"
+public_url = "http://127.0.0.1:{port1}/mcp"
+metrics_listen = "127.0.0.1:{port2}"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "warm up"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", deadline_ms = 120000 }, timeout = 300, want = 200 }
+requests = false
+snapshot = false
+
+[[step]]
+name = "plain"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 60000 }, want = 200 }
+snapshot = false
+
+[[step]]
+name = "stopped"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 6000 }, timeout = 14 }
+events = [
+  { method = "GET", path = 'head\.json$', nth = 3, do = ["run", "sleep"], seconds = 9, steps = [{ name = "the user leaves the group", input = { epoch = 2, members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = [] }] }] }, run = ["writer", "sync", "incremental", "--kind", "members"], snapshot = false }, { name = "commit the change", host = "commit", run = ["writer", "commit"], snapshot = false }] },
+]
+requests = false
+snapshot = false
+
+[[step]]
+name = "next, same key"
+sleep = 3
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 1", output = "metadata", deadline_ms = 60000 }, metrics = { port = 2, prefixes = ["fyrr_reader_open_namespaces", "fyrr_reader_admission_rows", "fyrr_reader_filter_mask_rows", "fyrr_reader_partition_walk_rows", "fyrr_reader_partition_walk_partitions", "fyrr_reader_recall_samples", "fyrr_reader_mirror_evictions"] } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "next, same key again"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", deadline_ms = 60000 } }
+requests = false
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

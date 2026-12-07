@@ -1,11 +1,10 @@
 # A request its deadline stops while the reads of the head around it are slow
 # (#399 N126): the second and third reads of the head in the step take 2 s,
 # and the request's deadline is 700 ms. It answers 408 `deadline_exceeded`,
-# and the next request answers, as on main. This harness cannot hold the
-# cleanup's own read of the head after the deadline (the reads of the step are
-# the ones a cancelled binding shares), so the late answer of main shows in
-# `serve::tests::embedding::a_slow_cleanup_after_a_deadline_answers_deadline_exceeded_on_storage`,
-# whose hook holds the cleanup; this scenario guards the answers.
+# and the next request answers, as on main. Here the reads of the step are the
+# ones a cancelled binding shares, so the cleanup is not slow; this scenario
+# guards the answers. `reader-deadline-slow-cleanup` holds the cleanup's own
+# read, and `reader-deadline-revoked` changes the rights meanwhile.
 
 [fixture]
 documents = 8
