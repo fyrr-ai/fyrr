@@ -1043,3 +1043,288 @@ pub(super) async fn content_rows(dataset: &lance::Dataset) -> Option<u64> {
         .ok()?;
     u64::try_from(live.checked_sub(markers)?).ok()
 }
+
+pub(crate) const AUTHORIZATION_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const AUTHORIZATION_CACHE_SUBJECTS: usize = 1024;
+
+/// Per-partition admitted row counts of one vector segment. The map names its
+/// segment but does not own the root: a cached admission must not keep a
+/// generation's native index (and the memory its reservation pays for) alive.
+#[derive(Debug)]
+pub struct PartitionMap {
+    pub(super) segment: String,
+    /// Rows the subject may read in each partition; zero means the partition
+    /// is never probed for this subject.
+    pub(super) admitted: Vec<u32>,
+    /// Rows of the segment's partitions that belong to covered fragments.
+    pub(super) indexed_rows: u64,
+    /// Whether the segment's files hold admitted rows of fragments it no longer answers for: a
+    /// maintenance step that encoded part of a segment again leaves them, and another segment
+    /// answers for those rows. A search of the segment then admits only its own fragments.
+    pub(crate) foreign: bool,
+}
+
+impl PartitionMap {
+    pub(crate) fn segment(&self) -> &str {
+        &self.segment
+    }
+
+    pub(crate) fn admitted_rows(&self) -> u64 {
+        self.admitted.iter().map(|rows| u64::from(*rows)).sum()
+    }
+
+    /// Indexed rows of the partitions that hold an admitted row, estimated
+    /// from the average partition size.
+    pub(crate) fn rows_in_allowed_partitions(&self) -> u128 {
+        let allowed = self.admitted.iter().filter(|rows| **rows > 0).count() as u128;
+        u128::from(self.indexed_rows) * allowed / (self.admitted.len().max(1) as u128)
+    }
+
+    /// Admitted rows a query should inspect: as many as `nprobes` partitions
+    /// of average size hold, which is what an unrestricted query inspects.
+    pub(crate) fn probe_target(&self, nprobes: usize) -> u64 {
+        let partitions = self.admitted.len().max(1) as u128;
+        u64::try_from(u128::from(self.indexed_rows) * nprobes as u128 / partitions)
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Indexed rows an unrestricted query inspects: its `nprobes` partitions
+    /// of average size, never more than the segment holds.
+    pub(crate) fn inspected_rows(&self, nprobes: usize) -> u64 {
+        self.probe_target(nprobes).min(self.indexed_rows)
+    }
+}
+
+/// Authorized data never crosses a subject or publication boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AuthorizationCacheKey {
+    pub(super) namespace: String,
+    pub(super) incarnation: String,
+    pub(super) subject: String,
+    pub(super) identity: String,
+    pub(super) identity_generation: u64,
+    pub(super) policy: String,
+    pub(super) policy_generation: u64,
+    pub(super) content: u64,
+}
+impl AuthorizationCacheKey {
+    pub(super) fn memory_bound(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.namespace.capacity()
+            + self.incarnation.capacity()
+            + self.subject.capacity()
+            + self.identity.capacity()
+            + self.policy.capacity()
+    }
+}
+/// One completed admission: the rows a caller may read and the routing hints
+/// derived from them. It is immutable once built. The subject cache and every
+/// prepared reader that binds the subject share one `Arc` of it, so a request
+/// can neither alter what another request sees nor pay for a private copy.
+#[derive(Debug)]
+pub(crate) struct Admission {
+    pub(crate) eligible: RowAddrMask,
+    /// The rows the certified grant admits; none for a listing's page and
+    /// before a binding. Equal to the live rows that hold a document, the grant
+    /// admits every document (`PreparedReader::every_content_row`).
+    pub(crate) admitted: Option<u64>,
+    /// Eligible rows of fragments outside the vector index coverage.
+    pub(super) unindexed: RowAddrTreeMap,
+    pub(super) maps: Option<Vec<PartitionMap>>,
+    pub(super) fallback_probes: usize,
+}
+impl Admission {
+    /// Charged per roaring container on top of the serialized bitmap size.
+    pub(super) const CONTAINER_OVERHEAD_BYTES: usize = 128;
+
+    /// Admits nothing; the state of a reader before its first binding.
+    pub(crate) fn nothing() -> Self {
+        Self {
+            eligible: RowAddrMask::allow_nothing(),
+            admitted: None,
+            unindexed: RowAddrTreeMap::new(),
+            maps: None,
+            fallback_probes: 0,
+        }
+    }
+    pub(super) fn bitmap_bytes(&self) -> usize {
+        use lance::cache::DeepSizeOf;
+        self.eligible.deep_size_of() + self.unindexed.deep_size_of()
+    }
+    pub(super) fn partition_bytes(&self) -> usize {
+        self.maps.as_ref().map_or(0, |m| {
+            std::mem::size_of_val(m.as_slice())
+                + m.iter()
+                    .map(|p| p.admitted.capacity() * 4 + p.segment.capacity())
+                    .sum::<usize>()
+        })
+    }
+    /// Lance bitmap accounting and owned buffers, excluding shared native indexes.
+    pub(super) fn estimated_private_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.bitmap_bytes() + self.partition_bytes()
+    }
+    /// Roaring containers of both bitmaps. Each costs a container struct, its
+    /// own allocation and allocator slack that the serialized size omits; a
+    /// sparse mask (a few rows per 65,536-row chunk) is mostly that overhead.
+    pub(super) fn bitmap_containers(&self) -> usize {
+        let containers = |rows: &RowAddrTreeMap| {
+            rows.iter()
+                .map(|(fragment, _)| {
+                    rows.get_fragment_bitmap(*fragment)
+                        .map_or(1, |bitmap| bitmap.statistics().n_containers as usize)
+                })
+                .sum::<usize>()
+        };
+        self.eligible.allow_list().map_or(0, containers) + containers(&self.unindexed)
+    }
+    /// What the subject cache charges for retaining this admission: an
+    /// estimate above its own size. The bitmaps are counted twice because
+    /// Lance's serialized size omits the spare capacity of array containers,
+    /// plus a fixed charge per container for the overhead it also omits.
+    pub(crate) fn memory_bound(&self) -> usize {
+        1024 + 2 * self.bitmap_bytes()
+            + Self::CONTAINER_OVERHEAD_BYTES * self.bitmap_containers()
+            + self.partition_bytes()
+            + self.maps.as_ref().map_or(0, |m| m.len() * 128)
+    }
+}
+#[derive(Debug)]
+pub(super) struct CachedAdmission {
+    pub(super) _cache_claim: Arc<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) admission: Arc<Admission>,
+}
+impl CachedAdmission {
+    pub(super) fn estimated_private_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.admission.estimated_private_bytes()
+    }
+}
+
+/// The content-row count of one content version, set by its first count.
+pub(crate) type ContentRows = Arc<tokio::sync::OnceCell<Option<u64>>>;
+
+#[derive(Debug)]
+pub(crate) struct AuthorizationCache {
+    pub(super) entries: std::collections::VecDeque<(AuthorizationCacheKey, Arc<CachedAdmission>)>,
+    /// The live rows of one content version of one namespace incarnation that
+    /// hold a document, not a state marker; counted once per version
+    /// (`content_rows`), unknown if that failed. Every worker shares the cell,
+    /// so queries that need the count at once await one count. A namespace
+    /// created again restarts its versions, so the incarnation is part of the key.
+    pub(super) content_rows: Option<(String, u64, ContentRows)>,
+    pub(super) budget: Arc<tokio::sync::Semaphore>,
+    pub(super) max_bytes: usize,
+}
+impl Default for AuthorizationCache {
+    fn default() -> Self {
+        Self::with_max_bytes(AUTHORIZATION_CACHE_MAX_BYTES)
+    }
+}
+impl AuthorizationCache {
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: Default::default(),
+            content_rows: None,
+            budget: Arc::new(tokio::sync::Semaphore::new(max_bytes)),
+            max_bytes,
+        }
+    }
+    pub(crate) fn retain_content(&mut self, version: u64) {
+        self.entries.retain(|(key, _)| key.content == version);
+        self.entries.shrink_to_fit();
+        if self
+            .content_rows
+            .as_ref()
+            .is_some_and(|(_, kept, _)| *kept != version)
+        {
+            self.content_rows = None;
+        }
+    }
+    /// The cell of the content rows of `version` of `incarnation`: the one kept
+    /// for them, or a new empty one that replaces the cell of another version.
+    pub(crate) fn content_rows(&mut self, incarnation: &str, version: u64) -> ContentRows {
+        match &self.content_rows {
+            Some((of, kept, rows)) if of == incarnation && *kept == version => rows.clone(),
+            _ => {
+                let rows = ContentRows::default();
+                self.content_rows = Some((incarnation.to_owned(), version, rows.clone()));
+                rows
+            }
+        }
+    }
+    pub(super) fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(i)?;
+        let result = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(result)
+    }
+    /// Evict before reserving; held entries keep their permits after eviction.
+    /// The caller must not insert the entry until this succeeds.
+    pub(super) fn reserve(
+        &mut self,
+        key: &AuthorizationCacheKey,
+        incoming: usize,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        if incoming > self.max_bytes {
+            return None;
+        }
+        self.entries.retain(|(k, _)| k != key);
+        self.entries.shrink_to_fit();
+        loop {
+            if self.entries.len() < AUTHORIZATION_CACHE_SUBJECTS
+                && let Ok(claim) = self
+                    .budget
+                    .clone()
+                    .try_acquire_many_owned(u32::try_from(incoming).ok()?)
+            {
+                return Some(Arc::new(claim));
+            }
+            self.entries.pop_front()?;
+            self.entries.shrink_to_fit();
+        }
+    }
+    /// Retains a complete admission and returns the one of its key to bind: an
+    /// entry with partition maps, which another worker made meanwhile, is not
+    /// replaced by one without. The caller holds the cache's lock throughout.
+    pub(super) fn keep(
+        &mut self,
+        key: AuthorizationCacheKey,
+        admission: Arc<Admission>,
+    ) -> Arc<Admission> {
+        if admission.maps.is_none()
+            && let Some(routed) = self.get(&key)
+            && routed.admission.maps.is_some()
+        {
+            return routed.admission.clone();
+        }
+        // The cache pays for the one shared admission. Workers that bind it
+        // hold the same allocation, so no per-worker copy exists to charge.
+        let incoming = key.memory_bound() + admission.memory_bound();
+        if let Some(claim) = self.reserve(&key, incoming) {
+            self.insert(
+                key,
+                CachedAdmission {
+                    _cache_claim: claim,
+                    admission: admission.clone(),
+                },
+            );
+        }
+        admission
+    }
+    pub(super) fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
+        self.entries.push_back((key, Arc::new(value)));
+        let estimated = self
+            .entries
+            .iter()
+            .map(|(k, e)| k.memory_bound() + e.estimated_private_bytes())
+            .sum::<usize>();
+        let accounted = self.max_bytes - self.budget.available_permits();
+        // Fixed numeric operator metrics; no identity labels.
+        crate::telemetry::emit(format_args!(
+            "authorization_cache subjects={} estimated_private_bytes={estimated} \
+                accounted_bytes={accounted} capacity_subjects={AUTHORIZATION_CACHE_SUBJECTS} capacity_bytes={}",
+            self.entries.len(),
+            self.max_bytes
+        ));
+    }
+}

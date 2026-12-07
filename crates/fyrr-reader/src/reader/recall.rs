@@ -217,3 +217,35 @@ impl PreparedReader {
 
 /// The ranks a recall run compares: the deepest one the sampler reports.
 const MAX_RECALL_RANK: usize = fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize;
+
+pub(super) fn recall_at_k(
+    rows: &[u64],
+    reference: &UInt64Array,
+    distances: &Float32Array,
+    k: usize,
+) -> f64 {
+    let denominator = reference.len().min(k);
+    let hits = rows[..rows.len().min(k)]
+        .iter()
+        .filter(|id| {
+            reference
+                .values()
+                .iter()
+                .position(|candidate| candidate == *id)
+                .is_some_and(|rank| {
+                    // @10 accepts any exact neighbour tied at its distance boundary.
+                    // @75 remains membership: the reference ends there, so ties
+                    // beyond rank 75 can still make the measured recall read low.
+                    k == 75 || distances.value(rank) <= distances.value(denominator - 1)
+                })
+        })
+        .count();
+    hits as f64 / denominator as f64
+}
+
+pub(crate) struct RecallSample {
+    completion: DenseCompletion,
+    identity: GenerationPointer,
+    policy: GenerationPointer,
+    expires: Option<i64>,
+}
