@@ -207,7 +207,10 @@ async fn slow_observed_flush_does_not_block_renewal_on_local_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Of a lease whose renewals a test waits for: one every second.
+/// Of a lease whose renewals a test waits for: one every second. A renewal
+/// gives a lease up that is older than this on the tokio clock, so the tests
+/// on local storage pause it: on a loaded host the real clock passed it
+/// before the first renewal, which then never wrote.
 pub(crate) const SHORT_TTL: Duration = Duration::from_secs(3);
 
 tokio::task_local! {
@@ -291,7 +294,7 @@ async fn namespace_renewal(config: &Config) {
     next.release().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn namespace_renewal_finishes_before_release_on_local_storage() {
     let (config, root) = local_config("namespace-renewal");
     namespace_renewal(&config).await;
