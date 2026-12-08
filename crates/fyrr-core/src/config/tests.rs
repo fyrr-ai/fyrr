@@ -1,6 +1,6 @@
 //! Properties of [`super::parse`] on generated files, each against an oracle
 //! written apart from the code.
-use super::{Severity, parse};
+use super::{Severity, is_namespace_name, parse};
 use crate::testgen::Rng;
 use serde_json::Value as Json;
 
@@ -209,6 +209,8 @@ type Rule = (fn(char) -> bool, fn(char) -> bool, usize);
 /// around and inside them and lengths about the bound, are accepted exactly
 /// when the documented rule accepts them: the namespace name, a source's id
 /// and type (by validation), and the variable a secret names (by the parser).
+/// `is_namespace_name`, which the reader and writer ask about a name outside a
+/// file, answers by the same rule.
 #[test]
 fn names_are_accepted_exactly_by_the_documented_rule() {
     let rules: [(&[&str], &str, &str, Rule); 4] = [
@@ -274,6 +276,13 @@ fn names_are_accepted_exactly_by_the_documented_rule() {
             documented(&value, rule),
             "case {case}: {path:?}.{key} = {value:?}"
         );
+        if at == "namespace.name" {
+            assert_eq!(
+                is_namespace_name(&value),
+                !refused,
+                "case {case}: {value:?}"
+            );
+        }
         accepted += usize::from(!refused);
     }
     assert!((100..900).contains(&accepted), "{accepted} accepted");
