@@ -7,6 +7,21 @@
 # never maintained. The second service's sweep finds it due at once; its
 # commit timer fires every second, inside the 550 ms gap after which an idle
 # run's turn also comes.
+#
+# The configured namespace's timer keeps its 1 s rounds while the write to
+# `diff-other` publishes: each idle round reads `head.json` and lists
+# `envelopes`, once per tick as on main. Main's one loop skipped those rounds
+# until that write was answered, and how long it takes varies with the host:
+# 3 rounds in 20 s on main against 8 in 8 s on the head, and 1 in 5 s against
+# none in under 1 s (8 Dec).
+
+[[expect]]
+match = '^a write to another namespace \| (request|requests by kind) (GET (ok )?(head\.json|identity|policy)|LIST (ok )?envelopes)'
+why = "the configured namespace's idle timer rounds go on while another namespace's write publishes (#892), one read of the head and one list of envelopes per tick; how many fall into the write's answer depends on time"
+
+[[expect]]
+match = '^(stop seed service|stop writer) \| messages\[\d+\]: ("writer_service event=(maintained|idle|published|started)"|-) -> ("writer_service event=(maintained|idle|published|started)"|-)$'
+why = "how many idle timer rounds come before a publication or a turn depends on time; the history the services leave does not"
 
 [fixture]
 sources = false
