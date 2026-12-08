@@ -145,14 +145,41 @@ async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -
 }
 
 /// Whether this namespace knows a source: configured, or with rows, envelopes or
-/// cursors. A mistyped ID must not take one of the retirement entries. A
-/// configured source is known without a read.
+/// cursors, or one a recovery gate waits for or carried. A mistyped ID must not
+/// take one of the retirement entries. A configured source is known without a
+/// read.
 async fn is_known(config: &Config, head: &ServingHead, source: &str) -> Result<()> {
     fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
     if config.sources.iter().any(|s| s.id == source) {
         return Ok(());
     }
-    known(config, head, source).await.map(drop)
+    match known(config, head, source).await {
+        Err(WriterError::SourceUnknown) => {
+            let (store, root) = namespace_store(config)?;
+            let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+                fyrr_reader::storage::artifact(
+                    config,
+                    store.as_ref(),
+                    &root,
+                    &head.incarnation,
+                    &head.identity,
+                )
+                .await?;
+            let named = identity.recovery.as_ref().is_some_and(|recovery| {
+                recovery.drop.contains(source)
+                    || recovery
+                        .required
+                        .iter()
+                        .any(|entry| entry.split_once(':').is_some_and(|(s, _)| s == source))
+            });
+            if named {
+                Ok(())
+            } else {
+                Err(WriterError::SourceUnknown)
+            }
+        }
+        known => known.map(drop),
+    }
 }
 
 /// What is held of a source this namespace knows: configured, or with rows,

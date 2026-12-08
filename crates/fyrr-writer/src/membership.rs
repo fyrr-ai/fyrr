@@ -7,7 +7,7 @@ use fyrr_core::config::{
 use fyrr_core::connector::{BatchBody, ConnectorBatch, PrincipalSnapshotPart};
 use fyrr_core::envelope::{EnvelopePayload, MembersPayload, PermissionsPayload, PreparedEnvelope};
 use fyrr_core::identity::{
-    IdentityArtifact, IdentityInput, IdentityInputKind, Principal, SubjectBinding,
+    IdentityArtifact, IdentityInput, IdentityInputKind, Principal, Recovery, SubjectBinding,
 };
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_core::publication::PolicyArtifact;
@@ -24,6 +24,19 @@ pub(crate) fn inputs(identity: &IdentityArtifact) -> Result<&[IdentityInput]> {
     rewritten::<IdentityArtifact>(identity.schema_version)?;
     let inputs = identity.inputs.as_deref();
     inputs.ok_or(WriterError::NewerReleaseRequired)
+}
+
+/// The inputs of an identity and those its recovery carried: maintenance keeps
+/// every object they name.
+pub(crate) fn referenced(identity: &IdentityArtifact) -> Result<Vec<&IdentityInput>> {
+    let carried = match &identity.recovery {
+        Some(recovery) => recovery
+            .carried
+            .as_deref()
+            .ok_or(WriterError::NewerReleaseRequired)?,
+        None => &[],
+    };
+    Ok(inputs(identity)?.iter().chain(carried).collect())
 }
 
 /// How a stored identity input is kept: sealed with the namespace's
@@ -73,10 +86,15 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
 /// `written` is a directory snapshot the caller has just stored, with the digest
 /// of what it stored: the directory input of that digest is taken from it, not
 /// read back.
+///
+/// `recovery` is the current identity's. While its gate is closed, the inputs
+/// are built as always, and the identity is [`closed`]: no right comes from
+/// them until every required read has followed the copy.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build(
     config: &Config,
     inputs: &[IdentityInput],
+    recovery: Option<&Recovery>,
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
@@ -154,6 +172,18 @@ pub(crate) async fn build(
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
+    if let Some(recovery) = recovery.filter(|r| r.accepted_at.is_none()) {
+        let mut recovery = recovery.clone();
+        // A source the configuration runs stays required once it was seen.
+        recovery.required.extend(running(config));
+        if !pending(&recovery, policy).is_empty() {
+            return closed(config, configured, inputs, recovery);
+        }
+        // Every required read followed the copy: the gate opens, with
+        // rights read from the fresh inputs alone.
+    } else {
+        configured.recovery = recovery.cloned();
+    }
     let directory = read_directory(
         config,
         store.as_ref(),
@@ -204,9 +234,11 @@ pub(crate) async fn build(
                 .extend(operator_grants(config, &config.identity.stdio_readers)?);
         }
     }
-    configured
-        .subjects
-        .extend(api_key_bindings(config, &mut grants)?);
+    configured.subjects.extend(api_key_bindings(
+        config,
+        &mut grants,
+        &|readers: &[String]| operator_grants(config, readers),
+    )?);
     // One key schedule for every user and group of the source snapshots.
     let hasher = Hasher::new(config);
     for input in &inputs {
@@ -226,6 +258,15 @@ pub(crate) async fn build(
         .await?;
     }
     container_grants(config, store.as_ref(), &root, &inputs, &mut grants).await?;
+    set_principals(&mut configured, grants, &memberships);
+    configured.directory = directory.is_some();
+    configured.inputs = Some(inputs);
+    Ok(configured)
+}
+
+/// The tokens of `grants` and a principal per user of it, with its groups of
+/// `memberships`.
+fn set_principals(configured: &mut IdentityArtifact, grants: UserTokens, memberships: &UserTokens) {
     let tokens: BTreeSet<&String> = grants.values().flatten().collect();
     configured.tokens = tokens.into_iter().cloned().collect();
     configured.principals =
@@ -253,8 +294,98 @@ pub(crate) async fn build(
                     .collect(),
             })
             .collect();
-    configured.directory = directory.is_some();
+}
+
+/// The reads that the configuration runs and a recovery therefore requires:
+/// the permissions, the listing and, when it has an interval, the members of
+/// each source whose permissions are synchronized.
+pub(crate) fn running(config: &Config) -> BTreeSet<String> {
+    let mut running = BTreeSet::new();
+    for source in config
+        .sources
+        .iter()
+        .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync)
+    {
+        running.insert(format!("{}:permissions", source.id));
+        running.insert(format!("{}:reconcile", source.id));
+        if source.intervals.members.is_some() {
+            running.insert(format!("{}:members", source.id));
+        }
+    }
+    running
+}
+
+/// The required reads that have not followed the copy, a retired source's
+/// aside: its rows are gone, and no read of it will come.
+pub(crate) fn pending<'a>(recovery: &'a Recovery, policy: &PolicyArtifact) -> BTreeSet<&'a str> {
+    recovery
+        .required
+        .iter()
+        .filter(|entry| !recovery.cleared.contains(*entry))
+        .filter(|entry| {
+            entry
+                .split_once(':')
+                .is_none_or(|(source, _)| !policy.retired_sources.contains_key(source))
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether a reader that an operator names literally would hash to a token of
+/// the rows of one of `sources`: a source-scoped reader (`<source>:<token>`)
+/// or a container (`container:<source>:<id>`).
+pub(crate) fn scoped_to(reader: &str, sources: &BTreeSet<&str>) -> bool {
+    let scoped = |rest: &str| {
+        rest.split_once(':')
+            .is_some_and(|(source, _)| sources.contains(source))
+    };
+    scoped(reader) || reader.strip_prefix("container:").is_some_and(scoped)
+}
+
+/// The identity while a recovery gate is closed: the stdio subject and the API
+/// keys with the tokens they name literally, and no principal of a source or a
+/// directory. A reader that is scoped to a source whose rows the copy carried,
+/// or that the gate waits for, is left out: its token could be one of those
+/// rows' readers. The fresh `inputs` are kept for the build that opens the gate.
+fn closed(
+    config: &Config,
+    mut configured: IdentityArtifact,
+    inputs: Vec<IdentityInput>,
+    recovery: Recovery,
+) -> Result<IdentityArtifact> {
+    let scoped: BTreeSet<&str> = recovery
+        .drop
+        .iter()
+        .map(String::as_str)
+        .chain(
+            recovery
+                .required
+                .iter()
+                .filter_map(|entry| entry.split_once(':').map(|(source, _)| source)),
+        )
+        .collect();
+    let literal = |readers: &[String]| -> Result<BTreeSet<String>> {
+        readers
+            .iter()
+            .filter(|reader| !scoped_to(reader, &scoped))
+            .map(|reader| hash_principal(config, "tok", reader).map_err(WriterError::from))
+            .collect()
+    };
+    let mut grants: UserTokens = BTreeMap::new();
+    if let Some(subject) = config.identity.stdio_user.as_deref() {
+        grants
+            .entry(hash_principal(config, "key", subject)?)
+            .or_default()
+            .extend(literal(&config.identity.stdio_readers)?);
+    }
+    configured.subjects = api_key_bindings(config, &mut grants, &literal)?;
+    set_principals(&mut configured, grants, &BTreeMap::new());
+    // A reader configured with a directory serves only an identity that says
+    // it has one; this one binds no directory user.
+    configured.directory =
+        config.identity.directory.provider != fyrr_core::config::DirectoryProvider::None;
     configured.inputs = Some(inputs);
+    configured.recovery = Some(recovery);
     Ok(configured)
 }
 
@@ -525,7 +656,11 @@ pub(crate) fn usable_api_keys(config: &Config) -> Result<Vec<(&ApiKeyConfig, Str
 /// is the HMAC of the secret, the principal the HMAC of the name, each in a
 /// MAC domain of its own. A key without the `read` role, or limited to other
 /// namespaces, has no grants here.
-fn api_key_bindings(config: &Config, grants: &mut UserTokens) -> Result<Vec<SubjectBinding>> {
+fn api_key_bindings(
+    config: &Config,
+    grants: &mut UserTokens,
+    tokens: &dyn Fn(&[String]) -> Result<BTreeSet<String>>,
+) -> Result<Vec<SubjectBinding>> {
     let mut bound: Vec<SubjectBinding> = Vec::new();
     for (key, subject, _) in usable_api_keys(config)? {
         if !key.roles.contains(&ApiKeyRole::Read)
@@ -537,7 +672,7 @@ fn api_key_bindings(config: &Config, grants: &mut UserTokens) -> Result<Vec<Subj
         grants
             .entry(principal.clone())
             .or_default()
-            .extend(operator_grants(config, &key.readers)?);
+            .extend(tokens(&key.readers)?);
         bound.push(SubjectBinding { subject, principal });
     }
     Ok(bound)
@@ -1001,9 +1136,11 @@ mod tests {
         let build = async |inputs: &[IdentityInput], envelopes: &[PreparedEnvelope], epoch| {
             let mut configured = fixture_identity();
             configured.inputs = None;
-            let identity = build(&config, inputs, &policy, envelopes, configured, epoch, None)
-                .await
-                .unwrap();
+            let identity = build(
+                &config, inputs, None, &policy, envelopes, configured, epoch, None,
+            )
+            .await
+            .unwrap();
             identity.inputs.unwrap()
         };
         let stored = build(&[], &[grants(1, &[("a", "1"), ("b", "1")])], 1).await;
@@ -1496,6 +1633,7 @@ mod tests {
         build(
             config,
             std::slice::from_ref(input),
+            None,
             &policy,
             &[],
             configured,
@@ -1631,5 +1769,157 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// While a recovery gate is closed, a build keeps its fresh inputs and
+    /// publishes the stdio subject with the readers it names literally, less
+    /// those scoped to a carried or required source, and no principal of a
+    /// source. It requires each read the configuration runs, and it opens only
+    /// when every required read cleared or its source retired.
+    #[tokio::test]
+    async fn a_closed_gate_publishes_only_literal_readers_until_every_read_cleared() {
+        let (mut config, directory) = hashed_config("closed-gate", "PATH");
+        config.identity.stdio_user = Some("op@example.test".into());
+        config.identity.stdio_readers = [
+            "staff",
+            "usr:carol",
+            "chat:usr:alice",
+            "container:chat:f1",
+            "old:usr:bob",
+            "container:old:f2",
+            "chatter:usr:dan",
+            // Scoped to a source named `usr`, which the copy carried: the row
+            // token of its `usr:alice`.
+            "usr:usr:alice",
+        ]
+        .map(String::from)
+        .to_vec();
+        let input = stored_members(&config, 2, 1).await;
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        policy.retired_sources.clear();
+        let recovery = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: BTreeSet::from(["directory".to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::from(["old".to_owned(), "usr".to_owned()]),
+            accepted_at: None,
+        };
+        let built = async |recovery: Option<&Recovery>, policy: &PolicyArtifact| {
+            let configured = crate::commit::configured_identity(&config, 2).unwrap();
+            build(
+                &config,
+                std::slice::from_ref(&input),
+                recovery,
+                policy,
+                &[],
+                configured,
+                1,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let hash = |text: &str| hash_principal(&config, "tok", text).unwrap();
+
+        let closed = built(Some(&recovery), &policy).await;
+        let gate = closed.closed().expect("the gate stays closed");
+        assert_eq!(
+            gate.required,
+            BTreeSet::from(
+                [
+                    "chat:members",
+                    "chat:permissions",
+                    "chat:reconcile",
+                    "directory"
+                ]
+                .map(String::from)
+            ),
+            "the running source is required"
+        );
+        assert_eq!(gate.drop, recovery.drop);
+        assert_eq!(closed.inputs.as_deref(), Some(std::slice::from_ref(&input)));
+        assert_eq!(closed.principals.len(), 1, "the stdio subject alone");
+        assert_eq!(
+            closed.principals[0].key,
+            hash_principal(&config, "key", "op@example.test").unwrap()
+        );
+        // `usr:carol` is left out too: it could be a row token of the
+        // carried source `usr`.
+        let literal: BTreeSet<String> = ["staff", "chatter:usr:dan"].map(&hash).into();
+        assert_eq!(
+            closed.tokens.iter().cloned().collect::<BTreeSet<_>>(),
+            literal
+        );
+        assert!(closed.subjects.is_empty() && !closed.directory);
+        let open = built(None, &policy).await;
+        assert!(open.principals.len() > 1, "the source's users, open");
+        assert!(open.tokens.contains(&hash("chat:usr:alice")));
+
+        // The same closed identity again: nothing changes, so a commit
+        // publishes no generation for it.
+        let again = built(Some(gate), &policy).await;
+        assert_eq!(again.recovery, closed.recovery);
+        assert_eq!(again.tokens, closed.tokens);
+
+        // One read pending keeps it closed.
+        let mut most = gate.clone();
+        most.cleared = most.required.clone();
+        most.cleared.remove("chat:reconcile");
+        assert!(built(Some(&most), &policy).await.closed().is_some());
+        // Every read cleared: open, with the fresh inputs' rights alone.
+        most.cleared.insert("chat:reconcile".into());
+        let opened = built(Some(&most), &policy).await;
+        assert!(opened.recovery.is_none());
+        assert_eq!(opened.principals, open.principals);
+        assert_eq!(opened.tokens, open.tokens);
+        // A required source that retired waits for nothing.
+        let mut retired = gate.clone();
+        retired.required.insert("old:permissions".into());
+        retired.cleared = gate.required.clone();
+        assert!(built(Some(&retired), &policy).await.closed().is_some());
+        let mut retiring = policy.clone();
+        retiring.retired_sources.insert(
+            "old".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: chrono::DateTime::UNIX_EPOCH,
+                purged_at: None,
+            },
+        );
+        assert!(built(Some(&retired), &retiring).await.recovery.is_none());
+        // An accepted gate builds as an open one and keeps what it says.
+        let accepted = Recovery {
+            accepted_at: Some(chrono::DateTime::UNIX_EPOCH),
+            ..recovery.clone()
+        };
+        let kept = built(Some(&accepted), &policy).await;
+        assert_eq!(kept.recovery, Some(accepted));
+        assert_eq!(kept.principals, open.principals);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A reader is scoped to a source by `<source>:` or `container:<source>:`,
+    /// and only to a whole source ID.
+    #[test]
+    fn a_reader_is_scoped_by_a_whole_source_id() {
+        let sources = BTreeSet::from(["usr", "chat"]);
+        for (reader, scoped) in [
+            ("usr:usr:alice", true),
+            ("usr:alice", true),
+            ("chat:grp:eng", true),
+            ("container:chat:f1", true),
+            ("container:usr:x", true),
+            ("chatter:usr:dan", false),
+            ("container:chatter:f", false),
+            ("grp:eng", false),
+            ("staff", false),
+            ("container:", false),
+            ("chat", false),
+        ] {
+            assert_eq!(scoped_to(reader, &sources), scoped, "{reader}");
+        }
     }
 }

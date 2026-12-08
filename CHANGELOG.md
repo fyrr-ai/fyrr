@@ -9,6 +9,20 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- **Breaking:** `writer namespace copy` copies a namespace whose rights are synchronized
+  (`permissions = "sync"` sources or a directory); it failed with `copy_inputs_unsupported`,
+  which is gone. The copy carries the source's member, grant and directory snapshots,
+  sealed again with the `identity.encryption_key` of `--to-config`, and opens behind a
+  recovery gate (identity contract 3.0 `recovery`, serving head 4.2 `recovering`): it
+  serves only the readers that `--to-config` gives its stdio subject and API keys
+  literally, less those scoped to a source it carried, no principal of a source or a
+  directory, and no row of a source it carried or waits for through the row's readers.
+  The reads that open the gate come in a later change. A copy whose `--to-config`
+  synchronizes a source through a provider without a permissions read or a listing, or
+  makes `fixed` a source whose synchronized rights it carries, fails with the new code
+  `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,
+  `credentials_not_copied` and `recovery`
+  ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
 - **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
   `422`) is reported with the new code `embedding_provider_refused`, which is not
   retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`
@@ -261,7 +275,7 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   without them, or with a form of them that a build does not know, is served, and only
   the writer refuses it (`newer_release_required`). `directory` marks an identity that
   holds a published directory read, which a reader with a directory provider requires.
-  The contract 2.0 is unreleased and takes no step. With a directory provider, readers
+  The contract 2.0 is unreleased and takes no step; this release writes 3.0 (`recovery`). With a directory provider, readers
   refuse the identity of an unreleased build (`authorization_unavailable`); recreate
   the namespace.
 - **Breaking:** `writer.commit.merge_fts_segments` is removed; a configuration that

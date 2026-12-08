@@ -589,7 +589,11 @@ async fn incremental_members_of_a_newer_minor_connector_are_published_on_storage
 /// A copy has no members chain: the first read there is whole and is published,
 /// and one that dies before it holds nothing, whatever became of the cursor that
 /// was copied. A cursor lost in the copy holds its source until a read there has
-/// completed. A namespace with members that were published is not copied.
+/// completed. The copy of a source whose permissions are synchronized opens
+/// behind a recovery gate (#312, design r2 §G3c and r4 "the gate is closed"):
+/// the members read publishes its snapshot as an input of the copy's identity,
+/// but no member reads the source until its permissions and its listing have
+/// been read again as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_copy_reads_its_members_again_on_storage() {
@@ -650,11 +654,17 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
         publish(&to);
         assert_eq!(source_roots(&to, "incremental").await, ["a", "b", "c"]);
         settled(&to, &["incremental"]);
+        assert!(gated_members(&to).await.is_none());
         input(&root, snapshot(8, true));
         read_ok(&to);
         publish(&to);
         assert_eq!(source_roots(&to, "incremental").await, ["a", "b"]);
-        assert!(reads(&to));
+        let read = gated_members(&to).await.expect("the snapshot is published");
+        assert_eq!(read.kind, fyrr_core::identity::IdentityInputKind::Source);
+        assert!(
+            !reads(&to),
+            "the gate waits for the permissions and the listing"
+        );
         settled(&to, &[]);
         let applied = cursor_of(&to, SyncKind::Members).await.last.unwrap();
         assert!(applied.sequence > from.sequence);
@@ -664,6 +674,40 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
         publish(&commit);
         assert!(reads(&worker));
     }
+}
+
+/// The members input of `incremental` that the identity of the copy `to`
+/// publishes, behind its closed recovery gate, which still waits for the
+/// source's permissions and listing.
+async fn gated_members(to: &Path) -> Option<fyrr_core::identity::IdentityInput> {
+    let loaded = fyrr_core::config::load(to).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(head.recovering);
+    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
+        fyrr_reader::storage::artifact(
+            &loaded.config,
+            store.as_ref(),
+            &ns,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await
+        .unwrap();
+    let gate = identity.closed().expect("closed");
+    for entry in ["incremental:permissions", "incremental:reconcile"] {
+        assert!(gate.required.contains(entry), "{gate:?}");
+    }
+    assert!(gate.cleared.is_empty(), "{gate:?}");
+    identity
+        .inputs
+        .iter()
+        .flatten()
+        .find(|i| i.id == "incremental")
+        .cloned()
 }
 
 /// A members read reads no log, whatever is retained; the commit of a snapshot

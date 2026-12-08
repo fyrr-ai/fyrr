@@ -31,13 +31,18 @@ pub(super) fn elsewhere(config: &Path, suffix: &str, key: Option<&str>) -> PathB
     path
 }
 
+/// `writer namespace copy`, which discovers the providers of the sources whose
+/// permissions the destination synchronizes.
 pub(super) fn copy(config: &Path, to: &Path) -> Output {
+    let checkout = crate::common::repo();
     std::process::Command::new(crate::common::binary())
         .arg("--config")
         .arg(config)
         .args(["writer", "namespace", "copy", "--to-config"])
         .arg(to)
         .env("FYRR_TEST_OTHER_KEY", "another key")
+        .env("VIRTUAL_ENV", checkout.join("connectors/.venv"))
+        .env("PYTHONPATH", checkout.join("crates/fyrr/tests/providers"))
         .output()
         .unwrap()
 }

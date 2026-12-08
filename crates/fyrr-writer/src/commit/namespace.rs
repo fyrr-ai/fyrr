@@ -36,6 +36,7 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
         directory: false,
         inputs: Some(Vec::new()),
         subjects: Vec::new(),
+        recovery: None,
     })
 }
 
@@ -175,6 +176,7 @@ pub(super) async fn new_head(
         content: None,
         identity: crate::prepare::put_generation(store, root, "identity", 1, identity).await?,
         policy: crate::prepare::put_generation(store, root, "policy", 1, policy).await?,
+        recovering: identity.closed().is_some(),
         lease: None,
         rejected_envelope_ids: Vec::new(),
         updated_at: fyrr_core::clock::now(),
@@ -786,7 +788,9 @@ pub(super) async fn next_identity(
             .lock()
             .map_err(|_| WriterError::RuntimeUnavailable)
     };
-    if keeps_inputs(envelopes) && unchanged()?.contains(&built) {
+    // While a recovery gate is closed, every commit builds: one may clear a read.
+    let closed = current_identity.closed().is_some();
+    if !closed && keeps_inputs(envelopes) && unchanged()?.contains(&built) {
         return Ok((current_identity, false));
     }
     let identity_generation = head
@@ -798,6 +802,7 @@ pub(super) async fn next_identity(
     let mut next_identity = crate::membership::build(
         config,
         crate::membership::inputs(&current_identity)?,
+        current_identity.recovery.as_ref(),
         policy,
         envelopes,
         configured,
@@ -805,14 +810,16 @@ pub(super) async fn next_identity(
         None,
     )
     .await?;
+    // Readers withhold sources by the recovery: a change of it is theirs too.
     let identity_changed = next_identity.principals != current_identity.principals
         || next_identity.tokens != current_identity.tokens
-        || next_identity.subjects != current_identity.subjects;
+        || next_identity.subjects != current_identity.subjects
+        || next_identity.recovery != current_identity.recovery;
     if !identity_changed {
         next_identity.generation = head.identity.generation;
     }
     let pointer_changed = identity_changed || next_identity.inputs != current_identity.inputs;
-    if !pointer_changed && keeps_inputs(envelopes) {
+    if !pointer_changed && !closed && keeps_inputs(envelopes) {
         let mut unchanged = unchanged()?;
         unchanged.retain(|held| held.0 != built.0);
         if unchanged.len() >= UNCHANGED_MAX {
@@ -851,6 +858,7 @@ pub(super) async fn refresh_identity(
             next_identity.as_ref(),
         )
         .await?;
+        head.recovering = next_identity.closed().is_some();
     }
     Ok(pointer_changed)
 }

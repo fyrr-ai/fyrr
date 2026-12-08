@@ -460,7 +460,7 @@ pub(super) async fn superseded_inputs(
             pointer,
         )
         .await?;
-        for input in crate::membership::inputs(&identity)? {
+        for input in crate::membership::referenced(&identity)? {
             let path = Path::from(format!("{root}/{}", input.object));
             if named.insert(key(&path)) && states && input.kind == IdentityInputKind::Directory {
                 let read = crate::secrets::read(

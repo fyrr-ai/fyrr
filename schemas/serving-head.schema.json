@@ -49,6 +49,10 @@
     "incarnation": {
       "type": "string",
       "description": "A random identifier written once by `namespace create`. A namespace\ndeleted and created again at the same storage URI restarts its\nsequence; the incarnation tells its publications apart from the old\nones."
+    },
+    "recovering": {
+      "type": "boolean",
+      "description": "Whether the identity it names has a recovery gate that is not\naccepted, so a worker learns it without reading the identity."
     }
   },
   "required": [
@@ -152,5 +156,5 @@
     }
   },
   "x-fyrr-contract": "serving-head",
-  "x-fyrr-schema-version": "4.1"
+  "x-fyrr-schema-version": "4.2"
 }

@@ -90,6 +90,10 @@ pub(crate) fn seal(
         ciphertext: hex::encode(bytes),
     })
 }
+/// Whether `config` has a usable encryption key, before anything is sealed.
+pub(crate) fn check_key(config: &Config) -> Result<()> {
+    key(config).map(drop)
+}
 pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<Vec<u8>> {
     envelope
         .validate()

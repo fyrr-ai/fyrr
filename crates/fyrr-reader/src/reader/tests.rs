@@ -1351,6 +1351,7 @@ fn readable(
     rows: &[(String, Vec<String>)],
     held: &BTreeSet<String>,
     fixed: &BTreeMap<String, Vec<String>>,
+    withheld: &BTreeSet<String>,
     open: bool,
 ) -> BTreeSet<usize> {
     let any = |readers: &[String]| readers.iter().any(|token| held.contains(token));
@@ -1360,9 +1361,10 @@ fn readable(
             if open {
                 return source == fyrr_core::connector::API_SOURCE_ID;
             }
-            fixed
-                .get(source)
-                .map_or_else(|| any(readers), |granted| any(granted))
+            fixed.get(source).map_or_else(
+                || !withheld.contains(source) && any(readers),
+                |granted| any(granted),
+            )
         })
         .collect()
 }
@@ -1371,13 +1373,15 @@ fn readable(
 /// predicate selects, in a real Lance scan, exactly the rows a token of the
 /// principal reads. The order of its tokens changes nothing, a token more
 /// never hides a row, a principal with no token reads nothing, and a grant
-/// of a token the principal does not hold shows it no row.
+/// of a token the principal does not hold shows it no row. While a recovery
+/// gate is closed, no reader of a withheld source's row admits it; a fixed
+/// grant still does, and an accepted gate withholds nothing.
 #[tokio::test]
 async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
     use arrow_array::RecordBatchIterator;
     use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_schema::{DataType, Field, Schema};
-    use fyrr_core::identity::{IdentityArtifact, Principal};
+    use fyrr_core::identity::{IdentityArtifact, Principal, Recovery};
     let mut rng = fyrr_core::testgen::Rng::new(4711);
     let pool: Vec<String> = (0..8u8)
         .map(|n| format!("tok:{}", hex::encode([n; 32])))
@@ -1443,7 +1447,10 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
     .unwrap();
     // The rows the principal holding `held`, as indexes of the identity's
     // tokens, selects; `None` when its predicate is refused.
-    let selected = async |tokens: &[String], held: &[u32], policy: &PolicyArtifact| {
+    let selected = async |tokens: &[String],
+                          held: &[u32],
+                          policy: &PolicyArtifact,
+                          recovery: &Option<Recovery>| {
         let identity = IndexedIdentity::from(IdentityArtifact {
             tokens: tokens.to_vec(),
             principals: vec![Principal {
@@ -1451,6 +1458,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
                 tokens: held.to_vec(),
                 groups: Vec::new(),
             }],
+            recovery: recovery.clone(),
             ..artifact.clone()
         });
         let predicate =
@@ -1490,24 +1498,70 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
             held.push(u32::try_from(rng.index(8)).unwrap());
         }
         let names: BTreeSet<String> = held.iter().map(|at| tokens[*at as usize].clone()).collect();
+        // A closed gate withholding some sources, carried or required.
+        let withheld: BTreeSet<String> = sources[..3]
+            .iter()
+            .filter(|_| rng.chance(0.3))
+            .map(|source| (*source).to_owned())
+            .collect();
+        let recovery = (!withheld.is_empty() || rng.chance(0.2)).then(|| {
+            let mut recovery = Recovery {
+                rights_as_of: chrono::DateTime::UNIX_EPOCH,
+                carried: Some(Vec::new()),
+                required: BTreeSet::new(),
+                cleared: BTreeSet::new(),
+                drop: BTreeSet::new(),
+                accepted_at: None,
+            };
+            for source in &withheld {
+                if rng.chance(0.5) {
+                    recovery.drop.insert(source.clone());
+                } else {
+                    recovery.required.insert(format!("{source}:permissions"));
+                    recovery.cleared.insert(format!("{source}:reconcile"));
+                }
+            }
+            recovery
+        });
         let context = format!(
-            "case {case}: open {open}, fixed {:?}, held {names:?}",
+            "case {case}: open {open}, fixed {:?}, withheld {withheld:?}, held {names:?}",
             policy.fixed_grants
         );
-        let rows_read = selected(&tokens, &held, &policy)
+        let rows_read = selected(&tokens, &held, &policy, &recovery)
             .await
             .unwrap_or_else(|| panic!("{context}: refused"));
         let mut shuffled = held.clone();
         rng.shuffle(&mut shuffled);
         assert_eq!(
-            selected(&tokens, &shuffled, &policy).await,
+            selected(&tokens, &shuffled, &policy, &recovery).await,
             Some(rows_read.clone()),
             "{context}: tokens in the order {shuffled:?}"
         );
+        // An accepted gate withholds nothing.
+        let accepted = recovery.clone().map(|recovery| Recovery {
+            accepted_at: Some(chrono::DateTime::UNIX_EPOCH),
+            ..recovery
+        });
+        assert_eq!(
+            selected(&tokens, &held, &policy, &accepted).await,
+            Some(readable(
+                &rows,
+                &names,
+                &policy.fixed_grants,
+                &BTreeSet::new(),
+                open
+            )),
+            "{context}: accepted"
+        );
         if let Some(more) = (0..8).find(|at| !held.contains(at)) {
-            let wider = selected(&tokens, &[held.as_slice(), &[more]].concat(), &policy)
-                .await
-                .unwrap();
+            let wider = selected(
+                &tokens,
+                &[held.as_slice(), &[more]].concat(),
+                &policy,
+                &recovery,
+            )
+            .await
+            .unwrap();
             assert!(
                 wider.is_superset(&rows_read),
                 "{context}: with {} it reads {wider:?}, without {rows_read:?}",
@@ -1519,7 +1573,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
                 granted.push(tokens[more as usize].clone());
             }
             assert_eq!(
-                selected(&tokens, &held, &granted).await,
+                selected(&tokens, &held, &granted, &recovery).await,
                 Some(rows_read.clone()),
                 "{context}: granted {}",
                 tokens[more as usize]
@@ -1527,14 +1581,14 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
         }
         if !open {
             assert_eq!(
-                selected(&tokens, &[], &policy).await,
+                selected(&tokens, &[], &policy, &recovery).await,
                 None,
                 "{context}: no token"
             );
         }
         assert_eq!(
             rows_read,
-            readable(&rows, &names, &policy.fixed_grants, open),
+            readable(&rows, &names, &policy.fixed_grants, &withheld, open),
             "{context}"
         );
         read_some += usize::from(!rows_read.is_empty() && rows_read.len() < rows.len());
