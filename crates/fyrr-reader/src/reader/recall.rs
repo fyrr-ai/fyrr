@@ -41,7 +41,12 @@ impl PreparedReader {
     ) -> Result<(f64, f64, u64), crate::serve::SampleSkip> {
         use crate::serve::SampleSkip;
         self.recall_authorization(sample).await?;
-        let (vector, rows, count, predicate) = &sample.completion;
+        let DenseCompletion {
+            vector,
+            rows,
+            top_distances,
+            predicate,
+        } = &sample.completion;
         let mut scan = self.dataset.scan();
         // A one-query batch selects Lance's serial flat-KNN loop (knn.rs
         // execute_batch), instead of its CPU-count-buffered scalar path.
@@ -111,7 +116,7 @@ impl PreparedReader {
         }
         let distances = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)
             .map_err(|_| SampleSkip::ReferenceFailed)?;
-        let recall = |k| recall_at_k(&rows[..*count], reference, distances, k);
+        let recall = |k| recall_at_k(rows, top_distances, reference, distances, k);
         Ok((
             recall(10),
             recall(75),
@@ -147,17 +152,8 @@ impl PreparedReader {
                 .dense_traced(&vector, MAX_RECALL_RANK, false, &mut telemetry)
                 .await?;
             approximate &= by_index;
-            let mut found = [0; MAX_RECALL_RANK];
-            for (slot, candidate) in found.iter_mut().zip(&nearest) {
-                *slot = candidate.row_id;
-            }
             let sample = self.recall_sample(
-                (
-                    vector,
-                    found,
-                    nearest.len().min(MAX_RECALL_RANK),
-                    predicate.clone(),
-                ),
+                DenseCompletion::new(vector, &nearest, predicate.clone()),
                 expires,
             );
             match self.recall_reference(&sample).await {
@@ -220,27 +216,34 @@ const MAX_RECALL_RANK: usize = fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize
 
 pub(super) fn recall_at_k(
     rows: &[u64],
+    top_distances: &[f64; 10],
     reference: &UInt64Array,
     distances: &Float32Array,
     k: usize,
 ) -> f64 {
     let denominator = reference.len().min(k);
-    let hits = rows[..rows.len().min(k)]
-        .iter()
-        .filter(|id| {
-            reference
-                .values()
-                .iter()
-                .position(|candidate| candidate == *id)
-                .is_some_and(|rank| {
-                    // @10 accepts any exact neighbour tied at its distance boundary.
-                    // @75 remains membership: the reference ends there, so ties
-                    // beyond rank 75 can still make the measured recall read low.
-                    k == 75 || distances.value(rank) <= distances.value(denominator - 1)
-                })
-        })
-        .count();
-    hits as f64 / denominator as f64
+    if k == MAX_RECALL_RANK {
+        let hits = rows
+            .iter()
+            .take(k)
+            .filter(|id| reference.values().contains(id))
+            .count();
+        return hits as f64 / denominator as f64;
+    }
+    let boundary = distances.value(denominator - 1);
+    let strictly_closer = distances.values().partition_point(|d| *d < boundary);
+    let spills =
+        reference.len() == MAX_RECALL_RANK && distances.value(reference.len() - 1) == boundary;
+    let (mut closer, mut tied) = (0, 0);
+    for (id, candidate_distance) in rows.iter().zip(top_distances).take(k) {
+        if let Some(rank) = reference.values().iter().position(|row| row == id) {
+            closer += usize::from(rank < strictly_closer);
+            tied += usize::from(rank >= strictly_closer && distances.value(rank) == boundary);
+        } else if spills && *candidate_distance == f64::from(boundary) {
+            tied += 1;
+        }
+    }
+    (closer + tied.min(denominator - strictly_closer)) as f64 / denominator as f64
 }
 
 pub(crate) struct RecallSample {

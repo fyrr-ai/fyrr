@@ -133,7 +133,18 @@ async fn tools_rerank_default_and_success_on_storage() {
         );
     }
     let mut zero = Mcp::open(&configured(&config, &provider, 0.0, 1000, "5s", ""));
-    assert_eq!(body(zero.call("search", query()))["hits"], baseline["hits"]);
+    let calls = provider.calls();
+    let unchanged = body(zero.call("search", query()));
+    assert_eq!(unchanged["hits"], baseline["hits"]);
+    assert_eq!(
+        unchanged["metadata"]["degraded"],
+        baseline["metadata"]["degraded"]
+    );
+    assert_eq!(
+        provider.calls(),
+        calls,
+        "a zero-weight reranker has no work"
+    );
     drop(enabled);
     let log = std::fs::read_to_string(log).unwrap();
     for marker in [

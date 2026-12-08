@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) struct SharedFetch {
+    pub(super) keys: RecordBatch,
+    pub(super) payload: Option<RecordBatch>,
+}
+
 impl PreparedReader {
     /// A namespace deleted and created again reaches the same Lance versions,
     /// so the MAC also covers the incarnation.
@@ -304,26 +309,48 @@ impl PreparedReader {
         cursor: &DocumentsCursor,
         lookup: &RowAddrMask,
         telemetry: &mut Telemetry,
-    ) -> Result<Option<RecordBatch>> {
-        Ok(
-            if cursor.document_index == 0
-                && cursor.position.after.0.is_empty()
-                && lookup
-                    .iter_addrs()
-                    .is_some_and(|rows| rows.take(129).count() <= 128)
-            {
-                let start = Instant::now();
-                let counters = self.mirror.counters();
-                let scan = self.locator_scan(&self.request_predicate()?, lookup)?;
-                let keys = scan
-                    .try_into_batch()
-                    .await
-                    .map_err(|_| Self::scan_failed(&scan))?;
-                self.stage(telemetry, "fetch_lookup", start, counters);
-                Some(keys)
-            } else {
-                None
-            },
-        )
+    ) -> Result<Option<SharedFetch>> {
+        if cursor.document_index != 0
+            || !cursor.position.after.0.is_empty()
+            || !lookup
+                .iter_addrs()
+                .is_some_and(|rows| rows.take(129).count() <= 128)
+        {
+            return Ok(None);
+        }
+        let start = Instant::now();
+        let counters = self.mirror.counters();
+        let scan = self.locator_scan(&self.request_predicate()?, lookup)?;
+        let keys = scan
+            .try_into_batch()
+            .await
+            .map_err(|_| Self::scan_failed(&scan))?;
+        self.stage(telemetry, "fetch_lookup", start, counters);
+
+        let mut payload = None;
+        if cursor.documents.len() > 1 && (2..=FETCH_MAX_RECORDS as usize).contains(&keys.num_rows())
+        {
+            let sources = strings(&keys, "source_id")?;
+            let roots = strings(&keys, "root_id")?;
+            let metadata = strings(&keys, "metadata_json")?;
+            // Only hydrate a whole list up front if every row belongs to a
+            // requested document and every byte fits on this page.
+            let bytes = (0..keys.num_rows()).try_fold(0usize, |total, row| {
+                let requested = cursor.documents.iter().any(|d| {
+                    d.source_id == sources.value(row)
+                        && d.root_id == roots.value(row)
+                        && d.window.is_none()
+                });
+                requested.then_some(())?;
+                total.checked_add(super::page::text_size(metadata.value(row))?)
+            });
+            if bytes.is_some_and(|n| n <= FETCH_MAX_CONTENT_BYTES as usize) {
+                payload = Some(
+                    self.fetch_payload(ids(&keys)?.values(), false, telemetry)
+                        .await?,
+                );
+            }
+        }
+        Ok(Some(SharedFetch { keys, payload }))
     }
 }

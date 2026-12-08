@@ -761,7 +761,27 @@ async fn recall_at_10_accepts_authorized_boundary_ties_in_opposite_lane_order() 
         .downcast_ref::<Float32Array>()
         .unwrap();
     assert!(distances.values().iter().all(|d| *d == distances.value(0)));
-    assert_eq!(recall_at_k(&rows, reference, distances, 10), 1.0);
+    assert_eq!(
+        recall_at_k(
+            &rows,
+            &[f64::from(distances.value(0)); 10],
+            reference,
+            distances,
+            10
+        ),
+        1.0
+    );
+}
+
+#[test]
+fn equally_distant_neighbors_fill_only_the_tied_places_at_ten() {
+    let ids = UInt64Array::from_iter_values(0..75);
+    let distances =
+        Float32Array::from_iter_values((0..75).map(|id| if id < 3 { 0.0 } else { 1.0 }));
+    let outside = (75..85).collect::<Vec<_>>();
+    assert_eq!(recall_at_k(&outside, &[1.0; 10], &ids, &distances, 10), 0.7);
+    assert_eq!(recall_at_k(&outside, &[2.0; 10], &ids, &distances, 10), 0.0);
+    assert_eq!(recall_at_k(&outside, &[1.0; 10], &ids, &distances, 75), 0.0);
 }
 
 #[test]

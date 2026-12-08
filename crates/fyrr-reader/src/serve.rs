@@ -241,6 +241,9 @@ impl TestGate {
     }
 }
 #[cfg(test)]
+type RecordedTakes = Vec<(Vec<String>, usize)>;
+
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct TestHooks {
     pub(crate) scheduler_failed: tokio::sync::Notify,
@@ -254,6 +257,7 @@ pub(crate) struct TestHooks {
     pub(crate) partition_walk: TestGate,
     pub(crate) filter_scan: TestGate,
     pub(crate) hydration: TestGate,
+    pub(crate) takes: std::sync::Mutex<Option<RecordedTakes>>,
     pub(crate) admission_probe: std::sync::Mutex<Option<AdmissionProbe>>,
     pub(crate) cache_warming: TestGate,
     pub(crate) warming_busy: tokio::sync::Notify,

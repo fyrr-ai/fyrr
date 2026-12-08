@@ -55,6 +55,18 @@ ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
+name = "rank with a recency boost and an author cap"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", boosts = [{ function = "recency", attribute = "updated_at", weight = 1, midpoint = "1d", origin = "2026-09-27T12:00:00Z" }], caps = [{ attribute = "author", max = 1 }], output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "fetch an ordered list under the caller's grants"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "allowed", root_id = "1.txt" }, { source_id = "incremental", root_id = "b" }, { source_id = "allowed", root_id = "0.txt" }], deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false

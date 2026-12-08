@@ -76,6 +76,24 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         listing["hits"][0]["updated_at"],
         "2026-09-27T12:00:00.512000Z"
     );
+    for (output, text_hits) in [("metadata", None), ("content", None), ("content", Some(2))] {
+        let mut args = json!({"vector": root.embedding.vector("fixture query"),
+            "order":"updated_at","limit":8,"sources":["allowed"],"output":output});
+        if let Some(count) = text_hits {
+            args["text_hits"] = json!(count);
+        }
+        let answer = body(client.call("search", args));
+        let dates: Vec<_> = answer["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hit| hit["updated_at"].as_str())
+            .collect();
+        assert!(
+            dates.len() >= 4 && dates.windows(2).all(|pair| pair[0] >= pair[1]),
+            "{dates:?}"
+        );
+    }
     let filtered=body(client.call("search",json!({"query":"fixture query","authors":["Ada"],"updated_after":"2026-09-23T12:00:00Z","updated_before":"2026-09-27T00:00:00Z","attributes":[{"key":"test.label","values":["label4","label6"]}],"limit":75})));
     assert_eq!(filtered["hits"].as_array().unwrap().len(), 2);
     assert_eq!(

@@ -367,7 +367,10 @@ pub(crate) async fn rerank(
     choice: Option<&RerankChoice>,
     telemetry: &mut Telemetry,
 ) -> Result<bool> {
-    let Some(config) = configured(reader, choice).cloned() else {
+    let Some(config) = configured(reader, choice)
+        .filter(|r| r.settings.weight > 0.0)
+        .cloned()
+    else {
         return Ok(false);
     };
     let column = scored_column(reader, choice)?;

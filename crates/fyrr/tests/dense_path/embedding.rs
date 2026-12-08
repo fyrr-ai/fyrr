@@ -470,6 +470,14 @@ async fn tools_policy_change_before_a_cancellation_on_storage() {
 }
 
 #[test]
+#[ignore = "real publication and native payload take counts"]
+fn tools_fetch_and_ranking_bound_payload_reads_on_storage() {
+    parked_reader_test(
+        "serve::tests::embedding::fetch_and_ranking_read_only_the_requested_payload_on_storage",
+    );
+}
+
+#[test]
 #[ignore = "real publication, native scheduler and a provider that fails on request"]
 fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     parked_reader_test(

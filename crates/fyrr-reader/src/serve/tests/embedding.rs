@@ -279,6 +279,76 @@ async fn a_stdio_call_refused_before_dispatch_leaves_its_id_free_on_storage() {
     fixture.close().await;
 }
 
+#[tokio::test]
+#[ignore = "real native reader over the tools publication"]
+async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
+    let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").unwrap();
+    let config = fyrr_core::config::load(std::path::Path::new(&path))
+        .unwrap()
+        .config;
+    let mut reader = PreparedReader::open(&config).await.unwrap();
+    let hooks = reader.test_hooks.clone();
+    let take_counts = |column: &str| {
+        std::mem::take(crate::sync::lock(&hooks.takes).as_mut().unwrap())
+            .into_iter()
+            .filter(|(columns, _)| columns.iter().any(|name| name == column))
+            .map(|(_, rows)| rows)
+            .collect::<Vec<_>>()
+    };
+    *crate::sync::lock(&hooks.takes) = Some(vec![]);
+    let ask = |value| serde_json::from_value(value).unwrap();
+    let page = reader
+        .fetch(&ask(json!({"source_id":"allowed","root_id":"split"})))
+        .await
+        .unwrap();
+    assert!(page.next_cursor.is_some());
+    let returned = page.documents[0].records.len();
+    assert_eq!(take_counts("searchable_text"), [returned]);
+    let page = reader
+        .fetch(&ask(
+            json!({"documents":[{"source_id":"allowed","root_id":"r2"},
+        {"source_id":"allowed","root_id":"r0"},{"source_id":"allowed","root_id":"r1"}]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.documents
+            .iter()
+            .map(|doc| doc.root_id.as_str())
+            .collect::<Vec<_>>(),
+        ["r2", "r0", "r1"]
+    );
+    let returned: usize = page.documents.iter().map(|doc| doc.records.len()).sum();
+    assert_eq!(returned, 6);
+    assert_eq!(take_counts("searchable_text"), [returned]);
+    let mut args: SearchInput =
+        serde_json::from_value(json!({"query":"exactneedle","output":"metadata"})).unwrap();
+    args.members = serde_json::from_value(json!({
+        "boosts":[{"function":"recency","attribute":"updated_at","weight":2,
+            "midpoint":"1d","origin":"2026-09-27T12:00:00Z"}],
+        "caps":[{"attribute":"author","max":1}]}))
+    .unwrap();
+    let hits = reader.search(&args).await.unwrap().hits;
+    assert!(!hits.is_empty());
+    let takes = crate::sync::lock(&hooks.takes);
+    let ranking: Vec<_> = takes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter(|(columns, _)| {
+            columns
+                .iter()
+                .any(|name| name == "author" || name == "updated_at")
+        })
+        .collect();
+    assert_eq!(ranking.len(), 1, "{ranking:?}");
+    assert!(
+        ["author", "updated_at"]
+            .iter()
+            .all(|field| ranking[0].0.iter().any(|column| column == field))
+    );
+}
+
 /// A request whose provider fails after another request took its native slot
 /// answers with its prepared lexical hits, in the order and under the caps it
 /// asked for, and reads nothing more: the read of its boosts and caps would
