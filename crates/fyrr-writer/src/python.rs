@@ -108,7 +108,7 @@ use prepared::prepared_kind;
 #[cfg(fuzzing)]
 pub(crate) mod fuzz {
     pub use super::ipc::fuzz::decode;
-    pub use super::wire::fuzz::{kinds, read, write};
+    pub use super::wire::fuzz::{CLOSED, MALFORMED, OVERSIZE, kinds, read, write};
 }
 
 /// One process loads only its own provider and runs independent leased kinds.

@@ -119,16 +119,22 @@ pub(super) mod fuzz {
         KINDS.map(Kind::byte)
     }
 
-    /// A refusal is `"closed"`, `"malformed"` or `"oversize"`.
-    pub fn read(stream: &mut impl Read, bounds: [u64; 5]) -> Result<(u8, Vec<u8>), &'static str> {
+    /// A refusal is [`CLOSED`], [`MALFORMED`] or [`OVERSIZE`]. They are numbers,
+    /// not words: the writer's code catalog reads every string of an error
+    /// expression as a code.
+    pub const CLOSED: u8 = 0;
+    pub const MALFORMED: u8 = 1;
+    pub const OVERSIZE: u8 = 2;
+
+    pub fn read(stream: &mut impl Read, bounds: [u64; 5]) -> Result<(u8, Vec<u8>), u8> {
         read_frame(stream, |kind| {
             bounds[KINDS.iter().position(|known| *known == kind).unwrap_or(0)]
         })
         .map(|(kind, payload)| (kind.byte(), payload))
         .map_err(|error| match error {
-            WireError::Closed => "closed",
-            WireError::Malformed => "malformed",
-            WireError::Oversize => "oversize",
+            WireError::Closed => CLOSED,
+            WireError::Malformed => MALFORMED,
+            WireError::Oversize => OVERSIZE,
         })
     }
 

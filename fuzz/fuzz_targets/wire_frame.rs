@@ -48,19 +48,19 @@ fuzz_target!(|data: &[u8]| {
     let kinds = fyrr_writer::fuzzing::kinds();
     let expected = match stream {
         [kind, l0, l1, l2, l3, rest @ ..] => match kinds.iter().position(|known| known == kind) {
-            None => Err("malformed"),
+            None => Err(fyrr_writer::fuzzing::MALFORMED),
             Some(index) => {
                 let length = u64::from(u32::from_be_bytes([*l0, *l1, *l2, *l3]));
                 if length > bounds[index] {
-                    Err("oversize")
+                    Err(fyrr_writer::fuzzing::OVERSIZE)
                 } else if (rest.len() as u64) < length {
-                    Err("closed")
+                    Err(fyrr_writer::fuzzing::CLOSED)
                 } else {
                     Ok((*kind, rest[..length as usize].to_vec()))
                 }
             }
         },
-        _ => Err("closed"),
+        _ => Err(fyrr_writer::fuzzing::CLOSED),
     };
     assert_eq!(read, expected);
     if let Ok((kind, payload)) = read {
