@@ -1901,9 +1901,12 @@ async fn identity_write_api_rebuilds_a_full_text_index_for_a_changed_analyzer_on
 
 /// A restore brings back no index that the settings have switched off since: a
 /// query on it is refused as before the restore, and stays so after maintenance.
+/// It needs none of that index's files, which may be gone, and takes the digests
+/// of the files it brings back from the restored publication, reading none back.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
+    use super::write_service::{NO_READ_BACK, digests_hold, storage};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "");
@@ -1914,7 +1917,7 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
     )
     .unwrap();
     embed(&root, &["alpha", "bravo"]);
-    let writer = Writer::start(&config, &root, address).await;
+    let writer = Writer::start_with(&config, &root, address, &[NO_READ_BACK]).await;
     let post = async |body: Value| {
         let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
         assert_eq!(status, 200, "{answer}");
@@ -1992,6 +1995,16 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
     };
     check("switched off").await;
     drop(writer);
+    // The files of the indexes the restore drops again are gone.
+    let switched_off: Vec<_> = (before.indexes.iter())
+        .filter(|index| index.name.starts_with("attr") && index.name != "attributes_idx")
+        .filter(|index| !enabled.contains(&index.name.as_str()))
+        .collect();
+    assert!(!switched_off.is_empty(), "{:?}", before.indexes);
+    for index in switched_off {
+        let files = storage(&config).join(format!("dataset.lance/_indices/{}", index.uuid));
+        std::fs::remove_dir_all(files).unwrap();
+    }
     let restore: &[&str] = &["writer", "restore", &before.publication_id];
     for (args, when) in [
         (restore, "restored"),
@@ -2001,10 +2014,12 @@ async fn identity_write_api_restore_brings_back_no_disabled_index_on_storage() {
         let output = super::hosts::host_command(&config)
             .args(args)
             .env("FYRR_TEST_READ_KEY", secret(READ_KEY))
+            .env(NO_READ_BACK.0, NO_READ_BACK.1)
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", report(&output));
         check(when).await;
+        digests_hold(&config).await;
     }
 }
 

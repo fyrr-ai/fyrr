@@ -253,6 +253,27 @@ pub(super) fn storage(config: &Path) -> PathBuf {
         .join(&loaded.config.namespace.name)
 }
 
+/// A debug build's writer that refuses to read a file back to take its digest:
+/// a publication that needs one fails `file_inventory_unavailable`.
+pub(super) const NO_READ_BACK: (&str, &str) = ("FYRR_TEST_NO_READ_BACK", "1");
+
+/// Every file the served publication lists has the size and digest of its bytes
+/// in storage ([`fyrr_core::pages`]), on local storage.
+pub(super) async fn digests_hold(config: &Path) {
+    let (_, manifest) = super::hosts::publication(config).await;
+    let dataset = storage(config).join("dataset.lance");
+    assert!(!manifest.files.is_empty());
+    for file in &manifest.files {
+        let bytes = std::fs::read(dataset.join(&file.path)).unwrap();
+        assert_eq!(
+            (bytes.len() as u64, fyrr_core::pages::digest(&bytes)),
+            (file.size_bytes, file.digest.clone()),
+            "{}",
+            file.path
+        );
+    }
+}
+
 /// The objects of the configured namespace under `prefix`, on local storage.
 pub(super) fn objects(config: &Path, prefix: &str) -> std::collections::BTreeSet<String> {
     std::fs::read_dir(storage(config).join(prefix))
@@ -341,12 +362,21 @@ pub(super) async fn stored(config: &Path, filter: &str) -> arrow_array::RecordBa
 /// Runs a writer command that needs the namespace's lease, which the service
 /// holds while it publishes: tries again until it is free.
 pub(super) async fn run_when_free(config: &Path, args: &[&str]) -> Value {
+    run_when_free_with(config, args, &[]).await
+}
+
+/// [`run_when_free`] with more environment.
+pub(super) async fn run_when_free_with(
+    config: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Value {
     let output = wait_until_async(
         "the namespace lease comes free",
         Duration::from_secs(40),
         Duration::from_millis(250),
         async || {
-            let output = run(config, args);
+            let output = run_with(config, args, env);
             if output.status.success() {
                 return Ok(output);
             }

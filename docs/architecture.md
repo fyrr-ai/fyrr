@@ -56,7 +56,14 @@ on a single host a [local directory](configuration.md#local-storage):
    appends rows and index deltas to the Lance dataset, writes an immutable
    content manifest and replaces the serving head with one conditional
    write (compare-and-swap on the object version). A failed conditional
-   write leaves the writer refusing to continue (`head_cas_failed`).
+   write leaves the writer refusing to continue (`head_cas_failed`). The
+   manifest lists every file of the version with its size and digest
+   (`files[].digest`): the SHA-256 root of a tree over the file's 4 KiB
+   pages, so that a single page can be checked as well as the whole file.
+   The writer takes it from the bytes on their way to storage, from the
+   worker that prepared the file, or from the manifest a restore or copy
+   takes the file from, and reads a file back only when none of them has it
+   (`fyrr_writer_file_read_backs_total`).
 3. **Serve.** Each reader request pins one publication. Readers notice new
    publications in the background (`reader.version_check_interval`, 30 s,
    or `SIGHUP`) and switch between requests; in-flight requests keep their

@@ -58,6 +58,15 @@ pub struct Table {
     chunk_entries: usize,
 }
 
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Table")
+            .field("len", &self.len)
+            .field("levels", &self.levels.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for Table {
     fn default() -> Self {
         Self::shaped(PAGE_BYTES, CHUNK_ENTRIES)

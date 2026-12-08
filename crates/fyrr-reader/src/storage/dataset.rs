@@ -29,6 +29,15 @@ pub fn native_store_params(
     mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
 ) -> lance_io::object_store::ObjectStoreParams {
     let mirror = diagnostics::native_wrapper(mirror);
+    // A writer process records what it writes through Lance.
+    let mirror = match (super::written::wrapper(), mirror) {
+        (Some(recorder), None) => Some(recorder),
+        (Some(recorder), Some(mirror)) => Some(Arc::new(
+            lance_io::object_store::ChainedWrappingObjectStore::new(vec![recorder, mirror]),
+        )
+            as Arc<dyn lance_io::object_store::WrappingObjectStore>),
+        (None, mirror) => mirror,
+    };
     #[cfg(feature = "test-store")]
     let mirror = test_store::native_wrapper(mirror);
     lance_io::object_store::ObjectStoreParams {

@@ -535,6 +535,9 @@ impl Contract for ContentManifest {
         check_id("publication_id", &self.publication_id)?;
         check_id("incarnation", &self.incarnation)?;
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
+        for file in &self.files {
+            check_digest("files[].digest", &file.digest)?;
+        }
         self.settings.validate()?;
         if !self.indexes.iter().any(|index| index.name == "readers_idx") {
             // A publication lacking the readers index is refused.

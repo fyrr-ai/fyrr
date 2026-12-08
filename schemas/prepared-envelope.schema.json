@@ -567,7 +567,7 @@
         },
         "digest": {
           "type": "string",
-          "description": "SHA-256 of the ordered file bytes."
+          "description": "SHA-256 of the files' digests, in order."
         }
       },
       "required": [
@@ -588,13 +588,18 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "digest": {
+          "type": "string",
+          "description": "`sha256:<hex>`: the root of the tree over the file's 4 KiB pages\n([`crate::pages`]), so that a reader can check one page as well as the\nwhole file."
         }
       },
       "required": [
         "path",
-        "size_bytes"
+        "size_bytes",
+        "digest"
       ],
-      "description": "A file with its size, for accounting and the mirror."
+      "description": "A file with its size, for accounting and the mirror, and the digest of its\nbytes as they were written."
     },
     "QuarantineEntry": {
       "type": "object",

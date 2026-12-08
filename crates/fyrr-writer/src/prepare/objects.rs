@@ -102,6 +102,7 @@ pub(crate) async fn bind_files(
         files.push(FileRef {
             path: path.clone(),
             size_bytes,
+            digest: file_digest,
         });
     }
     Ok((files, digest(&bound)))
@@ -111,10 +112,10 @@ pub(crate) async fn bind_files(
 /// never held whole.
 pub(super) const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The digest and length of the object at `location`, read with one `GET` and
-/// hashed part by part. A read that ends before the length the `GET` answered
+/// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
+/// read with one `GET` and hashed part by part. A read that ends before the length the `GET` answered
 /// fails, as a whole read of it did.
-pub(super) async fn streamed_digest(
+pub(crate) async fn streamed_digest(
     store: &dyn ObjectStore,
     location: &Path,
 ) -> object_store::Result<(String, u64)> {
@@ -137,7 +138,7 @@ pub(super) async fn streamed_digest(
                 let mut file = file;
                 file.seek(SeekFrom::Start(start)).map_err(failed)?;
                 let mut file = file.take(expected);
-                let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+                let (mut hash, mut read) = (fyrr_core::pages::Table::new(), 0u64);
                 let mut buffer = vec![0; DIGEST_CHUNK_BYTES];
                 loop {
                     let n = match file.read(&mut buffer) {
@@ -158,7 +159,7 @@ pub(super) async fn streamed_digest(
             })??
         }
         object_store::GetResultPayload::Stream(mut stream) => {
-            let (mut hash, mut read) = (fyrr_core::limits::Digester::default(), 0u64);
+            let (mut hash, mut read) = (fyrr_core::pages::Table::new(), 0u64);
             while let Some(part) = stream.try_next().await? {
                 hash.update(&part);
                 read += part.len() as u64;

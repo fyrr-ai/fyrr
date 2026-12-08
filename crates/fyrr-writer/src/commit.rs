@@ -47,7 +47,7 @@ use fyrr_core::connector::LastEnvelope;
 use fyrr_core::limits::{MAX_ENVELOPE_BYTES, MAX_PENDING_CONTENT_ENVELOPES};
 pub(crate) use group::{
     Outcome, change_schema, check_schema_change, commit_as, commit_one, drop_attribute_indexes,
-    part_before,
+    part_before, switched_off,
 };
 pub(crate) use indexes::{
     VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, vector_index_params,
@@ -68,7 +68,9 @@ pub(crate) use namespace::{create, set_read_only};
 pub(crate) use namespace::{create_with, in_use, remove};
 pub use namespace::{delete, set_read_only_held};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
-pub(crate) use publication::{PublishOptions, previous_manifest, publish, rewritable_manifest};
+pub(crate) use publication::{
+    PublishOptions, previous_manifest, publish, published_index, rewritable_manifest,
+};
 pub(crate) use select::commit_group;
 use select::envelope_work;
 #[cfg(test)]
@@ -806,6 +808,7 @@ mod taken_tests {
                 .map(|at| FileRef {
                     path: format!("{at}{}", "p".repeat(bytes / paths)),
                     size_bytes: 1,
+                    digest: fyrr_core::pages::digest(b""),
                 })
                 .collect();
             let taken = Arc::new(Taken::of(&manifest));

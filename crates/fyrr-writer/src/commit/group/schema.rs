@@ -113,29 +113,36 @@ pub(crate) async fn drop_attribute_indexes(
     dataset: &mut Dataset,
     lineage: &mut CommitLineage,
 ) -> Result<()> {
-    let wanted: BTreeSet<_> = fyrr_reader::search::attribute_indexes(
-        &config.namespace.settings.attributes,
-        &config.namespace.settings.attribute_indexes,
-    )
-    .map(|(_, name, _)| name)
-    .collect();
     let built: BTreeSet<_> = dataset
         .load_indices()
         .await?
         .iter()
         .map(|index| index.name.clone())
         .collect();
-    for (_, _, _, name) in possible_indexes(&config.namespace.settings.attributes) {
-        if built.contains(&name) && !wanted.contains(&name) {
-            let before = dataset.version().version;
-            native_step(
-                lease,
-                dataset.drop_index(&name),
-                WriterError::IndexBuildFailed,
-            )
-            .await?;
-            record_transaction(dataset, lineage, before).await?;
-        }
+    for name in switched_off(config, &built) {
+        let before = dataset.version().version;
+        native_step(
+            lease,
+            dataset.drop_index(&name),
+            WriterError::IndexBuildFailed,
+        )
+        .await?;
+        record_transaction(dataset, lineage, before).await?;
     }
     Ok(())
+}
+
+/// The attribute indexes among `built` that the settings have switched off:
+/// those [`drop_attribute_indexes`] drops, in the order it drops them.
+pub(crate) fn switched_off(config: &Config, built: &BTreeSet<String>) -> Vec<String> {
+    let wanted: BTreeSet<_> = fyrr_reader::search::attribute_indexes(
+        &config.namespace.settings.attributes,
+        &config.namespace.settings.attribute_indexes,
+    )
+    .map(|(_, name, _)| name)
+    .collect();
+    possible_indexes(&config.namespace.settings.attributes)
+        .map(|(_, _, _, name)| name)
+        .filter(|name| built.contains(name) && !wanted.contains(name))
+        .collect()
 }

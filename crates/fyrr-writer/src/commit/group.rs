@@ -13,7 +13,7 @@ use accept::{RejectionFences, content_groups, on_chains, superseded, verify_cont
 pub(crate) use accept::{idle, part_before};
 #[cfg(test)]
 use lance_index::IndexType;
-pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_indexes};
+pub(crate) use schema::{change_schema, check_schema_change, drop_attribute_indexes, switched_off};
 
 /// What a publication did with its envelopes.
 #[derive(Debug, Default)]

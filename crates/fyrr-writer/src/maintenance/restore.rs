@@ -168,6 +168,19 @@ pub(super) async fn restore_missing_held(
 
 /// Every data, deletion and index file of `dataset`'s version is in storage.
 pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<()> {
+    if !files_present(config, dataset, |_| true).await? {
+        return Err(WriterError::HeadUnrecoverable);
+    }
+    Ok(())
+}
+
+/// Whether every data and deletion file of `dataset`'s version is in storage,
+/// and every file of each index `kept` names, by one listing of the dataset.
+async fn files_present(
+    config: &Config,
+    dataset: &Dataset,
+    kept: impl Fn(&str) -> bool,
+) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let dataset_root = root.join("dataset.lance");
     let files: BTreeSet<String> = store
@@ -176,22 +189,21 @@ pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<
         .try_collect()
         .await?;
     let indexes = dataset.load_indices().await?;
-    let whole = fyrr_reader::storage::data_paths(dataset)
+    Ok(fyrr_reader::storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
-        && indexes.iter().all(|index| {
-            let prefix = format!("_indices/{}/", index.uuid);
-            match &index.files {
-                Some(named) => named
-                    .iter()
-                    .all(|file| files.contains(&format!("{prefix}{}", file.path))),
-                None => files.iter().any(|file| file.starts_with(&prefix)),
-            }
-        });
-    if !whole {
-        return Err(WriterError::HeadUnrecoverable);
-    }
-    Ok(())
+        && indexes
+            .iter()
+            .filter(|index| kept(&index.name))
+            .all(|index| {
+                let prefix = format!("_indices/{}/", index.uuid);
+                match &index.files {
+                    Some(named) => named
+                        .iter()
+                        .all(|file| files.contains(&format!("{prefix}{}", file.path))),
+                    None => files.iter().any(|file| file.starts_with(&prefix)),
+                }
+            }))
 }
 
 /// The newest manifest in storage of `head`'s namespace, below `sequence` or at it, whose
@@ -304,6 +316,24 @@ pub(super) async fn restore_held(
         .checkout_version(target.lance_version)
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
+    // Every file the restored publication lists is still in storage: its
+    // version's data and deletion files, and the files of the indexes it keeps.
+    // An index the settings have switched off since is dropped below, so its
+    // files are not needed. A file that is gone refuses the restore before
+    // anything is written.
+    let built: BTreeSet<_> = dataset
+        .load_indices()
+        .await?
+        .iter()
+        .map(|index| index.name.clone())
+        .collect();
+    let dropped = commit::switched_off(config, &built);
+    let kept = |name: &str| {
+        commit::published_index(config, name) && !dropped.iter().any(|index| index == name)
+    };
+    if !files_present(config, &dataset, kept).await? {
+        return Err(WriterError::RestoreHorizonExpired);
+    }
     // Recover an unpublished native suffix, so the restore follows the head.
     let recovered =
         commit::commit_one(config, false, lease, Vec::new(), &mut Default::default()).await?;
@@ -332,6 +362,8 @@ pub(super) async fn restore_held(
             acl_changed: true,
             // The indexes stand as the restored publication built them.
             carry: Some(&target.settings.namespace.attribute_indexes),
+            // Its files come back with the digests their writer recorded.
+            known: Some(target),
             ..commit::PublishOptions::default()
         },
     )

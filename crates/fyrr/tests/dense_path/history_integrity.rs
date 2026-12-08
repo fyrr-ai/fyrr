@@ -318,6 +318,20 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
         .unwrap();
     refused(&native, &["writer", "restore", &second.publication_id]).await;
 
+    // A retained publication whose data file is gone, which the head lists too:
+    // refused before a native commit, not published without it.
+    let data = first
+        .files
+        .iter()
+        .find(|file| file.path.starts_with("data/"))
+        .unwrap();
+    let data = format!("{namespace}/dataset.lance/{}", data.path);
+    store
+        .delete(&object_store::path::Path::from(data))
+        .await
+        .unwrap();
+    refused(&native, &["writer", "restore", &first.publication_id]).await;
+
     // Every publication is older than the purge window.
     fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
     refused(&native, &["writer", "restore", &first.publication_id]).await;

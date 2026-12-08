@@ -682,6 +682,7 @@ fn with_returning_claim(reader: &mut PreparedReader) {
     manifest.files.push(fyrr_core::envelope::FileRef {
         path: format!("_indices/{uuid}/returned"),
         size_bytes: 4 << 20,
+        digest: fyrr_core::pages::digest(b""),
     });
     let rows = (reader.dataset.manifest().fragments.iter())
         .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)

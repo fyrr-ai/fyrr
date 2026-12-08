@@ -2036,6 +2036,7 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
         .map(|f| fyrr_core::envelope::FileRef {
             path: format!("data/{f}.lance"),
             size_bytes: 1,
+            digest: fyrr_core::pages::digest(b""),
         })
         .collect();
     let config = fyrr_core::config::parse(
