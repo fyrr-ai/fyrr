@@ -169,6 +169,7 @@ async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
     let file = |path: &str| fyrr_core::envelope::FileRef {
         path: path.into(),
         size_bytes: 8,
+        digest: fyrr_core::pages::digest(b""),
     };
     // A publication that lists no version manifest decides nothing.
     mirror.version_manifests = Some(MirrorStore::version_manifests(&[file("data/a.lance")]));
@@ -596,6 +597,7 @@ async fn prewarm_rejects_manifest_size_mismatch() {
     let mut files = vec![fyrr_core::envelope::FileRef {
         path: "data/file.lance".into(),
         size_bytes: 5,
+        digest: fyrr_core::pages::digest(b""),
     }];
     assert_eq!(
         mirror.prewarm(store.clone(), &files).await,
@@ -707,6 +709,7 @@ async fn retired_request_drops_schedule_one_sweep() {
         .pin(&[fyrr_core::envelope::FileRef {
             path: "data/file.lance".into(),
             size_bytes: 4,
+            digest: fyrr_core::pages::digest(b""),
         }])
         .await
         .unwrap();
@@ -784,6 +787,7 @@ async fn numbered_files(
         files.push(fyrr_core::envelope::FileRef {
             path,
             size_bytes: size as u64,
+            digest: fyrr_core::pages::digest(b""),
         });
     }
     files
@@ -1336,6 +1340,7 @@ impl PagedFixture {
         let files = vec![fyrr_core::envelope::FileRef {
             path: relative.into(),
             size_bytes: PAGED_SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         }];
         let lease = Some(mirror.pin(&files).await.unwrap());
         let store = mirror.wrap("s3$bucket", source.clone());
@@ -1396,6 +1401,7 @@ async fn small_file(
         .pin(&[fyrr_core::envelope::FileRef {
             path: "data/f.lance".into(),
             size_bytes: PAGED_SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         }])
         .await
         .unwrap();
@@ -1435,6 +1441,7 @@ async fn a_small_data_file_that_cannot_be_kept_whole_is_not_downloaded_whole() {
         .pin(&[fyrr_core::envelope::FileRef {
             path: "data/g.lance".into(),
             size_bytes: PAGED_SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         }])
         .await
         .unwrap();
@@ -1501,6 +1508,7 @@ async fn small_file_is_downloaded_whole(relative: &str) {
         .pin(&[fyrr_core::envelope::FileRef {
             path: relative.into(),
             size_bytes: PAGED_SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         }])
         .await
         .unwrap();
@@ -1905,6 +1913,7 @@ async fn heads_of_other_files_are_not_answered_from_the_manifest() {
         .pin(&[fyrr_core::envelope::FileRef {
             path: "_deletions/i/part.arrow".into(),
             size_bytes: 100,
+            digest: fyrr_core::pages::digest(b""),
         }])
         .await
         .unwrap();
@@ -2006,6 +2015,7 @@ async fn prewarm_if_room_reserves_room_for_one_of_two_files_that_do_not_fit_toge
         files.push(fyrr_core::envelope::FileRef {
             path: relative,
             size_bytes: PAGED_SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         });
     }
     let _lease = mirror.pin(&files).await.unwrap();
@@ -2318,6 +2328,7 @@ async fn a_read_without_room_refuses_a_size_the_manifest_does_not_state() {
     let files = vec![fyrr_core::envelope::FileRef {
         path: "data/f.lance".into(),
         size_bytes: 200_000,
+        digest: fyrr_core::pages::digest(b""),
     }];
     let _lease = mirror.pin(&files).await.unwrap();
     let store = mirror.wrap("s3$bucket", source);
@@ -2355,6 +2366,7 @@ async fn past_the_mirror(
     let files = vec![fyrr_core::envelope::FileRef {
         path: "data/f.lance".into(),
         size_bytes: 100_000,
+        digest: fyrr_core::pages::digest(b""),
     }];
     (directory, mirror, source, files)
 }
@@ -2442,6 +2454,7 @@ async fn a_pinned_transaction_of_another_size_is_refused() {
     let files = vec![fyrr_core::envelope::FileRef {
         path: "_transactions/0-a.txn".into(),
         size_bytes: 100_000,
+        digest: fyrr_core::pages::digest(b""),
     }];
     let _lease = mirror.pin(&files).await.unwrap();
     let _ = mirror.prewarm(source.clone(), &files).await;
@@ -2511,6 +2524,7 @@ fn file_ref(path: &str, size: usize) -> fyrr_core::envelope::FileRef {
     fyrr_core::envelope::FileRef {
         path: path.into(),
         size_bytes: size as u64,
+        digest: fyrr_core::pages::digest(b""),
     }
 }
 
@@ -2877,6 +2891,7 @@ async fn a_checksum_read_error_keeps_the_file() {
     let files = vec![fyrr_core::envelope::FileRef {
         path: "data/f.lance".into(),
         size_bytes: 5_000,
+        digest: fyrr_core::pages::digest(b""),
     }];
     mirror.prewarm(source.clone(), &files).await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
@@ -2921,6 +2936,7 @@ async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>)
     let files = vec![fyrr_core::envelope::FileRef {
         path: "data/f.lance".into(),
         size_bytes: 150_000,
+        digest: fyrr_core::pages::digest(b""),
     }];
     mirror.prewarm(source, &files).await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
@@ -3027,6 +3043,7 @@ async fn prewarm_if_room_copies_the_files_after_one_without_room() {
         files.push(fyrr_core::envelope::FileRef {
             path,
             size_bytes: size as u64,
+            digest: fyrr_core::pages::digest(b""),
         });
     }
     let _lease = mirror.pin(&files).await.unwrap();
@@ -3232,6 +3249,7 @@ async fn reads_sharing_a_page_being_stored_serve_its_bytes() {
         let files = vec![fyrr_core::envelope::FileRef {
             path: "data/f.lance".into(),
             size_bytes: SIZE as u64,
+            digest: fyrr_core::pages::digest(b""),
         }];
         let _lease = mirror.pin(&files).await.unwrap();
         let store = mirror.wrap("s3$bucket", source);

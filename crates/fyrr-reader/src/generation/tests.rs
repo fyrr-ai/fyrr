@@ -134,6 +134,7 @@ fn settling_returns_the_claim_beyond_the_roots() {
     manifest.files.push(fyrr_core::envelope::FileRef {
         path: format!("_indices/{uuid}/index.idx"),
         size_bytes: 32 * 1024 * 1024,
+        digest: fyrr_core::pages::digest(b""),
     });
     let rows = 10_000;
     let pages = |bytes: u64| bytes.div_ceil(PAGE_BYTES);
@@ -229,6 +230,7 @@ fn reservation_falls_back_and_stays_owned_until_last_reference() {
                 .uuid
         ),
         size_bytes: 32 * 1024 * 1024,
+        digest: fyrr_core::pages::digest(b""),
     });
     let cold =
         usize::try_from(PreparationReservation::cold_bytes(&config, &manifest, 1).div_ceil(4096))
@@ -296,14 +298,14 @@ fn a_three_million_row_namespace_fits_the_default_budget() {
         ]);
         let mut files = vec![
             serde_json::json!({"path": "_indices/3f0c1d2e-5a6b-4c7d-8e9f-0a1b2c3d4e5f/index.idx",
-                "size_bytes": vector}),
+                "size_bytes": vector, "digest": fyrr_core::pages::digest(b"")}),
             serde_json::json!({"path": "_indices/11111111-2222-4333-8444-555555555555/index.idx",
-                "size_bytes": 468_887_717 - vector}),
+                "size_bytes": 468_887_717 - vector, "digest": fyrr_core::pages::digest(b"")}),
         ];
-        files.extend(
-            (0..fragments)
-                .map(|f| serde_json::json!({"path": format!("data/{f}.lance"), "size_bytes": 1})),
-        );
+        files.extend((0..fragments).map(|f| {
+            serde_json::json!({"path": format!("data/{f}.lance"), "size_bytes": 1,
+                    "digest": fyrr_core::pages::digest(b"")})
+        }));
         manifest["files"] = files.into();
         serde_json::from_value(manifest).unwrap()
     };

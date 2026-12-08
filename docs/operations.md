@@ -67,6 +67,7 @@ every label has a few fixed values.
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
+| writer | `fyrr_writer_file_read_backs_total` | Files a publication read back to take their digest (`FileRef.digest`): written by an earlier process that stopped, or copied by Lance on the server. A file this process wrote, or one a worker prepared, is never read back. |
 
 Histogram buckets are 5 ms to 120 s. The metrics count since the process
 started. One that has not counted yet is absent, not `0`: a fresh process does not
@@ -298,7 +299,10 @@ jq -r '[.committed_at, .sequence, .publication_id] | @tsv' \
 ```
 
 A publication older than `writer.purge_window` fails with
-`restore_horizon_expired`, also while its manifest is still there.
+`restore_horizon_expired`, also while its manifest is still there, and so does
+one a file of which is gone: a data or deletion file of its version, or a file
+of an index the restore keeps. That is checked before anything is written. The
+files of an index the settings have switched off since are not needed.
 
 Only a namespace written through the [write API](http-api.md) is restored.
 It publishes the Lance version of the chosen publication again, as a new

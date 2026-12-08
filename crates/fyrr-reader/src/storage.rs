@@ -17,6 +17,8 @@ mod durability;
 mod head_cache;
 #[path = "storage/stores.rs"]
 mod stores;
+#[path = "storage/written.rs"]
+pub mod written;
 pub use crate::hashing::*;
 pub use control::*;
 pub use dataset::*;

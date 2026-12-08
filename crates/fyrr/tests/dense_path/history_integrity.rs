@@ -318,6 +318,38 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
         .unwrap();
     refused(&native, &["writer", "restore", &second.publication_id]).await;
 
+    // A retained publication missing one file of an index it keeps, which has
+    // several. An index whose files Lance does not name: restore's unit tests.
+    let index = first
+        .indexes
+        .iter()
+        .find_map(|index| {
+            let prefix = format!("_indices/{}/", index.uuid);
+            let mut files = first.files.iter().filter(|f| f.path.starts_with(&prefix));
+            files.next()?;
+            files.next().map(|file| file.path.clone())
+        })
+        .unwrap();
+    let index = object_store::path::Path::from(format!("{namespace}/dataset.lance/{index}"));
+    let bytes = store.get(&index).await.unwrap().bytes().await.unwrap();
+    store.delete(&index).await.unwrap();
+    refused(&native, &["writer", "restore", &first.publication_id]).await;
+    store.put(&index, bytes.into()).await.unwrap();
+
+    // A retained publication whose data file is gone, which the head lists too:
+    // refused before a native commit, not published without it.
+    let data = first
+        .files
+        .iter()
+        .find(|file| file.path.starts_with("data/"))
+        .unwrap();
+    let data = format!("{namespace}/dataset.lance/{}", data.path);
+    store
+        .delete(&object_store::path::Path::from(data))
+        .await
+        .unwrap();
+    refused(&native, &["writer", "restore", &first.publication_id]).await;
+
     // Every publication is older than the purge window.
     fyrr_core::clock::advance(std::time::Duration::from_secs(25 * 3600)).unwrap();
     refused(&native, &["writer", "restore", &first.publication_id]).await;

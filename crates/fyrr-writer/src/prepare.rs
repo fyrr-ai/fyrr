@@ -19,7 +19,7 @@ use envelope::{build_envelope, link, next_id, put_envelope, record};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
 pub use objects::put_immutable;
-pub(crate) use objects::{bind_files, generation_object, put_generation};
+pub(crate) use objects::{bind_files, generation_object, put_generation, streamed_digest};
 use page::content_page;
 pub(crate) use page::texts_to_embed;
 pub(crate) use permissions::PermissionRepeats;
@@ -324,17 +324,19 @@ mod tests {
         let paths: Vec<String> = (0..sizes.len())
             .map(|n| format!("data/{n}.lance"))
             .collect();
+        // Each file by the root of its pages; the fragment by those, in order.
         let mut whole = Vec::new();
         for bytes in &contents {
-            whole.extend_from_slice(digest(bytes).as_bytes());
+            whole.extend_from_slice(fyrr_core::pages::digest(bytes).as_bytes());
         }
         let expected = (
             paths
                 .iter()
-                .zip(&sizes)
-                .map(|(path, &size)| FileRef {
+                .zip(&contents)
+                .map(|(path, bytes)| FileRef {
                     path: path.clone(),
-                    size_bytes: size as u64,
+                    size_bytes: bytes.len() as u64,
+                    digest: fyrr_core::pages::digest(bytes),
                 })
                 .collect::<Vec<_>>(),
             digest(&whole),
@@ -374,12 +376,15 @@ mod tests {
             store
                 .put(
                     &Path::from(format!("{root}/dataset.lance/data/3.lance")),
-                    changed.into(),
+                    changed.clone().into(),
                 )
                 .await
                 .unwrap();
             let (files, binding) = bind_files(store.as_ref(), &root, &paths).await.unwrap();
-            assert_eq!(files, expected.0);
+            let mut changed_files = expected.0.clone();
+            changed_files[3].digest = fyrr_core::pages::digest(&changed);
+            assert_ne!(changed_files[3].digest, expected.0[3].digest);
+            assert_eq!(files, changed_files);
             assert_ne!(binding, expected.1);
         }
         // A read that ends early, or fails part way, binds nothing.

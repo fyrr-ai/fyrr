@@ -43,6 +43,12 @@ pub(super) fn copy(config: &Path, to: &Path) -> Output {
         .env("FYRR_TEST_OTHER_KEY", "another key")
         .env("VIRTUAL_ENV", checkout.join("connectors/.venv"))
         .env("PYTHONPATH", checkout.join("crates/fyrr/tests/providers"))
+        // A copy takes its files' digests from the source's manifest, and those
+        // of what it writes from the bytes: it reads nothing back.
+        .env(
+            super::write_service::NO_READ_BACK.0,
+            super::write_service::NO_READ_BACK.1,
+        )
         .output()
         .unwrap()
 }

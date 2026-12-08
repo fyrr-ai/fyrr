@@ -331,6 +331,9 @@ impl LeaseGuard {
                 object_store::Error::Precondition { .. } => WriterError::CommitterBusy,
                 _ => WriterError::StorageUnavailable,
             })?;
+        // Another process may have held the lease since this one wrote, and
+        // written other bytes at a path this one recorded.
+        fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config));
         Ok(Arc::new(Self {
             observed,
             store,

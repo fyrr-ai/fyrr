@@ -72,11 +72,13 @@
   "files": [
     {
       "path": "_versions/121.manifest",
-      "size_bytes": 4096
+      "size_bytes": 4096,
+      "digest": "sha256:169ed22a5e73e572a0cd3fb6344f93d80a808e781fbfa5b1c4483e93897a5b94"
     },
     {
       "path": "data/7d1e4c2a-0b3f-4f8e-9a51-2c6d8e0f1a23.lance",
-      "size_bytes": 18734
+      "size_bytes": 18734,
+      "digest": "sha256:bc853d36e2f27c124554dd2ccd34ebadcd65f2cacd006483036ce9cec4b61d58"
     }
   ],
   "envelope_ids": [

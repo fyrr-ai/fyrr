@@ -12,6 +12,7 @@ use fyrr_core::publication::{
 use fyrr_reader::storage::{namespace_store, pinned};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
+use lance::table::format::IndexMetadata;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,6 +169,29 @@ pub(super) async fn restore_missing_held(
 
 /// Every data, deletion and index file of `dataset`'s version is in storage.
 pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<()> {
+    let indexes = dataset.load_indices().await?;
+    if !files_present(config, dataset, &indexes, |_| true, None).await? {
+        return Err(WriterError::HeadUnrecoverable);
+    }
+    Ok(())
+}
+
+/// Whether every data and deletion file of `dataset`'s version is in storage,
+/// and every file of each of its `indexes` that `kept` names, by one listing of
+/// the dataset. An index's files are those Lance names, and those `manifest`, a
+/// publication of the version, lists under the index.
+///
+/// Lance names none when it could not list them at commit. Which files such an
+/// index needs is then not known, so a restore (`manifest`) refuses it: one that
+/// lost a file would pass every check. Without a publication (`version_whole`),
+/// any file of it stands for it.
+async fn files_present(
+    config: &Config,
+    dataset: &Dataset,
+    indexes: &[IndexMetadata],
+    kept: impl Fn(&str) -> bool,
+    manifest: Option<&ContentManifest>,
+) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let dataset_root = root.join("dataset.lance");
     let files: BTreeSet<String> = store
@@ -175,23 +199,28 @@ pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<
         .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &dataset_root))
         .try_collect()
         .await?;
-    let indexes = dataset.load_indices().await?;
-    let whole = fyrr_reader::storage::data_paths(dataset)
+    let kept: Vec<_> = indexes.iter().filter(|index| kept(&index.name)).collect();
+    if manifest.is_some() && kept.iter().any(|index| index.files.is_none()) {
+        return Ok(false);
+    }
+    Ok(fyrr_reader::storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
-        && indexes.iter().all(|index| {
+        && kept.iter().all(|index| {
             let prefix = format!("_indices/{}/", index.uuid);
-            match &index.files {
+            let named = match &index.files {
                 Some(named) => named
                     .iter()
                     .all(|file| files.contains(&format!("{prefix}{}", file.path))),
                 None => files.iter().any(|file| file.starts_with(&prefix)),
-            }
-        });
-    if !whole {
-        return Err(WriterError::HeadUnrecoverable);
-    }
-    Ok(())
+            };
+            named
+                && manifest
+                    .iter()
+                    .flat_map(|manifest| &manifest.files)
+                    .filter(|file| file.path.starts_with(&prefix))
+                    .all(|file| files.contains(&file.path))
+        }))
 }
 
 /// The newest manifest in storage of `head`'s namespace, below `sequence` or at it, whose
@@ -304,6 +333,20 @@ pub(super) async fn restore_held(
         .checkout_version(target.lance_version)
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
+    // Every file the restored publication lists is still in storage: its
+    // version's data and deletion files, and the files of the indexes it keeps.
+    // An index the settings have switched off since is dropped below, so its
+    // files are not needed. A file that is gone refuses the restore before
+    // anything is written.
+    let indexes = dataset.load_indices().await?;
+    let built: BTreeSet<_> = indexes.iter().map(|index| index.name.clone()).collect();
+    let dropped = commit::switched_off(config, &built);
+    let kept = |name: &str| {
+        commit::published_index(config, name) && !dropped.iter().any(|index| index == name)
+    };
+    if !files_present(config, &dataset, &indexes, kept, Some(target)).await? {
+        return Err(WriterError::RestoreHorizonExpired);
+    }
     // Recover an unpublished native suffix, so the restore follows the head.
     let recovered =
         commit::commit_one(config, false, lease, Vec::new(), &mut Default::default()).await?;
@@ -332,6 +375,8 @@ pub(super) async fn restore_held(
             acl_changed: true,
             // The indexes stand as the restored publication built them.
             carry: Some(&target.settings.namespace.attribute_indexes),
+            // Its files come back with the digests their writer recorded.
+            known: Some(target),
             ..commit::PublishOptions::default()
         },
     )
@@ -343,4 +388,49 @@ pub(super) async fn restore_held(
         "lance_version": version,
         "from_publication": target.publication_id,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::envelope::FileRef;
+
+    /// A restore whose target keeps an index Lance names no files of is refused
+    /// before it writes anything, even with every file its publication lists in
+    /// storage: which files the index needs is not known, so one that lost a
+    /// file could not be told apart. Switched off, the index is not needed; with
+    /// no publication (`version_whole`), any file of it stands for it.
+    #[tokio::test]
+    async fn a_kept_index_lance_names_no_files_of_refuses_a_restore() {
+        let (config, root) = crate::lease::tests::local_config("unnamed-present");
+        // A namespace whose storage the writer recognizes.
+        crate::lease::tests::put_head(&config).await;
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let (dataset, index) = crate::lease::tests::unnamed_index(&uri).await;
+        let native = std::path::PathBuf::from(uri.strip_prefix("file-object-store://").unwrap());
+        let prefix = format!("_indices/{}/", index.uuid);
+        let mut target: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        target.files = std::fs::read_dir(native.join(&prefix))
+            .unwrap()
+            .map(|entry| FileRef {
+                path: format!("{prefix}{}", entry.unwrap().file_name().to_str().unwrap()),
+                size_bytes: 0,
+                digest: fyrr_core::pages::digest(b""),
+            })
+            .collect();
+        let versions = dataset.versions().await.unwrap().len();
+        let indexes = [index.clone()];
+        let present = async |kept: bool, manifest| {
+            files_present(&config, &dataset, &indexes, |_| kept, manifest).await
+        };
+        assert!(!present(true, Some(&target)).await.unwrap());
+        assert!(present(false, Some(&target)).await.unwrap());
+        assert!(present(true, None).await.unwrap());
+        let latest = lance::Dataset::open(&uri).await.unwrap();
+        assert_eq!(latest.versions().await.unwrap().len(), versions);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

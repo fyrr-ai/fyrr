@@ -2149,7 +2149,9 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
-    use super::write_service::{WRITE_KEY, Writer, configure, run_when_free, vector};
+    use super::write_service::{
+        NO_READ_BACK, WRITE_KEY, Writer, configure, digests_hold, run_when_free_with, vector,
+    };
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
@@ -2160,7 +2162,9 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
         1,
     );
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
-    let writer = Writer::start(&config, &root, address).await;
+    // Every file is written by the process that publishes it, or by a worker
+    // that prepared it: no publication reads one back for its digest.
+    let writer = Writer::start_with(&config, &root, address, &[NO_READ_BACK]).await;
     let row = |n: usize, image: bool| {
         let mut row =
             json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
@@ -2192,12 +2196,14 @@ async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
             .map(|index| index.partitions)
             .collect::<Vec<_>>()
     };
+    digests_hold(&config).await;
     for _ in 0..3 {
-        run_when_free(&config, &["writer", "maintain"]).await;
+        run_when_free_with(&config, &["writer", "maintain"], &[NO_READ_BACK]).await;
     }
     drop(writer);
     assert_eq!(fragments(&config).await.len(), 1);
     assert_eq!(image().await, [Some(2)]);
+    digests_hold(&config).await;
     let mut client = mcp::Mcp::open(&config);
     let found = mcp::body(client.call(
         "search",

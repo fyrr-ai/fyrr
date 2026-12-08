@@ -61,7 +61,8 @@
         "files": [
           {
             "path": "data/7d1e4c2a-0b3f-4f8e-9a51-2c6d8e0f1a23.lance",
-            "size_bytes": 18734
+            "size_bytes": 18734,
+            "digest": "sha256:bc853d36e2f27c124554dd2ccd34ebadcd65f2cacd006483036ce9cec4b61d58"
           }
         ],
         "lance_fragment": {

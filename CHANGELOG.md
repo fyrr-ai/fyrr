@@ -23,6 +23,19 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,
   `credentials_not_copied` and `recovery`
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- **Breaking:** the content manifest and a prepared envelope record a digest for
+  every file (`files[].digest`, `fragments[].files[].digest`): the SHA-256 root of
+  a tree over the file's 4 KiB pages. The writer takes it from the bytes it writes,
+  so a publication reads no file back for it; `fyrr_writer_file_read_backs_total`
+  counts the files it had to read, such as one an earlier process wrote before it
+  stopped. The contracts stay 6.0, and a namespace published before this change
+  fails with `publication_invalid`: create it again
+  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+- `writer restore` refuses with `restore_horizon_expired`, before it writes
+  anything, a publication a file of which is gone: a data or deletion file of its
+  version, or a file of an index it keeps. It was published without the file.
+  So does a publication that keeps an index Lance recorded no file list for,
+  whose files cannot be checked ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 - **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
   `422`) is reported with the new code `embedding_provider_refused`, which is not
   retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`

@@ -26,6 +26,10 @@ pub(crate) static REJECTED_ENVELOPES: Metric = Metric::counter(
     "fyrr_writer_rejected_envelopes_total",
     "Envelopes the committer rejected.",
 );
+pub(crate) static FILE_READ_BACKS: Metric = Metric::counter(
+    "fyrr_writer_file_read_backs_total",
+    "Files a publication read back to take their digest: written by an earlier process, or copied by Lance on the server.",
+);
 
 /// The last pending count of each namespace, which [`PENDING_ENVELOPES`] sums.
 static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =

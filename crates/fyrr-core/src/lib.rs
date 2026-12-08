@@ -28,6 +28,7 @@ pub mod http_api;
 pub mod identity;
 pub mod limits;
 pub mod mcp;
+pub mod pages;
 pub mod provider;
 pub mod publication;
 pub mod schemas;

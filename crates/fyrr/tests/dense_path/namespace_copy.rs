@@ -154,7 +154,8 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     assert_eq!(manifest.sequence, source_manifest.sequence);
     assert_ne!(head.incarnation, source_head.incarnation);
     // The same index segments, with the partition counts of the source's, and the
-    // same data, deletion and index files with their sizes.
+    // same data, deletion and index files with their sizes and digests, which are
+    // those of the bytes the copy holds.
     assert_eq!(manifest.indexes, source_manifest.indexes);
     let whole = |manifest: &fyrr_core::publication::ContentManifest| {
         let files = manifest.files.iter();
@@ -162,10 +163,11 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
             |path: &str| !path.starts_with("_versions/") && !path.starts_with("_transactions/");
         files
             .filter(|file| whole(&file.path))
-            .map(|file| (file.path.clone(), file.size_bytes))
+            .map(|file| (file.path.clone(), file.size_bytes, file.digest.clone()))
             .collect::<BTreeSet<_>>()
     };
     assert_eq!(whole(&manifest), whole(&source_manifest));
+    super::write_service::digests_hold(&backup).await;
     success(&backup, &["reader", "check"]);
     assert_eq!(success(&backup, &["writer", "verify"])["verified"], true);
     assert_eq!(
@@ -173,6 +175,24 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
         super::hosts::pinned_count(&config).await
     );
     visible(&backup);
+
+    // A copy of the copy. Lance writes the version manifest of each copy at the
+    // same path with other bytes: the third's records its own.
+    let third = elsewhere(&config, "c", None);
+    copied(&backup, &third);
+    let (_, copy_of_copy) = super::hosts::publication(&third).await;
+    assert_eq!(whole(&copy_of_copy), whole(&manifest));
+    let version = |manifest: &fyrr_core::publication::ContentManifest| {
+        let mut files = manifest.files.iter();
+        files
+            .find(|file| file.path.starts_with("_versions/"))
+            .cloned()
+            .unwrap()
+    };
+    let (backup_version, third_version) = (version(&manifest), version(&copy_of_copy));
+    assert_eq!(backup_version.path, third_version.path);
+    assert_ne!(backup_version.digest, third_version.digest);
+    super::write_service::digests_hold(&third).await;
 
     // The sequences of the cursors go along, so that the next write of a
     // source is newer than every row the copy holds; their positions do not.
@@ -275,7 +295,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     refused(&copy(&config, &other), "hashing_key_mismatch");
     assert!(!storage_of(&other).join("namespaces").exists());
 
-    for suffix in ["b", "live", "other"] {
+    for suffix in ["b", "c", "live", "other"] {
         let _ = std::fs::remove_dir_all(format!("{}-{suffix}", storage.display()));
     }
     std::fs::remove_dir_all(storage).unwrap();
