@@ -233,17 +233,6 @@ fn malformed<T: Contract>(error: &serde_json::Error) -> ContractError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_canonical_versions_only() {
-        assert_eq!("1.0".parse(), Ok(SchemaVersion::new(1, 0)));
-        assert_eq!("12.34".parse(), Ok(SchemaVersion::new(12, 34)));
-        for bad in [
-            "", "1", "1.", ".1", "01.0", "1.00", "1.0.0", "+1.0", "1.-1", "a.b",
-        ] {
-            assert_eq!(bad.parse::<SchemaVersion>(), Err(MalformedVersion), "{bad}");
-        }
-    }
-
     /// The documented grammar, written apart from the parser: two decimal
     /// numbers of ASCII digits joined by one dot, each `0` or without a leading
     /// zero, each at most `u16::MAX`.

@@ -28,8 +28,9 @@ fn process_query_keys_include_the_profile_and_exact_utf8() {
     assert_ne!(baseline.keys[0], changed.keys[0]);
 }
 
-/// Without live calls nothing fills the cache: a query computes no key and takes
-/// no lock, and is answered without its vector, as before (#922, R4-18).
+/// Without live calls nothing fills the cache: a query computes no key, takes
+/// no lock and no scratch of the generation pool for a copy, and is answered
+/// without its vector, as before (#922, R4-18).
 #[test]
 fn a_reader_without_live_calls_keys_no_query() {
     let config = fyrr_core::config::parse(
@@ -40,30 +41,18 @@ fn a_reader_without_live_calls_keys_no_query() {
     .config
     .embedding;
     assert!(!config.reader_live);
-    let cache = QueryEmbeddings::new(&config, Arc::new(Semaphore::new(0))).unwrap();
-    let work = cache.prepare(&["a", "b", "a"]).unwrap();
-    assert!(work.keys.is_empty());
-    assert_eq!(
-        work.vectors,
-        vec![Err(ReaderError::EmbeddingUnavailable); 3]
-    );
-}
-
-#[test]
-fn cache_only_query_copies_use_existing_generation_scratch() {
-    let config = fyrr_core::config::parse(
-        "[namespace]\nname='cache-only-budget'\n[storage]\nuri='s3://cache-only-budget'\n\
-            [embedding]\nendpoint='https://fake.invalid'\n",
-    )
-    .unwrap()
-    .config
-    .embedding;
     let pool = Arc::new(Semaphore::new(0));
     let cache = QueryEmbeddings::new(&config, pool.clone()).unwrap();
-    let work = cache.prepare(&["cache-only query"]).unwrap();
-    assert!(work._copies.is_none());
-    assert_eq!(pool.available_permits(), 0);
-    assert_eq!(work.vectors, [Err(ReaderError::EmbeddingUnavailable)]);
+    for queries in [&["a", "b", "a"][..], &["cache-only query"]] {
+        let work = cache.prepare(queries).unwrap();
+        assert!(work.keys.is_empty());
+        assert!(work._copies.is_none());
+        assert_eq!(pool.available_permits(), 0);
+        assert_eq!(
+            work.vectors,
+            vec![Err(ReaderError::EmbeddingUnavailable); queries.len()]
+        );
+    }
 }
 
 #[test]

@@ -327,13 +327,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vector_index_uses_the_configured_rabitq_bits() {
-        for bits in [1u8, 3] {
-            let stats = index_stats(&format!("rq-bits-{bits}"), bits, 550).await;
-            assert_eq!(
-                stats["indices"][0]["sub_index"]["num_bits"], bits,
-                "{stats}"
-            );
+    async fn vector_index_uses_the_configured_rabitq_bits_and_partition_rows() {
+        for (bits, partition_rows, partitions) in
+            [(1u8, 550u32, 2), (3, 550, 2), (1, 100, 6), (1, 64, 10)]
+        {
+            let stats = index_stats(
+                &format!("rq-bits-{bits}-partition-rows-{partition_rows}"),
+                bits,
+                partition_rows,
+            )
+            .await;
+            let index = &stats["indices"][0];
+            assert_eq!(index["sub_index"]["num_bits"], bits, "{stats}");
+            assert_eq!(index["num_partitions"], partitions, "{stats}");
         }
     }
 
@@ -357,19 +363,6 @@ mod tests {
                 .await;
                 assert_eq!(stats["indices"][0]["metric_type"], name, "{stats}");
             }
-        }
-    }
-
-    #[tokio::test]
-    async fn vector_index_uses_the_configured_partition_rows() {
-        for (partition_rows, partitions) in [(550u32, 2), (100, 6), (64, 10)] {
-            let stats = index_stats(
-                &format!("partition-rows-{partition_rows}"),
-                1,
-                partition_rows,
-            )
-            .await;
-            assert_eq!(stats["indices"][0]["num_partitions"], partitions, "{stats}");
         }
     }
 
