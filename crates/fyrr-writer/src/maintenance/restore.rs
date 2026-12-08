@@ -12,6 +12,7 @@ use fyrr_core::publication::{
 use fyrr_reader::storage::{namespace_store, pinned};
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
+use lance::table::format::IndexMetadata;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,22 +169,25 @@ pub(super) async fn restore_missing_held(
 
 /// Every data, deletion and index file of `dataset`'s version is in storage.
 pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<()> {
-    if !files_present(config, dataset, |_| true, None).await? {
+    let indexes = dataset.load_indices().await?;
+    if !files_present(config, dataset, &indexes, |_| true, None).await? {
         return Err(WriterError::HeadUnrecoverable);
     }
     Ok(())
 }
 
 /// Whether every data and deletion file of `dataset`'s version is in storage,
-/// and every file of each index `kept` names, by one listing of the dataset.
-/// An index's files are those Lance names, and those `listed`, the manifest of
-/// a publication of the version, lists under the index: Lance does not name
-/// the files of every index.
+/// and every file of each of its `indexes` that `kept` names, by one listing of
+/// the dataset. An index's files are those Lance names, and those `manifest`, a
+/// publication of the version, lists under the index. Lance names none when it
+/// could not list them at commit; a publication of the version then takes them
+/// from that manifest.
 async fn files_present(
     config: &Config,
     dataset: &Dataset,
+    indexes: &[IndexMetadata],
     kept: impl Fn(&str) -> bool,
-    listed: Option<&ContentManifest>,
+    manifest: Option<&ContentManifest>,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let dataset_root = root.join("dataset.lance");
@@ -192,7 +196,6 @@ async fn files_present(
         .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &dataset_root))
         .try_collect()
         .await?;
-    let indexes = dataset.load_indices().await?;
     Ok(fyrr_reader::storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
@@ -201,19 +204,19 @@ async fn files_present(
             .filter(|index| kept(&index.name))
             .all(|index| {
                 let prefix = format!("_indices/{}/", index.uuid);
-                let mut listed = listed
+                let mut listed = manifest
                     .iter()
                     .flat_map(|manifest| &manifest.files)
                     .filter(|file| file.path.starts_with(&prefix))
                     .peekable();
-                let named = match &index.files {
-                    Some(named) => named
+                let named = match (&index.files, manifest) {
+                    (Some(named), _) => named
                         .iter()
                         .all(|file| files.contains(&format!("{prefix}{}", file.path))),
-                    None => {
-                        listed.peek().is_some()
-                            || files.iter().any(|file| file.starts_with(&prefix))
-                    }
+                    // The publication's inventory takes them from its manifest,
+                    // so it must list them.
+                    (None, Some(_)) => listed.peek().is_some(),
+                    (None, None) => files.iter().any(|file| file.starts_with(&prefix)),
                 };
                 named && listed.all(|file| files.contains(&file.path))
             }))
@@ -334,17 +337,13 @@ pub(super) async fn restore_held(
     // An index the settings have switched off since is dropped below, so its
     // files are not needed. A file that is gone refuses the restore before
     // anything is written.
-    let built: BTreeSet<_> = dataset
-        .load_indices()
-        .await?
-        .iter()
-        .map(|index| index.name.clone())
-        .collect();
+    let indexes = dataset.load_indices().await?;
+    let built: BTreeSet<_> = indexes.iter().map(|index| index.name.clone()).collect();
     let dropped = commit::switched_off(config, &built);
     let kept = |name: &str| {
         commit::published_index(config, name) && !dropped.iter().any(|index| index == name)
     };
-    if !files_present(config, &dataset, kept, Some(target)).await? {
+    if !files_present(config, &dataset, &indexes, kept, Some(target)).await? {
         return Err(WriterError::RestoreHorizonExpired);
     }
     // Recover an unpublished native suffix, so the restore follows the head.
@@ -388,4 +387,58 @@ pub(super) async fn restore_held(
         "lance_version": version,
         "from_publication": target.publication_id,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fyrr_core::envelope::FileRef;
+
+    /// A kept index whose files Lance does not name is whole only when every
+    /// file the restore's target lists under it is in storage: one left of
+    /// several is not, and neither is a target that lists none. Without a
+    /// publication to list them (`version_whole`), any file of it is.
+    #[tokio::test]
+    async fn an_unnamed_index_is_whole_with_every_file_its_target_lists() {
+        let (config, root) = crate::lease::tests::local_config("unnamed-present");
+        // A namespace whose storage the writer recognizes.
+        crate::lease::tests::put_head(&config).await;
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let (dataset, index) = crate::lease::tests::unnamed_index(&uri).await;
+        let native = std::path::PathBuf::from(uri.strip_prefix("file-object-store://").unwrap());
+        let prefix = format!("_indices/{}/", index.uuid);
+        let mut names: Vec<_> = std::fs::read_dir(native.join(&prefix))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut target: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        target.files = names
+            .iter()
+            .map(|name| FileRef {
+                path: format!("{prefix}{name}"),
+                size_bytes: 0,
+                digest: fyrr_core::pages::digest(b""),
+            })
+            .collect();
+        let indexes = [index.clone()];
+        let present =
+            async |manifest| files_present(&config, &dataset, &indexes, |_| true, manifest).await;
+        assert!(present(Some(&target)).await.unwrap());
+        std::fs::remove_file(native.join(&prefix).join(&names[0])).unwrap();
+        assert!(
+            !present(Some(&target)).await.unwrap(),
+            "one of several gone"
+        );
+        assert!(present(None).await.unwrap());
+        let none = ContentManifest {
+            files: Vec::new(),
+            ..target.clone()
+        };
+        assert!(!present(Some(&none)).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

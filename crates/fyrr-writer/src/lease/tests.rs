@@ -920,3 +920,32 @@ async fn taking_the_lease_forgets_the_recorded_files_of_its_dataset() {
     std::fs::remove_dir_all(leased_root).unwrap();
     std::fs::remove_dir_all(other_root).unwrap();
 }
+
+/// A dataset at `uri` with a B-tree index of several files, and that index's
+/// segment as Lance has it when it names none of them (`files` is `None`): it
+/// lists them at every commit, so only a listing that failed leaves it so.
+pub(crate) async fn unnamed_index(
+    uri: &str,
+) -> (lance::Dataset, lance::table::format::IndexMetadata) {
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::DatasetIndexExt;
+    let schema = std::sync::Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+    let rows = std::sync::Arc::new(Int32Array::from_iter_values(0..1000));
+    let rows = RecordBatch::try_new(schema.clone(), vec![rows]).unwrap();
+    let reader = RecordBatchIterator::new([Ok(rows)], schema);
+    let mut dataset = lance::Dataset::write(reader, uri, None).await.unwrap();
+    let params = lance_index::scalar::ScalarIndexParams::default();
+    let btree = lance_index::IndexType::BTree;
+    dataset
+        .create_index(&["n"], btree, None, &params, false)
+        .await
+        .unwrap();
+    let named = dataset.load_indices().await.unwrap()[0].clone();
+    assert!(named.files.as_ref().is_some_and(|files| files.len() > 1));
+    let unnamed = lance::table::format::IndexMetadata {
+        files: None,
+        ..named
+    };
+    (dataset, unnamed)
+}

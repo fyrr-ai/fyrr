@@ -480,15 +480,27 @@ async fn file_inventory(
         for index in segments {
             let uuid = index.uuid.to_string();
             if index_uuids.contains(uuid.as_str()) && !old_uuids.contains(uuid.as_str()) {
-                let files = index
-                    .files
-                    .as_ref()
-                    .ok_or(WriterError::FileInventoryUnavailable)?;
-                new_paths.extend(
-                    files
-                        .iter()
-                        .map(|file| format!("_indices/{uuid}/{}", file.path)),
-                );
+                let prefix = format!("_indices/{uuid}/");
+                match &index.files {
+                    Some(files) => {
+                        new_paths.extend(files.iter().map(|file| format!("{prefix}{}", file.path)));
+                    }
+                    // Lance names none when it could not list them at commit:
+                    // those the manifest it comes from lists, which a restore
+                    // found in storage before it began.
+                    None => {
+                        let listed: Vec<_> = known
+                            .iter()
+                            .flat_map(|(manifest, _)| &manifest.files)
+                            .filter(|file| file.path.starts_with(&prefix))
+                            .map(|file| file.path.clone())
+                            .collect();
+                        if listed.is_empty() {
+                            return Err(WriterError::FileInventoryUnavailable);
+                        }
+                        new_paths.extend(listed);
+                    }
+                }
             }
         }
     }
@@ -745,6 +757,80 @@ mod tests {
                 Some(&manifest),
                 &[],
                 &[],
+                &[],
+                None
+            )
+            .await
+            .err(),
+            Some(WriterError::FileInventoryUnavailable)
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A new index segment whose files Lance does not name takes them from the
+    /// manifest it comes from, a restore's target, with the digests recorded
+    /// there: the publication a restore makes after its native commit needs no
+    /// `files` from Lance. Without such a manifest it is not inventoried.
+    #[tokio::test]
+    async fn an_unnamed_index_takes_its_files_from_the_known_manifest() {
+        let directory = std::env::temp_dir().join(format!(
+            "unnamed-inventory-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
+        let native = directory.join("namespaces/unnamed/dataset.lance");
+        let (dataset, index) = crate::lease::tests::unnamed_index(native.to_str().unwrap()).await;
+        let store = object_store::local::LocalFileSystem::new_with_prefix(&directory).unwrap();
+        let root = Path::from("namespaces/unnamed");
+        let prefix = format!("_indices/{}/", index.uuid);
+        let mut known = fixture_manifest();
+        known.files = std::fs::read_dir(native.join(&prefix))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let bytes = std::fs::read(entry.path()).unwrap();
+                FileRef {
+                    path: format!("{prefix}{}", entry.file_name().to_str().unwrap()),
+                    size_bytes: bytes.len() as u64,
+                    digest: fyrr_core::pages::digest(&bytes),
+                }
+            })
+            .collect();
+        known.files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert!(known.files.len() > 1);
+        // Another publication's index of that name is served now.
+        let previous = fixture_manifest();
+        let identity = [IndexIdentity {
+            name: index.name.clone(),
+            uuid: index.uuid.to_string(),
+            partitions: None,
+        }];
+        let segments = [index.clone()];
+        let files = file_inventory(
+            &store,
+            &root,
+            &dataset,
+            Some(&previous),
+            &identity,
+            &segments,
+            &[],
+            Some((&known, WriterError::RestoreHorizonExpired)),
+        )
+        .await
+        .unwrap();
+        let listed: Vec<_> = files
+            .into_iter()
+            .filter(|file| file.path.starts_with(&prefix))
+            .collect();
+        assert_eq!(listed, known.files);
+        assert_eq!(
+            file_inventory(
+                &store,
+                &root,
+                &dataset,
+                Some(&previous),
+                &identity,
+                &segments,
                 &[],
                 None
             )

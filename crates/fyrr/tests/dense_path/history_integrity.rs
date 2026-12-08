@@ -319,7 +319,7 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
     refused(&native, &["writer", "restore", &second.publication_id]).await;
 
     // A retained publication missing one file of an index it keeps, which has
-    // several: refused whether or not Lance names the index's files.
+    // several. An index whose files Lance does not name: restore's unit tests.
     let index = first
         .indexes
         .iter()
