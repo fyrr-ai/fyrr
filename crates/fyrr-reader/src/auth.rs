@@ -474,14 +474,22 @@ mod refresh_tests {
             auth
         }
         fn token(&self, kid: &str) -> String {
+            self.signed(&Self::header(kid), &self.claims("subject"))
+        }
+        fn header(kid: &str) -> jsonwebtoken::Header {
             let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
             header.typ = Some("at+jwt".into());
             header.kid = Some(kid.into());
+            header
+        }
+        fn claims(&self, subject: &str) -> serde_json::Value {
             let now = fyrr_core::clock::now().timestamp();
-            let claims = serde_json::json!({"iss":self.url,"aud":"fyrr","sub":"subject",
-                "scope":"fyrr:read","nbf":now - 1,"exp":now + 3600});
+            serde_json::json!({"iss":self.url,"aud":"fyrr","sub":subject,
+                "scope":"fyrr:read","nbf":now - 1,"exp":now + 3600})
+        }
+        fn signed(&self, header: &jsonwebtoken::Header, claims: &serde_json::Value) -> String {
             let key = jsonwebtoken::EncodingKey::from_rsa_der(&self.der);
-            jsonwebtoken::encode(&header, &claims, &key).unwrap()
+            jsonwebtoken::encode(header, claims, &key).unwrap()
         }
         fn requests(&self) -> usize {
             self.requests.load(Ordering::SeqCst)
@@ -621,6 +629,88 @@ mod refresh_tests {
         soon(auth.authenticate(&good)).await.unwrap();
         assert_eq!(issuer.requests(), 2);
         assert_eq!(auth.waiters.available_permits(), MAX_REFRESH_WAITERS);
+    }
+
+    /// A signed token is read up to 16 KiB and its subject up to 512 bytes;
+    /// a longer one is refused, a token of the most is not.
+    #[tokio::test]
+    async fn a_token_and_its_subject_are_bounded() {
+        const MOST: usize = 16 * 1024;
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        issuer.gate.add_permits(1);
+        soon(auth.authenticate(&issuer.token("good")))
+            .await
+            .unwrap();
+        let encoded = |bytes: usize| (4 * bytes).div_ceil(3);
+        let signature = issuer.token("good").rsplit('.').next().unwrap().len();
+        // A token of `length` bytes, padded by a claim. The signature is of a
+        // fixed length, so the token's is known before it is signed; a header
+        // field reaches the lengths the claims alone skip.
+        let sized = |length: usize| {
+            for cty in [None, Some("x"), Some("xy")] {
+                let mut header = Issuer::header("good");
+                header.cty = cty.map(str::to_owned);
+                let mut claims = issuer.claims("subject");
+                claims["pad"] = "".into();
+                let fixed = encoded(serde_json::to_vec(&header).unwrap().len()) + 2 + signature;
+                let bare = serde_json::to_vec(&claims).unwrap().len();
+                if let Some(pad) = (0..length).find(|pad| fixed + encoded(bare + pad) == length) {
+                    claims["pad"] = "p".repeat(pad).into();
+                    let token = issuer.signed(&header, &claims);
+                    assert_eq!(token.len(), length);
+                    return token;
+                }
+            }
+            unreachable!("no header reaches {length} bytes")
+        };
+        soon(auth.authenticate(&sized(MOST))).await.unwrap();
+        assert_eq!(
+            soon(auth.authenticate(&sized(MOST + 1))).await.err(),
+            Some(Unauthorized)
+        );
+        let subject = |length: usize| {
+            issuer.signed(&Issuer::header("good"), &issuer.claims(&"s".repeat(length)))
+        };
+        soon(auth.authenticate(&subject(512))).await.unwrap();
+        assert_eq!(
+            soon(auth.authenticate(&subject(513))).await.err(),
+            Some(Unauthorized)
+        );
+        assert_eq!(issuer.requests(), 1, "the keys were fetched once");
+    }
+
+    /// A header of another type, or a key ID that is empty, too long or not
+    /// printable, is refused at once: no key is fetched for it, though a
+    /// fetch would be due for an unknown key ID.
+    #[tokio::test]
+    async fn a_malformed_header_is_refused_without_a_fetch() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        issuer.gate.add_permits(1);
+        soon(auth.authenticate(&issuer.token("good")))
+            .await
+            .unwrap();
+        age(&auth, JWKS_REFRESH_INTERVAL).await;
+        let claims = issuer.claims("subject");
+        let mut typed = Issuer::header("good");
+        typed.typ = Some("JWT".into());
+        assert_eq!(
+            soon(auth.authenticate(&issuer.signed(&typed, &claims)))
+                .await
+                .err(),
+            Some(Unauthorized),
+            "typ JWT"
+        );
+        for kid in [String::new(), "k".repeat(129), "a b".into()] {
+            let token = issuer.signed(&Issuer::header(&kid), &claims);
+            assert_eq!(
+                soon(auth.authenticate(&token)).await.err(),
+                Some(Unauthorized),
+                "kid {kid:?}"
+            );
+        }
+        assert_eq!(issuer.requests(), 1);
     }
 
     #[tokio::test]
