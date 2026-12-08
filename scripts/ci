@@ -449,6 +449,8 @@ if ((!ONLY_STEPS)); then step "build test executables" none ensure_build; fi
 step "rustfmt" none cargo fmt --all --check
 step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
 step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
+# Test targets enable test-clock through dev-dependencies.
+step "reader-only binary (normal features)" none cargo check --locked -p fyrr --no-default-features --bin fyrr
 # Cases start after the compiler steps. The scheduler admits in arrival
 # order, so a pool that holds every core makes each clippy unit queue behind
 # the next case: clippy took 536-688 s beside the pool and 60-79 s alone.
