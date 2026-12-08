@@ -632,6 +632,35 @@ mod tests {
     }
 
     #[test]
+    fn local_cache_inventory_is_oldest_first_then_by_path() {
+        let scratch = Scratch::new();
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut expected = Vec::new();
+        for n in 0..3000u64 {
+            // Names in no relation to the mtimes or the order of creation.
+            let path = scratch
+                .0
+                .join(format!("{:064x}", n.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let modified = base + std::time::Duration::from_secs(n % 3);
+            fs::File::create(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            expected.push((modified, path, 4096));
+        }
+        expected.sort_unstable();
+        let cache = LocalCache::open(scratch.0.clone()).unwrap();
+        assert_eq!(
+            cache.files,
+            expected
+                .into_iter()
+                .map(|(_, path, size)| (path, size))
+                .collect::<VecDeque<_>>()
+        );
+    }
+
+    #[test]
     fn local_cache_evicts_at_fixed_bound_and_refuses_symlinks() {
         let scratch = Scratch::new();
         let old = scratch.0.join("a".repeat(64));
