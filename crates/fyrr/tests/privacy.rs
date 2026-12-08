@@ -1216,12 +1216,17 @@ mod providers {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
         use std::time::{Duration, Instant};
-        // A Python host that never answers: a worker that went on to start it
-        // would wait past the bound; only the worker's own check ends it sooner.
+        // A Python host that marks its start and never answers: only the
+        // worker's own check ends the worker before it starts the host.
         let sandbox = Sandbox::new("privacy-worker-dead-supervisor");
         let python = sandbox.output().join("venv/bin/python");
+        let started = sandbox.output().join("python.started");
         std::fs::create_dir_all(python.parent().unwrap()).unwrap();
-        std::fs::write(&python, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::write(
+            &python,
+            format!("#!/bin/sh\n: > '{}'\nexec sleep 30\n", started.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         let dead = gone.id();
@@ -1235,12 +1240,14 @@ mod providers {
             .process_group(0)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // The bound is a watchdog: the worker ends or starts its host well
+        // before it on any host.
+        let deadline = Instant::now() + Duration::from_secs(60);
         let status = loop {
             if let Some(status) = worker.try_wait().unwrap() {
                 break Some(status);
             }
-            if Instant::now() >= deadline {
+            if started.exists() || Instant::now() >= deadline {
                 break None;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1251,7 +1258,11 @@ mod providers {
                 .status();
             let _ = worker.wait();
         }
-        let status = status.expect("the worker outlived its dead supervisor by 2 s");
+        assert!(
+            !started.exists(),
+            "the worker of a dead supervisor started its Python host"
+        );
+        let status = status.expect("the worker outlived its dead supervisor by 60 s");
         assert!(!status.success(), "{status:?}");
     }
 

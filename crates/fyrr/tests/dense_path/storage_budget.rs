@@ -3310,15 +3310,16 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
         let ask = async |name: &str, arguments: Value| {
             super::mcp::body(reader.call(&secret(READ_KEY), 1, name, arguments).await)
         };
+        // Cold reads on a loaded host can outlast the default 10 s deadline.
         if phase != "at once" {
-            let fetch = json!({"source_id": "_api", "root_id": "r5"});
+            let fetch = json!({"source_id": "_api", "root_id": "r5", "deadline_ms": 120_000});
             assert_eq!(ask("fetch", fetch).await["documents"][0]["root_id"], "r5");
             seen.settle();
             let requests = of_vector();
             eprintln!("budget cold HTTP start, {phase}: {requests} requests to the vector index");
             assert!(requests <= start_budget, "{phase}: {requests} at the start");
         }
-        let dense = json!({"vector": merged_vector(5), "limit": 10});
+        let dense = json!({"vector": merged_vector(5), "limit": 10, "deadline_ms": 120_000});
         assert_eq!(ask("search", dense).await["hits"][0]["root_id"], "r5");
         seen.settle();
         let requests = of_vector();
@@ -4099,6 +4100,9 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
             .send()
     };
     assert_eq!(ask("cached").await.unwrap().status(), 200);
+    // Warming, which starts once that read ends, reads the head last: held,
+    // it would leave the strong read's check free, and both reads answer.
+    reader.warm().await;
     held.store(true, Ordering::SeqCst);
     let first = tokio::spawn(ask("strong"));
     gate.entered();
@@ -4247,35 +4251,20 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=2", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    // Cold reads on a loaded host can outlast the default 10 s deadline.
     let ask = |level: &str| {
         reader
             .client
             .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
             .bearer_auth(&key)
-            .json(&json!({"query":"ledger","consistency":level}))
+            .json(&json!({"query":"ledger","consistency":level,"deadline_ms":120_000}))
+            .timeout(Duration::from_secs(125))
             .send()
     };
     assert_eq!(ask("cached").await.unwrap().status(), 200);
     // Warming reads the head in the background: the reads counted are the
     // requests' ones, once the reader is warm.
-    wait_until_async(
-        "the reader is warm",
-        Duration::from_secs(120),
-        Duration::from_millis(100),
-        async || {
-            let ready: Value = reader
-                .client
-                .get(format!("{}/readyz", reader.base))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            (ready["warm_ready"] == true).then_some(()).ok_or(ready)
-        },
-    )
-    .await;
+    reader.warm().await;
     armed.store(true, Ordering::SeqCst);
     let mut calls = vec![tokio::spawn(ask(kinds[0]))];
     entered.recv_timeout(Duration::from_secs(60)).unwrap();

@@ -66,8 +66,10 @@ impl Issuer {
                 async move {
                     counted.fetch_add(1, Ordering::SeqCst);
                     let (status, value) = captured.lock().unwrap().clone();
+                    // Far past the reader's 3 s JWKS timeout: a bound on
+                    // a refresh tells that timeout from a wait for this answer.
                     if status == 408 {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        tokio::time::sleep(Duration::from_secs(20)).await;
                     }
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),
@@ -302,6 +304,30 @@ impl Reader {
             stderr,
         }
     }
+    /// Waits until the reader reports its generation warm: its background
+    /// warming, which reads the head last, has ended.
+    pub(super) async fn warm(&self) {
+        wait_until_async(
+            "the reader is warm",
+            Duration::from_secs(120),
+            Duration::from_millis(100),
+            async || {
+                let ready: Value = self
+                    .client
+                    .get(format!("{}/readyz", self.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                (ready["warm_ready"] == true)
+                    .then_some(())
+                    .ok_or_else(|| (ready, self.stderr_text()))
+            },
+        )
+        .await;
+    }
     /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
     pub(super) async fn post(
         &self,
@@ -329,9 +355,12 @@ impl Reader {
         method: &str,
         params: Value,
     ) -> reqwest::Response {
+        // Transport must outlast the requested MCP deadline.
+        let deadline = params["arguments"]["deadline_ms"].as_u64().unwrap_or(0);
         self.client
             .post(format!("{}/mcp", self.base))
             .bearer_auth(token)
+            .timeout(Duration::from_millis((deadline + 5000).max(15000)))
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-11-25")
             .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -360,9 +389,12 @@ impl Reader {
                 .unwrap()
                 .success()
         );
+        // No connection is in flight, so it exits at once; the reader would
+        // drain one for up to 302 s. The bound is a watchdog: 3 s ran out on
+        // loaded and instrumented hosts.
         let exit = wait_until_async(
             "the reader drains and exits",
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             Duration::from_millis(10),
             async || self.child.try_wait().unwrap().ok_or("running"),
         )
