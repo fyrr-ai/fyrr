@@ -136,6 +136,14 @@
       "shard": 1,
       "seconds": 5.1
     },
+    "full:fyrr:test:integration/dense_path::serve_tasks::serve_tasks_a_stop_settles_every_namespace_on_storage": {
+      "shard": 1,
+      "seconds": 10.0
+    },
+    "full:fyrr:test:integration/dense_path::serve_tasks::serve_tasks_publish_in_the_order_the_writes_were_accepted_on_storage": {
+      "shard": 2,
+      "seconds": 10.0
+    },
     "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_filter_write_is_published_after_an_earlier_upsert_on_storage": {
       "shard": 3,
       "seconds": 7.9
@@ -1468,6 +1476,10 @@
       "shard": 1,
       "seconds": 5.8
     },
+    "full:fyrr:test:integration/dense_path::maintenance::idle::maintenance_a_stop_during_a_turn_frees_the_lease_on_storage": {
+      "shard": 2,
+      "seconds": 18.3
+    },
     "full:fyrr:test:integration/dense_path::maintenance::idle::maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage": {
       "shard": 1,
       "seconds": 6.8
@@ -1504,7 +1516,7 @@
       "shard": 2,
       "seconds": 18.5
     },
-    "full:fyrr:test:integration/dense_path::maintenance::idle::maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_storage": {
+    "full:fyrr:test:integration/dense_path::maintenance::idle::maintenance_of_idle_namespaces_does_not_hold_a_write_on_storage": {
       "shard": 1,
       "seconds": 18.3
     },
@@ -1660,6 +1672,10 @@
       "shard": 3,
       "seconds": 76.8
     },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_does_not_hold_a_write_to_another_namespace_on_storage": {
+      "shard": 3,
+      "seconds": 6.8
+    },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_goes_on_after_a_lost_answer_on_storage": {
       "shard": 3,
       "seconds": 39.3
@@ -1695,10 +1711,6 @@
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_storage": {
       "shard": 2,
       "seconds": 7.6
-    },
-    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_to_another_namespace_pass_after_one_step_on_storage": {
-      "shard": 3,
-      "seconds": 6.8
     },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storage": {
       "shard": 2,
