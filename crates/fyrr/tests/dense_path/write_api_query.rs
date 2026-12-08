@@ -7,7 +7,6 @@ use super::write_service::{
     READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
 };
 use super::*;
-use std::time::Duration;
 
 /// A reader of vectors of `dimensions` numbers that probes every partition. It
 /// answers once it has mirrored the namespace, so that its dense lane takes the
@@ -32,26 +31,7 @@ async fn warm_reader(config: &Path, root: &Path, dimensions: usize) -> super::ht
         )
     })
     .await;
-    wait_until_async(
-        "the reader is warm",
-        Duration::from_secs(60),
-        Duration::from_millis(100),
-        async || {
-            let ready: Value = reader
-                .client
-                .get(format!("{}/readyz", reader.base))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            (ready["warm_ready"] == true)
-                .then_some(())
-                .ok_or_else(|| (ready, reader.stderr_text()))
-        },
-    )
-    .await;
+    reader.warm().await;
     reader
 }
 

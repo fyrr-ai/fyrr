@@ -302,6 +302,30 @@ impl Reader {
             stderr,
         }
     }
+    /// Waits until the reader reports its generation warm: its background
+    /// warming, which reads the head last, has ended.
+    pub(super) async fn warm(&self) {
+        wait_until_async(
+            "the reader is warm",
+            Duration::from_secs(120),
+            Duration::from_millis(100),
+            async || {
+                let ready: Value = self
+                    .client
+                    .get(format!("{}/readyz", self.base))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                (ready["warm_ready"] == true)
+                    .then_some(())
+                    .ok_or_else(|| (ready, self.stderr_text()))
+            },
+        )
+        .await;
+    }
     /// `POST /v1/namespaces/{path}` as `key`: the status and the body.
     pub(super) async fn post(
         &self,

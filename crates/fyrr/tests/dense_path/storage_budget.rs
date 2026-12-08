@@ -4099,6 +4099,9 @@ async fn a_cached_read_waits_behind_an_earlier_strong_one() {
             .send()
     };
     assert_eq!(ask("cached").await.unwrap().status(), 200);
+    // Warming, which starts once that read ends, reads the head last: held,
+    // it would leave the strong read's check free, and both reads answer.
+    reader.warm().await;
     held.store(true, Ordering::SeqCst);
     let first = tokio::spawn(ask("strong"));
     gate.entered();
@@ -4258,24 +4261,7 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     assert_eq!(ask("cached").await.unwrap().status(), 200);
     // Warming reads the head in the background: the reads counted are the
     // requests' ones, once the reader is warm.
-    wait_until_async(
-        "the reader is warm",
-        Duration::from_secs(120),
-        Duration::from_millis(100),
-        async || {
-            let ready: Value = reader
-                .client
-                .get(format!("{}/readyz", reader.base))
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            (ready["warm_ready"] == true).then_some(()).ok_or(ready)
-        },
-    )
-    .await;
+    reader.warm().await;
     armed.store(true, Ordering::SeqCst);
     let mut calls = vec![tokio::spawn(ask(kinds[0]))];
     entered.recv_timeout(Duration::from_secs(60)).unwrap();
