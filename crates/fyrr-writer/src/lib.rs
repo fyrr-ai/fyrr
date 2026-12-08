@@ -55,6 +55,13 @@ mod telemetry;
 mod threads;
 mod worker;
 
+/// Entry points of the fuzz targets in `fuzz/`; `cargo fuzz` alone builds them.
+#[cfg(fuzzing)]
+pub mod fuzzing {
+    pub use crate::python::fuzz::*;
+    pub use crate::write_api::fuzz::check_body;
+}
+
 use fyrr_core::config::{Config, Issue};
 
 /// Provider issues of every source (`fyrr config check`); discovers the

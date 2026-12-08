@@ -1,0 +1,1 @@
+{"settings": {"attributes": {"extra": "int"}}, "upserts": [{"id": "d", "text": "t", "vector": [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]}]}

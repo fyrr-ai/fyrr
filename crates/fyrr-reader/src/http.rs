@@ -1259,6 +1259,47 @@ async fn timeout_at<T>(
         .map_err(|_| error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded))
 }
 
+/// The parse of a JSON route's body, and of an MCP tool's arguments, for the
+/// fuzz targets in `fuzz/`. `route` is one of [`fuzz::CALLS`]; a refusal is
+/// its error code.
+#[cfg(fuzzing)]
+pub mod fuzz {
+    use super::*;
+
+    /// The JSON routes with a body, then the MCP tools.
+    pub const CALLS: [&str; 8] = [
+        "query",
+        "fetch",
+        "aggregate",
+        "recall",
+        "search",
+        "mcp_fetch",
+        "list_filters",
+        "mcp_aggregate",
+    ];
+
+    pub fn call(route: &str, bytes: &[u8]) -> Result<(), &'static str> {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        let route = match route {
+            "query" => JsonRoute::Search,
+            "fetch" => JsonRoute::Fetch,
+            "aggregate" => JsonRoute::Aggregate,
+            "recall" => JsonRoute::Recall,
+            tool => {
+                let name = tool.strip_prefix("mcp_").unwrap_or(tool);
+                let arguments = serde_json::from_slice(bytes).map_err(|_| "not_json")?;
+                return crate::serve::ToolCall::parse(name, arguments)
+                    .map(drop)
+                    .map_err(ReaderError::as_str);
+            }
+        };
+        match route.call(bytes, &mut parts) {
+            None => Ok(()),
+            Some(call) => call.map(drop).map_err(ReaderError::as_str),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "http/response_memory_tests.rs"]
 mod response_memory_tests;

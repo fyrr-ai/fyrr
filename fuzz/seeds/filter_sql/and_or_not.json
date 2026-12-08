@@ -1,0 +1,1 @@
+{"and": [{"field": "project", "op": "eq", "value": "p"}, {"or": [{"field": "flag", "op": "eq", "value": true}, {"not": {"field": "ratio", "op": "lt", "value": -0.0}}]}]}

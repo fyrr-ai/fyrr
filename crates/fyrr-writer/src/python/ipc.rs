@@ -212,6 +212,25 @@ fn check_batch(
     Ok(())
 }
 
+/// [`decode`] for the fuzz targets in `fuzz/`.
+#[cfg(fuzzing)]
+pub(super) mod fuzz {
+    pub fn decode(
+        frame: Vec<u8>,
+        max_bytes: u64,
+        max_rows: u64,
+    ) -> Option<arrow_array::RecordBatch> {
+        super::decode(
+            frame,
+            super::Bounds {
+                max_bytes,
+                max_rows,
+            },
+        )
+        .ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

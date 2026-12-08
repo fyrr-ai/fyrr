@@ -1,0 +1,6 @@
+target/
+corpus/
+artifacts/
+coverage/
+# libFuzzer writes one log per job with -jobs.
+fuzz-*.log

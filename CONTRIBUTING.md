@@ -67,6 +67,7 @@ annotations; PyArrow's untyped API remains covered by Arrow contract tests.
 | `plugins/`, `.claude-plugin/` | The optional Claude Code plugin and its marketplace manifest. Raise `version` in `plugins/fyrr/.claude-plugin/plugin.json` with every change; clients cache a plugin by version. |
 | `docker/` | `Dockerfile` (targets `fyrr-reader` and `fyrr`), entry point, `compose.yaml`. |
 | `deploy/helm/fyrr` | Helm chart: readers and one writer. Rendered and linted by `scripts/check-chart`. |
+| `fuzz/` | Coverage-guided fuzz targets of the parsers of untrusted input; built only with `cargo +nightly fuzz`, outside the workspace and `scripts/ci` ([fuzz/README.md](fuzz/README.md)). |
 | `deny.toml` | License and advisory policy. |
 
 The storage layer both halves use (`crates/fyrr-reader/src/storage*`) stays in
@@ -238,6 +239,11 @@ anything that moves image size also need `scripts/ci --images`.
 
 `scripts/images` retains superseded image IDs. Reclaim their storage manually
 only after confirming that no tag, digest or container still needs them.
+
+Fuzz the parsers of untrusted input (configuration, filters, provider-host frames
+and Arrow IPC, connector contracts, write and read request bodies) with
+`cargo +nightly fuzz`; [fuzz/README.md](fuzz/README.md) says how. A defect a
+fuzzer finds gets a regression test in the normal suite.
 
 Run an individual scenario through the same entry point:
 

@@ -1,0 +1,33 @@
+
+[namespace]
+name = "fuzz"
+
+[namespace.write_api]
+
+[namespace.attributes]
+note = "string"
+rank = "int"
+ratio = "float"
+flag = "bool"
+seen = "datetime"
+count = "uint"
+ref = "uuid"
+blob = "bytes"
+tags = { array = "string" }
+scores = { array = "float" }
+
+[namespace.vectors.image]
+dimensions = 8
+
+[namespace.vectors.pages]
+dimensions = 8
+multi = true
+
+[storage]
+uri = "file:///fyrr-fuzz"
+
+[embedding]
+dimensions = 8
+
+[identity]
+hashing_key = { env = "FYRR_FUZZ_HASHING_KEY" }

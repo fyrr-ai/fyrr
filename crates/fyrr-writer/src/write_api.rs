@@ -326,6 +326,41 @@ impl From<WriterError> for ApiError {
         Self(status, error.as_str())
     }
 }
+/// The checks of a write request's body that read no storage, as the handler
+/// and `checked_request` run them, for the fuzz targets in `fuzz/`. A refusal
+/// is its status and code.
+#[cfg(fuzzing)]
+pub(crate) mod fuzz {
+    use super::*;
+
+    pub fn check_body(bytes: &[u8], config: &Config) -> Result<(), (u16, &'static str)> {
+        let refused = |ApiError(status, code)| (status, code);
+        ROWS_LEFT.set(MAX_ROWS);
+        ROWS_EXCEEDED.set(false);
+        let mut body = match serde_json::from_slice::<Payload>(bytes) {
+            Ok(body) => body,
+            Err(_) if ROWS_EXCEEDED.get() => return Err(refused(ApiError::TOO_MANY_ROWS)),
+            Err(_) => return Err(refused(ApiError::BODY_INVALID)),
+        };
+        let text_key = config
+            .namespace
+            .settings
+            .write_api
+            .as_ref()
+            .map_or("text", |api| api.text_attribute.as_str());
+        let order = config
+            .namespace
+            .settings
+            .attributes
+            .keys()
+            .cloned()
+            .collect();
+        checked(&mut body, config, text_key, order).map_err(refused)?;
+        checked_filter_writes(&mut body, config, text_key, "fuzz").map_err(refused)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod api_error_tests {
     use super::{ApiError, WriterError};

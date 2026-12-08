@@ -99,6 +99,52 @@ pub(super) fn read_frame(
     Ok((kind, payload))
 }
 
+/// [`read_frame`] and [`write_frame`] for the fuzz targets in `fuzz/`, with
+/// kinds as their bytes: `bounds` holds the bound of each kind in the order of
+/// [`Kind`].
+#[cfg(fuzzing)]
+pub(super) mod fuzz {
+    use super::*;
+
+    const KINDS: [Kind; 5] = [
+        Kind::Control,
+        Kind::Document,
+        Kind::Header,
+        Kind::Batch,
+        Kind::Rows,
+    ];
+
+    /// The bytes of every kind, in the order of `bounds`.
+    pub fn kinds() -> [u8; 5] {
+        KINDS.map(Kind::byte)
+    }
+
+    /// A refusal is [`CLOSED`], [`MALFORMED`] or [`OVERSIZE`]. They are numbers,
+    /// not words: the writer's code catalog reads every string of an error
+    /// expression as a code.
+    pub const CLOSED: u8 = 0;
+    pub const MALFORMED: u8 = 1;
+    pub const OVERSIZE: u8 = 2;
+
+    pub fn read(stream: &mut impl Read, bounds: [u64; 5]) -> Result<(u8, Vec<u8>), u8> {
+        read_frame(stream, |kind| {
+            bounds[KINDS.iter().position(|known| *known == kind).unwrap_or(0)]
+        })
+        .map(|(kind, payload)| (kind.byte(), payload))
+        .map_err(|error| match error {
+            WireError::Closed => CLOSED,
+            WireError::Malformed => MALFORMED,
+            WireError::Oversize => OVERSIZE,
+        })
+    }
+
+    pub fn write(kind: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame, Kind::parse(kind)?, payload).ok()?;
+        Some(frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
