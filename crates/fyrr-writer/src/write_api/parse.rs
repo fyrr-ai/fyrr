@@ -955,4 +955,39 @@ mod tests {
             Err((400, "duplicate_id"))
         );
     }
+
+    /// The checked columns are in the order of the table's, whatever it is:
+    /// the writer refuses a request whose columns differ from the table's
+    /// (`503 busy`), so an upsert into a namespace that exists depends on it.
+    #[test]
+    fn the_columns_of_the_rows_follow_the_table() {
+        let (process, _) = crate::lease::tests::local_config("column-order");
+        let request = json!({
+            "embedding": {"dimensions": 2},
+            "write_api": {},
+            "attributes": {"a": "string", "b": "int", "c": "float"},
+            "vectors": {"img": {"dimensions": 2}},
+        });
+        let settings = super::super::schema::laid_over(
+            &crate::commit::namespace_settings(&process),
+            Some(&request),
+        )
+        .expect("settings");
+        let config = process.with_settings(&settings).expect("config");
+        let row = json!({"upserts": [{
+            "id": "r", "text": "red hat", "vector": [1.0, 0.0],
+            "a": "x", "b": 1, "c": 1.5, "img": [0.0, 1.0],
+        }]});
+        // A table created with `c`, `a` and `img`, then given `b`.
+        for order in [["c", "a", "img", "b"], ["a", "b", "c", "img"]] {
+            let order: Vec<String> = order.map(String::from).into();
+            ROWS_LEFT.set(10);
+            let mut body: Payload = serde_json::from_str(&row.to_string()).expect("body");
+            let (_, columns, _, _) = checked(&mut body, &config, "text", order.clone())
+                .map_err(|ApiError(status, code)| (status, code))
+                .expect("checked");
+            let names: Vec<_> = columns.into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, order);
+        }
+    }
 }
