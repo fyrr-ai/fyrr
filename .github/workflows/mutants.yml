@@ -1,0 +1,119 @@
+# Advisory mutation testing of the lines a pull request changes in the library
+# crates (fyrr-core, fyrr-reader, fyrr-writer). It reports the mutants that no
+# unit test catches in the job summary and uploads cargo-mutants' output. It
+# never blocks a merge: it is not a required check, its mutation step cannot
+# fail the job, and it saves no cache, so it cannot evict the one `ci` restores.
+# One runner per pull request, cancelled by a newer revision, and none for a
+# draft: the organization runs at most 20 jobs at once, and `rows` can take 19.
+name: mutants
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "crates/fyrr-core/src/**"
+      - "crates/fyrr-reader/src/**"
+      - "crates/fyrr-writer/src/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # As in ci.yml: build-script OUT_DIRs stay in target/, which the cache holds.
+  MBX_SHARE_OUT_DIR: "0"
+
+jobs:
+  mutants:
+    name: mutants in the diff (advisory)
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The merge of the pull request into its base, and the base: their
+          # diff is what merging changes.
+          fetch-depth: 2
+
+      - name: Diff of the library sources
+        id: diff
+        shell: bash
+        run: |
+          git diff --no-renames HEAD^1 HEAD -- \
+            crates/fyrr-core/src crates/fyrr-reader/src crates/fyrr-writer/src > "$RUNNER_TEMP/pr.diff"
+          packages="$(git diff --no-renames --name-only HEAD^1 HEAD -- \
+            crates/fyrr-core/src crates/fyrr-reader/src crates/fyrr-writer/src |
+            sed -n 's|^crates/\([^/]*\)/src/.*\.rs$|\1|p' | sort -u | tr '\n' ' ')"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "Packages: ${packages:-none}"
+
+      - name: Install the pinned Rust toolchain
+        if: steps.diff.outputs.packages != ''
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.diff.outputs.packages != ''
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        if: steps.diff.outputs.packages != ''
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      # Restores main's target cache. A pull_request run never saves one
+      # (`save-on-pull-request` is off by default).
+      - name: Shared Cargo compilation cache
+        if: steps.diff.outputs.packages != ''
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+
+      - name: Install cargo-mutants
+        if: steps.diff.outputs.packages != ''
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      # doctor prepares connectors/.venv, which the writer's Python diagnostics
+      # tests need: without it they fail for every mutant.
+      - name: Prepare the test environment
+        if: steps.diff.outputs.packages != ''
+        run: scripts/doctor
+
+      - name: Mutants in the changed lines
+        if: steps.diff.outputs.packages != ''
+        continue-on-error: true
+        env:
+          PACKAGES: ${{ steps.diff.outputs.packages }}
+        shell: bash
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          scripts/mutants-in-diff "$RUNNER_TEMP/pr.diff" "$RUNNER_TEMP/mutants" 17 "${packages[@]}"
+
+      - name: Summary
+        if: ${{ !cancelled() && steps.diff.outputs.packages != '' }}
+        run: |
+          {
+            echo "### Mutants in the changed lines (advisory)"
+            if [[ -s "$RUNNER_TEMP/mutants/summary.md" ]]; then
+              cat "$RUNNER_TEMP/mutants/summary.md"
+            else
+              echo "No result: see the job log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload mutants.out
+        if: ${{ !cancelled() && steps.diff.outputs.packages != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-${{ github.event.pull_request.number }}-${{ github.sha }}
+          path: ${{ runner.temp }}/mutants/
+          if-no-files-found: warn
+          retention-days: 7
