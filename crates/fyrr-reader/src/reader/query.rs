@@ -1,5 +1,6 @@
 use super::dense::RESCORED_ROWS;
 use super::*;
+use lance::cache::DeepSizeOf;
 
 type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
 type DenseQuery = Result<(Vec<Candidate>, Option<Vec<f32>>)>;
@@ -320,27 +321,6 @@ impl PreparedReader {
         ))
     }
 
-    async fn select_sub_filter(
-        &mut self,
-        filter: Option<&str>,
-        telemetry: &mut Telemetry,
-    ) -> Result<()> {
-        let (start, counters) = (Instant::now(), self.mirror.counters());
-        if self
-            .filter_selection
-            .as_ref()
-            .map(|selection| selection.predicate.as_str())
-            != filter
-        {
-            self.filter_selection = None;
-            if let Some(sql) = filter {
-                self.apply_filter_sql(sql.to_owned()).await?;
-            }
-        }
-        self.stage(telemetry, "predicate", start, counters);
-        Ok(())
-    }
-
     /// The `sub_queries` of a JSON `query` request, read from one pinned
     /// publication: each is filtered, searched and ranked on its own, then
     /// their answers follow one another in request order, or `fusion` ranks
@@ -395,27 +375,49 @@ impl PreparedReader {
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
-        // Find an arm that can use a vector before contacting the provider.
-        // Carry its mask into retrieval. Even with different arm predicates
-        // this makes no extra scan and retains only one selection at a time.
-        let mut first = 0;
-        while let Some(filter) = filters.get(first) {
-            self.select_sub_filter(filter.as_deref(), &mut telemetry)
-                .await?;
-            if self.selected_rows().max_len().unwrap_or(0) != 0 {
-                break;
+        // Plan each distinct filter once. One mask fits the native request scratch;
+        // charge the others while they are retained across the provider wait.
+        let (start, counters) = (Instant::now(), self.mirror.counters());
+        let mut masks = BTreeMap::new();
+        let mut mask_claims = Vec::new();
+        let mut retained_bytes = 0;
+        let mut arms = Vec::new();
+        for (index, (filter, sub)) in filters.iter().zip(subs).enumerate() {
+            if let Some(sql) = filter {
+                if let std::collections::btree_map::Entry::Vacant(slot) = masks.entry(sql) {
+                    if retained_bytes > 0 {
+                        mask_claims.push(
+                            self.preparation_budget
+                                .try_claim(retained_bytes)
+                                .ok_or(Busy)?,
+                        );
+                    }
+                    let selection = self.scan_filter(sql.clone()).await?;
+                    let selection =
+                        (selection.eligible.max_len().unwrap_or(0) != 0).then_some(selection);
+                    retained_bytes = selection
+                        .as_ref()
+                        .map_or(0, |f| f.eligible.deep_size_of() as u64);
+                    slot.insert(selection);
+                }
+                if masks[sql].is_none() {
+                    continue;
+                }
             }
-            first += 1;
+            if arms.is_empty() {
+                self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
+            }
+            arms.push((index, sub));
         }
-        if first == subs.len() {
+        self.stage(&mut telemetry, "predicate", start, counters);
+        if arms.is_empty() {
             return Ok(self.nothing_admitted());
         }
-        self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
         let runtime = self.query_embeddings.clone();
-        let texts: Vec<&str> = subs[first..]
+        let texts: Vec<&str> = arms
             .iter()
-            .filter(|sub| !sub.has_dense())
-            .filter_map(|sub| sub.query.as_deref())
+            .filter(|(_, sub)| !sub.has_dense())
+            .filter_map(|(_, sub)| sub.query.as_deref())
             .collect();
         let mut work = runtime.prepare(&texts)?;
         // A request waiting for the provider gives its slot to another and keeps
@@ -443,10 +445,10 @@ impl PreparedReader {
             slot.resume().await?;
         }
         let mut embedded = work.vectors.iter_mut();
-        let mut ranked = Vec::with_capacity(subs.len());
-        ranked.resize_with(first, Vec::new);
+        let mut ranked = vec![Vec::new(); subs.len()];
         let mut embedding_failed = false;
-        for (sub, filter) in subs[first..].iter().zip(&filters[first..]) {
+        for (index, sub) in arms {
+            self.filter_selection = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
                 Some(key) => Ok(key.into_owned()),
                 None => embedded.next().map_or(Err(EmbeddingUnavailable), |vector| {
@@ -454,12 +456,10 @@ impl PreparedReader {
                 }),
             };
             embedding_failed |= vector.is_err();
-            self.select_sub_filter(filter.as_deref(), &mut telemetry)
-                .await?;
             let predicate = self.request_predicate()?;
             let limit = sub.limit as usize;
-            let (mut dense, mut lexical) = (Vec::new(), Vec::new());
-            if self.selected_rows().max_len().unwrap_or(0) != 0 {
+            let mut lexical = Vec::new();
+            let dense = {
                 // Both lanes run at once, under the claim the request holds for
                 // both lanes of every sub-query; the dense lane routes first.
                 // The lexical lane holds its own handles of the dataset and of
@@ -522,12 +522,12 @@ impl PreparedReader {
                     telemetry.lexical_candidates_fetched += fetched;
                     telemetry.lexical_tie_bound_hits += bound_hits;
                 }
-                dense = dense_rows?;
-            }
+                dense_rows?
+            };
             let (stage, counters) = (Instant::now(), self.mirror.counters());
             let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
                 .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
-            ranked.push(if sub.query.is_some() {
+            ranked[index] = if sub.query.is_some() {
                 compose(
                     dense,
                     lexical,
@@ -538,12 +538,14 @@ impl PreparedReader {
                 )?
             } else {
                 crate::retrieval::dense_only(dense, depth, &Bonus::new(), &Selection::default())?
-            });
+            };
             self.stage(&mut telemetry, "fusion", stage, counters);
         }
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
         self.filter_selection = None;
+        drop(masks);
+        drop(mask_claims);
         let mut degraded = if embedding_failed {
             vec![Lane::Dense]
         } else {

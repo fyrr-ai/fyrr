@@ -76,6 +76,23 @@ async fn server() -> Server {
             let permit = fake.release.acquire().await.unwrap();
             permit.forget();
         }
+        if case == 14
+            && body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|text| text == "Q: amber")
+        {
+            fake.entered.notify_one();
+            fake.release.acquire().await.unwrap().forget();
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({})),
+            );
+        }
+        if case == 14 {
+            fake.entered.notify_one();
+        }
         if case == 8 {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -546,6 +563,76 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
     assert!(long.await[0].is_ok());
     assert!(run(&["shared"], Duration::from_secs(1)).await[0].is_ok());
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_batch_does_not_discard_an_overlapping_callers_vectors() {
+    let server = server().await;
+    server.fake.case.store(14, Ordering::Relaxed);
+    let cache =
+        crate::embedding::QueryEmbeddings::new(&config(&server), Arc::new(Semaphore::new(1 << 16)))
+            .unwrap();
+    let run = async |texts: &[&str]| {
+        let mut work = cache.prepare(texts).unwrap();
+        cache
+            .complete(
+                &mut work,
+                texts,
+                true,
+                std::time::Instant::now() + Duration::from_secs(10),
+                DenseElement::F32,
+            )
+            .await;
+        work.vectors
+    };
+    let rejected = run(&["amber", "jade"]);
+    tokio::pin!(rejected);
+    tokio::select! {
+        () = server.fake.entered.notified() => {}
+        _ = &mut rejected => panic!("the provider must hold the rejected batch"),
+    }
+    let identical = run(&["jade", "amber", "jade"]);
+    let follower = run(&["jade"]);
+    tokio::pin!(identical, follower);
+    assert!(futures::poll!(&mut identical).is_pending());
+    assert!(futures::poll!(&mut follower).is_pending());
+    let healthy = run(&["jade", "indigo", "jade"]);
+    tokio::pin!(healthy);
+    tokio::select! {
+        () = server.fake.entered.notified() => {}
+        _ = &mut healthy => panic!("jade is still in flight"),
+    }
+    server.fake.release.add_permits(1);
+    let (rejected, identical, follower, healthy) =
+        tokio::join!(rejected, identical, follower, healthy);
+    assert_eq!(
+        rejected,
+        vec![Err(crate::ReaderError::EmbeddingProviderRefused); 2]
+    );
+    assert_eq!(
+        identical,
+        vec![Err(crate::ReaderError::EmbeddingProviderRefused); 3]
+    );
+    assert_eq!(follower, [healthy[0].clone()]);
+    assert!(healthy.iter().all(|answer| answer.is_ok()), "{healthy:?}");
+    assert_eq!(run(&["jade", "indigo", "jade"]).await, healthy);
+    {
+        let posts = server.fake.posts.lock().unwrap();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[1]["input"], serde_json::json!(["Q: indigo"]));
+        assert_eq!(posts[2]["input"], serde_json::json!(["Q: jade"]));
+    }
+    // A cached vector also survives failure of the request's own missing text.
+    server.fake.release.add_permits(1);
+    let partial = run(&["amber", "indigo"]).await;
+    assert_eq!(
+        partial,
+        [
+            Err(crate::ReaderError::EmbeddingProviderRefused),
+            healthy[1].clone()
+        ]
+    );
+    assert_eq!(server.fake.posts.lock().unwrap().len(), 4);
 }
 
 /// The namespaces of a process share one HTTP client to the provider, where each

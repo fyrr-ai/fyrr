@@ -62,6 +62,14 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200
 snapshot = false
 
 [[step]]
+name = "supplied vector followed by an empty text selection"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { sub_queries = [
+    { vector = { "$vector" = 0 }, limit = 2 },
+    { query = "missing root", filter = { field = "root_id", op = "eq", value = "absent" }, limit = 2 },
+  ], output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false

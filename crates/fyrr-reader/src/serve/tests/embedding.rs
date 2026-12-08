@@ -493,6 +493,36 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
             reply.structured_content.unwrap(),
         )
     }
+    // A text with no selected rows needs no provider, in either position.
+    let fixture = ParkedEmbedding::open("10s").await;
+    fixture.provider.release.close();
+    let supplied = json!({"vector":vec![1.0; 1024], "limit":2});
+    let empty = json!({"query":"never embed this text", "limit":2,
+        "filter":{"field":"root_id", "op":"eq", "value":"no-such-root"}});
+    let mut previous = None;
+    for (subs, vector_index) in [([&empty, &supplied], 1), ([&supplied, &empty], 0)] {
+        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
+        let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
+        let (failed, result) = answer(reply).await;
+        assert!(!failed, "{result}");
+        assert_eq!(result["metadata"]["degraded"], json!([]));
+        let mut hits = result["hits"].as_array().unwrap().clone();
+        assert!(!hits.is_empty());
+        for hit in &mut hits {
+            assert_eq!(
+                hit.as_object_mut().unwrap().remove("query_index"),
+                Some(json!(vector_index))
+            );
+        }
+        if let Some(first) = &previous {
+            assert_eq!(first, &hits);
+        }
+        previous = Some(hits);
+    }
+    assert!(futures::FutureExt::now_or_never(fixture.provider.entered.notified()).is_none());
+    fixture.close().await;
+
     // A fetch is answered while the provider holds the sub-queries.
     let mut fixture = ParkedEmbedding::open("10s").await;
     let (mut held, _token) = parked(&fixture, 1, Duration::from_secs(10)).await;
