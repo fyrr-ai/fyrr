@@ -290,30 +290,10 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     let h = state.http();
     let public = &state.public;
     let expected = public.authority().to_owned();
-    if request.headers().len() > MAX_HEADERS
-        || request
-            .headers()
-            .iter()
-            .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
-            .sum::<usize>()
-            > MAX_HEADER_BYTES
-    {
-        return error(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, InvalidArgument);
-    }
-    if request.headers().contains_key(header::ORIGIN) {
-        return error(StatusCode::FORBIDDEN, InvalidArgument);
-    }
-    let foreign_host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        != Some(expected.as_str());
-    // Probes reach /readyz under other Host names; they get only the status.
-    let probe = request.uri().path() == "/readyz";
-    if foreign_host && !probe {
-        crate::telemetry::emit(format_args!("http refused code={}", HostMismatch));
-        return error(StatusCode::FORBIDDEN, HostMismatch);
-    }
+    let foreign_host = match screen(&request, &expected) {
+        Ok(foreign_host) => foreign_host,
+        Err((status, code)) => return error(status, code),
+    };
     let (tool, namespace) = JsonRoute::of(&request).unzip();
     let namespace = namespace.flatten();
     let needs = Needs {
@@ -342,65 +322,16 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     }
     if request.uri().path() == "/mcp" || tool.is_some() {
         let token = bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned);
-        let (mut parts, body) = request.into_parts();
-        let bytes =
-            match tokio::time::timeout(IO_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST_BYTES))
-                .await
-            {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(_)) => {
-                    return error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument);
-                }
-                Err(_) => {
-                    return error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded);
-                }
-            };
-        let (message, parsed) = if let Some(route) = tool {
-            (None, route.call(&bytes, &mut parts))
-        } else {
-            let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(&bytes).ok();
-            let parsed = match &message {
-                Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
-                    rmcp::model::ClientRequest::CallToolRequest(call) => {
-                        Some(crate::serve::ToolCall::parse(
-                            &call.params.name,
-                            serde_json::Value::Object(
-                                call.params.arguments.clone().unwrap_or_default(),
-                            ),
-                        ))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            };
-            (message, parsed)
+        let Call {
+            parts,
+            bytes,
+            message,
+            deadline,
+        } = match read_call(request, tool).await {
+            Ok(call) => call,
+            Err(response) => return response,
         };
-        let ms = parsed
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map_or(
-                fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
-                crate::serve::ToolCall::deadline_ms,
-            );
-        if let Some(parsed) = parsed {
-            parts.extensions.insert(parsed);
-        }
-        let Some(arrived) = parts.extensions.get::<tokio::time::Instant>() else {
-            unreachable!("the HTTP boundary records arrival before reading the body");
-        };
-        let deadline = *arrived + Duration::from_millis(u64::from(ms));
-        if tokio::time::Instant::now() >= deadline {
-            return error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded);
-        }
-        let control = matches!(
-            &message,
-            Some(rmcp::model::ClientJsonRpcMessage::Notification(notification))
-                if matches!(
-                    &notification.notification,
-                    rmcp::model::ClientNotification::CancelledNotification(_)
-                )
-        );
-        let permits = if control {
+        let permits = if cancellation_of(&message).is_some() {
             state.controls.clone()
         } else {
             state.permits.clone()
@@ -422,6 +353,132 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
     if foreign_host {
         return next.run(request).await.status().into_response();
     }
+    accounted(request, next).await
+}
+/// Refuses a request on its headers alone: too many or too large, an `Origin`,
+/// or a `Host` other than `expected` on any route but `/readyz`. Whether the
+/// `Host` is foreign, which a probe of `/readyz` may be; else the status and
+/// code of the refusal.
+fn screen(request: &Request, expected: &str) -> Result<bool, (StatusCode, ReaderError)> {
+    if request.headers().len() > MAX_HEADERS
+        || request
+            .headers()
+            .iter()
+            .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
+            .sum::<usize>()
+            > MAX_HEADER_BYTES
+    {
+        return Err((StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE, InvalidArgument));
+    }
+    if request.headers().contains_key(header::ORIGIN) {
+        return Err((StatusCode::FORBIDDEN, InvalidArgument));
+    }
+    let foreign_host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        != Some(expected);
+    // Probes reach /readyz under other Host names; they get only the status.
+    let probe = request.uri().path() == "/readyz";
+    if foreign_host && !probe {
+        crate::telemetry::emit(format_args!("http refused code={}", HostMismatch));
+        return Err((StatusCode::FORBIDDEN, HostMismatch));
+    }
+    Ok(foreign_host)
+}
+/// An MCP or JSON request whose body has been read.
+struct Call {
+    parts: axum::http::request::Parts,
+    bytes: axum::body::Bytes,
+    /// The MCP message; none for a JSON route.
+    message: Option<rmcp::model::ClientJsonRpcMessage>,
+    /// The deadline of its tool call, or the default one, from its arrival.
+    deadline: tokio::time::Instant,
+}
+/// Reads the body of `request` for the JSON route `tool`, or the MCP route
+/// without one, and puts the tool call it parses into its extensions. 413 for
+/// a body over `MAX_REQUEST_BYTES` and 408 for one slower than `IO_TIMEOUT` or
+/// a deadline already past.
+async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Response> {
+    let (mut parts, body) = request.into_parts();
+    let bytes =
+        match tokio::time::timeout(IO_TIMEOUT, axum::body::to_bytes(body, MAX_REQUEST_BYTES)).await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(_)) => {
+                return Err(error(StatusCode::PAYLOAD_TOO_LARGE, InvalidArgument));
+            }
+            Err(_) => {
+                return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
+            }
+        };
+    let (message, parsed) = if let Some(route) = tool {
+        (None, route.call(&bytes, &mut parts))
+    } else {
+        mcp_call(&bytes)
+    };
+    let ms = parsed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .map_or(
+            fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
+            crate::serve::ToolCall::deadline_ms,
+        );
+    if let Some(parsed) = parsed {
+        parts.extensions.insert(parsed);
+    }
+    let Some(arrived) = parts.extensions.get::<tokio::time::Instant>() else {
+        unreachable!("the HTTP boundary records arrival before reading the body");
+    };
+    let deadline = *arrived + Duration::from_millis(u64::from(ms));
+    if tokio::time::Instant::now() >= deadline {
+        return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
+    }
+    Ok(Call {
+        parts,
+        bytes,
+        message,
+        deadline,
+    })
+}
+/// The MCP message of `bytes` and, when it calls a tool, the call parsed.
+fn mcp_call(
+    bytes: &[u8],
+) -> (
+    Option<rmcp::model::ClientJsonRpcMessage>,
+    Option<Result<crate::serve::ToolCall, ReaderError>>,
+) {
+    let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok();
+    let parsed = match &message {
+        Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            rmcp::model::ClientRequest::CallToolRequest(call) => {
+                Some(crate::serve::ToolCall::parse(
+                    &call.params.name,
+                    serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    (message, parsed)
+}
+/// The cancellation that `message` is, if it is one.
+fn cancellation_of(
+    message: &Option<rmcp::model::ClientJsonRpcMessage>,
+) -> Option<&rmcp::model::CancelledNotification> {
+    match message {
+        Some(rmcp::model::ClientJsonRpcMessage::Notification(notification)) => {
+            match &notification.notification {
+                rmcp::model::ClientNotification::CancelledNotification(cancel) => Some(cancel),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+/// Runs `request` and holds the claims of its answer until its body is gone.
+async fn accounted(mut request: Request, next: Next) -> Response {
     let claims = Arc::new(crate::serve::ResponseClaims::default());
     request.extensions_mut().insert(claims.clone());
     let (parts, body) = next.run(request).await.into_parts();
@@ -442,15 +499,7 @@ async fn authenticate_mcp(
     expected: &str,
     needs: &Needs<'_>,
 ) -> Result<(crate::auth::AuthenticatedSubject, Option<Named>), Response> {
-    let cancellation = match message {
-        Some(rmcp::model::ClientJsonRpcMessage::Notification(notification)) => {
-            match &notification.notification {
-                rmcp::model::ClientNotification::CancelledNotification(cancel) => Some(cancel),
-                _ => None,
-            }
-        }
-        _ => None,
-    };
+    let cancellation = cancellation_of(message);
     let fingerprint: [u8; 32] = Sha256::digest(token.as_deref().unwrap_or("").as_bytes()).into();
     if cancellation.is_some() {
         let mut limits = timeout_at(deadline, state.control_limits.lock()).await?;
@@ -462,98 +511,10 @@ async fn authenticate_mcp(
     let namespace = needs
         .namespace
         .unwrap_or(state.config.namespace.name.as_str());
-    let authenticated = timeout_at(deadline, async {
-        match (token, &state.auth) {
-            // Only a reader whose own configuration declares API keys takes
-            // this path; any other reader treats the bearer as an OIDC token.
-            (Some(token), _)
-                if !state.config.identity.api_keys.is_empty()
-                    && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
-            {
-                crate::auth::api_key(&state.config, namespace, &token)
-            }
-            (Some(token), Some(auth)) => auth.authenticate(&token).await,
-            _ => Err(Unauthorized),
-        }
-    })
-    .await?;
-    let mut subject = match authenticated {
-        Ok(s) => s,
-        Err(code) => return Err(authentication_failure(state, code, expected)),
-    };
-    let refuse = |code| match code {
-        Unauthorized => authentication_failure(state, code, expected),
-        Forbidden => error(StatusCode::FORBIDDEN, Forbidden),
-        InvalidArgument => error(StatusCode::NOT_FOUND, InvalidArgument),
-        RateLimited => error(StatusCode::TOO_MANY_REQUESTS, RateLimited),
-        Busy => error(StatusCode::SERVICE_UNAVAILABLE, Busy),
-        // To an API key only: its refusal is 401 in a namespace that does not
-        // exist and 503 while storage is unreadable, under any name. An OIDC
-        // user is refused alike for every name, so the code must not tell that
-        // storage was read for the configured one.
-        StorageUnavailable if subject.api_key.is_some() => {
-            error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable)
-        }
-        _ => error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable),
-    };
-    // A route that names a namespace reads nothing of it, and opens none,
-    // before what the deployment holds has admitted the caller: the role and
-    // prefix of an API key in the published keys, and the caller's request
-    // counted. OIDC users read the configured namespace only: no identity of
-    // another is consulted for them. Whatever then keeps a caller out of a
-    // namespace, including that it does not exist or has no content, is
-    // answered as a caller its identity does not bind.
-    let (named, opened) = if let Some(name) = needs.namespace {
-        let (named, opened) = timeout_at(deadline, async {
-            state.admission.grant(&subject, needs.roles, name).await?;
-            if !needs.also.is_empty() {
-                state.admission.grant(&subject, needs.also, name).await?;
-            }
-            spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await?;
-            let unbound = if subject.api_key.is_some() {
-                Unauthorized
-            } else {
-                AuthorizationUnavailable
-            };
-            if !is_namespace_name(name) {
-                return Err(InvalidArgument);
-            }
-            if subject.api_key.is_none() && name != state.config.namespace.name {
-                return Err(unbound);
-            }
-            // What opening it does is answered apart from admission: when
-            // its storage is unavailable, so is the namespace.
-            let named = if needs.prewarm {
-                let named = state.namespaces.named(name).await;
-                named.map(|named| named.map(|named| (named, false)))
-            } else {
-                let served = state.namespaces.get(name).await;
-                served.map(|found| found.map(|(served, read)| (Named::Served(served), read)))
-            };
-            Ok(named.and_then(|named| named.ok_or(unbound)))
-        })
-        .await?
-        .map_err(refuse)?
-        .map_err(|code| match code {
-            StorageUnavailable | StorageConfigurationInvalid => {
-                error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable)
-            }
-            _ => refuse(code),
-        })?;
-        (Some(named), opened)
-    } else {
-        // The listing names no namespace and reads no rows: the published keys
-        // alone admit it, and the handler filters its names by the key's prefix.
-        if !needs.principal {
-            timeout_at(deadline, async {
-                state.admission.scope(&subject, needs.roles).await?;
-                spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await
-            })
-            .await?
-            .map_err(refuse)?;
-        }
-        (None, false)
-    };
+    let mut subject = authenticate(state, token, namespace, deadline, expected).await?;
+    let api_key = subject.api_key.is_some();
+    let refuse = |code| refusal(state, expected, api_key, code);
+    let (named, opened) = open_named(state, &subject, needs, deadline, refuse).await?;
     let (config, admission): (_, &admission::Admission) = match &named {
         Some(Named::Served(served)) => (&*served.config, &served.admission),
         Some(Named::Opening(opening)) => (&opening.config, &opening.admission),
@@ -580,14 +541,7 @@ async fn authenticate_mcp(
         if subject.api_key.is_some() {
             admit().await?;
         }
-        let mut limits = timeout_at(deadline, state.control_limits.lock()).await?;
-        if !limits.authenticated(fingerprint, &subject.key) {
-            return Err(error(StatusCode::TOO_MANY_REQUESTS, RateLimited));
-        }
-        if let Some(id) = &cancel.params.request_id {
-            state.service.cancel(&subject.key, id);
-        }
-        return Err(StatusCode::ACCEPTED.into_response());
+        return Err(control(state, cancel, fingerprint, &subject.key, deadline).await);
     }
     if !needs.principal {
         return Ok((subject, named));
@@ -597,6 +551,140 @@ async fn authenticate_mcp(
     subject.read_storage = opened || read;
     count_principal(state, h, deadline, principal, groups).await?;
     Ok((subject, named))
+}
+/// The caller that `token` authenticates in `namespace`: an API key on a reader
+/// whose configuration declares API keys, an OIDC token otherwise.
+async fn authenticate(
+    state: &HttpState,
+    token: Option<String>,
+    namespace: &str,
+    deadline: tokio::time::Instant,
+    expected: &str,
+) -> Result<crate::auth::AuthenticatedSubject, Response> {
+    let authenticated = timeout_at(deadline, async {
+        match (token, &state.auth) {
+            // Only a reader whose own configuration declares API keys takes
+            // this path; any other reader treats the bearer as an OIDC token.
+            (Some(token), _)
+                if !state.config.identity.api_keys.is_empty()
+                    && token.starts_with(fyrr_core::config::API_KEY_PREFIX) =>
+            {
+                crate::auth::api_key(&state.config, namespace, &token)
+            }
+            (Some(token), Some(auth)) => auth.authenticate(&token).await,
+            _ => Err(Unauthorized),
+        }
+    })
+    .await?;
+    authenticated.map_err(|code| authentication_failure(state, code, expected))
+}
+/// The answer to an authenticated caller that admission refuses with `code`;
+/// `api_key` when the caller presented one.
+fn refusal(state: &HttpState, expected: &str, api_key: bool, code: ReaderError) -> Response {
+    match code {
+        Unauthorized => authentication_failure(state, code, expected),
+        Forbidden => error(StatusCode::FORBIDDEN, Forbidden),
+        InvalidArgument => error(StatusCode::NOT_FOUND, InvalidArgument),
+        RateLimited => error(StatusCode::TOO_MANY_REQUESTS, RateLimited),
+        Busy => error(StatusCode::SERVICE_UNAVAILABLE, Busy),
+        // To an API key only: its refusal is 401 in a namespace that does not
+        // exist and 503 while storage is unreadable, under any name. An OIDC
+        // user is refused alike for every name, so the code must not tell that
+        // storage was read for the configured one.
+        StorageUnavailable if api_key => error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable),
+    }
+}
+/// The namespace the route names, admitted and open (or, for a prewarm, what
+/// admits callers to it), and whether opening it read storage; none for a
+/// route that names none, which only the published keys admit when it reads
+/// no rows.
+///
+/// A route that names a namespace reads nothing of it, and opens none, before
+/// what the deployment holds has admitted the caller: the role and prefix of
+/// an API key in the published keys, and the caller's request counted. OIDC
+/// users read the configured namespace only: no identity of another is
+/// consulted for them. Whatever then keeps a caller out of a namespace,
+/// including that it does not exist or has no content, is answered as a
+/// caller its identity does not bind.
+async fn open_named(
+    state: &HttpState,
+    subject: &crate::auth::AuthenticatedSubject,
+    needs: &Needs<'_>,
+    deadline: tokio::time::Instant,
+    refuse: impl Fn(ReaderError) -> Response + Copy,
+) -> Result<(Option<Named>, bool), Response> {
+    let Some(name) = needs.namespace else {
+        // The listing names no namespace and reads no rows: the published keys
+        // alone admit it, and the handler filters its names by the key's prefix.
+        if !needs.principal {
+            timeout_at(deadline, async {
+                state.admission.scope(subject, needs.roles).await?;
+                spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await
+            })
+            .await?
+            .map_err(refuse)?;
+        }
+        return Ok((None, false));
+    };
+    let (named, opened) = timeout_at(deadline, async {
+        state.admission.grant(subject, needs.roles, name).await?;
+        if !needs.also.is_empty() {
+            state.admission.grant(subject, needs.also, name).await?;
+        }
+        spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await?;
+        let unbound = if subject.api_key.is_some() {
+            Unauthorized
+        } else {
+            AuthorizationUnavailable
+        };
+        if !is_namespace_name(name) {
+            return Err(InvalidArgument);
+        }
+        if subject.api_key.is_none() && name != state.config.namespace.name {
+            return Err(unbound);
+        }
+        // What opening it does is answered apart from admission: when
+        // its storage is unavailable, so is the namespace.
+        let named = if needs.prewarm {
+            let named = state.namespaces.named(name).await;
+            named.map(|named| named.map(|named| (named, false)))
+        } else {
+            let served = state.namespaces.get(name).await;
+            served.map(|found| found.map(|(served, read)| (Named::Served(served), read)))
+        };
+        Ok(named.and_then(|named| named.ok_or(unbound)))
+    })
+    .await?
+    .map_err(refuse)?
+    .map_err(|code| match code {
+        StorageUnavailable | StorageConfigurationInvalid => {
+            error(StatusCode::SERVICE_UNAVAILABLE, StorageUnavailable)
+        }
+        _ => refuse(code),
+    })?;
+    Ok((Some(named), opened))
+}
+/// Answers an authenticated cancellation from `key`: 429 past its control
+/// limits, else 202 once the request it names is cancelled.
+async fn control(
+    state: &HttpState,
+    cancel: &rmcp::model::CancelledNotification,
+    fingerprint: [u8; 32],
+    key: &str,
+    deadline: tokio::time::Instant,
+) -> Response {
+    let mut limits = match timeout_at(deadline, state.control_limits.lock()).await {
+        Ok(limits) => limits,
+        Err(response) => return response,
+    };
+    if !limits.authenticated(fingerprint, key) {
+        return error(StatusCode::TOO_MANY_REQUESTS, RateLimited);
+    }
+    if let Some(id) = &cancel.params.request_id {
+        state.service.cancel(key, id);
+    }
+    StatusCode::ACCEPTED.into_response()
 }
 
 /// 401 for an unauthenticated caller and 503 when authentication cannot be
