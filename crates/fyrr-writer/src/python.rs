@@ -104,6 +104,13 @@ mod prepared;
 mod wire;
 use prepared::prepared_kind;
 
+/// The checks of a provider host's bytes, for the fuzz targets in `fuzz/`.
+#[cfg(fuzzing)]
+pub(crate) mod fuzz {
+    pub use super::ipc::fuzz::decode;
+    pub use super::wire::fuzz::{kinds, read, write};
+}
+
 /// One process loads only its own provider and runs independent leased kinds.
 pub(crate) fn prepared_sync(
     loaded: &fyrr_core::config::LoadedConfig,

@@ -1,0 +1,1 @@
+{"deletes": ["c"], "conditions": {"c": {"field": "rank", "op": "gt", "value": 1}}}

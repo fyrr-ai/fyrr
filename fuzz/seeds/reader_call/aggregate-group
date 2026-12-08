@@ -1,0 +1,1 @@
+{"aggregations": [{"op": "count"}, {"op": "sum", "field": "rank"}], "group_by": ["project"], "filter": {"field": "rank", "op": "gte", "value": 1}}

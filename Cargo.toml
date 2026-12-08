@@ -6,6 +6,8 @@ members = [
     "crates/fyrr-writer",
     "crates/fyrr",
 ]
+# The fuzz targets are their own workspace, built only by `cargo +nightly fuzz`.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.1"
@@ -86,6 +88,8 @@ ring = { version = "=0.17.14", default-features = false, features = ["std", "all
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
+# `cargo fuzz` builds every crate with `--cfg fuzzing` (fuzz/README.md).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"

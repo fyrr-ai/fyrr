@@ -1,0 +1,87 @@
+[package]
+name = "fyrr-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+# Its own workspace: the root one excludes it, and only `cargo +nightly fuzz`
+# builds it (README.md).
+[workspace]
+members = ["."]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+fyrr-core = { path = "../crates/fyrr-core" }
+fyrr-reader = { path = "../crates/fyrr-reader" }
+fyrr-writer = { path = "../crates/fyrr-writer" }
+arrow-array = "59"
+arrow-schema = "59"
+# Plans a compiled filter as Lance plans a scan's filter.
+lance-datafusion = { version = "=15.0.0", default-features = false }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "std"] }
+
+# Release with debug assertions and line tables, as cargo-fuzz builds by default.
+[profile.release]
+debug = "line-tables-only"
+
+[[bin]]
+name = "config_parse"
+path = "fuzz_targets/config_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "filter_sql"
+path = "fuzz_targets/filter_sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_decode"
+path = "fuzz_targets/ipc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_frame"
+path = "fuzz_targets/wire_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "connector_batch"
+path = "fuzz_targets/connector_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "document_changes_schema"
+path = "fuzz_targets/document_changes_schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "write_body"
+path = "fuzz_targets/write_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "reader_call"
+path = "fuzz_targets/reader_call.rs"
+test = false
+doc = false
+bench = false
