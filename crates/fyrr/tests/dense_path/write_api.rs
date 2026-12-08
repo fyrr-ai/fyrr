@@ -4531,6 +4531,269 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
     );
 }
 
+/// An upsert as the write API checks it: the request's revision is
+/// `rev-` and 16 hex digits of its envelope ID, 20 bytes.
+fn api_upsert(id: &str, text: &str, revision: &str) -> fyrr_writer::prepare::ContentChange {
+    let change = fyrr_core::connector::DocumentChange {
+        op: fyrr_core::connector::ChangeOp::Upsert,
+        root_id: id.into(),
+        source_revision: Some(revision.into()),
+        revision_order: Some(i64::MAX),
+        expected_prior_revision: None,
+        permission_revision: None,
+        readers: vec!["usr:x".into()],
+        containers: Vec::new(),
+        metadata: Some(fyrr_core::connector::DocumentMetadata {
+            source_uri: id.into(),
+            source_type: "api".into(),
+            title: None,
+            author: None,
+            team: None,
+            project: None,
+            status: None,
+            labels: Vec::new(),
+            created_at: None,
+            updated_at: None,
+            connector_map: None,
+        }),
+        attributes: Vec::new(),
+        sections: vec![fyrr_core::connector::Section {
+            text: text.into(),
+            location: None,
+            readers: None,
+            vector: None,
+        }],
+    };
+    fyrr_writer::prepare::ContentChange::Write(Box::new(change), None)
+}
+
+/// A request is weighed with the revision its documents are written with, not
+/// a longer one: at the least commit group that holds a document, or a request
+/// whose documents each fit alone, with that revision, the write is answered
+/// and stored; a byte less refuses it whole, `413 document_too_large` or
+/// `413 request_too_large`.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_weighs_a_request_with_the_revision_it_writes_on_storage() {
+    // Large vectors make each record weigh much, so the least group that
+    // holds a document is above the least a group may be configured to hold.
+    let vectors: String = (0..12)
+        .map(|n| format!("[namespace.vectors.v{n}]\ndimensions = 8192\n"))
+        .collect();
+    let (config, root, writer) = started(&format!("open = false\n{vectors}")).await;
+    drop(writer);
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[writer]\nthreads=2\n",
+        "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["single", "batch one", "batch two"]);
+    let single = [("u1", "single")];
+    let batch = [("b1", "batch one"), ("b2", "batch two")];
+
+    let source: fyrr_core::config::SourceConfig =
+        serde_json::from_value(json!({"id": "_api", "type": "api", "permissions": "sync"}))
+            .unwrap();
+    let mut loaded = fyrr_core::config::load(&config).unwrap().config;
+    let written = format!("rev-{}", "0".repeat(16));
+    let placeholder = format!("rev-{}", u64::MAX);
+    assert_eq!((written.len(), placeholder.len()), (20, 24));
+    let mut admitted = |limit: u64, rows: &[(&str, &str)], revision: &str| {
+        loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(limit);
+        let changes: Vec<_> = rows
+            .iter()
+            .map(|(id, text)| api_upsert(id, text, revision))
+            .collect();
+        fyrr_writer::prepare::check_atomic(&loaded, &source, &changes, &[]).is_ok()
+    };
+    // The least group that holds `rows` as the request writes them.
+    let mut least = |rows: &[(&str, &str)]| {
+        let (mut low, mut high) = (0u64, 1 << 30);
+        while low < high {
+            let mid = (low + high) / 2;
+            if admitted(mid, rows, &written) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        // The placeholder revision would not fit it.
+        assert!(!admitted(low, rows, &placeholder));
+        low
+    };
+    let (one, two) = (least(&single), least(&batch));
+    // Each document of the batch fits alone a byte below the batch's bound.
+    for row in &batch {
+        assert!(admitted(two - 1, &[*row], &written));
+    }
+
+    let upserts = |rows: &[(&str, &str)]| {
+        json!({"upserts": rows
+            .iter()
+            .map(|(id, text)| json!({"id": id, "text": text, "readers": ["usr:x"]}))
+            .collect::<Vec<_>>()})
+    };
+    for (limit, rows, answer) in [
+        (
+            one - 1,
+            &single[..],
+            (413, json!({"error": "document_too_large"})),
+        ),
+        (
+            one,
+            &single[..],
+            (200, json!({"upserted": 1, "deleted": 0})),
+        ),
+        (
+            two - 1,
+            &batch[..],
+            (413, json!({"error": "request_too_large"})),
+        ),
+        (two, &batch[..], (200, json!({"upserted": 2, "deleted": 0}))),
+    ] {
+        let address = free_address();
+        let listen = text
+            .lines()
+            .find(|line| line.starts_with("listen='"))
+            .unwrap()
+            .to_owned();
+        let limited = text
+            .replace_exactly(
+                "[writer.commit]\n",
+                &format!("[writer.commit]\ngroup_max_bytes='{limit}B'\n"),
+                1,
+            )
+            .replace_exactly(&listen, &format!("listen='{address}'"), 1);
+        std::fs::write(&config, limited).unwrap();
+        let writer = Writer::start(&config, &root, address).await;
+        assert_eq!(
+            writer
+                .post(WRITE_KEY, "dense-fixture", &upserts(rows))
+                .await,
+            answer,
+            "{limit}B"
+        );
+        drop(writer);
+        // The first refusal is of the request that would create the namespace.
+        if fyrr_reader::storage::optional_head(&loaded)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            let ids: Vec<_> = rows.iter().map(|(id, _)| format!("'{id}'")).collect();
+            let held = stored(&config, &format!("root_id IN ({})", ids.join(",")))
+                .await
+                .num_rows();
+            let expected = if answer.0 == 200 { rows.len() } else { 0 };
+            assert_eq!(held, expected, "{limit}B");
+        } else {
+            assert_ne!(answer.0, 200, "{limit}B");
+        }
+    }
+}
+
+/// Every document a request writes, deletes included and those its filters
+/// match, carries the request's revision: `rev-` and 16 hex digits of its
+/// envelope ID, the same for all of them, and another than an earlier
+/// request's.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_stores_the_request_revision_on_every_document_on_storage() {
+    let (config, root, writer) = started("").await;
+    embed(
+        &root,
+        &[
+            "blue shirt",
+            "red hat",
+            "green coat",
+            "black scarf",
+            "white sock",
+        ],
+    );
+    let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
+    let team = |name: &str| json!({"field": "team", "op": "eq", "value": name});
+    let readers = json!(["grp:allow"]);
+    assert_eq!(
+        post(json!({
+            "settings": {"attributes": {"team": "string", "price": "float"}},
+            "upserts": [
+                {"id": "a1", "text": "blue shirt", "team": "t0", "price": 1.0, "readers": readers},
+                {"id": "a2", "text": "red hat", "team": "t0", "price": 2.0, "readers": readers},
+                {"id": "a3", "text": "green coat", "team": "t1", "price": 3.0, "readers": readers},
+                {"id": "a4", "text": "black scarf", "team": "t2", "price": 4.0, "readers": readers},
+            ],
+        }))
+        .await,
+        (200, json!({"upserted": 4, "deleted": 0}))
+    );
+    // The revisions of the rows of `roots`, of documents and of the markers
+    // of deleted ones.
+    let revisions = async |roots: &[&str]| {
+        let loaded = fyrr_core::config::load(&config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+            .await
+            .unwrap();
+        let roots: Vec<_> = roots.iter().map(|id| format!("'{id}'")).collect();
+        let batch = dataset
+            .scan()
+            .filter(&format!("root_id IN ({})", roots.join(",")))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (ids, revisions) = (column("root_id"), column("source_revision"));
+        (0..batch.num_rows())
+            .map(|row| (ids.value(row).to_owned(), revisions.value(row).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let earlier = revisions(&["a1"]).await[0].1.clone();
+
+    assert_eq!(
+        post(json!({
+            "upserts": [{"id": "n1", "text": "white sock", "team": "t3", "readers": readers}],
+            "patches": [{"id": "a1", "price": 9.0}],
+            "deletes": ["a2"],
+            "patch_where": {"filter": team("t1"), "set": {"price": 5.0}},
+            "delete_where": team("t2"),
+        }))
+        .await
+        .0,
+        200
+    );
+    let written = revisions(&["n1", "a1", "a2", "a3", "a4"]).await;
+    let roots: std::collections::BTreeSet<_> = written.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        roots,
+        ["a1", "a2", "a3", "a4", "n1"].into(),
+        "every document, and the marker of each deleted one: {written:?}"
+    );
+    let revision = &written[0].1;
+    assert!(
+        written.iter().all(|(_, stated)| stated == revision),
+        "one revision: {written:?}"
+    );
+    let digits = revision.strip_prefix("rev-").unwrap();
+    assert!(
+        digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "rev- and 16 hex digits of the envelope ID: {revision}"
+    );
+    assert_ne!(revision, &earlier, "the request's own revision");
+}
+
 /// The embedding spend limit of the write API is the `writer serve` process's
 /// (#922), as the reader's is: once the calls of its requests reserved
 /// `limit_microusd`, a write whose texts need embedding is refused,
