@@ -3310,15 +3310,16 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
         let ask = async |name: &str, arguments: Value| {
             super::mcp::body(reader.call(&secret(READ_KEY), 1, name, arguments).await)
         };
+        // Cold reads on a loaded host can outlast the default 10 s deadline.
         if phase != "at once" {
-            let fetch = json!({"source_id": "_api", "root_id": "r5"});
+            let fetch = json!({"source_id": "_api", "root_id": "r5", "deadline_ms": 120_000});
             assert_eq!(ask("fetch", fetch).await["documents"][0]["root_id"], "r5");
             seen.settle();
             let requests = of_vector();
             eprintln!("budget cold HTTP start, {phase}: {requests} requests to the vector index");
             assert!(requests <= start_budget, "{phase}: {requests} at the start");
         }
-        let dense = json!({"vector": merged_vector(5), "limit": 10});
+        let dense = json!({"vector": merged_vector(5), "limit": 10, "deadline_ms": 120_000});
         assert_eq!(ask("search", dense).await["hits"][0]["root_id"], "r5");
         seen.settle();
         let requests = of_vector();
@@ -4250,12 +4251,14 @@ async fn answers_around_a_held_check(kinds: &[&str]) -> Vec<u16> {
     let text = text.replace_exactly("[reader]", "[reader]\nconcurrency=2", 1);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
     let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    // Cold reads on a loaded host can outlast the default 10 s deadline.
     let ask = |level: &str| {
         reader
             .client
             .post(format!("{}/v1/namespaces/{namespace}/query", reader.base))
             .bearer_auth(&key)
-            .json(&json!({"query":"ledger","consistency":level}))
+            .json(&json!({"query":"ledger","consistency":level,"deadline_ms":120_000}))
+            .timeout(Duration::from_secs(125))
             .send()
     };
     assert_eq!(ask("cached").await.unwrap().status(), 200);

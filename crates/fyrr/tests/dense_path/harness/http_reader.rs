@@ -353,9 +353,12 @@ impl Reader {
         method: &str,
         params: Value,
     ) -> reqwest::Response {
+        // Transport must outlast the requested MCP deadline.
+        let deadline = params["arguments"]["deadline_ms"].as_u64().unwrap_or(0);
         self.client
             .post(format!("{}/mcp", self.base))
             .bearer_auth(token)
+            .timeout(Duration::from_millis((deadline + 5000).max(15000)))
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-11-25")
             .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
