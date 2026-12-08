@@ -209,6 +209,10 @@ pub(super) async fn serve(
                 }
             } => event,
         };
+        #[cfg(test)]
+        if tests::chosen(&task.name, &event) {
+            continue;
+        }
         match event {
             Event::Stop => break,
             Event::Granted(permit) => {
@@ -226,14 +230,16 @@ pub(super) async fn serve(
             }
             Event::Pull => task.pull().await,
             Event::Round(Round::Writes) if !configured => {
-                // A write of the API waits for its place among the namespaces, and so does a
-                // round that only settles a lease asked for: a write that comes meanwhile is
-                // published in it.
+                // A write of the API waits for its place among the namespaces. A round that only
+                // gives back a lease asked for publishes nothing and waits for no place: it has
+                // no write, so none would come before it.
                 #[cfg(test)]
-                if task.name == "settling" {
-                    tests::SETTLING.notify_one();
+                tests::writes_round(&task.name);
+                if task.give_back().await {
+                    task.boundary();
+                } else {
+                    publishing = true;
                 }
-                publishing = true;
             }
             Event::Round(round) => {
                 if task.round(round, None, timers.as_ref()).await {
@@ -564,6 +570,30 @@ impl Task {
             }
         }
         false
+    }
+
+    /// A round of its writes that only gives back a lease asked for, no write to its namespace
+    /// waiting: it publishes nothing, so it needs no publication permit (Astra and Opus on #983).
+    /// False when a write waits: its round waits for the permit.
+    #[allow(clippy::print_stderr)]
+    async fn give_back(&mut self) -> bool {
+        let shared = self.shared.clone();
+        let _round = shared.park.read().await;
+        let failed = match self.queue.give_back(&self.name).await {
+            Ok(false) => return false,
+            Ok(true) => {
+                eprintln!("writer_service event=idle");
+                false
+            }
+            Err(error) => {
+                eprintln!("writer_service event=commit_failed code={}", error.as_str());
+                true
+            }
+        };
+        let outcome = if failed { "failed" } else { "idle" };
+        fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
+        self.queue.end(&self.name, failed);
+        true
     }
 
     /// Pulls the directory. Its place for a turn, if it has one, is skipped meanwhile, and comes
@@ -955,37 +985,149 @@ pub(super) mod tests {
         );
     }
 
-    /// The task of the namespace `settling` begins to wait for the publication permit.
+    /// The task of the namespace `settling` begins a round of its writes.
     pub(super) static SETTLING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    /// The task of the namespace `orphan` begins a round of its writes.
+    pub(super) static ORPHAN: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-    /// With a pull and a round both ready, either is chosen about as often as the other, as in the
-    /// one loop before, where they were two of its four arms (Astra on #983: one in five).
-    #[tokio::test]
-    async fn a_pull_and_a_round_both_ready_are_chosen_alike() {
-        let (_, mut queue) = Queue::new();
-        let mut rounds = 0;
-        for _ in 0..400 {
-            let mut directory = tokio::time::interval(Duration::from_secs(3600));
-            let mut timer = tokio::time::interval(Duration::from_secs(3600));
-            let chosen = pull_or_round(
-                Some(&mut directory),
-                true,
-                Some(&mut timer),
-                &mut queue,
-                false,
-                true,
-            );
-            if let Event::Round(Round::Timer) = chosen.await {
-                rounds += 1;
-            }
+    pub(super) fn writes_round(name: &str) {
+        match name {
+            "settling" => SETTLING.notify_one(),
+            "orphan" => ORPHAN.notify_one(),
+            _ => {}
         }
-        // Expected 200 of 400, with a standard deviation of 10.
-        assert!((140..=260).contains(&rounds), "{rounds} rounds of 400");
     }
 
-    /// A round of an API namespace that only settles a lease asked for, its write gone, waits for the
-    /// publication permit too: a write that comes meanwhile is not published while another namespace
-    /// holds it (Astra on #983).
+    /// The pulls and the timer rounds that the task of the namespace `choosing` chose. It counts
+    /// them and does neither.
+    static PULLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    pub(super) fn chosen(name: &str, event: &Event) -> bool {
+        let chosen = match event {
+            Event::Pull => &PULLS,
+            Event::Round(Round::Timer) => &ROUNDS,
+            _ => return false,
+        };
+        if name != "choosing" {
+            return false;
+        }
+        chosen.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// With a pull and a timer round both ready at every choice, the task chooses either about as
+    /// often as the other, as in the one loop before, where they were two of its four arms (Astra
+    /// on #983: one round in five when they were two of the five arms of one `select!`).
+    #[tokio::test]
+    async fn the_task_chooses_a_pull_and_a_timer_round_alike() {
+        let (mut config, root) = crate::lease::tests::local_config("choosing");
+        config.identity.directory.provider = DirectoryProvider::Snapshot;
+        config.writer.serve.committer = true;
+        let (reports, _reported) = mpsc::unbounded_channel();
+        let shared = shared_with(&config, reports);
+        let (_writes, queue) = Queue::new();
+        let (_control, control) = mpsc::unbounded_channel();
+        let owner = Owner {
+            namespace: "choosing".to_owned(),
+            generation: 1,
+            queue,
+            control,
+        };
+        // Each is due again as soon as it fired.
+        let every = || tokio::time::interval(Duration::from_nanos(1));
+        let timers = Timers {
+            timer: every(),
+            directory: every(),
+            ticks: watch::channel(0).0,
+        };
+        let worker = tokio::spawn(serve(shared.clone(), owner, Some(timers)));
+        let count = || PULLS.load(Ordering::Relaxed) + ROUNDS.load(Ordering::Relaxed);
+        let counted = tokio::time::timeout(Duration::from_secs(30), async {
+            while count() < 400 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        shared.stop_admin.cancel();
+        worker.await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(counted.is_ok(), "{} choices in 30 s", count());
+        let (rounds, all) = (ROUNDS.load(Ordering::Relaxed), count());
+        // Expected one half; at 400 choices or more the standard deviation is at most 2.5 %.
+        let share = f64::from(rounds) / f64::from(all);
+        assert!(
+            (0.35..=0.65).contains(&share),
+            "{rounds} timer rounds of {all} choices"
+        );
+    }
+
+    /// A round of an API namespace that only gives back a lease asked for, its write gone, takes
+    /// no publication permit: while writes to other namespaces are due before it, the lease is
+    /// given back at once and not held for turns another process waits for (Astra and Opus on
+    /// #983).
+    #[tokio::test]
+    async fn a_lease_asked_for_whose_write_went_is_given_back_while_others_are_due() {
+        let (target, root) = api_namespace("orphan").await;
+        let name = &target.namespace.name;
+        let config = crate::write_api::named(&target, "configured");
+        let (reports, reported) = mpsc::unbounded_channel();
+        drop(reported);
+        let shared = shared_with(&config, reports);
+        let (writes, mut queue) = Queue::new();
+        let (seed, gone) = crate::commit::direct::tests::write(&target, "");
+        assert!(writes.send(seed).is_ok());
+        let foreign = Held::acquire(&target).await.unwrap();
+        let busy = crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false).await;
+        assert_eq!(busy.err(), Some(WriterError::CommitterBusy));
+        queue.end(name, true);
+        drop(gone);
+        foreign.release().await.unwrap();
+        // Two other namespaces have writes due, accepted before any of its own, and keep them.
+        let _due = (
+            shared.scheduler.accept("other"),
+            shared.scheduler.accept("another"),
+        );
+
+        let (_control, control) = mpsc::unbounded_channel();
+        let owner = Owner {
+            namespace: name.to_owned(),
+            generation: 1,
+            queue,
+            control,
+        };
+        let worker = tokio::spawn(serve(shared.clone(), owner, None));
+        // The lease asked for is held by this process: its round is due.
+        tokio::time::timeout(Duration::from_secs(8), ORPHAN.notified())
+            .await
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let freed = loop {
+            match Held::acquire(&target).await {
+                Ok(held) => break Some(held),
+                Err(WriterError::CommitterBusy) if Instant::now() < until => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(_) => break None,
+            }
+        };
+        let free = freed.is_some();
+        if let Some(held) = freed {
+            held.release().await.unwrap();
+        }
+        shared.stop.store(true, Ordering::Release);
+        shared.stop_admin.cancel();
+        worker.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            free,
+            "the lease is still held 3 s after its round became due"
+        );
+    }
+
+    /// A round of an API namespace that would only settle a lease asked for, its write gone, takes in
+    /// a write that comes before it gives the lease back: that write waits for the publication permit,
+    /// and is not published while another namespace holds it (Astra on #983).
     #[tokio::test]
     async fn a_round_that_settles_a_lease_asked_for_waits_for_the_permit() {
         let (target, root) = api_namespace("settling").await;

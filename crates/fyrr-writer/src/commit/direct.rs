@@ -325,6 +325,21 @@ impl Queue {
         Some(last.unwrap_or(now))
     }
 
+    /// Gives back the lease of `namespace` asked for, unless a write to it waits: a round that
+    /// only does this publishes nothing. False when a write waits; its round gives the lease back.
+    pub(crate) async fn give_back(&mut self, namespace: &str) -> Result<bool> {
+        self.take_in();
+        if self.first(namespace).is_some() {
+            return Ok(false);
+        }
+        if let Some(asked) = self.asked.remove(namespace)
+            && let Some((held, _)) = asked.take().await
+        {
+            held.release().await?;
+        }
+        Ok(true)
+    }
+
     /// A name for each write, and for each lease asked for.
     fn names(&self) -> impl Iterator<Item = &String> {
         let waiting = self.waiting.iter().map(|w| &w.namespace);
