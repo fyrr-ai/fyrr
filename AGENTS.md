@@ -39,6 +39,11 @@ Show these in the pull request; reviewers check them first.
 
 - A new or changed test fails without the change: revert or mutate the fix
   and show the failing run.
+- Tests grow only with behaviour. Add a case to an existing test, table or
+  fixture before writing a new test function. Test a behaviour once, at the
+  lowest layer that proves it; a higher layer adds a case only for what the
+  lower one cannot see. Delete the tests the change makes redundant, and give
+  the net change in test lines.
 - A change to a read or commit path reads no more than main: compare the
   object-store requests or reads per operation against main (the storage
   budget tests, or a counted run).
