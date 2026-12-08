@@ -449,6 +449,10 @@ if ((!ONLY_STEPS)); then step "build test executables" none ensure_build; fi
 step "rustfmt" none cargo fmt --all --check
 step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
 step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
+# Without --all-targets, Cargo leaves out dev-dependency features such as
+# test-clock, so these two build what ships.
+step "clippy (shipping build)" none cargo clippy --locked --workspace -- -D warnings
+step "clippy (reader-only shipping build)" none cargo clippy --locked --workspace --no-default-features -- -D warnings
 # Cases start after the compiler steps. The scheduler admits in arrival
 # order, so a pool that holds every core makes each clippy unit queue behind
 # the next case: clippy took 536-688 s beside the pool and 60-79 s alone.
