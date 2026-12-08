@@ -23,7 +23,7 @@ pub const TABLE_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(2, 0);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreparedEnvelope {
     pub schema_version: SchemaVersion,
-    /// Deterministic ID from [`envelope_id`]; a repeated sync is a no-op.
+    /// Deterministic ID from [`leased_envelope_id`]; a repeated sync is a no-op.
     pub envelope_id: String,
     pub namespace: String,
     pub source_id: String,
@@ -556,30 +556,11 @@ pub fn chain_position(id: &str) -> Option<ChainPosition<'_>> {
 }
 
 /// Derives an envelope ID from the fields that identify one sync step:
-/// namespace, source, kind, sequence, rejection generation and start cursor.
-/// It spells out the position on the chain ([`chain_position`]); every field is
-/// length-prefixed in the digest, so different splits never collide.
-pub fn envelope_id(
-    namespace: &str,
-    source_id: &str,
-    kind: SyncKind,
-    sequence: u64,
-    rejection_generation: u32,
-    start_cursor: Option<&str>,
-) -> String {
-    leased_envelope_id(
-        namespace,
-        source_id,
-        kind,
-        sequence,
-        rejection_generation,
-        start_cursor,
-        0,
-    )
-}
-
-/// [`envelope_id`] with the generation of the lease of the worker that wrote it
-/// (zero: none, as for content).
+/// namespace, source, kind, sequence, rejection generation and start cursor,
+/// and the generation of the lease of the worker that wrote it (zero: none, as
+/// for content). It spells out the position on the chain ([`chain_position`]);
+/// every field is length-prefixed in the digest, so different splits never
+/// collide.
 pub fn leased_envelope_id(
     namespace: &str,
     source_id: &str,
@@ -625,19 +606,19 @@ mod tests {
 
     #[test]
     fn envelope_ids_are_deterministic_and_distinct() {
-        let id = envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("c6"));
+        let id = leased_envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("c6"), 0);
         assert_eq!(
             id,
-            envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("c6"))
+            leased_envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("c6"), 0)
         );
         assert!(id.starts_with("env-docs-content-0000000000000007-00000000-"));
         let variants = [
-            envelope_id("acme", "docs", SyncKind::Content, 7, 1, Some("c6")),
-            envelope_id("acme", "docs", SyncKind::Content, 8, 0, Some("c6")),
-            envelope_id("acme", "docs", SyncKind::Permissions, 7, 0, Some("c6")),
-            envelope_id("acme", "docs", SyncKind::Content, 7, 0, None),
-            envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some("")),
-            envelope_id("acmed", "ocs", SyncKind::Content, 7, 0, Some("c6")),
+            leased_envelope_id("acme", "docs", SyncKind::Content, 7, 1, Some("c6"), 0),
+            leased_envelope_id("acme", "docs", SyncKind::Content, 8, 0, Some("c6"), 0),
+            leased_envelope_id("acme", "docs", SyncKind::Permissions, 7, 0, Some("c6"), 0),
+            leased_envelope_id("acme", "docs", SyncKind::Content, 7, 0, None, 0),
+            leased_envelope_id("acme", "docs", SyncKind::Content, 7, 0, Some(""), 0),
+            leased_envelope_id("acmed", "ocs", SyncKind::Content, 7, 0, Some("c6"), 0),
         ];
         for other in variants {
             assert_ne!(id, other);
@@ -667,7 +648,8 @@ mod tests {
         for source in sources {
             for kind in kinds {
                 for (sequence, generation) in [(0, 0), (1, 0), (0, 1), (u64::MAX, u32::MAX)] {
-                    let id = envelope_id("acme", source, kind, sequence, generation, None);
+                    let id =
+                        leased_envelope_id("acme", source, kind, sequence, generation, None, 0);
                     let position = ChainPosition {
                         source_id: source,
                         kind,

@@ -726,7 +726,7 @@ mod taken_tests {
     use super::*;
 
     fn at(source: &str, kind: SyncKind, sequence: u64, generation: u32) -> String {
-        fyrr_core::envelope::envelope_id("acme", source, kind, sequence, generation, None)
+        fyrr_core::envelope::leased_envelope_id("acme", source, kind, sequence, generation, None, 0)
     }
 
     /// A complete read of the rejected source and kind, of a newer rejection

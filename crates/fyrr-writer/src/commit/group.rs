@@ -662,8 +662,8 @@ mod fences_tests {
             let mut envelope = envelope(kind);
             envelope.rejection_generation = generation;
             let rejected = |source| {
-                let id = fyrr_core::envelope::envelope_id;
-                [id("acme", source, envelope.kind, 1, 3, None)]
+                let id = fyrr_core::envelope::leased_envelope_id;
+                [id("acme", source, envelope.kind, 1, 3, None, 0)]
             };
             let fences = RejectionFences::new(&rejected("source"));
             assert_eq!(fences.refusal(&envelope), expected, "{kind}/{generation}");
