@@ -411,24 +411,31 @@ pub(crate) async fn snapshot_built_at(
         .clone()
         .ok_or(SnapshotUnverified::NotConfigured)?;
     let limit = config.identity.max_snapshot_bytes.as_u64();
-    let bytes = tokio::task::spawn_blocking(move || regular_file(&path, limit, || {}))
-        .await
-        .unwrap_or(Err(SnapshotUnverified::Unreadable))?;
-    fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
-        .map(|snapshot| snapshot.built_at)
-        .map_err(|_| SnapshotUnverified::Invalid)
+    tokio::task::spawn_blocking(move || {
+        let bytes = regular_file(&path, limit)?;
+        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+            .map(|snapshot| snapshot.built_at)
+            .map_err(|_| SnapshotUnverified::Invalid)
+    })
+    .await
+    .unwrap_or(Err(SnapshotUnverified::Unreadable))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by [`regular_file`] between the pin and the read, on its thread.
+    static PINNED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The bytes of the file at `path` when it is a regular file, at most
 /// `limit`. The path is resolved once, to an `O_PATH` descriptor that opens
 /// nothing for reading; only the inode it pins, once it is a regular file,
 /// is opened, through that descriptor. A FIFO put at the path meanwhile is
-/// never opened, so a writer waiting on it is not woken. `pinned` runs between
-/// the two.
+/// never opened, so a writer waiting on it is not woken.
 fn regular_file(
     path: &std::path::Path,
     limit: u64,
-    pinned: impl FnOnce(),
 ) -> std::result::Result<Vec<u8>, SnapshotUnverified> {
     use SnapshotUnverified::{Missing, NotAFile, TooLarge, Unreadable};
     use rustix::fs::{FileType, Mode, OFlags};
@@ -446,7 +453,10 @@ fn regular_file(
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(NotAFile);
     }
-    pinned();
+    #[cfg(test)]
+    if let Some(pinned) = PINNED.with_borrow_mut(Option::take) {
+        pinned();
+    }
     let file = std::fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
         .map_err(|_| Unreadable)?;
     let mut bytes = Vec::new();
@@ -1043,18 +1053,19 @@ mod tests {
         let mut sent = base(&config, "snapshot");
         sent.built_at = pinned.built_at + chrono::TimeDelta::seconds(1);
         let bytes = fyrr_core::write_contract(&sent);
-        let mut writer = None;
-        let read = regular_file(&path, u64::MAX, || {
-            std::fs::rename(&fifo, &path).unwrap();
-            let path = path.clone();
-            writer = Some(std::thread::spawn(move || {
+        let (writer_sender, writer) = std::sync::mpsc::channel();
+        let swapped = path.clone();
+        PINNED.set(Some(Box::new(move || {
+            std::fs::rename(&fifo, &swapped).unwrap();
+            let writing = std::thread::spawn(move || {
                 std::fs::OpenOptions::new()
                     .write(true)
-                    .open(path)
+                    .open(swapped)
                     .and_then(|mut file| file.write_all(&bytes))
-            }));
-        })
-        .unwrap();
+            });
+            writer_sender.send(writing).unwrap();
+        })));
+        let read = regular_file(&path, u64::MAX).unwrap();
         assert_eq!(
             fyrr_core::parse_contract::<DirectorySnapshot>(&read)
                 .unwrap()
@@ -1070,7 +1081,7 @@ mod tests {
                 .expect("the FIFO's writer still waits for the pull")
                 .unwrap();
         assert_eq!(pulled.built_at, sent.built_at);
-        writer.unwrap().join().unwrap().unwrap();
+        writer.recv().unwrap().join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
