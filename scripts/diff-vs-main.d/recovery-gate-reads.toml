@@ -73,8 +73,9 @@ snapshot = false
 requests = false
 
 [[expect]]
-match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
-why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
+match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "recovery": \{"carried": 1, (.*)\}, "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "recovery": \{"carried": 1, "copied_at": "\{time\}", \2\}, "seconds": [\d.e-]+\}$'
+why = "the gate records when the copy was made (`copied_at`); the bytes of the source's files vary between runs, and every other field but the duration is equal"
+required = true
 
 [[expect]]
 match = '^permissions on the copy \| request GET ok copy:head\.json: 5 -> 4$'
