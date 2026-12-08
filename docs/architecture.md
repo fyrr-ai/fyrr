@@ -64,6 +64,12 @@ on a single host a [local directory](configuration.md#local-storage):
    worker that prepared the file, or from the manifest a restore or copy
    takes the file from, and reads a file back only when none of them has it
    (`fyrr_writer_file_read_backs_total`).
+   A file larger than 1 MiB also gets a **sidecar**, the object
+   `pages/<path>.<digest>` beside `dataset.lance/`: every level of that tree,
+   from which a single page of the file can be checked. It is derived, written
+   in the background after the publication, and only checked against the
+   manifest, never served; no reader reads it yet
+   ([Sidecars](operations.md#sidecars)).
 3. **Serve.** Each reader request pins one publication. Readers notice new
    publications in the background (`reader.version_check_interval`, 30 s,
    or `SIGHUP`) and switch between requests; in-flight requests keep their

@@ -482,7 +482,7 @@ pub(crate) async fn pull_until(
     // The namespace lease is held from before the read until its publication, so
     // an older read can never publish after a newer one and restore a grant that
     // the newer one revoked.
-    crate::lease::LeaseGuard::with(config, |lease| async move {
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         let read_started = fyrr_core::clock::now();
         let read = async {
             match config.identity.directory.provider {

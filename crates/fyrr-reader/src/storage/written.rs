@@ -7,22 +7,92 @@
 //! object path Lance writes to. Lance writes local files through the object
 //! store as well (`file-object-store`), so local and S3 storage take the same
 //! path. A rename or copy moves or copies the digest with the object.
+//!
+//! Of an object above [`fyrr_core::pages::SIDECAR_MIN_BYTES`] it also keeps the
+//! sidecar, while the sidecar budget ([`budget`]) has room for it, so that the
+//! writer writes the sidecar without reading the object back.
 use futures::stream::BoxStream;
-use fyrr_core::pages::Table;
+use fyrr_core::pages::{SIDECAR_MIN_BYTES, Table, sidecar_len};
 use object_store::{path::Path, *};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// object_store's byte buffer, named without a dependency of its own.
 type Bytes = <PutPayload as IntoIterator>::Item;
 
-/// The size and digest ([`fyrr_core::pages`]) of one object.
-pub type Written = (u64, String);
+/// One recorded object: its size and digest ([`fyrr_core::pages`]), and its
+/// sidecar when the recorder kept it.
+#[derive(Debug)]
+pub struct Written {
+    pub size: u64,
+    pub digest: String,
+    pub sidecar: Option<Sidecar>,
+}
+
+/// The sidecar of an object in pieces, the trailer last, holding its bytes of
+/// the sidecar budget until it is dropped.
+#[derive(Debug)]
+pub struct Sidecar {
+    pub parts: Vec<Vec<u8>>,
+    pub budget: OwnedSemaphorePermit,
+}
+
+/// W: bytes of sidecars this process holds at once, kept by the recorder or
+/// built by the writer. It is shared by every namespace the process writes.
+pub const SIDECAR_BUDGET_BYTES: usize = 64 << 20;
+
+/// [`SIDECAR_BUDGET_BYTES`]; debug builds take `FYRR_TEST_SIDECAR_BUDGET_BYTES`
+/// instead, so that a test can make it small.
+pub fn budget_bytes() -> usize {
+    let forced = cfg!(debug_assertions)
+        .then(|| std::env::var("FYRR_TEST_SIDECAR_BUDGET_BYTES").ok())
+        .flatten()
+        .and_then(|bytes| bytes.parse().ok());
+    forced.unwrap_or(SIDECAR_BUDGET_BYTES)
+}
+
+/// The sidecar budget of this process, in bytes. A permit is taken without
+/// waiting when an object is recorded, so it never holds up a write, and a
+/// writer waiting for room is served first (tokio's semaphore is fair).
+pub fn budget() -> Arc<Semaphore> {
+    static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    BUDGET
+        .get_or_init(|| Arc::new(Semaphore::new(budget_bytes())))
+        .clone()
+}
+
+/// Takes `bytes` more of `budget` into `held` without waiting: false when the
+/// budget has no room, or a writer waits for it.
+fn reserve(budget: &Arc<Semaphore>, held: &mut Option<OwnedSemaphorePermit>, bytes: u64) -> bool {
+    let have = held.as_ref().map_or(0, OwnedSemaphorePermit::num_permits) as u64;
+    let Some(more) = bytes.checked_sub(have) else {
+        return true;
+    };
+    let Ok(more) = u32::try_from(more) else {
+        return false;
+    };
+    match (budget.clone().try_acquire_many_owned(more), held) {
+        (Ok(permit), Some(held)) => held.merge(permit),
+        (Ok(permit), held) => *held = Some(permit),
+        (Err(_), _) => return false,
+    }
+    true
+}
 
 /// Objects written through it, by path, until a publication takes them. A
 /// clone shares what is recorded.
-#[derive(Debug, Default, Clone)]
-pub struct Recorder(Arc<Mutex<HashMap<String, Written>>>);
+#[derive(Debug, Clone)]
+pub struct Recorder {
+    map: Arc<Mutex<HashMap<String, Written>>>,
+    budget: Arc<Semaphore>,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::with_budget(budget())
+    }
+}
 
 // shortcut: an object that is written but never published (an aborted commit,
 // a file Lance cleans up, a fragment a worker prepares in this process) stays
@@ -62,22 +132,56 @@ pub(super) fn wrapper() -> Option<Arc<dyn lance_io::object_store::WrappingObject
 }
 
 impl Recorder {
+    /// A recorder whose sidecars take room in `budget`.
+    pub fn with_budget(budget: Arc<Semaphore>) -> Self {
+        Self {
+            map: Arc::default(),
+            budget,
+        }
+    }
     pub fn take(&self, path: &str) -> Option<Written> {
-        crate::sync::lock(&self.0).remove(path)
+        crate::sync::lock(&self.map).remove(path)
     }
     /// Forgets every object under the dataset at `uri` (as `dataset_uri` names
     /// it): one this process wrote but did not publish, after the publication
     /// failed, or before another process may have written the same path, when the
     /// lease is taken again.
     pub fn forget(&self, uri: &str) {
-        let mut map = crate::sync::lock(&self.0);
+        let mut map = crate::sync::lock(&self.map);
         match dataset_prefix(uri) {
             Some(prefix) => map.retain(|path, _| !path.starts_with(&prefix)),
             None => map.clear(),
         }
     }
+    /// Records what `table` digested at `path`, with its sidecar while
+    /// `budget` holds room for it.
+    fn record(&self, path: &str, table: Table, budget: Option<OwnedSemaphorePermit>) {
+        let size = table.len();
+        let (digest, parts) = table.finish_sidecar();
+        let sidecar = parts
+            .zip(budget)
+            .map(|(parts, budget)| Sidecar { parts, budget });
+        self.insert(
+            path,
+            Written {
+                size,
+                digest,
+                sidecar,
+            },
+        );
+    }
+    /// A table for an object of `len` bytes, keeping its sidecar when there is
+    /// room for it, and the room it holds.
+    fn table(&self, len: u64) -> (Table, Option<OwnedSemaphorePermit>) {
+        let mut held = None;
+        if len > SIDECAR_MIN_BYTES && reserve(&self.budget, &mut held, sidecar_len(len)) {
+            (Table::keeping(), held)
+        } else {
+            (Table::new(), None)
+        }
+    }
     fn insert(&self, path: &str, written: Written) {
-        let mut map = crate::sync::lock(&self.0);
+        let mut map = crate::sync::lock(&self.map);
         if map.len() >= LIMIT {
             map.clear();
         }
@@ -85,11 +189,16 @@ impl Recorder {
     }
     /// What `from` holds is at `to` now (moved, or copied when `keep`): its
     /// digest, or none when this process did not write it, so that a stale
-    /// entry of `to` is never taken for the new bytes.
+    /// entry of `to` is never taken for the new bytes. A copy keeps no
+    /// sidecar: its room is held once.
     fn relocate(&self, from: &str, to: &str, keep: bool) {
-        let mut map = crate::sync::lock(&self.0);
+        let mut map = crate::sync::lock(&self.map);
         let written = if keep {
-            map.get(from).cloned()
+            map.get(from).map(|written| Written {
+                size: written.size,
+                digest: written.digest.clone(),
+                sidecar: None,
+            })
         } else {
             map.remove(from)
         };
@@ -142,13 +251,12 @@ impl ObjectStore for Hashing {
         payload: PutPayload,
         options: PutOptions,
     ) -> Result<PutResult> {
-        let mut table = Table::new();
+        let (mut table, budget) = self.recorder.table(payload.content_length() as u64);
         for chunk in payload.iter() {
             table.update(chunk);
         }
         let result = self.inner.put_opts(path, payload, options).await?;
-        self.recorder
-            .insert(path.as_ref(), (table.len(), table.finish()));
+        self.recorder.record(path.as_ref(), table, budget);
         Ok(result)
     }
     async fn put_multipart_opts(
@@ -158,7 +266,8 @@ impl ObjectStore for Hashing {
     ) -> Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(Upload {
             inner: self.inner.put_multipart_opts(path, options).await?,
-            table: Table::new(),
+            table: Table::keeping(),
+            budget: None,
             path: path.clone(),
             recorder: self.recorder.clone(),
         }))
@@ -202,17 +311,26 @@ impl ObjectStore for Hashing {
 
 /// A multipart upload, digested in the order its parts are put, which is the
 /// order of the object's bytes (`MultipartUpload` requires it). The digest is
-/// recorded only once the upload completes.
+/// recorded only once the upload completes. The room its sidecar needs is
+/// taken part by part; once there is none, it keeps the digest alone.
 #[derive(Debug)]
 struct Upload {
     inner: Box<dyn MultipartUpload>,
     table: Table,
+    budget: Option<OwnedSemaphorePermit>,
     path: Path,
     recorder: Recorder,
 }
 #[async_trait::async_trait]
 impl MultipartUpload for Upload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        let len = self.table.len() + data.content_length() as u64;
+        if self.table.is_keeping()
+            && !reserve(&self.recorder.budget, &mut self.budget, sidecar_len(len))
+        {
+            self.table.stop_keeping();
+            self.budget = None;
+        }
         for chunk in data.iter() {
             self.table.update(chunk);
         }
@@ -222,7 +340,7 @@ impl MultipartUpload for Upload {
         let result = self.inner.complete().await?;
         let table = std::mem::take(&mut self.table);
         self.recorder
-            .insert(self.path.as_ref(), (table.len(), table.finish()));
+            .record(self.path.as_ref(), table, self.budget.take());
         Ok(result)
     }
     async fn abort(&mut self) -> Result<()> {

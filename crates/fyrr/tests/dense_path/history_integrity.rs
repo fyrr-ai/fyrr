@@ -255,11 +255,15 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
         native.delete("source_id IS NOT NULL").await.unwrap();
         native
     };
-    let refused = async |native: &lance::Dataset, args: &[&str]| {
+    let refused_with = async |native: &lance::Dataset, args: &[&str], env: &[(&str, &str)]| {
         let head = publication(&config).await.0;
         let unpublished = native.latest_version_id().await.unwrap();
         assert!(unpublished > head.content.as_ref().unwrap().lance_version);
-        let output = host_command(&config).args(args).output().unwrap();
+        let output = host_command(&config)
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{args:?}: {}", report(&output));
         assert!(
@@ -275,6 +279,9 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
             unpublished,
             "{args:?}"
         );
+    };
+    let refused = async |native: &lance::Dataset, args: &[&str]| {
+        refused_with(native, args, &[]).await;
     };
 
     write("a", "alpha").await;
@@ -318,8 +325,19 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
         .unwrap();
     refused(&native, &["writer", "restore", &second.publication_id]).await;
 
+    // A retained publication that keeps an index whose files Lance does not
+    // name, as a listing that failed at commit leaves it: refused before the
+    // unpublished version is recovered or any native version written.
+    let unknown = [("FYRR_TEST_INDEX_FILES_UNKNOWN", "1")];
+    refused_with(
+        &native,
+        &["writer", "restore", &first.publication_id],
+        &unknown,
+    )
+    .await;
+
     // A retained publication missing one file of an index it keeps, which has
-    // several. An index whose files Lance does not name: restore's unit tests.
+    // several.
     let index = first
         .indexes
         .iter()

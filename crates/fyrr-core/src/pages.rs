@@ -15,6 +15,13 @@
 //! one up to 64 GiB level 2. An empty file has no pages: its digest is the
 //! SHA-256 of no input. [`Table`] computes the root as the bytes stream past,
 //! holding one partial page and one partial chunk per level.
+//!
+//! A file of more than [`SIDECAR_MIN_BYTES`] has a sidecar, at
+//! [`sidecar_key`] under its namespace: every level of its tree, level 0
+//! first, then a [`TRAILER_BYTES`] trailer (`FYRRPGS1`, the file's length as a
+//! little-endian u64, the 32 bytes of the root, 16 zero bytes). Every offset
+//! follows from the length. The key names the root, so a sidecar never stands
+//! for other bytes at the same path.
 
 use sha2::{Digest, Sha256};
 
@@ -27,6 +34,85 @@ pub const CHUNK_ENTRIES: usize = PAGE_BYTES / ENTRY_BYTES;
 
 /// One entry: the first 16 bytes of a SHA-256.
 pub type Entry = [u8; ENTRY_BYTES];
+/// Files above this size have a sidecar.
+pub const SIDECAR_MIN_BYTES: u64 = 1 << 20;
+/// Bytes of a sidecar's trailer.
+pub const TRAILER_BYTES: usize = 64;
+const TRAILER_MAGIC: &[u8; 8] = b"FYRRPGS1";
+
+/// The entries of each level of the tree of a file of `len` bytes, level 0
+/// first and the top last; none for an empty file.
+pub fn levels(len: u64) -> Vec<u64> {
+    let mut entries = len.div_ceil(PAGE_BYTES as u64);
+    let mut levels = Vec::new();
+    if entries > 0 {
+        levels.push(entries);
+    }
+    while entries > CHUNK_ENTRIES as u64 {
+        entries = entries.div_ceil(CHUNK_ENTRIES as u64);
+        levels.push(entries);
+    }
+    levels
+}
+
+/// Bytes of the sidecar of a file of `len` bytes.
+pub fn sidecar_len(len: u64) -> u64 {
+    levels(len).iter().sum::<u64>() * ENTRY_BYTES as u64 + TRAILER_BYTES as u64
+}
+
+/// The hex of a digest as this module writes it: 64 lowercase hex digits.
+fn root_hex(digest: &str) -> Option<&str> {
+    let hex = digest.strip_prefix("sha256:")?;
+    (hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(hex)
+}
+
+/// The key of the sidecar of the file at `path` (relative to the dataset)
+/// with `digest`, relative to the namespace's root: `pages/<path>.<root hex>`.
+pub fn sidecar_key(path: &str, digest: &str) -> Option<String> {
+    Some(format!("pages/{path}.{}", root_hex(digest)?))
+}
+
+/// The file path and the digest that `key`, relative to the namespace's root,
+/// is the sidecar of: exactly `pages/<path>.<64 lowercase hex>`, nothing else.
+pub fn sidecar_of(key: &str) -> Option<(&str, String)> {
+    let (path, hex) = key.strip_prefix("pages/")?.rsplit_once('.')?;
+    let digest = format!("sha256:{hex}");
+    (!path.is_empty() && root_hex(&digest).is_some()).then_some((path, digest))
+}
+
+/// The trailer of the sidecar of a file of `len` bytes with `digest`.
+pub fn trailer(len: u64, digest: &str) -> Option<[u8; TRAILER_BYTES]> {
+    let mut trailer = [0; TRAILER_BYTES];
+    trailer[..8].copy_from_slice(TRAILER_MAGIC);
+    trailer[8..16].copy_from_slice(&len.to_le_bytes());
+    hex::decode_to_slice(root_hex(digest)?, &mut trailer[16..48]).ok()?;
+    Some(trailer)
+}
+
+/// Whether `sidecar` is the sidecar of a file of `len` (> [`SIDECAR_MIN_BYTES`])
+/// bytes with `digest`: its trailer names both, level 0 gives that root, and
+/// every level above is the one level 0 gives.
+pub fn sidecar_holds(sidecar: &[u8], len: u64, digest: &str) -> bool {
+    let Some(expected) = trailer(len, digest) else {
+        return false;
+    };
+    if len <= SIDECAR_MIN_BYTES || sidecar.len() as u64 != sidecar_len(len) {
+        return false;
+    }
+    let (tree, trailer) = sidecar.split_at(sidecar.len() - TRAILER_BYTES);
+    // Below the sidecar's length, which is a `usize`.
+    let level0 = usize::try_from(levels(len)[0]).unwrap_or(usize::MAX) * ENTRY_BYTES;
+    let (level0, upper) = tree.split_at(level0);
+    // Level 0 read as a file has level 1 as its level 0, and the same top.
+    let mut table = Table::keeping();
+    table.update(level0);
+    let (root, levels) = table.finish_levels();
+    trailer == expected && root == digest && levels.concat() == upper
+}
 
 fn entry(hash: Sha256) -> Entry {
     let mut entry = [0; ENTRY_BYTES];
@@ -56,6 +142,8 @@ pub struct Table {
     /// build many levels from few bytes.
     page_bytes: usize,
     chunk_entries: usize,
+    /// Every entry of each level, when the table keeps them for a sidecar.
+    kept: Option<Vec<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for Table {
@@ -86,7 +174,31 @@ impl Table {
             levels: Vec::new(),
             page_bytes,
             chunk_entries,
+            kept: None,
         }
+    }
+
+    /// A table that keeps every level, for [`Table::finish_sidecar`].
+    pub fn keeping() -> Self {
+        Self {
+            kept: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Drops what it kept and keeps nothing more: the root alone remains.
+    pub fn stop_keeping(&mut self) {
+        self.kept = None;
+    }
+
+    /// Whether it keeps every level.
+    pub fn is_keeping(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// Bytes of the levels kept so far.
+    pub fn kept_bytes(&self) -> usize {
+        self.kept.iter().flatten().map(Vec::len).sum()
     }
 
     /// The bytes fed so far.
@@ -124,6 +236,12 @@ impl Table {
             self.levels[level].in_chunk = 0;
             self.push(level + 1, full);
         }
+        if let Some(kept) = &mut self.kept {
+            if kept.len() == level {
+                kept.push(Vec::new());
+            }
+            kept[level].extend_from_slice(&value);
+        }
         let current = &mut self.levels[level];
         current.chunk.update(value);
         current.in_chunk += 1;
@@ -132,6 +250,33 @@ impl Table {
 
     /// The digest of every byte fed: `sha256:<hex>`.
     pub fn finish(mut self) -> String {
+        self.root()
+    }
+
+    /// The digest, and every level kept, level 0 first: none unless
+    /// [`Table::keeping`].
+    pub fn finish_levels(mut self) -> (String, Vec<Vec<u8>>) {
+        let root = self.root();
+        (root, self.kept.unwrap_or_default())
+    }
+
+    /// The digest, and the sidecar of the file in pieces, the trailer last:
+    /// none unless the table kept every level of a file of more than
+    /// [`SIDECAR_MIN_BYTES`].
+    pub fn finish_sidecar(self) -> (String, Option<Vec<Vec<u8>>>) {
+        let (len, keeping) = (self.len, self.kept.is_some());
+        let (root, mut levels) = self.finish_levels();
+        let sidecar = (keeping && len > SIDECAR_MIN_BYTES)
+            .then(|| trailer(len, &root))
+            .flatten()
+            .map(|trailer| {
+                levels.push(trailer.to_vec());
+                levels
+            });
+        (root, sidecar)
+    }
+
+    fn root(&mut self) -> String {
         if self.in_page > 0 {
             let page = entry(std::mem::take(&mut self.page));
             self.push(0, page);

@@ -147,7 +147,8 @@ pub(super) async fn restore_missing_held(
     // it may have added longer ones. Unknown, the reader sizes for any length.
     let mut follows = chosen.clone();
     follows.longest_lists.clear();
-    commit::publish(
+    let incarnation = after.incarnation.clone();
+    let (_, manifest) = commit::publish(
         config,
         lease,
         &dataset,
@@ -159,6 +160,7 @@ pub(super) async fn restore_missing_held(
         },
     )
     .await?;
+    crate::sidecars::scan_published(config, &incarnation, manifest);
     Ok(serde_json::json!({
         "restored": true,
         "lance_version": missing.lance_version,
@@ -182,9 +184,8 @@ pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<
 /// publication of the version, lists under the index.
 ///
 /// Lance names none when it could not list them at commit. Which files such an
-/// index needs is then not known, so a restore (`manifest`) refuses it: one that
-/// lost a file would pass every check. Without a publication (`version_whole`),
-/// any file of it stands for it.
+/// index needs is then not known, so the version is not taken as whole: one
+/// that lost a file would pass every check.
 async fn files_present(
     config: &Config,
     dataset: &Dataset,
@@ -200,21 +201,25 @@ async fn files_present(
         .try_collect()
         .await?;
     let kept: Vec<_> = indexes.iter().filter(|index| kept(&index.name)).collect();
-    if manifest.is_some() && kept.iter().any(|index| index.files.is_none()) {
+    // Debug builds only: a test takes the file lists as unknown, as a listing
+    // that failed at commit leaves them, to drive this refusal through a command.
+    let unknown =
+        cfg!(debug_assertions) && std::env::var_os("FYRR_TEST_INDEX_FILES_UNKNOWN").is_some();
+    let Some(named) = kept
+        .iter()
+        .map(|index| index.files.as_ref().filter(|_| !unknown))
+        .collect::<Option<Vec<_>>>()
+    else {
         return Ok(false);
-    }
+    };
     Ok(fyrr_reader::storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
-        && kept.iter().all(|index| {
+        && kept.iter().zip(named).all(|(index, named)| {
             let prefix = format!("_indices/{}/", index.uuid);
-            let named = match &index.files {
-                Some(named) => named
-                    .iter()
-                    .all(|file| files.contains(&format!("{prefix}{}", file.path))),
-                None => files.iter().any(|file| file.starts_with(&prefix)),
-            };
             named
+                .iter()
+                .all(|file| files.contains(&format!("{prefix}{}", file.path)))
                 && manifest
                     .iter()
                     .flat_map(|manifest| &manifest.files)
@@ -365,7 +370,8 @@ pub(super) async fn restore_held(
     .await?;
     // An index that the settings have switched off since does not come back.
     commit::drop_attribute_indexes(config, lease, &mut dataset, &mut work).await?;
-    let version = commit::publish(
+    let incarnation = head.incarnation.clone();
+    let (_, manifest) = commit::publish(
         config,
         lease,
         &dataset,
@@ -380,9 +386,10 @@ pub(super) async fn restore_held(
             ..commit::PublishOptions::default()
         },
     )
-    .await?
-    .1
-    .lance_version;
+    .await?;
+    let version = manifest.lance_version;
+    // Its files come from `target`, so no job was queued for their sidecars.
+    crate::sidecars::scan_published(config, &incarnation, manifest);
     Ok(serde_json::json!({
         "restored": true,
         "lance_version": version,
@@ -395,11 +402,11 @@ mod tests {
     use super::*;
     use fyrr_core::envelope::FileRef;
 
-    /// A restore whose target keeps an index Lance names no files of is refused
-    /// before it writes anything, even with every file its publication lists in
-    /// storage: which files the index needs is not known, so one that lost a
-    /// file could not be told apart. Switched off, the index is not needed; with
-    /// no publication (`version_whole`), any file of it stands for it.
+    /// A version that keeps an index Lance names no files of is not whole, even
+    /// with every file its publication lists in storage, or with no publication
+    /// (`--missing-head`'s `version_whole`) and files of the index in storage:
+    /// which files the index needs is not known, so one that lost a file could
+    /// not be told apart. Switched off, the index is not needed.
     #[tokio::test]
     async fn a_kept_index_lance_names_no_files_of_refuses_a_restore() {
         let (config, root) = crate::lease::tests::local_config("unnamed-present");
@@ -428,7 +435,8 @@ mod tests {
         };
         assert!(!present(true, Some(&target)).await.unwrap());
         assert!(present(false, Some(&target)).await.unwrap());
-        assert!(present(true, None).await.unwrap());
+        assert!(!present(true, None).await.unwrap());
+        assert!(present(false, None).await.unwrap());
         let latest = lance::Dataset::open(&uri).await.unwrap();
         assert_eq!(latest.versions().await.unwrap().len(), versions);
         std::fs::remove_dir_all(root).unwrap();

@@ -592,9 +592,11 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         assert_eq!(long.envelope_listings, short.envelope_listings, "{all:?}");
     }
     assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
-    // Measured: 25, 26, 33 and 34 manifests; 300, 94, 354 and 143 version reads.
+    // Measured: 26, 27, 34 and 35 manifests; 300, 94, 354 and 143 version reads.
+    // One manifest read of each is the sidecar scan's (#105): a new process
+    // reads the served manifest once to find files without a sidecar.
     assert!(
-        short_first.manifests <= 25 && long_settled.manifests <= 34,
+        short_first.manifests <= 26 && long_settled.manifests <= 35,
         "{all:?}"
     );
     assert!(

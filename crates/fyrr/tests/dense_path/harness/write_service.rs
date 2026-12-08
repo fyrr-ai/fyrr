@@ -258,11 +258,14 @@ pub(super) fn storage(config: &Path) -> PathBuf {
 pub(super) const NO_READ_BACK: (&str, &str) = ("FYRR_TEST_NO_READ_BACK", "1");
 
 /// Every file the served publication lists has the size and digest of its bytes
-/// in storage ([`fyrr_core::pages`]), on local storage.
-pub(super) async fn digests_hold(config: &Path) {
+/// in storage ([`fyrr_core::pages`]), on local storage, and each one above the
+/// threshold a sidecar that holds, once the writers that published it ended.
+/// Returns how many sidecars it checked.
+pub(super) async fn digests_hold(config: &Path) -> usize {
     let (_, manifest) = super::hosts::publication(config).await;
     let dataset = storage(config).join("dataset.lance");
     assert!(!manifest.files.is_empty());
+    let mut sidecars = 0;
     for file in &manifest.files {
         let bytes = std::fs::read(dataset.join(&file.path)).unwrap();
         assert_eq!(
@@ -271,7 +274,20 @@ pub(super) async fn digests_hold(config: &Path) {
             "{}",
             file.path
         );
+        let Some(key) = fyrr_core::pages::sidecar_key(&file.path, &file.digest) else {
+            continue;
+        };
+        if file.size_bytes > fyrr_core::pages::SIDECAR_MIN_BYTES {
+            let sidecar = std::fs::read(storage(config).join(&key))
+                .unwrap_or_else(|error| panic!("{key}: {error}"));
+            assert!(
+                fyrr_core::pages::sidecar_holds(&sidecar, file.size_bytes, &file.digest),
+                "{key}"
+            );
+            sidecars += 1;
+        }
     }
+    sidecars
 }
 
 /// The objects of the configured namespace under `prefix`, on local storage.

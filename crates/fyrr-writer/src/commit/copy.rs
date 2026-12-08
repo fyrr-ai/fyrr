@@ -9,8 +9,9 @@ mod inputs;
 
 /// What a copy writes before its head exists. Whatever else lies under the
 /// destination's prefix, a deletion's fence included, is not its debris.
-const DEBRIS: [&str; 8] = [
+const DEBRIS: [&str; 9] = [
     "dataset.lance/",
+    "pages/",
     "identity/",
     "policy/",
     "publications/",
@@ -291,6 +292,13 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             ..PublishOptions::default()
         },
         Some(&manifest),
+    )
+    .await?;
+
+    crate::sidecars::copy_into(
+        (source_store.as_ref(), &source_root),
+        (store.as_ref(), &root),
+        &copied,
     )
     .await?;
 

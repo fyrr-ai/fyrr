@@ -115,11 +115,12 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
         .filter(|index| index.name == "vector_idx")
         .map(|index| format!("/_indices/{}/", index.uuid))
         .collect();
-    // The keys the object-store diagnostics log gives the files of the vector index.
+    // The keys the object-store diagnostics log gives the files of the vector index,
+    // in the dataset: a sidecar under `pages/` names the index too (#105).
     let index_keys: Vec<String> = {
         use futures::TryStreamExt;
         store
-            .list(Some(&namespace))
+            .list(Some(&namespace.clone().join("dataset.lance")))
             .try_collect::<Vec<_>>()
             .await
             .unwrap()

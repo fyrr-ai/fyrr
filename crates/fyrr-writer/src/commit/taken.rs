@@ -280,6 +280,25 @@ pub(crate) async fn authorization_pending(config: &Config, head: &ServingHead) -
         .any(|envelope| envelope.kind.is_authorization()))
 }
 
+/// The files the manifest `head` serves lists, as a sidecar scan needs them:
+/// through the cache of [`served`], so that of the scan and its caller only the
+/// first reads the manifest. Of any chunk profile.
+pub(crate) async fn served_files(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<Option<Arc<ContentManifest>>> {
+    let Some(pointer) = &head.content else {
+        return Ok(None);
+    };
+    if let Some(manifest) = served(config, head, pointer).await?.0 {
+        return Ok(Some(manifest));
+    }
+    let (store, root) = namespace_store(config)?;
+    let manifest =
+        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
+    Ok(Some(Arc::new(manifest)))
+}
+
 /// The manifest `head` serves, as [`previous_manifest`] reads it: what [`served`] holds
 /// of it, or read once and held. One too large to be held is read each time.
 pub(crate) async fn served_manifest(

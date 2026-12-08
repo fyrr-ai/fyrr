@@ -149,6 +149,8 @@ writer_errors! {
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),
     FileInventoryUnavailable => ("file_inventory_unavailable", false),
+    FileDigestMismatch => ("file_digest_mismatch", false),
+    SidecarTooLarge => ("sidecar_too_large", false),
     ForeignLineage => ("foreign_lineage", false),
     IncompatibleIndex => ("incompatible_index", false),
     IndexBuildFailed => ("index_build_failed", false),

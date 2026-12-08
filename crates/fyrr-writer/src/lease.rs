@@ -256,10 +256,25 @@ pub(crate) struct Held {
     keepalive: Renewal,
 }
 impl Held {
+    /// The lease of a caller that publishes content: it also lets the
+    /// namespace's sidecars be scanned ([`crate::sidecars::after_acquire`]).
     pub(crate) async fn acquire(config: &Config) -> Result<Self> {
+        let held = Self::acquire_unscanned(config).await?;
+        if let Ok(head) = held.lease.head().await {
+            crate::sidecars::after_acquire(config, &head);
+        }
+        Ok(held)
+    }
+
+    /// The lease of a caller that publishes no content.
+    pub(crate) async fn acquire_unscanned(config: &Config) -> Result<Self> {
         let lease = LeaseGuard::acquire(config).await?;
         let keepalive = lease.keepalive();
         Ok(Self { lease, keepalive })
+    }
+
+    pub(crate) fn lease(&self) -> &LeaseGuard {
+        &self.lease
     }
 
     pub(crate) async fn release(self) -> Result<()> {
@@ -294,6 +309,8 @@ pub struct LeaseGuard {
 }
 
 impl LeaseGuard {
+    /// `body` under the lease, for a caller that publishes content: see
+    /// [`Held::acquire`].
     pub async fn with<T, E, F, Fut>(config: &Config, body: F) -> Result<T, E>
     where
         E: From<WriterError>,
@@ -301,6 +318,19 @@ impl LeaseGuard {
         Fut: std::future::Future<Output = Result<T, E>>,
     {
         let held = Held::acquire(config).await.map_err(E::from)?;
+        held.with(body).await
+    }
+
+    /// `body` under the lease, for a caller that publishes no content: rights,
+    /// secrets, sources, the switches of a namespace, its deletion. It scans
+    /// no sidecar.
+    pub(crate) async fn with_unscanned<T, E, F, Fut>(config: &Config, body: F) -> Result<T, E>
+    where
+        E: From<WriterError>,
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let held = Held::acquire_unscanned(config).await.map_err(E::from)?;
         held.with(body).await
     }
 

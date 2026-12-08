@@ -511,7 +511,7 @@ impl std::fmt::Debug for Mutation {
     }
 }
 pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, Value)> {
-    crate::lease::LeaseGuard::with(config, |lease| async move {
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let head = lease.head().await?;
             let revision = head

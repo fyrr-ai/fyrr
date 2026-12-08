@@ -692,10 +692,153 @@ pub(super) async fn cleanup_versions(
     }
     durability.finish().await?;
     // Complete: nothing the plan found remains, protected files aside.
+    let complete = listed_all && removed == candidates.len();
+    let orphans = orphan_sidecars(config, lease, log_read, head, kept).await?;
     Ok((
-        removed,
+        removed + orphans,
         protected_count,
         unverified_protected,
-        listed_all && removed == candidates.len(),
+        complete,
     ))
+}
+
+/// Removes the sidecars ([`crate::sidecars`]) that no retained publication
+/// needs: a `pages/<path>.<root>` older than `VERSION_GRACE` whose root none
+/// of `kept` records for `<path>`. Such is one a job wrote for a file never
+/// published, for the bytes a path held in an earlier lineage, or of a
+/// deleted namespace, and one whose file version cleanup removed. A sidecar of
+/// a publication in flight is younger than the grace. Nothing is removed when
+/// a retained manifest cannot be read.
+pub(super) async fn orphan_sidecars(
+    config: &Config,
+    lease: &LeaseGuard,
+    log_read: &mut commit::Read,
+    head: &ServingHead,
+    kept: &[Arc<Kept>],
+) -> Result<usize> {
+    let (store, root) = namespace_store(config)?;
+    let listed: Vec<_> = store
+        .list(Some(&root.clone().join("pages")))
+        .try_collect()
+        .await?;
+    let mut orphans: Vec<_> = listed
+        .into_iter()
+        .filter_map(|object| {
+            let key = fyrr_reader::storage::relative_path(&object.location, &root);
+            let (path, digest) = fyrr_core::pages::sidecar_of(&key)?;
+            let old = age(object.last_modified).is_some_and(|age| age >= VERSION_GRACE);
+            old.then(|| (object.location, (path.to_owned(), digest)))
+        })
+        .collect();
+    if orphans.is_empty() {
+        return Ok(0);
+    }
+    let mut needed = BTreeSet::new();
+    for manifest in kept {
+        let path = format!("publications/{}.json", manifest.publication_id);
+        match fyrr_reader::storage::read_manifest(store.as_ref(), &root, &path).await {
+            Ok(manifest) => needed.extend(manifest.files.into_iter().map(|f| (f.path, f.digest))),
+            Err(_) => return Ok(0),
+        }
+    }
+    orphans.retain(|(_, file)| !needed.contains(file));
+    let mut deleted = 0;
+    let objects = futures::stream::iter(orphans.into_iter().map(|(location, _)| Ok(location)));
+    let start = std::time::Instant::now();
+    delete_each(
+        config,
+        lease,
+        log_read,
+        head,
+        store.as_ref(),
+        start,
+        objects,
+        &mut deleted,
+    )
+    .await?;
+    Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The orphan step removes a sidecar older than the grace whose root no
+    /// retained publication records at its path: a late one of other bytes,
+    /// and one whose file no publication lists. It keeps the retained root and
+    /// a young sidecar, and removes nothing when a retained manifest cannot
+    /// be read.
+    #[tokio::test]
+    async fn a_late_sidecar_put_never_deletes_a_retained_one() {
+        let (config, root) = crate::lease::tests::created("orphan-sidecars").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        let digest = |seed: &[u8]| fyrr_core::pages::digest(seed);
+        manifest.files = vec![fyrr_core::envelope::FileRef {
+            path: "data/a.lance".into(),
+            size_bytes: 2 << 20,
+            digest: digest(b"a"),
+        }];
+        let path = format!("{ns}/publications/{}.json", manifest.publication_id);
+        let bytes = fyrr_core::write_contract(&manifest);
+        store.put(&Path::from(path), bytes.into()).await.unwrap();
+        // Stored as a writer stores it, then made `hours` old.
+        let sidecar = async |path: &str, seed: &[u8], hours: u64| {
+            let key = fyrr_core::pages::sidecar_key(path, &digest(seed)).unwrap();
+            let location = Path::from(format!("{ns}/{key}"));
+            store.put(&location, "x".into()).await.unwrap();
+            let at = fyrr_core::clock::now() - chrono::Duration::hours(hours.try_into().unwrap());
+            let file = root
+                .join("namespaces")
+                .join(&config.namespace.name)
+                .join(&key);
+            std::fs::File::open(file)
+                .unwrap()
+                .set_modified(at.into())
+                .unwrap();
+            key
+        };
+        let retained = sidecar("data/a.lance", b"a", 2).await;
+        let other_bytes = sidecar("data/a.lance", b"b", 2).await;
+        let young = sidecar("data/b.lance", b"c", 0).await;
+        let no_file = sidecar("data/c.lance", b"d", 2).await;
+        let listed = async || {
+            let mut keys: Vec<_> = store
+                .list(Some(&ns.clone().join("pages")))
+                .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &ns))
+                .try_collect()
+                .await
+                .unwrap();
+            keys.sort();
+            keys
+        };
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut log_read = commit::Read::default();
+        let mut unreadable = manifest.clone();
+        unreadable.publication_id = format!("pub-{}", "0".repeat(32));
+        let kept = |manifests: &[&ContentManifest]| -> Vec<Arc<Kept>> {
+            manifests
+                .iter()
+                .map(|manifest| Arc::new(Kept::from((*manifest).clone())))
+                .collect()
+        };
+        let before = listed().await;
+        let both = kept(&[&manifest, &unreadable]);
+        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &both);
+        assert_eq!(gone.await.unwrap(), 0);
+        assert_eq!(listed().await, before);
+        let one = kept(&[&manifest]);
+        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &one);
+        assert_eq!(gone.await.unwrap(), 2);
+        let mut left = vec![retained, young];
+        left.sort();
+        assert_eq!(listed().await, left);
+        assert!(!listed().await.contains(&other_bytes) && !listed().await.contains(&no_file));
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

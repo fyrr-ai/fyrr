@@ -1,0 +1,756 @@
+use super::*;
+
+/// Where a test holds the job of a file: before its namespace check, or
+/// between that check and its PUT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stage {
+    Check,
+    Put,
+    /// A scan of the namespace whose space is the path, before it lists.
+    List,
+}
+
+/// `SIDECAR_RETRY` while a test sets it.
+pub(crate) static RETRY: Mutex<Option<Duration>> = Mutex::new(None);
+
+struct Gate {
+    path: String,
+    stage: Stage,
+    reached: Arc<Notify>,
+    open: Arc<Semaphore>,
+}
+
+static GATES: Mutex<Vec<Gate>> = Mutex::new(Vec::new());
+
+/// A job of `path` held at `stage` until [`Hold::open`].
+pub(crate) struct Hold {
+    reached: Arc<Notify>,
+    open: Arc<Semaphore>,
+}
+
+impl Hold {
+    pub(crate) fn at(path: &str, stage: Stage) -> Self {
+        let (reached, open) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(0)));
+        GATES.lock().unwrap().push(Gate {
+            path: path.to_owned(),
+            stage,
+            reached: reached.clone(),
+            open: open.clone(),
+        });
+        Self { reached, open }
+    }
+    pub(crate) async fn reached(&self) {
+        self.reached.notified().await;
+    }
+    pub(crate) fn open(&self) {
+        self.open.add_permits(1 << 20);
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.open();
+        let mut gates = GATES.lock().unwrap();
+        gates.retain(|gate| !Arc::ptr_eq(&gate.open, &self.open));
+    }
+}
+
+async fn gate(path: &str, stage: Stage) {
+    let found = GATES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|gate| gate.path == path && gate.stage == stage)
+        .map(|gate| (gate.reached.clone(), gate.open.clone()));
+    if let Some((reached, open)) = found {
+        reached.notify_one();
+        if let Ok(permit) = open.acquire().await {
+            permit.forget();
+        }
+    }
+}
+
+pub(crate) async fn before_put(path: &str) {
+    gate(path, Stage::Check).await;
+}
+
+pub(crate) async fn after_check(path: &str) {
+    gate(path, Stage::Put).await;
+}
+
+pub(crate) async fn before_list(space: &str) {
+    gate(space, Stage::List).await;
+}
+
+use fyrr_core::envelope::FileRef;
+use fyrr_core::publication::{ContentPointer, Lease};
+use fyrr_reader::storage::namespace_store;
+
+/// Tests that write sidecars run one at a time: they share the queues, W
+/// and the gates of this process.
+pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Above the threshold by a partial page.
+const BIG: usize = (2 << 20) + 5;
+
+fn bytes(seed: u8, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+}
+
+/// `files` of `config`'s namespace, without sidecars, and a served
+/// publication that lists them with the digests of `recorded` (of their bytes
+/// when `None`), as a commit leaves them.
+/// A file to store: its path, its bytes, and the bytes a publication records.
+type Stored<'a> = (&'a str, Vec<u8>, Option<&'a [u8]>);
+
+async fn served(config: &Config, files: &[Stored<'_>]) -> ContentManifest {
+    let (store, root) = namespace_store(config).unwrap();
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files.clear();
+    for (path, stored, recorded) in files {
+        let location = Path::from(format!("{root}/dataset.lance/{path}"));
+        store.put(&location, stored.clone().into()).await.unwrap();
+        let recorded = recorded.unwrap_or(stored);
+        manifest.files.push(FileRef {
+            path: (*path).to_owned(),
+            size_bytes: recorded.len() as u64,
+            digest: fyrr_core::pages::digest(recorded),
+        });
+    }
+    let path = format!("publications/{}.json", manifest.publication_id);
+    let location = Path::from(format!("{root}/{path}"));
+    let bytes = fyrr_core::write_contract(&manifest);
+    store.put(&location, bytes.into()).await.unwrap();
+    let mut head = fyrr_reader::storage::head_in(store.as_ref(), &root)
+        .await
+        .unwrap()
+        .unwrap();
+    head.content = Some(ContentPointer {
+        publication_id: manifest.publication_id.clone(),
+        sequence: manifest.sequence,
+        lance_version: manifest.lance_version,
+        manifest: path,
+        committed_at: manifest.committed_at,
+    });
+    put_head(config, &head).await;
+    manifest
+}
+
+async fn put_head(config: &Config, head: &ServingHead) {
+    let (store, root) = namespace_store(config).unwrap();
+    let bytes = fyrr_core::write_contract(head);
+    store
+        .put(&root.clone().join("head.json"), bytes.into())
+        .await
+        .unwrap();
+}
+
+async fn head(config: &Config) -> ServingHead {
+    fyrr_reader::storage::optional_head(config)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn target(config: &Config) -> Target {
+    Target::of(config, &head(config).await.incarnation).unwrap()
+}
+
+/// The sidecar of `file` in storage, if any.
+async fn stored(config: &Config, file: &FileRef) -> Option<Vec<u8>> {
+    let (store, root) = namespace_store(config).unwrap();
+    let key = sidecar_key(&file.path, &file.digest).unwrap();
+    match store.get(&Path::from(format!("{root}/{key}"))).await {
+        Ok(object) => Some(object.bytes().await.unwrap().to_vec()),
+        Err(object_store::Error::NotFound { .. }) => None,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+async fn holds(config: &Config, file: &FileRef) -> bool {
+    stored(config, file).await.is_some_and(|sidecar| {
+        fyrr_core::pages::sidecar_holds(&sidecar, file.size_bytes, &file.digest)
+    })
+}
+
+/// Every key under the namespace's prefix, relative to it.
+async fn keys(config: &Config) -> Vec<String> {
+    let (store, root) = namespace_store(config).unwrap();
+    let mut keys: Vec<_> = store
+        .list(Some(&root))
+        .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &root))
+        .try_collect()
+        .await
+        .unwrap();
+    keys.sort();
+    keys
+}
+
+/// Puts a deletion fence of `holder` and `epoch` on `config`'s namespace.
+async fn fence(config: &Config, holder: &str, epoch: u64) {
+    let (store, root) = namespace_store(config).unwrap();
+    let fence = serde_json::json!({
+        "version": 1,
+        "namespace": config.namespace.name,
+        "incarnation": head(config).await.incarnation,
+        "holder": holder,
+        "epoch": epoch,
+    });
+    store
+        .put(
+            &root.clone().join(".namespace-delete.json"),
+            fence.to_string().into(),
+        )
+        .await
+        .unwrap();
+}
+
+fn holder(seed: u8) -> String {
+    format!("holder-{}", hex::encode([seed; 16]))
+}
+
+/// A file above the threshold gets a sidecar that holds: read from the file,
+/// or as the recorder kept it, without reading the file. One at most the
+/// threshold gets none, and a scan of a publication whose sidecars are all
+/// there queues nothing and writes nothing.
+#[tokio::test]
+async fn a_file_above_the_threshold_gets_a_sidecar_that_holds() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-written").await;
+    let kept = bytes(3, BIG + 4096);
+    let manifest = served(
+        &config,
+        &[
+            ("data/read.lance", bytes(1, BIG), None),
+            ("data/small.lance", bytes(2, 1 << 20), None),
+            ("data/kept.lance", kept.clone(), None),
+        ],
+    )
+    .await;
+    let target = target(&config).await;
+    let [read, small, recorded] = &manifest.files[..] else {
+        unreachable!()
+    };
+    for file in [read, small] {
+        enqueue(
+            &target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Fresh,
+        );
+    }
+    let mut table = Table::keeping();
+    table.update(&kept);
+    let parts = table.finish_sidecar().1.unwrap();
+    let budget = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+    // The file is gone: a kept sidecar does not read it.
+    let (store, ns) = namespace_store(&config).unwrap();
+    store
+        .delete(&Path::from(format!("{ns}/dataset.lance/{}", recorded.path)))
+        .await
+        .unwrap();
+    let how = How::Kept(Sidecar { parts, budget });
+    enqueue(
+        &target,
+        &recorded.path,
+        recorded.size_bytes,
+        &recorded.digest,
+        how,
+    );
+    let tally = finished(&target).await;
+    assert_eq!(tally.written, 2, "{tally:?}");
+    assert!(holds(&config, read).await);
+    assert!(holds(&config, recorded).await);
+    assert_eq!(stored(&config, small).await, None);
+    // Every sidecar there: nothing queued, nothing written.
+    assert_eq!(scan_of(&target, &manifest).await.unwrap(), 0);
+    assert_eq!(finished(&target).await, Tally::default());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A file whose bytes are not what the publication records writes no
+/// sidecar, and nor does one whose sidecar needs more than W.
+#[tokio::test]
+async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-refused").await;
+    let other = bytes(5, BIG);
+    let manifest = served(&config, &[("data/a.lance", bytes(4, BIG), Some(&other))]).await;
+    let target = target(&config).await;
+    let file = &manifest.files[0];
+    enqueue(
+        &target,
+        &file.path,
+        file.size_bytes,
+        &file.digest,
+        How::Repair,
+    );
+    // 17 GiB: its sidecar needs 68 MiB, more than W.
+    let huge = 17 << 30;
+    enqueue(&target, "data/huge.lance", huge, &file.digest, How::Fresh);
+    let tally = finished(&target).await;
+    assert_eq!(
+        (tally.mismatched, tally.too_large, tally.written),
+        (1, 1, 0)
+    );
+    // `writer repair-sidecars` fails on them: no retry gives them a sidecar.
+    assert_eq!(tally.failure(), Some(WriterError::FileDigestMismatch));
+    let too_large = Tally {
+        too_large: 1,
+        ..tally
+    };
+    let too_large = Tally {
+        mismatched: 0,
+        ..too_large
+    };
+    assert_eq!(too_large.failure(), Some(WriterError::SidecarTooLarge));
+    assert!(
+        !keys(&config)
+            .await
+            .iter()
+            .any(|key| key.starts_with("pages/"))
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A job drops only when the head is gone, is another incarnation, or a
+/// deletion's fence matches the lease the head carries (`sources_allowed`'s
+/// predicate); a fence a failed deletion left, under another lease, does not
+/// stop it.
+#[tokio::test]
+async fn a_job_drops_only_when_its_namespace_is_gone_or_a_delete_holds_its_lease() {
+    let (config, root) = crate::lease::tests::created("sidecar-gone").await;
+    let target = target(&config).await;
+    assert!(!gone(&target).await.unwrap());
+    let other = Target::of(&config, &"0".repeat(32)).unwrap();
+    assert!(gone(&other).await.unwrap());
+    let mut head = head(&config).await;
+    head.lease = Some(Lease {
+        holder: holder(1),
+        epoch: 7,
+        expires_at: chrono::DateTime::UNIX_EPOCH,
+    });
+    put_head(&config, &head).await;
+    fence(&config, &holder(2), 7).await;
+    assert!(!gone(&target).await.unwrap(), "a fence of another lease");
+    fence(&config, &holder(1), 6).await;
+    assert!(!gone(&target).await.unwrap(), "a fence of an older epoch");
+    fence(&config, &holder(1), 7).await;
+    assert!(gone(&target).await.unwrap(), "the deleter's lease");
+    let (store, ns) = namespace_store(&config).unwrap();
+    store.delete(&ns.clone().join("head.json")).await.unwrap();
+    assert!(gone(&target).await.unwrap(), "no head");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A deletion that fails leaves its fence, which drops the jobs queued
+/// meanwhile, until the next lease is taken. Then `repair-sidecars` writes
+/// them; and in the same process, a lease that scans nothing writes none, and
+/// the next scanning one writes them: a dropped job is not left queued.
+#[tokio::test]
+async fn a_failed_delete_does_not_stop_sidecars() {
+    let _serial = SERIAL.lock().await;
+    let export = std::env::temp_dir().join(format!("fyrr-no-export-{}", std::process::id()));
+    std::fs::create_dir_all(&export).unwrap();
+    for name in ["sidecar-failed-a", "sidecar-failed-b"] {
+        let (config, root) = crate::lease::tests::created(name).await;
+        let manifest = served(&config, &[("data/a.lance", bytes(6, BIG), None)]).await;
+        let file = &manifest.files[0];
+        let refused = crate::commit::delete(&config, Some(&export), None).await;
+        assert_eq!(refused, Err(WriterError::ExportInvalid));
+        assert!(
+            keys(&config)
+                .await
+                .contains(&".namespace-delete.json".to_owned())
+        );
+        let target = target(&config).await;
+        enqueue(
+            &target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Fresh,
+        );
+        assert_eq!(finished(&target).await.dropped, 1);
+        assert!(!holds(&config, file).await);
+        if name.ends_with('a') {
+            let repaired = repair(&config).await.unwrap();
+            assert_eq!(repaired["written"], 1);
+        } else {
+            crate::commit::set_read_only(&config, true).await.unwrap();
+            assert_eq!(finished(&target).await, Tally::default());
+            let held = crate::lease::Held::acquire(&config).await.unwrap();
+            held.release().await.unwrap();
+            assert_eq!(finished(&target).await.written, 1);
+        }
+        assert!(holds(&config, file).await);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    std::fs::remove_dir(export).unwrap();
+}
+
+/// `repair-sidecars` writes every missing sidecar and answers once a scan
+/// finds none missing; a file of other bytes than its publication records
+/// fails it with `file_digest_mismatch`.
+#[tokio::test]
+async fn repair_sidecars_writes_every_missing_sidecar() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-repair").await;
+    let files: Vec<_> = (0..3)
+        .map(|i| (format!("data/{i}.lance"), bytes(i, BIG)))
+        .collect();
+    let listed: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.clone(), None))
+        .collect();
+    let manifest = served(&config, &listed).await;
+    assert_eq!(repair(&config).await.unwrap()["written"], 3);
+    for file in &manifest.files {
+        assert!(holds(&config, file).await, "{}", file.path);
+    }
+    assert_eq!(repair(&config).await.unwrap()["written"], 0);
+    let other = bytes(9, BIG);
+    served(&config, &[("data/3.lance", bytes(8, BIG), Some(&other))]).await;
+    assert_eq!(repair(&config).await, Err(WriterError::FileDigestMismatch));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `repair-sidecars` waits without the lease. A deletion that fails while it
+/// waits drops its job, and it looks again under a new lease and answers; one
+/// that deletes the namespace ends it with `namespace_deleting`.
+#[tokio::test(start_paused = true)]
+async fn a_delete_while_repair_sidecars_waits() {
+    let _serial = SERIAL.lock().await;
+    let export = std::env::temp_dir().join(format!("fyrr-no-export-r-{}", std::process::id()));
+    std::fs::create_dir_all(&export).unwrap();
+    for (name, deleted) in [
+        ("sidecar-wait-failed", false),
+        ("sidecar-wait-deleted", true),
+    ] {
+        let (config, root) = crate::lease::tests::created(name).await;
+        let manifest = served(&config, &[("data/a.lance", bytes(7, BIG), None)]).await;
+        let file = &manifest.files[0];
+        let hold = Hold::at(&file.path, Stage::Check);
+        let repairing = tokio::spawn({
+            let config = config.clone();
+            async move { repair(&config).await }
+        });
+        hold.reached().await;
+        // The lease is free while it waits: the deletion takes it.
+        let delete = if deleted {
+            crate::commit::delete(&config, None, Some(name)).await
+        } else {
+            crate::commit::delete(&config, Some(&export), None).await
+        };
+        assert_eq!(delete.is_ok(), deleted, "{delete:?}");
+        hold.open();
+        let repaired = repairing.await.unwrap();
+        if deleted {
+            assert_eq!(repaired, Err(WriterError::NamespaceDeleting));
+            assert!(keys(&config).await.is_empty());
+        } else {
+            assert_eq!(repaired.unwrap()["written"], 1);
+            assert!(holds(&config, file).await);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+    std::fs::remove_dir(export).unwrap();
+}
+
+/// A sidecar that a job writes after its namespace was deleted, its check
+/// passed before the deletion, never blocks creating the namespace again, and
+/// the next deletion removes everything. A job held before its check drops.
+#[tokio::test(start_paused = true)]
+async fn a_sidecar_put_after_a_namespace_delete_does_not_block_recreation() {
+    let _serial = SERIAL.lock().await;
+    for (stage, lands) in [(Stage::Put, true), (Stage::Check, false)] {
+        let (config, root) = crate::lease::tests::created("sidecar-late").await;
+        let manifest = served(&config, &[("data/a.lance", bytes(10, BIG), None)]).await;
+        let file = &manifest.files[0];
+        let target = target(&config).await;
+        let hold = Hold::at(&file.path, stage);
+        enqueue(
+            &target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Fresh,
+        );
+        hold.reached().await;
+        let name = config.namespace.name.clone();
+        crate::commit::delete(&config, None, Some(&name))
+            .await
+            .unwrap();
+        hold.open();
+        let tally = finished(&target).await;
+        assert_eq!(
+            (tally.written, tally.dropped),
+            (usize::from(lands), usize::from(!lands))
+        );
+        let late = keys(&config).await;
+        assert_eq!(late.iter().any(|key| is_sidecar(key)), lands, "{late:?}");
+        crate::commit::create(&config).await.unwrap();
+        assert!(!keys(&config).await.iter().any(|key| is_sidecar(key)));
+        crate::commit::delete(&config, None, Some(&name))
+            .await
+            .unwrap();
+        assert!(keys(&config).await.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A creation removes the sidecars a deleted namespace left without a head,
+/// and lists again before it writes the head: a fence that appears meanwhile
+/// refuses it. Any other key under `pages/`, outside the sidecars' grammar,
+/// refuses it as before; and with a head in the listing it removes nothing.
+#[tokio::test]
+async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
+    let _serial = SERIAL.lock().await;
+    let digest = fyrr_core::pages::digest(b"x");
+    let sidecar = sidecar_key("data/a.lance", &digest).unwrap();
+    for (debris, fenced, created) in [
+        (sidecar.as_str(), false, true),
+        (sidecar.as_str(), true, false),
+        ("pages/data/a.lance", false, false),
+        ("pages/data/a.lance.ABC", false, false),
+    ] {
+        let (config, root) = crate::lease::tests::local_config("sidecar-debris");
+        let (store, ns) = namespace_store(&config).unwrap();
+        store
+            .put(&Path::from(format!("{ns}/{debris}")), "x".into())
+            .await
+            .unwrap();
+        if fenced {
+            let fence = ns.clone().join(".namespace-delete.json");
+            crate::commit::namespace_tests::AFTER_DEBRIS
+                .lock()
+                .unwrap()
+                .push((store.clone(), fence));
+        }
+        let mut config = config;
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        let result = crate::commit::create(&config).await;
+        assert_eq!(result.is_ok(), created, "{debris} {fenced}: {result:?}");
+        if !created {
+            assert_eq!(result, Err(WriterError::NamespaceDeleting));
+        } else {
+            assert!(!keys(&config).await.contains(&debris.to_owned()));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// W in permits, as the semaphore counts it.
+fn w_permits() -> u32 {
+    u32::try_from(written::budget_bytes()).unwrap()
+}
+
+/// A content-publishing caller's scan runs in the background: the lease is
+/// given back, and taken by another writer, while it has not even listed.
+/// Two leases a minute apart scan once, one after five minutes again; a peek
+/// at the head, as an idle writer makes, scans nothing.
+#[tokio::test(start_paused = true)]
+async fn the_sidecar_scan_lists_once_per_five_minutes_of_leased_turns() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-scans").await;
+    let manifest = served(&config, &[("data/a.lance", bytes(11, BIG), None)]).await;
+    let file = manifest.files[0].clone();
+    let target = target(&config).await;
+    let (store, ns) = namespace_store(&config).unwrap();
+    let sidecar = Path::from(format!(
+        "{ns}/{}",
+        sidecar_key(&file.path, &file.digest).unwrap()
+    ));
+    let hold = Hold::at(&target.space, Stage::List);
+    let held = crate::lease::Held::acquire(&config).await.unwrap();
+    hold.reached().await;
+    held.release().await.unwrap();
+    let other = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
+    other.release().await.unwrap();
+    hold.open();
+    assert_eq!(finished(&target).await.written, 1);
+    assert!(stored(&config, &file).await.is_some());
+    for (after, scans) in [(60, 0), (REPAIR_SCAN.as_secs(), 1)] {
+        store.delete(&sidecar).await.unwrap();
+        tokio::time::advance(Duration::from_secs(after)).await;
+        let held = crate::lease::Held::acquire(&config).await.unwrap();
+        held.release().await.unwrap();
+        crate::lease::LeaseGuard::peek(&config).await.unwrap();
+        let tally = finished(&target).await;
+        assert_eq!(tally.written, scans, "{after} s later: {tally:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A killed writer's sidecar job leaves nothing under the namespace: stopped
+/// before its PUT it wrote nothing, and its PUT is one `put` on local
+/// storage, which has no multipart upload and stages outside every
+/// namespace (`local_operation_boundaries_preserve_durability_and_release_killed_writers`
+/// kills a writer inside one).
+#[test]
+fn a_killed_sidecar_upload_leaves_no_debris_on_local_storage() {
+    let _serial = SERIAL.blocking_lock();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (config, root, target, file) = runtime.block_on(async {
+        let (config, root) = crate::lease::tests::created("sidecar-killed").await;
+        let manifest = served(&config, &[("data/k.lance", bytes(12, BIG), None)]).await;
+        let target = target(&config).await;
+        (config, root, target, manifest.files[0].clone())
+    });
+    let hold = Hold::at(&file.path, Stage::Put);
+    runtime.block_on(async {
+        enqueue(
+            &target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Fresh,
+        );
+        hold.reached().await;
+    });
+    runtime.shutdown_background();
+    drop(hold);
+    let check = tokio::runtime::Runtime::new().unwrap();
+    check.block_on(async {
+        assert_eq!(finished(&target).await.failed, 1);
+        let keys = keys(&config).await;
+        assert!(!keys.iter().any(|key| key.starts_with("pages")), "{keys:?}");
+        let (store, ns) = namespace_store(&config).unwrap();
+        let sidecar = Path::from(format!(
+            "{ns}/{}",
+            sidecar_key(&file.path, &file.digest).unwrap()
+        ));
+        assert!(store.put_multipart(&sidecar).await.is_err());
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// W never deadlocks the queues: with W held whole, kept jobs whose PUTs fail
+/// run out of retries and turn to reading, read jobs wait for W holding only
+/// a slot, and once W is given back every job ends and W is whole again.
+#[tokio::test]
+async fn full_w_does_not_deadlock_the_sidecar_queues() {
+    let _serial = SERIAL.lock().await;
+    *RETRY.lock().unwrap() = Some(Duration::from_millis(300));
+    let (config, root) = crate::lease::tests::created("sidecar-full-w").await;
+    let files: Vec<_> = (0..6u8)
+        .map(|i| (format!("data/{i}.lance"), bytes(20 + i, BIG)))
+        .collect();
+    let listed: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.clone(), None))
+        .collect();
+    let manifest = served(&config, &listed).await;
+    // No sidecar can be stored: `pages` is an object, not a directory.
+    let (store, ns) = namespace_store(&config).unwrap();
+    let pages = Path::from(format!("{ns}/pages"));
+    store.put(&pages, b"x".to_vec().into()).await.unwrap();
+    let target = target(&config).await;
+    let w = written::budget();
+    let all = w.clone().acquire_many_owned(w_permits()).await.unwrap();
+    for (at, file) in manifest.files.iter().enumerate() {
+        let how = if at < TABLE_SLOTS {
+            let mut table = Table::keeping();
+            table.update(&files[at].1);
+            How::Kept(Sidecar {
+                parts: table.finish_sidecar().1.unwrap(),
+                budget: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            })
+        } else {
+            How::Fresh
+        };
+        enqueue(&target, &file.path, file.size_bytes, &file.digest, how);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(all);
+    let tally = finished(&target).await;
+    assert_eq!(tally.failed, 6, "{tally:?}");
+    assert_eq!(w.available_permits(), written::budget_bytes());
+    *RETRY.lock().unwrap() = None;
+    store.delete(&pages).await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A read job waiting for W is served before a later `try_acquire`, as the
+/// recorder takes its room: a stream of recorded objects never starves it.
+#[tokio::test]
+async fn read_back_jobs_are_not_starved_by_recorder_puts() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-starved").await;
+    let manifest = served(&config, &[("data/s.lance", bytes(13, BIG), None)]).await;
+    let file = &manifest.files[0];
+    let target = target(&config).await;
+    let w = written::budget();
+    let mut all = w.clone().acquire_many_owned(w_permits()).await.unwrap();
+    enqueue(
+        &target,
+        &file.path,
+        file.size_bytes,
+        &file.digest,
+        How::Fresh,
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Room for a recorded object, not yet for the waiting job.
+    drop(all.split(4096).unwrap());
+    assert!(w.try_acquire_many(1).is_err(), "the recorder went ahead");
+    drop(all);
+    assert_eq!(finished(&target).await.written, 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A backlog of repairs holds W only in its two running jobs, and a fresh
+/// file waits behind at most one of them: one slot serves fresh files first.
+#[tokio::test]
+async fn a_repair_backlog_does_not_hold_w() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-backlog").await;
+    let files: Vec<_> = (0..6u8)
+        .map(|i| (format!("data/{i}.lance"), bytes(30 + i, BIG)))
+        .collect();
+    let listed: Vec<_> = files
+        .iter()
+        .map(|(path, bytes)| (path.as_str(), bytes.clone(), None))
+        .collect();
+    let manifest = served(&config, &listed).await;
+    let target = target(&config).await;
+    let holds: Vec<_> = manifest
+        .files
+        .iter()
+        .map(|file| Hold::at(&file.path, Stage::Check))
+        .collect();
+    let (fresh, repairs) = manifest.files.split_last().unwrap();
+    for file in repairs {
+        enqueue(
+            &target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Repair,
+        );
+    }
+    holds[0].reached().await;
+    holds[1].reached().await;
+    let need = usize::try_from(sidecar_len(BIG as u64)).unwrap();
+    let w = written::budget();
+    assert_eq!(w.available_permits(), written::budget_bytes() - 2 * need);
+    enqueue(
+        &target,
+        &fresh.path,
+        fresh.size_bytes,
+        &fresh.digest,
+        How::Fresh,
+    );
+    holds[0].open();
+    holds[1].open();
+    let started = tokio::time::timeout(Duration::from_secs(30), holds[5].reached()).await;
+    assert!(started.is_ok(), "the fresh file waited behind the repairs");
+    for hold in &holds {
+        hold.open();
+    }
+    assert_eq!(finished(&target).await.written, 6);
+    std::fs::remove_dir_all(root).unwrap();
+}

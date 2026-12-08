@@ -167,7 +167,8 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
             .collect::<BTreeSet<_>>()
     };
     assert_eq!(whole(&manifest), whole(&source_manifest));
-    super::write_service::digests_hold(&backup).await;
+    let sidecars = super::write_service::digests_hold(&backup).await;
+    eprintln!("namespace copy: {sidecars} sidecars hold");
     success(&backup, &["reader", "check"]);
     assert_eq!(success(&backup, &["writer", "verify"])["verified"], true);
     assert_eq!(

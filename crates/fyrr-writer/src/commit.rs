@@ -63,10 +63,13 @@ use log::{Kept, READ_BYTES_MAX, read_run};
 pub use log::{envelope_objects, pending};
 pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
+#[cfg(test)]
+pub(crate) use namespace::tests as namespace_tests;
 pub(crate) use namespace::{configured_identity, takes_row_key};
 pub(crate) use namespace::{create, set_read_only};
 pub(crate) use namespace::{create_with, in_use, remove};
 pub use namespace::{delete, set_read_only_held};
+pub(crate) use namespace::{deleting, fence_of};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
 pub(crate) use publication::{
     PublishOptions, previous_manifest, publish, published_index, rewritable_manifest,
@@ -77,7 +80,7 @@ use select::envelope_work;
 use taken::{TAKEN_BYTES_KEPT, TAKEN_BYTES_MAX, hold_taken};
 pub use taken::{Taken, taken};
 pub(crate) use taken::{
-    advance, authorization_pending, hold_published, open_rejections, served_manifest,
+    advance, authorization_pending, hold_published, open_rejections, served_files, served_manifest,
 };
 use taken::{blocked_sources, served};
 

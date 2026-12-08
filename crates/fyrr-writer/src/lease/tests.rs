@@ -912,7 +912,7 @@ async fn taking_the_lease_forgets_the_recorded_files_of_its_dataset() {
     let (leased_keys, other_keys) = (recorded(&leased).await, recorded(&other).await);
     LeaseGuard::acquire(&leased).await.unwrap();
     for key in leased_keys {
-        assert_eq!(fyrr_reader::storage::written::take(&key), None, "{key}");
+        assert!(fyrr_reader::storage::written::take(&key).is_none(), "{key}");
     }
     for key in other_keys {
         assert!(fyrr_reader::storage::written::take(&key).is_some(), "{key}");

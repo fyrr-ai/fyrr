@@ -3,6 +3,11 @@ use fyrr_core::pages::digest;
 use lance_io::object_store::WrappingObjectStore;
 use object_store::ObjectStoreExt;
 
+/// The size and digest of what was recorded.
+fn plain(written: Written) -> (u64, String) {
+    (written.size, written.digest)
+}
+
 /// Every file Lance leaves in a local dataset after a write, an index build,
 /// an append, a delete and a compaction was recorded from the bytes on their way to storage,
 /// with the digest of the bytes on disk: none needs reading back.
@@ -77,13 +82,13 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
         .unwrap();
     // What the recorder holds when nothing is published: every entry, as in a
     // compaction before its publication takes them.
-    let held: usize = crate::sync::lock(&recorder.0)
+    let held: usize = crate::sync::lock(&recorder.map)
         .iter()
-        .map(|(path, (_, digest))| path.len() + digest.len() + size_of::<(String, Written)>())
+        .map(|(path, written)| path.len() + written.digest.len() + size_of::<(String, Written)>())
         .sum();
     eprintln!(
         "recorder: {} entries, {held} B",
-        crate::sync::lock(&recorder.0).len()
+        crate::sync::lock(&recorder.map).len()
     );
 
     let mut files = Vec::new();
@@ -121,7 +126,7 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
         let bytes = std::fs::read(&file).unwrap();
         let key = file.to_str().unwrap().trim_start_matches('/');
         assert_eq!(
-            recorder.take(key),
+            recorder.take(key).map(plain),
             Some((bytes.len() as u64, digest(&bytes))),
             "{key}"
         );
@@ -143,7 +148,7 @@ async fn a_multipart_upload_has_the_digest_of_its_bytes() {
         upload.put_part(bytes[cut..].to_vec().into()).await.unwrap();
         upload.complete().await.unwrap();
         assert_eq!(
-            recorder.take(path.as_ref()),
+            recorder.take(path.as_ref()).map(plain),
             Some((bytes.len() as u64, digest(&bytes))),
             "cut at {cut}"
         );
@@ -152,7 +157,7 @@ async fn a_multipart_upload_has_the_digest_of_its_bytes() {
     let mut upload = store.put_multipart(&path).await.unwrap();
     upload.put_part(bytes.clone().into()).await.unwrap();
     upload.abort().await.unwrap();
-    assert_eq!(recorder.take("aborted"), None);
+    assert!(recorder.take("aborted").is_none());
 }
 
 /// An object this process did not write, renamed or copied over one it did,
@@ -171,13 +176,16 @@ async fn a_rename_or_copy_of_unrecorded_bytes_clears_the_destination() {
         } else {
             store.copy(&from, &to).await.unwrap();
         }
-        assert_eq!(recorder.take("published"), None, "rename {rename}");
+        assert!(recorder.take("published").is_none(), "rename {rename}");
     }
     // Recorded bytes move with their object.
     store.put(&from, "written".into()).await.unwrap();
     store.rename(&from, &to).await.unwrap();
-    assert_eq!(recorder.take("published"), Some((7, digest(b"written"))));
-    assert_eq!(recorder.take("staged"), None);
+    assert_eq!(
+        recorder.take("published").map(plain),
+        Some((7, digest(b"written")))
+    );
+    assert!(recorder.take("staged").is_none());
 }
 
 /// Forgetting a dataset forgets every object under its URI and none of another
@@ -191,10 +199,17 @@ fn forget_drops_only_the_objects_of_its_dataset() {
         "root/namespaces/a/dataset.lance2/data/x.lance",
         "root/namespaces/b/dataset.lance/_versions/1.manifest",
     ] {
-        recorder.insert(path, (1, digest(b"x")));
+        recorder.insert(
+            path,
+            Written {
+                size: 1,
+                digest: digest(b"x"),
+                sidecar: None,
+            },
+        );
     }
     recorder.forget("s3://bucket/root/namespaces/a/dataset.lance");
-    let mut left: Vec<_> = crate::sync::lock(&recorder.0).keys().cloned().collect();
+    let mut left: Vec<_> = crate::sync::lock(&recorder.map).keys().cloned().collect();
     left.sort();
     assert_eq!(
         left,
@@ -204,5 +219,74 @@ fn forget_drops_only_the_objects_of_its_dataset() {
         ]
     );
     recorder.forget("file-object-store:///root/namespaces/b/dataset.lance");
-    assert_eq!(crate::sync::lock(&recorder.0).len(), 1);
+    assert_eq!(crate::sync::lock(&recorder.map).len(), 1);
+}
+
+fn sample(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+/// An object above the threshold is recorded with its sidecar while the budget
+/// has room for it, and gives the room back when the sidecar is dropped; one
+/// without room, or at most the threshold, keeps its digest alone.
+#[tokio::test]
+async fn an_object_above_the_threshold_keeps_its_sidecar_while_there_is_room() {
+    let bytes = sample((2 << 20) + 1);
+    let need = usize::try_from(fyrr_core::pages::sidecar_len(bytes.len() as u64)).unwrap();
+    let budget = Arc::new(Semaphore::new(need));
+    let recorder = Recorder::with_budget(budget.clone());
+    let store = recorder.wrap("memory", Arc::new(memory::InMemory::new()));
+    for path in ["first", "second", "small"] {
+        let bytes = if path == "small" {
+            sample(1 << 20)
+        } else {
+            bytes.clone()
+        };
+        store.put(&Path::from(path), bytes.into()).await.unwrap();
+    }
+    assert_eq!(budget.available_permits(), 0);
+    let first = recorder.take("first").unwrap();
+    let parts = first.sidecar.as_ref().unwrap().parts.concat();
+    assert!(fyrr_core::pages::sidecar_holds(
+        &parts,
+        first.size,
+        &first.digest
+    ));
+    assert_eq!(plain(first), (bytes.len() as u64, digest(&bytes)));
+    assert_eq!(budget.available_permits(), need);
+    let second = recorder.take("second").unwrap();
+    assert!(second.sidecar.is_none());
+    assert_eq!(plain(second), (bytes.len() as u64, digest(&bytes)));
+    assert!(recorder.take("small").unwrap().sidecar.is_none());
+}
+
+/// A multipart upload takes its sidecar's room part by part: with room for all
+/// of it, the sidecar is the one a single put keeps; once a part finds none, it
+/// keeps the digest alone and gives back what it held.
+#[tokio::test]
+async fn a_multipart_upload_keeps_its_sidecar_only_with_room_for_every_part() {
+    let bytes = sample((3 << 20) + 17);
+    let need = usize::try_from(fyrr_core::pages::sidecar_len(bytes.len() as u64)).unwrap();
+    for (room, kept) in [(need, true), (need - 1, false)] {
+        let budget = Arc::new(Semaphore::new(room));
+        let recorder = Recorder::with_budget(budget.clone());
+        let store = recorder.wrap("memory", Arc::new(memory::InMemory::new()));
+        let mut upload = store.put_multipart(&Path::from("parts")).await.unwrap();
+        for part in bytes.chunks(1 << 20) {
+            upload.put_part(part.to_vec().into()).await.unwrap();
+        }
+        upload.complete().await.unwrap();
+        let written = recorder.take("parts").unwrap();
+        assert_eq!(written.sidecar.is_some(), kept, "room {room}");
+        if let Some(sidecar) = &written.sidecar {
+            let mut table = Table::keeping();
+            table.update(&bytes);
+            assert_eq!(
+                sidecar.parts.concat(),
+                table.finish_sidecar().1.unwrap().concat()
+            );
+        }
+        assert_eq!(plain(written), (bytes.len() as u64, digest(&bytes)));
+        assert_eq!(budget.available_permits(), room);
+    }
 }

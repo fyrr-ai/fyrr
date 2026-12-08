@@ -200,6 +200,11 @@ pub(crate) async fn write_manifest(
     {
         return Err(WriterError::ReadersIndexMissing);
     }
+    // A copy writes its sidecars itself, before its head.
+    let sidecars = match copied_from {
+        None => Some(crate::sidecars::Target::of(config, &head.incarnation)?),
+        Some(_) => None,
+    };
     let files = file_inventory(
         store.as_ref(),
         &root,
@@ -212,6 +217,7 @@ pub(crate) async fn write_manifest(
         known
             .map(|known| (known, WriterError::RestoreHorizonExpired))
             .or(copied_from.map(|source| (source, WriterError::CopyIncomplete))),
+        sidecars.as_ref(),
     )
     .await?;
     let sizes = fyrr_reader::storage::file_sizes(&files);
@@ -418,6 +424,11 @@ pub(crate) async fn previous_manifest(
 /// error. Only a file none of them names is read back, and counted: one an
 /// earlier process wrote before it stopped (a recovered commit, a missing head),
 /// or one Lance copied on the server.
+///
+/// With `sidecars`, it queues the sidecar of each new file above the
+/// threshold ([`crate::sidecars`]), from what the recorder kept or read back
+/// in the background, but not of one taken from `known`: that one has its
+/// sidecar from its own publication, and a restore scans for those it lacks.
 #[allow(clippy::too_many_arguments)]
 async fn file_inventory(
     store: &dyn ObjectStore,
@@ -428,7 +439,9 @@ async fn file_inventory(
     segments: &[IndexMetadata],
     applied: &[&PreparedEnvelope],
     known: Option<(&ContentManifest, WriterError)>,
+    sidecars: Option<&crate::sidecars::Target>,
 ) -> Result<Vec<FileRef>> {
+    use crate::sidecars::{How, enqueue};
     let index_uuids: HashSet<_> = indexes.iter().map(|index| index.uuid.as_str()).collect();
     // Carry immutable files forward. Incremental publications inspect only the
     // new data, deletion, manifest and transaction files, not the whole S3
@@ -542,19 +555,41 @@ async fn file_inventory(
     let mut unknown = Vec::new();
     for path in new_paths {
         let written = fyrr_reader::storage::written::take(&format!("{lance_root}/{path}"));
+        let taken = known.contains_key(path.as_str());
         let recorded = known
             .get(path.as_str())
             .or_else(|| prepared.get(path.as_str()))
             .map(|file| (file.size_bytes, file.digest.clone()));
-        match (written, recorded) {
+        let entry = match (written, recorded) {
             // Lance wrote another publication's file with other bytes than it
             // records: a reader would refuse it.
-            (Some(written), Some(recorded)) if written != recorded => {
+            (Some(written), Some(recorded))
+                if (written.size, &written.digest) != (recorded.0, &recorded.1) =>
+            {
                 return Err(differs.unwrap_or(WriterError::CopyIncomplete));
             }
-            (Some(entry), _) | (None, Some(entry)) => drop(inventory.insert(path, entry)),
-            (None, None) => unknown.push(path),
-        }
+            (Some(written), _) => {
+                let how = match written.sidecar {
+                    Some(sidecar) => Some(How::Kept(sidecar)),
+                    None => (!taken).then_some(How::Fresh),
+                };
+                if let (Some(target), Some(how)) = (sidecars, how) {
+                    enqueue(target, &path, written.size, &written.digest, how);
+                }
+                (written.size, written.digest)
+            }
+            (None, Some(entry)) => {
+                if let (Some(target), false) = (sidecars, taken) {
+                    enqueue(target, &path, entry.0, &entry.1, How::Fresh);
+                }
+                entry
+            }
+            (None, None) => {
+                unknown.push(path);
+                continue;
+            }
+        };
+        inventory.insert(path, entry);
     }
     if !unknown.is_empty() && no_read_back() {
         return Err(WriterError::FileInventoryUnavailable);
@@ -570,6 +605,9 @@ async fn file_inventory(
     })
     .await?
     {
+        if let Some(target) = sidecars {
+            enqueue(target, &path, read.0, &read.1, How::Fresh);
+        }
         inventory.insert(path, read);
     }
     let files = inventory
@@ -746,6 +784,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
+                None,
                 None
             )
             .await
