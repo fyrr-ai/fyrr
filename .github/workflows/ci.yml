@@ -196,11 +196,22 @@ jobs:
           CI_FULL: ${{ inputs.full || startsWith(github.ref, 'refs/tags/v') }}
           CI_PRIVATE: ${{ github.event.repository.private }}
           CI_QUICKSTART_BINARY: ${{ steps.quickstart-binary.outputs.cache-hit }}
+          SELECTED_ROWS: ${{ needs.select.outputs.rows }}
         shell: bash
         run: |
           args=()
           # Tags and release.yml run the full tier; everything else runs the quick tier.
-          if [[ "$CI_FULL" != true ]]; then args+=(--quick); fi
+          if [[ "$CI_FULL" != true ]]; then
+            args+=(--quick)
+            # A row (or shard) that `rows` runs whole in this run, its quick
+            # cases included, needs no second run here; `full-tier rows for
+            # changed paths` fails unless that leg passed.
+            if [[ -n "$SELECTED_ROWS" ]]; then
+              while IFS= read -r row; do
+                args+=("--skip-step=$row")
+              done < <(jq -r '.[]' <<<"$SELECTED_ROWS")
+            fi
+          fi
           if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
           if [[ "$CI_QUICKSTART_BINARY" == true ]]; then
             uv sync --locked --no-dev --project connectors

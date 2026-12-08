@@ -167,7 +167,11 @@ those rows select that row, and the harness they share
 (`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper
 that more than one module uses lives) selects every row that runs cases from them.
 A change to `.github/workflows/ci.yml` or `scripts/ci-shards.json` selects
-every row the map names. A path the map does not name selects nothing, and a
+every row the map names. One `build` job compiles the test executables for
+every leg of `rows`, which runs them prebuilt (`FYRR_CI_PREBUILT=1`). The quick
+job leaves the quick cases of each row a leg runs whole to that leg
+(`scripts/ci --skip-step=NAME`): the required `full-tier rows for changed
+paths` passes only when the leg passed. A path the map does not name selects nothing, and a
 PR that selects no row starts no `rows` job. A newer revision of the PR cancels it with the other
 jobs. Each row's wall time is a notice on the PR's checks, and the check
 `full-tier rows for changed paths` passes when every selected row passed or
