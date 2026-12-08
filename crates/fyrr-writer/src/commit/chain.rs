@@ -122,7 +122,7 @@ pub(crate) async fn named_by(
     let ends = manifest.map(|m| m.chains).unwrap_or_default();
     let source = source.to_owned();
     let mut named = BTreeSet::new();
-    for kind in crate::source::KINDS {
+    for kind in SyncKind::ALL {
         // A cursor that does not parse names nothing: the purge deletes it.
         let last = match crate::sync_lease::CursorLease::peek(config, &source, kind).await {
             Ok(cursor) => cursor.and_then(|state| state.last).map(|last| last.id),
@@ -245,7 +245,7 @@ pub(crate) async fn chains<L: Link>(
         });
     let kept = policy.retired_sources.iter();
     let kept = kept.filter(|(_, entry)| entry.purged_at.is_none());
-    let kept = kept.flat_map(|(source, _)| crate::source::KINDS.map(|kind| (source.clone(), kind)));
+    let kept = kept.flat_map(|(source, _)| SyncKind::ALL.map(|kind| (source.clone(), kind)));
     let others: BTreeSet<_> = others.chain(kept).collect();
     for key in keys.iter().chain(others.difference(&keys)) {
         if !keys.contains(key) && unreadable.is_subset(&named) {

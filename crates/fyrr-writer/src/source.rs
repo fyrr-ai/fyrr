@@ -13,13 +13,6 @@ use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource,
 use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
 
-pub(crate) const KINDS: [SyncKind; 4] = [
-    SyncKind::Content,
-    SyncKind::Permissions,
-    SyncKind::Members,
-    SyncKind::Reconcile,
-];
-
 /// Whether the published policy retires `source`.
 pub(crate) async fn retired(config: &Config, source: &str) -> Result<bool> {
     let Some(head) = optional_head(config).await? else {
@@ -106,7 +99,7 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
         );
     }
     let mut cursors = Vec::new();
-    for kind in KINDS {
+    for kind in SyncKind::ALL {
         let path = crate::sync_lease::cursor_path(&root, source, kind);
         match store.head(&path).await {
             Ok(_) => cursors.push(path),

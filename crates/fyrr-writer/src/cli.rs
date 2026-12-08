@@ -213,15 +213,8 @@ fn namespace_prefix(text: &str) -> Result<String, String> {
 }
 
 fn parse_kind(text: &str) -> Result<SyncKind, String> {
-    [
-        SyncKind::Content,
-        SyncKind::Permissions,
-        SyncKind::Members,
-        SyncKind::Reconcile,
-    ]
-    .into_iter()
-    .find(|kind| kind.as_str() == text)
-    .ok_or_else(|| "expected content, permissions, members or reconcile".to_owned())
+    SyncKind::parse(text)
+        .ok_or_else(|| "expected content, permissions, members or reconcile".to_owned())
 }
 
 /// Runs a writer command; `config` is the configuration file path.

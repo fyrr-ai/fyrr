@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use fyrr_core::config::{Config, Issue, PROVIDER, PROVIDER_PATTERN, PermissionsMode, SourceConfig};
+use fyrr_core::config::{
+    Config, Issue, PROVIDER, PROVIDER_PATTERN, PermissionsMode, SourceConfig, compiled,
+};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::parse_contract;
 use fyrr_core::provider::{
@@ -50,10 +52,6 @@ pub(crate) fn version_text(version: &str) -> String {
     } else {
         INVALID_VALUE.to_owned()
     }
-}
-
-fn compiled(pattern: &str) -> regex::Regex {
-    regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
 }
 
 #[derive(Debug, Deserialize)]

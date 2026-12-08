@@ -21,7 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{PROVIDER_PATTERN, PermissionsMode};
+use crate::config::{PROVIDER_PATTERN, PermissionsMode, compiled};
 use crate::connector::SyncKind;
 use crate::limits::check_text;
 use crate::version::{Contract, SchemaVersion};
@@ -42,11 +42,6 @@ pub(crate) const SDK_VERSION_PATTERN: &str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 /// Longest provider description.
 pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1024;
 
-fn compiled(pattern: &str) -> regex::Regex {
-    regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
-}
-
-static PROVIDER: LazyLock<regex::Regex> = LazyLock::new(|| compiled(PROVIDER_PATTERN));
 static CONNECTOR: LazyLock<regex::Regex> = LazyLock::new(|| compiled(CONNECTOR_PATTERN));
 
 /// What a provider's metadata callable returns.
@@ -106,7 +101,7 @@ impl Contract for ProviderInfo {
 
     /// Messages name fields, never values.
     fn validate(&self) -> Result<(), String> {
-        if !PROVIDER.is_match(&self.name) {
+        if !crate::config::PROVIDER.is_match(&self.name) {
             return Err(format!("name does not match {PROVIDER_PATTERN}"));
         }
         if let Some(description) = &self.description {
@@ -175,13 +170,7 @@ impl FromStr for SdkVersion {
         let mut parts = text.split('.');
         let mut next = || -> Result<u64, MalformedSdkVersion> {
             let part = parts.next().ok_or(MalformedSdkVersion)?;
-            let canonical = !part.is_empty()
-                && part.bytes().all(|byte| byte.is_ascii_digit())
-                && (part == "0" || !part.starts_with('0'));
-            if !canonical {
-                return Err(MalformedSdkVersion);
-            }
-            part.parse().map_err(|_| MalformedSdkVersion)
+            crate::limits::canonical_number(part).ok_or(MalformedSdkVersion)
         };
         let version = Self {
             major: next()?,
