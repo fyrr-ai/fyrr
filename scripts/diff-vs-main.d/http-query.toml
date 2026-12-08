@@ -42,28 +42,23 @@ name = "start the reader"
 background = "reader"
 host = "worker"
 run = ["reader", "serve"]
-ready = "/readyz"
+# Measure query I/O after both readers have finished warming the mirror.
+ready = { path = "/readyz", field = "warm_ready" }
 snapshot = false
 
 [[step]]
 name = "query"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
-# On S3 the reader's prewarm races the query for the same files.
-requests = "local"
-# The reader warms its index files up in the background while the request runs.
-ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
 name = "rank with a recency boost and an author cap"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", boosts = [{ function = "recency", attribute = "updated_at", weight = 1, midpoint = "1d", origin = "2026-09-27T12:00:00Z" }], caps = [{ attribute = "author", max = 1 }], output = "metadata", deadline_ms = 120000 } }
-requests = "local"
 snapshot = false
 
 [[step]]
 name = "fetch an ordered list under the caller's grants"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "allowed", root_id = "1.txt" }, { source_id = "incremental", root_id = "b" }, { source_id = "allowed", root_id = "0.txt" }], deadline_ms = 120000 } }
-requests = "local"
 snapshot = false
 
 [[step]]

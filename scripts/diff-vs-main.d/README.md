@@ -211,7 +211,8 @@ events, and the changes are signed requests to RustFS.
 
 A process that keeps running starts with `background = "name"`, `run`, `port` (1,
 2 or 3: which `{portN}` it listens on) and `ready` (a path that answers 200, or
-`{ method, path, status }`), and ends with `stop = "name"`, which records its
+`{ method, path, status, field }`). An optional `field` names a boolean in the
+JSON response that must be true. The process ends with `stop = "name"`, which records its
 exit and messages, and with `requests = true` the requests of its whole life,
 background work included; its HTTP steps compare their own requests anyway.
 
