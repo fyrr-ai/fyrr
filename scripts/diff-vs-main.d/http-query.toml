@@ -52,6 +52,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = 
 snapshot = false
 
 [[step]]
+name = "fuse two text queries at limit one"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { queries = ["document", "fixture"], limit = 1, fusion = { method = "rrf" }, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "rank with a recency boost and an author cap"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", boosts = [{ function = "recency", attribute = "updated_at", weight = 1, midpoint = "1d", origin = "2026-09-27T12:00:00Z" }], caps = [{ attribute = "author", max = 1 }], output = "metadata", deadline_ms = 120000 } }
 snapshot = false

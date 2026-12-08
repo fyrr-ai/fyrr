@@ -420,6 +420,11 @@ impl EmbeddingClient {
         let (status, bytes) = self
             .send("embeddings", Some(&body), maximum, stats, deadline)
             .await?;
+        // Another query may be waiting for only part of this shared batch.
+        // Its subset can fit the provider's limit even though this POST did not.
+        if status == 413 && role == Role::Query {
+            return Err(EmbeddingBatchInvalid);
+        }
         if status != 200 {
             return Err(unanswered(status));
         }

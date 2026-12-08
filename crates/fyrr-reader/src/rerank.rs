@@ -310,7 +310,7 @@ fn blend(rows: &mut [Candidate], scores: &[f64], weight: f64) {
     }
 }
 
-/// The configured reranker, unless the request switches it off.
+/// The reranker that contributes to ranking for this request.
 pub(crate) fn configured<'a>(
     reader: &'a PreparedReader,
     choice: Option<&RerankChoice>,
@@ -320,7 +320,7 @@ pub(crate) fn configured<'a>(
         .namespace
         .rerank
         .as_ref()
-        .filter(|_| choice.is_none_or(RerankChoice::on))
+        .filter(|r| r.settings.weight > 0.0 && choice.is_none_or(RerankChoice::on))
 }
 
 /// The column the reranker scores: the text of the record, or the string
@@ -367,10 +367,7 @@ pub(crate) async fn rerank(
     choice: Option<&RerankChoice>,
     telemetry: &mut Telemetry,
 ) -> Result<bool> {
-    let Some(config) = configured(reader, choice)
-        .filter(|r| r.settings.weight > 0.0)
-        .cloned()
-    else {
+    let Some(config) = configured(reader, choice).cloned() else {
         return Ok(false);
     };
     let column = scored_column(reader, choice)?;

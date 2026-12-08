@@ -24,6 +24,7 @@ struct Fake {
     /// Statuses the embedding and the model catalog answer with instead, if any.
     status: std::sync::atomic::AtomicU16,
     catalog_status: std::sync::atomic::AtomicU16,
+    amber_status: std::sync::atomic::AtomicU16,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -39,6 +40,7 @@ impl Default for Fake {
             peers: Mutex::default(),
             status: 0.into(),
             catalog_status: 0.into(),
+            amber_status: 0.into(),
         }
     }
 }
@@ -76,22 +78,21 @@ async fn server() -> Server {
             let permit = fake.release.acquire().await.unwrap();
             permit.forget();
         }
-        if case == 14
-            && body["input"]
+        let refusal = fake.amber_status.load(Ordering::Relaxed);
+        if refusal != 0 {
+            fake.entered.notify_one();
+            if body["input"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|text| text == "Q: amber")
-        {
-            fake.entered.notify_one();
-            fake.release.acquire().await.unwrap().forget();
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({})),
-            );
-        }
-        if case == 14 {
-            fake.entered.notify_one();
+            {
+                fake.release.acquire().await.unwrap().forget();
+                return (
+                    StatusCode::from_u16(refusal).unwrap(),
+                    Json(serde_json::json!({})),
+                );
+            }
         }
         if case == 8 {
             return (
@@ -567,8 +568,17 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
 
 #[tokio::test]
 async fn a_refused_batch_does_not_discard_an_overlapping_callers_vectors() {
+    for (status, error) in [
+        (422, crate::ReaderError::EmbeddingProviderRefused),
+        (413, crate::ReaderError::EmbeddingBatchInvalid),
+    ] {
+        check_overlapping_refusal(status, error).await;
+    }
+}
+
+async fn check_overlapping_refusal(status: u16, expected: crate::ReaderError) {
     let server = server().await;
-    server.fake.case.store(14, Ordering::Relaxed);
+    server.fake.amber_status.store(status, Ordering::Relaxed);
     let cache =
         crate::embedding::QueryEmbeddings::new(&config(&server), Arc::new(Semaphore::new(1 << 16)))
             .unwrap();
@@ -605,14 +615,8 @@ async fn a_refused_batch_does_not_discard_an_overlapping_callers_vectors() {
     server.fake.release.add_permits(1);
     let (rejected, identical, follower, healthy) =
         tokio::join!(rejected, identical, follower, healthy);
-    assert_eq!(
-        rejected,
-        vec![Err(crate::ReaderError::EmbeddingProviderRefused); 2]
-    );
-    assert_eq!(
-        identical,
-        vec![Err(crate::ReaderError::EmbeddingProviderRefused); 3]
-    );
+    assert_eq!(rejected, vec![Err(expected); 2]);
+    assert_eq!(identical, vec![Err(expected); 3]);
     assert_eq!(follower, [healthy[0].clone()]);
     assert!(healthy.iter().all(|answer| answer.is_ok()), "{healthy:?}");
     assert_eq!(run(&["jade", "indigo", "jade"]).await, healthy);
@@ -625,13 +629,7 @@ async fn a_refused_batch_does_not_discard_an_overlapping_callers_vectors() {
     // A cached vector also survives failure of the request's own missing text.
     server.fake.release.add_permits(1);
     let partial = run(&["amber", "indigo"]).await;
-    assert_eq!(
-        partial,
-        [
-            Err(crate::ReaderError::EmbeddingProviderRefused),
-            healthy[1].clone()
-        ]
-    );
+    assert_eq!(partial, [Err(expected), healthy[1].clone()]);
     assert_eq!(server.fake.posts.lock().unwrap().len(), 4);
 }
 

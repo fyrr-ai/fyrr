@@ -398,8 +398,14 @@ the documents of all sub-queries, at most `limit` hits and at most
 A hit's `score` is its fused score, and its `query_index` names the sub-query
 that gave it most.
 
+When embedding fails for one text in `queries`, the reader can still use the
+other texts' vectors. The response reports `degraded: ["dense"]`. If the
+reader has given up its execution slot and cannot resume, it returns the
+prepared lexical results. An `exact` request requires every query vector.
+
 `rerank` acts on the reranker the namespace is configured with. The namespace's
-candidate count, deadline and spend limit apply as they do to any request. Only
+candidate count, deadline and spend limit apply as they do to any request. With
+zero weight the ranking and scores match `enabled: false`, including for RRF. Only
 `query` can add a call: without it a search by `vector` alone makes none. A
 namespace without a reranker answers `400 invalid_argument` to a `rerank` that does
 not switch it off, and so does a listing, which has no ranking to rerank.
