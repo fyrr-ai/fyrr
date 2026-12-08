@@ -1334,8 +1334,16 @@ async fn a_read_given_up_after_its_get_is_held() {
         tokio::pin!(read);
         let _ = futures::poll!(&mut read);
     }
-    // The parse finishes without its caller.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // The parse finishes without its caller, off the runtime. A read from a
+    // store that holds nothing answers only once the artifact is held.
+    let empty = object_store::memory::InMemory::new();
+    crate::test_support::wait_until_async(
+        "the parse the caller gave up holds the artifact",
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(5),
+        async || artifact::<PolicyArtifact>(config, &empty, &root, "given-up", &pointer).await,
+    )
+    .await;
     store.delete(&path).await.unwrap();
     artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer)
         .await

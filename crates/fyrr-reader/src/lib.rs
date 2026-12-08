@@ -44,6 +44,8 @@ mod serve;
 pub mod storage;
 mod sync;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod tools;
 
 pub use error::{IndexVerificationError, ReaderError};
