@@ -3,8 +3,9 @@
 use super::{EmbeddingClient, ProviderStats, Role, identity};
 use crate::error::*;
 use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared, WeakShared, try_join_all},
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared, WeakShared},
+    stream::FuturesUnordered,
 };
 use fyrr_core::config::{DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
@@ -22,10 +23,23 @@ struct Entry {
 }
 type ProviderBatch = BoxFuture<'static, Result<Arc<Vec<Vec<f32>>>>>;
 
+struct Pending {
+    call: WeakShared<ProviderBatch>,
+    position: usize,
+    width: usize,
+}
+
+struct Batch {
+    width: usize,
+    call: Shared<ProviderBatch>,
+    // Provider response position and all corresponding positions in the request.
+    members: Vec<(usize, Vec<usize>)>,
+}
+
 #[derive(Default)]
 struct Cache {
     entries: BTreeMap<String, Entry>,
-    pending: BTreeMap<String, (usize, WeakShared<ProviderBatch>)>,
+    pending: BTreeMap<String, Pending>,
     order: VecDeque<String>,
 }
 
@@ -219,71 +233,151 @@ impl QueryEmbeddings {
                     .push(index);
             }
         }
-        // A live caller drives the shared provider future. Its own deadline can
-        // expire independently; dropping the last caller cancels the HTTP call.
-        let mut waiting = Vec::<(Vec<usize>, usize, Shared<ProviderBatch>)>::new();
-        {
-            let mut cache = crate::sync::lock(&self.cache);
-            cache
-                .pending
-                .retain(|_, (_, call)| call.upgrade().is_some());
-            let mut fresh = Vec::new();
-            for (key, indices) in missing {
-                if let Some(entry) = cache.entries.get(&key) {
-                    for index in indices {
-                        work.vectors[index] = Ok(entry.vector.clone());
-                    }
-                } else if let Some((position, call)) = cache.pending.get(&key)
-                    && let Some(call) = call.upgrade()
-                {
-                    waiting.push((indices, *position, call));
-                } else {
-                    fresh.push((key, indices));
-                }
-            }
-            if !fresh.is_empty() {
-                let inputs: Vec<_> = fresh
-                    .iter()
-                    .map(|(_, ix)| queries[ix[0]].to_owned())
-                    .collect();
-                let client = self.client.clone();
-                let copies = work._copies.clone();
-                let call = async move {
-                    let _copies = copies;
-                    let texts: Vec<_> = inputs.iter().map(String::as_str).collect();
-                    client
-                        .embed(&texts, Role::Query, &mut ProviderStats::default())
-                        .await
-                        .map(Arc::new)
-                        .map_err(ReaderError::from)
-                }
-                .boxed()
-                .shared();
-                for (position, (key, indices)) in fresh.into_iter().enumerate() {
-                    cache.pending.insert(
-                        key,
-                        (position, call.downgrade().expect("unpolled provider call")),
-                    );
-                    waiting.push((indices, position, call.clone()));
-                }
-            }
-        }
-        let answers = try_join_all(waiting.iter().map(|(_, _, call)| call.clone()));
-        match tokio::time::timeout_at(deadline.into(), answers).await {
-            Ok(Ok(batches)) => {
-                for ((indices, position, _call), batch) in waiting.into_iter().zip(batches) {
-                    let vector = &batch[position];
-                    if super::validate(vector, self.config.dimensions, element).is_ok() {
-                        self.remember(&work.keys[indices[0]], vector);
-                        for index in indices {
-                            work.vectors[index] = Ok(vector.clone());
+        let wait = |batch: Batch| async move {
+            let partial = batch.members.len() < batch.width;
+            let result = tokio::time::timeout_at(deadline.into(), batch.call).await;
+            (batch.members, result, partial)
+        };
+        let mut waiting = self
+            .schedule(work, queries, missing, false)
+            .into_iter()
+            .map(wait)
+            .collect::<FuturesUnordered<_>>();
+        while let Some((members, result, partial)) = waiting.next().await {
+            let code = match result {
+                Ok(Ok(vectors)) => {
+                    for (position, indices) in members {
+                        let vector = &vectors[position];
+                        if super::validate(vector, self.config.dimensions, element).is_ok() {
+                            self.remember(&work.keys[indices[0]], vector);
+                            for index in indices {
+                                work.vectors[index] = Ok(vector.clone());
+                            }
                         }
                     }
+                    continue;
+                }
+                // A refusal or invalid vector can be specific to another caller's
+                // input. Ask once for just our subset, sharing that call as usual.
+                Ok(Err(
+                    EmbeddingProviderRefused
+                    | EmbeddingBatchInvalid
+                    | EmbeddingResponseInvalid
+                    | EmbeddingInvalid,
+                )) if partial && std::time::Instant::now() < deadline => {
+                    let missing = members
+                        .into_iter()
+                        .map(|(_, ix)| (work.keys[ix[0]].clone(), ix))
+                        .collect();
+                    waiting.extend(
+                        self.schedule(work, queries, missing, true)
+                            .into_iter()
+                            .map(wait),
+                    );
+                    continue;
+                }
+                Ok(Err(code)) => code,
+                Err(_) => EmbeddingTimeout,
+            };
+            for (_, indices) in members {
+                for index in indices {
+                    work.vectors[index] = Err(code);
                 }
             }
-            Ok(Err(code)) => work.degrade(code),
-            Err(_) => work.degrade(ReaderError::EmbeddingTimeout),
         }
+    }
+
+    fn schedule(
+        &self,
+        work: &mut QueryWork,
+        queries: &[&str],
+        missing: BTreeMap<String, Vec<usize>>,
+        isolated: bool,
+    ) -> Vec<Batch> {
+        // A live caller drives the shared provider future. Its own deadline can
+        // expire independently; dropping the last caller cancels the HTTP call.
+        let mut waiting = Vec::<Batch>::new();
+        let mut cache = crate::sync::lock(&self.cache);
+        cache
+            .pending
+            .retain(|_, entry| entry.call.upgrade().is_some());
+        let mut fresh = Vec::new();
+        for (key, indices) in missing {
+            if let Some(entry) = cache.entries.get(&key) {
+                for index in indices {
+                    work.vectors[index] = Ok(entry.vector.clone());
+                }
+            } else if let Some(entry) = cache.pending.get(&key)
+                && let Some(call) = entry.call.upgrade()
+                && !call.peek().is_some_and(|result| result.is_err())
+            {
+                if let Some(batch) = waiting.iter_mut().find(|batch| batch.call.ptr_eq(&call)) {
+                    batch.members.push((entry.position, indices));
+                } else {
+                    waiting.push(Batch {
+                        call,
+                        width: entry.width,
+                        members: vec![(entry.position, indices)],
+                    });
+                }
+            } else {
+                fresh.push((key, indices));
+            }
+        }
+        if isolated {
+            // A concurrent caller may already have scheduled a replacement.
+            // Join it only when every input it can fail on belongs to us.
+            waiting.retain_mut(|batch| {
+                if batch.members.len() == batch.width {
+                    return true;
+                }
+                fresh.extend(
+                    batch
+                        .members
+                        .drain(..)
+                        .map(|(_, ix)| (work.keys[ix[0]].clone(), ix)),
+                );
+                false
+            });
+        }
+        if !fresh.is_empty() {
+            let inputs: Vec<_> = fresh
+                .iter()
+                .map(|(_, ix)| queries[ix[0]].to_owned())
+                .collect();
+            let client = self.client.clone();
+            let copies = work._copies.clone();
+            let call = async move {
+                let _copies = copies;
+                let texts: Vec<_> = inputs.iter().map(String::as_str).collect();
+                client
+                    .embed(&texts, Role::Query, &mut ProviderStats::default())
+                    .await
+                    .map(Arc::new)
+                    .map_err(ReaderError::from)
+            }
+            .boxed()
+            .shared();
+            let width = fresh.len();
+            let mut members = Vec::with_capacity(width);
+            for (position, (key, indices)) in fresh.into_iter().enumerate() {
+                cache.pending.insert(
+                    key,
+                    Pending {
+                        position,
+                        width,
+                        call: call.downgrade().expect("unpolled provider call"),
+                    },
+                );
+                members.push((position, indices));
+            }
+            waiting.push(Batch {
+                call,
+                width,
+                members,
+            });
+        }
+        waiting
     }
 }
 

@@ -507,25 +507,23 @@ impl PreparedReader {
         let sql = tree
             .map(|tree| filter_sql(tree, &self.manifest.settings.namespace.attributes))
             .transpose()?;
-        match selection_filter(sql, present) {
-            Some(filter) => self.apply_filter_sql(filter).await,
-            None => Ok(()),
+        if let Some(filter) = selection_filter(sql, present) {
+            self.filter_selection = Some(self.scan_filter(filter).await?);
         }
+        Ok(())
     }
-    /// Narrows the selection to the admitted rows that `filter`, the SQL of a
-    /// filter tree and of a present vector ([`selection_filter`]), selects.
-    pub(crate) async fn apply_filter_sql(&mut self, filter: String) -> Result<()> {
+    /// Scans the admitted rows matching the SQL from [`selection_filter`].
+    pub(crate) async fn scan_filter(&self, filter: String) -> Result<FilterSelection> {
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
         let allowed =
             Self::filter_rows(&self.dataset, &predicate, &self.admission.eligible).await?;
-        self.filter_selection = Some(FilterSelection {
+        Ok(FilterSelection {
             predicate: filter,
             eligible: std::sync::Arc::new(RowAddrMask::from_allowed(allowed)),
             masked: false,
-        });
-        Ok(())
+        })
     }
     /// Narrows the selection to the rows whose full-text attributes meet every
     /// `contains` condition and whose text holds the `phrase`. Each scan takes

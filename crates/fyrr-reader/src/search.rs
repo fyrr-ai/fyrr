@@ -85,7 +85,7 @@ type SharedReaderResources = (
 );
 
 /// The SQL predicate and mask belong to one completed request-filter scan.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FilterSelection {
     pub(crate) predicate: String,
     /// Shared with a lexical lane that runs while the dense lane routes.

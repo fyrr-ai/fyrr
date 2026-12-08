@@ -1,6 +1,6 @@
 # Reader query and document fetch costs
 
-The release reader skips the embedding provider when every sub-query filter is empty, shares overlapping live embeddings, and skips the reranker when its weight is zero. In a mixed batch it skips leading empty selections. A text sub-query after the first nonempty selection can still reach the provider even if its own filter admits no rows. Ranking reads boost and cap columns in one Lance take. Fetch can read several small documents together and count stored UTF-8 bytes before it loads the next page of text.
+The reader sends only text sub-queries whose filters admit rows to the embedding provider. Overlapping requests share in-flight embeddings. If a provider rejects a batch containing another caller’s text, the reader can request the affected subset once within the caller’s deadline. Independent successful vectors remain available. A zero reranker weight skips the reranker. Ranking reads boost and cap columns in one Lance take. Fetch can read several small documents together and count stored UTF-8 bytes before it loads the next page of text.
 
 ## Workloads
 
@@ -76,6 +76,21 @@ A native-read trace counted 32, 28, 24, 20, 16, 12, 8 and 4 records in the basel
 A vector-only `order=updated_at` query returned four dated documents oldest first on the baseline and newest first after the change. With 150 identical vectors, the `/recall` endpoint's `recall_at_10` rose from 0.30 to 1.00. The integration test exercises ties beyond the 75-row reference window. A separate mixed-distance test requires credit for strictly closer rows. `recall_at_75` continues to measure exact record-ID overlap and was 0.333 on this fixture.
 
 Both revisions use the 5% Lance flat-search threshold by default. On the baseline alone, the restricted principal's median falls from 143.9 ms with the former 10% threshold to 34.1 ms with the current default. This full-text plan improvement predates the reader changes. All ordered hits matched across plans and binaries.
+
+## Mixed sub-queries and overlapping provider failures
+
+Two HTTP readers opened the same 400-row, 128-dimensional publication with separate mirrors. Each request combined a supplied vector and a text whose filter matched no rows. The readers alternated which went first. Each table cell gives p50 / p95 in milliseconds from 32 pairs after warm-up. The local provider waited 150 ms on success and immediately returned HTTP 422 on refusal. The baseline was `e5a050b5`.
+
+| Empty text arm | Provider | Before (ms) | After (ms) | Provider inputs before / after |
+| --- | --- | ---: | ---: | ---: |
+| Last | Available | 164.24 / 195.76 | 10.06 / 24.34 | 32 / 0 |
+| First | Available | 9.45 / 31.76 | 9.22 / 31.33 | 0 / 0 |
+| Last | Refusing | 10.69 / 28.04 | 8.97 / 39.43 | 32 / 0 |
+| First | Refusing | 9.29 / 21.33 | 9.75 / 35.36 | 0 / 0 |
+
+All 256 measured answers returned the same three documents in order. With the empty arm last, the baseline reported dense degradation whenever the provider refused. The corrected reader reported none. Most of the latency saving came from eliminating the 150 ms provider wait. The refusal cases had higher p95 latency in this run.
+
+A separate provider rejected batches containing `amber` and accepted `jade` and `indigo`. The requests overlapped on `jade`. The baseline discarded both hits of the healthy request when the other batch failed. The corrected reader kept the independent `indigo` result, asked once for `jade`, and returned both hits. A repeat sent zero provider inputs. With the provider accepting both batches, each version sent three distinct inputs and returned the same hits.
 
 ## Regression checks
 
