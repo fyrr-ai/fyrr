@@ -220,6 +220,6 @@ Other costs to add when they apply:
   publication's files once; a frozen environment makes no version check.
 
 The request counts of a running reader and an idle writer service are
-checked in CI (`crates/fyrr/tests/dense_path/storage_budget.rs`): a change
+checked in CI (`crates/fyrr/tests/dense_path/storage_budget/`): a change
 that adds requests, or an idle write, fails there before it reaches a
 deployment.

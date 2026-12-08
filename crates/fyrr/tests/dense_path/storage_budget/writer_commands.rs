@@ -1,0 +1,648 @@
+//! The storage requests of writer commands: syncs, status and receipts,
+//! maintenance runs and source commands.
+use super::*;
+
+/// Requests of `fyrr writer sync SRC --due` of a source of four kinds with
+/// nothing due, by kind: each kind's head and cursor, the policy once, and the
+/// served manifest (main: 14 heads and 10 policies).
+const NOT_DUE_REQUESTS: [(&str, usize); 4] = [
+    ("GET cursors", 4),
+    ("GET head.json", 8),
+    ("GET policy", 1),
+    ("GET publications", 1),
+];
+
+/// A sync of a source with nothing due reads the head and the policy once, not
+/// once per helper of each kind.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_sync_with_nothing_due_reads_the_policy_once() {
+    use super::hosts::worker_command;
+    use super::incremental_source::{fixture, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // The first run reads what is due since the fixture, its listing too.
+    let first = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--due"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    let seen = Seen::default();
+    let text = std::fs::read_to_string(&worker).unwrap();
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let output = worker_command(&observed)
+        .args(["writer", "sync", "incremental", "--due"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for kind in report["kinds"].as_array().unwrap() {
+        assert_eq!(kind["skipped"], "interval_not_due", "{report}");
+    }
+    // Each kind reads its head after its cursor: a rejection published in
+    // between, which rewinds the cursor, is seen.
+    let requests = seen.all(0);
+    let mut after_cursor = false;
+    for request in &requests {
+        if request.starts_with("GET cursors/") {
+            assert!(
+                !after_cursor,
+                "a cursor without a head after it: {requests:?}"
+            );
+            after_cursor = true;
+        } else if request == "GET head.json" {
+            after_cursor = false;
+        }
+    }
+    assert!(
+        !after_cursor,
+        "a cursor without a head after it: {requests:?}"
+    );
+    let kinds = by_kind(&requests);
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        NOT_DUE_REQUESTS
+            .iter()
+            .map(|(kind, n)| ((*kind).to_owned(), *n))
+            .collect::<Vec<_>>(),
+        "{report}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Publications a namespace has when a sync worker is first measured, and
+/// when it is measured again after its history has grown.
+const HISTORY: [usize; 2] = [4, 12];
+/// Reads of publication manifests by one `writer sync` run (4 measured): the
+/// newest manifest, again and again. A walk of the history would read one
+/// more for every publication.
+const SYNC_MANIFESTS: usize = 4;
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_sync_worker_reads_no_more_manifests_as_the_history_grows() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+
+    // Only the sync workers run behind the observer.
+    let seen = Seen::default();
+    let (worker, stop, _observer) = behind(root.join("worker.toml"), &text, seen.hook());
+
+    let mut texts = Vec::new();
+    for history in HISTORY {
+        while texts.len() < history {
+            texts.push((
+                format!("{}.txt", texts.len()),
+                format!("ledger entry {}", texts.len()),
+            ));
+            let shown: Vec<_> = texts
+                .iter()
+                .map(|(n, t)| (n.as_str(), t.as_str()))
+                .collect();
+            sync_texts(&config, &root, &shown);
+            success(&config, &["writer", "commit"]);
+        }
+        // New worker processes: nothing they know survives from the last run.
+        let mark = seen.len();
+        let sync = run(&worker, &["writer", "sync"]);
+        assert!(sync.status.success(), "{}", report(&sync));
+        let manifests: Vec<_> = seen
+            .all(mark)
+            .into_iter()
+            .filter(|request| request.starts_with("GET publications/"))
+            .collect();
+        within(
+            &format!("sync workers, {history} publications"),
+            (0, manifests),
+            SYNC_MANIFESTS,
+            0,
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // Maintenance deletes the manifests that are not retained, and only those: more
+    // than the 64 deletes between two revocation boundaries.
+    use futures::TryStreamExt;
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let publications = namespace.clone().join("publications");
+    let named: Vec<_> = store.list(Some(&publications)).try_collect().await.unwrap();
+    let strays: Vec<_> = (0..130)
+        .map(|i| publications.clone().join(format!("pub-{i:032x}.json")))
+        .collect();
+    for stray in &strays {
+        store.put(stray, "{}".into()).await.unwrap();
+    }
+    success(&config, &["writer", "maintain"]);
+    for stray in &strays {
+        assert!(matches!(
+            store.head(stray).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+    for kept in named {
+        store.head(&kept.location).await.unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Listings of the envelope log, and reads of an envelope, of the first read of a
+/// source among 128 waiting envelopes of others: its check and its preparation list
+/// once each and read only envelopes of the source, the check those of its kind, twice
+/// for a lost cursor, and the preparation those that wait. A permissions read that is refused because its
+/// cursor is lost reads at most one of them, and after a publication neither lists
+/// nor reads the log.
+const FIRST_READS: [(&str, [usize; 2]); 6] = [
+    ("content, nothing of its own in the log", [2, 0]),
+    ("permissions, three content envelopes wait", [2, 3]),
+    ("permissions, its cursor lost before a publication", [1, 1]),
+    ("content, its cursor lost, three of six wait", [3, 15]),
+    ("permissions, its cursor lost after a publication", [0, 0]),
+    ("three kinds in one command, four envelopes wait", [3, 4]),
+];
+
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_first_read_of_a_source_reads_no_envelope_of_another_source() {
+    let setup = setup_sized(Backend::Local, 8);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let template = incremental_source::envelopes(&worker)
+        .await
+        .swap_remove(0)
+        .1;
+    let others = (0..128).map(|n| {
+        let mut envelope = template.clone();
+        envelope.source_id = "other".into();
+        envelope.sequence = n + 1;
+        envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &envelope.namespace,
+            &envelope.source_id,
+            envelope.kind,
+            envelope.sequence,
+            envelope.rejection_generation,
+            envelope.cursor.start.as_deref(),
+            envelope.lease_generation,
+        );
+        let path = ns.clone().join("envelopes");
+        let path = path.join(format!("{}.json", envelope.envelope_id));
+        (path, write_contract(&envelope))
+    });
+    fyrr_reader::storage::test_store::seed_local_fixture(&loaded.config, others.collect()).unwrap();
+
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let observed = boundary::proxied(&worker, &proxy);
+    let mut found = Vec::new();
+    // `error` is what refuses the read.
+    let mut sync = |kinds: &[&str], error: Option<&str>| {
+        let mark = seen.len();
+        let output = hosts::worker_command(&observed)
+            .args(["writer", "sync", "incremental"])
+            .args(kinds.iter().flat_map(|kind| ["--kind", kind]))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            error.is_none(),
+            "{}",
+            report(&output)
+        );
+        if let Some(error) = error {
+            assert!(report(&output).contains(error), "{}", report(&output));
+        }
+        let requests = seen.all(mark);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        found.push([count("LIST envelopes"), count("GET envelopes/")]);
+    };
+    let content = |epoch: u64| {
+        let text = format!("fixture document {epoch}");
+        let content = json!([[incremental_source::doc("a", &format!("r{epoch}"), &text)]]);
+        incremental_source::input(&root, json!({"epoch":epoch,"content":content}));
+    };
+    let permissions = |epoch: u64| {
+        let readers = if epoch.is_multiple_of(2) {
+            "grp:even"
+        } else {
+            "grp:odd"
+        };
+        let root_rights = json!({"id":"a","revision":format!("p{epoch}"),"readers":[readers]});
+        incremental_source::input(&root, json!({"epoch":epoch,"permissions":[[root_rights]]}));
+    };
+    let plain = |kind| hosts::worker_sync(&worker, &["incremental", "--kind", kind]);
+    let cursor = |kind| {
+        ns.clone()
+            .join("cursors")
+            .join(format!("incremental-{kind}.json"))
+    };
+    let lost = async |kind| {
+        let bytes = store
+            .get(&cursor(kind))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        store.delete(&cursor(kind)).await.unwrap();
+        bytes
+    };
+
+    content(1);
+    sync(&["content"], None);
+    for epoch in [2, 3] {
+        content(epoch);
+        plain("content");
+    }
+    permissions(4);
+    sync(&["permissions"], None);
+    for epoch in [5, 6] {
+        permissions(epoch);
+        plain("permissions");
+    }
+    let kept = lost("permissions").await;
+    sync(&["permissions"], Some("permission_cursor_lost"));
+    store
+        .put(&cursor("permissions"), kept.into())
+        .await
+        .unwrap();
+    incremental_source::publish(&commit);
+    for epoch in [7, 8, 9] {
+        content(epoch);
+        plain("content");
+    }
+    // A content envelope of the publication is in the log, too.
+    lost("content").await;
+    content(10);
+    sync(&["content"], None);
+    let kept = lost("permissions").await;
+    sync(&["permissions"], Some("permission_cursor_lost"));
+    store
+        .put(&cursor("permissions"), kept.into())
+        .await
+        .unwrap();
+    incremental_source::input(&root, json!({"epoch":10}));
+    sync(&["content", "permissions", "members"], None);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        found,
+        FIRST_READS.map(|(_, budget)| budget),
+        "[listings, reads] of {:?}",
+        FIRST_READS.map(|(read, _)| read)
+    );
+    incremental_source::publish(&commit);
+    let rows = incremental_source::rows(&worker).await;
+    let revisions = fyrr_writer::apply::strings(&rows, "source_revision").unwrap();
+    assert_eq!(revisions.value(0), "r10");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A permissions read whose batches change nothing writes the cursor three times: to
+/// take its lease, with the end of the read, and to give the lease back.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_permissions_read_that_changes_nothing_writes_its_cursor_three_times() {
+    let setup = setup_sized(Backend::Local, 8);
+    let (worker, commit, root) =
+        incremental_source::fixture_host_at(8, true, "dense-fixture", setup);
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,"permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    hosts::worker_sync(
+        &boundary::proxied(&worker, &proxy),
+        &["incremental", "--kind", "permissions"],
+    );
+    let mut writes = seen.all(0);
+    writes.retain(|request| writes_storage(request));
+    assert_eq!(writes, ["PUT cursors/incremental-permissions.json"; 3]);
+    let loaded = fyrr_core::config::load(&worker).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let path = ns.join("cursors").join("incremental-permissions.json");
+    let cursor: fyrr_core::connector::CursorState =
+        fyrr_reader::storage::read_contract(store.as_ref(), &path)
+            .await
+            .unwrap();
+    assert_eq!(cursor.cursor.as_deref(), Some("2-0"));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// What `writer status` and `writer commit --receipt` read of the publication
+/// chain, on a namespace with four retained publications.
+/// Each manifest is named by its place in the chain, `p0` the served one.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_and_receipts_read_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let seen = Seen::default();
+    let (proxied, stop, _observer) = behind(root.join("proxied.toml"), &text, seen.hook());
+    let mut texts = Vec::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        let committed = success(&config, &["writer", "commit"]);
+        ids.push(committed["envelope_ids"][0].as_str().unwrap().to_owned());
+    }
+    // Status walks the whole chain for its warning, so it names every manifest.
+    let mut names = Vec::<String>::new();
+    let mut read = |args: &[&str]| {
+        let mark = seen.len();
+        let out = run(&proxied, args);
+        assert!(out.status.success(), "{}", super::report(&out));
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| {
+                if let Some(path) = request.strip_prefix("GET publications/") {
+                    let at = names
+                        .iter()
+                        .position(|name| name == path)
+                        .unwrap_or_else(|| {
+                            names.push(path.to_owned());
+                            names.len() - 1
+                        });
+                    Some(format!("p{at}"))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let status = read(&["writer", "status"]);
+    let newest = read(&["writer", "commit", "--receipt", &ids[3]]);
+    let oldest = read(&["writer", "commit", "--receipt", &ids[0]]);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // Status: the served manifest, and the walk of the purge check.
+    assert_eq!(
+        [status.join(" "), newest.join(" "), oldest.join(" ")],
+        ["p0 p1 p2 p3", "p0", "p0 p1 p2 p3"],
+        "writer status, the newest receipt, the oldest receipt"
+    );
+}
+
+/// What `writer status` reads of the publication chain and its cut when no envelope is
+/// stored.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn status_without_envelopes_reads_the_chain_no_more_than_main() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut texts = Vec::new();
+    for i in 0..4 {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        success(&config, &["writer", "commit"]);
+    }
+    // A copy has the rows of its source and none of its envelopes.
+    let copy = super::namespaces::elsewhere(&config, "copy", None);
+    super::namespaces::copied(&config, &copy);
+    for _ in 0..2 {
+        success(&copy, &["writer", "maintain"]);
+    }
+    for source in ["allowed", "denied"] {
+        success(&config, &["writer", "source", "purge", source, "--confirm"]);
+    }
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint.clone(), stop.clone(), seen.hook());
+    // GETs of one status: the served manifest, the most of any older one and the cut.
+    let read = |config: &Path| {
+        let mark = seen.len();
+        let status = success(
+            &super::boundary::proxied(config, &observed),
+            &["writer", "status"],
+        );
+        assert_eq!(status["envelopes"], 0);
+        assert_eq!(status["pending_envelopes"], 0);
+        let requests = seen.all(mark);
+        let mut manifests = std::collections::BTreeMap::<_, usize>::new();
+        let mut first = None;
+        for request in &requests {
+            if let Some(path) = request.strip_prefix("GET publications/") {
+                first.get_or_insert(path);
+                *manifests.entry(path).or_default() += 1;
+            }
+        }
+        // Status reads the served manifest first.
+        let served = manifests.remove(first.unwrap()).unwrap();
+        let older = manifests.into_values().max().unwrap_or(0);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        [served, older, count("GET history-cut.json")]
+    };
+    let intact = read(&copy);
+    let purged = read(&config);
+    fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+    for config in [&copy, &config] {
+        for _ in 0..2 {
+            success(config, &["writer", "maintain"]);
+        }
+    }
+    let trimmed = read(&copy);
+    let trimmed_purged = read(&config);
+    for config in [&copy, &config] {
+        let loaded = fyrr_core::config::load(config).unwrap();
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let cut = fyrr_reader::storage::history_cut(store.as_ref(), &namespace).await;
+        assert!(cut.unwrap().is_some(), "maintenance trimmed the chain");
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    // The served manifest once, then the purge check, which walks the chain
+    // once.
+    assert_eq!(
+        [intact, purged, trimmed, trimmed_purged],
+        [[1, 1, 1]; 4],
+        "[served, an older one, cut] GETs: intact, purged, trimmed, trimmed and purged"
+    );
+}
+
+/// The storage requests of one `writer maintain` of a namespace with `publications`
+/// publications, by kind, of its first run and of a second, settled one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Maintained {
+    /// `GET publications/`.
+    manifests: usize,
+    /// The most `GET`s of one of them.
+    most_of_one: usize,
+    /// `LIST envelopes/`.
+    envelope_listings: usize,
+    /// `GET dataset.lance/_versions/`: the dataset opened, and older versions read.
+    versions: usize,
+    /// Every `DELETE`.
+    deletes: usize,
+}
+
+fn maintain_requests(publications: usize) -> [Maintained; 2] {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut texts = Vec::new();
+    for i in 0..publications {
+        texts.push((format!("{i}.txt"), format!("ledger entry {i}")));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        success(&config, &["writer", "commit"]);
+    }
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let proxied = super::boundary::proxied(&config, &observed);
+    let run = || {
+        let mark = seen.len();
+        success(&proxied, &["writer", "maintain"]);
+        let requests = seen.all(mark);
+        let count = |part: &str| requests.iter().filter(|r| r.starts_with(part)).count();
+        let mut manifests = std::collections::BTreeMap::<_, usize>::new();
+        for request in &requests {
+            if let Some(path) = request.strip_prefix("GET publications/") {
+                *manifests.entry(path.to_owned()).or_default() += 1;
+            }
+        }
+        Maintained {
+            manifests: count("GET publications/"),
+            most_of_one: manifests.into_values().max().unwrap_or(0),
+            envelope_listings: count("LIST envelopes/"),
+            versions: count("GET dataset.lance/_versions/"),
+            deletes: count("DELETE "),
+        }
+    };
+    let runs = [run(), run()];
+    stop.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    runs
+}
+
+/// What one `writer maintain` asks of storage at two history lengths (#756), measured
+/// on main after #862, #882 and #893. Raise a figure only on purpose.
+///
+/// - The publication chain is read once: each further publication adds one `GET
+///   publications/` (main walked it twice), and no manifest is read more than three
+///   times in a run (the served one: before #893 maintenance read back each
+///   manifest it wrote).
+/// - The envelope listings do not grow with the history.
+/// - A settled run deletes nothing, and the merge phase opens no index with one
+///   segment (#882): its version reads stay at what the history costs.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_maintenance_run_reads_each_publication_once_on_storage() {
+    let [short_first, short_settled] = maintain_requests(4);
+    let [long_first, long_settled] = maintain_requests(12);
+    let all = [short_first, short_settled, long_first, long_settled];
+    for (first, settled) in [(short_first, short_settled), (long_first, long_settled)] {
+        assert!(first.deletes > 0 && settled.deletes == 0, "{all:?}");
+    }
+    for (short, long) in [(short_first, long_first), (short_settled, long_settled)] {
+        assert!(long.manifests <= short.manifests + (12 - 4), "{all:?}");
+        assert_eq!(long.envelope_listings, short.envelope_listings, "{all:?}");
+    }
+    assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
+    // Measured: 25, 26, 33 and 34 manifests; 300, 94, 354 and 143 version reads.
+    assert!(
+        short_first.manifests <= 25 && long_settled.manifests <= 34,
+        "{all:?}"
+    );
+    assert!(
+        short_first.versions <= 300 && long_first.versions <= 354,
+        "{all:?}"
+    );
+    assert!(
+        short_settled.versions <= 94 && long_settled.versions <= 143,
+        "{all:?}"
+    );
+}
+
+/// `writer source purge` reads only the envelopes of the source it plans for (an
+/// envelope's ID states its source), and `writer source retire` of a configured
+/// source reads none (#912).
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    success(&config, &["writer", "namespace", "create"]);
+    // Envelopes of both sources, `allowed` and `denied`, wait.
+    sync_texts(
+        &config,
+        &root,
+        &[("a.txt", "ledger entry a"), ("b.txt", "ledger entry b")],
+    );
+    let seen = Seen::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (observed, _observer) = proxy_at_boundary(endpoint, stop.clone(), seen.hook());
+    let proxied = super::boundary::proxied(&config, &observed);
+    let envelopes = |args: &[&str]| {
+        let mark = seen.len();
+        success(&proxied, args);
+        seen.all(mark)
+            .into_iter()
+            .filter_map(|request| request.strip_prefix("GET envelopes/").map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let planned = envelopes(&["writer", "source", "purge", "denied"]);
+    let retired = envelopes(&["writer", "source", "retire", "allowed"]);
+    stop.store(true, Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(!planned.is_empty(), "the plan reads the source's envelopes");
+    assert!(
+        planned.iter().all(|path| path.starts_with("env-denied-")),
+        "{planned:?}"
+    );
+    assert_eq!(retired, Vec::<String>::new());
+}

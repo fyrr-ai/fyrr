@@ -1,0 +1,443 @@
+//! The answer of a write whose publication was lost, killed or failed
+//! anywhere: what the publication holds, once.
+use super::*;
+
+/// A publication whose head was written and whose answer was lost is not made
+/// again: the request is answered from it, with what it changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage() {
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    // Maintenance would publish too.
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let (gate, hook) = RequestGate::rejecting(|request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["content"]["sequence"] == 2)
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let first = json!({"settings": {"attributes": {"owner": "string"}},
+        "upserts": [{"id": "d", "text": "d", "vector": vector(0, 1024)}]});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+    let patch = json!({"patches": [{"id": "d", "owner": "ann"}],
+        "conditions": {"d": {"field": "owner", "op": "eq", "value": null}}});
+    let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &patch), async {
+        tokio::task::block_in_place(|| gate.entered());
+        gate.release();
+    });
+    assert_eq!(
+        answer,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
+        )
+    );
+    assert_eq!(super::hosts::publication(&config).await.1.sequence, 2);
+    drop(writer);
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(log.contains("code=head_cas_failed"), "{log}");
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A conditional write is counted as its publication applied it, also when another
+/// process overwrites its document before the request is answered, and when the
+/// answer of the head is lost meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_counts_what_its_own_publication_applied_on_storage() {
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    for lost in [false, true] {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // Maintenance would publish too.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        let held = |request: &str, body: &[u8], after: bool| {
+            after
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && serde_json::from_slice::<Value>(body)
+                    .is_ok_and(|head| head["content"]["sequence"] == 2)
+        };
+        let (gate, hook) = match lost {
+            true => RequestGate::rejecting(held),
+            false => RequestGate::new(held),
+        };
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+        let gate = gate; // Released before the proxy is joined.
+        let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let row = |id: &str, owner: Value| json!({"id": id, "text": id, "vector": vector(0, 1024), "owner": owner});
+        let first = json!({"settings": {"attributes": {"owner": "string"}},
+            "upserts": [row("a", Value::Null), row("b", Value::Null), row("c", json!("cy"))]});
+        assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await.0, 200);
+        let free = json!({"field": "owner", "op": "eq", "value": null});
+        let claim = json!({
+            "patches": [{"id": "a", "owner": "ann"}],
+            "upserts": [row("b", json!("ann")), row("c", json!("ann"))],
+            "deletes": ["gone"],
+            "conditions": {"a": free, "b": free, "c": free, "gone": free}});
+        let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &claim), async {
+            tokio::task::block_in_place(|| gate.entered());
+            // The lease of the writer runs out.
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let other = another(&config, &root, address, "other").await;
+            let over = json!({"upserts": [row("a", json!("bob"))], "deletes": ["b"]});
+            assert_eq!(other.post(WRITE_KEY, "dense-fixture", &over).await.0, 200);
+            drop(other);
+            gate.release();
+        });
+        assert_eq!(
+            answer,
+            (
+                200,
+                json!({"upserted": 1, "deleted": 0, "patched": 1, "skipped": 2})
+            ),
+            "lost: {lost}"
+        );
+        let (_, manifest) = super::hosts::publication(&config).await;
+        assert_eq!(manifest.sequence, 3, "lost: {lost}");
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// What happens between the head whose answer is lost and the next try.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// Another process publishes.
+    Publication,
+    /// Another process publishes, and maintenance cuts the history before that.
+    Cut,
+}
+
+/// Two writes share a publication that refuses the second, whose rows are gone
+/// meanwhile, and its head's answer is lost, the head written or not.
+async fn lost_head(written: bool, meanwhile: Meanwhile) {
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    let (gate, hook) = RequestGate::rejecting(move |request, body, after| {
+        after == written
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["content"]["sequence"] == 2)
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let gate = gate; // Released before the proxy is joined.
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = writer.post(WRITE_KEY, "dense-fixture", &row("first")).await;
+    assert_eq!(first.0, 200);
+    let before = objects(&config, "dataset.lance/data");
+    let lease = held_lease(&config).await;
+    let (taken, refused) = (row("taken"), row("refused"));
+    let between = async {
+        staged(&config, before.len(), 1).await;
+        let rows = objects(&config, "dataset.lance/data");
+        enqueued(&writer, &config, before.len(), 2).await;
+        let both = objects(&config, "dataset.lance/data");
+        let gone = both.difference(&rows).next().unwrap();
+        let file = storage(&config).join("dataset.lance/data").join(gone);
+        std::fs::rename(&file, file.with_extension("gone")).unwrap();
+        lease.release().await.unwrap();
+        tokio::task::block_in_place(|| gate.entered());
+        if meanwhile != Meanwhile::Nothing {
+            fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
+            let other = another(&config, &root, address, "other").await;
+            let answer = other.post(WRITE_KEY, "dense-fixture", &row("other")).await;
+            assert_eq!(answer.0, 200, "{answer:?}");
+            drop(other);
+        }
+        if meanwhile == Meanwhile::Cut {
+            fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
+            for _ in 0..2 {
+                run_when_free(&config, &["writer", "maintain"]).await;
+            }
+        }
+        std::fs::rename(file.with_extension("gone"), &file).unwrap();
+        gate.release();
+    };
+    let second = async {
+        staged(&config, before.len(), 1).await;
+        writer.post(WRITE_KEY, "dense-fixture", &refused).await
+    };
+    let (one, two, ()) = tokio::join!(
+        writer.post(WRITE_KEY, "dense-fixture", &taken),
+        second,
+        between
+    );
+    let case = format!("written: {written}, {meanwhile:?}");
+    let ok = (200, json!({"upserted": 1, "deleted": 0}));
+    let unknown = (503, json!({"error": "outcome_unknown"}));
+    let expected = match (written, meanwhile) {
+        (true, Meanwhile::Cut) => (unknown.clone(), unknown),
+        (true, _) => (ok, (409, json!({"error": "rejected"}))),
+        // Neither was published: both are judged again, with the rows back.
+        (false, _) => (ok.clone(), ok),
+    };
+    assert_eq!((one, two), expected, "{case}");
+    let count = async |id: &str| {
+        stored(&config, &format!("root_id = '{id}'"))
+            .await
+            .num_rows()
+    };
+    assert_eq!(count("taken").await, 1, "{case}");
+    assert_eq!(count("refused").await, usize::from(!written), "{case}");
+    let other = usize::from(meanwhile != Meanwhile::Nothing);
+    assert_eq!(count("other").await, other, "{case}");
+    drop(writer);
+    let manifest = super::hosts::publication(&config).await.1;
+    if meanwhile != Meanwhile::Cut {
+        assert_eq!(manifest.sequence, 2 + other as u64, "{case}");
+    }
+    assert_eq!(manifest.envelope_ids, [""; 0]);
+    assert!(objects(&config, "rejections").is_empty());
+    let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(log.contains("code=head_cas_failed"), "{log}");
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A publication whose head is served although its answer was lost is found by the
+/// next try, and each write of it gets the answer it had there, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_is_what_the_publication_holds_on_storage() {
+    lost_head(true, Meanwhile::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_is_found_behind_another_publication_on_storage() {
+    lost_head(true, Meanwhile::Publication).await;
+}
+
+/// Out of the kept history it is not known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage() {
+    lost_head(true, Meanwhile::Cut).await;
+}
+
+/// One whose head was never written is published by the next try, also after another
+/// publication took its sequence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_head_that_was_not_written_is_published_again_on_storage() {
+    lost_head(false, Meanwhile::Nothing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_head_whose_sequence_another_took_is_published_again_on_storage() {
+    lost_head(false, Meanwhile::Publication).await;
+}
+
+/// Storage fails one write of a request, before it or after it, whichever: the one
+/// answer is what storage holds, and the rows are there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real HTTP, CLI and local storage; scripts/ci"]
+async fn identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage() {
+    use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    // The writes to pass, and whether the next one fails before it or after it.
+    let fault = Arc::new(Mutex::new(None::<(usize, bool)>));
+    let armed = fault.clone();
+    let lost = Mutex::new(None::<String>);
+    let hook: BoundaryHook = Arc::new(move |request: &str, _: &[u8], after: bool| {
+        if !request.starts_with("PUT ") {
+            return false;
+        }
+        let mut lost = lost.lock().unwrap();
+        if after {
+            return lost.take_if(|at| at == request).is_some();
+        }
+        let mut armed = armed.lock().unwrap();
+        match *armed {
+            Some((0, false)) => {
+                *armed = None;
+                true
+            }
+            Some((0, true)) => {
+                *armed = None;
+                *lost = Some(request.to_owned());
+                false
+            }
+            Some((n, after)) => {
+                *armed = Some((n - 1, after));
+                false
+            }
+            None => false,
+        }
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _guard) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    let writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+    let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
+    let first = writer.post(WRITE_KEY, "dense-fixture", &row("first")).await;
+    assert_eq!(first.0, 200);
+    let mut published = 0;
+    for after in [false, true] {
+        for writes in 0.. {
+            let id = format!("{after}-{writes}");
+            *fault.lock().unwrap() = Some((writes, after));
+            let answer = writer.post(WRITE_KEY, "dense-fixture", &row(&id)).await;
+            let failed = fault.lock().unwrap().take().is_none();
+            let rows = stored(&config, &format!("root_id = '{id}'"))
+                .await
+                .num_rows();
+            match answer.0 {
+                200 => assert_eq!(rows, 1, "{id}"),
+                503 => assert!(failed && rows <= 1, "{id}: {answer:?}, {rows} rows"),
+                _ => panic!("{id}: {answer:?}"),
+            }
+            published += usize::from(answer.0 == 200);
+            if !failed {
+                assert!(writes > 4, "{writes} writes");
+                break;
+            }
+        }
+    }
+    assert!(published > 4, "{published} of them published");
+    drop(writer);
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A writer killed while it publishes a request, at the boundaries of
+/// `coordination_crash_boundaries_on_storage`, sends no answer, and the
+/// namespace serves the old head, or the whole request once the head was
+/// written. The repeat is answered 200 and leaves the documents of the request,
+/// once each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage() {
+    use super::boundary::{RequestGate, proxied, proxy_at_boundary};
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
+    let cases = [
+        ("lance-not-sent", "/_versions/", false, false),
+        ("lance-applied-without-response", "/_versions/", true, false),
+        ("manifest-not-sent", "/publications/", false, false),
+        ("head-not-sent", "/head.json", false, false),
+        // The head of the attribute that the request adds, before its rows.
+        ("policy-head-not-sent", "/head.json", false, false),
+        ("head-response-lost", "/head.json", true, true),
+    ];
+    for (name, boundary, after, published) in cases {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        // Maintenance would publish too.
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        embed(&root, &["blue shirt", "red hat", "green coat"]);
+        let namespace = "dense-fixture";
+        let attributes = match name {
+            "policy-head-not-sent" => json!({}),
+            _ => json!({"price": "float"}),
+        };
+        let writer = Writer::start(&config, &root, address).await;
+        let first = json!({"settings": {"attributes": attributes}, "upserts": [
+            {"id": "kept", "text": "blue shirt"}, {"id": "gone", "text": "red hat"}]});
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &first).await,
+            (200, json!({"upserted": 2, "deleted": 0}))
+        );
+        drop(writer);
+        // The served documents: all, those before the request, those after it.
+        let served = async || {
+            let rows = async |filter| stored(&config, filter).await.num_rows();
+            (
+                rows("true").await,
+                rows("searchable_text IN ('blue shirt', 'red hat')").await,
+                rows("root_id IN ('kept', 'new') AND searchable_text = 'green coat'").await,
+            )
+        };
+        let (before, whole) = ((2, 2, 0), (2, 0, 2));
+        assert_eq!(served().await, before, "{name}");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (gate, hook) = RequestGate::rejecting(move |request, body, response| {
+            request.starts_with("PUT ")
+                && request.contains(boundary)
+                && response == after
+                && (boundary != "/head.json"
+                    || serde_json::from_slice::<Value>(body)
+                        .is_ok_and(|head| head["content"]["sequence"] == 2))
+        });
+        let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+        let (proxy, proxy_guard) = proxy_at_boundary(endpoint, stop.clone(), hook);
+        let gate = gate; // Release a blocked request before joining the proxy on unwind.
+        let mut writer = Writer::start(&proxied(&config, &proxy), &root, address).await;
+        let request = json!({"deletes": ["gone"], "upserts": [
+            {"id": "kept", "text": "green coat", "price": 1.5}, {"id": "new", "text": "green coat"}]});
+        let unanswered = tokio::spawn(
+            writer
+                .documents(namespace)
+                .bearer_auth(secret(WRITE_KEY))
+                .json(&request)
+                .send(),
+        );
+        gate.entered();
+        stop.store(true, Ordering::SeqCst);
+        writer.child.kill().unwrap();
+        let answer = unanswered.await.unwrap();
+        assert!(answer.is_err(), "{name}: {answer:?}");
+        drop(writer);
+        gate.release();
+        drop(proxy_guard);
+        assert_eq!(
+            served().await,
+            if published { whole } else { before },
+            "{name}"
+        );
+
+        // The killed writer cannot release its lease: advance past its deadline.
+        let (held, _) = super::hosts::publication(&config).await;
+        let remaining = held.lease.unwrap().expires_at - fyrr_core::clock::now();
+        fyrr_core::clock::advance(
+            remaining.to_std().unwrap_or_default() + Duration::from_millis(50),
+        )
+        .unwrap();
+        let writer = Writer::start(&config, &root, address).await;
+        assert_eq!(
+            writer.post(WRITE_KEY, namespace, &request).await,
+            (200, json!({"upserted": 2, "deleted": 1})),
+            "{name}"
+        );
+        drop(writer);
+        assert_eq!(served().await, whole, "{name}");
+        assert_eq!(
+            success(&config, &["writer", "verify"])["verified"],
+            true,
+            "{name}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

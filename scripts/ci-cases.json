@@ -138,12 +138,12 @@
     "kind": "rust",
     "backend": "local",
     "cases": {
-      "full:fyrr:test:integration/dense_path::storage_budget::a_writer_service_without_sources_or_committer_reads_nothing": {"tier": "full", "seconds": 32.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_reads_each_of_100_idle_namespaces_once_an_hour": {"tier": "full", "seconds": 74.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_reads_one_idle_namespace_once_an_hour": {"tier": "full", "seconds": 84.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 130.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_with_a_directory_reads_no_identity_input": {"tier": "full", "seconds": 84.5},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_without_sources_reads_the_head_once_a_tick": {"tier": "full", "seconds": 55.4}
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::a_writer_service_without_sources_or_committer_reads_nothing": {"tier": "full", "seconds": 32.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_reads_each_of_100_idle_namespaces_once_an_hour": {"tier": "full", "seconds": 74.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_reads_one_idle_namespace_once_an_hour": {"tier": "full", "seconds": 84.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 130.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_with_a_directory_reads_no_identity_input": {"tier": "full", "seconds": 84.5},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_without_sources_reads_the_head_once_a_tick": {"tier": "full", "seconds": 55.4}
     }
   },
   "local-storage-writer-service": {
@@ -151,16 +151,16 @@
     "kind": "rust",
     "backend": "local",
     "cases": {
-      "full:fyrr:test:integration/dense_path::storage_budget::a_publishing_writer_service_reads_the_newest_index_segments": {"tier": "full", "seconds": 29.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_writer_service_maintains_the_namespace_it_serves": {"tier": "full", "seconds": 31.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_writer_service_publishing_four_namespaces_reads_the_newest_segments_of_each": {"tier": "full", "seconds": 28.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_after_a_purge_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 52.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_stays_idle_after_it_publishes_a_new_version": {"tier": "full", "seconds": 102.6},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_budget_of_one": {"tier": "full", "seconds": 77.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_with_held_back_content_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 80.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::one_api_write_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 54.6},
-      "full:fyrr:test:integration/dense_path::storage_budget::one_conditional_api_write_stays_within_the_same_storage_request_budget": {"tier": "full", "seconds": 36.1},
-      "full:fyrr:test:integration/dense_path::storage_budget::requests_to_the_write_api_read_the_published_keys_one_read_at_a_time": {"tier": "full", "seconds": 24.5}
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_publishing_writer_service_reads_the_newest_index_segments": {"tier": "full", "seconds": 29.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_writer_service_maintains_the_namespace_it_serves": {"tier": "full", "seconds": 31.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::a_writer_service_publishing_four_namespaces_reads_the_newest_segments_of_each": {"tier": "full", "seconds": 28.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_after_a_purge_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 52.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_stays_idle_after_it_publishes_a_new_version": {"tier": "full", "seconds": 102.6},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_that_wrote_to_many_namespaces_stays_within_the_budget_of_one": {"tier": "full", "seconds": 77.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_with_held_back_content_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 80.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::one_api_write_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 54.6},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::one_conditional_api_write_stays_within_the_same_storage_request_budget": {"tier": "full", "seconds": 36.1},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_service::requests_to_the_write_api_read_the_published_keys_one_read_at_a_time": {"tier": "full", "seconds": 24.5}
     }
   },
   "local-storage-writer": {
@@ -183,14 +183,14 @@
       "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535},
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},
       "full:fyrr:test:integration/dense_path::local_storage::local_storage_publishes_and_serves_with_permission_filtering": {"tier": "quick", "seconds": 31.39},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_first_read_of_a_source_reads_no_envelope_of_another_source": {"tier": "full", "seconds": 14.2},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_maintenance_run_reads_each_publication_once_on_storage": {"tier": "full", "seconds": 60},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_permissions_read_that_changes_nothing_writes_its_cursor_three_times": {"tier": "full", "seconds": 19.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_source_command_reads_only_the_envelopes_of_its_source_on_storage": {"tier": "full", "seconds": 20},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_sync_with_nothing_due_reads_the_policy_once": {"tier": "full", "seconds": 17.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8}
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_first_read_of_a_source_reads_no_envelope_of_another_source": {"tier": "full", "seconds": 14.2},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_maintenance_run_reads_each_publication_once_on_storage": {"tier": "full", "seconds": 60},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_permissions_read_that_changes_nothing_writes_its_cursor_three_times": {"tier": "full", "seconds": 19.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_source_command_reads_only_the_envelopes_of_its_source_on_storage": {"tier": "full", "seconds": 20},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_with_nothing_due_reads_the_policy_once": {"tier": "full", "seconds": 17.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8}
     }
   },
   "local-storage-reader-requests": {
@@ -212,16 +212,16 @@
       "full:fyrr:test:integration/dense_path::corrections::local::local_native_observer_preserves_warm_mirror_reads": {"tier": "full", "seconds": 11.2},
       "full:fyrr:test:integration/dense_path::maintenance::maintenance_reader_switch_keeps_inflight_pin_and_evicts_old_mirror_on_local_storage": {"tier": "full", "seconds": 31.389},
       "full:fyrr:test:integration/dense_path::mirror_identity::running_http_reader_never_serves_a_revoked_grant_of_a_replaced_namespace_on_local_storage": {"tier": "quick", "seconds": 42.059},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_cached_read_waits_behind_an_earlier_strong_one": {"tier": "full", "seconds": 16.6},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_failed_check_fails_only_the_requests_main_holds": {"tier": "full", "seconds": 22.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_failed_check_fails_the_strong_reads_main_holds_beside_a_cached_one": {"tier": "full", "seconds": 18.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_reader_stopped_a_second_past_its_check_answers_from_the_new_publication": {"tier": "full", "seconds": 39.7},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_reader_stopped_past_its_check_answers_from_the_new_publication": {"tier": "full", "seconds": 45.8},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_request_during_the_checks_identity_read_reads_it_not_again": {"tier": "full", "seconds": 23.2},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_strong_read_checks_the_head_and_never_answers_from_a_held_view": {"tier": "full", "seconds": 15.6},
-      "full:fyrr:test:integration/dense_path::storage_budget::readiness_follows_an_identity_only_change": {"tier": "full", "seconds": 36.2},
-      "full:fyrr:test:integration/dense_path::storage_budget::readiness_reads_no_storage_and_follows_the_version_check": {"tier": "full", "seconds": 24.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::revoke_binds_a_request_two_intervals_later_while_the_version_check_waits": {"tier": "full", "seconds": 29.5}
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_cached_read_waits_behind_an_earlier_strong_one": {"tier": "full", "seconds": 16.6},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_failed_check_fails_only_the_requests_main_holds": {"tier": "full", "seconds": 22.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_failed_check_fails_the_strong_reads_main_holds_beside_a_cached_one": {"tier": "full", "seconds": 18.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_reader_stopped_a_second_past_its_check_answers_from_the_new_publication": {"tier": "full", "seconds": 39.7},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_reader_stopped_past_its_check_answers_from_the_new_publication": {"tier": "full", "seconds": 45.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_request_during_the_checks_identity_read_reads_it_not_again": {"tier": "full", "seconds": 23.2},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::a_strong_read_checks_the_head_and_never_answers_from_a_held_view": {"tier": "full", "seconds": 15.6},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::readiness_follows_an_identity_only_change": {"tier": "full", "seconds": 36.2},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::readiness_reads_no_storage_and_follows_the_version_check": {"tier": "full", "seconds": 24.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::version_checks::revoke_binds_a_request_two_intervals_later_while_the_version_check_waits": {"tier": "full", "seconds": 29.5}
     }
   },
   "local-storage-reader-prewarm": {
@@ -236,12 +236,12 @@
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_are_listed_within_the_prefix_of_the_key": {"tier": "quick", "seconds": 40.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_memory_budget": {"tier": "full", "seconds": 90.0},
       "full:fyrr:test:integration/dense_path::api_keys::namespaces_opened_by_path_stay_inside_the_mirror_budget": {"tier": "full", "seconds": 200.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_prewarm_in_progress_is_authorized_as_any_request": {"tier": "full", "seconds": 24.4},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_prewarm_stays_within_the_budget_of_a_first_request": {"tier": "full", "seconds": 19.3},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_prewarmed_namespace_is_awake_until_it_is_warm": {"tier": "full", "seconds": 36.0},
-      "full:fyrr:test:integration/dense_path::storage_budget::a_version_published_during_a_prewarm_is_warmed_in_its_place": {"tier": "full", "seconds": 30.2},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_http_reader_with_api_keys_reads_them_once_per_version_check": {"tier": "full", "seconds": 43.9},
-      "full:fyrr:test:integration/dense_path::storage_budget::warming_fills_the_vector_index_files_before_the_others": {"tier": "full", "seconds": 14.0}
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarm_in_progress_is_authorized_as_any_request": {"tier": "full", "seconds": 24.4},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarm_stays_within_the_budget_of_a_first_request": {"tier": "full", "seconds": 19.3},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_prewarmed_namespace_is_awake_until_it_is_warm": {"tier": "full", "seconds": 36.0},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::a_version_published_during_a_prewarm_is_warmed_in_its_place": {"tier": "full", "seconds": 30.2},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::an_http_reader_with_api_keys_reads_them_once_per_version_check": {"tier": "full", "seconds": 43.9},
+      "full:fyrr:test:integration/dense_path::storage_budget::prewarm::warming_fills_the_vector_index_files_before_the_others": {"tier": "full", "seconds": 14.0}
     }
   },
   "local-publication-lifecycle": {
@@ -404,8 +404,8 @@
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_real_s3": {"tier": "full", "seconds": 33.538},
       "full:fyrr:test:integration/dense_path::namespace_copy::overlapping_destinations_are_refused_on_real_s3": {"tier": "full", "seconds": 10.0},
       "full:fyrr:test:integration/dense_path::namespace_delete::delete_rejects_publication_after_verification_on_real_s3": {"tier": "full", "seconds": 10.0},
-      "full:fyrr:test:integration/dense_path::write_api::http_delete_needs_a_store_with_conditional_delete_on_real_s3": {"tier": "full", "seconds": 10.0},
-      "full:fyrr:test:integration/dense_path::write_api::rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3": {"tier": "full", "seconds": 10.0}
+      "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::http_delete_needs_a_store_with_conditional_delete_on_real_s3": {"tier": "full", "seconds": 10.0},
+      "full:fyrr:test:integration/dense_path::write_api::storage_failures::rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3": {"tier": "full", "seconds": 10.0}
     }
   },
   "external-keycloak": {
@@ -850,7 +850,7 @@
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3": {"tier": "full", "seconds": 47.886},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_real_s3": {"tier": "full", "seconds": 30},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_waiting_envelopes_are_read_conditionally_on_real_s3": {"tier": "full", "seconds": 30.86},
-      "full:fyrr:test:integration/dense_path::storage_budget::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0}
+      "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0}
     }
   }
 }

@@ -1,0 +1,454 @@
+//! The storage requests of a reader that opens a namespace, waits for its
+//! first commit, reports and lists namespaces.
+use super::*;
+
+/// The same for switching to a publication that adds one document, warming
+/// of the new generation included: 10 more than without the connector columns
+/// (the full-text index of the title costs one).
+const SWITCH_BUDGET: usize = 35;
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_running_reader_stays_within_its_storage_request_budget() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let text = checked_every(&config, "1s");
+    std::fs::write(&config, &text).unwrap();
+    publish_kept(&config, &root);
+
+    // Only the reader runs behind the observer; the writer keeps `config`.
+    let seen = Seen::default();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+
+    // Open, the first search and warming.
+    let started = std::time::Instant::now();
+    let mut client = super::mcp::Mcp::open(&reader);
+    let first = served(&mut client).unwrap().0;
+    seen.settle();
+    let allowed = head_reads_allowed(started.elapsed(), 1);
+    // The budgets are upper bounds: a detached observer would pass them.
+    let opened = seen.since(0);
+    assert!(
+        opened.0 >= 1 && !opened.1.is_empty(),
+        "the observer saw {} head reads and {} other requests while the reader opened",
+        opened.0,
+        opened.1.len()
+    );
+    within("open", opened, OPEN_BUDGET, allowed);
+
+    // A warm reader: searches cost nothing, an idle reader only checks.
+    let (mark, started) = (seen.len(), std::time::Instant::now());
+    for _ in 0..20 {
+        assert_eq!(served(&mut client).unwrap().0, first);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let allowed = head_reads_allowed(started.elapsed(), 0);
+    within("warm", seen.since(mark), 0, allowed);
+
+    // A new publication: one switch and its warming, then nothing again.
+    // The writer is not observed, so the mark can precede its commit.
+    let (mark, started) = (seen.len(), std::time::Instant::now());
+    sync_texts(&config, &root, &[("kept.txt", KEPT), ("extra.txt", EXTRA)]);
+    success(&config, &["writer", "commit"]);
+    let second = super::hosts::publication(&config).await.1.publication_id;
+    assert_ne!(second, first);
+    wait_until(
+        "the reader switches",
+        Duration::from_secs(60),
+        Duration::from_millis(250),
+        || match served(&mut client) {
+            Ok((publication, _)) if publication == second => Ok(()),
+            answer => Err(answer),
+        },
+    );
+    // A switched generation serves at once and is warmed 30 s later.
+    std::thread::sleep(Duration::from_secs(WARM_DELAY_SECS + 2));
+    seen.settle();
+    let allowed = head_reads_allowed(started.elapsed(), 1);
+    within("switch", seen.since(mark), SWITCH_BUDGET, allowed);
+
+    let (mark, started) = (seen.len(), std::time::Instant::now());
+    for _ in 0..20 {
+        served(&mut client).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    let allowed = head_reads_allowed(started.elapsed(), 0);
+    within("warm after the switch", seen.since(mark), 0, allowed);
+    // Mark teardown before the reader is killed mid-observation.
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Attributes of the namespace that measures the cost of one more.
+const ATTRIBUTES: usize = 64;
+/// Storage requests one declared attribute adds to opening a reader on an
+/// empty mirror and warming it: reads of its index files (1.8 measured with
+/// 64 attributes). Raise it only on purpose.
+const ATTRIBUTE_OPEN_BUDGET: usize = 2;
+
+/// The storage requests, other than the version check's, of a reader that
+/// opens a one-document namespace declaring `attributes` attributes, answers
+/// its first search and warms the generation.
+async fn open_requests(attributes: usize) -> usize {
+    let (config, root) = setup_on(Backend::Local);
+    let kinds = ["string", "int", "float", "bool", "datetime"];
+    let declared: Vec<_> = (0..attributes)
+        .map(|n| (format!("attribute_{n}"), kinds[n % kinds.len()]))
+        .collect();
+    let declared: Vec<_> = declared.iter().map(|(n, k)| (n.as_str(), *k)).collect();
+    let text = super::hosts::declare(&config, &declared)
+        .replace_exactly("# fyrr-test-head-check = every", "", 1)
+        .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1);
+    std::fs::write(&config, &text).unwrap();
+    publish_kept(&config, &root);
+    let seen = Seen::default();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let started = std::time::Instant::now();
+    let mut client = super::mcp::Mcp::open(&reader);
+    served(&mut client).unwrap();
+    seen.settle();
+    let allowed = head_reads_allowed(started.elapsed(), 1);
+    let opened = seen.since(0);
+    let requests = opened.1.len();
+    within(
+        &format!("open with {attributes} attributes"),
+        opened,
+        usize::MAX,
+        allowed,
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+    requests
+}
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn an_attribute_costs_a_reader_a_bounded_number_of_storage_requests() {
+    let without = open_requests(0).await;
+    let with = open_requests(ATTRIBUTES).await;
+    let added = with.saturating_sub(without);
+    eprintln!(
+        "budget attributes: {without} requests without, {with} with {ATTRIBUTES}: {added} added, {:.2} per attribute",
+        added as f64 / ATTRIBUTES as f64
+    );
+    assert!(
+        added <= ATTRIBUTES * ATTRIBUTE_OPEN_BUDGET,
+        "{ATTRIBUTES} attributes added {added} storage requests, budget {} each",
+        ATTRIBUTE_OPEN_BUDGET
+    );
+}
+
+/// Storage requests one declared vector attribute adds to a reader that opens
+/// a namespace on an empty mirror, warms it and answers a first search of each
+/// attribute: Lance opens an index when it is first searched, so the open
+/// itself costs none, and the first search reads the files of the index and of
+/// the column. Raise it only on purpose.
+const VECTOR_OPEN_BUDGET: usize = 2;
+// The most vector attributes a namespace declares cost a reader no more to open
+// than a whole namespace without any: `limits::schema::MAX_VECTOR_ATTRIBUTES` is
+// held to the measured cost.
+const _: () =
+    assert!(fyrr_core::limits::schema::MAX_VECTOR_ATTRIBUTES * VECTOR_OPEN_BUDGET <= OPEN_BUDGET);
+
+/// The storage requests, other than the version check's, of a reader that
+/// opens a one-document namespace written through the API with `vectors` named
+/// vector attributes, each with a vector and so an index, answers its first
+/// search, warms the generation, and answers a first search of each attribute.
+async fn vector_open_requests(vectors: usize) -> usize {
+    let (config, root) = setup_on(Backend::Local);
+    let address = free_address();
+    super::write_service::configure(&config, &address, "open = true");
+    let text = checked_every(&config, "1s");
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector.clone());
+    let writer = super::write_service::Writer::start(&config, &root, address).await;
+    let mut row = json!({"id": "kept", "text": "ledger", "vector": vector});
+    let mut declared = serde_json::Map::new();
+    for n in 0..vectors {
+        declared.insert(format!("v{n}"), json!({"dimensions": 8}));
+        let value: Vec<f32> = (0..8).map(|d| (((n + 1) * (d + 3)) as f32).sin()).collect();
+        row[format!("v{n}")] = json!(value);
+    }
+    let answer = writer
+        .post(
+            super::write_service::WRITE_KEY,
+            "dense-fixture",
+            &json!({"settings": {"vectors": declared}, "upserts": [row]}),
+        )
+        .await;
+    assert_eq!(answer, (200, json!({"upserted": 1, "deleted": 0})));
+    drop(writer);
+    let seen = Seen::default();
+    let (reader, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let started = std::time::Instant::now();
+    let mut client = super::mcp::Mcp::open(&reader);
+    served(&mut client).unwrap();
+    for n in 0..vectors {
+        let value: Vec<f32> = (0..8).map(|d| (((n + 1) * (d + 3)) as f32).sin()).collect();
+        let hits = super::mcp::body(client.call(
+            "search",
+            json!({"vector": value, "vector_attribute": format!("v{n}"), "output": "metadata"}),
+        ));
+        assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
+    }
+    seen.settle();
+    let allowed = head_reads_allowed(started.elapsed(), 1);
+    let opened = seen.since(0);
+    let requests = opened.1.len();
+    within(
+        &format!("open and search with {vectors} vector attributes"),
+        opened,
+        usize::MAX,
+        allowed,
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+    requests
+}
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+#[allow(clippy::print_stderr)]
+async fn a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests() {
+    const VECTORS: usize = fyrr_core::limits::schema::MAX_VECTOR_ATTRIBUTES;
+    let without = vector_open_requests(0).await;
+    let with = vector_open_requests(VECTORS).await;
+    let added = with.saturating_sub(without);
+    eprintln!(
+        "budget vectors: {without} requests without, {with} with {VECTORS}: {added} added, {:.2} per vector attribute",
+        added as f64 / VECTORS as f64
+    );
+    assert!(
+        added <= VECTORS * VECTOR_OPEN_BUDGET,
+        "{VECTORS} vector attributes added {added} storage requests ({without} without, {with} with), budget {VECTOR_OPEN_BUDGET} each"
+    );
+}
+
+/// `reader serve` over HTTP before its namespace has a content publication
+/// does not exit (#926): it answers every request, `/readyz` included,
+/// `503 publication_unavailable` until the first commit, then becomes ready on
+/// the same address and answers queries; SIGTERM ends it with success.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_reader_started_before_the_first_commit_waits_for_it() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let key = format!("fyrr_key_{:064}", 6);
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "1s")
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    let mut reader = super::http_reader::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_reader::Reader| {
+        reader.client.get(format!("{}/readyz", reader.base)).send()
+    };
+    // Several version checks pass with no publication: the reader keeps waiting.
+    let waiting = std::time::Instant::now() + Duration::from_secs(4);
+    let mut answered = 0;
+    while std::time::Instant::now() < waiting || answered == 0 {
+        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+        if let Ok(response) = readyz(&reader).await {
+            assert_eq!(response.status(), 503);
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error": "publication_unavailable"})
+            );
+            answered += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = reader
+        .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
+        .await;
+    assert_eq!(
+        (status, body),
+        (503, json!({"error": "publication_unavailable"}))
+    );
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    // The commit binds the declared key to the namespace, so it reads the key.
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(120),
+        Duration::from_millis(100),
+        async || {
+            assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+            let status = readyz(&reader).await.map(|response| response.status());
+            match status {
+                Ok(status) if status == 200 => Ok(()),
+                _ => Err((status, reader.stderr_text())),
+            }
+        },
+    )
+    .await;
+    let (status, body) = reader
+        .post(&key, "dense-fixture/query", &json!({"query": "ledger"}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["metadata"]["publication_id"].is_string(), "{body}");
+    reader.stop().await;
+}
+
+/// SIGHUP makes a reader that waits for the first content publication open the
+/// namespace at once, and does not end it (#926): its next version check is
+/// ten minutes away, yet it serves the first commit within seconds of the
+/// signal.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn sighup_makes_a_waiting_reader_look_at_once() {
+    let (config, root) = setup_on(Backend::Local);
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    assert_eq!(endpoint, "local-storage", "owned by the local CI row");
+    let key = format!("fyrr_key_{:064}", 6);
+    let text = format!(
+        "{}\n[[identity.api_keys]]\nname='budget'\nkey={{env='FYRR_BUDGET_KEY'}}\nreaders=['usr:budget']\n",
+        checked_every(&config, "10m")
+    );
+    std::fs::write(&config, &text).unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    let mut reader = super::http_reader::Reader::spawn_http(&config, &root);
+    let readyz = |reader: &super::http_reader::Reader| {
+        reader.client.get(format!("{}/readyz", reader.base)).send()
+    };
+    let status = async |reader: &mut super::http_reader::Reader| loop {
+        assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+        if let Ok(response) = readyz(reader).await {
+            return response.status().as_u16();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status(&mut reader).await, 503);
+    sync_texts(&config, &root, &[("kept.txt", KEPT)]);
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
+    // Without the signal the reader looks again in ten minutes.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(status(&mut reader).await, 503);
+    reader.signal("HUP");
+    wait_until_async(
+        "the reader is ready",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || match status(&mut reader).await {
+            200 => Ok(()),
+            code => Err((code, reader.stderr_text())),
+        },
+    )
+    .await;
+    reader.stop().await;
+}
+
+/// A namespace report is built from the head and one manifest at most.
+const REPORT_READS: usize = 2;
+
+/// `GET /v1/namespaces/{namespace}` answers from what the reader holds: it
+/// reads at most the head and one manifest, here nothing, and keeps the
+/// published keys to the version checks.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_namespace_report_reads_at_most_the_head_and_one_manifest() {
+    let (_, root, text, namespace, key) = keyed("roles=['list']");
+
+    let seen = Seen::default();
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    let ask = || {
+        reader
+            .client
+            .get(format!("{}/v1/namespaces/{namespace}", reader.base))
+            .bearer_auth(&key)
+            .send()
+    };
+    // The first request may wait for the reader's first version check.
+    let response = ask().await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    seen.settle();
+    let mark = seen.len();
+    for _ in 0..5 {
+        let response = ask().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["rows"].as_u64().unwrap() > 0, "{body}");
+        assert_eq!(body["unindexed"]["rows"], 0, "{body}");
+    }
+    let (heads, others) = seen.since(mark);
+    let others: Vec<_> = others
+        .into_iter()
+        .filter(|read| !read.ends_with("/api-keys.json"))
+        .collect();
+    assert!(
+        heads + others.len() <= REPORT_READS,
+        "5 reports read {heads} heads and {others:?}"
+    );
+    within(
+        "a namespace report",
+        (heads, others),
+        REPORT_READS,
+        REPORT_READS,
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `GET /v1/namespaces` is one delimited listing of `namespaces/`, 1 LIST
+/// request per 1,000 names, and nothing else: no head, no manifest.
+const LIST_REQUESTS: usize = 1;
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn listing_namespaces_is_one_delimited_listing() {
+    let (_, root, text, namespace, key) = keyed("roles=['list']");
+
+    let seen = Seen::default();
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let mut reader = super::http_reader::Reader::start_http(&observed, &root).await;
+    let ask = || {
+        reader
+            .client
+            .get(format!("{}/v1/namespaces", reader.base))
+            .bearer_auth(&key)
+            .send()
+    };
+    // The first request may wait for the reader's first version check.
+    let response = ask().await.unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    seen.settle();
+    let mark = seen.len();
+    for _ in 0..5 {
+        let response = ask().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["namespaces"], json!([namespace]), "{body}");
+    }
+    let (heads, others) = seen.since(mark);
+    let others: Vec<_> = others
+        .into_iter()
+        .filter(|read| !read.ends_with("/api-keys.json"))
+        .collect();
+    assert!(
+        others.iter().all(|request| request.contains("LISTDIR")),
+        "5 listings made {heads} head reads and {others:?}"
+    );
+    within(
+        "5 namespace listings",
+        (heads, others),
+        5 * LIST_REQUESTS,
+        0,
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.stop().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
