@@ -1,0 +1,39 @@
+# cargo-mutants scope for the critical modules: permissions and rights, write
+# API request parsing and validation, and the reader's mirror (about 1850 mutants).
+# Generated code, formatting and logging are left out.
+#
+# A whole module takes days on one host; run one package and the functions
+# that decide, against its unit tests, one cargo-mutants process at a time:
+#   cargo mutants --in-place -p fyrr-reader --features fyrr-reader/test-store \
+#     --re 'reader/row_masks.rs.* in admit' --timeout-multiplier 3 -- --lib
+# fyrr-writer needs `--features fyrr-reader/test-store` too. For fyrr-core,
+# pass `-- --lib --tests`: its contract tests are integration tests.
+examine_globs = [
+  # permissions and rights
+  "crates/fyrr-core/src/identity.rs",
+  "crates/fyrr-core/src/config/api_key.rs",
+  "crates/fyrr-reader/src/reader/row_masks.rs",
+  "crates/fyrr-reader/src/reader/authorization.rs",
+  "crates/fyrr-reader/src/reader/scope.rs",
+  "crates/fyrr-reader/src/auth.rs",
+  "crates/fyrr-reader/src/http/admission.rs",
+  "crates/fyrr-reader/src/hashing.rs",
+  "crates/fyrr-writer/src/membership.rs",
+  "crates/fyrr-writer/src/directory.rs",
+  "crates/fyrr-writer/src/apply/permissions.rs",
+  "crates/fyrr-writer/src/prepare/permissions.rs",
+  # write API parsing and validation
+  "crates/fyrr-writer/src/write_api.rs",
+  "crates/fyrr-writer/src/write_api/*.rs",
+  # mirror
+  "crates/fyrr-reader/src/mirror.rs",
+  "crates/fyrr-reader/src/mirror/range.rs",
+  "crates/fyrr-reader/src/mirror/watch.rs",
+  "crates/fyrr-reader/src/mirror/backend.rs",
+]
+exclude_re = [
+  # Diagnostics: formatting and logging.
+  "<impl .*(Debug|Display) for ",
+  "::fmt -> ",
+  "::expecting -> ",
+]
