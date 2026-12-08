@@ -172,7 +172,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Read the mbx pin (mise.toml)
         id: mbx
@@ -181,7 +181,7 @@ jobs:
 
       - name: Shared Cargo compilation cache
         if: steps.quickstart-binary.outputs.cache-hit != 'true'
-        uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
@@ -293,14 +293,14 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
           rustup default "$channel"
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Read the mbx pin (mise.toml)
         id: mbx
         run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Shared Cargo compilation cache
-        uses: jdx/mr-boxington-action@b3ef673bd77c5426927fe8836c6185cdae04c2dd # v1
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
