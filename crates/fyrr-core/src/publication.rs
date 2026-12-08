@@ -177,10 +177,12 @@ impl NamespaceSettings {
             return Err(format!("settings.{key} is missing"));
         }
         for key in COMPLETE_MEMBERS {
-            if let (Some(stored), Some(defaults)) = (
-                stored.get(key).and_then(|v| v.as_object()),
-                defaults.get(key).and_then(|v| v.as_object()),
-            ) && let Some(member) = missing(stored, defaults)
+            let group = stored
+                .get(key)
+                .and_then(|value| value.as_object())
+                .ok_or_else(|| format!("settings.{key} must be an object"))?;
+            if let Some(defaults) = defaults[key].as_object()
+                && let Some(member) = missing(group, defaults)
             {
                 return Err(format!("settings.{key}.{member} is missing"));
             }

@@ -301,6 +301,18 @@ fn a_stored_document_names_every_setting() {
         jsonschema::validator_for(&common::read_json("schemas/policy-artifact.schema.json"))
             .expect("policy schema");
     assert!(validator.is_valid(&policy));
+    for group in ["retrieval", "analyzer"] {
+        let mut policy = policy.clone();
+        let mut manifest = manifest.clone();
+        policy["settings"][group] = json!([]);
+        manifest["settings"][group] = json!([]);
+        assert!(!validator.is_valid(&policy), "schema: {group}");
+        assert!(parse::<PolicyArtifact>(&policy).is_err(), "policy: {group}");
+        assert!(
+            parse::<ContentManifest>(&manifest).is_err(),
+            "manifest: {group}"
+        );
+    }
     for (group, member) in [
         ("retrieval", "dense_weight"),
         ("analyzer", "max_token_length"),
