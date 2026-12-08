@@ -1,8 +1,9 @@
 //! Host-local, source-lease-owned document cache for live provider vectors.
 use crate::{Result, WriterError};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -348,7 +349,11 @@ fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Op
 // cannot create an unbounded number of files or directory inventory entries.
 struct LocalCache {
     root: PathBuf,
+    /// Oldest first: the order of eviction.
     files: VecDeque<(PathBuf, u64)>,
+    /// The paths in `files`, from the first write on: a written entry is
+    /// looked for among `files` only when it replaces one.
+    present: Option<HashSet<PathBuf>>,
     bytes: u64,
 }
 impl LocalCache {
@@ -356,7 +361,10 @@ impl LocalCache {
         let mut files = Vec::new();
         for entry in fs::read_dir(&root).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)? {
             let entry = entry.map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-            let metadata = fs::symlink_metadata(entry.path())
+            // Not followed, as `fs::symlink_metadata`, and looked up in the
+            // open directory rather than from its path.
+            let metadata = entry
+                .metadata()
                 .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err(WriterError::EmbeddingLocalCacheInvalid);
@@ -383,7 +391,15 @@ impl LocalCache {
                     .saturating_add(4096),
             ));
         }
-        files.sort_unstable();
+        // Oldest first, then by name: the paths share their directory, so their
+        // bytes order them as `Path` does, without comparing their components.
+        files.sort_unstable_by(|(modified, path, _), (other, other_path, _)| {
+            modified.cmp(other).then_with(|| {
+                path.as_os_str()
+                    .as_bytes()
+                    .cmp(other_path.as_os_str().as_bytes())
+            })
+        });
         let bytes = files.iter().map(|(_, _, size)| size).sum();
         let mut cache = Self {
             root,
@@ -392,6 +408,7 @@ impl LocalCache {
                 .into_iter()
                 .map(|(_, path, size)| (path, size))
                 .collect(),
+            present: None,
         };
         cache.trim(0)?;
         Ok(cache)
@@ -402,6 +419,9 @@ impl LocalCache {
                 .files
                 .pop_front()
                 .ok_or(WriterError::EmbeddingLocalCacheInvalid)?;
+            if let Some(present) = &mut self.present {
+                present.remove(&path);
+            }
             fs::remove_file(path).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             self.bytes -= size;
         }
@@ -443,14 +463,20 @@ impl LocalCache {
             let _ = fs::remove_file(temporary);
         }
         result?;
-        self.files.retain(|(existing, previous_size)| {
-            if existing == &path {
-                self.bytes -= previous_size;
-                false
-            } else {
-                true
-            }
-        });
+        let files = &self.files;
+        let present = self
+            .present
+            .get_or_insert_with(|| files.iter().map(|(path, _)| path.clone()).collect());
+        if !present.insert(path.clone()) {
+            self.files.retain(|(existing, previous_size)| {
+                if existing == &path {
+                    self.bytes -= previous_size;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         self.bytes += size;
         self.files.push_back((path, size));
         Ok(())
@@ -591,6 +617,9 @@ mod tests {
         let mut cache = LocalCache::open(scratch.0.clone()).unwrap();
         cache.write(&key, &[0.25; 512]).unwrap();
         assert_eq!(cache.files.len(), 1);
+        // Written again in the same opening: still one entry, charged once.
+        cache.write(&key, &[0.25; 512]).unwrap();
+        assert_eq!((cache.files.len(), cache.bytes), (1, 8192));
         assert_eq!(
             read_vector(&scratch.0.join(&key), 512, DenseElement::F16).unwrap(),
             Some(vec![0.25; 512])
@@ -599,6 +628,35 @@ mod tests {
         assert_eq!(
             read_vector(&scratch.0.join(&key), 512, DenseElement::F16).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn local_cache_inventory_is_oldest_first_then_by_path() {
+        let scratch = Scratch::new();
+        let base =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let mut expected = Vec::new();
+        for n in 0..3000u64 {
+            // Names in no relation to the mtimes or the order of creation.
+            let path = scratch
+                .0
+                .join(format!("{:064x}", n.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let modified = base + std::time::Duration::from_secs(n % 3);
+            fs::File::create(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            expected.push((modified, path, 4096));
+        }
+        expected.sort_unstable();
+        let cache = LocalCache::open(scratch.0.clone()).unwrap();
+        assert_eq!(
+            cache.files,
+            expected
+                .into_iter()
+                .map(|(_, path, size)| (path, size))
+                .collect::<VecDeque<_>>()
         );
     }
 
