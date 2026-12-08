@@ -207,16 +207,6 @@ impl SearchInput {
     pub fn is_listing(&self) -> bool {
         !self.has_text() && !self.has_dense()
     }
-    /// The filter tree of one sub-query: the request's and the sub-query's own,
-    /// joined by `and`.
-    pub fn sub_query_filter(&self, sub: &SubQuery) -> Option<Filter> {
-        match (self.filter_tree(), sub.filter.clone()) {
-            (Some(request), Some(own)) => Some(Filter::And {
-                and: vec![request, own],
-            }),
-            (request, own) => request.or(own),
-        }
-    }
     pub fn effective_limit(&self) -> u32 {
         self.limit.unwrap_or(
             if self.queries.is_some() || self.members.sub_queries.is_some() {
