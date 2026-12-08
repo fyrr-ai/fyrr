@@ -453,6 +453,10 @@ edits: `retreival` finds `retrieval` at 2 and under `"auto"`, not at 1.
   term, and up to 8 such checks in a request. The caller's request filter does not
   count, and words no document holds any more keep their places, so a caller granted
   every document gets the same words as before.
+- The nearby words are those of every document of the index, also those the caller is
+  not granted, so which granted documents a query finds can show that a word occurs in
+  the namespace ([score statistics](security.md#score-statistics)). Only granted
+  documents are returned.
 - A term scores the sum of the BM25 scores of its spelling and its nearby words, each
   scored as a word of its own, so a rare misspelling in a document can outrank a
   common word that the query spells right. A word near two terms counts for each,

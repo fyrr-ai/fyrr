@@ -112,8 +112,9 @@ records, their average length and the number of indexed records containing each
 query term, counted over every indexed record, including those the subject
 cannot read. A caller can therefore see a visible hit's score move when
 readable or unreadable records change. This reveals aggregate term statistics
-only: a result never carries the content or id of a record the subject cannot
-read, and the mask still decides which hits appear.
+only, such as whether some indexed record holds a term: a result never carries
+the content or id of a record the subject cannot read, and the mask still decides
+which hits appear.
 
 Documents written after the last index build also enter these statistics. For
 an exact match or a phrase over one string attribute (the text of the documents,
@@ -127,8 +128,11 @@ A query with [`query_fuzziness`](http-api.md#matching-tokens) scores each nearby
 the same statistics, and its nearby words are those of the whole index. Where more than
 50 words that the query can ask for are near a term, a word that only unreadable
 records hold can take one of the 50 places, and so decide whether another nearby word
-is found; a word the analyzer would change again takes none. The mask still
-applies to every nearby word: a record the subject cannot read is no candidate.
+is found; a word the analyzer would change again takes none. Which readable hits such
+a query returns can therefore show whether a word occurs somewhere in the namespace,
+also in a record the subject cannot read, as the statistics above can. The mask still
+applies to every nearby word: a record the subject cannot read is no candidate, and no
+result carries its content or id.
 
 The time of a request depends on unreadable records too. The permissions and a `filter`
 are each answered by their own index, over every record, and then intersected, so a test
