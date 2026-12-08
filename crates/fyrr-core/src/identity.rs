@@ -513,6 +513,12 @@ mod tests {
                 valid,
                 "tokens {held:?} groups {groups:?}"
             );
+            // The reader parses the identity as indexed: the same checks hold.
+            assert_eq!(
+                IndexedIdentity::from(artifact.clone()).validate().is_ok(),
+                valid,
+                "indexed, tokens {held:?} groups {groups:?}"
+            );
         }
     }
 }
