@@ -35,7 +35,8 @@
         "directory": {
           "provider": "none",
           "sync_interval": "15m",
-          "verified_domains": []
+          "verified_domains": [],
+          "max_clock_skew": "10m"
         }
       }
     },
@@ -875,7 +876,8 @@
           "default": {
             "provider": "none",
             "sync_interval": "15m",
-            "verified_domains": []
+            "verified_domains": [],
+            "max_clock_skew": "10m"
           }
         },
         "oidc": {
@@ -967,6 +969,11 @@
             "null"
           ],
           "description": "A complete generic DirectorySnapshot file, read at the writer boundary."
+        },
+        "max_clock_skew": {
+          "$ref": "#/$defs/Duration",
+          "description": "How far the clock of the machine that builds the `snapshot` file may\nrun ahead of the clocks that read a namespace's rights. A copy behind a\nrecovery gate takes the file for a directory read after the copy only\nwhen its `built_at` is later than the copy's rights by more than this.",
+          "default": "10m"
         }
       },
       "description": "Where canonical users and groups come from."

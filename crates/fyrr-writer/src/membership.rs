@@ -85,7 +85,8 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
 ///
 /// `written` is a directory snapshot the caller has just stored, with the digest
 /// of what it stored: the directory input of that digest is taken from it, not
-/// read back.
+/// read back. With it, whether it was read where it comes from after what a
+/// recovery gate carried ([`clears_directory`]).
 ///
 /// `recovery` is the current identity's. While its gate is closed, the inputs
 /// are built as always, and the identity is [`closed`]: no right comes from
@@ -102,7 +103,7 @@ pub(crate) async fn build(
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
     epoch: u64,
-    written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
+    written: Option<(&fyrr_core::directory::DirectorySnapshot, &str, bool)>,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
     let mut inputs = inputs.to_vec();
@@ -199,9 +200,7 @@ pub(crate) async fn build(
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
-    if let (Some((snapshot, _)), Some(gate)) = (written, gate)
-        && clears_directory(config, gate, snapshot.built_at)
-    {
+    if gate.is_some() && written.is_some_and(|(_, _, clears)| clears) {
         cleared.insert(fyrr_core::identity::RECOVERY_DIRECTORY.to_owned());
     }
     if let Some(recovery) = gate {
@@ -224,7 +223,7 @@ pub(crate) async fn build(
         &root,
         &inputs,
         &configured.hashing,
-        written,
+        written.map(|(snapshot, digest, _)| (snapshot, digest)),
     )
     .await?;
     // The keys of the directory's active users, read by every step below.
@@ -445,7 +444,13 @@ fn closed(
             .collect()
     };
     let mut grants: UserTokens = BTreeMap::new();
-    if let Some(subject) = config.identity.stdio_user.as_deref() {
+    // A subject is a principal only with readers of its own: one left with no
+    // token then had every reader withheld, and reads nothing until the gate
+    // opens, while one that names none is refused as an open identity
+    // refuses it. A read key always names readers.
+    if let Some(subject) = config.identity.stdio_user.as_deref()
+        && !config.identity.stdio_readers.is_empty()
+    {
         grants
             .entry(hash_principal(config, "key", subject)?)
             .or_default()
@@ -1041,29 +1046,43 @@ pub(crate) fn awaited(identity: &IdentityArtifact, entry: &str) -> bool {
         .is_some_and(|gate| gate.required.contains(entry) && !gate.cleared.contains(entry))
 }
 
-/// Whether a directory snapshot built at `built_at` clears the gate's
-/// `directory` entry: one a pull provider wrote after the directory the copy
-/// carried was read, and after the oldest right it carried. A SCIM directory
-/// is never whole in one change, and a snapshot file built before the backup,
-/// which a restore may bring back, states memberships older than the copy's.
-pub(crate) fn clears_directory(
+/// The instant after which a pull's directory must have been read, where it
+/// comes from, to clear the gate's `directory` entry: the copy, the copy's
+/// rights and the directory it carried. A Keycloak read is made by a writer,
+/// now. A snapshot file was built when its `built_at` says, by another
+/// machine's clock, so it must be later by more than
+/// `identity.directory.max_clock_skew`: a file built before the backup, which
+/// a restore may bring back, states memberships older than the copy's. A SCIM
+/// directory is never whole in one change: none.
+pub(crate) fn directory_bound(
     config: &Config,
     recovery: &Recovery,
-    built_at: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    let carried = recovery
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    use fyrr_core::config::DirectoryProvider;
+    let skew = match config.identity.directory.provider {
+        DirectoryProvider::Keycloak => std::time::Duration::ZERO,
+        DirectoryProvider::Snapshot => config.identity.directory.max_clock_skew.as_duration(),
+        DirectoryProvider::Scim | DirectoryProvider::None => return None,
+    };
+    recovery
         .carried
         .iter()
         .flatten()
         .filter(|input| input.kind == IdentityInputKind::Directory)
-        .map(|input| input.read_at);
-    matches!(
-        config.identity.directory.provider,
-        fyrr_core::config::DirectoryProvider::Keycloak
-            | fyrr_core::config::DirectoryProvider::Snapshot
-    ) && carried
-        .chain([recovery.rights_as_of])
-        .all(|read_at| built_at > read_at)
+        .map(|input| input.read_at)
+        .chain([recovery.rights_as_of, recovery.copied_at])
+        .max()?
+        .checked_add_signed(chrono::TimeDelta::from_std(skew).ok()?)
+}
+
+/// Whether a pull whose directory was read at `made_at` clears the gate's
+/// `directory` entry: read after its [`directory_bound`].
+pub(crate) fn clears_directory(
+    config: &Config,
+    recovery: &Recovery,
+    made_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    directory_bound(config, recovery).is_some_and(|bound| made_at > bound)
 }
 
 /// The container grants of `source` that the published identity holds, by
@@ -1925,6 +1944,7 @@ mod tests {
         policy.retired_sources.clear();
         let recovery = Recovery {
             rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
             carried: Some(Vec::new()),
             required: BTreeSet::from(["directory".to_owned()]),
             cleared: BTreeSet::new(),
@@ -2145,6 +2165,7 @@ mod tests {
         policy.retired_sources.clear();
         let gate = Recovery {
             rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
             carried: Some(Vec::new()),
             required: ["chat:permissions", "chat:members", "chat:reconcile"]
                 .map(String::from)
@@ -2264,45 +2285,103 @@ mod tests {
         std::fs::remove_dir_all(&directory).ok();
     }
 
+    /// The bound a directory read must pass is the latest of the copy, its
+    /// rights and the directory it carried, later by the clock skew a
+    /// snapshot file's builder may have. The pull itself is in
+    /// `namespace_copy::a_snapshot_file_built_before_the_copy_clears_no_directory_on_local_storage`.
     #[test]
-    fn a_directory_clears_only_by_a_pull_made_after_what_the_copy_carried() {
+    fn a_directory_is_bound_by_the_copy_and_what_it_carried() {
         use fyrr_core::config::DirectoryProvider::{Keycloak, Scim, Snapshot};
         let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
-        let (mut config, _) = crate::lease::tests::local_config("directory-clearing");
-        let gate = Recovery {
+        let (mut config, _) = crate::lease::tests::local_config("directory-bound");
+        let carried = |read_at| IdentityInput {
+            kind: IdentityInputKind::Directory,
+            id: "snapshot".into(),
+            object: "directory/state-3-00.json".into(),
+            digest: "00".into(),
+            read_at,
+        };
+        let mut gate = Recovery {
             rights_as_of: at(100),
-            carried: Some(vec![IdentityInput {
-                kind: IdentityInputKind::Directory,
-                id: "snapshot".into(),
-                object: "directory/state-3-00.json".into(),
-                digest: "00".into(),
-                read_at: at(200),
-            }]),
+            copied_at: at(300),
+            carried: Some(vec![carried(at(200))]),
             required: BTreeSet::from([fyrr_core::identity::RECOVERY_DIRECTORY.to_owned()]),
             cleared: BTreeSet::new(),
             drop: BTreeSet::new(),
             accepted_at: None,
         };
-        let clears =
-            |config: &Config, gate: &Recovery, built_at| clears_directory(config, gate, built_at);
         config.identity.directory.provider = Snapshot;
-        // A file built before the directory the copy carried, or at its read,
-        // as a restored backup may hold, states the backup's memberships.
-        assert!(!clears(&config, &gate, at(150)));
-        assert!(!clears(&config, &gate, at(200)));
-        assert!(clears(&config, &gate, at(201)));
-        // Without a carried directory, the copy's rights bound it.
-        let bare = Recovery {
-            carried: Some(Vec::new()),
-            ..gate.clone()
-        };
-        assert!(!clears(&config, &bare, at(100)));
-        assert!(clears(&config, &bare, at(101)));
+        assert_eq!(
+            directory_bound(&config, &gate),
+            Some(at(900)),
+            "10 minutes after the copy"
+        );
+        assert!(!clears_directory(&config, &gate, at(900)));
+        assert!(clears_directory(&config, &gate, at(901)));
+        // A directory carried from a clock ahead of the copy's bounds it.
+        gate.carried = Some(vec![carried(at(400))]);
+        assert_eq!(directory_bound(&config, &gate), Some(at(1_000)));
+        config.identity.directory.max_clock_skew = fyrr_core::units::ConfigDuration::from_secs(0);
+        assert_eq!(directory_bound(&config, &gate), Some(at(400)));
         config.identity.directory.provider = Keycloak;
-        assert!(clears(&config, &gate, at(201)));
-        assert!(!clears(&config, &gate, at(150)));
-        // SCIM changes are never one whole directory.
+        config.identity.directory.max_clock_skew = fyrr_core::units::ConfigDuration::from_secs(600);
+        assert_eq!(
+            directory_bound(&config, &gate),
+            Some(at(400)),
+            "a writer's own read"
+        );
         config.identity.directory.provider = Scim;
-        assert!(!clears(&config, &gate, at(10_000)));
+        assert_eq!(directory_bound(&config, &gate), None);
+        assert!(!clears_directory(&config, &gate, at(10_000)));
+    }
+
+    /// While a gate is closed, a subject is a principal only with readers of
+    /// its own: one whose every reader the gate withholds holds no token, and
+    /// one that names none is no principal, as an open identity refuses it.
+    #[tokio::test]
+    async fn a_closed_gate_keeps_a_subject_only_with_readers_of_its_own() {
+        let (mut config, directory) = hashed_config("withheld-subject", "PATH");
+        config.identity.stdio_user = Some("op@example.test".into());
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        policy.retired_sources.clear();
+        let recovery = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: BTreeSet::from(["directory".to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::from(["usr".to_owned()]),
+            accepted_at: None,
+        };
+        let built = async |config: &Config| {
+            let configured = crate::commit::configured_identity(config, 2).unwrap();
+            build(
+                config,
+                &[],
+                Some(&recovery),
+                &policy,
+                &[],
+                configured,
+                1,
+                None,
+            )
+            .await
+            .unwrap()
+        };
+        let key = hash_principal(&config, "key", "op@example.test").unwrap();
+        config.identity.stdio_readers = vec!["usr:usr:alice".into()];
+        let withheld = built(&config).await;
+        assert!(withheld.closed().is_some());
+        assert_eq!(withheld.principals.len(), 1);
+        assert_eq!(withheld.principals[0].key, key);
+        assert!(withheld.principals[0].tokens.is_empty());
+        config.identity.stdio_readers.clear();
+        let none = built(&config).await;
+        assert!(none.closed().is_some());
+        assert!(none.principals.is_empty(), "{:?}", none.principals);
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

@@ -408,6 +408,7 @@ pub(super) fn recovery(to: &Config, held: Held<'_>) -> Result<Option<Recovery>> 
         .unwrap_or(held.updated_at);
     Ok(Some(Recovery {
         rights_as_of,
+        copied_at: fyrr_core::clock::now(),
         carried: Some(held.carried.to_vec()),
         required,
         cleared: BTreeSet::new(),
@@ -534,6 +535,7 @@ mod tests {
         copied.inputs = Some(vec![members("chat", at(3_000))]);
         copied.recovery = Some(Recovery {
             rights_as_of: at(1_000),
+            copied_at: at(3_500),
             carried: Some(vec![
                 members("chat", at(1_000)),
                 members("other", at(2_000)),

@@ -353,7 +353,9 @@ async fn keycloak(
         .map_err(|_| WriterError::DirectoryPullFailed)?;
     Ok(snapshot)
 }
-async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
+/// The configured snapshot file, its `built_at` as the file states it: the
+/// instant the machine that built it read the directory, by its clock.
+pub(crate) async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     use std::io::Read;
     let path = config
         .identity
@@ -381,7 +383,6 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
         fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::DirectorySnapshotInvalid)?;
     // Stored with the fields this build knows.
     snapshot.schema_version = snapshot.schema_version.min(DirectorySnapshot::VERSION);
-    snapshot.built_at = fyrr_core::clock::now();
     snapshot.state = None;
     Ok(snapshot)
 }
@@ -417,6 +418,9 @@ pub(crate) async fn pull_until(
             None => read.await,
         };
         let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
+        // When the directory was read where it comes from: a Keycloak read
+        // now, a snapshot file when it was built, by its builder's clock.
+        let made_at = snapshot.built_at;
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
         // Keycloak links are kept from the snapshot published before: what is read
@@ -430,7 +434,7 @@ pub(crate) async fn pull_until(
         } else {
             None
         };
-        crate::directory::publish_read(config, &snapshot, &lease, prior)
+        crate::directory::publish_read(config, &snapshot, &lease, prior, Some(made_at))
             .await
             .map(|published| Some(published.report(config)))
     })

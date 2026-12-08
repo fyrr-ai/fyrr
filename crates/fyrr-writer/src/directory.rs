@@ -216,18 +216,21 @@ pub async fn publish_held(
     snapshot: &DirectorySnapshot,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<serde_json::Value> {
-    publish_read(config, snapshot, lease, None)
+    publish_read(config, snapshot, lease, None, None)
         .await
         .map(|published| published.report(config))
 }
 
 /// [`publish_held`], with `prior` when the caller read it under this lease: it
-/// is not read again.
+/// is not read again. `made_at` is when a pull's directory was read where it
+/// comes from, which may clear a recovery gate's `directory` entry; a change
+/// has none, and clears nothing.
 pub(crate) async fn publish_read(
     config: &Config,
     snapshot: &DirectorySnapshot,
     lease: &crate::lease::LeaseGuard,
     prior: Option<Prior>,
+    made_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Published> {
     snapshot
         .validate()
@@ -259,11 +262,14 @@ pub(crate) async fn publish_read(
     // content at the prior instant before deriving a new immutable input. A
     // pull that a recovery gate waits for, and that would clear its directory
     // entry, is published whatever it repeats.
-    let awaited = crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY)
-        && current.closed().is_some_and(|gate| {
-            crate::membership::clears_directory(config, gate, snapshot.built_at)
-        });
-    if let Some(mut prior) = stored.filter(|_| !awaited) {
+    let clears = crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY)
+        && current
+            .closed()
+            .zip(made_at)
+            .is_some_and(|(gate, made_at)| {
+                crate::membership::clears_directory(config, gate, made_at)
+            });
+    if let Some(mut prior) = stored.filter(|_| !clears) {
         let prior_at = prior.built_at;
         prior.built_at = snapshot.built_at;
         if &prior == snapshot {
@@ -332,7 +338,7 @@ pub(crate) async fn publish_read(
         &[],
         configured,
         epoch,
-        Some((snapshot, &hash)),
+        Some((snapshot, &hash, clears)),
     )
     .await?;
     head.identity =

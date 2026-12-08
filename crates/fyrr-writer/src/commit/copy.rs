@@ -346,6 +346,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             "required": recovery.required,
             "carried": recovery.carried.as_ref().map_or(0, Vec::len),
             "rights_as_of": recovery.rights_as_of,
+            "copied_at": recovery.copied_at,
         })),
     }))
 }

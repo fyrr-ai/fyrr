@@ -64,6 +64,9 @@ pub struct IdentityArtifact {
 pub struct Recovery {
     /// The oldest read the carried rights were taken from.
     pub rights_as_of: DateTime<Utc>,
+    /// When the copy was made, by the clock of the writer that made it: a
+    /// read that clears an entry is made after it.
+    pub copied_at: DateTime<Utc>,
     /// The source's identity inputs, sealed for this namespace. Only an
     /// explicit acceptance makes them inputs; until then no right is read from
     /// them. Readers do not look at them. Unlike `inputs`, an entry of a form
@@ -628,6 +631,7 @@ mod tests {
         let set = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect();
         let mut recovery = Recovery {
             rights_as_of: DateTime::UNIX_EPOCH,
+            copied_at: DateTime::UNIX_EPOCH,
             carried: Some(Vec::new()),
             required: set(&[
                 "drive:permissions",

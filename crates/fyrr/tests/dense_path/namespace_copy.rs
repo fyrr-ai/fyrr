@@ -1174,3 +1174,95 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A copy clears its directory only by a directory read after the copy
+/// (#312): a snapshot file counts from the `built_at` it states, not from when
+/// it is pulled, and only once that is later than the copy by more than
+/// `max_clock_skew`, since another machine's clock built it. The file a backup
+/// holds, pulled after the restore, is published but opens nothing, and
+/// `writer status` says why.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_snapshot_file_built_before_the_copy_clears_no_directory_on_local_storage() {
+    use super::directory::{artifact, pulled, snapshot, user};
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let mut file = snapshot(&loaded.config, "snapshot");
+    file.hashing = artifact(&commit).await.1.hashing;
+    file.users
+        .push(user(&loaded.config, "fixture@example.test"));
+    let backed_up = file.built_at;
+    pulled(&commit, &file);
+    let source = commit.with_file_name("directory-snapshot.toml");
+    fyrr_core::clock::advance(std::time::Duration::from_secs(3600)).unwrap();
+    let to = elsewhere(&source, "directory-copy", None);
+    let done = copied(&source, &to);
+    assert!(
+        done["recovery"]["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("directory")),
+        "{done}"
+    );
+    let copied_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(done["recovery"]["copied_at"].clone()).unwrap();
+    let bound = copied_at + chrono::TimeDelta::minutes(10);
+    let directory = |to: &Path| {
+        let gate = recovery(to);
+        let cleared = gate["cleared"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("directory"));
+        let pending = gate["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pending| pending["entry"] == "directory")
+            .cloned();
+        (cleared, pending)
+    };
+    let stale = |built_at: chrono::DateTime<chrono::Utc>| {
+        (
+            false,
+            Some(json!({"entry": "directory", "reason": "stale_snapshot",
+                "built_at": built_at, "built_after": bound})),
+        )
+    };
+    let pulled = |file: &fyrr_core::directory::DirectorySnapshot| {
+        std::fs::write(
+            commit.with_file_name("directory-snapshot.json"),
+            write_contract(file),
+        )
+        .unwrap();
+        success(&to, &["writer", "sync", "--directory"]);
+    };
+    assert_eq!(directory(&to), stale(backed_up));
+
+    // The file the backup holds, unchanged.
+    pulled(&file);
+    assert_eq!(directory(&to), stale(backed_up));
+    // Built after the copy, but by less than the clock skew allowed.
+    file.built_at = fyrr_core::clock::now();
+    pulled(&file);
+    assert_eq!(directory(&to), stale(file.built_at));
+    // Past the skew, the backup's file still clears nothing, however late
+    // it is pulled.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(11 * 60)).unwrap();
+    file.built_at = backed_up;
+    pulled(&file);
+    assert_eq!(directory(&to), stale(backed_up));
+    assert_eq!(served(&to).0["recovering"], true);
+    // A file built after it clears it.
+    file.built_at = fyrr_core::clock::now();
+    pulled(&file);
+    assert_eq!(directory(&to), (true, None));
+    std::fs::remove_dir_all(storage_of(&to)).ok();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

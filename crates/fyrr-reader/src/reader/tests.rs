@@ -1527,6 +1527,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
         let recovery = (!withheld.is_empty() || rng.chance(0.2)).then(|| {
             let mut recovery = Recovery {
                 rights_as_of: chrono::DateTime::UNIX_EPOCH,
+                copied_at: chrono::DateTime::UNIX_EPOCH,
                 carried: Some(Vec::new()),
                 required: BTreeSet::new(),
                 cleared: BTreeSet::new(),
