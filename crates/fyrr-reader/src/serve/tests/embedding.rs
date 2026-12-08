@@ -637,6 +637,24 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
                 serde_json::from_value(json!({"dimensions": dimensions})).unwrap(),
             );
     }
+    // An empty filter contributes neither candidate scratch nor output space,
+    // even if its vector attribute is wider than the active query's.
+    let active = json!({"vector":vec![1.0; 1024], "limit":1});
+    let empty = json!({"vector_attribute":"large", "vector":vec![1.0; 8192], "limit":3,
+        "filter":{"field":"root_id","op":"eq","value":"no-such-root"}});
+    let mut pages = Vec::new();
+    for subs in [
+        json!([active]),
+        json!([active, empty]),
+        json!([empty, active]),
+    ] {
+        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
+        assert_eq!(reader.search(&args).await.unwrap().hits.len(), 1);
+        pages.push(reader.response_claim.take().unwrap().num_permits());
+    }
+    assert_eq!(pages, [pages[0]; 3]);
+
     let mut claims = Vec::new();
     for attributes in [
         &[None, None][..],

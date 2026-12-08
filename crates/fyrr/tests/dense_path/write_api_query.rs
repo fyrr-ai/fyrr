@@ -434,6 +434,18 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         "storage_unavailable",
     );
 
+    // A cached text with no lexical match must still contribute its dense hit
+    // when the provider refuses a sibling. Exact queries still fail as a whole.
+    root.embedding.insert_both("cached", query.clone());
+    assert_eq!(
+        body(client.call("search", json!({"query":"cached","limit":1})))["hits"][0]["root_id"],
+        "b"
+    );
+    let batch = body(client.call("search", json!({"queries":["alpha","cached"],"limit":1})));
+    assert_eq!(batch["metadata"]["degraded"], json!(["dense"]));
+    assert_eq!(batch["hits"][1]["root_id"], "b");
+    assert_eq!(batch["hits"][1]["query_index"], 1);
+
     let mut short = query.clone();
     short.pop();
     for arguments in [
@@ -622,11 +634,16 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
  {
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // At most four documents in an answer that is not fused.
+    let reranker = super::rerank_provider::Provider::open().await;
+    // At most four documents in an unfused answer. Zero rerank weight must
+    // preserve each query's ranking depth as well as skip the provider call.
     configure(
         &config,
         &address,
-        "[namespace.retrieval]\nmax_documents = 4",
+        &format!(
+            "[namespace.retrieval]\nmax_documents = 4\n[namespace.rerank]\nendpoint='{}'\nmodel='local'\ncandidates=3\nweight=0\ndeadline='5s'\nspend_limit_microusd=10\nmax_call_cost_microusd=1",
+            reranker.endpoint
+        ),
     );
     let texts = ["alpha", "bravo", "charlie", "delta"];
     embed(&root, &texts);
@@ -655,6 +672,16 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
         200
     );
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let mut fused = json!({"queries":["alpha","bravo"], "limit":1,
+                           "fusion":{"method":"rrf"}, "output":"metadata"});
+    let zero = ask(&reader, fused.clone()).await;
+    fused["rerank"] = json!({"enabled":false});
+    let off = ask(&reader, fused).await;
+    assert_eq!(roots(&off).len(), 1);
+    assert_eq!(zero.0, 200);
+    assert_eq!(zero.1["hits"], off.1["hits"]);
+    assert_eq!(reranker.calls(), 0);
+
     let tag = |value: &str| json!({"field": "tag", "op": "eq", "value": value});
     let sub = |query: &str, filter: Value, limit: u32| {
         let mut sub = json!({"query": query, "limit": limit});

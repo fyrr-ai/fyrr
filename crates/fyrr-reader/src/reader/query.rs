@@ -350,27 +350,20 @@ impl PreparedReader {
                     (Some(shared), None) => Some(shared.clone()),
                     (None, own) => own,
                 };
+                self.check_vector_attribute(
+                    sub.vector_attribute.as_deref(),
+                    sub.vector.as_deref(),
+                    sub.vectors.as_deref(),
+                )?;
                 let present =
                     self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
                 Ok(crate::tools::selection_filter(sql, present))
             })
             .collect::<Result<Vec<_>>>()?;
+        let limit_sum: usize = subs.iter().map(|sub| sub.limit as usize).sum();
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
-        // The answer holds the hits of every sub-query, or the fused documents.
-        let documents = if args.members.fusion.is_some() {
-            args.effective_limit() as usize
-        } else {
-            subs.iter().map(|sub| sub.limit as usize).sum()
-        };
-        // A sum of limits above what an answer may hold is refused, not cut.
-        if args.members.fusion.is_none() && documents > max_documents {
+        if args.members.fusion.is_none() && limit_sum > max_documents {
             return Err(InvalidArgument);
-        }
-        let mut rescored = 0;
-        for sub in subs {
-            let attribute = sub.vector_attribute.as_deref();
-            self.check_vector_attribute(attribute, sub.vector.as_deref(), sub.vectors.as_deref())?;
-            rescored = rescored.max(self.decoded_numbers(attribute, RESCORED_ROWS)?);
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
@@ -382,6 +375,8 @@ impl PreparedReader {
         let mut mask_claims = Vec::new();
         let mut retained_bytes = 0;
         let mut arms = Vec::new();
+        let mut documents = 0;
+        let mut rescored = 0;
         for (index, (filter, sub)) in filters.iter().zip(subs).enumerate() {
             if let Some(sql) = filter {
                 if let std::collections::btree_map::Entry::Vacant(slot) = masks.entry(sql) {
@@ -404,15 +399,19 @@ impl PreparedReader {
                     continue;
                 }
             }
-            if arms.is_empty() {
-                self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
-            }
+            documents += sub.limit as usize;
+            rescored =
+                rescored.max(self.decoded_numbers(sub.vector_attribute.as_deref(), RESCORED_ROWS)?);
             arms.push((index, sub));
         }
         self.stage(&mut telemetry, "predicate", start, counters);
         if arms.is_empty() {
             return Ok(self.nothing_admitted());
         }
+        if args.members.fusion.is_some() {
+            documents = documents.min(args.effective_limit() as usize);
+        }
+        self.response_claim = Some(self.batch_claim(arms.len(), documents, rescored)?);
         let runtime = self.query_embeddings.clone();
         let texts: Vec<&str> = arms
             .iter()
@@ -804,13 +803,13 @@ impl PreparedReader {
                 false => EmbeddingUnavailable,
             });
         }
+        // A parked request can only return its prepared lexical answer. With a
+        // native slot, search every successful vector even if a sibling failed.
+        if self.parked() {
+            vectors.degrade(EmbeddingUnavailable);
+        }
         let mut results = Vec::with_capacity(queries.len());
-        for vector in &mut vectors.vectors {
-            let vector = if failed {
-                Err(EmbeddingUnavailable)
-            } else {
-                std::mem::replace(vector, Err(EmbeddingUnavailable))
-            };
+        for vector in vectors.vectors.drain(..) {
             let result = match vector {
                 // A vector from the process cache, made for another element type.
                 Ok(vector) if self.validate_query(attribute, &vector).is_err() => {
@@ -934,8 +933,7 @@ impl PreparedReader {
             // No native hydration or rerank preparation may run on a parked slot.
             // Optional reranking fails open to the prepared composition in this
             // contended deadline path; normal reranking retains its existing path.
-            if crate::rerank::configured(self, args.members.rerank.as_ref())
-                .is_some_and(|r| r.settings.weight > 0.0)
+            if crate::rerank::configured(self, args.members.rerank.as_ref()).is_some()
                 && !result.hits.is_empty()
             {
                 degraded.push(Lane::Rerank);
