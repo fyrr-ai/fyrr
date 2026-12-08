@@ -101,7 +101,7 @@ static NAMESPACE: LazyLock<regex::Regex> = LazyLock::new(|| compiled(NAMESPACE_P
 
 /// Whether `text` is a namespace name.
 pub fn is_namespace_name(text: &str) -> bool {
-    NAMESPACE.is_match(text)
+    !text.is_empty() && NAMESPACE.is_match(text)
 }
 static STORAGE_URI: LazyLock<regex::Regex> = LazyLock::new(|| compiled(STORAGE_URI_PATTERN));
 static KMS_KEY_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(KMS_KEY_ID_PATTERN));
