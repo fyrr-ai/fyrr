@@ -1168,6 +1168,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
   read the first column of that name and ignored the other, which another reader of the
   same batch could take instead.
+- The connector SDK's `check_document_changes` and `testkit.run_sync` refuse such a batch
+  too, with the same `field … appears twice`, so a provider's own tests catch it. Before,
+  they accepted a repeated top-level field that matched the contract, and a repeated
+  field inside `sections` failed with pyarrow's own error.
 - `fyrr writer source purge` deletes every envelope of the source that does not parse,
   also an older one behind another unreadable envelope of the same chain, which the
   chain no longer names: it finds them by the source their ID states. Before, such an

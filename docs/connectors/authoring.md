@@ -441,4 +441,7 @@ what a provider author can observe:
   the contract's two metadata entries and nothing else, and fyrr refuses a
   batch whose schema has metadata on any field. A nullable column you add must
   not use a dictionary type, `string_view` or `binary_view` (the list-view
-  types are accepted); fyrr also refuses compression.
+  types are accepted); fyrr also refuses compression. A field name appears
+  once at each level, also inside `sections`: fyrr refuses a batch that
+  repeats one (`field … appears twice`), and so do `check_document_changes`
+  and `testkit.run_sync`.

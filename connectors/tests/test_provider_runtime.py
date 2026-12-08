@@ -115,6 +115,22 @@ class WrongKindHolder:
     Connector: type = Connector
 
 
+def test_test_kit_refuses_a_batch_that_gives_a_field_twice() -> None:
+    class Repeated(sample_provider.SampleConnector):
+        def content(self, cursor):
+            for batch in super().content(cursor):
+                rows = batch.changes
+                rows = rows.append_column(rows.schema.field("root_id"), rows.column("root_id"))
+                yield replace(batch, changes=rows)
+
+    WrongKindHolder.Connector = Repeated
+    info = dict(sample_provider.info(), connector="test_provider_runtime:WrongKindHolder.Connector")
+    with pytest.raises(AssertionError, match="field root_id appears twice"):
+        testkit.run_sync(
+            info, "content", settings={"api_token": {"env": "T"}}, scope={"titles": ["x"]}
+        )
+
+
 class Failing(Connector):
     def content(self, cursor):
         raise ValueError(f"document text {SENTINEL}")

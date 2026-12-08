@@ -151,6 +151,41 @@ def test_a_document_appears_once_per_batch() -> None:
         document_changes([Delete(root_id="a"), Delete(root_id="a")])
 
 
+def _with_repeated_field(batch: pa.RecordBatch, path: str) -> pa.RecordBatch:
+    """`batch` with the column at `path` (`name` or `sections[].name`) given twice."""
+    if "." not in path:
+        return batch.append_column(batch.schema.field(path), batch.column(path))
+    parent, name = path.split("[].")
+    index = batch.schema.get_field_index(parent)
+    column = batch.column(index)
+    items = column.values
+    fields = [items.type.field(i) for i in range(items.type.num_fields)]
+    arrays = [items.field(i) for i in range(items.type.num_fields)]
+    child = items.type.get_field_index(name)
+    repeated = pa.StructArray.from_arrays([*arrays, arrays[child]], fields=[*fields, fields[child]])
+    value_field = column.type.value_field.with_type(repeated.type)
+    field = batch.schema.field(index).with_type(pa.list_(value_field))
+    rebuilt = pa.ListArray.from_arrays(column.offsets, repeated, type=field.type)
+    return batch.set_column(index, field, rebuilt)
+
+
+@pytest.mark.parametrize("path", ["root_id", "sections[].text"])
+def test_a_field_given_twice_is_refused_as_fyrr_refuses_it(path: str) -> None:
+    # Same name, type and values: only the repetition is wrong (#988).
+    valid = document_changes(
+        [
+            Upsert(
+                root_id="a",
+                source_revision="1",
+                metadata=Metadata(source_uri="x://a", source_type="t"),
+                sections=[Section(text="t")],
+            )
+        ]
+    )
+    with pytest.raises(ContractViolation, match=re.escape(f"field {path} appears twice")):
+        check_document_changes(_with_repeated_field(valid, path))
+
+
 def _golden_changes() -> list[Upsert | Delete]:
     document = json.loads(
         (REPO / "fixtures/contracts/connector-batch/document-changes.json").read_text()
