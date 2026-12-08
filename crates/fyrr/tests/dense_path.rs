@@ -88,6 +88,8 @@ mod mirror;
 mod namespaces;
 #[path = "dense_path/harness/rerank_provider.rs"]
 mod rerank_provider;
+#[path = "dense_path/harness/sweep.rs"]
+mod sweep;
 #[path = "dense_path/harness/synthetic.rs"]
 mod synthetic;
 #[path = "dense_path/harness/write_service.rs"]
@@ -110,7 +112,9 @@ fn run(config: &Path, args: &[&str]) -> Output {
 /// `run` with more environment, such as the debug builds' `FYRR_TEST_*` settings.
 fn run_with(config: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let root = crate::common::repo();
-    Command::new("bash")
+    let mut command = Command::new("bash");
+    sweep::position_clock(&mut command);
+    command
         .args(["-c", "umask 022; exec \"$@\"", "fyrr-test"])
         .arg(crate::common::binary())
         .arg("--config")

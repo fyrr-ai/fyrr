@@ -111,7 +111,10 @@ share, so concurrent runs in several worktrees wait for cores instead of
 slowing each other's cases past their deadlines. Do not lower `--jobs` to
 make room for another checkout. Each case owns its fixtures; failed
 fixtures and all logs remain for diagnosis (`FYRR_CI_KEEP_FIXTURES=1` also
-keeps successful fixtures). When `/dev/shm` is a writable tmpfs, fixtures
+keeps successful fixtures). A case that cuts storage at every write
+position and makes a fixture for each runs two positions at a time, each
+with a test clock of its own; `FYRR_TEST_SWEEP_JOBS=N` sets how many, up to
+the host's cores. When `/dev/shm` is a writable tmpfs, fixtures
 are in `/dev/shm/fyrr-<hash of the checkout>` (`FYRR_TEST_TMP`); the next
 top-level run removes them when no process of the checkout uses them, and a
 reboot always. Never share a

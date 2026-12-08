@@ -77,6 +77,7 @@ pub(super) fn host_command(config: &Path) -> Command {
         .arg("--config")
         .arg(config)
         .current_dir(config.parent().unwrap());
+    super::sweep::position_clock(&mut command);
     command
 }
 
