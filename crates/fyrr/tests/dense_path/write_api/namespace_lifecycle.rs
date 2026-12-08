@@ -353,6 +353,27 @@ async fn identity_write_api_writes_to_many_namespaces_from_one_process_on_storag
     for reply in replies {
         assert_eq!(reply, (200, json!({"upserted": 1, "deleted": 0})));
     }
+    // The first publication makes each namespace due for maintenance: a turn of each follows the
+    // round of writes, and holds that namespace's lease until it completes.
+    let log = root.join("service.stderr");
+    wait_until_async(
+        "a completed maintenance run of each namespace",
+        Duration::from_secs(120),
+        Duration::from_millis(50),
+        async || {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            let maintained = log
+                .lines()
+                .filter(|line| *line == "writer_service event=maintained")
+                .count();
+            if maintained >= names.len() {
+                Ok(())
+            } else {
+                Err(maintained)
+            }
+        },
+    )
+    .await;
 
     // Every namespace serves its own document, and only that.
     let text = std::fs::read_to_string(&config).unwrap();
