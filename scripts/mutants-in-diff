@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Runs cargo-mutants on the lines a diff changes in the library crates, one
+# package after another against its own tests, until a deadline, and writes
+# summary.md beside each package's mutants.out. Advisory: it always exits 0
+# once its arguments are valid; the outcomes are in the summary.
+#
+# Usage: scripts/mutants-in-diff DIFF OUT MINUTES PACKAGE...
+#   DIFF     a unified diff, as `git diff` writes it
+#   OUT      the output directory
+#   MINUTES  the deadline for all packages together
+#   PACKAGE  fyrr-core, fyrr-reader or fyrr-writer
+set -uo pipefail
+
+if (($# < 4)); then
+  echo "usage: $0 DIFF OUT MINUTES PACKAGE..." >&2
+  exit 64
+fi
+diff="$1" out="$2" minutes="$3"
+shift 3
+mkdir -p "$out"
+summary="$out/summary.md"
+: > "$summary"
+deadline=$(($(date +%s) + minutes * 60))
+
+for package in "$@"; do
+  case "$package" in
+    # Its contract tests are integration tests.
+    fyrr-core) args=(-- --lib --tests) ;;
+    # The reader's test store; a byte-budget test that fails under load,
+    # whatever the mutant.
+    fyrr-reader | fyrr-writer)
+      args=(--features fyrr-reader/test-store -- --lib -- --skip concurrent_fills_never_exceed_the_byte_budget) ;;
+    *)
+      echo "unknown package: $package" >&2
+      exit 64
+      ;;
+  esac
+  left=$((deadline - $(date +%s)))
+  if ((left < 120)); then
+    echo "- \`$package\`: not run, the deadline was reached." >> "$summary"
+    continue
+  fi
+  # --no-config: every changed line, not only the scope of .cargo/mutants.toml.
+  # --in-place: a scratch copy, even with its target directory copied,
+  # rebuilds the whole dependency graph (12 minutes on 4 cores for none of 3
+  # writer mutants), and cargo-mutants refuses --jobs with --in-place, so the
+  # mutants run one at a time in the checkout's own target directory. The
+  # baseline is skipped: the required checks run the unmutated tests, and a
+  # failing one could only make a mutant look caught, never missed.
+  timeout --signal=INT --kill-after=60 "$left" \
+    cargo mutants --no-config --in-place --in-diff "$diff" -p "$package" \
+    --exclude-re '<impl .*(Debug|Display) for ' --exclude-re '::fmt -> ' \
+    --exclude-re '::expecting -> ' \
+    --baseline=skip --timeout 300 --build-timeout 900 \
+    --output "$out/$package" "${args[@]}"
+  code=$?
+  dir="$out/$package/mutants.out"
+  count() { if [[ -f "$dir/$1" ]]; then grep -c . "$dir/$1"; else echo 0; fi; }
+  {
+    status="finished"
+    if ((code == 124 || code == 130)); then status="stopped at the deadline"; fi
+    echo "- \`$package\` ($status): $(count caught.txt) caught, $(count missed.txt) missed, $(count timeout.txt) timed out, $(count unviable.txt) unviable"
+    if [[ -s "$dir/missed.txt" ]]; then
+      echo
+      echo '  Missed (no unit test of the package fails with this change):'
+      echo
+      # shellcheck disable=SC2016 # literal backquotes
+      sed 's/^/  - `/; s/$/`/' "$dir/missed.txt"
+      echo
+    fi
+  } >> "$summary"
+done
+cat "$summary"
