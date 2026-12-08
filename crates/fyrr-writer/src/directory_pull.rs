@@ -404,51 +404,59 @@ pub(crate) enum SnapshotUnverified {
 pub(crate) async fn snapshot_built_at(
     config: &Config,
 ) -> std::result::Result<chrono::DateTime<chrono::Utc>, SnapshotUnverified> {
-    use SnapshotUnverified::{Invalid, Missing, NotAFile, NotConfigured, TooLarge, Unreadable};
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     let path = config
         .identity
         .directory
         .snapshot_file
         .clone()
-        .ok_or(NotConfigured)?;
+        .ok_or(SnapshotUnverified::NotConfigured)?;
     let limit = config.identity.max_snapshot_bytes.as_u64();
-    let unopened = |error: std::io::Error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            Missing
-        } else {
-            Unreadable
-        }
-    };
-    tokio::task::spawn_blocking(move || {
-        // Not opened unless it is a regular file: opening a FIFO would meet
-        // a writer that waits for its pull.
-        if !std::fs::metadata(&path).map_err(unopened)?.is_file() {
-            return Err(NotAFile);
-        }
-        // Replaced since, it is not waited on.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(unopened)?;
-        if !file.metadata().map_err(|_| Unreadable)?.is_file() {
-            return Err(NotAFile);
-        }
-        let mut bytes = Vec::new();
-        file.take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|_| Unreadable)?;
-        if bytes.len() as u64 > limit {
-            return Err(TooLarge);
-        }
-        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
-            .map(|snapshot| snapshot.built_at)
-            .map_err(|_| Invalid)
-    })
-    .await
-    .unwrap_or(Err(Unreadable))
+    let bytes = tokio::task::spawn_blocking(move || regular_file(&path, limit, || {}))
+        .await
+        .unwrap_or(Err(SnapshotUnverified::Unreadable))?;
+    fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+        .map(|snapshot| snapshot.built_at)
+        .map_err(|_| SnapshotUnverified::Invalid)
+}
+
+/// The bytes of the file at `path` when it is a regular file, at most
+/// `limit`. The path is resolved once, to an `O_PATH` descriptor that opens
+/// nothing for reading; only the inode it pins, once it is a regular file,
+/// is opened, through that descriptor. A FIFO put at the path meanwhile is
+/// never opened, so a writer waiting on it is not woken. `pinned` runs between
+/// the two.
+fn regular_file(
+    path: &std::path::Path,
+    limit: u64,
+    pinned: impl FnOnce(),
+) -> std::result::Result<Vec<u8>, SnapshotUnverified> {
+    use SnapshotUnverified::{Missing, NotAFile, TooLarge, Unreadable};
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let pin =
+        rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(|errno| {
+            if errno == rustix::io::Errno::NOENT {
+                Missing
+            } else {
+                Unreadable
+            }
+        })?;
+    let stat = rustix::fs::fstat(&pin).map_err(|_| Unreadable)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(NotAFile);
+    }
+    pinned();
+    let file = std::fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .map_err(|_| Unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unreadable)?;
+    if bytes.len() as u64 > limit {
+        return Err(TooLarge);
+    }
+    Ok(bytes)
 }
 pub(crate) async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
     Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
@@ -1010,6 +1018,59 @@ mod tests {
             "the pull reads it whole"
         );
         writer.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A FIFO put at the snapshot path after status pinned the regular file
+    /// there is never opened: status reads the file it pinned, which it could
+    /// not if it opened the path again, and the FIFO's writer gives the pull
+    /// its whole snapshot.
+    #[tokio::test]
+    async fn status_never_opens_a_fifo_swapped_in_after_the_pin() {
+        use std::io::Write;
+        let (config, root) = crate::lease::tests::local_config("snapshot-swap");
+        std::fs::create_dir_all(&root).unwrap();
+        let pinned = base(&config, "snapshot");
+        let path = root.join("snapshot.json");
+        std::fs::write(&path, fyrr_core::write_contract(&pinned)).unwrap();
+        let fifo = root.join("snapshot.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let mut sent = base(&config, "snapshot");
+        sent.built_at = pinned.built_at + chrono::TimeDelta::seconds(1);
+        let bytes = fyrr_core::write_contract(&sent);
+        let mut writer = None;
+        let read = regular_file(&path, u64::MAX, || {
+            std::fs::rename(&fifo, &path).unwrap();
+            let path = path.clone();
+            writer = Some(std::thread::spawn(move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .and_then(|mut file| file.write_all(&bytes))
+            }));
+        })
+        .unwrap();
+        assert_eq!(
+            fyrr_core::parse_contract::<DirectorySnapshot>(&read)
+                .unwrap()
+                .built_at,
+            pinned.built_at,
+            "the pinned file"
+        );
+        let mut config = config;
+        config.identity.directory.snapshot_file = Some(path);
+        let pulled =
+            tokio::time::timeout(std::time::Duration::from_secs(30), read_snapshot(&config))
+                .await
+                .expect("the FIFO's writer still waits for the pull")
+                .unwrap();
+        assert_eq!(pulled.built_at, sent.built_at);
+        writer.unwrap().join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
