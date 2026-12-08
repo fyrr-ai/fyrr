@@ -3,7 +3,7 @@
 //! without OIDC.
 use super::api_key::{Key, identity, key_http, secret, writer};
 use super::hosts::{host_command, worker_command};
-use super::http_reader::{Issuer, Reader, fixture};
+use super::http_reader::{Issuer, Reader, directory_snapshot, fixture};
 use super::*;
 use fyrr_core::config::ApiKeyRole;
 use fyrr_reader::storage::{api_key_principal, api_key_subject};
@@ -699,6 +699,79 @@ async fn path_query(reader: &Reader, token: &str, namespace: &str) -> (u16, Valu
         response.status().as_u16(),
         response.json().await.unwrap_or(Value::Null),
     )
+}
+
+#[tokio::test]
+#[ignore = "real writer, HTTP reader executable, pinned JWKS and local storage; scripts/ci"]
+async fn an_oidc_subject_reads_the_configured_namespace_only() {
+    let deployment = Deployment::new().await;
+    // Another namespace in the same storage, published with the same documents,
+    // members and directory, which a reader can open.
+    let second = deployment.sibling("oidc", &[]);
+    let config = deployment.root.join("oidc.toml");
+    let directory = deployment.root.join("oidc-directory.json");
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    std::fs::write(
+        &directory,
+        write_contract(&directory_snapshot(&loaded, &deployment.issuer.url)),
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        &format!(
+            "snapshot_file='{}'",
+            deployment.root.join("http-directory.json").display()
+        ),
+        &format!("snapshot_file='{}'", directory.display()),
+        1,
+    );
+    std::fs::write(&config, text).unwrap();
+    let members = worker_command(&config)
+        .args(["writer", "sync", "incremental", "--kind", "members"])
+        .output()
+        .unwrap();
+    assert!(members.status.success(), "{}", report(&members));
+    for args in [
+        &["writer", "sync", "--directory"][..],
+        &["writer", "commit"],
+    ] {
+        let output = host_command(&config).args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+    }
+    let reserve = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let metrics = reserve.local_addr().unwrap();
+    drop(reserve);
+    let issuer = &deployment.issuer;
+    let mut reader = Reader::start_appended(&deployment.worker, &deployment.root, |address, base| {
+        format!("\n[identity.oidc]\nissuer='{0}'\naudience='fyrr-http-test'\njwks_url='{0}/jwks'\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{metrics}'\n", issuer.url)
+    })
+    .await;
+    let token = issuer.token("subject-2", json!({}), json!({}));
+    let (status, body) = path_query(&reader, &token, &deployment.namespace).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["hits"][0]["root_id"], deployment.doc(2), "{body}");
+
+    // Any other name, whether a namespace of that name exists or not, is
+    // refused as one the subject is not bound in, and no namespace is opened
+    // for it.
+    let unbound = (503, json!({"error":"authorization_unavailable"}));
+    let missing = format!("{}-missing", deployment.namespace);
+    for name in [second.as_str(), missing.as_str()] {
+        assert_eq!(path_query(&reader, &token, name).await, unbound, "{name}");
+    }
+    let scrape = reader
+        .client
+        .get(format!("http://{metrics}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        scrape.contains("\nfyrr_reader_open_namespaces 1\n"),
+        "{scrape}"
+    );
+    reader.stop().await;
 }
 
 #[tokio::test]
