@@ -626,7 +626,7 @@ mod tests {
         .unwrap();
         head.namespace = "stall".into();
         head.content = None;
-        let (gap, checked) = runtime.block_on(async move {
+        let (gap, took, checked) = runtime.block_on(async move {
             let stop = Arc::new(AtomicBool::new(false));
             let ticker = tokio::spawn({
                 let stop = stop.clone();
@@ -643,6 +643,7 @@ mod tests {
                 }
             });
             tokio::time::sleep(Duration::from_millis(50)).await;
+            let began = std::time::Instant::now();
             let checked = tokio::spawn(async move {
                 check(
                     &config,
@@ -658,16 +659,18 @@ mod tests {
             })
             .await
             .unwrap();
+            let took = began.elapsed();
             stop.store(true, Ordering::Release);
-            (ticker.await.unwrap(), checked)
+            (ticker.await.unwrap(), took, checked)
         });
         assert_eq!(checked, Ok(ROWS as u64));
-        // Unloaded, the longest gap is about 13 ms with the check off the
-        // runtime and 0.56 to 1.2 s on it; the bound leaves room for a
-        // loaded host.
+        // A check on the runtime stalls it for as long as the check runs,
+        // 0.56 to 1.2 s unloaded; off it the longest gap is about 13 ms. A
+        // loaded host slows the check and the ticker alike, so the bound is
+        // half the check's own time, measured here, not a fixed one.
         assert!(
-            gap < Duration::from_millis(250),
-            "the runtime stalled {gap:?}"
+            gap < took / 2,
+            "the runtime stalled {gap:?} of a check that took {took:?}"
         );
     }
 }
