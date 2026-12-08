@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::{
     Boost, Comparison, Contains, DocumentKey, Filter, McpTime, Op, Phrase, QueryMembers, SubQuery,
-    TermMatch, bounded_text, bounded_values, valid_deadline,
+    TermMatch, bounded_text, bounded_values, valid_deadline, valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
 use crate::limits::mcp::*;
@@ -20,7 +20,7 @@ pub struct SearchInput {
     pub query: Option<String>,
     /// Alternative to query: 2–16 queries, sharing filters and deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 2, max = 16), inner(length(min = 1, max = 4096)))]
+    #[schemars(length(min = 2, max = MAX_QUERIES), inner(length(min = 1, max = 4096)))]
     pub queries: Option<Vec<String>>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +141,15 @@ pub struct AttributeFilter {
     pub values: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+enum SearchMode<'a> {
+    Listing,
+    /// One text, vector, or hybrid search.
+    Single(Option<&'a str>),
+    Queries(&'a [String]),
+    SubQueries(&'a [SubQuery]),
+}
+
 impl SearchInput {
     /// The one filter tree of the request: the filter arguments (`sources`,
     /// `source_types`, `projects`, `authors`, `updated_after`, `updated_before`,
@@ -207,16 +216,6 @@ impl SearchInput {
     pub fn is_listing(&self) -> bool {
         !self.has_text() && !self.has_dense()
     }
-    /// The filter tree of one sub-query: the request's and the sub-query's own,
-    /// joined by `and`.
-    pub fn sub_query_filter(&self, sub: &SubQuery) -> Option<Filter> {
-        match (self.filter_tree(), sub.filter.clone()) {
-            (Some(request), Some(own)) => Some(Filter::And {
-                and: vec![request, own],
-            }),
-            (request, own) => request.or(own),
-        }
-    }
     pub fn effective_limit(&self) -> u32 {
         self.limit.unwrap_or(
             if self.queries.is_some() || self.members.sub_queries.is_some() {
@@ -227,160 +226,165 @@ impl SearchInput {
         )
     }
     pub fn validate(&self) -> Result<(), &'static str> {
-        let listing = self.is_listing();
-        let max_limit = if listing {
-            MAX_LISTING_WINDOW
-        } else {
-            MAX_SEARCH_LIMIT
+        use SearchMode::*;
+        let mode = match (
+            self.query.as_deref(),
+            self.queries.as_deref(),
+            self.members.sub_queries.as_deref(),
+            self.has_dense(),
+        ) {
+            (None, None, None, false) => Listing,
+            (text, None, None, _) => Single(text),
+            (None, Some(queries), None, false) => Queries(queries),
+            (None, None, Some(subs), false) => SubQueries(subs),
+            _ => return Err("invalid_argument"),
         };
-        let valid = self
-            .query
-            .as_ref()
-            .is_none_or(|q| bounded_text(q, MAX_QUERY_BYTES) && !q.trim().is_empty())
-            && self.queries.as_ref().is_none_or(|queries| {
-                self.query.is_none()
-                    && !self.has_dense()
+        if self.valid_input(mode)
+            && self.valid_ranking(mode)
+            && self.valid_output(mode)
+            && self.valid_filters()
+            && valid_deadline(self.deadline_ms)
+        {
+            Ok(())
+        } else {
+            Err("invalid_argument")
+        }
+    }
+
+    fn valid_input(&self, mode: SearchMode<'_>) -> bool {
+        use SearchMode::*;
+        let valid = match mode {
+            Listing => {
+                self.exact.is_none()
+                    && self.vector_attribute.is_none()
+                    && match &self.order_by {
+                        Some(keys) => {
+                            self.order.is_none()
+                                && (1..=MAX_ORDER_KEYS).contains(&keys.len())
+                                && keys.iter().all(|key| bounded_text(&key.field, 128))
+                        }
+                        None => self.order == Some(SearchOrder::UpdatedAt),
+                    }
+            }
+            Single(text) => self.order_by.is_none() && text.is_none_or(valid_query_text),
+            Queries(queries) => {
+                self.order_by.is_none()
                     && self.order != Some(SearchOrder::UpdatedAt)
-                    && self.order_by.is_none()
                     && (2..=MAX_QUERIES).contains(&queries.len())
-                    && queries
-                        .iter()
-                        .all(|q| bounded_text(q, MAX_QUERY_BYTES) && !q.trim().is_empty())
-            })
-            && self.members.sub_queries.as_ref().is_none_or(|subs| {
-                self.query.is_none()
-                    && self.queries.is_none()
-                    && !self.has_dense()
-                    && self.order.is_none()
+                    && queries.iter().all(|q| valid_query_text(q))
+            }
+            SubQueries(subs) => {
+                // Only a fused answer has a shared limit.
+                self.order.is_none()
                     && self.order_by.is_none()
                     && self.exact.is_none()
                     && self.vector_attribute.is_none()
                     && (1..=MAX_QUERIES).contains(&subs.len())
                     && subs.iter().all(SubQuery::valid)
-                    // The request's limit sizes the fused answer, and only that.
                     && (self.members.fusion.is_some() || self.limit.is_none())
-            })
-            && (self.has_text()
-                || self.has_dense()
-                || self.order == Some(SearchOrder::UpdatedAt)
-                || self.order_by.is_some())
+            }
+        };
+        valid
             && valid_dense_key(&self.vector, &self.vectors, &self.vector_attribute)
             && self
-                .exact
-                .is_none_or(|_| self.has_text() || self.has_dense())
-            && self.vector_attribute.as_ref().is_none_or(|name| {
-                bounded_text(name, crate::limits::schema::MAX_NAME_BYTES)
-                    && (self.has_text() || self.has_dense())
-            })
-            && self.order_by.as_ref().is_none_or(|keys| {
-                self.query.is_none()
-                    && !self.has_dense()
-                    && self.order.is_none()
-                    && (1..=MAX_ORDER_KEYS).contains(&keys.len())
-                    && keys.iter().all(|key| bounded_text(&key.field, 128))
-            })
-            && (self.queries.is_none() || self.limit.is_none_or(|v| v <= MULTI_QUERY_LIMIT))
-            && self.members.fusion.as_ref().is_none_or(|fusion| {
-                let lists = self
-                    .queries
-                    .as_ref()
-                    .map(Vec::len)
-                    .or(self.members.sub_queries.as_ref().map(Vec::len));
-                lists.is_some_and(|lists| {
-                    fusion.rank_constant != Some(0)
-                        && fusion.weights.as_ref().is_none_or(|weights| {
-                            weights.len() == lists
-                                && weights
-                                    .iter()
-                                    .all(|w| (0.0..=MAX_FUSION_WEIGHT).contains(w))
-                        })
-                })
-            })
-            // A listing has no ranking to rerank.
-            && self
-                .members
-                .rerank
+                .vector_attribute
                 .as_ref()
-                .is_none_or(|r| r.validate().is_ok() && (!listing || !r.on()))
-            // A sub-query has its own filter and ranking, which these do not reach.
-            && self.members.query_match.is_none_or(|_| self.has_text() && self.members.sub_queries.is_none())
-            && self.members.query_fuzziness.is_none_or(|fuzziness| {
-                // Lance ranks a query that needs one of several words for each of several
-                // terms by all their postings: seconds of CPU for common words.
-                // `0` is refused where another value is, as `query_match: "any"` is.
-                fuzziness.is_valid()
-                    && self.has_text()
-                    && self.members.sub_queries.is_none()
-                    && self.members.query_match != Some(TermMatch::All)
-            })
-            && self.members.query_attributes.as_ref().is_none_or(|attributes| {
-                // Only a text ranking has attributes to score, and a sub-query has its own.
-                self.has_text()
-                    && self.members.sub_queries.is_none()
-                    && (1..=MAX_QUERY_ATTRIBUTES).contains(&attributes.len())
+                .is_none_or(|name| bounded_text(name, crate::limits::schema::MAX_NAME_BYTES))
+    }
+
+    fn valid_ranking(&self, mode: SearchMode<'_>) -> bool {
+        use SearchMode::*;
+        let members = &self.members;
+        let text = matches!(mode, Single(Some(_)) | Queries(_));
+        let request_ranking = matches!(mode, Single(_) | Queries(_));
+        if let Some(fusion) = &members.fusion {
+            let count = match mode {
+                Queries(queries) => queries.len(),
+                SubQueries(subs) => subs.len(),
+                _ => return false,
+            };
+            if !fusion.valid_for(count) {
+                return false;
+            }
+        }
+        // Lance scores a fuzzy conjunction using all postings of each term.
+        members
+            .rerank
+            .as_ref()
+            .is_none_or(|r| r.validate().is_ok() && (!matches!(mode, Listing) || !r.on()))
+            && (members.query_match.is_none() || text)
+            && members
+                .query_fuzziness
+                .is_none_or(|f| text && f.is_valid() && members.query_match != Some(TermMatch::All))
+            && members.query_attributes.as_ref().is_none_or(|attributes| {
+                text && (1..=MAX_QUERY_ATTRIBUTES).contains(&attributes.len())
                     && attributes.iter().enumerate().all(|(i, a)| {
                         a.is_valid() && attributes[..i].iter().all(|b| b.attribute != a.attribute)
                     })
             })
-            && self.phrase.as_ref().is_none_or(|phrase| {
-                // A listing has no ranking to narrow, and a sub-query has its own filter.
-                !listing && self.members.sub_queries.is_none() && phrase.is_valid()
-            })
-            && self.members.contains.as_ref().is_none_or(|conditions| {
-                // A listing has no ranking to narrow, and it reads by predicate.
-                !listing
-                    && self.members.sub_queries.is_none()
+            && self
+                .phrase
+                .as_ref()
+                .is_none_or(|phrase| request_ranking && phrase.is_valid())
+            && members.contains.as_ref().is_none_or(|conditions| {
+                request_ranking
                     && (1..=MAX_CONTAINS).contains(&conditions.len())
                     && conditions.iter().all(Contains::is_valid)
             })
-            && self.members.boosts.as_ref().is_none_or(|boosts| {
-                // A listing has no ranking to boost, a sub-query has its own, and
-                // a fusion of `queries` ranks by position in each list, not by score.
-                !listing
-                    && self.members.sub_queries.is_none()
-                    && self.members.fusion.is_none()
+            && members.boosts.as_ref().is_none_or(|boosts| {
+                request_ranking
+                    && members.fusion.is_none()
                     && (1..=MAX_BOOSTS).contains(&boosts.len())
                     && boosts.iter().all(Boost::is_valid)
             })
-            // A listing has no ranking to select from, and `queries` and
-            // `sub_queries` merge several of them: a cap or a record per hit would
-            // count over the merge or over each list. Grouping on is the default.
-            && (self.members.group_documents != Some(false) && self.members.caps.is_none()
-                || !listing && self.queries.is_none() && self.members.sub_queries.is_none())
-            && self.members.caps.as_ref().is_none_or(|caps| {
-                (1..=MAX_CAPS).contains(&caps.len())
+            && (members.group_documents != Some(false) || matches!(mode, Single(_)))
+            && members.caps.as_ref().is_none_or(|caps| {
+                matches!(mode, Single(_))
+                    && (1..=MAX_CAPS).contains(&caps.len())
                     && caps.iter().enumerate().all(|(i, cap)| {
                         bounded_text(&cap.attribute, 128)
                             && (1..=MAX_SEARCH_LIMIT).contains(&cap.max)
                             && caps[..i].iter().all(|c| c.attribute != cap.attribute)
                     })
             })
+    }
+
+    fn valid_output(&self, mode: SearchMode<'_>) -> bool {
+        use SearchMode::*;
+        let max_limit = match mode {
+            Listing => MAX_LISTING_WINDOW,
+            Queries(_) => MULTI_QUERY_LIMIT,
+            Single(_) | SubQueries(_) => MAX_SEARCH_LIMIT,
+        };
+        self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
             && self.text_hits.is_none_or(|v| {
                 self.output != Some(OutputMode::Metadata)
-                    && (v <= self.effective_limit() || self.members.sub_queries.is_some())
+                    && (matches!(mode, SubQueries(_)) || v <= self.effective_limit())
             })
             && self.excerpt_chars.is_none_or(|v| {
                 (1..=EXCERPT_CODEPOINTS).contains(&v)
                     && self.output.unwrap_or(OutputMode::Excerpt) == OutputMode::Excerpt
             })
-            && self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
-            && if listing {
-                self.offset
-                    .unwrap_or(0)
-                    .saturating_add(self.effective_limit())
-                    <= MAX_LISTING_WINDOW
-            } else {
-                self.offset.is_none()
+            && match mode {
+                Listing => {
+                    self.offset
+                        .unwrap_or(0)
+                        .saturating_add(self.effective_limit())
+                        <= MAX_LISTING_WINDOW
+                }
+                _ => self.offset.is_none(),
             }
-            && valid_deadline(self.deadline_ms)
-            && [
-                &self.sources,
-                &self.source_types,
-                &self.projects,
-                &self.authors,
-            ]
-            .into_iter()
-            .all(bounded_values)
+    }
+
+    fn valid_filters(&self) -> bool {
+        [
+            &self.sources,
+            &self.source_types,
+            &self.projects,
+            &self.authors,
+        ]
+        .into_iter()
+        .all(bounded_values)
             && !matches!((self.updated_after,self.updated_before), (Some(a),Some(b)) if a >= b)
             && self.exclude.as_ref().is_none_or(|v| {
                 (1..=MAX_EXCLUSIONS).contains(&v.len())
@@ -399,12 +403,7 @@ impl SearchInput {
                             && (1..=MAX_FILTER_VALUES).contains(&a.values.len())
                             && a.values.iter().all(|s| bounded_text(s, 384))
                     })
-            });
-        if valid {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+            })
     }
 }
 

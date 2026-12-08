@@ -386,6 +386,9 @@ pub fn error_codes() -> Value {
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
+fn valid_query_text(text: &str) -> bool {
+    bounded_text(text, MAX_QUERY_BYTES) && !text.trim().is_empty()
+}
 fn bounded_text(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max
 }

@@ -808,7 +808,9 @@
             "items": {
               "$ref": "#/components/schemas/SubQuery"
             },
-            "description": "1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`."
+            "description": "1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`.",
+            "minItems": 1,
+            "maxItems": 16
           },
           "query_match": {
             "anyOf": [

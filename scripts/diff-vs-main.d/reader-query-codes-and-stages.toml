@@ -72,6 +72,16 @@ ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
+name = "shared and per-sub-query filters"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { filter = { field = "root_id", op = "in", value = ["a", "b"] }, sub_queries = [
+    { query = "document", limit = 2 },
+    { query = "document", filter = { field = "root_id", op = "eq", value = "b" }, limit = 2 },
+    { query = "document", filter = { field = "root_id", op = "eq", value = "a" }, limit = 2 },
+  ], output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "refused filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0000-01-01T00:00:00+01:00" }, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
 requests = "local"

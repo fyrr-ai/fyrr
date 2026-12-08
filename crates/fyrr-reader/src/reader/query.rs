@@ -334,15 +334,12 @@ impl PreparedReader {
         self.filter_selection = None;
         // An unknown field or a mistyped value is refused even when nothing
         // matches, before any scan. Each filter is compiled once.
+        let compile =
+            |tree: &_| crate::filter_sql(tree, &self.manifest.settings.namespace.attributes);
+        let request_filter = args.filter_tree().as_ref().map(compile).transpose()?;
         let filters = subs
             .iter()
-            .map(|sub| {
-                args.sub_query_filter(sub)
-                    .map(|tree| {
-                        crate::filter_sql(&tree, &self.manifest.settings.namespace.attributes)
-                    })
-                    .transpose()
-            })
+            .map(|sub| sub.filter.as_ref().map(compile).transpose())
             .collect::<Result<Vec<_>>>()?;
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         // The answer holds the hits of every sub-query, or the fused documents.
@@ -416,6 +413,11 @@ impl PreparedReader {
                 self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
             // The sub-query's own selection replaces the previous one. The
             // selection of an equal filter, on the same admission, is kept.
+            let filter = match (request_filter.as_deref(), filter) {
+                (Some(shared), Some(own)) => Some(format!("({shared}) AND ({own})")),
+                (Some(shared), None) => Some(shared.to_owned()),
+                (None, own) => own,
+            };
             let filter = crate::tools::selection_filter(filter, present);
             let kept = self.filter_selection.as_ref().is_some_and(|selection| {
                 !selection.masked && Some(&selection.predicate) == filter.as_ref()
