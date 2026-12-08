@@ -89,7 +89,10 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
 ///
 /// `recovery` is the current identity's. While its gate is closed, the inputs
 /// are built as always, and the identity is [`closed`]: no right comes from
-/// them until every required read has followed the copy.
+/// them until every required read has followed the copy. The reads of
+/// `envelopes`, and a directory pulled into `written`, that [`clearing`] names
+/// have followed it; a permissions read that clears is a source's container
+/// grants alone, over none stored before.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn build(
     config: &Config,
@@ -114,16 +117,40 @@ pub(crate) async fn build(
         .filter(|e| matches!(&e.payload, EnvelopePayload::Members(p) if p.last))
         .map(|e| (&e.source_id, &e.envelope_id))
         .collect();
+    let gate = recovery.filter(|r| r.accepted_at.is_none());
+    let mut cleared = BTreeSet::new();
+    // The permission reads that clear, by the index of their first envelope.
+    let clearing_reads = match gate {
+        Some(gate) => {
+            let running = running(config);
+            clearing(envelopes, &|entry| {
+                !gate.cleared.contains(entry)
+                    && (gate.required.contains(entry) || running.contains(entry))
+            })
+        }
+        None => BTreeMap::new(),
+    };
     // The container grants of each source that has permission envelopes here, by the
     // ID of its input: the set stored before, read once, each envelope's grants over
     // it in order, and the newest of those envelopes. Each set is put once, below.
     let mut held: BTreeMap<String, (Grants, &PreparedEnvelope)> = BTreeMap::new();
-    for envelope in envelopes {
+    for (at, envelope) in envelopes.iter().enumerate() {
+        if let Some(entry) = clearing_reads.get(&at) {
+            // The read that clears starts from no grant: one it does not
+            // name is not held, nor one an earlier read of this commit named.
+            let id = format!("permissions:{}", envelope.source_id);
+            held.remove(&id);
+            inputs.retain(|i| i.id != id);
+            cleared.insert(entry.clone());
+        }
         match &envelope.payload {
             EnvelopePayload::Members(payload) if payload.last => {
                 if newest.get(&envelope.source_id) != Some(&&envelope.envelope_id) {
                     continue;
                 }
+                // The snapshot is whole, or the build fails: its read followed
+                // the copy, whatever it repeats.
+                cleared.insert(format!("{}:members", envelope.source_id));
                 let input = member_input(
                     config,
                     store.as_ref(),
@@ -172,10 +199,22 @@ pub(crate) async fn build(
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
-    if let Some(recovery) = recovery.filter(|r| r.accepted_at.is_none()) {
+    // A SCIM directory is never whole in one change: only a pull clears it.
+    if written.is_some()
+        && matches!(
+            config.identity.directory.provider,
+            fyrr_core::config::DirectoryProvider::Keycloak
+                | fyrr_core::config::DirectoryProvider::Snapshot
+        )
+    {
+        cleared.insert(fyrr_core::identity::RECOVERY_DIRECTORY.to_owned());
+    }
+    if let Some(recovery) = gate {
         let mut recovery = recovery.clone();
         // A source the configuration runs stays required once it was seen.
         recovery.required.extend(running(config));
+        cleared.retain(|entry| recovery.required.contains(entry));
+        recovery.cleared.extend(cleared);
         if !pending(&recovery, policy).is_empty() {
             return closed(config, configured, inputs, recovery);
         }
@@ -329,6 +368,45 @@ pub(crate) fn pending<'a>(recovery: &'a Recovery, policy: &PolicyArtifact) -> BT
         })
         .map(String::as_str)
         .collect()
+}
+
+/// The permission reads of `envelopes` that clear an entry a recovery gate
+/// `awaits`, by the index of the read's first envelope, with the entry each
+/// clears: of each source, its last read that started at no cursor and ends
+/// here whole, its parts linked one to the next up to its end. Such a read
+/// names every document and container of the source, as a first read does;
+/// the commit takes a read whole, so its parts are here with its end.
+pub(crate) fn clearing(
+    envelopes: &[PreparedEnvelope],
+    awaits: &dyn Fn(&str) -> bool,
+) -> BTreeMap<usize, String> {
+    let mut reads = BTreeMap::new();
+    // The envelopes of each source's read so far, by source.
+    let mut open: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (at, envelope) in envelopes.iter().enumerate() {
+        let EnvelopePayload::Permissions(payload) = &envelope.payload else {
+            continue;
+        };
+        let read = open.entry(envelope.source_id.as_str()).or_default();
+        read.push(at);
+        if !payload.complete_read {
+            continue;
+        }
+        let read = std::mem::take(read);
+        let entry = format!("{}:permissions", envelope.source_id);
+        let whole = read.iter().all(|&i| {
+            let link = &envelopes[i];
+            link.cursor.start.is_none()
+                && link.rejection_generation == envelope.rejection_generation
+        }) && read.windows(2).all(|pair| {
+            envelopes[pair[1]].previous.as_ref() == Some(&envelopes[pair[0]].envelope_id)
+        });
+        if whole && awaits(&entry) {
+            reads.retain(|_, cleared: &mut String| *cleared != entry);
+            reads.insert(read[0], entry);
+        }
+    }
+    reads
 }
 
 /// Whether a reader that an operator names literally would hash to a token of
@@ -899,6 +977,11 @@ pub(crate) async fn published_members_equal(
         &head.identity,
     )
     .await?;
+    // A read the recovery gate waits for is written, whatever it repeats: its
+    // envelope clears the entry.
+    if awaited(&identity, &format!("{source}:members")) {
+        return Ok(false);
+    }
     let Some(input) = inputs(&identity)?
         .iter()
         .find(|i| i.kind == IdentityInputKind::Source && i.id == source)
@@ -955,6 +1038,14 @@ pub(crate) async fn published_members_equal(
         ))
 }
 
+/// Whether the closed recovery gate of `identity` waits for `entry`: one the
+/// worker reads whole and writes, whatever it repeats.
+pub(crate) fn awaited(identity: &IdentityArtifact, entry: &str) -> bool {
+    identity
+        .closed()
+        .is_some_and(|gate| !gate.cleared.contains(entry))
+}
+
 /// The container grants of `source` that the published identity holds, by
 /// container ID, their readers as tokens.
 pub(crate) async fn published_container_grants(
@@ -973,14 +1064,26 @@ pub(crate) async fn published_container_grants(
         &head.identity,
     )
     .await?;
+    container_grants_of(config, store.as_ref(), &root, &identity, source).await
+}
+
+/// The container grants of `source` that `identity` holds, by container ID,
+/// their readers as tokens.
+pub(crate) async fn container_grants_of(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    identity: &IdentityArtifact,
+    source: &str,
+) -> Result<BTreeMap<String, fyrr_core::connector::ContainerGrant>> {
     let id = format!("permissions:{source}");
-    let Some(input) = inputs(&identity)?.iter().find(|i| i.id == id) else {
+    let Some(input) = inputs(identity)?.iter().find(|i| i.id == id) else {
         return Ok(BTreeMap::new());
     };
     let snapshot: PreparedEnvelope = read_stored(
         config,
-        store.as_ref(),
-        &root,
+        store,
+        root,
         &input.object,
         &input.digest,
         Stored::Contract,
@@ -1921,5 +2024,223 @@ mod tests {
         ] {
             assert_eq!(scoped_to(reader, &sources), scoped, "{reader}");
         }
+    }
+
+    /// A permissions read clears the gate's entry of its source when it
+    /// started at no cursor and ends here, its parts linked one to the next; a
+    /// read from a cursor, a broken chain, a read without its end, or an entry
+    /// cleared before, does not.
+    #[test]
+    fn only_a_whole_read_from_the_start_clears_permissions() {
+        let reads = |reads: &[Vec<PreparedEnvelope>]| reads.concat();
+        let awaits = |entry: &str| entry == "chat:permissions";
+        let whole = permission_read("chat", None, &[&[("f", "1")], &[]], 0);
+        assert_eq!(
+            clearing(&whole, &awaits),
+            BTreeMap::from([(0, "chat:permissions".to_owned())])
+        );
+        // Of two reads from the start, the last clears.
+        let two = reads(&[whole.clone(), permission_read("chat", None, &[&[]], 10)]);
+        assert_eq!(
+            clearing(&two, &awaits),
+            BTreeMap::from([(3, "chat:permissions".to_owned())])
+        );
+        let from_cursor = permission_read("chat", Some("c"), &[&[("f", "1")]], 0);
+        assert!(clearing(&from_cursor, &awaits).is_empty());
+        let mut broken = whole.clone();
+        broken[1].previous = Some("elsewhere".into());
+        assert!(clearing(&broken, &awaits).is_empty());
+        assert!(clearing(&whole[..2], &awaits).is_empty(), "no end");
+        assert!(clearing(&whole, &|_: &str| false).is_empty(), "not awaited");
+    }
+
+    /// The parts of a permissions read of `source` from `start`, one per item
+    /// of `parts` with its container grants, then the envelope that ends it,
+    /// each linked to the one before, created `second` seconds and on after
+    /// the fixture's.
+    fn permission_read(
+        source: &str,
+        start: Option<&str>,
+        parts: &[&[(&str, &str)]],
+        second: i64,
+    ) -> Vec<PreparedEnvelope> {
+        let fixture: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let EnvelopePayload::Permissions(template) = &fixture.payload else {
+            unreachable!()
+        };
+        let grant = template.container_grants[0].clone();
+        let mut read: Vec<PreparedEnvelope> = Vec::new();
+        for (at, grants) in parts.iter().map(|g| Some(*g)).chain([None]).enumerate() {
+            let mut envelope = fixture.clone();
+            envelope.source_id = source.into();
+            envelope.sequence = (second + at as i64) as u64;
+            envelope.created_at += chrono::Duration::seconds(second + at as i64);
+            envelope.cursor.start = start.map(str::to_owned);
+            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+                &envelope.namespace,
+                source,
+                envelope.kind,
+                envelope.sequence,
+                envelope.rejection_generation,
+                start,
+                envelope.lease_generation,
+            );
+            envelope.previous = read.last().map(|e| e.envelope_id.clone());
+            envelope.payload = EnvelopePayload::Permissions(PermissionsPayload {
+                complete_read: grants.is_none(),
+                documents: Vec::new(),
+                container_grants: grants
+                    .unwrap_or_default()
+                    .iter()
+                    .map(
+                        |(container, revision)| fyrr_core::connector::ContainerGrant {
+                            container_id: (*container).into(),
+                            permission_revision: (*revision).into(),
+                            ..grant.clone()
+                        },
+                    )
+                    .collect(),
+            });
+            read.push(envelope);
+        }
+        read
+    }
+
+    /// While the gate is closed, a read that clears replaces the source's
+    /// container grants with its own, and one that names none removes them; a
+    /// read from a cursor, or one after the entry cleared, merges over them as
+    /// always. A whole members snapshot clears its entry too, and when every
+    /// required read cleared the gate opens.
+    #[tokio::test]
+    async fn a_read_that_follows_the_copy_clears_its_entry_and_its_grants_are_its_own() {
+        let (config, directory) = hashed_config("clearing", "PATH");
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        policy.retired_sources.clear();
+        let gate = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: ["chat:permissions", "chat:members", "chat:reconcile"]
+                .map(String::from)
+                .into(),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::from(["chat".to_owned()]),
+            accepted_at: None,
+        };
+        let build = async |inputs: &[IdentityInput],
+                           recovery: Option<&Recovery>,
+                           envelopes: &[PreparedEnvelope]| {
+            let configured = crate::commit::configured_identity(&config, 2).unwrap();
+            build(
+                &config, inputs, recovery, &policy, envelopes, configured, 1, None,
+            )
+            .await
+            .unwrap()
+        };
+        let held = async |identity: &IdentityArtifact| -> Vec<String> {
+            container_grants_of(&config, store.as_ref(), &root, identity, "chat")
+                .await
+                .unwrap()
+                .into_keys()
+                .collect()
+        };
+        // Grants read before, as a copy's first reads would have published them.
+        let before = build(
+            &[],
+            None,
+            &permission_read("chat", Some("c"), &[&[("old", "1")]], 0),
+        )
+        .await;
+        let stored = before.inputs.clone().unwrap();
+        assert_eq!(held(&before).await, ["old"]);
+
+        // A read from a cursor merges and clears nothing.
+        let merged = build(
+            &stored,
+            Some(&gate),
+            &permission_read("chat", Some("c"), &[&[("new", "1")]], 10),
+        )
+        .await;
+        assert_eq!(held(&merged).await, ["new", "old"]);
+        assert!(merged.closed().unwrap().cleared.is_empty());
+
+        // The read from the start: its grants alone.
+        let replaced = build(
+            &stored,
+            Some(&gate),
+            &permission_read("chat", None, &[&[("new", "1")]], 10),
+        )
+        .await;
+        assert_eq!(held(&replaced).await, ["new"]);
+        let cleared = replaced.closed().unwrap().clone();
+        assert_eq!(
+            cleared.cleared,
+            BTreeSet::from(["chat:permissions".to_owned()])
+        );
+        // One that names no container leaves none.
+        let emptied = build(
+            &stored,
+            Some(&gate),
+            &permission_read("chat", None, &[&[]], 10),
+        )
+        .await;
+        assert!(held(&emptied).await.is_empty());
+        assert!(
+            !emptied
+                .inputs
+                .unwrap()
+                .iter()
+                .any(|i| i.id == "permissions:chat")
+        );
+        // Once cleared, a read from the start merges as always.
+        let after = build(
+            replaced.inputs.as_deref().unwrap(),
+            Some(&cleared),
+            &permission_read("chat", None, &[&[("more", "1")]], 20),
+        )
+        .await;
+        assert_eq!(held(&after).await, ["more", "new"]);
+
+        // A whole members snapshot clears its entry; with every entry cleared
+        // the gate opens.
+        let members: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/members.json"
+        ))
+        .unwrap();
+        let mut members = members;
+        members.source_id = "chat".into();
+        let input = stored_members(&config, 1, 1).await;
+        let EnvelopePayload::Members(payload) = &mut members.payload else {
+            unreachable!()
+        };
+        payload.part = 0;
+        payload.last = true;
+        payload.snapshot_object = input.object.clone();
+        payload.snapshot_digest = input.digest.clone();
+        let mut most = cleared.clone();
+        most.cleared.insert("chat:reconcile".into());
+        let opened = build(
+            replaced.inputs.as_deref().unwrap(),
+            Some(&most),
+            std::slice::from_ref(&members),
+        )
+        .await;
+        assert!(opened.recovery.is_none(), "{:?}", opened.recovery);
+        assert!(!opened.principals.is_empty());
+        // Without the listing it stays closed, the members entry cleared.
+        let closed = build(
+            replaced.inputs.as_deref().unwrap(),
+            Some(&cleared),
+            std::slice::from_ref(&members),
+        )
+        .await;
+        assert!(closed.closed().unwrap().cleared.contains("chat:members"));
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

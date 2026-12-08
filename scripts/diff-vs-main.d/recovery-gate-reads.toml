@@ -1,0 +1,73 @@
+# The reads that open a copy's recovery gate (#312). A namespace whose
+# permissions are synchronized is published and copied; the copy then reads its
+# permissions, its listing and its members again, and commits after each.
+#
+# Everything on the source namespace, and the copy itself, must be main's. On
+# the copy, main's gate never opens. Here the permissions read, though it
+# changes nothing, reads the copy's identity once (its head says `recovering`)
+# and writes its end envelope; each commit clears what its reads confirmed, and
+# the last opens the gate.
+
+[fixture]
+documents = 1
+copy = true
+
+[[step]]
+name = "content, permissions and members"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+
+[[step]]
+name = "copy"
+host = "commit"
+run = ["writer", "namespace", "copy", "--to-config", "$FYRR_DVM_COPY_CONFIG"]
+
+[[step]]
+name = "permissions on the copy"
+host = "copy"
+input = { epoch = 2, permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+  ]], listing = [{ last = true, complete = true, roots = ["a"] }], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+
+[[step]]
+name = "commit the permissions on the copy"
+host = "copy"
+run = ["writer", "commit"]
+
+[[step]]
+name = "listing on the copy"
+host = "copy"
+run = ["writer", "sync", "incremental", "--kind", "reconcile"]
+
+[[step]]
+name = "commit the listing on the copy"
+host = "copy"
+run = ["writer", "commit"]
+
+[[step]]
+name = "members on the copy"
+host = "copy"
+run = ["writer", "sync", "incremental", "--kind", "members"]
+
+[[step]]
+name = "commit the members on the copy"
+host = "copy"
+run = ["writer", "commit"]
+
+[[step]]
+name = "status of the copy"
+host = "copy"
+run = ["writer", "status"]
+snapshot = false
+requests = false

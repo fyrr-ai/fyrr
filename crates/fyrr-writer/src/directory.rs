@@ -256,8 +256,12 @@ pub(crate) async fn publish_read(
         return Err(WriterError::DirectorySnapshotInvalid);
     }
     // Directory timestamps are not identity: compare the canonical resource
-    // content at the prior instant before deriving a new immutable input.
-    if let Some(mut prior) = stored {
+    // content at the prior instant before deriving a new immutable input. A
+    // pull that a recovery gate waits for is published whatever it repeats:
+    // it clears the gate's directory entry.
+    let awaited = config.identity.directory.provider != fyrr_core::config::DirectoryProvider::Scim
+        && crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY);
+    if let Some(mut prior) = stored.filter(|_| !awaited) {
         let prior_at = prior.built_at;
         prior.built_at = snapshot.built_at;
         if &prior == snapshot {

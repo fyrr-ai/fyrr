@@ -13,7 +13,8 @@ use std::sync::Arc;
 /// which the committer would skip, and a container grant equal to the
 /// published one. What the read keeps replaces them as it goes, so a later
 /// batch is compared with the state the earlier ones make. It is used only
-/// when nothing of the source waits to be published.
+/// when nothing of the source waits to be published. A read a recovery gate
+/// waits for compares its grants with none: the read that clears holds them all.
 pub(crate) struct PermissionRepeats {
     dataset: Arc<lance::Dataset>,
     revisions: std::collections::BTreeMap<String, Option<String>>,
@@ -21,15 +22,22 @@ pub(crate) struct PermissionRepeats {
 }
 
 impl PermissionRepeats {
+    /// `grants` are the published ones when the caller has read them; read
+    /// here otherwise.
     pub(crate) async fn new(
         config: &Config,
         source: &str,
         dataset: Arc<lance::Dataset>,
+        grants: Option<std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>>,
     ) -> Result<Self> {
+        let grants = match grants {
+            Some(grants) => grants,
+            None => crate::membership::published_container_grants(config, source).await?,
+        };
         Ok(Self {
             dataset,
             revisions: Default::default(),
-            grants: crate::membership::published_container_grants(config, source).await?,
+            grants,
         })
     }
 
@@ -349,10 +357,11 @@ pub(crate) async fn permission_parts(
 
 /// Puts what a permission read still holds as parts, then the envelope that
 /// ends the read, which holds no root and moves the cursor. A read that
-/// replaces a rejection, or that put parts, ends with that envelope; a
-/// replacement keeps the connector cursor when the read produced no batch. Any
-/// other read that holds no changes moves only the cursor in `state`, which the
-/// caller writes as the read ends.
+/// `ends` with that envelope, one that replaces a rejection or that a recovery
+/// gate waits for, or that put parts, ends with it; such a read keeps the
+/// connector cursor when it produced no batch. Any other read that holds no
+/// changes moves only the cursor in `state`, which the caller writes as the
+/// read ends.
 pub(crate) async fn permission_end(
     config: &Config,
     source: &str,
@@ -360,9 +369,9 @@ pub(crate) async fn permission_end(
     state: &mut CursorState,
     lease: &crate::sync_lease::CursorLease,
     base: Option<BaseHead>,
-    replaces_rejection: bool,
+    ends: bool,
 ) -> Result<()> {
-    if held.len() == 0 && !replaces_rejection && !held.parted {
+    if held.len() == 0 && !ends && !held.parted {
         if let Some(end) = held.end.take() {
             state.cursor = Some(end);
         }

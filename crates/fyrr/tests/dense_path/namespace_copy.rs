@@ -720,3 +720,344 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// `writer status` of `config` run as a worker, which discovers the
+/// providers: the recovery gate it reports, or null when there is none.
+fn recovery(config: &Path) -> Value {
+    let output = super::hosts::worker_command(config)
+        .args(["writer", "status"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"].clone()
+}
+
+/// The objects a copy carried, as its identity names them.
+fn carried(config: &Path) -> Vec<String> {
+    served(config).1["recovery"]["carried"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|input| input["object"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn stored_object(config: &Path, object: &str) -> bool {
+    storage_of(config)
+        .join("namespaces/dense-fixture")
+        .join(object)
+        .exists()
+}
+
+/// The gate of a copy opens once every read it requires has followed the copy
+/// (#312, design r2 §G3, r4 R3-2, r5 R4-7): `writer status` names each pending
+/// read and why it waits; a read the configuration stopped running keeps the
+/// gate closed; a permissions read that repeats the rows clears its entry. The
+/// opened identity serves what the fresh reads grant, and maintenance past the
+/// grace removes what the copy carried (r3 S1).
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_copy_opens_once_its_reads_follow_and_drops_what_it_carried_on_local_storage() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    let to = elsewhere(&commit, "opened", None);
+    copied(&commit, &to);
+    let carried = carried(&to);
+    assert!(!carried.is_empty());
+    // The members interval leaves the copy's configuration: the read stays
+    // required, and says why it will not come.
+    edited(&to, &[("members='5m'\n", "")]);
+    let gate = recovery(&to);
+    assert_eq!(gate["accepted_at"], Value::Null, "{gate}");
+    assert_eq!(gate["cleared"], json!([]), "{gate}");
+    assert_eq!(
+        gate["pending"],
+        json!([
+            {"entry":"incremental:members","reason":"kind_not_configured"},
+            {"entry":"incremental:permissions","reason":"awaiting_read"},
+            {"entry":"incremental:reconcile","reason":"awaiting_read"}
+        ]),
+        "{gate}"
+    );
+
+    // The permissions, the same revisions as the rows, and a complete listing.
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":[[{"id":"a","revision":"p1","readers":["grp:group"]},
+                {"id":"b","revision":"p1","readers":["grp:group"]}]],
+            "listing":[{"last":true,"complete":true,"roots":["a","b"]}]}),
+    );
+    super::hosts::worker_sync(
+        &to,
+        &[
+            "incremental",
+            "--kind",
+            "permissions",
+            "--kind",
+            "reconcile",
+        ],
+    );
+    success(&to, &["writer", "commit"]);
+    assert_eq!(served(&to).0["recovering"], true);
+    let gate = recovery(&to);
+    assert_eq!(
+        gate["cleared"],
+        json!(["incremental:permissions", "incremental:reconcile"]),
+        "{gate}"
+    );
+    assert_eq!(
+        gate["pending"],
+        json!([{"entry":"incremental:members","reason":"kind_not_configured"}]),
+        "{gate}"
+    );
+    assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
+
+    // The members interval is back, and its read opens the gate.
+    edited(
+        &to,
+        &[("permissions='5m'\n", "permissions='5m'\nmembers='5m'\n")],
+    );
+    incremental_source::initial(&root);
+    super::hosts::worker_sync(&to, &["incremental", "--kind", "members"]);
+    success(&to, &["writer", "commit"]);
+    let (head, identity) = served(&to);
+    assert_eq!(head["recovering"], false, "{head}");
+    assert_eq!(identity["recovery"], Value::Null, "{identity}");
+    assert_eq!(recovery(&to), Value::Null);
+    assert_eq!(fetch(&to, "incremental", "a").as_array().unwrap().len(), 1);
+
+    // What the copy carried is named by no identity now; maintenance past the
+    // grace removes it.
+    for object in &carried {
+        assert!(stored_object(&to, object), "{object}");
+    }
+    fyrr_core::clock::advance(std::time::Duration::from_secs(2 * 3600)).unwrap();
+    success(&to, &["writer", "maintain"]);
+    success(&to, &["writer", "maintain"]);
+    for object in &carried {
+        assert!(!stored_object(&to, object), "{object}");
+    }
+    assert_eq!(fetch(&to, "incremental", "a").as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `fyrr` on `config` with the secrets of `keys`, as a worker, which succeeds.
+fn keyed(config: &Path, keys: &[&super::api_key::Key], args: &[&str]) -> Output {
+    let mut command = super::hosts::worker_command(config);
+    for key in keys {
+        command.env(key.variable, &key.secret);
+    }
+    let output = command.args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {}", report(&output));
+    output
+}
+
+/// How many documents of `root_id` in `source` the key fetches over HTTP.
+async fn fetched_by(
+    reader: &super::http_reader::Reader,
+    key: &super::api_key::Key,
+    source: &str,
+    root_id: &str,
+) -> usize {
+    let found = reader
+        .call(
+            &key.secret,
+            1,
+            "fetch",
+            json!({"source_id": source, "root_id": root_id}),
+        )
+        .await;
+    assert_eq!(found["isError"], false, "{found}");
+    found["structuredContent"]["documents"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// The `source/root` of each hit the key's search finds over HTTP.
+async fn found_by(
+    reader: &super::http_reader::Reader,
+    key: &super::api_key::Key,
+) -> BTreeSet<String> {
+    let found = reader
+        .call(
+            &key.secret,
+            2,
+            "search",
+            json!({"query":"fixture query","sources":["usr","denied"],"limit":20}),
+        )
+        .await;
+    assert_eq!(found["isError"], false, "{found}");
+    found["structuredContent"]["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            format!(
+                "{}/{}",
+                hit["source_id"].as_str().unwrap(),
+                hit["root_id"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// Over HTTP with API keys (#312, design r8 S/T and r2 §G3): a source `usr`
+/// whose permissions are synchronized is withheld in the copy until its reads
+/// follow, and so is a row of another source whose reader is the literal
+/// `usr:usr:alice`, which a key names: the key reads neither while the gate
+/// is closed, also once one of the source's reads has cleared. Once both have,
+/// the key reads the other source as before the copy, and the source's rows
+/// as its fresh permissions grant them: a reader removed upstream after the
+/// rights were copied reads nothing of that document, by search or by fetch,
+/// and the reader it was granted to reads it.
+#[tokio::test]
+#[ignore = "real HTTP executable and local storage; scripts/ci"]
+async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_on_local_storage() {
+    use super::api_key::{Key, key_http};
+    use super::http_reader::Reader;
+    let (config, root) = setup_sized(Backend::Local, 8);
+    let alice = Key::new(
+        "rc-alice-q7x",
+        "FYRR_TEST_RECOVERY_ALICE",
+        41,
+        "usr:usr:alice",
+    );
+    let bob = Key::new("rc-bob-q7x", "FYRR_TEST_RECOVERY_BOB", 42, "usr:usr:bob");
+    let keys = [&alice, &bob];
+    // `denied` is fixed, and its readers are the literal `usr:usr:alice`.
+    edited(
+        &config,
+        &[("readers = [\"grp:deny\"]", "readers = [\"usr:usr:alice\"]")],
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[sources]]\nid='usr'\ntype='incremental-test'\npermissions='sync'\n[sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}{}",
+            root.join("input.json").display(),
+            alice.table(),
+            bob.table()
+        ),
+    )
+    .unwrap();
+    incremental_source::input(
+        &root,
+        json!({"epoch":1,
+            "content":[[incremental_source::doc("a","r1","fixture document 0"),
+                incremental_source::doc("b","r1","fixture document 1")]],
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]},
+                {"id":"b","revision":"p1","readers":["usr:alice"]}]]}),
+    );
+    keyed(&config, &keys, &["writer", "namespace", "create"]);
+    keyed(
+        &config,
+        &keys,
+        &["writer", "sync", "allowed", "denied", "--full"],
+    );
+    keyed(
+        &config,
+        &keys,
+        &[
+            "writer",
+            "sync",
+            "usr",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+        ],
+    );
+    keyed(&config, &keys, &["writer", "commit"]);
+    keyed(&config, &keys, &["writer", "keys"]);
+    // Before the copy the key reads both, which proves its reader matches.
+    let mut reader = Reader::start_appended(&config, &root, key_http).await;
+    assert_eq!(fetched_by(&reader, &alice, "denied", "0.txt").await, 1);
+    assert_eq!(fetched_by(&reader, &alice, "usr", "b").await, 1);
+    assert_eq!(fetched_by(&reader, &bob, "usr", "b").await, 0);
+    assert!(found_by(&reader, &alice).await.contains("usr/a"));
+    reader.stop().await;
+
+    let to = elsewhere(&config, "withheld-http", None);
+    let output = keyed(
+        &config,
+        &keys,
+        &[
+            "writer",
+            "namespace",
+            "copy",
+            "--to-config",
+            to.to_str().unwrap(),
+        ],
+    );
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let required = done["recovery"]["required"].as_array().unwrap();
+    for entry in ["usr:permissions", "usr:reconcile"] {
+        assert!(required.contains(&json!(entry)), "{done}");
+    }
+    keyed(&to, &keys, &["writer", "keys"]);
+    // Upstream, after the rights were copied: alice no longer reads `b`, bob
+    // does.
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]},
+                {"id":"b","revision":"p2","readers":["usr:bob"]}]],
+            "listing":[{"last":true,"complete":true,"roots":["a","b"]}]}),
+    );
+    let withheld = async |to: &Path| {
+        let mut reader = Reader::start_appended(to, &root, key_http).await;
+        assert_eq!(fetched_by(&reader, &alice, "denied", "0.txt").await, 0);
+        assert_eq!(fetched_by(&reader, &alice, "usr", "a").await, 0);
+        assert_eq!(fetched_by(&reader, &bob, "usr", "b").await, 0);
+        assert_eq!(found_by(&reader, &alice).await, BTreeSet::new());
+        assert_eq!(found_by(&reader, &bob).await, BTreeSet::new());
+        reader.stop().await;
+    };
+    withheld(&to).await;
+    // One of the source's reads clears; the other still withholds it.
+    keyed(
+        &to,
+        &keys,
+        &["writer", "sync", "usr", "--kind", "permissions"],
+    );
+    keyed(&to, &keys, &["writer", "commit"]);
+    assert_eq!(served(&to).0["recovering"], true);
+    withheld(&to).await;
+    keyed(
+        &to,
+        &keys,
+        &["writer", "sync", "usr", "--kind", "reconcile"],
+    );
+    keyed(&to, &keys, &["writer", "commit"]);
+    assert_eq!(served(&to).0["recovering"], false);
+
+    let mut reader = Reader::start_appended(&to, &root, key_http).await;
+    assert_eq!(fetched_by(&reader, &alice, "denied", "0.txt").await, 1);
+    assert_eq!(fetched_by(&reader, &alice, "usr", "a").await, 1);
+    assert_eq!(fetched_by(&reader, &alice, "usr", "b").await, 0);
+    assert_eq!(fetched_by(&reader, &bob, "usr", "b").await, 1);
+    assert_eq!(fetched_by(&reader, &bob, "usr", "a").await, 0);
+    let found = found_by(&reader, &alice).await;
+    assert!(
+        found.contains("usr/a") && found.contains("denied/0.txt"),
+        "{found:?}"
+    );
+    assert!(!found.contains("usr/b"), "{found:?}");
+    assert_eq!(
+        found_by(&reader, &bob).await,
+        BTreeSet::from(["usr/b".to_owned()])
+    );
+    reader.stop().await;
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

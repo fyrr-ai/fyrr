@@ -273,9 +273,97 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
             *index_segments.entry(index.name.clone()).or_default() += 1;
         }
     }
-    Ok(
-        serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?}),
-    )
+    let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
+    if let Some(recovery) = &identity.recovery {
+        report["recovery"] = recovery_status(config, recovery, &policy).await?;
+    }
+    Ok(report)
+}
+
+/// The recovery gate of a copied namespace as `writer status` shows it: when
+/// its rights were read, whether they were accepted, and each read it still
+/// waits for with why it has not followed the copy.
+async fn recovery_status(
+    config: &Config,
+    recovery: &fyrr_core::identity::Recovery,
+    policy: &fyrr_core::publication::PolicyArtifact,
+) -> Result<serde_json::Value> {
+    let mut gate = recovery.clone();
+    let pending: Vec<String> = if recovery.accepted_at.is_some() {
+        Vec::new()
+    } else {
+        gate.required.extend(crate::membership::running(config));
+        crate::membership::pending(&gate, policy)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
+    // The providers of the configured sources a pending read waits for: one
+    // without that kind of read never clears it.
+    let mut synced = config.clone();
+    synced.sources.retain(|source| {
+        source.permissions == fyrr_core::config::PermissionsMode::Sync
+            && pending
+                .iter()
+                .any(|entry| entry.split_once(':').is_some_and(|(s, _)| s == source.id))
+    });
+    let discovery = if synced.sources.is_empty() {
+        None
+    } else {
+        tokio::task::spawn_blocking(move || {
+            crate::sync::discover_configured(&synced, crate::sync::DISCOVERY_JOBS).ok()
+        })
+        .await
+        .map_err(|_| WriterError::RuntimeUnavailable)?
+    };
+    let reason = |entry: &str| -> String {
+        let Some((source, kind)) = entry.split_once(':') else {
+            return match config.identity.directory.provider {
+                fyrr_core::config::DirectoryProvider::None => "not_configured".into(),
+                fyrr_core::config::DirectoryProvider::Scim => "awaiting_confirmation".into(),
+                _ => "awaiting_read".into(),
+            };
+        };
+        let Some(configured) = config.sources.iter().find(|s| s.id == source) else {
+            return "not_configured".into();
+        };
+        if configured.permissions != fyrr_core::config::PermissionsMode::Sync {
+            return "not_sync".into();
+        }
+        if kind == "members" && configured.intervals.members.is_none() {
+            return "kind_not_configured".into();
+        }
+        let info = discovery.as_ref().and_then(|discovery| {
+            discovery
+                .find(&configured.provider)
+                .filter(|provider| provider.is_compatible())
+                .and_then(|provider| provider.info.as_ref())
+        });
+        let Some(info) = info else {
+            return "provider_unavailable".into();
+        };
+        let wanted = match kind {
+            "permissions" => SyncKind::Permissions,
+            "members" => SyncKind::Members,
+            _ => SyncKind::Reconcile,
+        };
+        if info.sync_kinds.contains(&wanted) {
+            "awaiting_read".into()
+        } else {
+            format!("provider_lacks:{kind}")
+        }
+    };
+    let pending: Vec<_> = pending
+        .iter()
+        .map(|entry| serde_json::json!({"entry": entry, "reason": reason(entry)}))
+        .collect();
+    Ok(serde_json::json!({
+        "rights_as_of": recovery.rights_as_of,
+        "accepted_at": recovery.accepted_at,
+        "required": gate.required,
+        "cleared": recovery.cleared,
+        "pending": pending,
+    }))
 }
 
 /// A bounded, conservative warning, with no source/document identifiers or counts.
