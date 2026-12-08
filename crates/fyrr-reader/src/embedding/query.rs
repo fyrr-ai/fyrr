@@ -2,6 +2,10 @@
 //! cache-only copies use the native generation's existing request scratch.
 use super::{EmbeddingClient, ProviderStats, Role, identity};
 use crate::error::*;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared, WeakShared, try_join_all},
+};
 use fyrr_core::config::{DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
 use std::collections::{BTreeMap, VecDeque};
@@ -16,16 +20,19 @@ struct Entry {
     _memory: OwnedSemaphorePermit,
     _capacity: OwnedSemaphorePermit,
 }
+type ProviderBatch = BoxFuture<'static, Result<Arc<Vec<Vec<f32>>>>>;
+
 #[derive(Default)]
 struct Cache {
     entries: BTreeMap<String, Entry>,
+    pending: BTreeMap<String, (usize, WeakShared<ProviderBatch>)>,
     order: VecDeque<String>,
 }
 
 pub(crate) struct QueryEmbeddings {
     config: EmbeddingConfig,
     profile_fingerprint: String,
-    client: EmbeddingClient,
+    client: Arc<EmbeddingClient>,
     memory: Arc<Semaphore>,
     capacity: Arc<Semaphore>,
     cache: Mutex<Cache>,
@@ -40,16 +47,14 @@ impl std::fmt::Debug for QueryEmbeddings {
 
 pub(crate) struct QueryWork {
     pub(crate) vectors: Vec<Result<Vec<f32>>>,
-    pub(crate) provider: ProviderStats,
     keys: Vec<String>,
-    _copies: Option<OwnedSemaphorePermit>,
+    _copies: Option<Arc<OwnedSemaphorePermit>>,
 }
 impl QueryWork {
     /// The vector the caller sent: no cache entry, no provider call.
     pub(crate) fn supplied(vector: Vec<f32>) -> Self {
         Self {
             vectors: vec![Ok(vector)],
-            provider: ProviderStats::default(),
             keys: Vec::new(),
             _copies: None,
         }
@@ -89,7 +94,9 @@ impl QueryEmbeddings {
         Ok(Arc::new(Self {
             config: config.clone(),
             profile_fingerprint: identity(config).fingerprint,
-            client: EmbeddingClient::with_http(config, Some(memory.clone()), http)?.charging(spent),
+            client: Arc::new(
+                EmbeddingClient::with_http(config, Some(memory.clone()), http)?.charging(spent),
+            ),
             memory,
             capacity: Arc::new(Semaphore::new(
                 (CACHE_BYTES / crate::generation::PAGE_BYTES) as usize,
@@ -145,7 +152,6 @@ impl QueryEmbeddings {
             // every query is answered without its vector, as `complete` does.
             return Ok(QueryWork {
                 vectors: queries.iter().map(|_| Err(EmbeddingUnavailable)).collect(),
-                provider: ProviderStats::default(),
                 keys: Vec::new(),
                 _copies: None,
             });
@@ -170,9 +176,8 @@ impl QueryEmbeddings {
         );
         let mut work = QueryWork {
             vectors: Vec::with_capacity(queries.len()),
-            provider: ProviderStats::default(),
             keys: Vec::with_capacity(queries.len()),
-            _copies: copies,
+            _copies: copies.map(Arc::new),
         };
         for query in queries {
             // Process entries include the full profile and preserve exact UTF-8.
@@ -214,40 +219,70 @@ impl QueryEmbeddings {
                     .push(index);
             }
         }
-        let inputs: Vec<_> = missing
-            .values()
-            .map(|indices| queries[indices[0]])
-            .collect();
-        let response = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            self.client.embed(&inputs, Role::Query, &mut work.provider),
-        )
-        .await
-        .unwrap_or(Err(super::EmbeddingError::EmbeddingTimeout))
-        .map_err(ReaderError::from);
-        match response {
-            Ok(vectors) => {
-                for ((key, indices), vector) in missing.into_iter().zip(vectors) {
-                    // The cache is shared by namespaces of other element types:
-                    // a vector the requesting one cannot search is not kept, and
-                    // its query is answered by the lexical lane.
-                    let usable = super::validate(&vector, self.config.dimensions, element).is_ok();
-                    if usable {
-                        self.remember(&key, &vector);
+        // A live caller drives the shared provider future. Its own deadline can
+        // expire independently; dropping the last caller cancels the HTTP call.
+        let mut waiting = Vec::<(Vec<usize>, usize, Shared<ProviderBatch>)>::new();
+        {
+            let mut cache = crate::sync::lock(&self.cache);
+            cache
+                .pending
+                .retain(|_, (_, call)| call.upgrade().is_some());
+            let mut fresh = Vec::new();
+            for (key, indices) in missing {
+                if let Some(entry) = cache.entries.get(&key) {
+                    for index in indices {
+                        work.vectors[index] = Ok(entry.vector.clone());
                     }
-                    // Queries asked twice get copies; the last one takes the vector.
-                    let mut vector = usable.then_some(vector);
-                    for (n, &index) in indices.iter().enumerate() {
-                        work.vectors[index] = match &mut vector {
-                            Some(kept) if n + 1 < indices.len() => Ok(kept.clone()),
-                            Some(_) => Ok(vector.take().expect("kept for the last query")),
-                            None => Err(EmbeddingUnavailable),
-                        };
+                } else if let Some((position, call)) = cache.pending.get(&key)
+                    && let Some(call) = call.upgrade()
+                {
+                    waiting.push((indices, *position, call));
+                } else {
+                    fresh.push((key, indices));
+                }
+            }
+            if !fresh.is_empty() {
+                let inputs: Vec<_> = fresh
+                    .iter()
+                    .map(|(_, ix)| queries[ix[0]].to_owned())
+                    .collect();
+                let client = self.client.clone();
+                let copies = work._copies.clone();
+                let call = async move {
+                    let _copies = copies;
+                    let texts: Vec<_> = inputs.iter().map(String::as_str).collect();
+                    client
+                        .embed(&texts, Role::Query, &mut ProviderStats::default())
+                        .await
+                        .map(Arc::new)
+                        .map_err(ReaderError::from)
+                }
+                .boxed()
+                .shared();
+                for (position, (key, indices)) in fresh.into_iter().enumerate() {
+                    cache.pending.insert(
+                        key,
+                        (position, call.downgrade().expect("unpolled provider call")),
+                    );
+                    waiting.push((indices, position, call.clone()));
+                }
+            }
+        }
+        let answers = try_join_all(waiting.iter().map(|(_, _, call)| call.clone()));
+        match tokio::time::timeout_at(deadline.into(), answers).await {
+            Ok(Ok(batches)) => {
+                for ((indices, position, _call), batch) in waiting.into_iter().zip(batches) {
+                    let vector = &batch[position];
+                    if super::validate(vector, self.config.dimensions, element).is_ok() {
+                        self.remember(&work.keys[indices[0]], vector);
+                        for index in indices {
+                            work.vectors[index] = Ok(vector.clone());
+                        }
                     }
                 }
             }
-            // One failed batch degrades every query, including cached siblings.
-            Err(code) => work.degrade(code),
+            Ok(Err(code)) => work.degrade(code),
+            Err(_) => work.degrade(ReaderError::EmbeddingTimeout),
         }
     }
 }

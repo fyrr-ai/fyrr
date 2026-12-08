@@ -673,6 +673,11 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
             .collect()
     };
 
+    let calls = root.embedding.calls();
+    let mut empty = search(vec![sub("never embed an empty selection", Value::Null, 1)]);
+    empty["filter"] = tag("absent");
+    assert_eq!(roots(&ask(&reader, empty).await), Vec::<String>::new());
+    assert_eq!(root.embedding.calls(), calls);
     // Each sub-query has its own filter and limit, and its hits come one after
     // the other in request order: two red documents, then the one blue
     // document the key may read, though delta is blue too.

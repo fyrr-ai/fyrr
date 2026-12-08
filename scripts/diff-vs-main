@@ -1324,7 +1324,7 @@ fixture = "{self.root / "input.json"}"
 
     def start(self, step, name):
         """A process that keeps running, such as `reader serve` with HTTP,
-        until a `stop` step; `ready` is a path it answers 200 on when ready."""
+        until a `stop` step. A ready probe can also require a true JSON field."""
         events = Events(name, step.get("events", []))
         argv, environment, cwd, record, proxy = self.command(step, name, events)
         logs = self.directory / step["background"]
@@ -1354,12 +1354,17 @@ fixture = "{self.root / "input.json"}"
                 stderr = Path(f"{logs}.stderr").read_text()
                 return {"exit": child.returncode, "messages": messages_of(stderr)}
             try:
-                status, _, _ = self.fetch(
+                status, body, _ = self.fetch(
                     port, ready.get("method", "GET"), ready["path"], timeout=5
                 )
                 if status == ready.get("status", 200):
-                    return {}
-            except OSError:
+                    field = ready.get("field")
+                    if field is None:
+                        return {}
+                    state = json.loads(body)
+                    if isinstance(state, dict) and state.get(field) is True:
+                        return {}
+            except (OSError, ValueError):
                 pass
             if time.monotonic() > deadline:
                 return {"exit": "not ready"}
@@ -2082,7 +2087,7 @@ STEP = {
     "http": REQUEST,
     "parallel": [REQUEST],
     # A path, or a table.
-    "ready": {"method": None, "path": None, "status": None},
+    "ready": {"method": None, "path": None, "status": None, "field": None},
 }
 CHANGE["steps"] = [STEP]
 EVENT["steps"] = [STEP]

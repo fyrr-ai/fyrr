@@ -37,14 +37,31 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-// Completion order selects the sample. Retain the existing embedding and
-// predicate with 600 bytes of row-ID scratch until the successful reply.
-pub(crate) type DenseCompletion = (
-    Vec<f32>,
-    [u64; fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize],
-    usize,
-    String,
-);
+pub(crate) struct DenseCompletion {
+    vector: Vec<f32>,
+    rows: Vec<u64>,
+    // Exact, pre-fusion dense distances for ties outside the flat reference.
+    top_distances: [f64; 10],
+    predicate: String,
+}
+impl DenseCompletion {
+    fn new(vector: Vec<f32>, dense: &[Candidate], predicate: String) -> Self {
+        let mut top_distances = [f64::INFINITY; 10];
+        for (distance, row) in top_distances.iter_mut().zip(dense) {
+            *distance = -row.score;
+        }
+        Self {
+            vector,
+            rows: dense
+                .iter()
+                .take(DENSE_CANDIDATES)
+                .map(|row| row.row_id)
+                .collect(),
+            top_distances,
+            predicate,
+        }
+    }
+}
 
 /// Required adapter for Lance's native prefilter ABI; no authorization logic lives here.
 struct RowAdmission(RowAddrMask);

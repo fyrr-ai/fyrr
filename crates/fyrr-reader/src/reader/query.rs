@@ -109,7 +109,10 @@ impl PreparedReader {
         result.metadata.telemetry.queue_wait_ms = 0;
         // A listing already comes in the order that selected its page, and sorting
         // it again by the finer metadata time would break paging on ties.
-        if args.order == Some(SearchOrder::UpdatedAt) && args.query.is_some() {
+        if args.order == Some(SearchOrder::UpdatedAt)
+            && !args.is_listing()
+            && args.text_hits.is_none()
+        {
             result.hits.sort_by(|a, b| {
                 b.updated_at.cmp(&a.updated_at).then(
                     (&a.source_id, &a.root_id, &a.record_id).cmp(&(
@@ -317,6 +320,27 @@ impl PreparedReader {
         ))
     }
 
+    async fn select_sub_filter(
+        &mut self,
+        filter: Option<&str>,
+        telemetry: &mut Telemetry,
+    ) -> Result<()> {
+        let (start, counters) = (Instant::now(), self.mirror.counters());
+        if self
+            .filter_selection
+            .as_ref()
+            .map(|selection| selection.predicate.as_str())
+            != filter
+        {
+            self.filter_selection = None;
+            if let Some(sql) = filter {
+                self.apply_filter_sql(sql.to_owned()).await?;
+            }
+        }
+        self.stage(telemetry, "predicate", start, counters);
+        Ok(())
+    }
+
     /// The `sub_queries` of a JSON `query` request, read from one pinned
     /// publication: each is filtered, searched and ranked on its own, then
     /// their answers follow one another in request order, or `fusion` ranks
@@ -339,7 +363,17 @@ impl PreparedReader {
         let request_filter = args.filter_tree().as_ref().map(compile).transpose()?;
         let filters = subs
             .iter()
-            .map(|sub| sub.filter.as_ref().map(compile).transpose())
+            .map(|sub| {
+                let own = sub.filter.as_ref().map(compile).transpose()?;
+                let sql = match (&request_filter, own) {
+                    (Some(shared), Some(own)) => Some(format!("({shared}) AND ({own})")),
+                    (Some(shared), None) => Some(shared.clone()),
+                    (None, own) => own,
+                };
+                let present =
+                    self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
+                Ok(crate::tools::selection_filter(sql, present))
+            })
             .collect::<Result<Vec<_>>>()?;
         let max_documents = self.config.namespace.settings.retrieval.max_documents;
         // The answer holds the hits of every sub-query, or the fused documents.
@@ -361,18 +395,30 @@ impl PreparedReader {
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
             return Ok(self.nothing_admitted());
         }
+        // Find an arm that can use a vector before contacting the provider.
+        // Carry its mask into retrieval. Even with different arm predicates
+        // this makes no extra scan and retains only one selection at a time.
+        let mut first = 0;
+        while let Some(filter) = filters.get(first) {
+            self.select_sub_filter(filter.as_deref(), &mut telemetry)
+                .await?;
+            if self.selected_rows().max_len().unwrap_or(0) != 0 {
+                break;
+            }
+            first += 1;
+        }
+        if first == subs.len() {
+            return Ok(self.nothing_admitted());
+        }
         self.response_claim = Some(self.batch_claim(subs.len(), documents, rescored)?);
-        // The vectors of the sub-queries that bring none, embedded together.
         let runtime = self.query_embeddings.clone();
-        let keys: Vec<_> = subs.iter().map(SubQuery::dense_key).collect();
-        let texts: Vec<&str> = subs
+        let texts: Vec<&str> = subs[first..]
             .iter()
             .filter(|sub| !sub.has_dense())
             .filter_map(|sub| sub.query.as_deref())
             .collect();
         let mut work = runtime.prepare(&texts)?;
-        // Nothing native runs before the vectors are in: a request that waits
-        // for the provider gives its slot to another one meanwhile, and keeps
+        // A request waiting for the provider gives its slot to another and keeps
         // its publication pin and its claim.
         let slot = self
             .execution_slot
@@ -398,38 +444,19 @@ impl PreparedReader {
         }
         let mut embedded = work.vectors.iter_mut();
         let mut ranked = Vec::with_capacity(subs.len());
+        ranked.resize_with(first, Vec::new);
         let mut embedding_failed = false;
-        for ((sub, key), filter) in subs.iter().zip(keys).zip(filters) {
-            let vector = match key {
+        for (sub, filter) in subs[first..].iter().zip(&filters[first..]) {
+            let vector = match sub.dense_key() {
                 Some(key) => Ok(key.into_owned()),
                 None => embedded.next().map_or(Err(EmbeddingUnavailable), |vector| {
                     std::mem::replace(vector, Err(EmbeddingUnavailable))
                 }),
             };
             embedding_failed |= vector.is_err();
-            let stage = Instant::now();
-            let counters = self.mirror.counters();
-            let present =
-                self.present_vector(sub.vector_attribute.as_deref(), sub.query.is_some())?;
-            // The sub-query's own selection replaces the previous one. The
-            // selection of an equal filter, on the same admission, is kept.
-            let filter = match (request_filter.as_deref(), filter) {
-                (Some(shared), Some(own)) => Some(format!("({shared}) AND ({own})")),
-                (Some(shared), None) => Some(shared.to_owned()),
-                (None, own) => own,
-            };
-            let filter = crate::tools::selection_filter(filter, present);
-            let kept = self.filter_selection.as_ref().is_some_and(|selection| {
-                !selection.masked && Some(&selection.predicate) == filter.as_ref()
-            });
-            if !kept {
-                self.filter_selection = None;
-                if let Some(filter) = filter {
-                    self.apply_filter_sql(filter).await?;
-                }
-            }
+            self.select_sub_filter(filter.as_deref(), &mut telemetry)
+                .await?;
             let predicate = self.request_predicate()?;
-            self.stage(&mut telemetry, "predicate", stage, counters);
             let limit = sub.limit as usize;
             let (mut dense, mut lexical) = (Vec::new(), Vec::new());
             if self.selected_rows().max_len().unwrap_or(0) != 0 {
@@ -638,13 +665,8 @@ impl PreparedReader {
                     let mut ranked = Vec::with_capacity(results.len());
                     for result in &results {
                         let (rows, _, _) = result.as_ref().map_err(|code| *code)?;
-                        let bonus = crate::boost::bonuses(
-                            self,
-                            args.members.boosts.as_deref(),
-                            [&[], rows],
-                        )
-                        .await?;
-                        let selection = crate::cap::selection(self, args, [&[], rows]).await?;
+                        let (bonus, selection) =
+                            crate::cap::ranking_inputs(self, args, [&[], rows]).await?;
                         ranked.push(compose(
                             Vec::new(),
                             rows.clone(),
@@ -842,25 +864,12 @@ impl PreparedReader {
                 // The recall reference searches the built-in vector.
                 && args.vector_attribute.is_none()
             {
-                let mut rows = [0; fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize];
-                for (id, candidate) in rows.iter_mut().zip(&dense) {
-                    *id = candidate.row_id;
-                }
-                **completion = Some((
-                    vector,
-                    rows,
-                    dense
-                        .len()
-                        .min(fyrr_core::limits::mcp::MAX_SEARCH_LIMIT as usize),
-                    predicate.to_owned(),
-                ));
+                **completion = Some(DenseCompletion::new(vector, &dense, predicate.to_owned()));
             }
             let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
                 .map_or(k, |rerank| k.max(rerank.settings.candidates));
-            let bonus =
-                crate::boost::bonuses(self, args.members.boosts.as_deref(), [&dense, &lexical])
-                    .await?;
-            let selection = crate::cap::selection(self, args, [&dense, &lexical]).await?;
+            let (bonus, selection) =
+                crate::cap::ranking_inputs(self, args, [&dense, &lexical]).await?;
             let selected = if args.has_text() {
                 compose(
                     dense,
@@ -923,7 +932,8 @@ impl PreparedReader {
             // No native hydration or rerank preparation may run on a parked slot.
             // Optional reranking fails open to the prepared composition in this
             // contended deadline path; normal reranking retains its existing path.
-            if crate::rerank::configured(self, args.members.rerank.as_ref()).is_some()
+            if crate::rerank::configured(self, args.members.rerank.as_ref())
+                .is_some_and(|r| r.settings.weight > 0.0)
                 && !result.hits.is_empty()
             {
                 degraded.push(Lane::Rerank);

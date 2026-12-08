@@ -118,6 +118,11 @@ export const navigation = [
         "A controlled check of reader memory and retrieval behavior."
       ],
       [
+        "investigations/reader-query-and-fetch.md",
+        "Reader query and fetch costs",
+        "Release measurements of query latency, provider calls and document reads."
+      ],
+      [
         "investigations/write-latency.md",
         "Write latency investigation",
         "How long a write takes to be answered and to be found by a strong read."

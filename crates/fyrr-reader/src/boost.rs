@@ -1,12 +1,11 @@
 //! Attribute and recency boosts: weighted terms added to the relevance score of
 //! the candidates a query's lanes return, before the hits are picked.
 use crate::error::*;
-use crate::retrieval::{Bonus, Candidate, lane_row_ids};
+use crate::retrieval::Bonus;
 use crate::search::{PreparedReader, ids};
 use arrow_array::{ArrayRef, Float64Array, Int64Array, TimestampMicrosecondArray, UInt64Array};
 use fyrr_core::attributes::AttributeType;
 use fyrr_core::mcp::Boost;
-use std::collections::BTreeMap;
 
 /// The type of the attribute a boost names: a declared one, or `updated_at`.
 fn kind(reader: &PreparedReader, name: &str) -> Option<AttributeType> {
@@ -85,33 +84,13 @@ fn typed<T: 'static>(array: &ArrayRef) -> Result<&T> {
 /// What the request's boosts add to the score of each candidate of the lanes,
 /// by row id. Only rows the caller was admitted to are read, so a boost never
 /// reaches a value of a document the caller may not read.
-pub(crate) async fn bonuses(
+pub(crate) fn bonuses(
     reader: &PreparedReader,
-    boosts: Option<&[Boost]>,
-    lanes: [&[Candidate]; 2],
+    boosts: &[&Boost],
+    batch: &arrow_array::RecordBatch,
 ) -> Result<Bonus> {
-    // A request whose boosts all weigh nothing reads no attribute.
-    let Some(boosts) = boosts.filter(|boosts| boosts.iter().any(|boost| boost.weight() > 0.0))
-    else {
-        return Ok(Bonus::new());
-    };
-    let row_ids = lane_row_ids(lanes);
-    if row_ids.is_empty() {
-        return Ok(Bonus::new());
-    }
-    let mut names: Vec<&str> = boosts.iter().map(Boost::attribute).collect();
-    names.sort_unstable();
-    names.dedup();
-    let batch = reader
-        .rows_by_id(&row_ids, &names, PublicationInvalid)
-        .await?;
-    let position: BTreeMap<u64, usize> = ids(&batch)?
-        .values()
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (*id, index))
-        .collect();
-    let mut bonus: Bonus = row_ids.iter().map(|id| (*id, 0.0)).collect();
+    let rows = ids(batch)?;
+    let mut bonus = Bonus::new();
     for boost in boosts {
         let name = boost.attribute();
         let array = batch.column_by_name(name).ok_or(PublicationRowsInvalid)?;
@@ -136,9 +115,8 @@ pub(crate) async fn bonuses(
                 })
                 .collect(),
         };
-        for (id, sum) in &mut bonus {
-            let index = *position.get(id).ok_or(StorageUnavailable)?;
-            *sum += terms[index].unwrap_or(0.0);
+        for (id, term) in rows.values().iter().zip(terms) {
+            *bonus.entry(*id).or_default() += term.unwrap_or(0.0);
         }
     }
     Ok(bonus)

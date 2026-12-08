@@ -81,6 +81,10 @@ returned too, at the 10 and at the 75 nearest (`recall_at_10`, `recall_at_75`).
 The reader measures it two ways, both over the rows the caller may read, under
 the same filter and with the namespace's distance.
 
+At rank 10, equally distant rows can fill the places tied at the cutoff,
+including rows outside the exact reference's 75 IDs. At rank 75 the metric
+compares IDs, so ties at that cutoff can lower it even for exact searches.
+
 **In the background.** The reader picks every 100th successful dense search
 and, when it has no other work, replays that query as an exact search, one at a time, within
 2 seconds. A foreground request cancels it. Each pick prints one `telemetry`

@@ -1,5 +1,17 @@
+use super::fetch::SharedFetch;
 use super::*;
 use std::fmt::Write as _;
+
+// Older publications can lack the length. Such a row is read and clipped
+// normally; it contributes no bytes to the conservative lookahead.
+#[derive(Deserialize)]
+struct RecordSize {
+    #[serde(default, rename = "_fyrr_text_utf8_bytes")]
+    bytes: Option<usize>,
+}
+pub(super) fn text_size(metadata: &str) -> Option<usize> {
+    serde_json::from_str::<RecordSize>(metadata).ok()?.bytes
+}
 
 impl PreparedReader {
     /// The keys of the rows among the `lookup` locators that meet `predicate`,
@@ -10,8 +22,18 @@ impl PreparedReader {
         lookup: &RowAddrMask,
     ) -> Result<lance::dataset::scanner::Scanner> {
         let mut scan = self.dataset.scan();
-        scan.project(&["source_id", "root_id", "record_id", "record_order"])
+        let mut columns = vec!["source_id", "root_id", "record_id", "record_order"];
+        if lookup.max_len() != Some(1) {
+            columns.push("metadata_json");
+            // Sort and limit locators before reading potentially large JSON on broad roots.
+            let style = lance::dataset::scanner::MaterializationStyle::all_early_except(
+                &["metadata_json"],
+                self.dataset.schema(),
+            )
             .map_err(|_| IncompatibleIndex)?;
+            scan.materialization_style(style);
+        }
+        scan.project(&columns).map_err(|_| IncompatibleIndex)?;
         scan.filter(predicate)
             .map_err(|_| IncompatibleIndex)?
             .with_row_id()
@@ -39,7 +61,7 @@ impl PreparedReader {
         mut telemetry: Telemetry,
         limits: FetchPageLimits,
         lookup: &RowAddrMask,
-        shared_keys: Option<&RecordBatch>,
+        shared: Option<&SharedFetch>,
     ) -> Result<FetchOutput> {
         let (keys, stage, counters) = {
             let mut predicate = self.request_predicate()?;
@@ -65,34 +87,39 @@ impl PreparedReader {
                 self.append_cursor_boundary(&cursor, &mut predicate).await?;
             }
 
-            let keys = if let Some(keys) = shared_keys {
+            let keys = if let Some(SharedFetch { keys, .. }) = shared {
                 if args.cursor.is_some() {
                     return Err(StaleCursor);
                 }
                 let sources = strings(keys, "source_id")?;
                 let roots = strings(keys, "root_id")?;
                 let records = strings(keys, "record_id")?;
-                let selected = arrow_array::BooleanArray::from(
-                    (0..keys.num_rows())
-                        .map(|row| match &cursor.selector {
-                            FetchSelector::SourceRoot { source, root } => {
-                                sources.value(row) == source
-                                    && roots.value(row) == root
-                                    && args
-                                        .window
-                                        .as_ref()
-                                        .is_none_or(|window| records.value(row) == window.record_id)
-                            }
-                            FetchSelector::Uri(_) => false,
-                        })
-                        .collect::<Vec<_>>(),
-                );
-                let keys = arrow_select::filter::filter_record_batch(keys, &selected)
-                    .map_err(|_| IncompatibleIndex)?;
-                keys.slice(0, keys.num_rows().min(limits.records + 1))
+                let FetchSelector::SourceRoot { source, root } = &cursor.selector else {
+                    return Err(StaleCursor);
+                };
+                // The lookup sorted each document's records together. A slice
+                // shares its Arrow buffers, including metadata, with the list.
+                let matches = |row: usize| {
+                    sources.value(row) == source
+                        && roots.value(row) == root
+                        && args
+                            .window
+                            .as_ref()
+                            .is_none_or(|window| records.value(row) == window.record_id)
+                };
+                let mut selected = (0..keys.num_rows()).skip_while(|row| !matches(*row));
+                let start = selected.next().unwrap_or(keys.num_rows());
+                let count = if start == keys.num_rows() {
+                    0
+                } else {
+                    1 + selected
+                        .take(limits.records)
+                        .take_while(|row| matches(*row))
+                        .count()
+                };
+                keys.slice(start, count)
             } else {
-                // Look ahead using identities only; full text is fetched for at most 32
-                // authorized rows.
+                // Keep text out of the sorted lookup and its lookahead row.
                 let mut scan = self.locator_scan(&predicate, lookup)?;
                 scan.limit(Some((limits.records + 1) as i64), None)
                     .map_err(|_| IncompatibleIndex)?;
@@ -108,16 +135,37 @@ impl PreparedReader {
         }
         let mut row_ids = Vec::new();
         let mut roots = BTreeSet::new();
+        let meta = keys
+            .column_by_name("metadata_json")
+            .map(|_| strings(&keys, "metadata_json"))
+            .transpose()?;
+        let sources = strings(&keys, "source_id")?;
+        let roots_column = strings(&keys, "root_id")?;
+        let records = strings(&keys, "record_id")?;
+        let mut remaining = limits.bytes;
         for row in 0..keys.num_rows() {
-            let key = (
-                strings(&keys, "source_id")?.value(row).to_owned(),
-                strings(&keys, "root_id")?.value(row).to_owned(),
-            );
+            let key = (sources.value(row), roots_column.value(row));
             if row_ids.len() == limits.records
                 || (!roots.contains(&key) && roots.len() == FETCH_MAX_DOCUMENTS as usize)
             {
                 break;
             }
+            let size = meta.and_then(|m| text_size(m.value(row)));
+            let after = &cursor.position.after;
+            let resumed = (after.0.as_str(), after.1.as_str(), after.2.as_str())
+                == (key.0, key.1, records.value(row));
+            // Offsets count characters. Four bytes per skipped character
+            // underestimates the remaining text, so the page can still fill.
+            let skipped = if resumed {
+                cursor.position.offset.saturating_mul(4)
+            } else {
+                0
+            };
+            let min_bytes = size.unwrap_or(0).saturating_sub(skipped);
+            if remaining == 0 && min_bytes > 0 && !row_ids.is_empty() {
+                break;
+            }
+            remaining = remaining.saturating_sub(min_bytes);
             roots.insert(key);
             let id = ids(&keys)?.value(row);
             if !self.selected_rows().selected(id) {
@@ -136,21 +184,33 @@ impl PreparedReader {
         if row_ids.is_empty() {
             return Ok(result);
         }
-        let stage = Instant::now();
-        let counters = self.mirror.counters();
-        let mut columns = vec!["searchable_text", "metadata_json", "connector_map"];
-        columns.extend(self.connector_columns());
-        let batch = self
-            .rows_by_id(&row_ids, &columns, IncompatibleIndex)
-            .await?;
-        self.stage(
-            &mut result.metadata.telemetry,
-            "fetch_hydration",
-            stage,
-            counters,
-        );
+        let batch = match shared.and_then(|page| page.payload.as_ref()) {
+            Some(batch) => batch.clone(),
+            None => {
+                self.fetch_payload(&row_ids, meta.is_none(), &mut result.metadata.telemetry)
+                    .await?
+            }
+        };
         self.format_fetch_page(args, cursor, limits, (keys, batch, row_ids), result)
             .await
+    }
+
+    pub(super) async fn fetch_payload(
+        &self,
+        rows: &[u64],
+        include_metadata: bool,
+        telemetry: &mut Telemetry,
+    ) -> Result<RecordBatch> {
+        let start = Instant::now();
+        let counters = self.mirror.counters();
+        let mut columns = vec!["searchable_text", "connector_map"];
+        if include_metadata {
+            columns.push("metadata_json");
+        }
+        columns.extend(self.connector_columns());
+        let batch = self.rows_by_id(rows, &columns, IncompatibleIndex).await?;
+        self.stage(telemetry, "fetch_hydration", start, counters);
+        Ok(batch)
     }
 
     async fn append_cursor_boundary(
@@ -218,15 +278,10 @@ impl PreparedReader {
         let format_counters = self.mirror.counters();
         let mut used = 0;
         let mut more = keys.num_rows() > row_ids.len();
-        for id in row_ids {
+        for (key, id) in row_ids.into_iter().enumerate() {
             let row = *rows.get(&id).ok_or(StorageUnavailable)?;
             // Identities came from the authorized lookup at the same immutable
             // pin. Do not read their columns a second time during payload take.
-            let key = ids(&keys)?
-                .values()
-                .iter()
-                .position(|candidate| *candidate == id)
-                .ok_or(StorageUnavailable)?;
             let source = strings(&keys, "source_id")?.value(key);
             let root = strings(&keys, "root_id")?.value(key);
             let record = strings(&keys, "record_id")?.value(key);
@@ -291,8 +346,18 @@ impl PreparedReader {
                 more = true;
                 break;
             }
-            self.append_fetch_document(source, root, row, &batch, &mut result)
-                .await?;
+            self.append_fetch_document(
+                source,
+                root,
+                if keys.column_by_name("metadata_json").is_some() {
+                    strings(&keys, "metadata_json")?.value(key)
+                } else {
+                    strings(&batch, "metadata_json")?.value(row)
+                },
+                row,
+                &batch,
+                &mut result,
+            )?;
             if !result.document_changed {
                 result
                     .documents
@@ -350,17 +415,17 @@ impl PreparedReader {
         Ok(result)
     }
 
-    async fn append_fetch_document(
+    fn append_fetch_document(
         &self,
         source: &str,
         root: &str,
+        metadata: &str,
         row: usize,
         batch: &RecordBatch,
         result: &mut FetchOutput,
     ) -> Result<()> {
         let common: Option<DocumentMetadata> =
-            serde_json::from_str(strings(batch, "metadata_json")?.value(row))
-                .map_err(|_| StorageUnavailable)?;
+            serde_json::from_str(metadata).map_err(|_| StorageUnavailable)?;
         let mut common = common.ok_or(StorageUnavailable)?;
         self.connector_arrays(batch)?.apply(row, &mut common)?;
         if result

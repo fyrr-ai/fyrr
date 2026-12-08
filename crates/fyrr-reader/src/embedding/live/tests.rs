@@ -509,6 +509,45 @@ fn retry_after_accepts_http_date_forms_and_saturates_numeric_overflow() {
     }
 }
 
+#[tokio::test]
+async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline() {
+    use crate::ReaderError;
+    let server = server().await;
+    server.fake.case.store(10, Ordering::Relaxed);
+    let config = config(&server);
+    let cache =
+        crate::embedding::QueryEmbeddings::new(&config, Arc::new(Semaphore::new(1 << 16))).unwrap();
+    let run = async |texts: &[&str], timeout| {
+        let mut work = cache.prepare(texts).unwrap();
+        cache
+            .complete(
+                &mut work,
+                texts,
+                true,
+                std::time::Instant::now() + timeout,
+                DenseElement::F32,
+            )
+            .await;
+        work.vectors
+    };
+    let short = run(&["shared", "sibling"], Duration::from_millis(250));
+    tokio::pin!(short);
+    tokio::select! {
+        () = server.fake.entered.notified() => {}
+        _ = &mut short => panic!("provider must be in flight"),
+    }
+    let long = run(&["shared"], Duration::from_secs(5));
+    tokio::pin!(long);
+    tokio::select! {
+        result = &mut short => assert_eq!(result, vec![Err(ReaderError::EmbeddingTimeout); 2]),
+        _ = &mut long => panic!("provider is still held"),
+    }
+    server.fake.release.add_permits(2);
+    assert!(long.await[0].is_ok());
+    assert!(run(&["shared"], Duration::from_secs(1)).await[0].is_ok());
+    assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+}
+
 /// The namespaces of a process share one HTTP client to the provider, where each
 /// opened its own connections (#922, R4-07). Each still checks the model itself,
 /// as each did: a model the catalog drops while the process runs fails a

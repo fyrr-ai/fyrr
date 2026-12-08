@@ -645,6 +645,31 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             "{body}"
         );
     }
+    let tied: Vec<_> = (0..150)
+        .map(|i| {
+            json!({"id":format!("tie-{i}"),
+        "text": "same", "tag":"tied", "vector":vec![0.125; 1024], "readers":["usr:x"]})
+        })
+        .collect();
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"upserts":tied}))
+            .await
+            .0,
+        200
+    );
+    drop(reader);
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let (status, answer) = reader
+        .post(
+            secret(RECALL_KEY),
+            "dense-fixture/recall",
+            &json!({"filter":tag("tied"),"count":1}),
+        )
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["rows"], 150);
+    assert_eq!(answer["recall_at_10"], 1.0, "{answer}");
 }
 
 /// A `string` is filtered by prefix, substring and regular expression, and by

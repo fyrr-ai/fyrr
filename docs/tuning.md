@@ -408,7 +408,7 @@ most 75).
 | `model` | required | Model name sent to the provider. |
 | `api_key` | absent | `{ env = "VAR" }`. |
 | `candidates` | required | Authorized fused documents to rerank before the request limit (1–75). |
-| `weight` | required | 0–1 blend of reranker order (1) and fusion order (0). |
+| `weight` | required | 0–1 blend of reranker order (1) and fusion order (0). At 0 the reader skips the provider call and its spend reservation. |
 | `deadline` | required | One deadline for every provider call of a search (1ms–300s). |
 | `spend_limit_microusd` | required | Process-lifetime cap for the namespace, in millionths of a US dollar. Reservations are not refunded. |
 | `max_call_cost_microusd` | required | At least 1: operator-attested cost bound of one request; reserved before each call. |

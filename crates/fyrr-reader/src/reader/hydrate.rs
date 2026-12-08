@@ -127,7 +127,15 @@ impl PreparedReader {
             .project_preserve_system_columns(&columns)
             .map_err(|_| projection_error)?;
         #[cfg(test)]
-        self.test_hooks.hydration.wait_once().await;
+        {
+            if let Some(takes) = crate::sync::lock(&self.test_hooks.takes).as_mut() {
+                takes.push((
+                    columns.iter().map(|name| (*name).to_owned()).collect(),
+                    row_ids.len(),
+                ));
+            }
+            self.test_hooks.hydration.wait_once().await;
+        }
         // Validate the projection before performing the native take.
         let batch = self
             .dataset
