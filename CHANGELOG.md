@@ -1164,6 +1164,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- The write API refuses a body, or a `patch_where`, that is a JSON list
+  (`400 body_invalid`), as the documentation states: the body is one object. Before,
+  a list was read as the fields of the request in their order, so `[null,[],["a"]]`
+  deleted `a` and `[]` was `400 empty_request`.
 - A content batch whose Arrow schema names a field twice, at the top or inside
   `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
   read the first column of that name and ignored the other, which another reader of the
