@@ -13,15 +13,18 @@
 # `envelopes`, once per tick as on main. Main's one loop skipped those rounds
 # until that write was answered, and how long it takes varies with the host:
 # 3 rounds in 20 s on main against 8 in 8 s on the head, and 1 in 5 s against
-# none in under 1 s (8 Dec).
+# none in under 1 s (8 Dec). The service loads the configured namespace's
+# identity and policy once, whichever step that falls into: at most one read of
+# each per step. The stop steps leave out `idle` lines and compare every other
+# line of the log, in order.
 
 [[expect]]
-match = '^a write to another namespace \| (request|requests by kind) (GET (ok )?(head\.json|identity|policy)|LIST (ok )?envelopes)'
+match = '^a write to another namespace \| (request|requests by kind) (GET (ok )?head\.json|LIST (ok )?envelopes): '
 why = "the configured namespace's idle timer rounds go on while another namespace's write publishes (#892), one read of the head and one list of envelopes per tick; how many fall into the write's answer depends on time"
 
 [[expect]]
-match = '^(stop seed service|stop writer) \| messages\[\d+\]: ("writer_service event=(maintained|idle|published|started)"|-) -> ("writer_service event=(maintained|idle|published|started)"|-)$'
-why = "how many idle timer rounds come before a publication or a turn depends on time; the history the services leave does not"
+match = '^a write to another namespace \| (request GET ok (identity|policy)/\d+-\{hex\}\.json|requests by kind GET (identity|policy)): [01] -> [01]$'
+why = "the configured namespace's identity and policy are loaded once, in this step or the one before it, depending on time"
 
 [fixture]
 sources = false
@@ -70,6 +73,7 @@ snapshot = false
 name = "stop seed service"
 stop = "writer"
 snapshot = false
+ignore_messages = ['^writer_service event=idle$']
 
 [[step]]
 name = "start the writer"
@@ -89,3 +93,4 @@ snapshot = false
 name = "stop writer"
 stop = "writer"
 snapshot_parts = ["history"]
+ignore_messages = ['^writer_service event=idle$']
