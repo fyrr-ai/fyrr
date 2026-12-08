@@ -20,13 +20,15 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   The gate opens once every read it requires has followed the copy: for each such
   source, a permissions read from the start, whole in one commit, whose container grants
   replace the source's grant set; a complete listing whose deletes all applied; a whole
-  members snapshot when the members interval is set; and a pull of the directory. While
+  members snapshot when the members interval is set; and a pull of the directory built
+  after the directory the copy carried. While
   it waits, a worker starts each permissions read of a source from the start and writes
   its end envelope even when nothing changed, and does not skip an unchanged members
   snapshot or directory pull. `writer status` shows `recovery`: `required`, `cleared`,
   and each `pending` read with its reason (`awaiting_read`, `kind_not_configured`,
   `not_sync`, `not_configured`, `provider_unavailable`, `provider_lacks:<kind>`,
-  `awaiting_confirmation`). A copy whose `--to-config`
+  `awaiting_confirmation`, `stale_snapshot`). A principal whose every reader the gate
+  withholds reads nothing, rather than a retryable error. A copy whose `--to-config`
   synchronizes a source through a provider without a permissions read or a listing, or
   makes `fixed` a source whose synchronized rights it carries, fails with the new code
   `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,

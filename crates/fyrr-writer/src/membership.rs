@@ -199,13 +199,8 @@ pub(crate) async fn build(
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
-    // A SCIM directory is never whole in one change: only a pull clears it.
-    if written.is_some()
-        && matches!(
-            config.identity.directory.provider,
-            fyrr_core::config::DirectoryProvider::Keycloak
-                | fyrr_core::config::DirectoryProvider::Snapshot
-        )
+    if let (Some((snapshot, _)), Some(gate)) = (written, gate)
+        && clears_directory(config, gate, snapshot.built_at)
     {
         cleared.insert(fyrr_core::identity::RECOVERY_DIRECTORY.to_owned());
     }
@@ -1043,7 +1038,32 @@ pub(crate) async fn published_members_equal(
 pub(crate) fn awaited(identity: &IdentityArtifact, entry: &str) -> bool {
     identity
         .closed()
-        .is_some_and(|gate| !gate.cleared.contains(entry))
+        .is_some_and(|gate| gate.required.contains(entry) && !gate.cleared.contains(entry))
+}
+
+/// Whether a directory snapshot built at `built_at` clears the gate's
+/// `directory` entry: one a pull provider wrote after the directory the copy
+/// carried was read, and after the oldest right it carried. A SCIM directory
+/// is never whole in one change, and a snapshot file built before the backup,
+/// which a restore may bring back, states memberships older than the copy's.
+pub(crate) fn clears_directory(
+    config: &Config,
+    recovery: &Recovery,
+    built_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let carried = recovery
+        .carried
+        .iter()
+        .flatten()
+        .filter(|input| input.kind == IdentityInputKind::Directory)
+        .map(|input| input.read_at);
+    matches!(
+        config.identity.directory.provider,
+        fyrr_core::config::DirectoryProvider::Keycloak
+            | fyrr_core::config::DirectoryProvider::Snapshot
+    ) && carried
+        .chain([recovery.rights_as_of])
+        .all(|read_at| built_at > read_at)
 }
 
 /// The container grants of `source` that the published identity holds, by
@@ -2242,5 +2262,47 @@ mod tests {
         .await;
         assert!(closed.closed().unwrap().cleared.contains("chat:members"));
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_directory_clears_only_by_a_pull_made_after_what_the_copy_carried() {
+        use fyrr_core::config::DirectoryProvider::{Keycloak, Scim, Snapshot};
+        let at = |seconds| chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+        let (mut config, _) = crate::lease::tests::local_config("directory-clearing");
+        let gate = Recovery {
+            rights_as_of: at(100),
+            carried: Some(vec![IdentityInput {
+                kind: IdentityInputKind::Directory,
+                id: "snapshot".into(),
+                object: "directory/state-3-00.json".into(),
+                digest: "00".into(),
+                read_at: at(200),
+            }]),
+            required: BTreeSet::from([fyrr_core::identity::RECOVERY_DIRECTORY.to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: None,
+        };
+        let clears =
+            |config: &Config, gate: &Recovery, built_at| clears_directory(config, gate, built_at);
+        config.identity.directory.provider = Snapshot;
+        // A file built before the directory the copy carried, or at its read,
+        // as a restored backup may hold, states the backup's memberships.
+        assert!(!clears(&config, &gate, at(150)));
+        assert!(!clears(&config, &gate, at(200)));
+        assert!(clears(&config, &gate, at(201)));
+        // Without a carried directory, the copy's rights bound it.
+        let bare = Recovery {
+            carried: Some(Vec::new()),
+            ..gate.clone()
+        };
+        assert!(!clears(&config, &bare, at(100)));
+        assert!(clears(&config, &bare, at(101)));
+        config.identity.directory.provider = Keycloak;
+        assert!(clears(&config, &gate, at(201)));
+        assert!(!clears(&config, &gate, at(150)));
+        // SCIM changes are never one whole directory.
+        config.identity.directory.provider = Scim;
+        assert!(!clears(&config, &gate, at(10_000)));
     }
 }

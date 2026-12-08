@@ -275,7 +275,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     }
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
     if let Some(recovery) = &identity.recovery {
-        report["recovery"] = recovery_status(config, recovery, &policy).await?;
+        report["recovery"] = recovery_status(config, &identity, recovery, &policy).await?;
     }
     Ok(report)
 }
@@ -285,6 +285,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
 /// waits for with why it has not followed the copy.
 async fn recovery_status(
     config: &Config,
+    identity: &fyrr_core::identity::IdentityArtifact,
     recovery: &fyrr_core::identity::Recovery,
     policy: &fyrr_core::publication::PolicyArtifact,
 ) -> Result<serde_json::Value> {
@@ -318,9 +319,18 @@ async fn recovery_status(
     };
     let reason = |entry: &str| -> String {
         let Some((source, kind)) = entry.split_once(':') else {
+            // A snapshot published since the copy that is older than what
+            // the copy carried clears nothing.
+            let stale = identity
+                .inputs
+                .iter()
+                .flatten()
+                .filter(|input| input.kind == fyrr_core::identity::IdentityInputKind::Directory)
+                .any(|input| !crate::membership::clears_directory(config, recovery, input.read_at));
             return match config.identity.directory.provider {
                 fyrr_core::config::DirectoryProvider::None => "not_configured".into(),
                 fyrr_core::config::DirectoryProvider::Scim => "awaiting_confirmation".into(),
+                fyrr_core::config::DirectoryProvider::Snapshot if stale => "stale_snapshot".into(),
                 _ => "awaiting_read".into(),
             };
         };

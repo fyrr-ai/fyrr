@@ -121,19 +121,12 @@ impl Carried {
         self.objects.iter().any(|(form, ..)| *form != Form::Grants)
     }
 
-    /// The largest lease epoch in the names of the carried objects: the
-    /// copy's first holder takes one above it, so that maintenance, which
-    /// removes only what an older holder wrote, sees each as older.
+    /// The largest lease epoch in the names of the carried objects, read as
+    /// maintenance reads them: the copy's first holder takes one above it, so
+    /// that maintenance, which removes only what an older holder wrote, sees
+    /// each as older.
     pub(super) fn epoch(&self) -> u64 {
-        self.objects
-            .iter()
-            .filter_map(|(_, object, _)| {
-                let name = object.split_once('/')?.1;
-                let name = name.strip_prefix("state-").unwrap_or(name);
-                name.split_once('-')?.0.parse::<u64>().ok()
-            })
-            .max()
-            .unwrap_or(0)
+        epoch_of(self.objects.iter().map(|(_, object, _)| object.as_str()))
     }
 
     /// Writes each object into the copy at its path, sealed again with `to`'s
@@ -423,10 +416,47 @@ pub(super) fn recovery(to: &Config, held: Held<'_>) -> Result<Option<Recovery>> 
     }))
 }
 
+/// The largest epoch that maintenance reads in the names of `objects`:
+/// `grants/<epoch>-…`, `directory/<epoch>-…`, `directory/state-<epoch>-…` and
+/// `members/<source>-<epoch>-…`.
+fn epoch_of<'a>(objects: impl Iterator<Item = &'a str>) -> u64 {
+    objects
+        .filter_map(|object| {
+            let (prefix, _) = object.split_once('/')?;
+            crate::maintenance::generation_of(object, prefix).map(|(_, epoch)| epoch)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::{DateTime, TimeZone, Utc};
+
+    /// The epoch of a members part follows its source's name, which may hold
+    /// dashes; a name maintenance does not read has none.
+    #[test]
+    fn the_carried_epoch_is_the_one_maintenance_reads() {
+        let hex = "a".repeat(64);
+        let epoch = |names: &[String]| epoch_of(names.iter().map(String::as_str));
+        assert_eq!(epoch(&[format!("members/incremental-13-{hex}.json")]), 13);
+        assert_eq!(epoch(&[format!("members/my-chat-7-{hex}.json")]), 7);
+        assert_eq!(epoch(&[format!("directory/state-21-{hex}.json")]), 21);
+        assert_eq!(
+            epoch(&[
+                format!("grants/4-{hex}.json"),
+                format!("directory/9-{hex}.json"),
+                format!("members/chat-2-{hex}.json"),
+            ]),
+            9
+        );
+        assert_eq!(
+            epoch(&[format!("members/chat-2-{}.json", "a".repeat(8))]),
+            0
+        );
+        assert_eq!(epoch(&[]), 0);
+    }
 
     /// A destination that synchronizes `chat` and makes `wiki` fixed.
     fn destination() -> Config {

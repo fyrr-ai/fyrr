@@ -19,13 +19,11 @@ use budget::{
     Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
     rows_within, step_budget, step_cost, test_env, within_step,
 };
-#[cfg(test)]
-use cleanup::generation_of;
-pub(crate) use cleanup::retained;
 use cleanup::{
     cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
     superseded_inputs, verify_history,
 };
+pub(crate) use cleanup::{generation_of, retained};
 #[cfg(test)]
 use compaction::runs;
 use compaction::{compact_step, deletions, newest_fragment};
