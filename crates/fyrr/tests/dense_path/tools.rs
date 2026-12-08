@@ -1064,6 +1064,16 @@ async fn tools_aggregate_counts_as_the_json_route_does_on_storage() {
         assert_eq!(mcp["groups"], json["groups"], "{arguments}");
         mcp["groups"].clone()
     };
+    for arguments in [
+        json!([[{"op":"count"}], null, null, null]),
+        json!({"aggregations":[["count", null]]}),
+    ] {
+        let (status, response) = reader
+            .post(&secret(ALLOW_KEY), "dense-fixture/aggregate", &arguments)
+            .await;
+        assert_eq!(status, 400, "{arguments}");
+        assert_eq!(response["error"], "invalid_argument");
+    }
     let count = json!([{"op": "count"}]);
     let web = json!({"field": "project", "op": "eq", "value": "web"});
     let open_web = json!({"and": [web, {"field": "status", "op": "eq", "value": "open"}]});

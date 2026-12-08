@@ -500,7 +500,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 4096
+              "maxLength": 4096,
+              "x-maxUtf8Bytes": 4096
             },
             "description": "Alternative to query: 2–16 queries, sharing filters and deadline.",
             "minItems": 2,

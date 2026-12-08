@@ -396,12 +396,42 @@ impl ContentManifest {
     /// Whether this publication was built with the settings its namespace
     /// records. The built indexes are the manifest's own record.
     pub fn built_with(&self, settings: &NamespaceSettings) -> bool {
-        let mut built = settings.clone();
-        built
-            .namespace
-            .attribute_indexes
-            .clone_from(&self.settings.namespace.attribute_indexes);
-        self.settings == built
+        // Destructure exhaustively so that every new field gets a comparison policy.
+        fn compared(settings: &NamespaceSettings) -> impl PartialEq + '_ {
+            let NamespaceSettings {
+                embedding,
+                rerank,
+                namespace:
+                    PersistedSettings {
+                        retrieval,
+                        fts_positions,
+                        analyzer,
+                        dense_rq_bits,
+                        dense_partition_rows,
+                        dense_metric,
+                        dense_element,
+                        attributes,
+                        attribute_indexes: _,
+                        vectors,
+                        write_api,
+                    },
+            } = settings;
+            (
+                embedding,
+                rerank,
+                retrieval,
+                fts_positions,
+                analyzer,
+                dense_rq_bits,
+                dense_partition_rows,
+                dense_metric,
+                dense_element,
+                attributes,
+                vectors,
+                write_api,
+            )
+        }
+        compared(&self.settings) == compared(settings)
     }
 }
 

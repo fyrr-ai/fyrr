@@ -1,0 +1,44 @@
+# A worker resumes from a published rejection marker and commits a complete replacement.
+storage = ["local"]
+
+[fixture]
+documents = 2
+
+[[step]]
+name = "prepare initial read"
+input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document"] }]], permissions = [[{ id = "a", revision = "p1", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "publish initial read"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "prepare next read"
+input = { epoch = 2, permissions = [[{ id = "a", revision = "p2", readers = [] }]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "reject expired read"
+storage = [{ do = "replace", target = "envelopes/env:incremental/permissions/", pick = "last", set = { created_at = "2020-01-01T00:00:00Z" } }]
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "resume from rejection marker"
+input = { epoch = 3 }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+want = 0
+
+[[step]]
+name = "publish replacement"
+host = "commit"
+run = ["writer", "commit"]
+want = 0

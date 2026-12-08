@@ -88,6 +88,49 @@ fn query_members_split_off_the_arguments_of_the_search_tool() {
 }
 
 #[test]
+fn search_validates_its_return_fields() {
+    for (fields, valid) in [
+        (json!({"include":["a"]}), true),
+        (json!({"exclude":[]}), true),
+        (json!({"include":[]}), false),
+        (json!({"include":["a"],"exclude":["b"]}), false),
+    ] {
+        let (members, rest) = QueryMembers::split(json!({"query":"text","fields":fields})).unwrap();
+        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
+        search.members = members;
+        assert_eq!(search.validate().is_ok(), valid, "{fields}");
+    }
+}
+
+#[test]
+fn single_and_batch_queries_publish_and_enforce_the_utf8_limit() {
+    let api = common::read_json("schemas/openapi.json");
+    let search_tool = tool("search");
+    for properties in [
+        &api["components"]["schemas"]["QueryRequest"]["properties"],
+        &search_tool["inputSchema"]["properties"],
+    ] {
+        for text in [&properties["query"], &properties["queries"]["items"]] {
+            assert_eq!(text["x-maxUtf8Bytes"], 4096);
+            assert_eq!(text["maxLength"], 4096);
+        }
+    }
+    for text in ["a".repeat(4096), "ž".repeat(2048)] {
+        for (text, valid) in [(text.clone(), true), (text + "a", false)] {
+            for body in [json!({"query":text}), json!({"queries":["test",text]})] {
+                assert_eq!(
+                    serde_json::from_value::<SearchInput>(body)
+                        .unwrap()
+                        .validate()
+                        .is_ok(),
+                    valid
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sub_query_count_matches_the_http_schema() {
     let api = common::read_json("schemas/openapi.json");
     let schema = json!({
