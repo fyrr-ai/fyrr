@@ -71,3 +71,41 @@ host = "copy"
 run = ["writer", "status"]
 snapshot = false
 requests = false
+
+[[expect]]
+match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
+why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
+
+[[expect]]
+match = '^permissions on the copy \| request PUT ok copy:envelopes/env:incremental/permissions/3/0\.json: 0 -> 1$'
+why = "the pending read writes its end envelope though nothing changed, under the copy's epoch"
+required = true
+
+[[expect]]
+match = '^permissions on the copy \| (request|requests by kind) (GET|LIST|PUT)( ok)? (copy:head\.json|copy:envelopes|\{unresolved\}|copy:cursors)'
+why = "the end envelope: its cursor write, the listing of the envelopes it follows, and one head read fewer than main's read that ends with none"
+
+[[expect]]
+match = '^commit the permissions on the copy \| '
+why = "the commit applies the end envelope: it clears the permissions read, publishes identity 2 and a publication, where main's commit is idle"
+
+[[expect]]
+match = '^commit the listing on the copy \| (request|requests by kind) (GET ok copy:identity/|PUT( ok)? copy:identity)'
+why = "the listing clears its read: identity 3, read from identity 2 where main still reads identity 1"
+
+[[expect]]
+match = '^members on the copy \| request (GET ok copy:identity/|PUT ok copy:members/incremental-)'
+why = "the copy's cursor lease is above every carried epoch, so the part is written under epoch 3; the worker reads identity 3"
+
+[[expect]]
+match = '^commit the members on the copy \| request PUT ok copy:identity/4-\{hex\}\.json: 0 -> 1$'
+why = "the members read is the last the gate waits for: the commit opens it with identity 4"
+required = true
+
+[[expect]]
+match = '^commit the members on the copy \| (request|requests by kind) (GET ok copy:identity/|GET ok copy:members|GET copy:members|PUT ok copy:identity/1-)'
+why = "the commit reads identity 3 and the fresh members part to open the gate, and does not write main's identity 1 again"
+
+[[expect]]
+match = '^status of the copy \| report\[0\]: '
+why = "the gate is open: identity 4 serves the source's principals (4 tokens), and the permissions commit added a publication and an envelope"
