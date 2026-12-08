@@ -243,18 +243,17 @@ mod tests {
         let second = order.arrive("a");
         first.touches(documents(&["x"]));
         second.touches(documents(&["x"]));
-        let published = Arc::new(Mutex::new(Vec::new()));
-        let later = tokio::spawn({
-            let published = published.clone();
-            async move { second.publish(|| published.lock().unwrap().push(2)).await }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let published = Mutex::new(Vec::new());
+        let later = second.publish(|| published.lock().unwrap().push(2));
+        tokio::pin!(later);
+        // One poll runs the request up to its wait: it waits, unpublished.
         assert!(
-            published.lock().unwrap().is_empty(),
+            futures::poll!(&mut later).is_pending(),
             "it overtook the first"
         );
+        assert!(published.lock().unwrap().is_empty());
         first.publish(|| published.lock().unwrap().push(1)).await;
-        later.await.unwrap();
+        later.await;
         assert_eq!(*published.lock().unwrap(), [1, 2]);
         assert!(order.lock().waiting.is_empty());
     }

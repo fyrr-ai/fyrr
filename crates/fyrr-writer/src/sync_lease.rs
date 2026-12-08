@@ -452,7 +452,7 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(start_paused = true)]
     async fn cursor_renewal_finishes_before_release_on_local_storage() {
         let (config, root) = crate::lease::tests::local_config("cursor-renewal");
         crate::lease::tests::put_head(&config).await;

@@ -734,16 +734,29 @@ async fn retired_request_drops_schedule_one_sweep() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Bytes of the blobs and partials in `directory`. A fill in flight renames
+/// its partial to a blob, or removes it, off the runtime: a name listed and
+/// gone before its stat is a listing taken mid-change, so the directory is
+/// listed again.
 fn blob_bytes(directory: &std::path::Path) -> u64 {
-    std::fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| {
+    'listing: loop {
+        let mut total = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().into_owned();
-            MirrorStore::cache_name(&name, ".blob") || MirrorStore::cache_name(&name, ".partial")
-        })
-        .map(|entry| entry.metadata().unwrap().len())
-        .sum()
+            if !MirrorStore::cache_name(&name, ".blob")
+                && !MirrorStore::cache_name(&name, ".partial")
+            {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(metadata) => total += metadata.len(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue 'listing,
+                Err(error) => panic!("{name}: {error}"),
+            }
+        }
+        return total;
+    }
 }
 
 fn temporary_directory(name: &str) -> PathBuf {
@@ -800,7 +813,15 @@ async fn make_room_scans_only_when_a_fill_does_not_fit() {
     let mirror = bound_mirror(&directory, 1000);
     let source = Arc::new(object_store::memory::InMemory::new());
     let files = numbered_files(&source, 8, 10).await;
-    mirror.prewarm(source.clone(), &files).await.unwrap();
+    // One file at a time: a fill's partial is created and renamed before the
+    // next fill counts. Concurrent fills may count between the two, which
+    // reports the partial's name to two counts and stats it twice.
+    for file in &files {
+        mirror
+            .prewarm(source.clone(), std::slice::from_ref(file))
+            .await
+            .unwrap();
+    }
     let (listings, stats, scans) = probes(&mirror);
     assert_eq!(listings, 1, "one listing, then the changes reported");
     assert_eq!(scans, 0, "nothing needed eviction, so nothing was scanned");
