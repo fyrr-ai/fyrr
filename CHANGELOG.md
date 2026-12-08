@@ -33,8 +33,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 - `writer restore` refuses with `restore_horizon_expired`, before it writes
   anything, a publication a file of which is gone: a data or deletion file of its
-  version, or a file of an index it keeps. It was published without the file
-  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+  version, or a file of an index it keeps. It was published without the file.
+  So does a publication that keeps an index Lance recorded no file list for,
+  whose files cannot be checked ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 - **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
   `422`) is reported with the new code `embedding_provider_refused`, which is not
   retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`

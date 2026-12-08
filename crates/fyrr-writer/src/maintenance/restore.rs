@@ -179,9 +179,12 @@ pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<
 /// Whether every data and deletion file of `dataset`'s version is in storage,
 /// and every file of each of its `indexes` that `kept` names, by one listing of
 /// the dataset. An index's files are those Lance names, and those `manifest`, a
-/// publication of the version, lists under the index. Lance names none when it
-/// could not list them at commit; a publication of the version then takes them
-/// from that manifest.
+/// publication of the version, lists under the index.
+///
+/// Lance names none when it could not list them at commit. Which files such an
+/// index needs is then not known, so a restore (`manifest`) refuses it: one that
+/// lost a file would pass every check. Without a publication (`version_whole`),
+/// any file of it stands for it.
 async fn files_present(
     config: &Config,
     dataset: &Dataset,
@@ -196,30 +199,28 @@ async fn files_present(
         .map_ok(|object| fyrr_reader::storage::relative_path(&object.location, &dataset_root))
         .try_collect()
         .await?;
+    let kept: Vec<_> = indexes.iter().filter(|index| kept(&index.name)).collect();
+    if manifest.is_some() && kept.iter().any(|index| index.files.is_none()) {
+        return Ok(false);
+    }
     Ok(fyrr_reader::storage::data_paths(dataset)
         .iter()
         .all(|path| files.contains(path))
-        && indexes
-            .iter()
-            .filter(|index| kept(&index.name))
-            .all(|index| {
-                let prefix = format!("_indices/{}/", index.uuid);
-                let mut listed = manifest
+        && kept.iter().all(|index| {
+            let prefix = format!("_indices/{}/", index.uuid);
+            let named = match &index.files {
+                Some(named) => named
+                    .iter()
+                    .all(|file| files.contains(&format!("{prefix}{}", file.path))),
+                None => files.iter().any(|file| file.starts_with(&prefix)),
+            };
+            named
+                && manifest
                     .iter()
                     .flat_map(|manifest| &manifest.files)
                     .filter(|file| file.path.starts_with(&prefix))
-                    .peekable();
-                let named = match (&index.files, manifest) {
-                    (Some(named), _) => named
-                        .iter()
-                        .all(|file| files.contains(&format!("{prefix}{}", file.path))),
-                    // The publication's inventory takes them from its manifest,
-                    // so it must list them.
-                    (None, Some(_)) => listed.peek().is_some(),
-                    (None, None) => files.iter().any(|file| file.starts_with(&prefix)),
-                };
-                named && listed.all(|file| files.contains(&file.path))
-            }))
+                    .all(|file| files.contains(&file.path))
+        }))
 }
 
 /// The newest manifest in storage of `head`'s namespace, below `sequence` or at it, whose
@@ -394,12 +395,13 @@ mod tests {
     use super::*;
     use fyrr_core::envelope::FileRef;
 
-    /// A kept index whose files Lance does not name is whole only when every
-    /// file the restore's target lists under it is in storage: one left of
-    /// several is not, and neither is a target that lists none. Without a
-    /// publication to list them (`version_whole`), any file of it is.
+    /// A restore whose target keeps an index Lance names no files of is refused
+    /// before it writes anything, even with every file its publication lists in
+    /// storage: which files the index needs is not known, so one that lost a
+    /// file could not be told apart. Switched off, the index is not needed; with
+    /// no publication (`version_whole`), any file of it stands for it.
     #[tokio::test]
-    async fn an_unnamed_index_is_whole_with_every_file_its_target_lists() {
+    async fn a_kept_index_lance_names_no_files_of_refuses_a_restore() {
         let (config, root) = crate::lease::tests::local_config("unnamed-present");
         // A namespace whose storage the writer recognizes.
         crate::lease::tests::put_head(&config).await;
@@ -407,38 +409,28 @@ mod tests {
         let (dataset, index) = crate::lease::tests::unnamed_index(&uri).await;
         let native = std::path::PathBuf::from(uri.strip_prefix("file-object-store://").unwrap());
         let prefix = format!("_indices/{}/", index.uuid);
-        let mut names: Vec<_> = std::fs::read_dir(native.join(&prefix))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
         let mut target: ContentManifest = serde_json::from_str(include_str!(
             "../../../../fixtures/contracts/content-manifest/manifest.json"
         ))
         .unwrap();
-        target.files = names
-            .iter()
-            .map(|name| FileRef {
-                path: format!("{prefix}{name}"),
+        target.files = std::fs::read_dir(native.join(&prefix))
+            .unwrap()
+            .map(|entry| FileRef {
+                path: format!("{prefix}{}", entry.unwrap().file_name().to_str().unwrap()),
                 size_bytes: 0,
                 digest: fyrr_core::pages::digest(b""),
             })
             .collect();
+        let versions = dataset.versions().await.unwrap().len();
         let indexes = [index.clone()];
-        let present =
-            async |manifest| files_present(&config, &dataset, &indexes, |_| true, manifest).await;
-        assert!(present(Some(&target)).await.unwrap());
-        std::fs::remove_file(native.join(&prefix).join(&names[0])).unwrap();
-        assert!(
-            !present(Some(&target)).await.unwrap(),
-            "one of several gone"
-        );
-        assert!(present(None).await.unwrap());
-        let none = ContentManifest {
-            files: Vec::new(),
-            ..target.clone()
+        let present = async |kept: bool, manifest| {
+            files_present(&config, &dataset, &indexes, |_| kept, manifest).await
         };
-        assert!(!present(Some(&none)).await.unwrap());
+        assert!(!present(true, Some(&target)).await.unwrap());
+        assert!(present(false, Some(&target)).await.unwrap());
+        assert!(present(true, None).await.unwrap());
+        let latest = lance::Dataset::open(&uri).await.unwrap();
+        assert_eq!(latest.versions().await.unwrap().len(), versions);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
