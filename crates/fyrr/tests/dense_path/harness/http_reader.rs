@@ -384,9 +384,12 @@ impl Reader {
                 .unwrap()
                 .success()
         );
+        // No connection is in flight, so it exits at once; the reader would
+        // drain one for up to 302 s. The bound is a watchdog: 3 s ran out on
+        // loaded and instrumented hosts.
         let exit = wait_until_async(
             "the reader drains and exits",
-            Duration::from_secs(3),
+            Duration::from_secs(60),
             Duration::from_millis(10),
             async || self.child.try_wait().unwrap().ok_or("running"),
         )
