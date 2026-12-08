@@ -106,6 +106,12 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # (`directory_ops`) read what it keeps of a user.
     ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),
 )
+# The workflow that runs these rows, and the table that shards them
+# (`scripts/ci-shards.json`): a change to either runs every row it can name.
+SOURCES += tuple(
+    (path, tuple(dict.fromkeys(row for _, rows in SOURCES for row in rows)))
+    for path in (".github/workflows/ci.yml", "scripts/ci-shards.json")
+)
 
 
 def test_modules(manifest: dict, titles: set[str]) -> tuple[tuple[str, tuple[str, ...]], ...]:

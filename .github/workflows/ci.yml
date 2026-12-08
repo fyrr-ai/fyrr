@@ -54,7 +54,8 @@ jobs:
   # What a pull request's changes run, in seconds: `quick`, whether the `ci` job
   # runs (as main's `push` filter decides: not for docs, the site, Markdown and
   # issue templates alone, except the quickstart and the guides), and `rows`,
-  # the full-tier rows (scripts/ci-rows-for-paths) for the `rows` job. Only
+  # the full-tier rows (scripts/ci-rows-for-paths), a sharded row as its shards
+  # (scripts/ci-cases steps), for the `rows` job. Only
   # `scripts/` is checked out, and of the history only the trees the diff
   # compares. The checkout is the merge of the pull request into its base, whose
   # first parent is the base: the whole diff of the two is what merging changes,
@@ -110,8 +111,10 @@ jobs:
              changed ':(glob)examples/quickstart/**' ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
             quick=true
           fi
-          # A rename lists its source path too.
-          git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z > "$RUNNER_TEMP/rows"
+          # A rename lists its source path too. A row that scripts/ci-shards.json
+          # splits runs as its shards, each a matrix leg of its own.
+          git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z |
+            scripts/ci-cases steps > "$RUNNER_TEMP/rows"
           rows="$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")"
           echo "quick=$quick" >> "$GITHUB_OUTPUT"
           echo "rows=$rows" >> "$GITHUB_OUTPUT"
@@ -193,11 +196,22 @@ jobs:
           CI_FULL: ${{ inputs.full || startsWith(github.ref, 'refs/tags/v') }}
           CI_PRIVATE: ${{ github.event.repository.private }}
           CI_QUICKSTART_BINARY: ${{ steps.quickstart-binary.outputs.cache-hit }}
+          SELECTED_ROWS: ${{ needs.select.outputs.rows }}
         shell: bash
         run: |
           args=()
           # Tags and release.yml run the full tier; everything else runs the quick tier.
-          if [[ "$CI_FULL" != true ]]; then args+=(--quick); fi
+          if [[ "$CI_FULL" != true ]]; then
+            args+=(--quick)
+            # A row (or shard) that `rows` runs whole in this run, its quick
+            # cases included, needs no second run here; `full-tier rows for
+            # changed paths` fails unless that leg passed.
+            if [[ -n "$SELECTED_ROWS" ]]; then
+              while IFS= read -r row; do
+                args+=("--skip-step=$row")
+              done < <(jq -r '.[]' <<<"$SELECTED_ROWS")
+            fi
+          fi
           if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
           if [[ "$CI_QUICKSTART_BINARY" == true ]]; then
             uv sync --locked --no-dev --project connectors
@@ -253,15 +267,80 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The full-tier rows the `select` job named, each run whole on its own runner,
-  # beside the `ci` job: the slowest row, not their sum, sets the wall time. It
+  # The test executables every leg of `rows` runs, built once: each leg would
+  # otherwise restore the 4 GB target cache and compile the workspace itself,
+  # and 19 legs restoring at once slow every restore down. The archive holds
+  # what `scripts/ci-cases build` lists in target/ci-build/manifest.json; tar
+  # keeps the modes. Runners share the checkout path the manifest records.
+  build:
+    name: build full-tier rows
+    needs: select
+    if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Shared Cargo compilation cache
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+
+      - name: Build the test executables
+        # `bash` adds `-o pipefail`: a failing tar fails the step.
+        shell: bash
+        run: |
+          # doctor prepares the uv-managed Python the build links against.
+          scripts/doctor
+          scripts/ci-cases build
+          { echo target/ci-build/manifest.json
+            jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
+          } > "$RUNNER_TEMP/files"
+          tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/rows-build.tar.zst"
+          du -h "$RUNNER_TEMP/rows-build.tar.zst"
+
+      - name: Upload the test executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}/rows-build.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+  # The full-tier rows the `select` job named, each on its own runner beside the
+  # `ci` job: a row whole, or one shard of a row that scripts/ci-shards.json
+  # splits. The slowest leg, not their sum, sets the wall time. It
   # starts only when the selection is not empty; in this workflow, a newer
   # revision of the pull request cancels it with the rest. Each row's wall time
   # is a notice on the checks. Branch protection requires `rows-result`, which
   # reports them under one fixed name.
   rows:
     name: full-tier row
-    needs: select
+    needs: [select, build]
     if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -299,15 +378,31 @@ jobs:
         id: mbx
         run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
 
-      - name: Shared Cargo compilation cache
+      # mbx only schedules the cases here (`mbx reserve`); nothing compiles.
+      - name: Install mbx
         uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
-          backend: github
+          backend: local
+
+      - name: Download the test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack the test executables
+        # `bash` adds `-o pipefail`: a failing zstd fails the step.
+        shell: bash
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/rows-build.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/rows-build.tar.zst"
 
       - name: scripts/ci (selected row)
         env:
           FYRR_CI_REVISION: ${{ github.sha }}
+          # The `build` job's executables; scripts/ci compiles nothing.
+          FYRR_CI_PREBUILT: "1"
           CI_PRIVATE: ${{ github.event.repository.private }}
           ROW: ${{ matrix.row }}
         shell: bash

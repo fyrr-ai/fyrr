@@ -2,7 +2,10 @@
 """Enumerate executable cases and run the committed, disjoint CI ownership rows.
 
 A row owns the cases under its module prefixes in `scripts/ci-cases.json`; only
-exceptions are listed one by one.
+exceptions are listed one by one. `scripts/ci-shards.json` splits a long row
+into shards, each a row of its own (`<row>-<k>`, titled `<title> k/n`) that
+runs the cases the table gives it; `check` fails while a case of the row has no
+shard, and `shard` writes the table from measured seconds.
 """
 
 import asyncio
@@ -17,6 +20,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -34,6 +38,7 @@ os.environ.setdefault("CARGO_INCREMENTAL", "0")
 os.environ.setdefault("MBX_LEARNED_INCREMENTAL", "0")
 os.environ.setdefault("MBX_EAGER_INCREMENTAL", "0")
 MANIFEST = ROOT / "scripts/ci-cases.json"
+SHARDS = ROOT / "scripts/ci-shards.json"
 BUILD = ROOT / "target/ci-build/manifest.json"
 CASE_CPUS = 2
 # Python projects with their own tests: the CI row that runs them and their `uv` extras.
@@ -422,6 +427,132 @@ def validate(manifest, actual):
     print(f"tiers: {counts['quick']} quick; {len(actual)} full ({counts['full']} additional)")
 
 
+def load_shards(path=SHARDS):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def sharded(manifest, shards):
+    """`manifest` with each row `shards` names replaced by its shards, in order:
+    row `<row>-<k>`, titled `<title> k/n`, lists exactly the cases the table
+    gives shard k, with the row's tier and the case's measured seconds, and the
+    children whose parents all run there. `shard_of` names the row's title."""
+    owner = resolver(manifest)
+    result = {}
+    for row, spec in manifest.items():
+        table = shards.get(row)
+        if table is None:
+            result[row] = spec
+            continue
+        count = max(entry["shard"] for entry in table.values())
+        base = {key: spec[key] for key in spec.keys() - {"owns", "cases", "children"}}
+        for index in range(1, count + 1):
+            cases = {}
+            for case, entry in table.items():
+                if entry["shard"] != index:
+                    continue
+                found = owner(case)
+                if found is None or found[0] != row:
+                    raise ValueError(f"shard table names a case {row} does not own: {case}")
+                cases[case] = {**found[2], "seconds": entry["seconds"]}
+            children = {
+                child: details
+                for child, details in spec.get("children", {}).items()
+                if set(details["parents"]) <= cases.keys()
+            }
+            result[f"{row}-{index}"] = {
+                **base,
+                "title": f"{spec['title']} {index}/{count}",
+                "shard_of": spec["title"],
+                "cases": cases,
+                **({"children": children} if children else {}),
+            }
+    return result
+
+
+def check_shards(manifest, shards, actual):
+    """Every case a sharded row owns runs in exactly one of its shards, and a
+    child's parents run in one shard."""
+    expanded = expand(manifest, actual)[0]
+    for row, table in shards.items():
+        spec = manifest.get(row)
+        if spec is None or spec["kind"] != "rust" or spec.get("batch"):
+            raise ValueError(f"only a Rust row that is no batch can be sharded: {row}")
+        for case, entry in table.items():
+            if isinstance(entry.get("shard"), bool) or not isinstance(entry.get("shard"), int):
+                raise ValueError(f"shard table entry needs a shard number: {case}")
+            seconds = entry.get("seconds")
+            if (
+                isinstance(seconds, bool)
+                or not isinstance(seconds, (float, int))
+                or not math.isfinite(seconds)
+                or seconds < 0
+            ):
+                raise ValueError(f"invalid case duration in the shard table: {case}")
+        numbers = sorted({entry["shard"] for entry in table.values()})
+        if len(numbers) < 2 or numbers != list(range(1, len(numbers) + 1)):
+            raise ValueError(f"{row}: shards must be numbered 1..n with n >= 2: {numbers}")
+        cases = expanded[row]["cases"].keys()
+        missing, stale = sorted(cases - table.keys()), sorted(table.keys() - cases)
+        if missing or stale:
+            raise ValueError(
+                f"{row}: cases in no shard: {missing}\nstale shard entries: {stale}\n"
+                f"assign them: scripts/ci-cases shard {row} {len(numbers)} [cases.json ...]"
+            )
+        for child, details in spec.get("children", {}).items():
+            if len({table[parent]["shard"] for parent in details["parents"]}) != 1:
+                raise ValueError(f"{row}: the parents of a child run in different shards: {child}")
+        loads = [
+            round(sum(entry["seconds"] for entry in table.values() if entry["shard"] == number))
+            for number in numbers
+        ]
+        print(f"{row}: {len(table)} cases in {len(numbers)} shards of {loads} measured seconds")
+
+
+def rebalance(manifest, shards, row, count, measurements):
+    """Assign every case of `row` to one of `count` shards, the longest first,
+    each to the shard with the fewest seconds (the lowest number on a tie), and
+    write the table. A case's seconds are the mean of its passed results in the
+    given `cases.json` files, else what the table holds, else the manifest's."""
+    spec = manifest[row]
+    if spec["kind"] != "rust" or spec.get("batch") or count < 1:
+        raise ValueError(f"only a Rust row that is no batch can be sharded: {row}")
+    cases = expand(manifest, rust_inventory(artifacts()))[0][row]["cases"]
+    measured = collections.defaultdict(list)
+    for path in measurements:
+        for item in json.loads(Path(path).read_text()):
+            if item.get("case") in cases and item.get("status") == "pass" and item.get("seconds"):
+                measured[item["case"]].append(item["seconds"])
+    known = shards.get(row, {})
+
+    def seconds(case):
+        if measured[case]:
+            return round(statistics.mean(measured[case]), 1)
+        if case in known:
+            return known[case]["seconds"]
+        return case_seconds(cases[case])
+
+    # A child runs inside its parents: they go to one shard together.
+    groups = {case: frozenset([case]) for case in cases}
+    for details in spec.get("children", {}).values():
+        merged = frozenset().union(*(groups[parent] for parent in details["parents"]))
+        for case in merged:
+            groups[case] = merged
+    order = sorted(set(groups.values()), key=lambda group: (-sum(map(seconds, group)), min(group)))
+    loads = [0.0] * count
+    table = {}
+    for group in order:
+        number = min(range(count), key=lambda index: (loads[index], index))
+        loads[number] += sum(map(seconds, group))
+        for case in group:
+            table[case] = {"shard": number + 1, "seconds": seconds(case)}
+    if count == 1:
+        shards.pop(row, None)
+    else:
+        shards[row] = dict(sorted(table.items()))
+    SHARDS.write_text(json.dumps(dict(sorted(shards.items())), indent=2) + "\n")
+    print(f"{row}: {len(table)} cases; seconds per shard: {[round(load) for load in loads]}")
+
+
 def outcomes(directory, cases):
     """Each Rust case's (status, passed, failed, ignored, reason), from libtest's `--logfile`.
 
@@ -785,21 +916,52 @@ def main():
     if mode == "inventory":
         print(json.dumps(inventory(), indent=2, sort_keys=True))
         return
-    manifest = json.loads(MANIFEST.read_text())
+    rows_manifest = json.loads(MANIFEST.read_text())
+    shards = load_shards()
     if mode == "check":
         check_test_modules()
         check_shared_helpers()
         check_error_codes()
-        validate(manifest, inventory())
-    elif mode == "metadata":
+        actual = inventory()
+        validate(rows_manifest, actual)
+        check_shards(rows_manifest, shards, actual)
+        # The shards run what their rows would, each case once.
+        executed = collections.Counter(
+            case
+            for spec in expand(sharded(rows_manifest, shards), actual)[0].values()
+            for case in [*spec["cases"], *spec.get("children", {})]
+        )
+        if executed.keys() != actual.keys() or any(count != 1 for count in executed.values()):
+            raise ValueError("the shards do not run every case exactly once")
+        return
+    if mode == "shard":
+        rebalance(rows_manifest, shards, sys.argv[2], int(sys.argv[3]), sys.argv[4:])
+        return
+    manifest = sharded(rows_manifest, shards)
+    if mode == "metadata":
         for row, spec in manifest.items():
             print(f"{row}\t{spec['kind']}\t{spec['title']}")
+        # A sharded row's own title stays a `--step` name: it selects every shard.
+        for row in shards:
+            spec = rows_manifest[row]
+            print(f"{row}\t{spec['kind']}\t{spec['title']}")
+    elif mode == "steps":
+        # The step names of the rows titled on stdin: a sharded row's shards.
+        steps = collections.defaultdict(list)
+        for spec in manifest.values():
+            steps[spec.get("shard_of", spec["title"])].append(spec["title"])
+        for title in sys.stdin.read().splitlines():
+            if title not in steps:
+                raise ValueError(f"no row is titled {title!r}")
+            print("\n".join(steps[title]))
     elif mode == "rows":
-        # Rows with something to run in this tier; no build needed to know.
+        # Rows with something to run in this tier, and the title that selects
+        # them besides their own; no build needed to know.
         for row, spec in manifest.items():
             if spec["kind"] == "rust":
                 entries = {**spec.get("owns", {}), **spec.get("cases", {})}
-                print(f"{row}\t{len(selected_cases(entries))}")
+                group = spec.get("shard_of", spec["title"])
+                print(f"{row}\t{len(selected_cases(entries))}\t{group}")
     elif mode == "settings":
         spec = manifest[sys.argv[2]]
         print(json.dumps({"backend": spec.get("backend"), "services": spec.get("services", [])}))
