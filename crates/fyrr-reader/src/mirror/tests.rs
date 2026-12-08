@@ -813,7 +813,15 @@ async fn make_room_scans_only_when_a_fill_does_not_fit() {
     let mirror = bound_mirror(&directory, 1000);
     let source = Arc::new(object_store::memory::InMemory::new());
     let files = numbered_files(&source, 8, 10).await;
-    mirror.prewarm(source.clone(), &files).await.unwrap();
+    // One file at a time: a fill's partial is created and renamed before the
+    // next fill counts. Concurrent fills may count between the two, which
+    // reports the partial's name to two counts and stats it twice.
+    for file in &files {
+        mirror
+            .prewarm(source.clone(), std::slice::from_ref(file))
+            .await
+            .unwrap();
+    }
     let (listings, stats, scans) = probes(&mirror);
     assert_eq!(listings, 1, "one listing, then the changes reported");
     assert_eq!(scans, 0, "nothing needed eviction, so nothing was scanned");
