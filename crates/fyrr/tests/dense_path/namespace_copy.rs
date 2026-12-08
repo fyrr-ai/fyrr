@@ -827,8 +827,9 @@ async fn a_copy_opens_once_its_reads_follow_and_drops_what_it_carried_on_local_s
     super::hosts::worker_sync(&to, &["incremental", "--kind", "members"]);
     success(&to, &["writer", "commit"]);
     let (head, identity) = served(&to);
-    assert_eq!(head["recovering"], false, "{head}");
-    assert_eq!(identity["recovery"], Value::Null, "{identity}");
+    // An open gate is not written: the head says nothing of it.
+    assert_eq!(head.get("recovering"), None, "{head}");
+    assert_eq!(identity.get("recovery"), None, "{identity}");
     assert_eq!(recovery(&to), Value::Null);
     assert_eq!(fetch(&to, "incremental", "a").as_array().unwrap().len(), 1);
 
@@ -925,13 +926,20 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     use super::api_key::{Key, key_http};
     use super::http_reader::Reader;
     let (config, root) = setup_sized(Backend::Local, 8);
-    let alice = Key::new(
+    // A principal left with no token is refused as `authorization_unavailable`,
+    // as on main: each key also names a reader that no row has.
+    let key = |name, variable, n, reader: &str| {
+        let mut key = Key::new(name, variable, n, "");
+        key.extra = format!("readers=['{reader}', 'grp:nobody']\n");
+        key
+    };
+    let alice = key(
         "rc-alice-q7x",
         "FYRR_TEST_RECOVERY_ALICE",
         41,
         "usr:usr:alice",
     );
-    let bob = Key::new("rc-bob-q7x", "FYRR_TEST_RECOVERY_BOB", 42, "usr:usr:bob");
+    let bob = key("rc-bob-q7x", "FYRR_TEST_RECOVERY_BOB", 42, "usr:usr:bob");
     let keys = [&alice, &bob];
     // `denied` is fixed, and its readers are the literal `usr:usr:alice`.
     edited(
@@ -1038,7 +1046,7 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         &["writer", "sync", "usr", "--kind", "reconcile"],
     );
     keyed(&to, &keys, &["writer", "commit"]);
-    assert_eq!(served(&to).0["recovering"], false);
+    assert_eq!(served(&to).0.get("recovering"), None);
 
     let mut reader = Reader::start_appended(&to, &root, key_http).await;
     assert_eq!(fetched_by(&reader, &alice, "denied", "0.txt").await, 1);
