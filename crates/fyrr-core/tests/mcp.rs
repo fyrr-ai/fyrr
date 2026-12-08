@@ -88,6 +88,24 @@ fn query_members_split_off_the_arguments_of_the_search_tool() {
 }
 
 #[test]
+fn sub_query_count_matches_the_http_schema() {
+    let api = common::read_json("schemas/openapi.json");
+    let schema = json!({
+        "$ref": "#/components/schemas/QueryRequest",
+        "components": api["components"],
+    });
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
+        let body = json!({ "sub_queries": vec![json!({"query": "text", "limit": 1}); count] });
+        assert_eq!(validator.is_valid(&body), valid, "schema: {count}");
+        let (members, rest) = QueryMembers::split(body).unwrap();
+        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
+        search.members = members;
+        assert_eq!(search.validate().is_ok(), valid, "reader: {count}");
+    }
+}
+
+#[test]
 fn tools_list_fits_the_size_budget() {
     for (name, list) in [("search", "hits"), ("fetch", "documents")] {
         assert!(

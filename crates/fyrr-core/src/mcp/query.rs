@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Filter, McpTime, bounded_text, dense_key, valid_dense_key};
+use super::{Filter, McpTime, bounded_text, dense_key, valid_dense_key, valid_query_text};
 use crate::limits::mcp::*;
 use crate::units::ConfigDuration;
 
@@ -20,6 +20,7 @@ pub struct QueryMembers {
     /// Switches the configured reranker off, or names what it scores; with a listing only `"enabled": false`.
     pub rerank: Option<RerankChoice>,
     /// 1-16 searches of their own, each with its filter, ranking and limit, instead of `query`, `queries` and `vector`.
+    #[schemars(length(min = 1, max = MAX_QUERIES))]
     pub sub_queries: Option<Vec<SubQuery>>,
     /// With `query`: `all` ranks only the documents that hold every term; default `any`.
     pub query_match: Option<TermMatch>,
@@ -132,9 +133,7 @@ impl Phrase {
         self.slop.unwrap_or(0)
     }
     pub(super) fn is_valid(&self) -> bool {
-        bounded_text(&self.text, 4096)
-            && !self.text.trim().is_empty()
-            && (0..=MAX_PHRASE_SLOP).contains(&self.slop())
+        valid_query_text(&self.text) && (0..=MAX_PHRASE_SLOP).contains(&self.slop())
     }
 }
 
@@ -176,9 +175,7 @@ impl Contains {
     }
     pub(super) fn is_valid(&self) -> bool {
         bounded_text(&self.attribute, 128)
-            && self.text().is_some_and(|(text, _)| {
-                bounded_text(text, MAX_QUERY_BYTES) && !text.trim().is_empty()
-            })
+            && self.text().is_some_and(|(text, _)| valid_query_text(text))
     }
 }
 
@@ -325,6 +322,16 @@ pub struct RerankChoice {
 }
 
 impl Fusion {
+    pub(super) fn valid_for(&self, lists: usize) -> bool {
+        self.rank_constant() != 0
+            && self.weights.as_ref().is_none_or(|weights| {
+                weights.len() == lists
+                    && weights
+                        .iter()
+                        .all(|w| (0.0..=MAX_FUSION_WEIGHT).contains(w))
+            })
+    }
+
     pub fn rank_constant(&self) -> u32 {
         self.rank_constant.unwrap_or(DEFAULT_RANK_CONSTANT)
     }
@@ -343,10 +350,7 @@ impl RerankChoice {
             .attribute
             .as_ref()
             .is_none_or(|name| bounded_text(name, 128))
-            && self
-                .query
-                .as_ref()
-                .is_none_or(|q| bounded_text(q, MAX_QUERY_BYTES) && !q.trim().is_empty())
+            && self.query.as_deref().is_none_or(valid_query_text)
         {
             Ok(())
         } else {
@@ -406,10 +410,7 @@ impl SubQuery {
     }
     pub(super) fn valid(&self) -> bool {
         (self.query.is_some() || self.has_dense())
-            && self
-                .query
-                .as_ref()
-                .is_none_or(|q| bounded_text(q, MAX_QUERY_BYTES) && !q.trim().is_empty())
+            && self.query.as_deref().is_none_or(valid_query_text)
             && valid_dense_key(&self.vector, &self.vectors, &self.vector_attribute)
             && self
                 .vector_attribute
