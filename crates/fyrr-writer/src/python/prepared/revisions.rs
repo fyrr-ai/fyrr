@@ -695,13 +695,14 @@ mod tests {
             let mut envelope = template.clone();
             envelope.namespace.clone_from(&config.namespace.name);
             envelope.sequence = page + 1;
-            envelope.envelope_id = fyrr_core::envelope::envelope_id(
+            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
                 &envelope.namespace,
                 &envelope.source_id,
                 envelope.kind,
                 envelope.sequence,
                 envelope.rejection_generation,
                 envelope.cursor.start.as_deref(),
+                0,
             );
             let EnvelopePayload::Content(payload) = &mut envelope.payload else {
                 unreachable!()
@@ -728,13 +729,14 @@ mod tests {
         let mut tail = template;
         tail.namespace.clone_from(&config.namespace.name);
         tail.sequence = u64::MAX;
-        tail.envelope_id = fyrr_core::envelope::envelope_id(
+        tail.envelope_id = fyrr_core::envelope::leased_envelope_id(
             &tail.namespace,
             &tail.source_id,
             tail.kind,
             tail.sequence,
             tail.rejection_generation,
             tail.cursor.start.as_deref(),
+            0,
         );
         let EnvelopePayload::Content(payload) = &mut tail.payload else {
             unreachable!()

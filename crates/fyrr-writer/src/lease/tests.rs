@@ -713,7 +713,15 @@ async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_sto
     let (config, root) = local_config("failed-namespace-release");
     put_head(&config).await;
     let (source, kind) = ("replaced", SyncKind::Members);
-    let id = fyrr_core::envelope::envelope_id(&config.namespace.name, source, kind, 1, 0, None);
+    let id = fyrr_core::envelope::leased_envelope_id(
+        &config.namespace.name,
+        source,
+        kind,
+        1,
+        0,
+        None,
+        0,
+    );
     rewrite(&config, "head.json", |head| {
         head["rejected_envelope_ids"] = serde_json::json!([id]);
     })

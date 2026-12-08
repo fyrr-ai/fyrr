@@ -267,7 +267,7 @@ pub(crate) async fn purge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::envelope::envelope_id;
+    use fyrr_core::envelope::leased_envelope_id;
     use std::collections::BTreeSet;
 
     /// No source is retired past the last one a policy holds; one retired
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn unreadable_envelopes_are_of_the_source_their_id_states() {
         let id = |source: &str, sequence| {
-            envelope_id("acme", source, SyncKind::Permissions, sequence, 0, None)
+            leased_envelope_id("acme", source, SyncKind::Permissions, sequence, 0, None, 0)
         };
         let unreadable: BTreeSet<String> = [
             id("incremental", 5),

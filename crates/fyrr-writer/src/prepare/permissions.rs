@@ -205,13 +205,14 @@ impl HeldPermissions {
         largest.sequence = u64::MAX - 1;
         largest.last = Some(fyrr_core::connector::LastEnvelope {
             sequence: u64::MAX - 1,
-            id: fyrr_core::envelope::envelope_id(
+            id: fyrr_core::envelope::leased_envelope_id(
                 &config.namespace.name,
                 source,
                 SyncKind::Permissions,
                 0,
                 0,
                 None,
+                0,
             ),
         });
         let part = permission_envelope(

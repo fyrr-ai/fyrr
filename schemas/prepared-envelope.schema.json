@@ -6,7 +6,7 @@
     },
     "envelope_id": {
       "type": "string",
-      "description": "Deterministic ID from [`envelope_id`]; a repeated sync is a no-op."
+      "description": "Deterministic ID from [`leased_envelope_id`]; a repeated sync is a no-op."
     },
     "namespace": {
       "type": "string"

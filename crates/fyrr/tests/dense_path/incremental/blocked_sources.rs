@@ -356,13 +356,14 @@ async fn incremental_a_purge_deletes_every_unreadable_envelope_of_its_source_on_
     }
     let other = ns.clone().join("envelopes").join(format!(
         "{}.json",
-        fyrr_core::envelope::envelope_id(
+        fyrr_core::envelope::leased_envelope_id(
             &loaded.config.namespace.name,
             "incremental-x",
             SyncKind::Permissions,
             1,
             0,
             None,
+            0,
         )
     ));
     store.put(&other, "{".into()).await.unwrap();
