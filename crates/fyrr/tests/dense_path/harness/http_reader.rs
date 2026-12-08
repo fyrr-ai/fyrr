@@ -66,8 +66,10 @@ impl Issuer {
                 async move {
                     counted.fetch_add(1, Ordering::SeqCst);
                     let (status, value) = captured.lock().unwrap().clone();
+                    // Far past the reader's 3 s JWKS timeout: a bound on
+                    // a refresh tells that timeout from a wait for this answer.
                     if status == 408 {
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        tokio::time::sleep(Duration::from_secs(20)).await;
                     }
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),

@@ -967,8 +967,9 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
             .status(),
         503
     );
+    // The reader gives up on the issuer after 3 s; the issuer answers after 20 s.
     assert!(
-        started.elapsed() < Duration::from_millis(3500),
+        started.elapsed() < Duration::from_secs(10),
         "bounded JWKS timeout"
     );
     *issuer.state.lock().unwrap() = (200, issuer.jwks.clone());
