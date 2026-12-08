@@ -256,6 +256,70 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # The test executables every leg of `rows` runs, built once: each leg would
+  # otherwise restore the 4 GB target cache and compile the workspace itself,
+  # and 19 legs restoring at once slow every restore down. The archive holds
+  # what `scripts/ci-cases build` lists in target/ci-build/manifest.json; tar
+  # keeps the modes. Runners share the checkout path the manifest records.
+  build:
+    name: build full-tier rows
+    needs: select
+    if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Shared Cargo compilation cache
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+
+      - name: Build the test executables
+        # `bash` adds `-o pipefail`: a failing tar fails the step.
+        shell: bash
+        run: |
+          # doctor prepares the uv-managed Python the build links against.
+          scripts/doctor
+          scripts/ci-cases build
+          { echo target/ci-build/manifest.json
+            jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
+          } > "$RUNNER_TEMP/files"
+          tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/rows-build.tar.zst"
+          du -h "$RUNNER_TEMP/rows-build.tar.zst"
+
+      - name: Upload the test executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}/rows-build.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
   # The full-tier rows the `select` job named, each on its own runner beside the
   # `ci` job: a row whole, or one shard of a row that scripts/ci-shards.json
   # splits. The slowest leg, not their sum, sets the wall time. It
@@ -265,7 +329,7 @@ jobs:
   # reports them under one fixed name.
   rows:
     name: full-tier row
-    needs: select
+    needs: [select, build]
     if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -303,15 +367,31 @@ jobs:
         id: mbx
         run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
 
-      - name: Shared Cargo compilation cache
+      # mbx only schedules the cases here (`mbx reserve`); nothing compiles.
+      - name: Install mbx
         uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
-          backend: github
+          backend: local
+
+      - name: Download the test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack the test executables
+        # `bash` adds `-o pipefail`: a failing zstd fails the step.
+        shell: bash
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/rows-build.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/rows-build.tar.zst"
 
       - name: scripts/ci (selected row)
         env:
           FYRR_CI_REVISION: ${{ github.sha }}
+          # The `build` job's executables; scripts/ci compiles nothing.
+          FYRR_CI_PREBUILT: "1"
           CI_PRIVATE: ${{ github.event.repository.private }}
           ROW: ${{ matrix.row }}
         shell: bash
