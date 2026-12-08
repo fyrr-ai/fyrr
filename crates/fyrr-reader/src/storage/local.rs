@@ -137,7 +137,7 @@ pub(super) struct LocalStore {
 #[derive(Debug)]
 struct Key {
     file: File,
-    #[cfg_attr(not(feature = "test-store"), allow(dead_code))]
+    #[cfg(feature = "test-store")]
     path: PathBuf,
 }
 
@@ -275,7 +275,7 @@ impl LocalStore {
             }
         }
         Ok(Self {
-            inner: Arc::new(LocalFileSystem::new().with_fsync(true)),
+            inner: Arc::new(LocalFileSystem::new()),
             root: Path::from_absolute_path(root).map_err(std::io::Error::other)?,
             root_path: root.to_path_buf(),
             directory,
@@ -812,6 +812,7 @@ impl LocalStore {
                     super::test_store::sync::locked(&place.path)?;
                     return Ok(Some(Key {
                         file,
+                        #[cfg(feature = "test-store")]
                         path: place.path.clone(),
                     }));
                 }

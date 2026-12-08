@@ -170,13 +170,6 @@ pub async fn pinned_with(
     .map_err(|_| StorageError::StorageUnavailable)
 }
 
-pub fn roots_filter(source: &str, roots: &[String]) -> String {
-    format!(
-        "source_id={} AND root_id IN ({})",
-        sql(source),
-        roots.iter().map(|r| sql(r)).collect::<Vec<_>>().join(",")
-    )
-}
 pub fn data_paths(dataset: &Dataset) -> std::collections::BTreeSet<String> {
     fragment_paths(&dataset.manifest().fragments)
 }

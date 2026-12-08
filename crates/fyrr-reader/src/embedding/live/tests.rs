@@ -399,7 +399,7 @@ async fn live_concurrent_calls_share_one_monotone_spend_limit() {
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), 2);
     assert_eq!(server.fake.probes.load(Ordering::Relaxed), 1);
-    assert_eq!(client.stats().reserved_microusd, 3);
+    assert_eq!(client.reserved_microusd(), 3);
 }
 
 #[tokio::test]
@@ -429,7 +429,7 @@ async fn live_deadline_retains_reservation_and_never_returns_provider_errors() {
     assert_eq!(result.unwrap_err(), EmbeddingError::EmbeddingTimeout);
     assert_eq!(stats.embedding_calls, 1);
     assert_eq!(stats.reserved_microusd, 1);
-    assert_eq!(client.stats().reserved_microusd, 2);
+    assert_eq!(client.reserved_microusd(), 2);
     server.fake.release.add_permits(1);
 }
 
