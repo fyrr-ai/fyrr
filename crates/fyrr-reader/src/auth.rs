@@ -252,20 +252,15 @@ impl Authenticator {
             return Err(Unauthorized);
         }
         let key = DecodingKey::from_jwk(key).map_err(|_| Unauthorized)?;
-        let mut validation = Validation::new(Algorithm::RS256);
-        // The times are checked below on the clock every other expiry of the
-        // reader uses; the library would read the system clock.
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.set_issuer(&[self.oidc.issuer.as_str()]);
-        validation.set_audience(&[self.oidc.audience.as_str()]);
-        validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
-        let claims = decode::<Claims>(token, &key, &validation)
+        let claims = decode::<Claims>(token, &key, &validation(&self.oidc))
             .map_err(|_| Unauthorized)?
             .claims;
         if !times_valid(claims.exp, claims.nbf, fyrr_core::clock::now().timestamp()) {
             return Err(Unauthorized);
         }
+        // `decode` has refused another issuer or audience already
+        // (`library_refuses_another_issuer_or_audience`); this checks them
+        // again, so the refusal does not rest on the library alone.
         if claims.iss != self.oidc.issuer
             || !claims.aud.contains(&self.oidc.audience)
             || claims.sub.is_empty()
@@ -332,6 +327,20 @@ impl Authenticator {
 /// verification of a token and for every later check of its subject.
 pub(crate) fn unexpired(exp: i64, now: i64) -> bool {
     exp > now
+}
+
+/// What `decode` checks of a token besides its signature: RS256, the
+/// configured issuer and audience, and that `exp`, `sub`, `iss` and `aud` are
+/// there. The times are checked by `times_valid`, on the clock every other
+/// expiry of the reader uses; the library would read the system clock.
+fn validation(oidc: &OidcConfig) -> Validation {
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.set_issuer(&[oidc.issuer.as_str()]);
+    validation.set_audience(&[oidc.audience.as_str()]);
+    validation.set_required_spec_claims(&["exp", "sub", "iss", "aud"]);
+    validation
 }
 
 /// The token times at `now`, without leeway: valid before `exp`, and from
@@ -711,6 +720,82 @@ mod refresh_tests {
             );
         }
         assert_eq!(issuer.requests(), 1);
+    }
+
+    /// `decode` alone refuses a token of another issuer or audience, though
+    /// the reader checks both again after it. `aud` may be an array that holds
+    /// the audience (RFC 7519 §4.1.3). A token without either, or with an
+    /// `iss` array, whatever it holds, is refused by the type of the claims.
+    #[tokio::test]
+    async fn library_refuses_another_issuer_or_audience() {
+        use jsonwebtoken::errors::ErrorKind;
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        issuer.gate.add_permits(1);
+        let set: JwkSet = serde_json::from_value(issuer.jwks.clone()).unwrap();
+        let key = DecodingKey::from_jwk(&set.keys[0]).unwrap();
+        let validation = validation(&auth.oidc);
+        let with = |name: &str, value: Option<serde_json::Value>| {
+            let mut claims = issuer.claims("subject");
+            match value {
+                Some(value) => claims[name] = value,
+                None => drop(claims.as_object_mut().unwrap().remove(name)),
+            }
+            issuer.signed(&Issuer::header("good"), &claims)
+        };
+        let iss = serde_json::Value::from(issuer.url.as_str());
+        for (name, value) in [
+            ("aud", serde_json::json!("fyrr")),
+            ("aud", serde_json::json!(["fyrr"])),
+            ("aud", serde_json::json!(["account", "fyrr"])),
+        ] {
+            let token = with(name, Some(value));
+            decode::<Claims>(&token, &key, &validation).unwrap();
+            soon(auth.authenticate(&token)).await.unwrap();
+        }
+        for (name, value) in [
+            ("iss", serde_json::json!("https://other.invalid")),
+            ("aud", serde_json::json!("other")),
+            ("aud", serde_json::json!(["other", "account"])),
+            ("aud", serde_json::json!([])),
+        ] {
+            let token = with(name, Some(value.clone()));
+            let refused = decode::<Claims>(&token, &key, &validation)
+                .map(drop)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    (name, refused.kind()),
+                    ("iss", ErrorKind::InvalidIssuer) | ("aud", ErrorKind::InvalidAudience)
+                ),
+                "{name} {value}: {refused:?}"
+            );
+            assert_eq!(
+                soon(auth.authenticate(&token)).await.err(),
+                Some(Unauthorized),
+                "{name} {value}"
+            );
+        }
+        for (name, value) in [
+            ("iss", None),
+            ("aud", None),
+            ("iss", Some(serde_json::json!([iss]))),
+            ("iss", Some(serde_json::json!(["https://other.invalid"]))),
+        ] {
+            let token = with(name, value.clone());
+            let refused = decode::<Claims>(&token, &key, &validation)
+                .map(drop)
+                .unwrap_err();
+            assert!(
+                matches!(refused.kind(), ErrorKind::Json(_)),
+                "{name} {value:?}: {refused:?}"
+            );
+            assert_eq!(
+                soon(auth.authenticate(&token)).await.err(),
+                Some(Unauthorized),
+                "{name} {value:?}"
+            );
+        }
     }
 
     #[tokio::test]
