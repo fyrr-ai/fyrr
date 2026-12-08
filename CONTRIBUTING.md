@@ -166,12 +166,33 @@ modules `scripts/ci-cases.json` gives each of
 those rows select that row, and the harness they share
 (`crates/fyrr/tests/dense_path.rs` and `dense_path/harness/`, where every helper
 that more than one module uses lives) selects every row that runs cases from them.
-A path the map does not name selects nothing, and a PR that selects no row
-starts no `rows` job. A newer revision of the PR cancels it with the other
+A change to `.github/workflows/ci.yml` or `scripts/ci-shards.json` selects
+every row the map names. A path the map does not name selects nothing, and a
+PR that selects no row starts no `rows` job. A newer revision of the PR cancels it with the other
 jobs. Each row's wall time is a notice on the PR's checks, and the check
 `full-tier rows for changed paths` passes when every selected row passed or
 none was selected. When a row takes
-longer than the quick tier, split it in `scripts/ci-cases.json`.
+longer than the quick tier, split it in `scripts/ci-cases.json`, or shard it.
+
+`scripts/ci-shards.json` shards a long row (`local: incremental`,
+`local: maintenance`, `local: identity`): it gives each case of the row a shard
+`k` of `n` and the case's measured seconds. Shard `k` is a row of its own,
+`<row>-<k>` titled `<title> k/n`, with its own step, runner and
+`cases.json`; it starts its longest cases first. The row's own title selects
+all its shards, in `scripts/ci-rows-for-paths` and in `scripts/ci --step`.
+`scripts/ci-cases check` fails while a case of a sharded row is in no shard,
+when the table names a case the row does not own, and unless the shards
+together run every case exactly once. Rebalance a row from the `cases.json`
+files of a recent run, which take the mean when a case has several:
+
+```sh
+gh run download RUN_ID -R fyrr-ai/fyrr -p 'ci-rows-logs-*' -D /tmp/rows
+scripts/ci-cases shard local-incremental 4 /tmp/rows/*/*/*/cases.json
+```
+
+Each case goes, longest first, to the shard with the fewest seconds so far.
+A case without a measurement keeps the table's seconds, else its prefix's.
+`scripts/ci-cases shard ROW 1` removes the row's shards.
 
 Changes confined to `examples/quickstart/` run the local quickstart row when
 successful CI has cached a binary for their exact base commit on main. A cache
@@ -200,6 +221,7 @@ anything that moves image size also need `scripts/ci --images`.
 | Script | What it does |
 | --- | --- |
 | `scripts/ci-cases check\|inventory\|run ROW` | Test-case ownership; runs one CI row exactly as CI does. |
+| `scripts/ci-cases shard ROW N [cases.json ...]` | Writes `scripts/ci-shards.json`: the row's cases in `N` shards balanced by measured seconds. |
 | `scripts/s3-fixture start\|env\|status\|stop` | A loopback RustFS container for this checkout; `env` prints the `FYRR_TEST_S3_*` variables. |
 | `scripts/keycloak-fixture start\|env\|status\|stop` | A loopback Keycloak for the identity rows. |
 | `scripts/check-reader-only` | Proves the reader-only build contains no writer or provider code, and that neither build links Python. |
@@ -232,7 +254,8 @@ not create.
 
 - **Tests.** Every executable test case has exactly one owner row in
   `scripts/ci-cases.json`. A new test under a prefix a row already owns needs
-  no edit. A new module needs a prefix in the row that runs it; a test that
+  no edit, unless `scripts/ci-shards.json` shards that row: then
+  `scripts/ci-cases shard ROW N` gives it a shard. A new module needs a prefix in the row that runs it; a test that
   must run in another row or tier than its prefix gives it needs an exact entry
   in that row's `cases`. A new test in a mixed module takes the row and tier of
   the module's prefix, so check where it runs. `scripts/ci-cases check` fails

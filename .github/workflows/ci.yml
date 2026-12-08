@@ -54,7 +54,8 @@ jobs:
   # What a pull request's changes run, in seconds: `quick`, whether the `ci` job
   # runs (as main's `push` filter decides: not for docs, the site, Markdown and
   # issue templates alone, except the quickstart and the guides), and `rows`,
-  # the full-tier rows (scripts/ci-rows-for-paths) for the `rows` job. Only
+  # the full-tier rows (scripts/ci-rows-for-paths), a sharded row as its shards
+  # (scripts/ci-cases steps), for the `rows` job. Only
   # `scripts/` is checked out, and of the history only the trees the diff
   # compares. The checkout is the merge of the pull request into its base, whose
   # first parent is the base: the whole diff of the two is what merging changes,
@@ -110,8 +111,10 @@ jobs:
              changed ':(glob)examples/quickstart/**' ':(glob)examples/guides/**' ':(glob)docs/guides/**'; then
             quick=true
           fi
-          # A rename lists its source path too.
-          git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z > "$RUNNER_TEMP/rows"
+          # A rename lists its source path too. A row that scripts/ci-shards.json
+          # splits runs as its shards, each a matrix leg of its own.
+          git diff --no-renames --name-only -z "$BASE" HEAD | scripts/ci-rows-for-paths -z |
+            scripts/ci-cases steps > "$RUNNER_TEMP/rows"
           rows="$(jq -Rsc 'split("\n") | map(select(. != ""))' < "$RUNNER_TEMP/rows")"
           echo "quick=$quick" >> "$GITHUB_OUTPUT"
           echo "rows=$rows" >> "$GITHUB_OUTPUT"
@@ -253,8 +256,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The full-tier rows the `select` job named, each run whole on its own runner,
-  # beside the `ci` job: the slowest row, not their sum, sets the wall time. It
+  # The full-tier rows the `select` job named, each on its own runner beside the
+  # `ci` job: a row whole, or one shard of a row that scripts/ci-shards.json
+  # splits. The slowest leg, not their sum, sets the wall time. It
   # starts only when the selection is not empty; in this workflow, a newer
   # revision of the pull request cancels it with the rest. Each row's wall time
   # is a notice on the checks. Branch protection requires `rows-result`, which

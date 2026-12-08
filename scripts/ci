@@ -240,7 +240,7 @@ run_row() {
 cases_start() {
   local -x FYRR_WRITER_TEST_BINARY FYRR_ROUTING_TEST_BINARY
   local -a selected_rows=()
-  local row name count
+  local row name count group
   if [[ -n "$CASE_ROW" ]]; then
     if [[ "${ROW_KINDS[$CASE_ROW]:-}" == python ]]; then
       step "$(row_name "$CASE_ROW")" pytest "$ROOT/scripts/ci-cases" run "$CASE_ROW" "${CASE_IDS[@]}"
@@ -248,11 +248,14 @@ cases_start() {
     fi
     selected_rows=("$CASE_ROW")
   else
-    while IFS=$'\t' read -r row count; do
+    # A shard (`<title> k/n`, scripts/ci-shards.json) runs when its own step
+    # or its row's title is selected.
+    while IFS=$'\t' read -r row count group; do
       name="$(row_name "$row")"
+      SEEN_STEPS["$group"]=1
       if ((count == 0)); then
         not_evaluated "$name" "not selected by $TIER tier"
-      elif ((!ONLY_STEPS)) || [[ ${REQUESTED_STEPS["$name"]+selected} ]]; then
+      elif ((!ONLY_STEPS)) || [[ ${REQUESTED_STEPS["$name"]+selected} || ${REQUESTED_STEPS["$group"]+selected} ]]; then
         selected_rows+=("$row")
       else
         not_evaluated "$name" "not selected by --step"
