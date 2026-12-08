@@ -1,0 +1,971 @@
+//! Documents written over HTTP: upserts, patches, deletes and fetches, the
+//! readers a write names, and the revision a request writes.
+use super::*;
+
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_storage() {
+    let (config, root, writer) = started("").await;
+    embed(&root, &["blue shirt", "red hat", "green coat"]);
+    let namespace = "dense-fixture";
+    let create = json!({
+        "settings": {"attributes": {"price": "float", "stock": "int"}},
+        "upserts": [
+            {"id": "a1", "text": "blue shirt", "price": 12.5, "stock": 3, "readers": ["grp:allow"]},
+            {"id": "a2", "text": "red hat", "price": 4.0, "readers": ["usr:nobody"]},
+            {"id": "a3", "text": "green coat"},
+        ],
+    });
+
+    // Authentication and the shape of a request come before anything is written.
+    let unkeyed = writer
+        .documents(namespace)
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unkeyed.status(), 401);
+    assert_eq!(writer.post(READ_KEY, namespace, &create).await.0, 403);
+    assert_eq!(
+        writer.post(WRITE_KEY, "Not_a_name", &create).await.0,
+        404,
+        "a name that is no namespace name"
+    );
+    let gzip = writer
+        .documents(namespace)
+        .bearer_auth(secret(WRITE_KEY))
+        .header("Content-Encoding", "gzip")
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gzip.status(), 415);
+    let duplicate = json!({"upserts": [{"id": "d", "text": "red hat"}], "deletes": ["d"]});
+    assert_eq!(
+        writer.post(WRITE_KEY, namespace, &duplicate).await,
+        (400, json!({"error": "duplicate_id"}))
+    );
+    // A document that is refused after the settings are read (a NUL in its
+    // text) must not leave the namespace created, with the mode it asked for.
+    let invalid = json!({
+        "settings": {"write_api": {"open": true}},
+        "upserts": [{"id": "d", "text": "red\0hat"}],
+    });
+    assert_eq!(
+        writer.post(WRITE_KEY, namespace, &invalid).await,
+        (400, json!({"error": "document_invalid"}))
+    );
+    let loaded = fyrr_core::config::load(&config).unwrap();
+    assert!(
+        fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .is_none(),
+        "a refused request creates nothing"
+    );
+
+    // The first request creates the namespace with its settings and answers
+    // when the head serves the rows.
+    assert_eq!(
+        writer.post(WRITE_KEY, namespace, &create).await,
+        (200, json!({"upserted": 3, "deleted": 0}))
+    );
+    let head = fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap();
+    let (store, path) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let manifest: ContentManifest = fyrr_reader::storage::read_manifest(
+        store.as_ref(),
+        &path,
+        &head.content.as_ref().unwrap().manifest,
+    )
+    .await
+    .unwrap();
+    assert_eq!(manifest.settings.namespace.attributes.len(), 2);
+    assert!(
+        manifest
+            .envelope_ids
+            .iter()
+            .all(|id| !head.rejected_envelope_ids.contains(id))
+    );
+    let dataset = fyrr_reader::storage::pinned(&loaded.config, &head)
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset
+            .count_rows(Some("price = 12.5 AND stock = 3".into()))
+            .await
+            .unwrap(),
+        1,
+        "values are in their typed columns"
+    );
+
+    // A row names its readers; a row that names none is read by nobody.
+    assert_eq!(hits(&config, "blue shirt"), ["a1"]);
+    assert!(!hits(&config, "red hat").contains(&"a2".to_owned()));
+    assert!(!hits(&config, "green coat").contains(&"a3".to_owned()));
+    let fetched =
+        body(Mcp::open(&config).call("fetch", json!({"source_id":"_api","root_id":"a1"})));
+    assert!(fetched.to_string().contains("blue shirt"));
+
+    // The namespace's settings are fixed; a row that names an attribute that
+    // is not declared and has no value to infer a type from (`null`) is refused.
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                namespace,
+                &json!({"settings": {"dense_rq_bits": 3}})
+            )
+            .await,
+        (409, json!({"error": "namespace_settings_fixed"}))
+    );
+    for (row, code) in [
+        (
+            json!({"id": "x", "text": "red hat", "colour": null}),
+            "attribute_undeclared",
+        ),
+        (
+            json!({"id": "x", "text": "red hat", "price": "cheap"}),
+            "attribute_type_mismatch",
+        ),
+        (json!({"id": "x"}), "text_missing"),
+        (json!({"text": "red hat"}), "id_missing"),
+    ] {
+        assert_eq!(
+            writer
+                .post(WRITE_KEY, namespace, &json!({"upserts": [row]}))
+                .await,
+            (400, json!({"error": code}))
+        );
+    }
+    let oversized = json!({"upserts": [{"id": "x", "text": "a".repeat(16385)}]});
+    assert_eq!(writer.post(WRITE_KEY, namespace, &oversized).await.0, 413);
+    let rows: Vec<_> = (0..50_001).map(|n| format!("d{n}")).collect();
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, namespace, &json!({"deletes": rows}))
+            .await,
+        (413, json!({"error": "too_many_rows"}))
+    );
+    // Refused by its length alone: no byte of the body is sent.
+    {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let host = writer.base.strip_prefix("http://").unwrap();
+        let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+        stream
+            .write_all(
+                format!(
+                    "POST /v1/namespaces/{namespace}/documents HTTP/1.1\r\nHost: {host}\r\n\
+                     Authorization: Bearer {}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    secret(WRITE_KEY),
+                    (256 << 20) + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::io::BufReader::new(stream).read_line(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(status.starts_with("HTTP/1.1 413 "), "{status}");
+    }
+
+    // An upsert replaces readers and text; a delete removes the document.
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                namespace,
+                &json!({"upserts": [{"id": "a2", "text": "red hat", "readers": ["grp:allow"]}], "deletes": ["a1"]})
+            )
+            .await,
+        (200, json!({"upserted": 1, "deleted": 1}))
+    );
+    assert_eq!(hits(&config, "red hat"), ["a2"]);
+    assert!(!hits(&config, "blue shirt").contains(&"a1".to_owned()));
+    // A deleted document written again is readable as its request says, at once.
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                namespace,
+                &json!({"upserts": [{"id": "a1", "text": "blue shirt", "readers": ["grp:allow"]}]})
+            )
+            .await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+    assert!(hits(&config, "blue shirt").contains(&"a1".to_owned()));
+    let events = std::fs::read_to_string(root.join("service.stderr")).unwrap();
+    assert!(!events.contains("blue shirt"), "no text in the log");
+}
+
+/// A patch writes the attributes it names and leaves the document as stored:
+/// the text, the vector (nothing is embedded) and the readers. It shares its
+/// request with upserts and deletes, and never creates a document.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_on_storage() {
+    use arrow_array::Array;
+    let (config, root, writer) = started("").await;
+    embed(&root, &["blue shirt", "red hat", "green coat"]);
+    let post = async |body: Value| writer.post(WRITE_KEY, "dense-fixture", &body).await;
+    assert_eq!(
+        post(json!({
+            "settings": {"attributes": {"price": "float", "stock": "int", "count": "uint",
+                "uid": "uuid", "blob": "bytes", "tags": {"array": "string"}}},
+            "upserts": [
+                {"id": "a1", "text": "blue shirt", "price": 12.5, "stock": 3, "readers": ["grp:allow"]},
+                {"id": "a2", "text": "red hat", "price": 4.0, "readers": ["usr:nobody"]},
+            ],
+        }))
+        .await,
+        (200, json!({"upserted": 2, "deleted": 0}))
+    );
+    let vector_before = stored(&config, "root_id = 'a1'").await["vector"].to_data();
+    let calls = root.embedding.calls();
+
+    // A named attribute changes; the other attribute, the text, the vector (a
+    // null one is as if not named) and the readers stay. A patch of a document that is not there is skipped.
+    assert_eq!(
+        post(json!({"patches": [{"id": "a1", "price": 9.0, "vector": null}, {"id": "zz", "price": 1.0}]}))
+            .await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 1})
+        )
+    );
+    assert_eq!(root.embedding.calls(), calls, "a patch embeds nothing");
+    let one = stored(&config, "root_id = 'a1'").await;
+    assert_eq!(one.num_rows(), 1);
+    assert_eq!(one["vector"].to_data(), vector_before);
+    assert_eq!(
+        stored(
+            &config,
+            "root_id = 'a1' AND price = 9.0 AND stock = 3 AND searchable_text = 'blue shirt'"
+        )
+        .await
+        .num_rows(),
+        1
+    );
+    assert_eq!(stored(&config, "root_id = 'zz'").await.num_rows(), 0);
+    assert_eq!(hits(&config, "blue shirt"), ["a1"], "the readers stayed");
+
+    // The attributes of every type are written, with the value of its column's type.
+    assert_eq!(
+        post(
+            json!({"patches": [{"id": "a1", "count": 7, "blob": "aGk=", "tags": ["x", "y"],
+            "uid": "123e4567-e89b-12d3-a456-426614174000"}]})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        stored(
+            &config,
+            "root_id = 'a1' AND count = 7 AND price = 9.0 AND blob IS NOT NULL \
+             AND uid IS NOT NULL AND array_length(tags) = 2"
+        )
+        .await
+        .num_rows(),
+        1
+    );
+
+    // `null` clears an attribute; readers named by a patch replace the stored ones.
+    assert_eq!(
+        post(json!({"patches": [{"id": "a1", "stock": null, "readers": ["usr:nobody"]}]})).await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 1, "skipped": 0})
+        )
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'a1' AND price = 9.0 AND stock IS NULL")
+            .await
+            .num_rows(),
+        1
+    );
+    assert!(!hits(&config, "blue shirt").contains(&"a1".to_owned()));
+
+    // One request holds upserts, patches and deletes, all or none.
+    assert_eq!(
+        post(json!({
+            "upserts": [{"id": "a3", "text": "green coat", "readers": ["grp:allow"]}],
+            "patches": [{"id": "a1", "price": 1.0}, {"id": "a2", "price": 5.5}],
+            "deletes": ["a2"],
+        }))
+        .await,
+        (400, json!({"error": "duplicate_id"}))
+    );
+    assert_eq!(
+        post(json!({
+            "upserts": [{"id": "a3", "text": "green coat", "readers": ["grp:allow"]}],
+            "patches": [{"id": "a1", "price": 1.0}],
+            "deletes": ["a2"],
+        }))
+        .await,
+        (
+            200,
+            json!({"upserted": 1, "deleted": 1, "patched": 1, "skipped": 0})
+        )
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'a1' AND price = 1.0")
+            .await
+            .num_rows(),
+        1
+    );
+    assert_eq!(stored(&config, "root_id = 'a3'").await.num_rows(), 1);
+    assert_eq!(stored(&config, "root_id = 'a2'").await.num_rows(), 0);
+    assert_eq!(
+        post(json!({"upserts": [{"id": "x"}], "patches": [{"id": "a1", "price": 7.0}]})).await,
+        (400, json!({"error": "text_missing"})),
+        "a refused request patches nothing"
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'a1' AND price = 1.0")
+            .await
+            .num_rows(),
+        1
+    );
+
+    // A deleted document is not created again by a patch.
+    assert_eq!(
+        post(json!({"patches": [{"id": "a2", "price": 2.0}]})).await,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 1})
+        )
+    );
+    assert_eq!(stored(&config, "root_id = 'a2'").await.num_rows(), 0);
+
+    // Patches of a namespace that holds no document are answered at once, all
+    // skipped, and leave nothing waiting for the committer.
+    let empty = tokio::time::timeout(
+        Duration::from_secs(60),
+        writer.post(
+            WRITE_KEY,
+            "shop-empty",
+            &json!({"settings": {"attributes": {"price": "float"}}, "patches": [{"id": "x", "price": 1.0}]}),
+        ),
+    )
+    .await
+    .expect("answered without waiting for a publication");
+    assert_eq!(
+        empty,
+        (
+            200,
+            json!({"upserted": 0, "deleted": 0, "patched": 0, "skipped": 1})
+        )
+    );
+
+    // The vector is never patched, nor the text that a provider embeds.
+    for (patch, code) in [
+        (
+            json!({"id": "a1", "vector": vector(5, 1024)}),
+            "vector_not_patchable",
+        ),
+        (json!({"id": "a1", "text": "red hat"}), "text_not_patchable"),
+        (json!({"id": "a1", "colour": null}), "attribute_undeclared"),
+        (
+            json!({"id": "a1", "price": "cheap"}),
+            "attribute_type_mismatch",
+        ),
+        (json!({"id": "a1", "readers": "grp:x"}), "readers_invalid"),
+        (json!({"id": "a1", "readers": ["bob"]}), "document_invalid"),
+        (
+            json!({"id": "a1", "text": "red\0hat", "vector": vector(5, 1024)}),
+            "document_invalid",
+        ),
+        (json!({"price": 1.0}), "id_missing"),
+    ] {
+        assert_eq!(
+            post(json!({"patches": [patch]})).await,
+            (400, json!({"error": code}))
+        );
+    }
+}
+
+/// An open namespace enforces no `readers`, so a write that names them is refused
+/// whole, also one that would create the namespace, and writes nothing. Its
+/// `open` never changes.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_refuses_readers_in_an_open_namespace_on_storage() {
+    // The namespace says that it is open, not the process.
+    let (config, root, writer) = started("").await;
+    embed(&root, &["blue shirt"]);
+    let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
+    let refused = |code: &str| (400, json!({ "error": code }));
+    let settings = json!({"write_api": {"open": true}, "attributes": {"team": "string"}});
+    let plain = json!({"id": "a1", "text": "blue shirt", "vector": vector(1, 1024), "team": "t1"});
+    let mut named = plain.clone();
+    named["id"] = json!("a2");
+    named["readers"] = json!(["usr:ann"]);
+    assert_eq!(
+        post(json!({"settings": settings, "upserts": [plain, named]})).await,
+        refused("readers_not_enforced")
+    );
+    let loaded = fyrr_core::config::load(&config).unwrap().config;
+    let head = async || fyrr_reader::storage::optional_head(&loaded).await.unwrap();
+    assert!(head().await.is_none(), "nothing is created");
+    assert_eq!(
+        post(json!({"settings": settings, "upserts": [plain]})).await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+
+    // The schema is in the policy. The first maintenance publishes once more,
+    // with the same policy and table version.
+    let held = async || {
+        let head = head().await.unwrap();
+        let table = head.content.unwrap().lance_version;
+        (head.policy, table, objects(&config, "dataset.lance/data"))
+    };
+    let before = held().await;
+    for (readers, code) in [
+        (json!(["usr:ann"]), "readers_not_enforced"),
+        // A token is not looked at: none is enforced.
+        (json!(["ann"]), "readers_not_enforced"),
+        // No reader at all is a permission, too.
+        (json!([]), "readers_not_enforced"),
+        // What is no list is the fault that it is in a closed namespace.
+        (json!(null), "readers_invalid"),
+        (json!("usr:ann"), "readers_invalid"),
+    ] {
+        let mut row = named.clone();
+        row["readers"] = readers.clone();
+        // It adds an attribute, which must not stay behind.
+        row["colour"] = json!("blue");
+        for body in [
+            json!({"upserts": [{"id": "a3", "text": "blue shirt", "vector": vector(1, 1024)}, row]}),
+            json!({"patches": [{"id": "a1", "colour": "blue", "readers": readers}]}),
+            json!({"patch_where": {"filter": {"field": "team", "op": "eq", "value": "t1"},
+                "set": {"team": "t2", "readers": readers}}}),
+        ] {
+            assert_eq!(post(body.clone()).await, refused(code), "{body}");
+        }
+    }
+    assert_eq!(held().await, before, "nothing is written");
+    assert_eq!(hits(&config, "blue shirt"), ["a1"]);
+    assert_eq!(
+        post(json!({"settings": {"write_api": {"open": false}}})).await,
+        (409, json!({"error": "namespace_settings_fixed"}))
+    );
+    // The same process still takes `readers` in a namespace that is not open.
+    named.as_object_mut().unwrap().remove("team");
+    for (readers, answer) in [
+        (json!(null), refused("readers_invalid")),
+        (json!([]), (200, json!({"upserted": 1, "deleted": 0}))),
+        (
+            json!(["usr:ann"]),
+            (200, json!({"upserted": 1, "deleted": 0})),
+        ),
+    ] {
+        named["readers"] = readers;
+        assert_eq!(
+            writer
+                .post(ADMIN_KEY, "shop-closed", &json!({"upserts": [named]}))
+                .await,
+            answer
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    // A namespace fed by connectors takes no API write, whichever process asks.
+    success(&config, &["writer", "namespace", "create"]);
+    let combined = std::fs::read_to_string(&config).unwrap()
+        + "\n[namespace.write_api]\n[[identity.api_keys]]\nname='k'\nkey={env='FYRR_TEST_WRITE_KEY'}\nroles=['write']\n";
+    let both = root.join("both.toml");
+    std::fs::write(&both, combined).unwrap();
+    let check = run(&both, &["config", "check", "--no-env"]);
+    assert!(!check.status.success(), "{}", report(&check));
+    assert!(report(&check).contains("namespace.write_api"));
+
+    let address = free_address();
+    configure(&config, &address, "");
+    let writer = Writer::start(&config, &root, address).await;
+    embed(&root, &["blue shirt"]);
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [{"id": "a", "text": "blue shirt"}]})
+            )
+            .await,
+        (409, json!({"error": "namespace_not_writable"}))
+    );
+}
+
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_open_namespace_is_read_by_every_subject_on_storage() {
+    let (config, root, writer) = started("open = true").await;
+    embed(&root, &["blue shirt", "red hat"]);
+    assert_eq!(
+        writer
+            .post(
+                WRITE_KEY,
+                "dense-fixture",
+                &json!({"upserts": [{"id": "a", "text": "blue shirt"}, {"id": "b", "text": "red hat"}]})
+            )
+            .await,
+        (200, json!({"upserted": 2, "deleted": 0}))
+    );
+    let mut found = hits(&config, "blue shirt");
+    found.sort();
+    assert_eq!(found, ["a", "b"]);
+}
+
+/// A patch of many documents reads their stored rows a page of documents at a
+/// time, not with a scan of its own for each: fewer storage reads than
+/// documents, and each document has its own values and readers afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_patches_many_documents_in_pages_on_storage() {
+    use arrow_array::{Array, cast::AsArray};
+    let n = 300;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let log = root.join("objects.jsonl");
+    let diagnostics = [("FYRR_OBJECT_STORE_DIAGNOSTICS", log.to_str().unwrap())];
+    let writer = Writer::start_with(&config, &root, address, &diagnostics).await;
+    let rows: Vec<Value> = (0..n)
+        .map(|i| {
+            json!({"id": format!("d{i}"), "text": format!("document {i}"), "team": "t1",
+            "price": 1.0, "vector": vector(i, 1024), "readers": ["grp:allow"]})
+        })
+        .collect();
+    let body =
+        json!({"settings": {"attributes": {"team": "string", "price": "float"}}, "upserts": rows});
+    assert_eq!(writer.post(ADMIN_KEY, "dense-fixture", &body).await.0, 200);
+    let reads = || {
+        let text = std::fs::read_to_string(&log).unwrap();
+        text.lines()
+            .filter(|line| line.contains("\"method\":\"GET\""))
+            .count()
+    };
+    let before = reads();
+    assert!(before > 0, "the diagnostics log holds no read");
+    // Each document its own price; two of them their own readers.
+    let patches: Vec<Value> = (0..n)
+        .map(|i| match i {
+            7 => json!({"id": "d7", "price": 7.5, "readers": ["usr:seven"]}),
+            8 => json!({"id": "d8", "price": 8.5, "readers": ["usr:eight"]}),
+            _ => json!({"id": format!("d{i}"), "price": i as f64 + 0.5}),
+        })
+        .collect();
+    let (status, answer) = writer
+        .post(ADMIN_KEY, "dense-fixture", &json!({"patches": patches}))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let gets = reads() - before;
+    assert!(
+        0 < gets && gets < n,
+        "the patch of {n} documents made {gets} GETs"
+    );
+    let stored = stored(&config, "price >= 0").await;
+    assert_eq!(stored.num_rows(), n);
+    let ids = stored.column_by_name("root_id").unwrap().as_string::<i32>();
+    let prices = stored
+        .column_by_name("price")
+        .unwrap()
+        .as_primitive::<arrow_array::types::Float64Type>();
+    let readers = stored.column_by_name("readers").unwrap().as_list::<i32>();
+    let mut of = std::collections::BTreeMap::new();
+    for row in 0..stored.num_rows() {
+        let id = ids.value(row).to_owned();
+        let at: usize = id[1..].parse().unwrap();
+        assert_eq!(prices.value(row), at as f64 + 0.5, "{id}");
+        let tokens = readers.value(row);
+        let tokens = tokens.as_string::<i32>();
+        let tokens: Vec<String> = (0..tokens.len())
+            .map(|t| tokens.value(t).to_owned())
+            .collect();
+        of.insert(at, tokens);
+    }
+    assert_eq!(of[&0], of[&9], "the readers of documents not patched");
+    assert!(
+        of[&7] != of[&0] && of[&8] != of[&0] && of[&7] != of[&8],
+        "{of:?}"
+    );
+}
+
+/// A delete is never quarantined for its size: under a commit group just above the
+/// request's own estimate, the delete is answered and the document is gone.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storage() {
+    // Large vectors make each record weigh much, so the smallest group that
+    // holds a delete is above the least a group may be configured to hold.
+    let vectors: String = (0..12)
+        .map(|n| format!("[namespace.vectors.v{n}]\ndimensions = 8192\n"))
+        .collect();
+    let (config, root, writer) = started(&format!("open = false\n{vectors}")).await;
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly(
+            "[writer]\nthreads=2\n",
+            "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
+            1,
+        ),
+    )
+    .unwrap();
+    embed(&root, &["first"]);
+    let readers = json!({"upserts": [{"id": "first", "text": "first", "readers": ["usr:x"]}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &readers).await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+    drop(writer);
+
+    // The delete as the request checks it, and as it is written.
+    let delete = |revision: Option<&str>| fyrr_core::connector::DocumentChange {
+        op: fyrr_core::connector::ChangeOp::Delete,
+        root_id: "first".into(),
+        source_revision: revision.map(Into::into),
+        revision_order: Some(i64::MAX),
+        expected_prior_revision: None,
+        permission_revision: None,
+        readers: Vec::new(),
+        containers: Vec::new(),
+        metadata: None,
+        attributes: Vec::new(),
+        sections: Vec::new(),
+    };
+    let source: fyrr_core::config::SourceConfig =
+        serde_json::from_value(json!({"id": "_api", "type": "api", "permissions": "sync"}))
+            .unwrap();
+    let mut loaded = fyrr_core::config::load(&config).unwrap().config;
+    let admitted = |config: &fyrr_core::config::Config, revision| {
+        let change = fyrr_writer::prepare::ContentChange::Write(Box::new(delete(revision)), None);
+        fyrr_writer::prepare::check_atomic(config, &source, &[change], &[]).is_ok()
+    };
+    // The least group that holds the request as it is checked.
+    let (mut low, mut high) = (0u64, 1 << 30);
+    while low < high {
+        let mid = (low + high) / 2;
+        loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(mid);
+        if admitted(&loaded, None) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(low);
+    // The group is at the bound of the delete.
+    let revision = format!("rev-{}", "0".repeat(16));
+    assert!(!admitted(&loaded, Some(&revision)));
+
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace_exactly(
+            "[writer.commit]\n",
+            &format!("[writer.commit]\ngroup_max_bytes='{low}B'\n"),
+            1,
+        ),
+    )
+    .unwrap();
+    let address = free_address();
+    let text = std::fs::read_to_string(&config).unwrap();
+    let listen = text
+        .lines()
+        .find(|line| line.starts_with("listen='"))
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        &config,
+        text.replace_exactly(&listen, &format!("listen='{address}'"), 1),
+    )
+    .unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    assert_eq!(
+        writer
+            .post(WRITE_KEY, "dense-fixture", &json!({"deletes": ["first"]}))
+            .await,
+        (200, json!({"upserted": 0, "deleted": 1}))
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'first'").await.num_rows(),
+        0,
+        "the delete is published"
+    );
+}
+
+/// An upsert as the write API checks it: the request's revision is
+/// `rev-` and 16 hex digits of its envelope ID, 20 bytes.
+fn api_upsert(id: &str, text: &str, revision: &str) -> fyrr_writer::prepare::ContentChange {
+    let change = fyrr_core::connector::DocumentChange {
+        op: fyrr_core::connector::ChangeOp::Upsert,
+        root_id: id.into(),
+        source_revision: Some(revision.into()),
+        revision_order: Some(i64::MAX),
+        expected_prior_revision: None,
+        permission_revision: None,
+        readers: vec!["usr:x".into()],
+        containers: Vec::new(),
+        metadata: Some(fyrr_core::connector::DocumentMetadata {
+            source_uri: id.into(),
+            source_type: "api".into(),
+            title: None,
+            author: None,
+            team: None,
+            project: None,
+            status: None,
+            labels: Vec::new(),
+            created_at: None,
+            updated_at: None,
+            connector_map: None,
+        }),
+        attributes: Vec::new(),
+        sections: vec![fyrr_core::connector::Section {
+            text: text.into(),
+            location: None,
+            readers: None,
+            vector: None,
+        }],
+    };
+    fyrr_writer::prepare::ContentChange::Write(Box::new(change), None)
+}
+
+/// A request is weighed with the revision its documents are written with, not
+/// a longer one: at the least commit group that holds a document, or a request
+/// whose documents each fit alone, with that revision, the write is answered
+/// and stored; a byte less refuses it whole, `413 document_too_large` or
+/// `413 request_too_large`.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_weighs_a_request_with_the_revision_it_writes_on_storage() {
+    // Large vectors make each record weigh much, so the least group that
+    // holds a document is above the least a group may be configured to hold.
+    let vectors: String = (0..12)
+        .map(|n| format!("[namespace.vectors.v{n}]\ndimensions = 8192\n"))
+        .collect();
+    let (config, root, writer) = started(&format!("open = false\n{vectors}")).await;
+    drop(writer);
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "[writer]\nthreads=2\n",
+        "[writer]\nthreads=2\ndocument_max_bytes='64KiB'\n",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    embed(&root, &["single", "batch one", "batch two"]);
+    let single = [("u1", "single")];
+    let batch = [("b1", "batch one"), ("b2", "batch two")];
+
+    let source: fyrr_core::config::SourceConfig =
+        serde_json::from_value(json!({"id": "_api", "type": "api", "permissions": "sync"}))
+            .unwrap();
+    let mut loaded = fyrr_core::config::load(&config).unwrap().config;
+    let written = format!("rev-{}", "0".repeat(16));
+    let placeholder = format!("rev-{}", u64::MAX);
+    assert_eq!((written.len(), placeholder.len()), (20, 24));
+    let mut admitted = |limit: u64, rows: &[(&str, &str)], revision: &str| {
+        loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(limit);
+        let changes: Vec<_> = rows
+            .iter()
+            .map(|(id, text)| api_upsert(id, text, revision))
+            .collect();
+        fyrr_writer::prepare::check_atomic(&loaded, &source, &changes, &[]).is_ok()
+    };
+    // The least group that holds `rows` as the request writes them.
+    let mut least = |rows: &[(&str, &str)]| {
+        let (mut low, mut high) = (0u64, 1 << 30);
+        while low < high {
+            let mid = (low + high) / 2;
+            if admitted(mid, rows, &written) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        // The placeholder revision would not fit it.
+        assert!(!admitted(low, rows, &placeholder));
+        low
+    };
+    let (one, two) = (least(&single), least(&batch));
+    // Each document of the batch fits alone a byte below the batch's bound.
+    for row in &batch {
+        assert!(admitted(two - 1, &[*row], &written));
+    }
+
+    let upserts = |rows: &[(&str, &str)]| {
+        json!({"upserts": rows
+            .iter()
+            .map(|(id, text)| json!({"id": id, "text": text, "readers": ["usr:x"]}))
+            .collect::<Vec<_>>()})
+    };
+    for (limit, rows, answer) in [
+        (
+            one - 1,
+            &single[..],
+            (413, json!({"error": "document_too_large"})),
+        ),
+        (
+            one,
+            &single[..],
+            (200, json!({"upserted": 1, "deleted": 0})),
+        ),
+        (
+            two - 1,
+            &batch[..],
+            (413, json!({"error": "request_too_large"})),
+        ),
+        (two, &batch[..], (200, json!({"upserted": 2, "deleted": 0}))),
+    ] {
+        let address = free_address();
+        let listen = text
+            .lines()
+            .find(|line| line.starts_with("listen='"))
+            .unwrap()
+            .to_owned();
+        let limited = text
+            .replace_exactly(
+                "[writer.commit]\n",
+                &format!("[writer.commit]\ngroup_max_bytes='{limit}B'\n"),
+                1,
+            )
+            .replace_exactly(&listen, &format!("listen='{address}'"), 1);
+        std::fs::write(&config, limited).unwrap();
+        let writer = Writer::start(&config, &root, address).await;
+        assert_eq!(
+            writer
+                .post(WRITE_KEY, "dense-fixture", &upserts(rows))
+                .await,
+            answer,
+            "{limit}B"
+        );
+        drop(writer);
+        // The first refusal is of the request that would create the namespace.
+        if fyrr_reader::storage::optional_head(&loaded)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            let ids: Vec<_> = rows.iter().map(|(id, _)| format!("'{id}'")).collect();
+            let held = stored(&config, &format!("root_id IN ({})", ids.join(",")))
+                .await
+                .num_rows();
+            let expected = if answer.0 == 200 { rows.len() } else { 0 };
+            assert_eq!(held, expected, "{limit}B");
+        } else {
+            assert_ne!(answer.0, 200, "{limit}B");
+        }
+    }
+}
+
+/// Every document a request writes, deletes included and those its filters
+/// match, carries the request's revision: `rev-` and 16 hex digits of its
+/// envelope ID, the same for all of them, and another than an earlier
+/// request's.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_stores_the_request_revision_on_every_document_on_storage() {
+    let (config, root, writer) = started("").await;
+    embed(
+        &root,
+        &[
+            "blue shirt",
+            "red hat",
+            "green coat",
+            "black scarf",
+            "white sock",
+        ],
+    );
+    let post = async |body: Value| writer.post(ADMIN_KEY, "dense-fixture", &body).await;
+    let team = |name: &str| json!({"field": "team", "op": "eq", "value": name});
+    let readers = json!(["grp:allow"]);
+    assert_eq!(
+        post(json!({
+            "settings": {"attributes": {"team": "string", "price": "float"}},
+            "upserts": [
+                {"id": "a1", "text": "blue shirt", "team": "t0", "price": 1.0, "readers": readers},
+                {"id": "a2", "text": "red hat", "team": "t0", "price": 2.0, "readers": readers},
+                {"id": "a3", "text": "green coat", "team": "t1", "price": 3.0, "readers": readers},
+                {"id": "a4", "text": "black scarf", "team": "t2", "price": 4.0, "readers": readers},
+            ],
+        }))
+        .await,
+        (200, json!({"upserted": 4, "deleted": 0}))
+    );
+    // The revisions of the rows of `roots`, of documents and of the markers
+    // of deleted ones.
+    let revisions = async |roots: &[&str]| {
+        let loaded = fyrr_core::config::load(&config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let dataset = fyrr_reader::storage::pinned_with(&loaded.config, &head, None)
+            .await
+            .unwrap();
+        let roots: Vec<_> = roots.iter().map(|id| format!("'{id}'")).collect();
+        let batch = dataset
+            .scan()
+            .filter(&format!("root_id IN ({})", roots.join(",")))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (ids, revisions) = (column("root_id"), column("source_revision"));
+        (0..batch.num_rows())
+            .map(|row| (ids.value(row).to_owned(), revisions.value(row).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let earlier = revisions(&["a1"]).await[0].1.clone();
+
+    assert_eq!(
+        post(json!({
+            "upserts": [{"id": "n1", "text": "white sock", "team": "t3", "readers": readers}],
+            "patches": [{"id": "a1", "price": 9.0}],
+            "deletes": ["a2"],
+            "patch_where": {"filter": team("t1"), "set": {"price": 5.0}},
+            "delete_where": team("t2"),
+        }))
+        .await
+        .0,
+        200
+    );
+    let written = revisions(&["n1", "a1", "a2", "a3", "a4"]).await;
+    let roots: std::collections::BTreeSet<_> = written.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(
+        roots,
+        ["a1", "a2", "a3", "a4", "n1"].into(),
+        "every document, and the marker of each deleted one: {written:?}"
+    );
+    let revision = &written[0].1;
+    assert!(
+        written.iter().all(|(_, stated)| stated == revision),
+        "one revision: {written:?}"
+    );
+    let digits = revision.strip_prefix("rev-").unwrap();
+    assert!(
+        digits.len() == 16 && digits.bytes().all(|b| b.is_ascii_hexdigit()),
+        "rev- and 16 hex digits of the envelope ID: {revision}"
+    );
+    assert_ne!(revision, &earlier, "the request's own revision");
+}
