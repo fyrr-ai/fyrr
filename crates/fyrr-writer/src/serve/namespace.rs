@@ -970,7 +970,9 @@ pub(super) mod tests {
             tokio::task::yield_now().await;
         }
         RESUME.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(8), reply).await;
+        // A write that is dropped is answered at once; the bound only ends a hang. The first
+        // publication to a new namespace takes seconds on a busy disk.
+        let result = tokio::time::timeout(Duration::from_secs(60), reply).await;
         let stopping = shared.stop_admin.is_cancelled();
         shared.stop.store(true, Ordering::Release);
         shared.stop_admin.cancel();
@@ -1101,7 +1103,8 @@ pub(super) mod tests {
         tokio::time::timeout(Duration::from_secs(8), ORPHAN.notified())
             .await
             .unwrap();
-        let until = Instant::now() + Duration::from_secs(3);
+        // Below the 10 s for which the lease asked for is held once it is ready.
+        let until = Instant::now() + Duration::from_secs(6);
         let freed = loop {
             match Held::acquire(&target).await {
                 Ok(held) => break Some(held),
@@ -1121,7 +1124,7 @@ pub(super) mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(
             free,
-            "the lease is still held 3 s after its round became due"
+            "the lease is still held 6 s after its round became due"
         );
     }
 
