@@ -314,9 +314,16 @@ def _field_differences(expected: list[pa.Field], found: list[pa.Field], prefix: 
             problems.append(f"missing field {path}")
             continue
         problems.extend(_type_differences(field, other, path))
-    # Like the Rust check, field order and list item names do not matter;
-    # unlike it, this SDK writes exactly its own minor, so no extra fields.
+    # Like the Rust check, field order and list item names do not matter and a
+    # name given twice is refused (each reader could take another of its
+    # columns); unlike it, this SDK writes exactly its own minor, so no extra
+    # fields.
+    seen = set()
     for field in found:
+        if field.name in seen:
+            problems.append(f"field {prefix}{field.name} appears twice")
+            continue
+        seen.add(field.name)
         if field.name not in names:
             problems.append(f"unexpected field {prefix}{field.name}")
     return problems
