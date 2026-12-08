@@ -136,261 +136,261 @@
       "shard": 1,
       "seconds": 5.1
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storage": {
-      "shard": 1,
-      "seconds": 71.6
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_head_that_was_not_written_is_published_again_on_storage": {
-      "shard": 1,
-      "seconds": 6.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_head_whose_sequence_another_took_is_published_again_on_storage": {
-      "shard": 2,
-      "seconds": 4.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_later_filter_write_is_published_after_an_earlier_upsert_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_filter_write_is_published_after_an_earlier_upsert_on_storage": {
       "shard": 3,
       "seconds": 7.9
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_later_request_is_checked_against_the_schema_an_earlier_one_adds_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_request_is_checked_against_the_schema_an_earlier_one_adds_on_storage": {
       "shard": 2,
       "seconds": 7.7
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_later_request_on_the_same_documents_is_published_after_an_earlier_one_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_a_later_request_on_the_same_documents_is_published_after_an_earlier_one_on_storage": {
       "shard": 2,
       "seconds": 10.1
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_lost_answer_is_found_behind_another_publication_on_storage": {
-      "shard": 1,
-      "seconds": 8.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_lost_answer_is_what_the_publication_holds_on_storage": {
-      "shard": 3,
-      "seconds": 6.8
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage": {
-      "shard": 3,
-      "seconds": 5.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_publication_refused_after_a_stop_is_logged_on_storage": {
-      "shard": 1,
-      "seconds": 4.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_storage": {
-      "shard": 3,
-      "seconds": 4.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_storage": {
-      "shard": 1,
-      "seconds": 3.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage": {
-      "shard": 1,
-      "seconds": 161.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage": {
-      "shard": 3,
-      "seconds": 33.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_answers_before_the_rows_of_a_refused_write_are_removed_on_storage": {
-      "shard": 2,
-      "seconds": 39.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage": {
-      "shard": 3,
-      "seconds": 10.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage": {
-      "shard": 2,
-      "seconds": 9.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_bodies_in_preparation_stay_within_the_largest_body_on_storage": {
       "shard": 2,
       "seconds": 5.8
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_on_storage": {
-      "shard": 3,
-      "seconds": 5.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage": {
       "shard": 3,
       "seconds": 5.1
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_concurrent_requests_inferring_attributes_both_succeed_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_concurrent_requests_inferring_attributes_both_succeed_on_storage": {
       "shard": 2,
       "seconds": 5.2
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_counts_what_its_own_publication_applied_on_storage": {
-      "shard": 3,
-      "seconds": 5.8
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage": {
-      "shard": 1,
-      "seconds": 11.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on_storage": {
-      "shard": 1,
-      "seconds": 22.4
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_creates_no_namespace_that_takes_the_row_key_on_storage": {
-      "shard": 1,
-      "seconds": 18.5
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_deletes_and_patches_the_documents_that_match_a_filter_on_storage": {
-      "shard": 1,
-      "seconds": 12.4
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_deletes_the_namespace_of_the_path_only_on_storage": {
-      "shard": 2,
-      "seconds": 122.1
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds_on_storage": {
-      "shard": 2,
-      "seconds": 144.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_embeds_ahead_step_by_step_as_main_does_on_storage": {
-      "shard": 3,
-      "seconds": 138.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_ends_a_first_publication_of_identical_vectors_on_storage": {
-      "shard": 2,
-      "seconds": 57.5
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage": {
-      "shard": 3,
-      "seconds": 47.3
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage": {
-      "shard": 2,
-      "seconds": 5.5
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_largest_body_stays_under_the_worker_memory_limit_on_storage": {
       "shard": 1,
       "seconds": 50.6
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage": {
-      "shard": 1,
-      "seconds": 15.4
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_maintains_a_sparse_vector_attribute_on_storage": {
-      "shard": 1,
-      "seconds": 15.6
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_open_namespace_is_read_by_every_subject_on_storage": {
-      "shard": 2,
-      "seconds": 5.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_on_storage": {
-      "shard": 2,
-      "seconds": 5.1
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_patches_many_documents_in_pages_on_storage": {
-      "shard": 1,
-      "seconds": 2.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_patches_the_text_with_its_vector_on_storage": {
-      "shard": 1,
-      "seconds": 3.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_processes_take_turns_beside_their_other_namespaces_on_storage": {
-      "shard": 2,
-      "seconds": 29.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_publishes_concurrent_writers_together_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_publishes_concurrent_writers_together_on_storage": {
       "shard": 2,
       "seconds": 16.0
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_records_the_index_files_that_storage_lists_on_storage": {
-      "shard": 2,
-      "seconds": 19.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_refused_writes_block_no_later_write_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_refused_writes_block_no_later_write_on_storage": {
       "shard": 2,
       "seconds": 8.6
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::concurrent_writes::identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_provider_on_storage": {
       "shard": 1,
-      "seconds": 9.0
+      "seconds": 2.1
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_refuses_readers_in_an_open_namespace_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storage": {
+      "shard": 1,
+      "seconds": 71.6
+    },
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_open_namespace_is_read_by_every_subject_on_storage": {
+      "shard": 2,
+      "seconds": 5.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_patches_a_document_and_keeps_what_it_does_not_name_on_storage": {
+      "shard": 2,
+      "seconds": 5.1
+    },
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_patches_many_documents_in_pages_on_storage": {
+      "shard": 1,
+      "seconds": 2.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_refuses_readers_in_an_open_namespace_on_storage": {
       "shard": 1,
       "seconds": 5.5
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_refuses_whole_and_keeps_connector_namespaces_apart_on_storage": {
       "shard": 2,
       "seconds": 4.0
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_removes_the_rows_that_storage_failed_to_take_on_storage": {
-      "shard": 3,
-      "seconds": 1.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_rows_that_are_not_read_end_their_write_alone_on_storage": {
-      "shard": 3,
-      "seconds": 8.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_rows_that_are_not_read_for_a_moment_are_read_again_on_storage": {
-      "shard": 3,
-      "seconds": 10.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_serves_a_namespace_created_again_at_the_same_lance_versions_on_storage": {
-      "shard": 3,
-      "seconds": 67.8
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_on_storage": {
-      "shard": 1,
-      "seconds": 7.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_shares_one_spend_limit_in_a_process_on_storage": {
-      "shard": 1,
-      "seconds": 4.8
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_provider_on_storage": {
-      "shard": 1,
-      "seconds": 2.1
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_stores_the_request_revision_on_every_document_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_stores_the_request_revision_on_every_document_on_storage": {
       "shard": 2,
       "seconds": 2.1
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_stores_the_vectors_a_caller_supplies_on_storage": {
-      "shard": 1,
-      "seconds": 2.0
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_storage": {
-      "shard": 3,
-      "seconds": 1.9
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_two_processes_take_turns_on_storage": {
-      "shard": 1,
-      "seconds": 19.2
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_two_requests_creating_one_namespace_at_once_both_succeed_on_storage": {
-      "shard": 1,
-      "seconds": 12.4
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_storage": {
       "shard": 3,
       "seconds": 14.0
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage": {
-      "shard": 1,
-      "seconds": 10.7
-    },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_weighs_a_request_with_the_revision_it_writes_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::documents::identity_write_api_weighs_a_request_with_the_revision_it_writes_on_storage": {
       "shard": 1,
       "seconds": 9.6
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_without_embedding_settings_takes_only_vectors_on_storage": {
-      "shard": 3,
-      "seconds": 9.1
+    "full:fyrr:test:integration/dense_path::write_api::filters_and_conditions::identity_write_api_applies_a_change_only_when_its_condition_holds_on_storage": {
+      "shard": 2,
+      "seconds": 9.2
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::filters_and_conditions::identity_write_api_deletes_and_patches_the_documents_that_match_a_filter_on_storage": {
+      "shard": 1,
+      "seconds": 12.4
+    },
+    "full:fyrr:test:integration/dense_path::write_api::filters_and_conditions::identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage": {
+      "shard": 1,
+      "seconds": 15.4
+    },
+    "full:fyrr:test:integration/dense_path::write_api::filters_and_conditions::identity_write_api_refuses_a_filter_that_matches_too_many_documents_on_storage": {
+      "shard": 1,
+      "seconds": 9.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_a_publication_refused_after_a_stop_is_logged_on_storage": {
+      "shard": 1,
+      "seconds": 4.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_storage": {
+      "shard": 1,
+      "seconds": 3.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_processes_take_turns_beside_their_other_namespaces_on_storage": {
+      "shard": 2,
+      "seconds": 29.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_two_processes_take_turns_on_storage": {
+      "shard": 1,
+      "seconds": 19.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage": {
+      "shard": 1,
+      "seconds": 10.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_head_that_was_not_written_is_published_again_on_storage": {
+      "shard": 1,
+      "seconds": 6.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_head_whose_sequence_another_took_is_published_again_on_storage": {
+      "shard": 2,
+      "seconds": 4.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_is_found_behind_another_publication_on_storage": {
+      "shard": 1,
+      "seconds": 8.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_is_what_the_publication_holds_on_storage": {
+      "shard": 3,
+      "seconds": 6.8
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_lost_answer_out_of_the_history_is_unknown_on_storage": {
+      "shard": 3,
+      "seconds": 5.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_a_write_that_fails_anywhere_is_answered_once_on_storage": {
+      "shard": 1,
+      "seconds": 161.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_storage": {
+      "shard": 3,
+      "seconds": 10.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_counts_what_its_own_publication_applied_on_storage": {
+      "shard": 3,
+      "seconds": 5.8
+    },
+    "full:fyrr:test:integration/dense_path::write_api::lost_answers::identity_write_api_killed_while_it_publishes_converges_when_repeated_on_storage": {
+      "shard": 2,
+      "seconds": 5.5
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_creates_a_namespace_as_its_deletion_ends_on_storage": {
+      "shard": 1,
+      "seconds": 11.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_creates_no_namespace_over_what_a_deleted_one_left_on_storage": {
+      "shard": 1,
+      "seconds": 22.4
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_creates_no_namespace_that_takes_the_row_key_on_storage": {
+      "shard": 1,
+      "seconds": 18.5
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_deletes_the_namespace_of_the_path_only_on_storage": {
+      "shard": 2,
+      "seconds": 122.1
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage": {
+      "shard": 3,
+      "seconds": 47.3
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_serves_a_namespace_created_again_at_the_same_lance_versions_on_storage": {
+      "shard": 3,
+      "seconds": 67.8
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_serves_a_namespace_with_an_attribute_of_the_row_key_on_storage": {
+      "shard": 1,
+      "seconds": 7.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_takes_current_settings_and_refuses_unknown_ones_on_storage": {
+      "shard": 3,
+      "seconds": 1.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_two_requests_creating_one_namespace_at_once_both_succeed_on_storage": {
+      "shard": 1,
+      "seconds": 12.4
+    },
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage": {
       "shard": 1,
       "seconds": 26.2
     },
-    "full:fyrr:test:integration/dense_path::write_api::identity_write_api_writes_to_many_namespaces_from_one_process_on_storage": {
+    "full:fyrr:test:integration/dense_path::write_api::namespace_lifecycle::identity_write_api_writes_to_many_namespaces_from_one_process_on_storage": {
       "shard": 3,
       "seconds": 23.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_storage": {
+      "shard": 3,
+      "seconds": 4.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage": {
+      "shard": 3,
+      "seconds": 33.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_answers_before_the_rows_of_a_refused_write_are_removed_on_storage": {
+      "shard": 2,
+      "seconds": 39.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_records_the_index_files_that_storage_lists_on_storage": {
+      "shard": 2,
+      "seconds": 19.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_removes_the_rows_that_storage_failed_to_take_on_storage": {
+      "shard": 3,
+      "seconds": 1.7
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_rows_that_are_not_read_end_their_write_alone_on_storage": {
+      "shard": 3,
+      "seconds": 8.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::storage_failures::identity_write_api_rows_that_are_not_read_for_a_moment_are_read_again_on_storage": {
+      "shard": 3,
+      "seconds": 10.9
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_builds_a_vector_index_when_the_first_vector_arrives_on_storage": {
+      "shard": 3,
+      "seconds": 5.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_embeds_a_schema_change_once_whatever_its_cache_holds_on_storage": {
+      "shard": 2,
+      "seconds": 144.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_embeds_ahead_step_by_step_as_main_does_on_storage": {
+      "shard": 3,
+      "seconds": 138.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_ends_a_first_publication_of_identical_vectors_on_storage": {
+      "shard": 2,
+      "seconds": 57.5
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_maintains_a_sparse_vector_attribute_on_storage": {
+      "shard": 1,
+      "seconds": 15.6
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_patches_the_text_with_its_vector_on_storage": {
+      "shard": 1,
+      "seconds": 3.2
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_shares_one_spend_limit_in_a_process_on_storage": {
+      "shard": 1,
+      "seconds": 4.8
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_stores_the_vectors_a_caller_supplies_on_storage": {
+      "shard": 1,
+      "seconds": 2.0
+    },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_without_embedding_settings_takes_only_vectors_on_storage": {
+      "shard": 3,
+      "seconds": 9.1
     },
     "full:fyrr:test:integration/dense_path::write_api_aggregate::identity_write_api_aggregates_the_documents_a_caller_reads_on_storage": {
       "shard": 3,
