@@ -391,6 +391,47 @@ pub(super) async fn fixture_for_issuer(
     fixture_with_documents(issuer_url, backend, Vec::new()).await
 }
 
+/// The fixture's directory in the namespace of `config`: user `u{i}`, with the
+/// email `http-{i}@example.test`, is the subject `subject-{i}` of `issuer_url`
+/// for `i` in 0..4; `grp:team` holds them all and `grp:allow` holds `u2`.
+pub(super) fn directory_snapshot(
+    config: &fyrr_core::config::Config,
+    issuer_url: &str,
+) -> DirectorySnapshot {
+    let users = (0..4)
+        .map(|i| {
+            let email = format!("http-{i}@example.test");
+            DirectoryUser {
+                key: principal_hash(config, "key", &email),
+                token: principal_hash(config, "tok", &format!("usr:{email}")),
+                active: true,
+                aliases: vec![],
+                subjects: vec![
+                    fyrr_writer::directory::subject_key(
+                        config,
+                        issuer_url,
+                        &format!("subject-{i}"),
+                    )
+                    .unwrap(),
+                ],
+            }
+        })
+        .collect();
+    let mut snapshot = DirectorySnapshot {
+        users,
+        ..super::directory::snapshot(config, "snapshot")
+    };
+    snapshot.groups.push(DirectoryGroup {
+        token: principal_hash(config, "tok", "grp:team"),
+        members: snapshot.users.iter().map(|u| u.key.clone()).collect(),
+    });
+    snapshot.groups.push(DirectoryGroup {
+        token: principal_hash(config, "tok", "grp:allow"),
+        members: vec![snapshot.users[2].key.clone()],
+    });
+    snapshot
+}
+
 /// `fixture_for_issuer` with documents of its own, each an incremental document
 /// with `id`, `revision`, `texts` and `readers`; its sections must carry
 /// `section_readers` to be told apart.
@@ -408,7 +449,6 @@ pub(super) async fn fixture_with_documents(
     let mut docs = Vec::new();
     let mut perms = Vec::new();
     let mut users = Vec::new();
-    let mut canonical = Vec::new();
     for i in 0..4 {
         let email = format!("http-{i}@example.test");
         let id = format!("u{i}");
@@ -421,16 +461,6 @@ pub(super) async fn fixture_with_documents(
         users.push(
             json!({"id":id,"email":email,"email_verification":"verified_corporate","active":true}),
         );
-        canonical.push(DirectoryUser {
-            key: principal_hash(config, "key", &email),
-            token: principal_hash(config, "tok", &format!("usr:{email}")),
-            active: true,
-            aliases: vec![],
-            subjects: vec![
-                fyrr_writer::directory::subject_key(config, issuer_url, &format!("subject-{i}"))
-                    .unwrap(),
-            ],
-        });
     }
     for document in extra {
         // The fixture knows a vector only for the text it is given.
@@ -465,18 +495,7 @@ pub(super) async fn fixture_with_documents(
         ],
     );
     super::incremental_source::publish(&commit);
-    let mut snapshot = DirectorySnapshot {
-        users: canonical,
-        ..super::directory::snapshot(config, "snapshot")
-    };
-    snapshot.groups.push(DirectoryGroup {
-        token: principal_hash(config, "tok", "grp:team"),
-        members: snapshot.users.iter().map(|u| u.key.clone()).collect(),
-    });
-    snapshot.groups.push(DirectoryGroup {
-        token: principal_hash(config, "tok", "grp:allow"),
-        members: vec![snapshot.users[2].key.clone()],
-    });
+    let snapshot = directory_snapshot(config, issuer_url);
     let path = root.join("http-directory.json");
     std::fs::write(&path, write_contract(&snapshot)).unwrap();
     for file in [&worker, &commit] {
