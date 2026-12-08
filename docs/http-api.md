@@ -922,7 +922,10 @@ has the namespace before it, besides a publication or maintenance in progress.
 The namespace is created by the first request, with its settings, and a
 request with only `settings` creates it. A row is one record: its text is at
 most 16 KiB, and it is not chunked. The same `id` twice in one request is
-`400 duplicate_id`, across `upserts`, `patches` and `deletes`. The answer is
+`400 duplicate_id`, across `upserts`, `patches` and `deletes`. An `id` of 0 or
+more than 512 bytes, or with surrounding whitespace or a control character, a
+reader token of more than 600 bytes or with either, and a text with a NUL
+character are `400 document_invalid`. The answer is
 `{"upserted":n,"deleted":m}`, the rows of the request. A request with `patches`
 adds `"patched":p`, the patches of documents that exist, and `"skipped":q`, the
 patches of those that do not (and the changes whose [condition](#conditions) is
