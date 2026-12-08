@@ -11,16 +11,22 @@ use super::{
 use crate::config::DIMENSIONS_MAX;
 use crate::limits::mcp::*;
 
+fn query_item_byte_limit(schema: &mut schemars::Schema) {
+    if let Some(items) = schema.get_mut("items") {
+        items["x-maxUtf8Bytes"] = MAX_QUERY_BYTES.into();
+    }
+}
+
 /// `search` arguments.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
     /// Query text, 1-4096 UTF-8 bytes. Omit only for a filter-only listing with order=updated_at or order_by.
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub query: Option<String>,
     /// Alternative to query: 2–16 queries, sharing filters and deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 2, max = MAX_QUERIES), inner(length(min = 1, max = 4096)))]
+    #[schemars(length(min = 2, max = MAX_QUERIES), inner(length(min = 1, max = MAX_QUERY_BYTES)), transform = query_item_byte_limit)]
     pub queries: Option<Vec<String>>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,7 +362,11 @@ impl SearchInput {
             Queries(_) => MULTI_QUERY_LIMIT,
             Single(_) | SubQueries(_) => MAX_SEARCH_LIMIT,
         };
-        self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
+        self.members
+            .fields
+            .as_ref()
+            .is_none_or(super::ReturnFields::is_valid)
+            && self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
             && self.text_hits.is_none_or(|v| {
                 self.output != Some(OutputMode::Metadata)
                     && (matches!(mode, SubQueries(_)) || v <= self.effective_limit())

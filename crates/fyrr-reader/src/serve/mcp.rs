@@ -1,4 +1,5 @@
 use super::*;
+use fyrr_core::http_api::Object;
 
 pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
     let code = code.mcp_code();
@@ -48,9 +49,11 @@ impl ToolCall {
             "list_filters" => {
                 Self::ListFilters(serde_json::from_value(args).map_err(|_| InvalidArgument)?)
             }
-            "aggregate" => Self::Aggregate(Box::new(
-                serde_json::from_value(args).map_err(|_| InvalidArgument)?,
-            )),
+            "aggregate" => {
+                let Object(aggregate) =
+                    serde_json::from_value(args).map_err(|_| InvalidArgument)?;
+                Self::Aggregate(Box::new(aggregate))
+            }
             _ => return Err(InvalidArgument),
         };
         match &call {
@@ -69,9 +72,6 @@ impl ToolCall {
         let mut search: SearchInput = serde_json::from_value(args).map_err(|_| InvalidArgument)?;
         search.members = members;
         search.validate().map_err(|_| InvalidArgument)?;
-        if let Some(fields) = &search.members.fields {
-            fields.validate().map_err(|_| InvalidArgument)?;
-        }
         Ok(Self::Search(Box::new(search)))
     }
     /// The call of the JSON `recall` route.

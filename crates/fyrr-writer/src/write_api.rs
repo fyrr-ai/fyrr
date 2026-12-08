@@ -47,8 +47,9 @@ mod parse;
 mod schema;
 
 use execute::execute;
+use fyrr_core::http_api::Object;
 use parse::{
-    Object, Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
+    Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
 pub(crate) use schema::schema_change_waits;

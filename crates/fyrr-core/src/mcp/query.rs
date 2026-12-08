@@ -377,24 +377,18 @@ pub struct ReturnFields {
 }
 
 impl ReturnFields {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub(super) fn is_valid(&self) -> bool {
         let names = |names: &Vec<String>| {
             names.len() <= crate::limits::schema::MAX_ATTRIBUTES + 1
                 && names
                     .iter()
                     .all(|name| bounded_text(name, crate::limits::schema::MAX_NAME_BYTES))
         };
-        if self
-            .include
+        self.include
             .as_ref()
             .is_none_or(|n| !n.is_empty() && names(n))
             && self.exclude.as_ref().is_none_or(names)
             && !(self.include.is_some() && self.exclude.is_some())
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
     }
 }
 

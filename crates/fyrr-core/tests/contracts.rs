@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema};
 use fyrr_core::connector::{
     ARROW_VERSION_KEY, ConnectorBatch, check_document_changes_schema, document_changes_arrow_schema,
 };
-use fyrr_core::envelope::PreparedEnvelope;
+use fyrr_core::envelope::{PreparedEnvelope, RejectionMarker};
 use fyrr_core::identity::{ApiKeysArtifact, IdentityArtifact};
 use fyrr_core::provider::ProviderInfo;
 use fyrr_core::publication::{ContentManifest, PolicyArtifact};
@@ -19,6 +19,23 @@ use fyrr_core::{Contract, ContractError, SchemaVersion, parse_contract, write_co
 use serde_json::{Value, json};
 
 const FIXTURES: &str = "fixtures/contracts";
+
+#[test]
+fn rejection_marker_matches_its_envelope_position() {
+    let fixture = common::read_json("fixtures/contracts/envelope-rejection/valid.json");
+    assert!(parse::<RejectionMarker>(&fixture).is_ok());
+    for (field, changed) in [
+        ("source_id", json!("another-source")),
+        ("kind", json!("content")),
+        ("sequence", json!(8)),
+        ("rejection_generation", json!(2)),
+        ("envelope_id", json!("not-an-envelope")),
+    ] {
+        let mut marker = fixture.clone();
+        marker[field] = changed;
+        assert!(parse::<RejectionMarker>(&marker).is_err(), "{field}");
+    }
+}
 
 #[test]
 fn publication_lineage_refuses_gaps_and_wrong_endpoints() {
@@ -104,6 +121,27 @@ fn a_manifest_and_a_policy_hold_only_valid_attribute_schemas() {
         policy["settings"]["attributes"] = json!({ name: kind });
         assert!(parse::<PolicyArtifact>(&policy).is_err(), "{name} {kind}");
     }
+}
+
+#[test]
+fn manifest_comparison_ignores_only_the_built_indexes() {
+    let manifest = parse::<ContentManifest>(&common::read_json(
+        "fixtures/contracts/content-manifest/manifest.json",
+    ))
+    .unwrap();
+    let mut policy = manifest.settings.clone();
+    policy
+        .namespace
+        .attribute_indexes
+        .entry("priority".into())
+        .or_default()
+        .index = false;
+    assert!(manifest.built_with(&policy));
+    policy.namespace.fts_positions = !policy.namespace.fts_positions;
+    assert!(!manifest.built_with(&policy));
+    policy.namespace.fts_positions = manifest.settings.namespace.fts_positions;
+    policy.embedding.model.push('2');
+    assert!(!manifest.built_with(&policy));
 }
 
 /// Index options are read at the one version of the manifest and of the policy.

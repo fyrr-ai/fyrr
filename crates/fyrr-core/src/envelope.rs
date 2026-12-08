@@ -691,6 +691,15 @@ impl Contract for RejectionMarker {
     fn validate(&self) -> Result<(), String> {
         check_id("envelope_id", &self.envelope_id)?;
         check_id("source_id", &self.source_id)?;
+        let position = ChainPosition {
+            source_id: &self.source_id,
+            kind: self.kind,
+            sequence: self.sequence,
+            rejection_generation: self.rejection_generation,
+        };
+        if chain_position(&self.envelope_id) != Some(position) {
+            return Err("envelope_id does not match the rejection position".into());
+        }
         check_id("reason", &self.reason)
     }
 }

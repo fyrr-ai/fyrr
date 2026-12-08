@@ -441,6 +441,9 @@ impl Preparation<'_> {
             let marker: RejectionMarker = self
                 .rt
                 .block_on(fyrr_reader::storage::read_contract(store.as_ref(), &path))?;
+            if &marker.envelope_id != id {
+                return Err(WriterError::PublicationInvalid);
+            }
             // A listing is read whole: what replaces one starts at its part 0.
             state.cursor = marker
                 .start_cursor

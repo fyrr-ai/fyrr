@@ -502,7 +502,7 @@ async fn incremental_an_empty_replacement_keeps_the_connector_cursor_on_storage(
     );
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, _) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let (path, mut aged) = envelopes(&worker)
         .await
         .into_iter()
@@ -519,6 +519,45 @@ async fn incremental_an_empty_replacement_keeps_the_connector_cursor_on_storage(
         resolved(&commit, &aged.envelope_id).await.1,
         "rejected for its age"
     );
+    // Both parts were rejected. The worker rewinds from the first one's marker.
+    let first = aged.previous.as_ref().unwrap();
+    let marker_path = ns.join("rejections").join(format!("{first}.json"));
+    let marker: fyrr_core::envelope::RejectionMarker =
+        fyrr_reader::storage::read_contract(store.as_ref(), &marker_path)
+            .await
+            .unwrap();
+    let mut misplaced = marker.clone();
+    misplaced.envelope_id = fyrr_core::envelope::leased_envelope_id(
+        &aged.namespace,
+        &marker.source_id,
+        marker.kind,
+        marker.sequence,
+        marker.rejection_generation,
+        Some("another-read"),
+        aged.lease_generation,
+    );
+    assert_ne!(misplaced.envelope_id, marker.envelope_id);
+    store
+        .put(&marker_path, write_contract(&misplaced).into())
+        .await
+        .unwrap();
+    let before = cursor_of(&worker, SyncKind::Permissions).await;
+    let refused = super::hosts::worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "permissions"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let report: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["kinds"][0]["error"], "publication_invalid");
+    let after = cursor_of(&worker, SyncKind::Permissions).await;
+    assert_eq!(
+        (after.cursor, after.rejection_generation, after.last),
+        (before.cursor, before.rejection_generation, before.last)
+    );
+    store
+        .put(&marker_path, write_contract(&marker).into())
+        .await
+        .unwrap();
     input(&root, json!({"epoch":4}));
     worker_sync(&worker, &["incremental", "--kind", "permissions"]);
     let replacement = permission_envelopes(&worker).await.pop().unwrap();

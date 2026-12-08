@@ -82,6 +82,12 @@ requests = "local"
 snapshot = false
 
 [[step]]
+name = "count documents with named aggregation fields"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { aggregations = [{ op = "count" }] } }
+requests = "local"
+snapshot = false
+
+[[step]]
 name = "refused filter"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", filter = { field = "updated_at", op = "gte", value = "0000-01-01T00:00:00+01:00" }, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
 requests = "local"
