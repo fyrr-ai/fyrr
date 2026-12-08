@@ -217,17 +217,27 @@ mod tests {
         assert!(!blocked(&third), "another namespace is not in the way");
     }
 
-    /// A request decides after the earlier ones in its namespace have.
+    /// A request decides after the earlier ones in its namespace have, and
+    /// its wait ends only then.
     #[test]
     fn a_request_decides_after_the_earlier_ones() {
+        use futures::FutureExt;
         let order = Arc::<Order>::default();
         let first = order.arrive("a");
         let other = order.arrive("b");
         let second = order.arrive("a");
         let undecided = |turn: &Turn| order.lock().undecided_before(turn.at);
         assert!(!undecided(&first) && !undecided(&other) && undecided(&second));
+        assert!(
+            second.after_earlier_decisions().now_or_never().is_none(),
+            "the first has not decided"
+        );
         first.decided();
         assert!(!undecided(&second));
+        second
+            .after_earlier_decisions()
+            .now_or_never()
+            .expect("the first has decided");
         let third = order.arrive("a");
         assert!(undecided(&third));
         drop(second);
