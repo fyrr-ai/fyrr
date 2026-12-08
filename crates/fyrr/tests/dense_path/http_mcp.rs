@@ -268,9 +268,7 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         );
         std::fs::write(&checked_config, checked_text).unwrap();
         reader = Reader::start(&checked_config, &root, &issuer, 1000, 1000).await;
-        while active_heads.load(Ordering::SeqCst) != 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        idle_heads(&active_heads).await;
         heads.store(0, Ordering::SeqCst);
         let checked = reader.search_task(&token, 9300, 10000).await.unwrap();
         let checked_heads = heads.load(Ordering::SeqCst);
@@ -295,7 +293,6 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         deadline.await.unwrap()["structuredContent"]["code"],
         "deadline_exceeded"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
     arm(2).await;
     let cancelled = reader.search_task(&token, 2, 10000);
     blocked(&entered).await;
@@ -347,7 +344,6 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         cancelled.await.unwrap()["structuredContent"]["code"],
         "cancelled"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
     arm(3).await;
     let running = reader.search_task(&token, 3, 10000);
     blocked(&entered).await;
