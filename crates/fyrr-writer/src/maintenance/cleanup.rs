@@ -549,7 +549,7 @@ pub(super) async fn delete_inputs(
 /// gives one, `<prefix>/<number>-<64 hex digits>.json`, with the name before the
 /// number, if there is one (`<name>-<number>-<64 hex digits>.json`); any other key
 /// has none, and is kept.
-pub(super) fn generation_of<'a>(relative: &'a str, prefix: &str) -> Option<(Option<&'a str>, u64)> {
+pub(crate) fn generation_of<'a>(relative: &'a str, prefix: &str) -> Option<(Option<&'a str>, u64)> {
     let name = relative.strip_prefix(prefix)?.strip_prefix('/')?;
     let (name, digest) = name.strip_suffix(".json")?.rsplit_once('-')?;
     let (name, generation) = match name.rsplit_once('-') {

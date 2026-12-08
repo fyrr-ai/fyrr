@@ -8,6 +8,9 @@ pub(super) struct ContentWork<'a> {
     pub(super) lineage: CommitLineage,
     pub(super) acl_changed: bool,
     pub(super) written: crate::apply::Written,
+    /// The sources whose final complete listing applied every delete it
+    /// derives in this commit.
+    pub(super) listed: std::collections::BTreeSet<String>,
 }
 
 /// The published version of the dataset and the latest version of any
@@ -79,6 +82,7 @@ impl<'a> ContentWork<'a> {
             lineage,
             acl_changed,
             written: Default::default(),
+            listed: Default::default(),
         })
     }
     pub(super) async fn apply_groups(
@@ -335,6 +339,8 @@ impl<'a> ContentWork<'a> {
                         apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
                         if !finished {
                             applied.retain(|e| e.envelope_id != envelope.envelope_id);
+                        } else if listing.last {
+                            self.listed.insert(envelope.source_id.clone());
                         }
                     }
                 }

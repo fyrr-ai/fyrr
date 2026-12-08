@@ -538,6 +538,14 @@ pub struct DirectoryConfig {
     /// A complete generic DirectorySnapshot file, read at the writer boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_file: Option<PathBuf>,
+    /// How far the clock of the machine that builds the `snapshot` file may
+    /// run ahead of the writer's, at most 24h. A copy behind a recovery gate
+    /// takes the file for a directory read after the copy only when its
+    /// `built_at` is later than the latest of the copy (`copied_at`), its
+    /// rights (`rights_as_of`) and the directory it carried, by more than
+    /// this.
+    #[serde(default = "default_max_clock_skew")]
+    pub max_clock_skew: ConfigDuration,
 }
 
 /// Directory provider.
@@ -1668,6 +1676,9 @@ fn default_max_snapshot_bytes() -> ByteSize {
 }
 fn default_directory_interval() -> ConfigDuration {
     ConfigDuration::from_mins(15)
+}
+fn default_max_clock_skew() -> ConfigDuration {
+    ConfigDuration::from_mins(10)
 }
 fn default_version_check_interval() -> ConfigDuration {
     ConfigDuration::from_secs(30)

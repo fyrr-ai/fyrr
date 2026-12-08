@@ -1527,6 +1527,7 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
         let recovery = (!withheld.is_empty() || rng.chance(0.2)).then(|| {
             let mut recovery = Recovery {
                 rights_as_of: chrono::DateTime::UNIX_EPOCH,
+                copied_at: chrono::DateTime::UNIX_EPOCH,
                 carried: Some(Vec::new()),
                 required: BTreeSet::new(),
                 cleared: BTreeSet::new(),
@@ -1600,10 +1601,18 @@ async fn a_principal_reads_exactly_the_rows_one_of_its_tokens_reads() {
             );
         }
         if !open {
+            // No token is refused, but behind a closed gate, which may have
+            // withheld every reader a principal named, it reads nothing.
+            let closed = recovery.as_ref().is_some_and(|r| r.accepted_at.is_none());
             assert_eq!(
                 selected(&tokens, &[], &policy, &recovery).await,
-                None,
+                closed.then(BTreeSet::new),
                 "{context}: no token"
+            );
+            assert_eq!(
+                selected(&tokens, &[], &policy, &accepted).await,
+                None,
+                "{context}: no token, accepted"
             );
         }
         assert_eq!(

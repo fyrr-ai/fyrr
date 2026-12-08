@@ -360,7 +360,16 @@ copied behind a recovery gate: its snapshots are carried, sealed with the
 `identity.encryption_key` of `backup.toml`, and serve no one until the reads they
 came from are made again; meanwhile only the readers that `backup.toml` names
 literally are served (`copy_source_unsupported` when a source could not be read
-again). The head is written last, so a copy
+again). A directory is read again by a Keycloak pull started after the copy,
+on a writer's clock, or by a snapshot file whose own `built_at` is later than
+the copy by more than `identity.directory.max_clock_skew` (10 minutes by
+default), since another machine's clock wrote it. A file built before, such as
+one restored with the backup, is published but opens nothing: `writer status`
+names the directory `stale_snapshot`, with the file's `built_at` and the
+instant it must be later than (`built_after`). Build the file again and pull
+it. Status reads only a regular file, so it never takes what a pull of a FIFO
+would read: for a FIFO, a missing file or one it cannot parse it says
+`snapshot_unverified`, with the `cause`. The head is written last, so a copy
 that was interrupted is no namespace at all; run the same command again and it
 removes what is left and starts over. A copy that finished fails with
 `namespace_exists` when run again; run one copy to a destination at a time.

@@ -94,6 +94,7 @@ not need either, so removing the last key still publishes and revokes it.
 | `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
 | `verified_domains` | `[]` | Corporate e-mail domains accepted for canonical users; required for SCIM and Keycloak. Slack and Jira sources without `settings.corporate_domains` use the same list. |
 | `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
+| `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. At most `24h`. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the latest of the copy (`copied_at`), its rights (`rights_as_of`) and the directory it carried, by more than this ([Backup and copy](operations.md#backup-and-copy)). |
 
 The reader holds no directory clock: a published directory read is served
 until a newer publication replaces it. An unchanged pull publishes nothing. A
@@ -132,9 +133,13 @@ pulls publish no directory snapshot.
   conditional writes.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
-  `fyrr writer sync --directory` publishes the file at once. The file's
-  `built_at` and `state` are ignored: a pull publishes whatever the file holds
-  when it reads it, without SCIM state. A file of another `namespace` or
+  `fyrr writer sync --directory` publishes the file at once. A pull publishes
+  whatever the file holds when it reads it, without SCIM state, and dates it
+  by when it read it. The file's `built_at` decides one thing only: whether
+  the pull clears the `directory` read of a copy's recovery gate, which needs
+  a file built after the copy. Write the instant the file was built there; a
+  file with a constant `built_at` keeps that gate closed until the file is
+  built again. A file of another `namespace` or
   `hashing`, or one that breaks the schema, is refused
   (`directory_snapshot_invalid`).
 

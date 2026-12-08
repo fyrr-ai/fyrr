@@ -562,7 +562,7 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
                 config.identity.max_state_bytes.as_u64(),
             )
             .await?;
-            crate::directory::publish_read(config, &snapshot, &lease, Some(prior)).await?;
+            crate::directory::publish_read(config, &snapshot, &lease, Some(prior), None).await?;
             let body = value
                 .as_ref()
                 .map_or(Value::Null, |v| response(v, request.users));

@@ -94,8 +94,8 @@ requests = false
 # The bytes of a source's Lance files differ from run to run, on main too (a
 # version manifest records its time): the copy's other figures must be equal.
 [[expect]]
-match = '^copy \| report\[0\]: \{"bytes": \d+, "copied": true, "files": (\d+), "lance_version": (\d+), "namespace": "diff-fixture", "publication_sequence": (\d+), "seconds": [\d.e-]+\} -> \{"bytes": \d+, "copied": true, "files": \1, "lance_version": \2, "namespace": "diff-fixture", "publication_sequence": \3, "seconds": [\d.e-]+\}$'
-why = "the bytes of the source's files vary between runs; files, version and sequence are equal"
+match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
+why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
 
 [[expect]]
 match = '^copy \| (request GET ok copy:dataset\.lance/_indices/\{uuid\}/(index|auxiliary)\.idx: |requests by kind GET copy:dataset\.lance: )'

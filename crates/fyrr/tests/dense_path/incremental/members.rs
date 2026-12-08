@@ -41,12 +41,14 @@ pub(super) fn read_ok(worker: &Path) {
     );
 }
 
-/// Whether `u` reads `a`.
+/// Whether `u` reads `a`, by a fetch that succeeded: an error is neither.
 pub(super) fn reads(worker: &Path) -> bool {
-    crate::dense_path::mcp::Mcp::open(worker)
-        .call("fetch", json!({"source_id":"incremental","root_id":"a"}))["structuredContent"]["documents"]
+    let result = crate::dense_path::mcp::Mcp::open(worker)
+        .call("fetch", json!({"source_id":"incremental","root_id":"a"}));
+    !crate::dense_path::mcp::body(result)["documents"]
         .as_array()
-        .is_some_and(|d| !d.is_empty())
+        .expect("documents")
+        .is_empty()
 }
 
 /// The members envelopes of `incremental`, oldest first.
@@ -593,7 +595,8 @@ async fn incremental_members_of_a_newer_minor_connector_are_published_on_storage
 /// behind a recovery gate (#312, design r2 §G3c and r4 "the gate is closed"):
 /// the members read publishes its snapshot as an input of the copy's identity,
 /// but no member reads the source until its permissions and its listing have
-/// been read again as well.
+/// been read again as well. Once they have, the gate opens and `u` reads `a`
+/// in the copy (r8 §G4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_a_copy_reads_its_members_again_on_storage() {
@@ -654,12 +657,14 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
         publish(&to);
         assert_eq!(source_roots(&to, "incremental").await, ["a", "b", "c"]);
         settled(&to, &["incremental"]);
-        assert!(gated_members(&to).await.is_none());
+        assert!(gated_members(&to, false).await.is_none());
         input(&root, snapshot(8, true));
         read_ok(&to);
         publish(&to);
         assert_eq!(source_roots(&to, "incremental").await, ["a", "b"]);
-        let read = gated_members(&to).await.expect("the snapshot is published");
+        let read = gated_members(&to, true)
+            .await
+            .expect("the snapshot is published");
         assert_eq!(read.kind, fyrr_core::identity::IdentityInputKind::Source);
         assert!(
             !reads(&to),
@@ -669,6 +674,28 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
         let applied = cursor_of(&to, SyncKind::Members).await.last.unwrap();
         assert!(applied.sequence > from.sequence);
         assert_eq!(resolved(&to, &applied.id).await, (true, false));
+        // The copy reads its permissions and its listing again: the gate opens.
+        input(
+            &root,
+            json!({"epoch":9,
+                "permissions":[[{"id":"a","revision":"p9","readers":["grp:group"]},
+                    {"id":"b","revision":"p9","readers":["grp:group"]}]],
+                "listing":[{"last":true,"complete":true,"roots":["a","b"]}]}),
+        );
+        worker_sync(
+            &to,
+            &[
+                "incremental",
+                "--kind",
+                "permissions",
+                "--kind",
+                "reconcile",
+            ],
+        );
+        publish(&to);
+        assert!(!recovering(&to).await, "every read followed the copy");
+        assert!(reads(&to), "the copy serves what its own reads grant");
+        settled(&to, &[]);
         input(&root, snapshot(9, true));
         read_ok(&worker);
         publish(&commit);
@@ -676,10 +703,21 @@ async fn incremental_a_copy_reads_its_members_again_on_storage() {
     }
 }
 
+/// Whether the head of `config` still names a recovery gate.
+async fn recovering(config: &Path) -> bool {
+    let loaded = fyrr_core::config::load(config).unwrap();
+    fyrr_reader::storage::optional_head(&loaded.config)
+        .await
+        .unwrap()
+        .unwrap()
+        .recovering
+}
+
 /// The members input of `incremental` that the identity of the copy `to`
 /// publishes, behind its closed recovery gate, which still waits for the
-/// source's permissions and listing.
-async fn gated_members(to: &Path) -> Option<fyrr_core::identity::IdentityInput> {
+/// source's permissions and listing; the members read cleared its own entry
+/// when `members` is set.
+async fn gated_members(to: &Path, members: bool) -> Option<fyrr_core::identity::IdentityInput> {
     let loaded = fyrr_core::config::load(to).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
     let head = fyrr_reader::storage::optional_head(&loaded.config)
@@ -701,7 +739,14 @@ async fn gated_members(to: &Path) -> Option<fyrr_core::identity::IdentityInput> 
     for entry in ["incremental:permissions", "incremental:reconcile"] {
         assert!(gate.required.contains(entry), "{gate:?}");
     }
-    assert!(gate.cleared.is_empty(), "{gate:?}");
+    assert!(gate.required.contains("incremental:members"), "{gate:?}");
+    let cleared: Vec<&str> = gate.cleared.iter().map(String::as_str).collect();
+    let expected: &[&str] = if members {
+        &["incremental:members"]
+    } else {
+        &[]
+    };
+    assert_eq!(cleared, expected, "{gate:?}");
     identity
         .inputs
         .iter()

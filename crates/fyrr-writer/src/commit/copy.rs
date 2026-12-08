@@ -300,7 +300,16 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         state.cursor = None;
         // The envelopes are not copied: no chain, and nothing applied, in the copy.
         state.last = None;
-        state.lease = None;
+        // Behind a recovery gate, the cursor's next holder, like the head's,
+        // writes above every epoch the source wrote under, its own cursor's
+        // too: maintenance then finds each carried members part older than
+        // the copy's cursor once no identity names it.
+        let source_epoch = state.lease.as_ref().map_or(0, |lease| lease.epoch);
+        state.lease = recovery.is_some().then(|| Lease {
+            holder: String::new(),
+            epoch: epoch.max(source_epoch),
+            expires_at: chrono::DateTime::UNIX_EPOCH,
+        });
         state.updated_at = chrono::DateTime::UNIX_EPOCH;
         // No members are applied in the copy: its first read replaces none.
         if state.kind == SyncKind::Members {
@@ -337,6 +346,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             "required": recovery.required,
             "carried": recovery.carried.as_ref().map_or(0, Vec::len),
             "rights_as_of": recovery.rights_as_of,
+            "copied_at": recovery.copied_at,
         })),
     }))
 }

@@ -6,7 +6,7 @@ mod native;
 mod schema;
 
 use super::indexes::build_indexes;
-use super::namespace::{refresh_identity, refresh_policy};
+use super::namespace::{clear_listings, refresh_identity, refresh_policy};
 #[cfg(test)]
 use crate::commit::namespace::{keeps_inputs, unchanged_key};
 use accept::{RejectionFences, content_groups, on_chains, superseded, verify_content};
@@ -151,6 +151,7 @@ pub(crate) async fn commit_as(
         mut lineage,
         acl_changed,
         written,
+        listed,
         ..
     } = work;
     let verified = match &dataset {
@@ -170,6 +171,20 @@ pub(crate) async fn commit_as(
         return Ok(0);
     };
     outcome.applied = counted;
+    // A listing that applied every delete it derives clears what a recovery
+    // gate waits for of it, in the publication that serves those deletes.
+    if configures {
+        clear_listings(
+            config,
+            lease,
+            store.as_ref(),
+            &root,
+            &mut head,
+            &current_policy,
+            &listed,
+        )
+        .await?;
+    }
     rejected.sort();
     build_indexes(
         config,

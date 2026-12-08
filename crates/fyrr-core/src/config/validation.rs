@@ -102,6 +102,12 @@ fn identity_keys(config: &Config, error: &mut impl FnMut(&str, String)) {
             "required: reader tokens and subjects are stored only as HMACs under this key".into(),
         );
     }
+    if identity.directory.max_clock_skew.as_duration() > MAX_CLOCK_SKEW {
+        error(
+            "identity.directory.max_clock_skew",
+            "must be at most 24h".into(),
+        );
+    }
     if identity.encryption_key.is_some() {
         return;
     }
@@ -124,6 +130,9 @@ fn identity_keys(config: &Config, error: &mut impl FnMut(&str, String)) {
         );
     }
 }
+
+/// The most a snapshot file's builder's clock is taken to run ahead.
+const MAX_CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String)) {
     if let Some(oidc) = &config.identity.oidc {

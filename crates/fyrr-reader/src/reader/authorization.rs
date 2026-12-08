@@ -854,8 +854,12 @@ impl PreparedReader {
         {
             return Ok(None);
         }
+        // A closed recovery gate's identity holds a subject only with readers
+        // of its own: one without a token there had every reader withheld,
+        // and reads nothing until the gate opens. Elsewhere one without a
+        // token is an identity this reader cannot use.
         if principal.tokens.len() > config.identity.max_tokens_per_user as usize
-            || principal.tokens.is_empty()
+            || (principal.tokens.is_empty() && identity.closed().is_none())
             || principal
                 .tokens
                 .iter()
@@ -882,7 +886,11 @@ impl PreparedReader {
             .iter()
             .map(|id| sql(&identity.tokens[*id as usize]))
             .collect::<Vec<_>>();
-        let row_acl = format!("array_has_any(readers, [{}])", tokens.join(","));
+        let row_acl = if tokens.is_empty() {
+            "false".to_owned()
+        } else {
+            format!("array_has_any(readers, [{}])", tokens.join(","))
+        };
         let fixed = &policy.fixed_grants;
         // While a copy's rights are read again, the readers of a withheld
         // source's rows admit no one: they are the rights the copy carried.

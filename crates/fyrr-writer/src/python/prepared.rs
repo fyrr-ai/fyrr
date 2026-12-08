@@ -221,6 +221,41 @@ impl Preparation<'_> {
         if full {
             state.cursor = None;
         }
+        // On a namespace behind a recovery gate, a permissions read learns
+        // from the identity, read once, whether the gate waits for it: then
+        // it reads from the start, compares its grants with none and ends
+        // with an envelope, whatever it repeats. Otherwise it compares them
+        // with the identity's.
+        let recovering = if kind == SyncKind::Permissions && head.recovering {
+            let (store, root) = fyrr_reader::storage::namespace_store(config)?;
+            let identity: Arc<fyrr_core::identity::IdentityArtifact> =
+                rt.block_on(fyrr_reader::storage::artifact(
+                    config,
+                    store.as_ref(),
+                    &root,
+                    &head.incarnation,
+                    &head.identity,
+                ))?;
+            let awaited =
+                crate::membership::awaited(&identity, &format!("{}:permissions", source.id));
+            let grants = if awaited {
+                Default::default()
+            } else {
+                rt.block_on(crate::membership::container_grants_of(
+                    config,
+                    store.as_ref(),
+                    &root,
+                    &identity,
+                    &source.id,
+                ))?
+            };
+            if awaited {
+                state.cursor = None;
+            }
+            Some(Recovering { awaited, grants })
+        } else {
+            None
+        };
         // Jira's visibility freshness barrier compares with the served content,
         // never a replacement that is merely staged. Content and reconcile keep
         // the effective pending view; other providers retain their existing view.
@@ -248,6 +283,7 @@ impl Preparation<'_> {
                 pending: &pending,
                 permission_stream,
                 replaces_rejection,
+                recovering: recovering.as_ref(),
             },
             RevisionView {
                 dataset: &dataset,
@@ -290,13 +326,22 @@ fn scheduled(
 
 /// What a read of one kind writes against: the head it is based on, what of
 /// the source waits to be published, whether permissions travel with content,
-/// and whether the read replaces a rejected generation.
+/// whether the read replaces a rejected generation, and what a permissions
+/// read learned of a recovery gate.
 #[derive(Clone, Copy)]
 struct ReadContext<'a> {
     base: &'a Option<BaseHead>,
     pending: &'a state::Pending,
     permission_stream: bool,
     replaces_rejection: bool,
+    recovering: Option<&'a Recovering>,
+}
+
+/// A permissions read of a namespace behind a recovery gate: whether the gate
+/// waits for it, and the published container grants it compares with.
+struct Recovering {
+    awaited: bool,
+    grants: std::collections::BTreeMap<String, fyrr_core::connector::ContainerGrant>,
 }
 
 impl Preparation<'_> {
@@ -311,6 +356,7 @@ impl Preparation<'_> {
             base,
             pending,
             replaces_rejection,
+            recovering,
             ..
         } = context;
         let dataset = view.dataset;
@@ -364,6 +410,7 @@ impl Preparation<'_> {
                         self.config,
                         &self.source.id,
                         dataset.clone(),
+                        recovering.map(|r| r.grants.clone()),
                     ))?)
                 }
                 _ => None,
@@ -447,7 +494,7 @@ impl Preparation<'_> {
                     state,
                     self.lease,
                     base.clone(),
-                    replaces_rejection,
+                    replaces_rejection || recovering.is_some_and(|r| r.awaited),
                 ))?;
             }
             // A members read ends with a complete-read envelope only when it

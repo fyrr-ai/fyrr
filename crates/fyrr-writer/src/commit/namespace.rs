@@ -863,6 +863,63 @@ pub(super) async fn refresh_identity(
     Ok(pointer_changed)
 }
 
+/// After the listings of a commit are applied: of each source in `listed`,
+/// whose final complete listing applied every delete it derives, the listing
+/// the recovery gate of the identity `head` names waits for has followed the
+/// copy. The identity is built again with those entries cleared, and the head
+/// names it; it opens when nothing else is pending. Nothing is read or written
+/// when the head says no gate is closed, or no listing here clears.
+pub(super) async fn clear_listings(
+    config: &Config,
+    lease: &LeaseGuard,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &mut ServingHead,
+    policy: &PolicyArtifact,
+    listed: &std::collections::BTreeSet<String>,
+) -> Result<bool> {
+    if !head.recovering || listed.is_empty() {
+        return Ok(false);
+    }
+    let current: std::sync::Arc<IdentityArtifact> =
+        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
+            .await?;
+    let Some(gate) = current.closed() else {
+        return Ok(false);
+    };
+    let mut recovery = gate.clone();
+    let required = crate::membership::running(config);
+    for source in listed {
+        let entry = format!("{source}:reconcile");
+        if recovery.required.contains(&entry) || required.contains(&entry) {
+            recovery.cleared.insert(entry);
+        }
+    }
+    if recovery.cleared == gate.cleared {
+        return Ok(false);
+    }
+    let generation = head
+        .identity
+        .generation
+        .checked_add(1)
+        .ok_or(WriterError::IdentityGenerationOverflow)?;
+    let next = crate::membership::build(
+        config,
+        crate::membership::inputs(&current)?,
+        Some(&recovery),
+        policy,
+        &[],
+        configured_identity(config, generation)?,
+        lease.holder().epoch,
+        None,
+    )
+    .await?;
+    head.identity =
+        crate::prepare::put_generation(store, root, "identity", generation, &next).await?;
+    head.recovering = next.closed().is_some();
+    Ok(true)
+}
+
 /// The configured policy, when it differs from the one published.
 pub(super) fn configured_policy(
     config: &Config,

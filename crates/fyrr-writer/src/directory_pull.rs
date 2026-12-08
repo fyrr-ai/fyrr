@@ -353,6 +353,8 @@ async fn keycloak(
         .map_err(|_| WriterError::DirectoryPullFailed)?;
     Ok(snapshot)
 }
+/// The configured snapshot file, its `built_at` as the file states it: the
+/// instant the machine that built it read the directory, by its clock.
 async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     use std::io::Read;
     let path = config
@@ -381,9 +383,90 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
         fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::DirectorySnapshotInvalid)?;
     // Stored with the fields this build knows.
     snapshot.schema_version = snapshot.schema_version.min(DirectorySnapshot::VERSION);
-    snapshot.built_at = fyrr_core::clock::now();
     snapshot.state = None;
     Ok(snapshot)
+}
+/// Why `writer status` did not read the `built_at` of the snapshot file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotUnverified {
+    NotConfigured,
+    Missing,
+    NotAFile,
+    Unreadable,
+    TooLarge,
+    Invalid,
+}
+
+/// The `built_at` of the configured snapshot file, as `writer status` looks
+/// at it: a regular file alone, so a FIFO is neither waited on nor drained,
+/// and a pull reads what it holds. Otherwise why it was not read.
+pub(crate) async fn snapshot_built_at(
+    config: &Config,
+) -> std::result::Result<chrono::DateTime<chrono::Utc>, SnapshotUnverified> {
+    let path = config
+        .identity
+        .directory
+        .snapshot_file
+        .clone()
+        .ok_or(SnapshotUnverified::NotConfigured)?;
+    let limit = config.identity.max_snapshot_bytes.as_u64();
+    tokio::task::spawn_blocking(move || {
+        let bytes = regular_file(&path, limit)?;
+        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+            .map(|snapshot| snapshot.built_at)
+            .map_err(|_| SnapshotUnverified::Invalid)
+    })
+    .await
+    .unwrap_or(Err(SnapshotUnverified::Unreadable))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run by [`regular_file`] between the pin and the read, on its thread.
+    static PINNED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The bytes of the file at `path` when it is a regular file, at most
+/// `limit`. The path is resolved once, to an `O_PATH` descriptor that opens
+/// nothing for reading; only the inode it pins, once it is a regular file,
+/// is opened, through that descriptor. A FIFO put at the path meanwhile is
+/// never opened, so a writer waiting on it is not woken.
+fn regular_file(
+    path: &std::path::Path,
+    limit: u64,
+) -> std::result::Result<Vec<u8>, SnapshotUnverified> {
+    use SnapshotUnverified::{Missing, NotAFile, TooLarge, Unreadable};
+    use rustix::fs::{FileType, Mode, OFlags};
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    let pin =
+        rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(|errno| {
+            if errno == rustix::io::Errno::NOENT {
+                Missing
+            } else {
+                Unreadable
+            }
+        })?;
+    let stat = rustix::fs::fstat(&pin).map_err(|_| Unreadable)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(NotAFile);
+    }
+    #[cfg(test)]
+    if let Some(pinned) = PINNED.with_borrow_mut(Option::take) {
+        pinned();
+    }
+    let file = std::fs::File::open(format!("/proc/self/fd/{}", pin.as_raw_fd()))
+        .map_err(|_| Unreadable)?;
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Unreadable)?;
+    if bytes.len() as u64 > limit {
+        return Err(TooLarge);
+    }
+    Ok(bytes)
 }
 pub(crate) async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
     Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
@@ -417,6 +500,13 @@ pub(crate) async fn pull_until(
             None => read.await,
         };
         let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
+        // When the directory was read where it comes from: a Keycloak read
+        // when it started, a snapshot file when it was built, by its
+        // builder's clock.
+        let made_at = match config.identity.directory.provider {
+            DirectoryProvider::Snapshot => snapshot.built_at,
+            _ => read_started,
+        };
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
         // Keycloak links are kept from the snapshot published before: what is read
@@ -430,7 +520,7 @@ pub(crate) async fn pull_until(
         } else {
             None
         };
-        crate::directory::publish_read(config, &snapshot, &lease, prior)
+        crate::directory::publish_read(config, &snapshot, &lease, prior, Some(made_at))
             .await
             .map(|published| Some(published.report(config)))
     })
@@ -888,5 +978,110 @@ mod tests {
             result.is_err(),
             "a synchronous read prevented the runtime timeout"
         );
+    }
+
+    /// `writer status` looks at a regular snapshot file alone: a FIFO whose
+    /// writer waits for a pull is answered at once and not drained, and a
+    /// missing file is named.
+    #[tokio::test]
+    async fn status_looks_at_a_regular_snapshot_file_alone() {
+        use std::io::Write;
+        let (mut config, root) = crate::lease::tests::local_config("snapshot-status");
+        std::fs::create_dir_all(&root).unwrap();
+        config.identity.directory.snapshot_file = Some(root.join("missing.json"));
+        assert_eq!(
+            snapshot_built_at(&config).await,
+            Err(SnapshotUnverified::Missing)
+        );
+        let snapshot = base(&config, "snapshot");
+        let bytes = fyrr_core::write_contract(&snapshot);
+        let file = root.join("snapshot.json");
+        std::fs::write(&file, &bytes).unwrap();
+        config.identity.directory.snapshot_file = Some(file);
+        assert_eq!(snapshot_built_at(&config).await, Ok(snapshot.built_at));
+
+        let path = root.join("snapshot.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        config.identity.directory.snapshot_file = Some(path.clone());
+        let writer = std::thread::spawn(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        });
+        let looked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            snapshot_built_at(&config),
+        )
+        .await;
+        assert_eq!(looked, Ok(Err(SnapshotUnverified::NotAFile)));
+        let pulled = read_snapshot(&config).await.unwrap();
+        assert_eq!(
+            pulled.built_at, snapshot.built_at,
+            "the pull reads it whole"
+        );
+        writer.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A FIFO put at the snapshot path after status pinned the regular file
+    /// there is never opened: status reads the file it pinned, which it could
+    /// not if it opened the path again, and the FIFO's writer gives the pull
+    /// its whole snapshot.
+    #[tokio::test]
+    async fn status_never_opens_a_fifo_swapped_in_after_the_pin() {
+        use std::io::Write;
+        let (config, root) = crate::lease::tests::local_config("snapshot-swap");
+        std::fs::create_dir_all(&root).unwrap();
+        let pinned = base(&config, "snapshot");
+        let path = root.join("snapshot.json");
+        std::fs::write(&path, fyrr_core::write_contract(&pinned)).unwrap();
+        let fifo = root.join("snapshot.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        let mut sent = base(&config, "snapshot");
+        sent.built_at = pinned.built_at + chrono::TimeDelta::seconds(1);
+        let bytes = fyrr_core::write_contract(&sent);
+        let (writer_sender, writer) = std::sync::mpsc::channel();
+        let swapped = path.clone();
+        PINNED.set(Some(Box::new(move || {
+            std::fs::rename(&fifo, &swapped).unwrap();
+            let writing = std::thread::spawn(move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(swapped)
+                    .and_then(|mut file| file.write_all(&bytes))
+            });
+            writer_sender.send(writing).unwrap();
+        })));
+        let read = regular_file(&path, u64::MAX).unwrap();
+        assert_eq!(
+            fyrr_core::parse_contract::<DirectorySnapshot>(&read)
+                .unwrap()
+                .built_at,
+            pinned.built_at,
+            "the pinned file"
+        );
+        let mut config = config;
+        config.identity.directory.snapshot_file = Some(path);
+        let pulled =
+            tokio::time::timeout(std::time::Duration::from_secs(30), read_snapshot(&config))
+                .await
+                .expect("the FIFO's writer still waits for the pull")
+                .unwrap();
+        assert_eq!(pulled.built_at, sent.built_at);
+        writer.recv().unwrap().join().unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

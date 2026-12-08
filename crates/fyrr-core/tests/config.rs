@@ -1807,6 +1807,16 @@ fn config_unit_roundtrip_cases() {
     }
 }
 
+/// A snapshot file's builder's clock is taken to run ahead by at most a day.
+#[test]
+fn the_snapshot_clock_skew_is_bounded() {
+    assert!(errors_with("[identity.directory]\nmax_clock_skew='24h'\n").is_empty());
+    assert_error(
+        "[identity.directory]\nmax_clock_skew='25h'\n",
+        "identity.directory.max_clock_skew",
+    );
+}
+
 #[test]
 fn directory_defaults_to_none_and_rejects_unimplemented_providers() {
     let loaded = parse(MINIMAL).unwrap();

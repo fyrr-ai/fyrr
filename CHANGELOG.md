@@ -17,7 +17,23 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   serves only the readers that `--to-config` gives its stdio subject and API keys
   literally, less those scoped to a source it carried, no principal of a source or a
   directory, and no row of a source it carried or waits for through the row's readers.
-  The reads that open the gate come in a later change. A copy whose `--to-config`
+  The gate opens once every read it requires has followed the copy: for each such
+  source, a permissions read from the start, whole in one commit, whose container grants
+  replace the source's grant set; a complete listing whose deletes all applied; a whole
+  members snapshot when the members interval is set; and a Keycloak pull, or a snapshot
+  file whose own `built_at` is later than the copy by more than the new
+  `identity.directory.max_clock_skew` (default `10m`); a snapshot file's `built_at` was
+  ignored before. While
+  it waits, a worker starts each permissions read of a source from the start and writes
+  its end envelope even when nothing changed, and does not skip an unchanged members
+  snapshot or directory pull. `writer status` shows `recovery`: `copied_at`, `required`,
+  `cleared`, and each `pending` read with its reason (`awaiting_read`,
+  `kind_not_configured`, `not_sync`, `not_configured`, `provider_unavailable`,
+  `provider_lacks:<kind>`, `awaiting_confirmation`, `stale_snapshot` with the file's
+  `built_at` and the `built_after` it must pass, or `snapshot_unverified` with a `cause`
+  when the file is missing or not a regular file, which status does not read). A subject whose every reader the gate
+  withholds reads nothing, rather than a retryable error; one that names no reader is
+  refused as before. A copy whose `--to-config`
   synchronizes a source through a provider without a permissions read or a listing, or
   makes `fixed` a source whose synchronized rights it carries, fails with the new code
   `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,
