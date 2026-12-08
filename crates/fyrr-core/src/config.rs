@@ -539,9 +539,11 @@ pub struct DirectoryConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_file: Option<PathBuf>,
     /// How far the clock of the machine that builds the `snapshot` file may
-    /// run ahead of the clocks that read a namespace's rights. A copy behind a
-    /// recovery gate takes the file for a directory read after the copy only
-    /// when its `built_at` is later than the copy's rights by more than this.
+    /// run ahead of the writer's, at most 24h. A copy behind a recovery gate
+    /// takes the file for a directory read after the copy only when its
+    /// `built_at` is later than the latest of the copy (`copied_at`), its
+    /// rights (`rights_as_of`) and the directory it carried, by more than
+    /// this.
     #[serde(default = "default_max_clock_skew")]
     pub max_clock_skew: ConfigDuration,
 }

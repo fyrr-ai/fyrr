@@ -367,7 +367,9 @@ default), since another machine's clock wrote it. A file built before, such as
 one restored with the backup, is published but opens nothing: `writer status`
 names the directory `stale_snapshot`, with the file's `built_at` and the
 instant it must be later than (`built_after`). Build the file again and pull
-it. The head is written last, so a copy
+it. Status reads only a regular file, so it never takes what a pull of a FIFO
+would read: for a FIFO, a missing file or one it cannot parse it says
+`snapshot_unverified`, with the `cause`. The head is written last, so a copy
 that was interrupted is no namespace at all; run the same command again and it
 removes what is left and starts over. A copy that finished fails with
 `namespace_exists` when run again; run one copy to a destination at a time.

@@ -317,8 +317,9 @@ async fn recovery_status(
         .map_err(|_| WriterError::RuntimeUnavailable)?
     };
     // A snapshot file built before the copy clears nothing, however often it
-    // is pulled: its `built_at`, and what it must be later than.
-    let stale = match crate::membership::directory_bound(config, recovery) {
+    // is pulled: its `built_at`, and what it must be later than. One that
+    // cannot be looked at without reading what a pull reads is unverified.
+    let snapshot = match crate::membership::directory_bound(config, recovery) {
         Some(bound)
             if config.identity.directory.provider
                 == fyrr_core::config::DirectoryProvider::Snapshot
@@ -326,11 +327,15 @@ async fn recovery_status(
                     .iter()
                     .any(|entry| entry == fyrr_core::identity::RECOVERY_DIRECTORY) =>
         {
-            crate::directory_pull::read_snapshot(config)
-                .await
-                .ok()
-                .map(|file| (file.built_at, bound))
-                .filter(|(built_at, bound)| built_at <= bound)
+            match crate::directory_pull::snapshot_built_at(config).await {
+                Ok(built_at) if built_at <= bound => Some(serde_json::json!({
+                    "reason": "stale_snapshot", "built_at": built_at, "built_after": bound,
+                })),
+                Ok(_) => None,
+                Err(cause) => Some(serde_json::json!({
+                    "reason": "snapshot_unverified", "cause": cause, "built_after": bound,
+                })),
+            }
         }
         _ => None,
     };
@@ -339,9 +344,6 @@ async fn recovery_status(
             return match config.identity.directory.provider {
                 fyrr_core::config::DirectoryProvider::None => "not_configured".into(),
                 fyrr_core::config::DirectoryProvider::Scim => "awaiting_confirmation".into(),
-                fyrr_core::config::DirectoryProvider::Snapshot if stale.is_some() => {
-                    "stale_snapshot".into()
-                }
                 _ => "awaiting_read".into(),
             };
         };
@@ -376,15 +378,13 @@ async fn recovery_status(
     };
     let pending: Vec<_> = pending
         .iter()
-        .map(|entry| {
-            let mut pending = serde_json::json!({"entry": entry, "reason": reason(entry)});
-            if let Some((built_at, bound)) = stale
-                && entry == fyrr_core::identity::RECOVERY_DIRECTORY
-            {
-                pending["built_at"] = serde_json::json!(built_at);
-                pending["built_after"] = serde_json::json!(bound);
+        .map(|entry| match &snapshot {
+            Some(snapshot) if entry == fyrr_core::identity::RECOVERY_DIRECTORY => {
+                let mut pending = snapshot.clone();
+                pending["entry"] = serde_json::json!(entry);
+                pending
             }
-            pending
+            _ => serde_json::json!({"entry": entry, "reason": reason(entry)}),
         })
         .collect();
     Ok(serde_json::json!({

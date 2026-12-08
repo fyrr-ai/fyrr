@@ -1258,6 +1258,27 @@ async fn a_snapshot_file_built_before_the_copy_clears_no_directory_on_local_stor
     pulled(&file);
     assert_eq!(directory(&to), stale(backed_up));
     assert_eq!(served(&to).0["recovering"], true);
+    // A file that status cannot look at without taking what a pull reads,
+    // or none, is unverified, and says why.
+    let path = commit.with_file_name("directory-snapshot.json");
+    let unverified = |cause| {
+        (
+            false,
+            Some(
+                json!({"entry": "directory", "reason": "snapshot_unverified",
+                "cause": cause, "built_after": bound}),
+            ),
+        )
+    };
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(directory(&to), unverified("missing"));
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(fifo.success());
+    assert_eq!(directory(&to), unverified("not_a_file"));
+    std::fs::remove_file(&path).unwrap();
     // A file built after it clears it.
     file.built_at = fyrr_core::clock::now();
     pulled(&file);

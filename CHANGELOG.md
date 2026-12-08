@@ -29,8 +29,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   snapshot or directory pull. `writer status` shows `recovery`: `copied_at`, `required`,
   `cleared`, and each `pending` read with its reason (`awaiting_read`,
   `kind_not_configured`, `not_sync`, `not_configured`, `provider_unavailable`,
-  `provider_lacks:<kind>`, `awaiting_confirmation`, or `stale_snapshot` with the file's
-  `built_at` and the `built_after` it must pass). A subject whose every reader the gate
+  `provider_lacks:<kind>`, `awaiting_confirmation`, `stale_snapshot` with the file's
+  `built_at` and the `built_after` it must pass, or `snapshot_unverified` with a `cause`
+  when the file is missing or not a regular file, which status does not read). A subject whose every reader the gate
   withholds reads nothing, rather than a retryable error; one that names no reader is
   refused as before. A copy whose `--to-config`
   synchronizes a source through a provider without a permissions read or a listing, or

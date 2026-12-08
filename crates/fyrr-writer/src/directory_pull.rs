@@ -355,7 +355,7 @@ async fn keycloak(
 }
 /// The configured snapshot file, its `built_at` as the file states it: the
 /// instant the machine that built it read the directory, by its clock.
-pub(crate) async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
+async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     use std::io::Read;
     let path = config
         .identity
@@ -385,6 +385,70 @@ pub(crate) async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> 
     snapshot.schema_version = snapshot.schema_version.min(DirectorySnapshot::VERSION);
     snapshot.state = None;
     Ok(snapshot)
+}
+/// Why `writer status` did not read the `built_at` of the snapshot file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SnapshotUnverified {
+    NotConfigured,
+    Missing,
+    NotAFile,
+    Unreadable,
+    TooLarge,
+    Invalid,
+}
+
+/// The `built_at` of the configured snapshot file, as `writer status` looks
+/// at it: a regular file alone, so a FIFO is neither waited on nor drained,
+/// and a pull reads what it holds. Otherwise why it was not read.
+pub(crate) async fn snapshot_built_at(
+    config: &Config,
+) -> std::result::Result<chrono::DateTime<chrono::Utc>, SnapshotUnverified> {
+    use SnapshotUnverified::{Invalid, Missing, NotAFile, NotConfigured, TooLarge, Unreadable};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = config
+        .identity
+        .directory
+        .snapshot_file
+        .clone()
+        .ok_or(NotConfigured)?;
+    let limit = config.identity.max_snapshot_bytes.as_u64();
+    let unopened = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Missing
+        } else {
+            Unreadable
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        // Not opened unless it is a regular file: opening a FIFO would meet
+        // a writer that waits for its pull.
+        if !std::fs::metadata(&path).map_err(unopened)?.is_file() {
+            return Err(NotAFile);
+        }
+        // Replaced since, it is not waited on.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(unopened)?;
+        if !file.metadata().map_err(|_| Unreadable)?.is_file() {
+            return Err(NotAFile);
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|_| Unreadable)?;
+        if bytes.len() as u64 > limit {
+            return Err(TooLarge);
+        }
+        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+            .map(|snapshot| snapshot.built_at)
+            .map_err(|_| Invalid)
+    })
+    .await
+    .unwrap_or(Err(Unreadable))
 }
 pub(crate) async fn pull(config: &Config, timeout: std::time::Duration) -> Result<Value> {
     Ok(pull_until(config, timeout, None).await?.unwrap_or_default())
@@ -419,8 +483,12 @@ pub(crate) async fn pull_until(
         };
         let mut snapshot = read.map_err(|_| WriterError::DirectoryPullTimeout)??;
         // When the directory was read where it comes from: a Keycloak read
-        // now, a snapshot file when it was built, by its builder's clock.
-        let made_at = snapshot.built_at;
+        // when it started, a snapshot file when it was built, by its
+        // builder's clock.
+        let made_at = match config.identity.directory.provider {
+            DirectoryProvider::Snapshot => snapshot.built_at,
+            _ => read_started,
+        };
         // The directory input carries the instant the read started.
         snapshot.built_at = read_started;
         // Keycloak links are kept from the snapshot published before: what is read
@@ -892,5 +960,56 @@ mod tests {
             result.is_err(),
             "a synchronous read prevented the runtime timeout"
         );
+    }
+
+    /// `writer status` looks at a regular snapshot file alone: a FIFO whose
+    /// writer waits for a pull is answered at once and not drained, and a
+    /// missing file is named.
+    #[tokio::test]
+    async fn status_looks_at_a_regular_snapshot_file_alone() {
+        use std::io::Write;
+        let (mut config, root) = crate::lease::tests::local_config("snapshot-status");
+        std::fs::create_dir_all(&root).unwrap();
+        config.identity.directory.snapshot_file = Some(root.join("missing.json"));
+        assert_eq!(
+            snapshot_built_at(&config).await,
+            Err(SnapshotUnverified::Missing)
+        );
+        let snapshot = base(&config, "snapshot");
+        let bytes = fyrr_core::write_contract(&snapshot);
+        let file = root.join("snapshot.json");
+        std::fs::write(&file, &bytes).unwrap();
+        config.identity.directory.snapshot_file = Some(file);
+        assert_eq!(snapshot_built_at(&config).await, Ok(snapshot.built_at));
+
+        let path = root.join("snapshot.fifo");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &path,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        config.identity.directory.snapshot_file = Some(path.clone());
+        let writer = std::thread::spawn(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+        });
+        let looked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            snapshot_built_at(&config),
+        )
+        .await;
+        assert_eq!(looked, Ok(Err(SnapshotUnverified::NotAFile)));
+        let pulled = read_snapshot(&config).await.unwrap();
+        assert_eq!(
+            pulled.built_at, snapshot.built_at,
+            "the pull reads it whole"
+        );
+        writer.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

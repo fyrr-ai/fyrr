@@ -1071,8 +1071,14 @@ pub(crate) fn directory_bound(
         .filter(|input| input.kind == IdentityInputKind::Directory)
         .map(|input| input.read_at)
         .chain([recovery.rights_as_of, recovery.copied_at])
-        .max()?
-        .checked_add_signed(chrono::TimeDelta::from_std(skew).ok()?)
+        .max()
+        .map(|latest| {
+            // Past the end of time, no file is later: it stays stale.
+            chrono::TimeDelta::from_std(skew)
+                .ok()
+                .and_then(|skew| latest.checked_add_signed(skew))
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+        })
 }
 
 /// Whether a pull whose directory was read at `made_at` clears the gate's
@@ -2323,6 +2329,14 @@ mod tests {
         assert_eq!(directory_bound(&config, &gate), Some(at(1_000)));
         config.identity.directory.max_clock_skew = fyrr_core::units::ConfigDuration::from_secs(0);
         assert_eq!(directory_bound(&config, &gate), Some(at(400)));
+        // A skew past the end of time leaves every file stale.
+        config.identity.directory.max_clock_skew =
+            fyrr_core::units::ConfigDuration::from_millis(u64::MAX);
+        assert_eq!(
+            directory_bound(&config, &gate),
+            Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+        );
+        assert!(!clears_directory(&config, &gate, at(10_000)));
         config.identity.directory.provider = Keycloak;
         config.identity.directory.max_clock_skew = fyrr_core::units::ConfigDuration::from_secs(600);
         assert_eq!(

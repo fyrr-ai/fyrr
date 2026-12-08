@@ -972,7 +972,7 @@
         },
         "max_clock_skew": {
           "$ref": "#/$defs/Duration",
-          "description": "How far the clock of the machine that builds the `snapshot` file may\nrun ahead of the clocks that read a namespace's rights. A copy behind a\nrecovery gate takes the file for a directory read after the copy only\nwhen its `built_at` is later than the copy's rights by more than this.",
+          "description": "How far the clock of the machine that builds the `snapshot` file may\nrun ahead of the writer's, at most 24h. A copy behind a recovery gate\ntakes the file for a directory read after the copy only when its\n`built_at` is later than the latest of the copy (`copied_at`), its\nrights (`rights_as_of`) and the directory it carried, by more than\nthis.",
           "default": "10m"
         }
       },

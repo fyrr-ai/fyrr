@@ -94,7 +94,7 @@ not need either, so removing the last key still publishes and revokes it.
 | `issuer` | absent | Issuer under which the directory binds OIDC subjects; required for SCIM. A Keycloak directory without it uses `<endpoint>/realms/<realm>`. |
 | `verified_domains` | `[]` | Corporate e-mail domains accepted for canonical users; required for SCIM and Keycloak. Slack and Jira sources without `settings.corporate_domains` use the same list. |
 | `snapshot_file` | absent | A complete directory snapshot file for `provider = "snapshot"`. |
-| `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the copy by more than this ([Backup and copy](operations.md#backup-and-copy)). |
+| `max_clock_skew` | `10m` | How far the clock of the machine that builds `snapshot_file` may run ahead of the writer's. At most `24h`. A copy behind a recovery gate takes the file for a directory read after the copy only when its `built_at` is later than the latest of the copy (`copied_at`), its rights (`rights_as_of`) and the directory it carried, by more than this ([Backup and copy](operations.md#backup-and-copy)). |
 
 The reader holds no directory clock: a published directory read is served
 until a newer publication replaces it. An unchanged pull publishes nothing. A
