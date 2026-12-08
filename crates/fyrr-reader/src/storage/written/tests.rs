@@ -4,9 +4,10 @@ use lance_io::object_store::WrappingObjectStore;
 use object_store::ObjectStoreExt;
 
 /// Every file Lance leaves in a local dataset after a write, an index build,
-/// an append and a delete was recorded from the bytes on their way to storage,
+/// an append, a delete and a compaction was recorded from the bytes on their way to storage,
 /// with the digest of the bytes on disk: none needs reading back.
 #[tokio::test]
+#[allow(clippy::print_stderr)] // the recorder's size, which #105's PR reports
 async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
@@ -71,6 +72,19 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     .await
     .unwrap();
     dataset.delete("id < 10").await.unwrap();
+    lance::dataset::optimize::compact_files(&mut dataset, Default::default(), None)
+        .await
+        .unwrap();
+    // What the recorder holds when nothing is published: every entry, as in a
+    // compaction before its publication takes them.
+    let held: usize = crate::sync::lock(&recorder.0)
+        .iter()
+        .map(|(path, (_, digest))| path.len() + digest.len() + size_of::<(String, Written)>())
+        .sum();
+    eprintln!(
+        "recorder: {} entries, {held} B",
+        crate::sync::lock(&recorder.0).len()
+    );
 
     let mut files = Vec::new();
     let mut pending = vec![root.clone()];
@@ -97,6 +111,11 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
         "_transactions",
     ] {
         assert!(classes.contains(class), "no {class} file in {classes:?}");
+    }
+    // Recorded under the prefix `forget` computes from the dataset's URI.
+    let prefix = dataset_prefix(&uri).unwrap();
+    for file in &files {
+        assert!(file.to_str().unwrap()[1..].starts_with(&prefix), "{file:?}");
     }
     for file in files {
         let bytes = std::fs::read(&file).unwrap();
@@ -159,4 +178,31 @@ async fn a_rename_or_copy_of_unrecorded_bytes_clears_the_destination() {
     store.rename(&from, &to).await.unwrap();
     assert_eq!(recorder.take("published"), Some((7, digest(b"written"))));
     assert_eq!(recorder.take("staged"), None);
+}
+
+/// Forgetting a dataset forgets every object under its URI and none of another
+/// dataset's, also one whose name it begins.
+#[test]
+fn forget_drops_only_the_objects_of_its_dataset() {
+    let recorder = Recorder::default();
+    for path in [
+        "root/namespaces/a/dataset.lance/_versions/1.manifest",
+        "root/namespaces/a/dataset.lance/data/x.lance",
+        "root/namespaces/a/dataset.lance2/data/x.lance",
+        "root/namespaces/b/dataset.lance/_versions/1.manifest",
+    ] {
+        recorder.insert(path, (1, digest(b"x")));
+    }
+    recorder.forget("s3://bucket/root/namespaces/a/dataset.lance");
+    let mut left: Vec<_> = crate::sync::lock(&recorder.0).keys().cloned().collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            "root/namespaces/a/dataset.lance2/data/x.lance",
+            "root/namespaces/b/dataset.lance/_versions/1.manifest",
+        ]
+    );
+    recorder.forget("file-object-store:///root/namespaces/b/dataset.lance");
+    assert_eq!(crate::sync::lock(&recorder.0).len(), 1);
 }

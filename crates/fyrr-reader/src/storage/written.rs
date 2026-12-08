@@ -44,6 +44,13 @@ pub fn take(path: &str) -> Option<Written> {
     RECORDER.get()?.take(path)
 }
 
+/// Forgets what was written under the dataset at `uri`, as [`Recorder::forget`].
+pub fn forget(uri: &str) {
+    if let Some(recorder) = RECORDER.get() {
+        recorder.forget(uri);
+    }
+}
+
 /// The recorder as a Lance store wrapper, when recording is on. The same
 /// allocation every time, so that Lance's store registry, which keys its
 /// stores by the wrapper's address, keeps reusing them.
@@ -57,6 +64,17 @@ pub(super) fn wrapper() -> Option<Arc<dyn lance_io::object_store::WrappingObject
 impl Recorder {
     pub fn take(&self, path: &str) -> Option<Written> {
         crate::sync::lock(&self.0).remove(path)
+    }
+    /// Forgets every object under the dataset at `uri` (as `dataset_uri` names
+    /// it): one this process wrote but did not publish, after the publication
+    /// failed, or before another process may have written the same path, when the
+    /// lease is taken again.
+    pub fn forget(&self, uri: &str) {
+        let mut map = crate::sync::lock(&self.0);
+        match dataset_prefix(uri) {
+            Some(prefix) => map.retain(|path, _| !path.starts_with(&prefix)),
+            None => map.clear(),
+        }
     }
     fn insert(&self, path: &str, written: Written) {
         let mut map = crate::sync::lock(&self.0);
@@ -80,6 +98,13 @@ impl Recorder {
             None => map.remove(to),
         };
     }
+}
+
+/// The prefix of the objects of the dataset at `uri` as Lance's store names
+/// them: the URL's path, without scheme or bucket.
+fn dataset_prefix(uri: &str) -> Option<String> {
+    let url = url::Url::parse(uri).ok()?;
+    Some(format!("{}/", Path::from_url_path(url.path()).ok()?))
 }
 
 impl lance_io::object_store::WrappingObjectStore for Recorder {

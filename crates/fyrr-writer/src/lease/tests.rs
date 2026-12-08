@@ -864,3 +864,59 @@ async fn a_head_of_another_namespace_is_not_leased() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Taking the lease forgets what this process recorded under the namespace's
+/// dataset, as another process may have written the same paths since: a stale
+/// digest is never taken for them. What it recorded elsewhere stays.
+#[tokio::test]
+async fn taking_the_lease_forgets_the_recorded_files_of_its_dataset() {
+    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    fyrr_reader::storage::written::enable();
+    let recorded = async |config: &Config| {
+        let schema =
+            std::sync::Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let ids = std::sync::Arc::new(Int32Array::from(vec![1, 2]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![ids]).unwrap();
+        let uri = fyrr_reader::storage::dataset_uri(config);
+        let params = lance::dataset::WriteParams {
+            store_params: Some(fyrr_reader::storage::native_store_params(None)),
+            ..Default::default()
+        };
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        lance::Dataset::write(reader, &uri, Some(params))
+            .await
+            .unwrap();
+        let mut keys = Vec::new();
+        let mut pending = vec![std::path::PathBuf::from(
+            uri.strip_prefix("file-object-store://").unwrap(),
+        )];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    keys.push(path.to_str().unwrap().trim_start_matches('/').to_owned());
+                }
+            }
+        }
+        assert!(!keys.is_empty());
+        keys
+    };
+    let ((leased, leased_root), (other, other_root)) = (
+        local_config("forgets-leased"),
+        local_config("forgets-other"),
+    );
+    put_head(&leased).await;
+    let (leased_keys, other_keys) = (recorded(&leased).await, recorded(&other).await);
+    LeaseGuard::acquire(&leased).await.unwrap();
+    for key in leased_keys {
+        assert_eq!(fyrr_reader::storage::written::take(&key), None, "{key}");
+    }
+    for key in other_keys {
+        assert!(fyrr_reader::storage::written::take(&key).is_some(), "{key}");
+    }
+    std::fs::remove_dir_all(leased_root).unwrap();
+    std::fs::remove_dir_all(other_root).unwrap();
+}

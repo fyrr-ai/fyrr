@@ -168,7 +168,7 @@ pub(super) async fn restore_missing_held(
 
 /// Every data, deletion and index file of `dataset`'s version is in storage.
 pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<()> {
-    if !files_present(config, dataset, |_| true).await? {
+    if !files_present(config, dataset, |_| true, None).await? {
         return Err(WriterError::HeadUnrecoverable);
     }
     Ok(())
@@ -176,10 +176,14 @@ pub(super) async fn version_whole(config: &Config, dataset: &Dataset) -> Result<
 
 /// Whether every data and deletion file of `dataset`'s version is in storage,
 /// and every file of each index `kept` names, by one listing of the dataset.
+/// An index's files are those Lance names, and those `listed`, the manifest of
+/// a publication of the version, lists under the index: Lance does not name
+/// the files of every index.
 async fn files_present(
     config: &Config,
     dataset: &Dataset,
     kept: impl Fn(&str) -> bool,
+    listed: Option<&ContentManifest>,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let dataset_root = root.join("dataset.lance");
@@ -197,12 +201,21 @@ async fn files_present(
             .filter(|index| kept(&index.name))
             .all(|index| {
                 let prefix = format!("_indices/{}/", index.uuid);
-                match &index.files {
+                let mut listed = listed
+                    .iter()
+                    .flat_map(|manifest| &manifest.files)
+                    .filter(|file| file.path.starts_with(&prefix))
+                    .peekable();
+                let named = match &index.files {
                     Some(named) => named
                         .iter()
                         .all(|file| files.contains(&format!("{prefix}{}", file.path))),
-                    None => files.iter().any(|file| file.starts_with(&prefix)),
-                }
+                    None => {
+                        listed.peek().is_some()
+                            || files.iter().any(|file| file.starts_with(&prefix))
+                    }
+                };
+                named && listed.all(|file| files.contains(&file.path))
             }))
 }
 
@@ -331,7 +344,7 @@ pub(super) async fn restore_held(
     let kept = |name: &str| {
         commit::published_index(config, name) && !dropped.iter().any(|index| index == name)
     };
-    if !files_present(config, &dataset, kept).await? {
+    if !files_present(config, &dataset, kept, Some(target)).await? {
         return Err(WriterError::RestoreHorizonExpired);
     }
     // Recover an unpublished native suffix, so the restore follows the head.

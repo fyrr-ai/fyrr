@@ -318,6 +318,24 @@ async fn a_refused_restore_publishes_nothing_on_storage() {
         .unwrap();
     refused(&native, &["writer", "restore", &second.publication_id]).await;
 
+    // A retained publication missing one file of an index it keeps, which has
+    // several: refused whether or not Lance names the index's files.
+    let index = first
+        .indexes
+        .iter()
+        .find_map(|index| {
+            let prefix = format!("_indices/{}/", index.uuid);
+            let mut files = first.files.iter().filter(|f| f.path.starts_with(&prefix));
+            files.next()?;
+            files.next().map(|file| file.path.clone())
+        })
+        .unwrap();
+    let index = object_store::path::Path::from(format!("{namespace}/dataset.lance/{index}"));
+    let bytes = store.get(&index).await.unwrap().bytes().await.unwrap();
+    store.delete(&index).await.unwrap();
+    refused(&native, &["writer", "restore", &first.publication_id]).await;
+    store.put(&index, bytes.into()).await.unwrap();
+
     // A retained publication whose data file is gone, which the head lists too:
     // refused before a native commit, not published without it.
     let data = first

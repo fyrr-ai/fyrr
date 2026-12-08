@@ -36,6 +36,12 @@ pub(crate) fn published_index(config: &Config, name: &str) -> bool {
             .any(|(_, _, _, index)| index == name)
 }
 
+/// Debug builds only: a test that sets `FYRR_TEST_NO_READ_BACK` proves that
+/// its path reads no file back. Such a read fails the publication for good.
+pub(crate) fn no_read_back() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("FYRR_TEST_NO_READ_BACK").is_some()
+}
+
 /// Publish native work through the same immutable manifest and fenced head CAS.
 /// It returns the manifest it wrote, and the pointer the head names it by.
 pub(crate) async fn publish(
@@ -48,18 +54,28 @@ pub(crate) async fn publish(
 ) -> Result<(ContentPointer, ContentManifest)> {
     // Reading the manifest again stopped a writer whose lease ran out, as the
     // next one may have removed it: without that read, the lease stops it first.
-    if options.checked.is_some() {
-        lease.head().await?;
+    let published = async {
+        if options.checked.is_some() {
+            lease.head().await?;
+        }
+        let manifest =
+            write_manifest(config, dataset, &mut head, &lineage, 1, options, None).await?;
+        verify_lineage(dataset, &lineage).await?;
+        let pointer = head
+            .content
+            .clone()
+            .ok_or(WriterError::PublicationUnavailable)?;
+        lease.publish(head).await?;
+        Ok((pointer, manifest))
     }
-    let manifest = write_manifest(config, dataset, &mut head, &lineage, 1, options, None).await?;
-    verify_lineage(dataset, &lineage).await?;
-    let pointer = head
-        .content
-        .clone()
-        .ok_or(WriterError::PublicationUnavailable)?;
-    lease.publish(head).await?;
-    fyrr_reader::metrics::add(&crate::telemetry::PUBLICATIONS, &[], 1);
-    Ok((pointer, manifest))
+    .await;
+    match published {
+        Ok(_) => fyrr_reader::metrics::add(&crate::telemetry::PUBLICATIONS, &[], 1),
+        // What it wrote is not published: its digests are not taken for a file
+        // written at the same path later.
+        Err(_) => fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config)),
+    }
+    published
 }
 
 /// Writes the immutable manifest of `dataset` and points `head` at it, without
@@ -192,7 +208,10 @@ pub(crate) async fn write_manifest(
         &indexes,
         &actual,
         applied,
-        known.or(copied_from),
+        // A file whose bytes differ from what the manifest it came from records.
+        known
+            .map(|known| (known, WriterError::RestoreHorizonExpired))
+            .or(copied_from.map(|source| (source, WriterError::CopyIncomplete))),
     )
     .await?;
     let sizes = fyrr_reader::storage::file_sizes(&files);
@@ -393,10 +412,12 @@ pub(crate) async fn previous_manifest(
 /// come from what wrote it or recorded it: this process, whose writes through
 /// Lance are digested on their way to storage; the worker that prepared one of
 /// `applied`'s fragments (`verify_files` read it again in this commit); or
-/// `known`, the manifest of a copy's source or a restore's target, whose files
-/// this publication takes as they are. Only a file none of them names is read
-/// back, and counted: one an earlier process wrote before it stopped (a
-/// recovered commit, a missing head), or one Lance copied on the server.
+/// `known`, the manifest of a copy's source or a restore's target, whose data,
+/// deletion and index files this publication takes as they are. A file this
+/// process wrote with other bytes than `known` records fails with `known`'s
+/// error. Only a file none of them names is read back, and counted: one an
+/// earlier process wrote before it stopped (a recovered commit, a missing head),
+/// or one Lance copied on the server.
 #[allow(clippy::too_many_arguments)]
 async fn file_inventory(
     store: &dyn ObjectStore,
@@ -406,7 +427,7 @@ async fn file_inventory(
     indexes: &[IndexIdentity],
     segments: &[IndexMetadata],
     applied: &[&PreparedEnvelope],
-    known: Option<&ContentManifest>,
+    known: Option<(&ContentManifest, WriterError)>,
 ) -> Result<Vec<FileRef>> {
     let index_uuids: HashSet<_> = indexes.iter().map(|index| index.uuid.as_str()).collect();
     // Carry immutable files forward. Incremental publications inspect only the
@@ -498,9 +519,18 @@ async fn file_inventory(
         .flat_map(|fragment| &fragment.files)
         .map(|file| (file.path.as_str(), file))
         .collect();
+    let (known, differs) = known.unzip();
+    // Only files taken over as they are: Lance writes the version manifest and
+    // transaction of the new version itself, also at a path the known manifest
+    // lists, as a copy of a copy does.
     let known: HashMap<&str, &FileRef> = known
         .iter()
         .flat_map(|manifest| &manifest.files)
+        .filter(|file| {
+            ["data/", "_deletions/", "_indices/"]
+                .iter()
+                .any(|class| file.path.starts_with(class))
+        })
         .map(|file| (file.path.as_str(), file))
         .collect();
     // The recorder keys an object by the path Lance wrote it at.
@@ -517,20 +547,16 @@ async fn file_inventory(
             .or_else(|| prepared.get(path.as_str()))
             .map(|file| (file.size_bytes, file.digest.clone()));
         match (written, recorded) {
-            // Lance copied another publication's file with other bytes than it
+            // Lance wrote another publication's file with other bytes than it
             // records: a reader would refuse it.
             (Some(written), Some(recorded)) if written != recorded => {
-                return Err(WriterError::CopyIncomplete);
+                return Err(differs.unwrap_or(WriterError::CopyIncomplete));
             }
             (Some(entry), _) | (None, Some(entry)) => drop(inventory.insert(path, entry)),
             (None, None) => unknown.push(path),
         }
     }
-    // Debug builds only: a test that sets it proves that its path reads nothing back.
-    if !unknown.is_empty()
-        && cfg!(debug_assertions)
-        && std::env::var_os("FYRR_TEST_NO_READ_BACK").is_some()
-    {
+    if !unknown.is_empty() && no_read_back() {
         return Err(WriterError::FileInventoryUnavailable);
     }
     let native_root = &dataset_root;

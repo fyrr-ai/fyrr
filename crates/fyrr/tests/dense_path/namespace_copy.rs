@@ -176,6 +176,24 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     );
     visible(&backup);
 
+    // A copy of the copy. Lance writes the version manifest of each copy at the
+    // same path with other bytes: the third's records its own.
+    let third = elsewhere(&config, "c", None);
+    copied(&backup, &third);
+    let (_, copy_of_copy) = super::hosts::publication(&third).await;
+    assert_eq!(whole(&copy_of_copy), whole(&manifest));
+    let version = |manifest: &fyrr_core::publication::ContentManifest| {
+        let mut files = manifest.files.iter();
+        files
+            .find(|file| file.path.starts_with("_versions/"))
+            .cloned()
+            .unwrap()
+    };
+    let (backup_version, third_version) = (version(&manifest), version(&copy_of_copy));
+    assert_eq!(backup_version.path, third_version.path);
+    assert_ne!(backup_version.digest, third_version.digest);
+    super::write_service::digests_hold(&third).await;
+
     // The sequences of the cursors go along, so that the next write of a
     // source is newer than every row the copy holds; their positions do not.
     let state: CursorState = serde_json::from_slice(
@@ -277,7 +295,7 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     refused(&copy(&config, &other), "hashing_key_mismatch");
     assert!(!storage_of(&other).join("namespaces").exists());
 
-    for suffix in ["b", "live", "other"] {
+    for suffix in ["b", "c", "live", "other"] {
         let _ = std::fs::remove_dir_all(format!("{}-{suffix}", storage.display()));
     }
     std::fs::remove_dir_all(storage).unwrap();
