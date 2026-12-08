@@ -670,12 +670,14 @@ async fn incremental_a_lost_answer_to_any_write_loses_nothing_on_storage() {
 }
 
 /// The same before the first content, where the head holds what is refused: reads
-/// are refused, then the content that publishes the rest comes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// are refused, then the content that publishes the rest comes. Each cut has a
+/// fixture of its own.
+#[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_first_publication_cut_at_any_write_loses_nothing_on_storage() {
+fn incremental_a_first_publication_cut_at_any_write_loses_nothing_on_storage() {
+    use crate::dense_path::sweep::{Position, sweep};
     for cut in [members::Cut::After, members::Cut::Answer] {
-        for writes in 0.. {
+        sweep(|writes| async move {
             let setup = setup_sized(Backend::selected(), 8);
             let (worker, commit, root) = fixture_host_at(8, false, "watermark", setup);
             drop_other_sources(&worker).await;
@@ -704,9 +706,10 @@ async fn incremental_a_first_publication_cut_at_any_write_loses_nothing_on_stora
             healthy(&commit);
             if !refusing && !first {
                 assert!(writes > 4, "{cut:?}: {writes} writes of a commit");
-                break;
+                return Position::Last(());
             }
-        }
+            Position::Cut(())
+        });
     }
 }
 

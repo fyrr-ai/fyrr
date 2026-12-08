@@ -123,7 +123,7 @@ pub(super) fn cut(
     );
     let output = command(&crate::dense_path::boundary::proxied(config, &endpoint));
     drop(proxy);
-    fyrr_core::clock::advance(std::time::Duration::from_secs(120)).unwrap();
+    crate::dense_path::sweep::advance(std::time::Duration::from_secs(120));
     (output, seen.load(Ordering::SeqCst) > writes)
 }
 

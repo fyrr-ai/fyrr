@@ -610,14 +610,15 @@ async fn incremental_an_unreadable_envelope_leaves_members_and_listings_of_other
 /// wrote and no head published is found and the published version restored,
 /// as the commit's idle check sees it before any lease. No unpublished version
 /// is left. What each cut leads to is written to `FYRR_TEST_CUT_LOG`, when it
-/// is set, to compare builds.
-#[tokio::test]
+/// is set, to compare builds. Each cut has a fixture of its own.
+#[test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on_storage() {
+fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on_storage() {
+    use crate::dense_path::sweep::{Position, sweep};
     use members::{Cut, cut};
     let log = std::env::var_os("FYRR_TEST_CUT_LOG");
     for kind in [Cut::Before, Cut::After] {
-        for writes in 0.. {
+        let outcomes = sweep(|writes| async move {
             let (worker, commit, root) = fixture();
             publish_initial(&worker, &commit, &root);
             let before = publication(&commit).await;
@@ -633,7 +634,7 @@ async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on
                     "{}",
                     String::from_utf8_lossy(&purge.stdout)
                 );
-                break;
+                return Position::Last(None);
             }
             let cut_head = publication(&commit).await;
             // Another process takes the lease the dead one held, and gives it up.
@@ -663,7 +664,7 @@ async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on
                 latest, served,
                 "{kind:?} at {writes}: a version left unpublished"
             );
-            let outcome = json!({
+            Position::Cut(Some(json!({
                 "cut": format!("{kind:?}"),
                 "writes": writes,
                 "purge_succeeded": purge.status.success(),
@@ -673,14 +674,16 @@ async fn incremental_a_purge_cut_at_any_write_is_recovered_by_the_next_commit_on
                 "recovered": manifest.lineage.recovery_version.is_some(),
                 "served_version": served,
                 "rows": rows(&commit).await.num_rows(),
-            });
-            if let Some(log) = &log {
-                use std::io::Write;
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(log)
-                    .unwrap();
+            })))
+        });
+        if let Some(log) = &log {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .unwrap();
+            for outcome in outcomes.into_iter().flatten() {
                 writeln!(file, "{outcome}").unwrap();
             }
         }
