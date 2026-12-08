@@ -33,22 +33,230 @@ fn fetch(client: &mut mcp::Mcp, root: &str) -> Value {
     client.call("fetch", json!({"source_id":"incremental","root_id":root}))
 }
 
-/// Waits until the hook `fired` on a request of the running `process`.
-fn reached(fired: &AtomicBool, process: &mut hosts::CommitProcess, boundary: &str) {
-    wait_until(
+/// The documents of the source `allowed` are still listed.
+fn allowed_listed(client: &mut mcp::Mcp) {
+    let listing = json!({"order":"updated_at","sources":["allowed"],"limit":10});
+    let healthy = client.call("search", listing);
+    assert_eq!(healthy["isError"], false, "{healthy}");
+    assert!(
+        !healthy["structuredContent"]["hits"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A proxy over storage whose `hook` may hold a request until `resume`, which dropping the
+/// guard sets.
+fn holding(
+    hook: boundary::BoundaryHook,
+    resume: Arc<AtomicBool>,
+) -> (String, boundary::ProxyGuard) {
+    let (endpoint, mut guard) = boundary::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    guard.resume = resume;
+    (endpoint, guard)
+}
+
+/// A proxy over storage that `hook` watches and holds nothing with.
+fn proxy(hook: boundary::BoundaryHook) -> (String, boundary::ProxyGuard) {
+    holding(hook, Arc::new(AtomicBool::new(true)))
+}
+
+/// Runs the writer with `args` and `env` and kills it at the first storage request `at`
+/// picks, which is held there. `at` sees the request, its body, and whether storage has
+/// answered it.
+fn killed_at(
+    config: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    boundary: &str,
+    at: impl Fn(&str, &[u8], bool) -> bool + Send + Sync + 'static,
+) -> Output {
+    let fired = Arc::new(AtomicBool::new(false));
+    let resume = Arc::new(AtomicBool::new(false));
+    let (observed, release) = (fired.clone(), resume.clone());
+    let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
+        let selected = at(request, body, response) && !observed.swap(true, Ordering::SeqCst);
+        while selected && !release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        selected
+    });
+    let (endpoint, guard) = holding(hook, resume.clone());
+    let mut command = host_command(&proxied(config, &endpoint));
+    command.args(args).envs(env.iter().copied());
+    let mut process = hosts::CommitProcess::from_command(command, resume);
+    let exited = wait_until(
         &format!("{boundary} is reached"),
-        Duration::from_secs(90),
+        Duration::from_secs(120),
         Duration::from_millis(5),
-        || {
-            if fired.load(Ordering::SeqCst) {
-                return Ok(());
-            }
-            match process.child().try_wait().unwrap() {
-                Some(exit) => panic!("the process exited before {boundary}: {exit}"),
-                None => Err("running"),
-            }
+        || match fired.load(Ordering::SeqCst) {
+            true => Ok(false),
+            false => process
+                .child()
+                .try_wait()
+                .unwrap()
+                .map(|_| true)
+                .ok_or("running"),
         },
+    );
+    if exited {
+        let ended = process.finish();
+        panic!("the process exited before {boundary}: {}", report(&ended));
+    }
+    process.child().kill().unwrap();
+    let output = process.finish();
+    assert!(!output.status.success());
+    drop(guard);
+    output
+}
+
+/// Lets the lease the head records expire, as it does once its holder is gone.
+async fn expire_lease(config: &Path) {
+    let lease = publication(config).await.0.lease.unwrap();
+    let remaining = (lease.expires_at - fyrr_core::clock::now())
+        .to_std()
+        .unwrap_or_default();
+    fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+}
+
+/// `writer maintain` with the debug builds' `env`, which succeeds.
+fn maintain(config: &Path, env: &[(&str, &str)]) -> Output {
+    let output = run_with(config, &["writer", "maintain"], env);
+    assert!(output.status.success(), "{}", report(&output));
+    output
+}
+
+/// `writer commit --receipt` of the envelope `id` fails with `code`.
+fn receipt_fails(config: &Path, id: &str, code: &str) {
+    let output = host_command(config)
+        .args(["writer", "commit", "--receipt", id])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains(code),
+        "{id}: {stderr}"
+    );
+}
+
+type Store = Arc<dyn object_store::ObjectStore>;
+
+fn object(namespace: &object_store::path::Path, name: &str) -> object_store::path::Path {
+    object_store::path::Path::from(format!("{namespace}/{name}"))
+}
+
+async fn read(store: &Store, path: &object_store::path::Path) -> Vec<u8> {
+    let found = store.get(path).await.unwrap();
+    found.bytes().await.unwrap().to_vec()
+}
+
+async fn gone(store: &Store, path: &object_store::path::Path) -> bool {
+    matches!(
+        store.head(path).await,
+        Err(object_store::Error::NotFound { .. })
     )
+}
+
+/// The publication manifests the head reaches, newest first.
+async fn manifests(config: &Path) -> Vec<ContentManifest> {
+    use futures::TryStreamExt;
+    let loaded = fyrr_core::config::load(config).unwrap();
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let head = publication(config).await.0.content.map(|p| p.manifest);
+    fyrr_reader::storage::manifest_chain(store, namespace, head)
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// The incremental fixture on local storage, with eight documents published.
+fn local_fixture() -> (PathBuf, PathBuf, FixtureRoot) {
+    let setup = setup_sized(Backend::Local, 8);
+    incremental_source::fixture_host_at(8, true, "dense-fixture", setup)
+}
+
+fn append(config: &Path, extra: &str) {
+    let text = std::fs::read_to_string(config).unwrap();
+    std::fs::write(config, text + extra).unwrap();
+}
+
+const PARTITIONS_32: (&str, &str) = ("[namespace]\n", "[namespace]\ndense_partition_rows = 32\n");
+const STEP_10M: &str = "\n[writer.maintenance]\nstep_max_duration = \"10m\"\n";
+
+/// A new namespace of one `local-files` source, with `edits` to its configuration and
+/// `writer` after the threads of `[writer]`. The source reads the returned directory.
+fn local_files(edits: &[(&str, &str)], writer: &str) -> (PathBuf, FixtureRoot, PathBuf) {
+    let (config, root) = setup_on(Backend::Local);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let mut text = text.split("[[sources]]").next().unwrap().to_owned();
+    for (from, to) in edits {
+        text = text.replace_exactly(from, to, 1);
+    }
+    let sources = root.join("sources");
+    std::fs::remove_dir_all(&sources).unwrap();
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[writer]\nthreads = 2\n{writer}\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
+            sources.display()
+        ),
+    )
+    .unwrap();
+    success(&config, &["writer", "namespace", "create"]);
+    (config, root, sources)
+}
+
+/// One file of a `local-files` source, embedded near the cluster of its `row`.
+fn write_doc(sources: &Path, root: &FixtureRoot, row: usize, text: String) {
+    std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
+    root.embedding.insert_both(&text, clustered(row % 64, row));
+}
+
+fn sync_commit(config: &Path) {
+    success(config, &["writer", "sync"]);
+    success(config, &["writer", "commit"]);
+}
+
+/// The three best hits of a search for `query`.
+fn searched(config: &Path, query: &str) -> String {
+    let mut client = mcp::Mcp::open(config);
+    mcp::body(client.call("search", json!({"query": query, "limit": 3}))).to_string()
+}
+
+/// A query of the vector attribute `image` finds the row `n` first.
+fn image_finds(config: &Path, n: usize) {
+    let mut client = mcp::Mcp::open(config);
+    let query = super::write_service::vector(n + 5000, 16);
+    let found = mcp::body(client.call(
+        "search",
+        json!({"vector": query, "vector_attribute": "image", "limit": 3, "output": "metadata"}),
+    ));
+    assert_eq!(found["hits"][0]["root_id"], format!("r{n}"), "{found}");
+}
+
+/// Writes each of `bodies` to `writer`, which answers 200.
+async fn post_all(writer: &super::write_service::Writer, bodies: impl IntoIterator<Item = Value>) {
+    for body in bodies {
+        let (status, answer) = writer
+            .post(super::write_service::WRITE_KEY, "dense-fixture", &body)
+            .await;
+        assert_eq!(status, 200, "{answer}");
+    }
+}
+
+/// The served version holds each of the documents `ids` once.
+async fn each_once(config: &Path, ids: impl IntoIterator<Item = String>, context: &str) {
+    let dataset = served(config).await;
+    for id in ids {
+        let one = dataset.count_rows(Some(format!("root_id = '{id}'"))).await;
+        assert_eq!(one.unwrap(), 1, "{context}: {id}");
+    }
 }
 
 #[tokio::test]
@@ -61,18 +269,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     publish(&commit);
     let (_, before) = publication(&commit).await;
     let loaded = fyrr_core::config::load(&commit).unwrap();
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        before.lance_version,
-        None,
-    )
-    .await
-    .unwrap();
+    let ds = served(&commit).await;
     assert!(
         ds.manifest()
             .fragments
@@ -124,14 +321,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
         }
         false
     });
-    let stop = Arc::new(AtomicBool::new(false));
-    let (endpoint, thread) = boundary::proxy_at_boundary(
-        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        stop.clone(),
-        hook,
-    );
-    let mut guard = thread;
-    guard.resume = Arc::new(AtomicBool::new(true));
+    let (endpoint, guard) = proxy(hook);
     let fault = proxied(&commit, &endpoint);
     let maintained = command(&fault, &["writer", "maintain"]);
     assert!(
@@ -159,18 +349,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
             .iter()
             .any(|e| e.kind == fyrr_core::connector::SyncKind::Permissions)
     );
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        after.lance_version,
-        None,
-    )
-    .await
-    .unwrap();
+    let ds = served(&commit).await;
     assert!(
         ds.manifest()
             .fragments
@@ -200,17 +379,7 @@ async fn maintenance_pending_revoke_purge_and_verify_on_storage() {
     let mut mcp = mcp::Mcp::open(&reader);
     assert!(!readable(&fetch(&mut mcp, "a")));
     assert!(!readable(&fetch(&mut mcp, "b")));
-    let healthy = mcp.call(
-        "search",
-        json!({"order":"updated_at","sources":["allowed"],"limit":10}),
-    );
-    assert_eq!(healthy["isError"], false, "{healthy}");
-    assert!(
-        !healthy["structuredContent"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    allowed_listed(&mut mcp);
     publish(&commit);
     assert_eq!(
         incremental_source::rows(&worker).await.num_rows(),
@@ -454,78 +623,28 @@ async fn maintenance_crash_boundaries_on_storage() {
         );
         publish(&commit);
         let before = publication(&commit).await.1;
-        let fired = Arc::new(AtomicBool::new(false));
-        let resume = Arc::new(AtomicBool::new(false));
-        let observed = fired.clone();
-        let release = resume.clone();
         let minimum = before.sequence;
-        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
+        let args = ["writer", "maintain"];
+        let at = format!("boundary {boundary}/{after}");
+        killed_at(&commit, &args, &[], &at, move |request, body, response| {
             let content_change = boundary != "/head.json"
                 || serde_json::from_slice::<Value>(body).is_ok_and(|v| {
                     v["content"]["sequence"]
                         .as_u64()
                         .is_some_and(|s| s > minimum)
                 });
-            let selected = request.starts_with("PUT ")
+            request.starts_with("PUT ")
                 && request.contains(boundary)
                 && content_change
                 && response == after
-                && !observed.swap(true, Ordering::SeqCst);
-            if selected {
-                while !release.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
-            selected
         });
-        let stop = Arc::new(AtomicBool::new(false));
-        let (endpoint, thread) = boundary::proxy_at_boundary(
-            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-            stop.clone(),
-            hook,
-        );
-        let mut guard = thread;
-        guard.resume = resume.clone();
-        let config = proxied(&commit, &endpoint);
-        let args = ["writer", "maintain"];
-        let mut process = hosts::CommitProcess::spawn_command(&config, &args, resume.clone());
-        let exited = wait_until(
-            &format!("maintain reaches boundary {boundary}/{after} or exits"),
-            Duration::from_secs(90),
-            Duration::from_millis(5),
-            || match fired.load(Ordering::SeqCst) {
-                true => Ok(false),
-                false => process
-                    .child()
-                    .try_wait()
-                    .unwrap()
-                    .map(|_| true)
-                    .ok_or("running"),
-            },
-        );
-        if exited {
-            let output = process.finish();
-            panic!(
-                "maintain {boundary}/{after} exited before boundary: status={}, stdout={}, stderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
-        }
-        process.child().kill().unwrap();
-        assert!(!process.finish().status.success());
-        resume.store(true, Ordering::SeqCst);
-        drop(guard);
-        let (head, failed) = publication(&commit).await;
+        let failed = publication(&commit).await.1;
         assert_eq!(
             failed.sequence > before.sequence,
             boundary == "/head.json" && after
         );
-        let remaining = (head.lease.unwrap().expires_at - fyrr_core::clock::now())
-            .to_std()
-            .unwrap_or_default();
         // The crashed holder is gone; advance its persisted lease deadline.
-        fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+        expire_lease(&commit).await;
         // A different host recovers any orphan, then does the requested work.
         command(&commit, &args);
         assert_eq!(command(&commit, &["writer", "verify"])["verified"], true);
@@ -536,16 +655,7 @@ async fn maintenance_crash_boundaries_on_storage() {
             !readable(&fetch(&mut mcp, "b")),
             "current revoke survives {boundary}/{after}"
         );
-        let fixed = mcp.call(
-            "search",
-            json!({"order":"updated_at","sources":["allowed"],"limit":10}),
-        );
-        assert!(
-            !fixed["structuredContent"]["hits"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        allowed_listed(&mut mcp);
     }
 }
 
@@ -693,73 +803,20 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
     let (worker, commit, _root) = retirement_fixture().await;
     let before_version = publication(&worker).await.1.lance_version;
     let before_rows = held_rows(&worker).await;
-    let stop = Arc::new(AtomicBool::new(false));
-    let fired = Arc::new(AtomicBool::new(false));
-    let resume = Arc::new(AtomicBool::new(false));
-    let (hook_fired, hook_resume) = (fired.clone(), resume.clone());
     // The native delete has committed, but its head CAS has not reached S3.
-    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, response| {
-        let publication = !response
+    let purge = ["writer", "source", "purge", "incremental", "--confirm"];
+    // The crash victim uses the default TTL so it reaches the intended boundary.
+    let at = "the purge's native publication";
+    killed_at(&commit, &purge, &[], at, move |request, body, response| {
+        !response
             && request.starts_with("PUT ")
             && request.contains("/head.json ")
             && serde_json::from_slice::<Value>(body).is_ok_and(|head| {
                 head["content"]["lance_version"]
                     .as_u64()
                     .is_some_and(|v| v > before_version)
-            });
-        let selected = publication && !hook_fired.swap(true, Ordering::SeqCst);
-        if selected {
-            while !hook_resume.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        selected
+            })
     });
-    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
-    let (proxy, mut guard) =
-        super::boundary::proxy_at_boundary(endpoint.clone(), stop.clone(), hook);
-    guard.resume = resume.clone();
-    let faulty = commit.parent().unwrap().join("fault.toml");
-    // The crash victim uses the default TTL so it reaches the intended boundary.
-    std::fs::write(
-        &faulty,
-        std::fs::read_to_string(&commit)
-            .unwrap()
-            .replace_exactly(&endpoint, &proxy, 1),
-    )
-    .unwrap();
-    let mut purge = super::hosts::CommitProcess::spawn_command(
-        &faulty,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-        resume.clone(),
-    );
-    let exited = wait_until(
-        "the purge reaches its native publication or exits",
-        Duration::from_secs(120),
-        Duration::from_millis(5),
-        || match fired.load(Ordering::SeqCst) {
-            true => Ok(false),
-            false => purge
-                .child()
-                .try_wait()
-                .unwrap()
-                .map(|_| true)
-                .ok_or("running"),
-        },
-    );
-    if exited {
-        let ended = purge.finish();
-        panic!(
-            "the purge ended before publishing its native delete: {} {}",
-            String::from_utf8_lossy(&ended.stdout),
-            String::from_utf8_lossy(&ended.stderr)
-        );
-    }
-    purge.child().kill().unwrap();
-    assert!(!purge.finish().status.success());
-    resume.store(true, Ordering::SeqCst);
-    stop.store(true, Ordering::SeqCst);
-    drop(guard);
 
     assert_eq!(
         held_rows(&worker).await,
@@ -771,17 +828,10 @@ async fn maintenance_purge_killed_before_its_head_publication_converges_on_stora
         "the cleanup had not happened"
     );
     assert!(!readable(&fetch(&mut mcp::Mcp::open(&worker), "a")));
-    // Wait for the recorded lease, including any renewal before the crash.
-    let head = publication(&commit).await.0;
-    let remaining = (head.lease.unwrap().expires_at - fyrr_core::clock::now())
-        .to_std()
-        .unwrap_or_default();
-    // The killed purge holder must expire before recovery takes ownership.
-    fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
-    let again = command(
-        &commit,
-        &["writer", "source", "purge", "incremental", "--confirm"],
-    );
+    // The killed purge holder must expire before recovery takes ownership,
+    // including any renewal before the crash.
+    expire_lease(&commit).await;
+    let again = command(&commit, &purge);
     assert_eq!(again["purged"], true);
     assert_eq!(again["rows"], before_rows);
     assert_eq!(held_rows(&worker).await, 0);
@@ -819,16 +869,8 @@ async fn maintenance_reader_switch_keeps_inflight_pin_and_evicts_old_mirror(back
     let mut obsolete_hashes = std::collections::BTreeSet::new();
     for file in &old.files {
         if file.path.starts_with("data/") && !latest.files.iter().any(|f| f.path == file.path) {
-            let bytes = store
-                .get(&object_store::path::Path::from(format!(
-                    "{ns}/dataset.lance/{}",
-                    file.path
-                )))
-                .await
-                .unwrap()
-                .bytes()
-                .await
-                .unwrap();
+            let name = object(&ns, &format!("dataset.lance/{}", file.path));
+            let bytes = read(&store, &name).await;
             obsolete_hashes.insert(digest(&bytes));
         }
     }
@@ -914,40 +956,15 @@ const DENIED: usize = 20;
 /// The publications and index segments of `config`'s namespace now.
 async fn published(config: &Path) -> (u64, usize) {
     use lance::index::DatasetIndexExt;
-    let (_, manifest) = publication(config).await;
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        manifest.lance_version,
-        None,
-    )
-    .await
-    .unwrap();
-    (manifest.sequence, ds.load_indices().await.unwrap().len())
+    let sequence = publication(config).await.1.sequence;
+    let ds = served(config).await;
+    (sequence, ds.load_indices().await.unwrap().len())
 }
 
 /// The rows of the roots `ids` in the version `config` serves, of whatever source: the
 /// root, its source, whether its state says its content was purged, and its revision.
 async fn rows_of(config: &Path, ids: &[String]) -> Vec<(String, String, bool, Option<String>)> {
-    let (head, _) = publication(config).await;
-    let loaded = fyrr_core::config::load(config).unwrap();
-    let ds = fyrr_reader::storage::open_version(
-        &fyrr_reader::storage::dataset_uri(&loaded.config),
-        loaded
-            .config
-            .storage
-            .object_store_options(&fyrr_core::config::ProcessEnvironment)
-            .unwrap(),
-        head.content.unwrap().lance_version,
-        None,
-    )
-    .await
-    .unwrap();
+    let ds = served(config).await;
     let roots: Vec<_> = ids.iter().map(|id| fyrr_reader::storage::sql(id)).collect();
     let batch = ds
         .scan()
@@ -1120,12 +1137,7 @@ async fn maintenance_purges_a_grant_removed_between_its_turns_on_storage() {
         }
         false
     });
-    let (endpoint, mut guard) = boundary::proxy_at_boundary(
-        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        Arc::new(AtomicBool::new(false)),
-        hook,
-    );
-    guard.resume = Arc::new(AtomicBool::new(true));
+    let (endpoint, guard) = proxy(hook);
     let maintained = command(&proxied(&commit, &endpoint), &["writer", "maintain"]);
     drop(guard);
     assert!(slow.load(Ordering::SeqCst), "the first turn compacted");
@@ -1176,16 +1188,6 @@ fn markers(rows: &[Value]) -> usize {
     rows.iter()
         .filter(|row| row["kind"] == "state" && row["state"]["content_purged"] == true)
         .count()
-}
-
-fn proxy(hook: boundary::BoundaryHook) -> (String, boundary::ProxyGuard) {
-    let (endpoint, mut guard) = boundary::proxy_at_boundary(
-        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        Arc::new(AtomicBool::new(false)),
-        hook,
-    );
-    guard.resume = Arc::new(AtomicBool::new(true));
-    (endpoint, guard)
 }
 
 /// The fixture with `a` and `b` readable and a fragment with a deletion, so that a run
@@ -1425,42 +1427,20 @@ async fn maintenance_purge_window_on_storage() {
         .iter()
         .find(|f| f.path.starts_with("_versions/"))
         .unwrap();
+    let retired = |path: &str| object(&ns, &format!("dataset.lance/{path}"));
     for _ in 0..10 {
-        if matches!(
-            store
-                .head(&object_store::path::Path::from(format!(
-                    "{ns}/dataset.lance/{}",
-                    old_manifest.path
-                )))
-                .await,
-            Err(object_store::Error::NotFound { .. })
-        ) {
+        if gone(&store, &retired(&old_manifest.path)).await {
             break;
         }
         command(&config, &["writer", "maintain"]);
     }
     assert!(
-        matches!(
-            store
-                .head(&object_store::path::Path::from(format!(
-                    "{ns}/dataset.lance/{}",
-                    old_manifest.path
-                )))
-                .await,
-            Err(object_store::Error::NotFound { .. })
-        ),
+        gone(&store, &retired(&old_manifest.path)).await,
         "expired native manifest remains"
     );
     for path in &removed {
         assert!(
-            matches!(
-                store
-                    .head(&object_store::path::Path::from(format!(
-                        "{ns}/dataset.lance/{path}"
-                    )))
-                    .await,
-                Err(object_store::Error::NotFound { .. })
-            ),
+            gone(&store, &retired(path)).await,
             "retired payload remains: {path}"
         );
     }
@@ -1469,16 +1449,7 @@ async fn maintenance_purge_window_on_storage() {
     let mut mcp = mcp::Mcp::open(&config);
     assert!(!readable(&fetch(&mut mcp, "a")));
     assert!(!readable(&fetch(&mut mcp, "b")));
-    let healthy = mcp.call(
-        "search",
-        json!({"order":"updated_at","sources":["allowed"],"limit":10}),
-    );
-    assert!(
-        !healthy["structuredContent"]["hits"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
+    allowed_listed(&mut mcp);
     drop(mcp);
     drop(guard);
 }
@@ -1518,7 +1489,6 @@ fn history_round(worker: &Path, root: &Path, round: u64) {
 #[tokio::test]
 #[ignore = "real CLI and storage; scripts/ci"]
 async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
-    use futures::TryStreamExt;
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
     for round in 2..=10 {
@@ -1527,15 +1497,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     }
     let loaded = fyrr_core::config::load(&commit).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let (head, _) = publication(&commit).await;
-    let chain = fyrr_reader::storage::manifest_chain(
-        store.clone(),
-        namespace.clone(),
-        head.content.as_ref().map(|p| p.manifest.clone()),
-    )
-    .try_collect::<Vec<_>>()
-    .await
-    .unwrap();
+    let chain = manifests(&commit).await;
     assert!(chain.len() >= 10, "{} publications", chain.len());
     let oldest = chain
         .iter()
@@ -1548,13 +1510,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     let lost = chain[3].publication_id.clone();
     let path =
         |id: &str| object_store::path::Path::from(format!("{namespace}/publications/{id}.json"));
-    let bytes = store
-        .get(&path(&lost))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    let bytes = read(&store, &path(&lost)).await;
     store.delete(&path(&lost)).await.unwrap();
     let envelopes = control_objects(&commit, "envelopes").await;
     let refused = host_command(&commit)
@@ -1584,13 +1540,8 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     // publication names is there.
     for manifest in &chain {
         for pointer in [&manifest.policy, &manifest.identity] {
-            store
-                .head(&object_store::path::Path::from(format!(
-                    "{namespace}/{}",
-                    pointer.object
-                )))
-                .await
-                .unwrap();
+            let name = object(&namespace, &pointer.object);
+            store.head(&name).await.unwrap();
         }
     }
     assert!(
@@ -1603,14 +1554,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     command(&commit, &["writer", "maintain"]);
     // Every maintenance step publishes, so those manifests are retained.
     let (head, _) = publication(&commit).await;
-    let kept = fyrr_reader::storage::manifest_chain(
-        store.clone(),
-        namespace.clone(),
-        head.content.as_ref().map(|p| p.manifest.clone()),
-    )
-    .try_collect::<Vec<_>>()
-    .await
-    .unwrap();
+    let kept = manifests(&commit).await;
     let publications = control_objects(&commit, "publications").await;
     assert_eq!(kept.len(), publications, "unreachable manifests remain");
     // Past the window only the cut stays, kept for the grace after its
@@ -1640,10 +1584,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
         .chain([&head.policy, &head.identity])
     {
         store
-            .head(&object_store::path::Path::from(format!(
-                "{namespace}/{}",
-                pointer.object
-            )))
+            .head(&object(&namespace, &pointer.object))
             .await
             .unwrap();
     }
@@ -1660,16 +1601,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     // A key that is not the writer's own name for a generation is never
     // taken for one, whatever it holds.
     let backup = object_store::path::Path::from(format!("{namespace}/identity/1-backup.json"));
-    let bytes = store
-        .get(&object_store::path::Path::from(format!(
-            "{namespace}/{}",
-            head.identity.object
-        )))
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    let bytes = read(&store, &object(&namespace, &head.identity.object)).await;
     store.put(&backup, bytes.into()).await.unwrap();
     command(&commit, &["writer", "maintain"]);
     store.head(&backup).await.unwrap();
@@ -1694,15 +1626,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
             "receipt_unpublished",
         ),
     ] {
-        let answer = host_command(&commit)
-            .args(["writer", "commit", "--receipt", id])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&answer.stderr);
-        assert!(
-            !answer.status.success() && stderr.contains(code),
-            "{stderr}"
-        );
+        receipt_fails(&commit, id, code);
     }
     // The envelopes still in the log are still known to have been applied.
     assert_eq!(
@@ -1713,10 +1637,7 @@ async fn maintenance_deletes_history_outside_the_purge_window_on_storage() {
     // The window moved on: the cut moves to the oldest manifest it keeps.
     fyrr_core::clock::advance(Duration::from_secs(2 * 3600)).unwrap();
     command(&commit, &["writer", "maintain"]);
-    assert!(matches!(
-        store.head(&path(&outside[0])).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
+    assert!(gone(&store, &path(&outside[0])).await);
     // A longer window than the history left is no lost manifest: the walks end
     // at the cut.
     let mut text = std::fs::read_to_string(&commit).unwrap();
@@ -1761,53 +1682,21 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
     const PARTITION_ROWS: usize = 32;
     const FINAL_ROWS: usize = 6400;
     const PROBES: usize = 8;
-    let (config, root) = setup_on(Backend::Local);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .replace_exactly("nprobes = 1", &format!("nprobes = {PROBES}"), 1)
-        .replace_exactly(
-            "[namespace]\n",
-            &format!("[namespace]\ndense_partition_rows = {PARTITION_ROWS}\n"),
-            1,
-        );
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[writer]\nthreads = 2\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
-            sources.display()
-        ),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
+    let probes = format!("nprobes = {PROBES}");
+    let partition_rows = format!("[namespace]\ndense_partition_rows = {PARTITION_ROWS}\n");
+    let edits = [
+        ("nprobes = 1", probes.as_str()),
+        ("[namespace]\n", &partition_rows),
+    ];
+    let (config, root, sources) = local_files(&edits, "");
     let mut vectors = Vec::new();
     for (from, to) in [(0, 64), (64, 1000), (1000, 3000), (3000, FINAL_ROWS)] {
         for row in from..to {
-            let text = format!("vec doc {row}");
-            std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
-            let vector = clustered(row % 64, row);
-            root.embedding.insert_both(&text, vector.clone());
-            vectors.push(vector);
+            write_doc(&sources, &root, row, format!("vec doc {row}"));
+            vectors.push(clustered(row % 64, row));
         }
-        success(&config, &["writer", "sync"]);
-        success(&config, &["writer", "commit"]);
+        sync_commit(&config);
     }
-    // The manifest's count of the vector index segments, in publication order.
-    let recorded = || async {
-        publication(&config)
-            .await
-            .1
-            .indexes
-            .into_iter()
-            .filter(|index| index.name == "vector_idx")
-            .map(|index| index.partitions)
-            .collect::<Vec<_>>()
-    };
     let lance_counts = |stats: &Value| {
         let segments = stats["indices"].as_array().unwrap();
         let count = |segment: &Value| Some(segment["num_partitions"].as_u64().unwrap() as u32);
@@ -1826,7 +1715,11 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
     // Appended commits keep the partitions of the first publication.
     let before = stats().await;
     assert_eq!(before["indices"][0]["num_partitions"], 2, "{before}");
-    assert_eq!(recorded().await, lance_counts(&before), "{before}");
+    assert_eq!(
+        vector_partitions(&config).await,
+        lance_counts(&before),
+        "{before}"
+    );
 
     success(&config, &["writer", "maintain"]);
     let after = stats().await;
@@ -1852,8 +1745,16 @@ async fn maintenance_repartitions_the_vector_index_of_a_growing_namespace_on_sto
         .collect();
     assert_eq!(sizes.iter().sum::<usize>(), FINAL_ROWS);
     // The publication records the count of the model maintenance trained.
-    assert_eq!(recorded().await, lance_counts(&after), "{after}");
-    assert_eq!(recorded().await, [Some(sizes.len() as u32)], "{after}");
+    assert_eq!(
+        vector_partitions(&config).await,
+        lance_counts(&after),
+        "{after}"
+    );
+    assert_eq!(
+        vector_partitions(&config).await,
+        [Some(sizes.len() as u32)],
+        "{after}"
+    );
     assert!(
         sizes.len() >= FINAL_ROWS.div_ceil(4 * PARTITION_ROWS),
         "{} partitions: {sizes:?}",
@@ -1938,64 +1839,31 @@ async fn vector_segment_rows(config: &Path, version: Option<u64>) -> Vec<usize> 
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage() {
-    let (config, root) = setup_on(Backend::Local);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .replace_exactly(
-            "[namespace]\n",
-            "[namespace]\ndense_partition_rows = 32\n",
-            1,
-        );
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[writer]\nthreads = 2\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
-            sources.display()
-        ),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
+    let (config, root, sources) = local_files(&[PARTITIONS_32], STEP_10M);
     let write = |rows: std::ops::Range<usize>, version: &str| {
         for row in rows {
-            let text = format!("model doc {row} {version}");
-            std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
-            root.embedding.insert_both(&text, clustered(row % 64, row));
+            write_doc(&sources, &root, row, format!("model doc {row} {version}"));
         }
-        success(&config, &["writer", "sync"]);
-        success(&config, &["writer", "commit"]);
+        sync_commit(&config);
     };
     for first in [0, 100, 200, 300] {
         write(first..first + 100, "a");
     }
     assert_eq!(vector_partitions(&config).await, [Some(4); 4]);
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_VECTOR_STEPS", "1")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    maintain(&config, &[("FYRR_TEST_VECTOR_STEPS", "1")]);
     assert_eq!(
         vector_partitions(&config).await,
         [Some(4), Some(4), Some(4), Some(12)]
     );
     write(300..400, "b");
     assert_eq!(vector_partitions(&config).await, [Some(4); 4]);
-    let output = run(&config, &["writer", "maintain"]);
-    assert!(output.status.success(), "{}", report(&output));
+    let output = maintain(&config, &[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("index_model=trained"), "{stderr}");
     let partitions = vector_partitions(&config).await;
     assert_eq!(partitions, vec![Some(12); partitions.len()]);
-    let mut client = mcp::Mcp::open(&config);
-    let found = mcp::body(client.call("search", json!({"query": "model doc 377 b", "limit": 3})));
-    assert!(found.to_string().contains("model doc 377 b"), "{found}");
-    drop(client);
+    let found = searched(&config, "model doc 377 b");
+    assert!(found.contains("model doc 377 b"), "{found}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2010,45 +1878,16 @@ async fn maintenance_trains_again_a_model_whose_segment_lost_its_rows_on_storage
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_storage() {
-    let (config, root) = setup_on(Backend::Local);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .replace_exactly(
-            "[namespace]\n",
-            "[namespace]\ndense_partition_rows = 32\n",
-            1,
-        );
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[writer]\nthreads = 2\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
-            sources.display()
-        ),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
+    let (config, root, sources) = local_files(&[PARTITIONS_32], STEP_10M);
     for rows in [0..100, 100..1600] {
         for row in rows {
-            let text = format!("outgrown doc {row}");
-            std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
-            root.embedding.insert_both(&text, clustered(row % 64, row));
+            write_doc(&sources, &root, row, format!("outgrown doc {row}"));
         }
-        success(&config, &["writer", "sync"]);
-        success(&config, &["writer", "commit"]);
+        sync_commit(&config);
     }
     assert_eq!(vector_partitions(&config).await, [Some(4); 2]);
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_MODEL_PARTITIONS", "20")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    let capped = [("FYRR_TEST_MODEL_PARTITIONS", "20")];
+    let output = maintain(&config, &capped);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("index_model=trained index=vector_idx partitions=20 "),
@@ -2056,21 +1895,14 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
     );
     let partitions = vector_partitions(&config).await;
     assert_eq!(partitions, vec![Some(20); partitions.len()]);
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_MODEL_PARTITIONS", "20")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    maintain(&config, &capped);
     assert_eq!(fragments(&config).await.len(), 1);
     assert_eq!(vector_partitions(&config).await, [Some(20)]);
     let query = "zzprobe 1234";
     root.embedding
         .insert_both(query, clustered(1234 % 64, 1234));
-    let mut client = mcp::Mcp::open(&config);
-    let hits = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
-    assert!(hits.to_string().contains("outgrown doc 1234\""), "{hits}");
-    drop(client);
+    let hits = searched(&config, query);
+    assert!(hits.contains("outgrown doc 1234\""), "{hits}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2084,58 +1916,26 @@ async fn maintenance_grows_a_model_the_rows_outgrew_to_the_largest_that_fits_on_
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
-    use super::write_service::{WRITE_KEY, Writer, configure, run_when_free, vector};
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
-        "[namespace]\n",
-        "[namespace]\ndense_partition_rows = 32\n",
-        1,
-    );
-    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
-    let writer = Writer::start(&config, &root, address).await;
-    let row = |n: usize| {
-        let mut row =
-            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
-        if n < 64 || n.is_multiple_of(4) {
-            row["image"] = json!(vector(n + 5000, 16));
-        }
-        row
-    };
+    use super::write_service::run_when_free;
+    let (config, root, writer) = sparse_writer(&[]).await;
+    let row = |n: usize| sparse_row(n, n < 64 || n.is_multiple_of(4));
     let settings = json!({"vectors": {"image": {"dimensions": 16}}});
     let writes = (0..4).map(|write| (json!({}), 64 + 400 * write..464 + 400 * write));
-    for (settings, rows) in std::iter::once((settings, 0..64)).chain(writes) {
-        let body = json!({"settings": settings, "upserts": rows.map(row).collect::<Vec<_>>()});
-        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
-        assert_eq!(status, 200, "{answer}");
-    }
-    let image = || async {
-        publication(&config)
-            .await
-            .1
-            .indexes
-            .into_iter()
-            .filter(|index| index.name == "vec_image_idx")
-            .map(|index| index.partitions)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(image().await, [Some(2); 5]);
+    let bodies = std::iter::once((settings, 0..64))
+        .chain(writes)
+        .map(|(settings, rows)| {
+            json!({"settings": settings, "upserts": rows.map(row).collect::<Vec<_>>()})
+        });
+    post_all(&writer, bodies).await;
+    assert_eq!(partitions(&config, "vec_image_idx").await, [Some(2); 5]);
     run_when_free(&config, &["writer", "maintain"]).await;
-    let partitions = image().await;
-    assert_eq!(partitions, vec![Some(14); partitions.len()]);
+    let grown = partitions(&config, "vec_image_idx").await;
+    assert_eq!(grown, vec![Some(14); grown.len()]);
     run_when_free(&config, &["writer", "maintain"]).await;
     drop(writer);
     assert_eq!(fragments(&config).await.len(), 1);
-    assert_eq!(image().await, [Some(14)]);
-    let mut client = mcp::Mcp::open(&config);
-    let found = mcp::body(client.call(
-        "search",
-        json!({"vector": vector(200 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
-    ));
-    assert_eq!(found["hits"][0]["root_id"], "r200", "{found}");
-    drop(client);
+    assert_eq!(partitions(&config, "vec_image_idx").await, [Some(14)]);
+    image_finds(&config, 200);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2149,84 +1949,40 @@ async fn maintenance_grows_the_model_of_a_sparse_vector_attribute_on_storage() {
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_compacts_a_sparse_vector_attribute_whole_on_storage() {
-    use super::write_service::{
-        NO_READ_BACK, WRITE_KEY, Writer, configure, digests_hold, run_when_free_with, vector,
-    };
-    let (config, root) = setup_sized(Backend::Local, 0);
-    let address = free_address();
-    configure(&config, &address, "open = true");
-    // Maintenance runs when the test asks for it.
-    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
-        "[namespace]\n",
-        "[namespace]\ndense_partition_rows = 32\n",
-        1,
-    );
-    std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+    use super::write_service::{NO_READ_BACK, digests_hold, run_when_free_with};
     // Every file is written by the process that publishes it, or by a worker
     // that prepared it: no publication reads one back for its digest.
-    let writer = Writer::start_with(&config, &root, address, &[NO_READ_BACK]).await;
-    let row = |n: usize, image: bool| {
-        let mut row =
-            json!({"id": format!("r{n}"), "text": format!("row {n}"), "vector": vector(n, 1024)});
-        if image {
-            row["image"] = json!(vector(n + 5000, 16));
-        }
-        row
-    };
-    let first = json!({
-        "settings": {"vectors": {"image": {"dimensions": 16}}},
-        "upserts": (0..64).map(|n| row(n, true)).collect::<Vec<_>>(),
-    });
-    let again = json!({"upserts": (5..64).map(|n| row(n, false)).collect::<Vec<_>>()});
-    let writes = (0..3).map(|write| {
-        let rows = 64 + 400 * write..464 + 400 * write;
-        json!({"upserts": rows.map(|n| row(n, false)).collect::<Vec<_>>()})
-    });
-    for body in [first, again].into_iter().chain(writes) {
-        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
-        assert_eq!(status, 200, "{answer}");
-    }
-    let image = || async {
-        publication(&config)
-            .await
-            .1
-            .indexes
-            .into_iter()
-            .filter(|index| index.name == "vec_image_idx")
-            .map(|index| index.partitions)
-            .collect::<Vec<_>>()
-    };
+    let (config, root, writer) = sparse_writer(&[NO_READ_BACK]).await;
+    let upserts = |rows: std::ops::Range<usize>, image: bool| json!({"upserts": rows.map(|n| sparse_row(n, image)).collect::<Vec<_>>()});
+    let mut first = upserts(0..64, true);
+    first["settings"] = json!({"vectors": {"image": {"dimensions": 16}}});
+    let again = upserts(5..64, false);
+    let writes = (0..3).map(|write| upserts(64 + 400 * write..464 + 400 * write, false));
+    post_all(&writer, [first, again].into_iter().chain(writes)).await;
     digests_hold(&config).await;
     for _ in 0..3 {
         run_when_free_with(&config, &["writer", "maintain"], &[NO_READ_BACK]).await;
     }
     drop(writer);
     assert_eq!(fragments(&config).await.len(), 1);
-    assert_eq!(image().await, [Some(2)]);
+    assert_eq!(partitions(&config, "vec_image_idx").await, [Some(2)]);
     digests_hold(&config).await;
-    let mut client = mcp::Mcp::open(&config);
-    let found = mcp::body(client.call(
-        "search",
-        json!({"vector": vector(3 + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
-    ));
-    assert_eq!(found["hits"][0]["root_id"], "r3", "{found}");
-    drop(client);
+    image_finds(&config, 3);
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A writer of 32-row partitions whose maintenance runs when a test asks for it.
-async fn sparse_writer() -> (PathBuf, FixtureRoot, super::write_service::Writer) {
+/// A writer of 32-row partitions, with `env`, whose maintenance runs when a test asks for it.
+async fn sparse_writer(
+    env: &[(&str, &str)],
+) -> (PathBuf, FixtureRoot, super::write_service::Writer) {
     use super::write_service::{Writer, configure};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
-        "[namespace]\n",
-        "[namespace]\ndense_partition_rows = 32\n",
-        1,
-    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace_exactly(PARTITIONS_32.0, PARTITIONS_32.1, 1);
     std::fs::write(&config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
-    let writer = Writer::start(&config, &root, address).await;
+    let writer = Writer::start_with(&config, &root, address, env).await;
     (config, root, writer)
 }
 
@@ -2245,33 +2001,17 @@ fn sparse_row(n: usize, image: bool) -> Value {
 /// answered, the namespace is maintained, and a query of the attribute finds
 /// row `found`.
 async fn sparse_writes(then: Value, found: usize) {
-    use super::write_service::{WRITE_KEY, run_when_free, vector};
-    let (config, root, writer) = sparse_writer().await;
+    use super::write_service::run_when_free;
+    let (config, root, writer) = sparse_writer(&[]).await;
     let first = json!({
         "settings": {"vectors": {"image": {"dimensions": 16}}},
         "upserts": (0..64).map(|n| sparse_row(n, true)).collect::<Vec<_>>(),
     });
-    for body in [first, then] {
-        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
-        assert_eq!(status, 200, "{answer}");
-    }
-    let (status, answer) = writer
-        .post(
-            WRITE_KEY,
-            "dense-fixture",
-            &json!({"upserts": [sparse_row(found, true)]}),
-        )
-        .await;
-    assert_eq!(status, 200, "{answer}");
+    let last = json!({"upserts": [sparse_row(found, true)]});
+    post_all(&writer, [first, then, last]).await;
     run_when_free(&config, &["writer", "maintain"]).await;
     drop(writer);
-    let mut client = mcp::Mcp::open(&config);
-    let hits = mcp::body(client.call(
-        "search",
-        json!({"vector": vector(found + 5000, 16), "vector_attribute": "image", "limit": 3, "output": "metadata"}),
-    ));
-    assert_eq!(hits["hits"][0]["root_id"], format!("r{found}"), "{hits}");
-    drop(client);
+    image_finds(&config, found);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2305,43 +2045,20 @@ async fn a_write_that_replaces_every_row_of_a_sparse_vector_attribute_publishes_
 async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
     const COMMITS: usize = 66;
     const COMMIT_ROWS: usize = 10;
-    let (config, root) = setup_on(Backend::Local);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .to_owned();
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
     // A commit of exactly the rows of a group keeps its fragment out of compaction.
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[writer]\nthreads = 2\n# fyrr-test-group-rows = {COMMIT_ROWS}\n\n[writer.commit]\ncoalescing_timer = \"1s\"\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
-            sources.display()
-        ),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
+    let writer = format!(
+        "# fyrr-test-group-rows = {COMMIT_ROWS}\n\n[writer.commit]\ncoalescing_timer = \"1s\"\n{STEP_10M}"
+    );
+    let (config, root, sources) = local_files(&[], &writer);
     for row in 0..COMMITS * COMMIT_ROWS {
-        let text = format!("crowd doc {row}");
-        std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
-        root.embedding.insert_both(&text, clustered(row % 64, row));
+        write_doc(&sources, &root, row, format!("crowd doc {row}"));
         if (row + 1) % COMMIT_ROWS == 0 {
-            success(&config, &["writer", "sync"]);
-            success(&config, &["writer", "commit"]);
+            sync_commit(&config);
         }
     }
     // A run deletes as many files as a group has rows, and the last one is complete.
     for left in (0..10).rev() {
-        let output = run_with(
-            &config,
-            &["writer", "maintain"],
-            &[("FYRR_TEST_STEP_ROWS", "15")],
-        );
-        assert!(output.status.success(), "{}", report(&output));
+        let output = maintain(&config, &[("FYRR_TEST_STEP_ROWS", "15")]);
         let manifest = publication(&config).await.1;
         if manifest.maintenance_completed_at.is_some() {
             break;
@@ -2393,16 +2110,20 @@ async fn a_crowded_index_that_no_step_can_merge_makes_no_writes_on_storage() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The partitions of each vector segment, in publication order.
-async fn vector_partitions(config: &Path) -> Vec<Option<u32>> {
+/// The partitions of each segment of the index `name`, in publication order.
+async fn partitions(config: &Path, name: &str) -> Vec<Option<u32>> {
     publication(config)
         .await
         .1
         .indexes
         .into_iter()
-        .filter(|index| index.name == "vector_idx")
+        .filter(|index| index.name == name)
         .map(|index| index.partitions)
         .collect()
+}
+
+async fn vector_partitions(config: &Path) -> Vec<Option<u32>> {
+    partitions(config, "vector_idx").await
 }
 
 /// The rows of each `train` and `encode` step that `writer maintain` reported.
@@ -2441,49 +2162,23 @@ fn encoded_rows(stderr: &str, kind: &str) -> Vec<u64> {
 async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     const COMMITS: usize = 24;
     const COMMIT_ROWS: usize = 500;
-    let (config, root) = setup_on(Backend::Local);
-    let text = std::fs::read_to_string(&config)
-        .unwrap()
-        .split("[[sources]]")
-        .next()
-        .unwrap()
-        .to_owned();
-    let sources = root.join("sources");
-    std::fs::remove_dir_all(&sources).unwrap();
-    std::fs::create_dir_all(&sources).unwrap();
     // A commit of exactly the rows of a group keeps its fragment out of compaction.
-    std::fs::write(
-        &config,
-        format!(
-            "{text}\n[writer]\nthreads = 2\n# fyrr-test-group-rows = {COMMIT_ROWS}\n\n[writer.maintenance]\nstep_max_duration = \"10m\"\n\n[[sources]]\nid = \"docs\"\ntype = \"local-files\"\npermissions = \"fixed\"\nreaders = [\"grp:allow\"]\n[sources.scope]\npaths = [\"{}\"]\n",
-            sources.display()
-        ),
-    )
-    .unwrap();
-    success(&config, &["writer", "namespace", "create"]);
+    let writer = format!("# fyrr-test-group-rows = {COMMIT_ROWS}\n{STEP_10M}");
+    let (config, root, sources) = local_files(&[], &writer);
     let write = |rows: std::ops::Range<usize>| {
         for row in rows {
-            let text = format!("seg doc {row}");
-            std::fs::write(sources.join(format!("{row}.txt")), &text).unwrap();
-            root.embedding.insert_both(&text, clustered(row % 64, row));
+            write_doc(&sources, &root, row, format!("seg doc {row}"));
             if (row + 1) % COMMIT_ROWS == 0 {
-                success(&config, &["writer", "sync"]);
-                success(&config, &["writer", "commit"]);
+                sync_commit(&config);
             }
         }
     };
-    let maintain = |env: &[(&str, &str)]| {
-        let output = run_with(&config, &["writer", "maintain"], env);
-        assert!(output.status.success(), "{}", report(&output));
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let steps = |env: &[(&str, &str)]| {
+        let stderr = String::from_utf8_lossy(&maintain(&config, env).stderr).into_owned();
         assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
         stderr
     };
-    let found = |query: &str| {
-        let mut client = mcp::Mcp::open(&config);
-        let found = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
-        found.to_string().contains(query)
-    };
+    let found = |query: &str| searched(&config, query).contains(query);
     write(0..COMMITS * COMMIT_ROWS);
     assert_eq!(
         vector_segment_rows(&config, None).await,
@@ -2491,7 +2186,7 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     );
     let first = publication(&config).await.1.lance_version + 1;
 
-    let stderr = maintain(&[("FYRR_TEST_STEP_ROWS", "4800")]);
+    let stderr = steps(&[("FYRR_TEST_STEP_ROWS", "4800")]);
     assert!(stderr.contains("index_model=trained"), "{stderr}");
     assert!(
         encoded_rows(&stderr, "train")
@@ -2526,7 +2221,7 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
 
     // Rows that ask for 42 partitions; a run of two vector steps of at most 2,400 rows.
     write((COMMITS + 1) * COMMIT_ROWS..47 * COMMIT_ROWS);
-    let stderr = maintain(&[
+    let stderr = steps(&[
         ("FYRR_TEST_STEP_ROWS", "2400"),
         ("FYRR_TEST_VECTOR_STEPS", "2"),
     ]);
@@ -2546,21 +2241,16 @@ async fn maintenance_grows_the_vector_model_in_bounded_steps_on_storage() {
     for row in [77, 9001, 20000] {
         let query = format!("zzprobe {row}");
         root.embedding.insert_both(&query, clustered(row % 64, row));
-        let mut client = mcp::Mcp::open(&config);
-        let hits = mcp::body(client.call("search", json!({"query": query, "limit": 3})));
-        assert!(
-            hits.to_string().contains(&format!("seg doc {row}\"")),
-            "{row}: {hits}"
-        );
+        let hits = searched(&config, &query);
+        assert!(hits.contains(&format!("seg doc {row}\"")), "{row}: {hits}");
     }
     write(47 * COMMIT_ROWS..48 * COMMIT_ROWS);
     assert_eq!(vector_partitions(&config).await.last(), Some(&Some(42)));
     // A replaced document leaves a deletion in a fragment of the old model: compacted away.
     std::fs::remove_file(sources.join("9001.txt")).unwrap();
-    success(&config, &["writer", "sync"]);
-    success(&config, &["writer", "commit"]);
+    sync_commit(&config);
 
-    let stderr = maintain(&[("FYRR_TEST_STEP_ROWS", "2400")]);
+    let stderr = steps(&[("FYRR_TEST_STEP_ROWS", "2400")]);
     assert!(!stderr.contains("index_model=trained"), "{stderr}");
     assert!(
         encoded_rows(&stderr, "encode")
@@ -2614,16 +2304,12 @@ async fn fragments(config: &Path) -> Vec<(usize, bool)> {
 
 /// A namespace written over HTTP with one single-row publication for each row of `bodies`.
 async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>) {
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let address = free_address();
     let text = std::fs::read_to_string(config).unwrap();
     if text.contains("[[sources]]") {
         super::write_service::configure(config, &address, "open = true");
         // Maintenance runs when the test asks for it.
-        let text = std::fs::read_to_string(config).unwrap();
-        std::fs::write(config, text + "[writer.serve]\nmaintenance=false\n").unwrap();
+        append(config, "[writer.serve]\nmaintenance=false\n");
     } else {
         let listen = text
             .lines()
@@ -2636,12 +2322,7 @@ async fn written(config: &Path, root: &Path, bodies: impl Iterator<Item = Value>
         .unwrap();
     }
     let writer = super::write_service::Writer::start(config, root, address).await;
-    for body in bodies {
-        let (status, answer) = writer
-            .post(super::write_service::WRITE_KEY, "dense-fixture", &body)
-            .await;
-        assert_eq!(status, 200, "{answer}");
-    }
+    post_all(&writer, bodies).await;
 }
 
 /// 40 single-row publications, six of three rows and a delete of one row of each of those six.
@@ -2724,8 +2405,7 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
         // The run binds the key of the queries again, as the writer that serves does.
         let key = super::write_service::secret(super::write_service::READ_KEY);
         let env = [("FYRR_TEST_READ_KEY", key.as_str())];
-        let output = run_with(&config, &["writer", "maintain"], &env);
-        assert!(output.status.success(), "{}", report(&output));
+        let output = maintain(&config, &env);
         let done: Value = serde_json::from_slice(&output.stdout).unwrap();
         let published = publication(&config).await.1.sequence - before;
         assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
@@ -2796,9 +2476,7 @@ async fn maintenance_joins_no_more_than_the_budget_of_a_step_on_storage() {
     success(&config, &["writer", "maintain"]);
     assert_eq!(fragments(&config).await, [(1, false); 32]);
     assert_eq!(joinable(&config).await, [32]);
-    let env = [("FYRR_TEST_STEP_ROWS", "20")];
-    let output = run_with(&config, &["writer", "maintain"], &env);
-    assert!(output.status.success(), "{}", report(&output));
+    let output = maintain(&config, &[("FYRR_TEST_STEP_ROWS", "20")]);
     let done: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(done["compaction_steps"], 4, "{done}");
     assert_eq!(
@@ -2832,12 +2510,7 @@ async fn maintenance_copies_no_more_vectors_than_the_budget_of_a_step_on_storage
     };
     written(&config, &root, (0..12).map(single)).await;
     assert_eq!(segments(&config).await[INDEX], 12);
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_STEP_ROWS", "3000")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    maintain(&config, &[("FYRR_TEST_STEP_ROWS", "3000")]);
     let vectors = segment_vectors(&config, INDEX).await;
     assert_eq!(vectors.iter().sum::<u64>(), 12 * 256, "{vectors:?}");
     assert!(vectors.len() < 12, "no step copied: {vectors:?}");
@@ -2875,12 +2548,7 @@ async fn maintenance_copies_short_lists_beside_a_long_one_on_storage() {
     )
     .await;
     assert_eq!(segment_vectors(&config, INDEX).await, [3000, 64, 64]);
-    let output = run_with(
-        &config,
-        &["writer", "maintain"],
-        &[("FYRR_TEST_STEP_ROWS", "1500")],
-    );
-    assert!(output.status.success(), "{}", report(&output));
+    maintain(&config, &[("FYRR_TEST_STEP_ROWS", "1500")]);
     let mut vectors = segment_vectors(&config, INDEX).await;
     vectors.sort_unstable();
     assert_eq!(vectors, [128, 3000]);
@@ -2912,8 +2580,7 @@ async fn maintained(config: &Path, rows: &str) -> String {
         ("FYRR_TEST_STEP_ROWS", rows),
         ("FYRR_TEST_READ_KEY", key.as_str()),
     ];
-    let output = run_with(config, &["writer", "maintain"], &env);
-    assert!(output.status.success(), "{}", report(&output));
+    let output = maintain(config, &env);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
     assert_eq!(command(config, &["writer", "verify"])["verified"], true);
@@ -2951,6 +2618,13 @@ async fn scores(config: &Path, root: &Path, queries: &[Value]) -> Vec<Vec<(Strin
         all.push(hits);
     }
     all
+}
+
+/// [`worded`] without the attribute, as an upsert.
+fn unworded(n: usize) -> Value {
+    let mut row = worded(n);
+    row.as_object_mut().unwrap().remove("word");
+    json!({ "upserts": [row] })
 }
 
 /// A row whose text holds words of one row, of every third and of all, and that is as long as
@@ -3082,17 +2756,12 @@ async fn maintenance_scores_as_one_merge_after_rows_of_a_full_segment_are_gone_o
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on_storage() {
     let (config, root) = setup_sized(Backend::Local, 0);
-    let single = |n: usize| {
-        let mut row = worded(n);
-        row.as_object_mut().unwrap().remove("word");
-        json!({ "upserts": [row] })
-    };
-    written(&config, &root, (0..16).map(single)).await;
+    written(&config, &root, (0..16).map(unworded)).await;
     maintained(&config, "4").await;
     assert_eq!(segments(&config).await["fts_idx"], 4);
     let gone = ["s0", "s1", "s2", "s4", "s5", "s6"];
     written(&config, &root, std::iter::once(json!({ "deletes": gone }))).await;
-    written(&config, &root, (16..18).map(single)).await;
+    written(&config, &root, (16..18).map(unworded)).await;
     let indexes = lance::index::DatasetIndexExt::load_indices(&served(&config).await)
         .await
         .unwrap();
@@ -3108,8 +2777,7 @@ async fn maintenance_rewrites_stale_text_before_a_run_whose_files_pass_a_step_on
         ("FYRR_TEST_TEXT_ROW_BYTES", row.as_str()),
         ("FYRR_TEST_READ_KEY", key.as_str()),
     ];
-    let output = run_with(&config, &["writer", "maintain"], &env);
-    assert!(output.status.success(), "{}", report(&output));
+    let output = maintain(&config, &env);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("index_merge=skipped"), "{stderr}");
     // The other indexes merge all rows in one step, and the vector one copies.
@@ -3144,23 +2812,22 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
         "/head.json",
     ] {
         let full = rows / 3;
-        let single = |n: usize| {
-            let mut row = worded(n);
-            row.as_object_mut().unwrap().remove("word");
-            json!({ "upserts": [row] })
-        };
-        written(&config, &root, (rows..rows + 6).map(single)).await;
+        written(&config, &root, (rows..rows + 6).map(unworded)).await;
         rows += 6;
         let queries = &worded_queries()[1..2];
         let before = scores(&config, &root, queries).await;
         assert_eq!(segments(&config).await["fts_idx"], full + 6);
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let resume = Arc::new(AtomicBool::new(false));
-        let (observed, release) = (fired.clone(), resume.clone());
         let tiers = std::sync::atomic::AtomicUsize::new(0);
         let published = std::sync::atomic::AtomicU64::new(0);
-        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
+        let key = super::write_service::secret(super::write_service::READ_KEY);
+        let env = [
+            ("FYRR_TEST_STEP_ROWS", "3"),
+            ("FYRR_TEST_READ_KEY", key.as_str()),
+        ];
+        let at = format!("boundary {boundary}");
+        let args = ["writer", "maintain"];
+        let output = killed_at(&config, &args, &env, &at, move |request, body, response| {
             if response || !request.starts_with("PUT ") {
                 return false;
             }
@@ -3175,55 +2842,19 @@ async fn maintenance_killed_between_two_tiers_of_text_converges_on_storage() {
             let text = request.contains("_tokens.lance");
             let second =
                 tiers.fetch_add(usize::from(text), Ordering::SeqCst) + usize::from(text) >= 2;
-            let selected = second
-                && advances
-                && request.contains(boundary)
-                && !observed.swap(true, Ordering::SeqCst);
-            while selected && !release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            selected
+            second && advances && request.contains(boundary)
         });
-        let (endpoint, mut guard) = boundary::proxy_at_boundary(
-            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-            Arc::new(AtomicBool::new(false)),
-            hook,
-        );
-        guard.resume = resume.clone();
-        let mut maintain = host_command(&proxied(&config, &endpoint));
-        maintain
-            .args(["writer", "maintain"])
-            .env("FYRR_TEST_STEP_ROWS", "3")
-            .env(
-                "FYRR_TEST_READ_KEY",
-                super::write_service::secret(super::write_service::READ_KEY),
-            );
-        let mut process = hosts::CommitProcess::from_command(maintain, resume.clone());
-        reached(&fired, &mut process, &format!("boundary {boundary}"));
-        process.child().kill().unwrap();
-        let output = process.finish();
-        assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.matches("kind=tier rows=3 ").count(), 1, "{stderr}");
-        resume.store(true, Ordering::SeqCst);
-        drop(guard);
         assert_eq!(segments(&config).await["fts_idx"], full + 4, "{boundary}");
         assert_eq!(scores(&config, &root, queries).await, before, "{boundary}");
-        let lease = publication(&config).await.0.lease.unwrap();
-        let remaining = (lease.expires_at - fyrr_core::clock::now())
-            .to_std()
-            .unwrap_or_default();
-        fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+        expire_lease(&config).await;
         let stderr = maintained(&config, "3").await;
         assert!(!stderr.contains("kind=tier"), "{boundary}: {stderr}");
         assert_eq!(segments(&config).await["fts_idx"], full + 2, "{boundary}");
         assert_eq!(scores(&config, &root, queries).await, before, "{boundary}");
     }
-    let dataset = served(&config).await;
-    for n in 0..rows {
-        let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
-        assert_eq!(one.unwrap(), 1, "s{n}");
-    }
+    each_once(&config, (0..rows).map(|n| format!("s{n}")), "").await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3268,66 +2899,35 @@ async fn maintenance_killed_while_it_joins_neighbors_converges_on_storage() {
         let shape = fragments(&config).await;
         assert!(shape.len() >= 4, "{shape:?}");
 
-        let fired = Arc::new(AtomicBool::new(false));
-        let resume = Arc::new(AtomicBool::new(false));
-        let (observed, release) = (fired.clone(), resume.clone());
         let seen = std::sync::atomic::AtomicUsize::new(0);
-        let hook: boundary::BoundaryHook = Arc::new(move |request, body, response| {
+        let args = ["writer", "maintain"];
+        let at = format!("boundary {boundary} {nth}");
+        killed_at(&config, &args, &[], &at, move |request, body, response| {
             let content = boundary != "/head.json"
                 || serde_json::from_slice::<Value>(body).is_ok_and(|head| {
                     head["content"]["sequence"]
                         .as_u64()
                         .is_some_and(|s| s > before)
                 });
-            let selected = !response
+            !response
                 && request.starts_with("PUT ")
                 && request.contains(boundary)
                 && content
                 && seen.fetch_add(1, Ordering::SeqCst) == nth
-                && !observed.swap(true, Ordering::SeqCst);
-            while selected && !release.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            selected
         });
-        let (endpoint, mut guard) = boundary::proxy_at_boundary(
-            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-            Arc::new(AtomicBool::new(false)),
-            hook,
-        );
-        guard.resume = resume.clone();
-        let faulty = proxied(&config, &endpoint);
-        let args = ["writer", "maintain"];
-        let mut process = hosts::CommitProcess::spawn_command(&faulty, &args, resume.clone());
-        reached(&fired, &mut process, &format!("boundary {boundary} {nth}"));
-        process.child().kill().unwrap();
-        assert!(!process.finish().status.success());
-        resume.store(true, Ordering::SeqCst);
-        drop(guard);
-        let (head, after) = publication(&config).await;
-        assert_eq!(after.sequence, before, "{boundary} {nth}");
-        assert_eq!(fragments(&config).await, shape, "{boundary} {nth}");
-        let remaining = (head.lease.unwrap().expires_at - fyrr_core::clock::now())
-            .to_std()
-            .unwrap_or_default();
-        fyrr_core::clock::advance(remaining + Duration::from_millis(50)).unwrap();
+        assert_eq!(publication(&config).await.1.sequence, before, "{at}");
+        assert_eq!(fragments(&config).await, shape, "{at}");
+        expire_lease(&config).await;
         command(&config, &args);
         let shape = fragments(&config).await;
         if deletions {
             assert!(shape.iter().all(|(_, deleted)| !deleted), "{shape:?}");
         } else {
-            assert_eq!(shape, [(rows, false)], "{boundary} {nth}");
+            assert_eq!(shape, [(rows, false)], "{at}");
         }
-        let dataset = served(&config).await;
-        for n in 0..rows {
-            let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
-            assert_eq!(one.unwrap(), 1, "{boundary} {nth}: s{n}");
-        }
-        for kept in ["t0-1", "t1-1"].iter().filter(|_| deletions) {
-            let one = dataset
-                .count_rows(Some(format!("root_id = '{kept}'")))
-                .await;
-            assert_eq!(one.unwrap(), 1, "{boundary} {nth}: {kept}");
+        each_once(&config, (0..rows).map(|n| format!("s{n}")), &at).await;
+        if deletions {
+            each_once(&config, ["t0-1".into(), "t1-1".into()], &at).await;
         }
         assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
     }
@@ -3349,12 +2949,7 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
     });
     let deletes = (0..6).map(|t| json!({"deletes": [format!("t{t}-1")]}));
     written(&config, &root, three.chain(deletes)).await;
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
-        &config,
-        text + "[writer.maintenance]\nstep_max_duration='10s'\n",
-    )
-    .unwrap();
+    append(&config, "[writer.maintenance]\nstep_max_duration='10s'\n");
     assert_eq!(publication(&config).await.1.maintenance_completed_at, None);
 
     // The second data file is held until the run writes a third, after the step's deadline,
@@ -3380,14 +2975,8 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
             }
         }
     });
-    let (endpoint, mut guard) = boundary::proxy_at_boundary(
-        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-        Arc::new(AtomicBool::new(false)),
-        hook,
-    );
-    guard.resume = resume.clone();
+    let (endpoint, guard) = holding(hook, resume.clone());
     let output = run(&proxied(&config, &endpoint), &["writer", "maintain"]);
-    resume.store(true, Ordering::SeqCst);
     drop(guard);
     assert!(output.status.success(), "{}", report(&output));
     let done: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -3417,17 +3006,12 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
 async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage() {
     use super::write_service::{WRITE_KEY, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
-    let address = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let address = free_address();
     write_service::configure(&config, &address, "open = true");
-    let text = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(
+    append(
         &config,
-        text + "[writer.serve]\nmaintenance=false\n[writer.maintenance]\nstep_max_duration='5s'\n",
-    )
-    .unwrap();
+        "[writer.serve]\nmaintenance=false\n[writer.maintenance]\nstep_max_duration='5s'\n",
+    );
     let batch = |rows: std::ops::Range<usize>| {
         let row = |n| json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)});
         json!({"upserts": rows.map(row).collect::<Vec<_>>()})
@@ -3478,14 +3062,8 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
             }
             held
         });
-        let (endpoint, mut guard) = boundary::proxy_at_boundary(
-            std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
-            Arc::new(AtomicBool::new(false)),
-            hook,
-        );
-        guard.resume = resume.clone();
+        let (endpoint, guard) = holding(hook, resume.clone());
         let output = run(&proxied(&config, &endpoint), &["writer", "maintain"]);
-        resume.store(true, Ordering::SeqCst);
         drop(guard);
         assert!(output.status.success(), "{}", report(&output));
         assert!(files.load(Ordering::SeqCst) >= tries);
@@ -3496,11 +3074,7 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
         assert_eq!(names.len(), manifest.indexes.len(), "one segment of each");
         assert!(manifest.maintenance_completed_at > completed);
         completed = manifest.maintenance_completed_at;
-        let dataset = served(&config).await;
-        for n in 0..14 {
-            let one = dataset.count_rows(Some(format!("root_id = 's{n}'"))).await;
-            assert_eq!(one.unwrap(), 1, "s{n}");
-        }
+        each_once(&config, (0..14).map(|n| format!("s{n}")), "").await;
         assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
         if tries == 2 {
             // The cleanup of the first run has files to remove.
@@ -3516,12 +3090,7 @@ async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage()
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
-    let (worker, commit, root) = incremental_source::fixture_host_at(
-        8,
-        true,
-        "dense-fixture",
-        setup_sized(Backend::Local, 8),
-    );
+    let (worker, commit, root) = local_fixture();
     publish_initial(&worker, &commit, &root);
     let (path, _) = envelopes(&worker)
         .await
@@ -3557,12 +3126,7 @@ async fn maintenance_ignores_an_alias_of_an_applied_member_snapshot() {
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times() {
-    let (worker, commit, root) = incremental_source::fixture_host_at(
-        8,
-        true,
-        "dense-fixture",
-        setup_sized(Backend::Local, 8),
-    );
+    let (worker, commit, root) = local_fixture();
     input(
         &root,
         json!({"epoch":1, "content":[[doc("a","r1","fixture document 1")]]}),
@@ -3604,12 +3168,7 @@ async fn maintenance_reads_a_pending_content_envelope_a_bounded_number_of_times(
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expired() {
-    let (worker, commit, root) = incremental_source::fixture_host_at(
-        8,
-        true,
-        "dense-fixture",
-        setup_sized(Backend::Local, 8),
-    );
+    let (worker, commit, root) = local_fixture();
     input(
         &root,
         json!({"epoch":1,"content":[[replacement("a","r2","absent","fixture document 2")]]}),
@@ -3622,17 +3181,8 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
         .first()
         .expect("the writer rejected the conflict");
     assert!(!manifest.envelope_ids.contains(id));
-    let fails_with = |error: &str| {
-        let output = host_command(&commit)
-            .args(["writer", "commit", "--receipt", id])
-            .output()
-            .unwrap();
-        !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(error)
-    };
-    assert!(
-        fails_with("receipt_unpublished"),
-        "while the manifest is retained"
-    );
+    // While the manifest is retained.
+    receipt_fails(&commit, id, "receipt_unpublished");
     let config = fyrr_core::config::load(&commit).unwrap().config;
     let (store, ns) = fyrr_reader::storage::namespace_store(&config).unwrap();
     let path = ns
@@ -3648,11 +3198,8 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
     fyrr_core::clock::advance(Duration::from_secs(25 * 3600)).unwrap();
     command(&commit, &["writer", "maintain"]);
     command(&commit, &["writer", "maintain"]);
-    assert!(matches!(
-        store.head(&path).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
-    assert!(fails_with("receipt_expired"), "after retention");
+    assert!(gone(&store, &path).await);
+    receipt_fails(&commit, id, "receipt_expired");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3661,12 +3208,7 @@ async fn maintenance_a_receipt_of_a_revision_conflict_is_unpublished_then_expire
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_window() {
-    let (worker, commit, root) = incremental_source::fixture_host_at(
-        8,
-        true,
-        "dense-fixture",
-        setup_sized(Backend::Local, 8),
-    );
+    let (worker, commit, root) = local_fixture();
     let (_, prior) = publication(&commit).await;
     input(
         &root,
@@ -3714,12 +3256,7 @@ async fn maintenance_status_warns_of_a_missing_retained_manifest_near_the_purge_
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn maintenance_status_and_a_receipt_read_no_more_publications_than_main() {
-    let (worker, commit, root) = incremental_source::fixture_host_at(
-        8,
-        true,
-        "dense-fixture",
-        setup_sized(Backend::Local, 8),
-    );
+    let (worker, commit, root) = local_fixture();
     input(
         &root,
         json!({"epoch":1,"content":[[doc("a","r1","fixture document 1")]]}),
