@@ -36,6 +36,23 @@ pub const fn park_wanted(_name: &str) -> bool {
     false
 }
 
+/// Whether a test asks the background loop `name` to park, without saying that it has: what
+/// waits for every task of that loop to reach a boundary asks this first.
+#[cfg(feature = "test-clock")]
+pub fn park_asked(name: &str) -> bool {
+    test_clock::park_asked(name)
+}
+
+/// Whether a test asks the background loop `name` to park.
+#[cfg(not(feature = "test-clock"))]
+#[inline(always)]
+pub const fn park_asked(_name: &str) -> bool {
+    false
+}
+
+/// Whether this build parks loops for tests at all.
+pub const PARKS: bool = cfg!(feature = "test-clock");
+
 #[cfg(any(test, feature = "test-clock"))]
 mod test_clock {
     use std::io;
@@ -127,6 +144,12 @@ mod test_clock {
             }
         }
         Ok(())
+    }
+
+    /// Whether [`park`] asks the loop `name` to park.
+    #[cfg(feature = "test-clock")]
+    pub(super) fn park_asked(name: &str) -> bool {
+        park_file("park", name).is_some_and(|path| path.exists())
     }
 
     /// The loop's side of [`park`]: while asked, it says it is parked.

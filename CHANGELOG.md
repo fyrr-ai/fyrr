@@ -36,6 +36,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   version, or a file of an index it keeps. It was published without the file.
   So does a publication that keeps an index Lance recorded no file list for,
   whose files cannot be checked ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+- `writer serve` runs one task per namespace. A directory pull or a maintenance turn of one
+  namespace no longer delays the publication of a write to another; maintenance does not
+  hold a write that arrives during a turn of another namespace. Publications of the write
+  API still run one at a time, oldest accepted write first, and a stop settles every
+  namespace before the service exits
+  ([#892](https://github.com/fyrr-ai/fyrr/issues/892)).
 - **Breaking:** an embedding provider that refuses a call (`400`, `401`, `403`, `404` or
   `422`) is reported with the new code `embedding_provider_refused`, which is not
   retryable. An `exact` search whose text it refuses answers `424` without `Retry-After`

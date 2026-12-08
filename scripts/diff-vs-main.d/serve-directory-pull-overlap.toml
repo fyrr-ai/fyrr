@@ -1,0 +1,75 @@
+# From the review of #865 (Astra): a publication of another namespace is under
+# way, held 18 s, when the pull ends. On main the loop stood during the pull and
+# served the configured namespace's waiting write first. With one task per
+# namespace (#892) the configured task takes no publication permit: its write is
+# published as the pull ends, while the other namespace's publication is still
+# blocked, as on main.
+
+[fixture]
+sources = false
+keycloak = { users = 1, groups = 1, delay_ms = 4000 }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+# The directory timer fires as the service starts: the pull takes the lease.
+[[step]]
+name = "start the writer"
+background = "writer"
+events = [{ method = "PUT", path = "^namespaces/diff-other/publications/", do = "run", steps = [{ name = "inspect configured namespace while the other publication is still blocked", sleep = 18, snapshot_parts = ["history","identity"] }] }]
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to the configured namespace during the pull"
+sleep = 1
+http = { async = "held", method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "held", text = "held", vector = { "$vector" = 0 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to another namespace during the pull"
+sleep = 3
+http = { async = "other", method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "the other namespace's answer"
+collect = "other"
+snapshot = false
+
+[[step]]
+name = "the configured namespace's answer"
+collect = "held"
+
+# Every storage request of the service's life, the pull's included: no read of
+# the head while the write waits, none of a dataset reopened after a busy tick.
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = true

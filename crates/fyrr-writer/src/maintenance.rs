@@ -392,6 +392,14 @@ impl Run {
         }
     }
 
+    /// It waited `waited` for the turns of other runs, which do not count: a wait since it was
+    /// passed over moves on by as much, and none begins.
+    pub(crate) fn other_turns(&mut self, waited: std::time::Duration) {
+        if let Some(since) = &mut self.waits {
+            *since += waited;
+        }
+    }
+
     /// Whether the run of a namespace that nobody writes to has been passed over for a turn
     /// ([`commit::TURN`]), the turns of other runs not counted: it then gives its place up to the
     /// next namespace, and is looked at again the next time.
@@ -423,7 +431,7 @@ struct Boundaries<'a> {
     first: std::time::Duration,
     one_step: bool,
     steps: usize,
-    waits: &'a mut dyn FnMut() -> bool,
+    waits: &'a mut (dyn FnMut() -> bool + Send),
 }
 impl Boundaries<'_> {
     /// Whether the turn ends here, after one more step.
@@ -484,7 +492,7 @@ pub(crate) async fn turn(
     config: &Config,
     run: &mut Run,
     one_step: bool,
-    waits: &mut dyn FnMut() -> bool,
+    waits: &mut (dyn FnMut() -> bool + Send),
 ) -> Result<Outcome> {
     let outcome = crate::lease::LeaseGuard::with(config, |lease| {
         let run = &mut *run;

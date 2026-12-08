@@ -556,11 +556,11 @@ async fn maintenance_leaves_an_idle_namespace_of_connector_sources_on_storage() 
     assert!(before == after, "its head was written");
 }
 
-/// A write to another namespace waits behind the step of the idle one that it found, not behind
-/// its run, and another idle one does not begin before it.
+/// A write to another namespace waits for none of the step of the idle one that it found (#892:
+/// one task per namespace), and another idle one does not begin before that step is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
-async fn maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_storage() {
+async fn maintenance_of_idle_namespaces_does_not_hold_a_write_on_storage() {
     let deployment = Deployment::new();
     let writer = deployment.serve().await;
     for name in ["shop-b", "shop-c"] {
@@ -614,30 +614,27 @@ async fn maintenance_of_idle_namespaces_lets_a_write_pass_after_one_step_on_stor
     reached(&held).await;
     let before = served.lock().unwrap().len();
     let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
-    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "shop-d", &body), async {
-        let data = storage_of(&deployment.config, "shop-d").join("dataset.lance/data");
-        wait_until_async(
-            "the rows are written",
-            LIMIT,
-            Duration::from_millis(20),
-            async || {
-                let written = std::fs::read_dir(&data).map_or(0, Iterator::count);
-                (written > 0).then_some(()).ok_or("no data file")
-            },
-        )
-        .await;
-        // Answered after the request before it is handed to the committer.
-        assert_eq!(writer.post(WRITE_KEY, "shop-d", &json!({})).await.0, 400);
-        go.store(true, Ordering::SeqCst);
-    });
+    // Published while the step is held.
+    let answer = tokio::time::timeout(LIMIT, writer.post(WRITE_KEY, "shop-d", &body)).await;
+    let answer = answer.expect("the write waits for the step");
     assert_eq!(answer.0, 200, "{}", answer.1);
+    go.store(true, Ordering::SeqCst);
+    deployment.free("shop-b").await;
     let names: Vec<String> = served.lock().unwrap()[before..]
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let write = names.iter().position(|name| name == "shop-d");
-    assert_eq!(write, Some(1), "{names:?}");
-    assert_eq!(names[0], "shop-b");
+    assert_eq!(
+        names.first().map(String::as_str),
+        Some("shop-d"),
+        "{names:?}"
+    );
+    let step = names.iter().position(|name| name == "shop-b");
+    let other = names.iter().position(|name| name == "shop-c");
+    assert!(
+        step.is_some() && other.is_none_or(|other| Some(other) > step),
+        "{names:?}"
+    );
     for name in ["shop-b", "shop-c"] {
         let before = publication(&deployment.of(name)).await.1;
         if before
@@ -961,5 +958,54 @@ async fn maintenance_of_an_idle_namespace_passed_over_keeps_its_place_behind_lon
     reached(&done).await;
     deployment.completed("shop-b", before_b).await;
     deployment.completed("shop-c", before_c).await;
+    drop(writer);
+}
+
+/// A stop during a turn of maintenance, here of an idle namespace, ends the turn at its next step
+/// boundary: the service exits, and the namespace's lease is free at once, before its expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_a_stop_during_a_turn_frees_the_lease_on_storage() {
+    let deployment = Deployment::new();
+    let writer = deployment.serve().await;
+    deployment.forget(&writer, "shop-b").await;
+    drop(writer);
+    advance(HOUR);
+    let [held, go]: [Arc<AtomicBool>; 2] = Default::default();
+    let hook = {
+        let (held, go) = (held.clone(), go.clone());
+        move |request: &str, _: &[u8], after: bool| {
+            let step = request.starts_with("PUT ")
+                && request.contains("/shop-b/")
+                && request.contains("/data/");
+            if !after && step && !held.swap(true, Ordering::SeqCst) {
+                until(&go);
+            }
+        }
+    };
+    let (_guard, mut writer) = deployment.serve_behind(hook).await;
+    reached(&held).await;
+    let pid = writer.child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    go.store(true, Ordering::SeqCst);
+    let stopping = Instant::now();
+    while writer.child.try_wait().unwrap().is_none() {
+        assert!(stopping.elapsed() < LIMIT, "{}", deployment.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let loaded = fyrr_core::config::load(&deployment.of("shop-b")).unwrap();
+    let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config).await;
+    lease
+        .expect("the turn gave the lease back")
+        .release()
+        .await
+        .unwrap();
     drop(writer);
 }

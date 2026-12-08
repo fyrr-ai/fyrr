@@ -7,6 +7,9 @@
 //! is validated at the boundary and written as envelopes that the
 //! namespace's single committer publishes.
 
+// A turn of maintenance runs in a task of `writer serve`: proving its future `Send` goes deep
+// into Lance's decoder types.
+#![recursion_limit = "256"]
 #![cfg_attr(
     not(test),
     warn(

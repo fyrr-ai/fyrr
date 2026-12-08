@@ -1,9 +1,11 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
-use crate::maintenance::{Due, Outcome, Run};
+mod namespace;
+mod router;
+pub(crate) mod scheduler;
+
 use crate::worker::{Job, Running};
 use crate::{Result, WriterError};
-use fyrr_core::config::{Config, DirectoryProvider, LoadedConfig};
-use std::collections::VecDeque;
+use fyrr_core::config::LoadedConfig;
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -46,7 +48,7 @@ pub(crate) async fn run(
     // The administration listener stops where `stop` is set.
     let stop_admin = tokio_util::sync::CancellationToken::new();
     let (requested, requested_admin) = (stop.clone(), stop_admin.clone());
-    let mut shutdown = tokio::spawn(async move {
+    let shutdown = tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {},
             _ = term.recv() => {},
@@ -87,9 +89,9 @@ pub(crate) async fn run(
         ),
         None => None,
     };
-    let (writes, mut queue) = crate::commit::Queue::new();
+    let (writes, intake) = tokio::sync::mpsc::unbounded_channel();
     let admin = crate::admin::start(&loaded.config, stop_admin.clone(), writes).await?;
-    let (found, mut idle) = tokio::sync::mpsc::channel(1);
+    let (found, idle) = tokio::sync::mpsc::channel(1);
     let serve = &loaded.config.writer.serve;
     let api = loaded.config.namespace.settings.write_api.is_some() && admin.is_some();
     let sweep = (api && serve.committer && serve.maintenance)
@@ -223,105 +225,47 @@ pub(crate) async fn run(
     timer.tick().await; // First publication waits for the configured coalescing period.
     // The committer's timer runs from here.
     eprintln!("writer_service event=started");
-    let mut directory_timer =
+    let mut directory =
         tokio::time::interval(loaded.config.identity.directory.sync_interval.as_duration());
-    directory_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut runs = Runs::new();
-    // The pinned dataset of each namespace's served version, between ticks.
-    let pins = crate::commit::Pins::default();
-    'serving: loop {
-        // Between two rounds no turn or commit of this loop holds a lease (admin
-        // paths and sync workers take theirs outside it): a test moves the clock
-        // only here (`fyrr_core::clock::park`, test builds only).
-        while fyrr_core::clock::park_wanted("maintenance") {
-            tokio::time::sleep(crate::worker::POLL).await;
+    directory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (ticks, ticked) = tokio::sync::watch::channel(0);
+    let (reports, reported) = tokio::sync::mpsc::unbounded_channel();
+    let park = Arc::new(tokio::sync::RwLock::new(()));
+    let shared = Arc::new(namespace::Shared {
+        config: loaded.config.clone(),
+        scheduler: scheduler::Scheduler::new(&loaded.config.namespace.name),
+        stop: stop.clone(),
+        stop_admin: stop_admin.clone(),
+        park: park.clone(),
+        ticks: ticked,
+        reports,
+        timeout,
+    });
+    // Between two rounds no turn or commit of a task holds a lease (admin paths and sync workers
+    // take theirs outside them): a test moves the clock only while every task is between two
+    // (`fyrr_core::clock::park`, test builds only).
+    let parks = fyrr_core::clock::PARKS.then(|| tokio::spawn(park_between_rounds(park)));
+    let mut timers = Some(namespace::Timers {
+        timer,
+        directory,
+        ticks,
+    });
+    let spawn = {
+        let shared = shared.clone();
+        move |owner: namespace::Owner| {
+            let timers = (owner.namespace == shared.config.namespace.name)
+                .then(|| timers.take())
+                .flatten();
+            namespace::serve(shared.clone(), owner, timers)
         }
-        tokio::select! {
-            _ = &mut shutdown => break,
-            _ = directory_timer.tick(), if matches!(loaded.config.identity.directory.provider, DirectoryProvider::Keycloak|DirectoryProvider::Snapshot) => {
-                // A stop ends the pull's read and releases the lease; an error
-                // of its publication is logged as without a stop.
-                if let Err(error) = crate::directory_pull::pull_until(&loaded.config, timeout, Some(&stop_admin)).await {
-                    eprintln!("writer_service event=directory_pull_failed code={}", error.as_str());
-                }
-            },
-            // One at a time, so that the timer and the writes pass between two of them. One that
-            // got no turn for a while gives its place up.
-            Some(found) = idle.recv(), if !runs.iter().any(|(_, run)| run.is_idle() && !run.waited_out()) => {
-                runs.retain(|(_, run)| !run.waited_out());
-                // A write that waits judges its namespace as it is published.
-                if !queue.holds(&found.namespace) && !runs.iter().any(|(name, _)| *name == found.namespace) {
-                    runs.push_back((found.namespace, Run::idle(&found.due, found.completed)));
-                }
-            },
-            // The timer commits the configured namespace; the writes of the API wait
-            // for no timer.
-            round = next_round(&mut timer, &mut queue, !runs.is_empty()), if loaded.config.writer.serve.committer => {
-                let namespaces = match round {
-                    Round::Timer => vec![loaded.config.clone()],
-                    Round::Writes => queue.namespaces().iter().map(|name| crate::write_api::named(&loaded.config, name)).collect(),
-                    Round::Pause => Vec::new(),
-                };
-                let mut ended = Vec::new();
-                for config in namespaces {
-                    let name = &config.namespace.name;
-                    let began = std::time::Instant::now();
-                    let tick = if let Round::Timer = round {
-                        crate::commit::commit_until_stopped(&config, false, Some(&stop), Some(&pins)).await.map(|(_, tick)| tick)
-                    } else {
-                        let one_group = runs.iter().any(|(of, run)| of == name && run.next_step());
-                        crate::commit::direct(&config, &mut queue, one_group, &stop).await
-                    };
-                    let failed = tick.is_err();
-                    let outcome = match tick {
-                        Ok(tick) => {
-                            let outcome = if tick.published { "published" } else { "idle" };
-                            eprintln!("writer_service event={outcome}");
-                            // The tick judged this from the manifest it read anyway. Of writes that
-                            // gave up it read none.
-                            if loaded.config.writer.serve.maintenance && (tick.published || matches!(round, Round::Timer)) {
-                                note(&mut runs, name, &tick.maintenance);
-                            }
-                            if tick.published {
-                                fyrr_reader::metrics::observe(&crate::telemetry::COMMIT_DURATION, &[], began.elapsed());
-                            }
-                            outcome
-                        }
-                        Err(WriterError::CommitterBusy) => {
-                            eprintln!("writer_service event=committer_busy");
-                            "busy"
-                        }
-                        Err(error) => {
-                            eprintln!("writer_service event=commit_failed code={}", error.as_str());
-                            "failed"
-                        }
-                    };
-                    fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
-                    if stop.load(Ordering::Acquire) {
-                        break 'serving;
-                    }
-                    if failed && matches!(round, Round::Writes) {
-                        queue.end(name, true);
-                    } else {
-                        ended.push(name.clone());
-                    }
-                }
-                let written = matches!(round, Round::Writes);
-                maintain(&loaded.config, &mut runs, &mut queue, written, &stop).await;
-                if stop.load(Ordering::Acquire) {
-                    break 'serving;
-                }
-                if written {
-                    for name in ended {
-                        queue.end(&name, false);
-                    }
-                }
-            }
-        }
-    }
-    queue.close().await;
+    };
+    let panic = router::run(shared, intake, idle, reported, spawn).await;
     stop.store(true, Ordering::Release);
     stop_admin.cancel();
+    if let Some(parks) = parks {
+        parks.abort();
+        let _ = parks.await;
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
     }
@@ -346,122 +290,24 @@ pub(crate) async fn run(
     {
         std::panic::resume_unwind(failure.into_panic());
     }
+    // A task that panicked ends the service as the panic of its one loop did before.
+    if let Some(panic) = panic {
+        std::panic::resume_unwind(panic);
+    }
     Ok(serde_json::json!({"stopped":true}))
 }
 
-enum Round {
-    /// The coalescing timer fired.
-    Timer,
-    /// There is a write of the API to publish.
-    Writes,
-    /// Nothing came for the gap in which another process takes a lease: maintenance goes on.
-    Pause,
-}
-
-async fn next_round(
-    timer: &mut tokio::time::Interval,
-    queue: &mut crate::commit::Queue,
-    maintains: bool,
-) -> Round {
-    tokio::select! {
-        _ = timer.tick() => Round::Timer,
-        () = queue.ready() => Round::Writes,
-        () = tokio::time::sleep(crate::commit::GAP), if maintains => Round::Pause,
-    }
-}
-
-/// The runs of maintenance that are not over, by namespace, the one whose turn is next first.
-type Runs = VecDeque<(String, Run)>;
-
-/// Begins the run of `namespace` that is `due`, unless it has one.
-fn note(runs: &mut Runs, namespace: &str, due: &Due) {
-    if let Some((_, run)) = runs.iter_mut().find(|(name, _)| name == namespace) {
-        run.note(due);
-    } else if due.any() {
-        let mut run = Run::default();
-        run.note(due);
-        runs.push_back((namespace.to_owned(), run));
-    }
-}
-
-/// A turn of each run, until a write waits: none goes before a write that waited behind one.
-/// After a round of writes (`written`) only
-/// what keeps a namespace bounded is done, one step of it, and what is overdue.
-async fn maintain(
-    config: &Config,
-    runs: &mut Runs,
-    queue: &mut crate::commit::Queue,
-    written: bool,
-    stop: &AtomicBool,
-) {
-    let (turned, took) = take_turns(config, runs, queue, written, stop).await;
-    for (name, run) in runs.iter_mut() {
-        if !turned.contains(name) {
-            run.passed_over(took);
-        }
-    }
-}
-
-/// [`maintain`]: the namespaces that had a turn, and how long their turns took.
-#[allow(clippy::print_stderr)]
-async fn take_turns(
-    config: &Config,
-    runs: &mut Runs,
-    queue: &mut crate::commit::Queue,
-    written: bool,
-    stop: &AtomicBool,
-) -> (Vec<String>, Duration) {
-    let (mut turned, mut took) = (Vec::new(), Duration::ZERO);
-    let waits = |queue: &mut crate::commit::Queue| {
-        stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
-    };
-    if !written && waits(queue) {
-        return (turned, took);
-    }
-    for _ in 0..runs.len() {
-        if queue.passed() {
-            break;
-        }
-        let Some((name, mut run)) = runs.pop_front() else {
-            break;
-        };
-        let one_step = written && !run.overdue();
-        // Another process has the lease, which a write of this one is to get next.
-        if one_step && !run.next_step() || queue.asks(&name) {
-            runs.push_back((name, run));
-            continue;
-        }
-        let namespace = crate::write_api::named(config, &name);
-        let began = std::time::Instant::now();
-        let turn =
-            crate::maintenance::turn(&namespace, &mut run, one_step, &mut || waits(queue)).await;
-        took += began.elapsed();
-        turned.push(name.clone());
-        queue.pass();
-        match turn {
-            Ok(Outcome::Completed) => eprintln!("writer_service event=maintained"),
-            Ok(Outcome::Ended) => {}
-            Ok(Outcome::GoesOn) => runs.push_back((name, run)),
-            Err(WriterError::CommitterBusy) => {
-                eprintln!("writer_service event=committer_busy");
-                // What another process works on is not idle.
-                if !run.is_idle() {
-                    runs.push_back((name, run));
-                }
+/// Holds every task between two rounds while a test parks the service.
+async fn park_between_rounds(park: Arc<tokio::sync::RwLock<()>>) {
+    loop {
+        tokio::time::sleep(crate::worker::POLL).await;
+        if fyrr_core::clock::park_asked("maintenance") {
+            let _every = park.write().await;
+            while fyrr_core::clock::park_wanted("maintenance") {
+                tokio::time::sleep(crate::worker::POLL).await;
             }
-            Err(WriterError::StorageUnavailable)
-                if run.is_idle()
-                    && matches!(
-                        fyrr_reader::storage::optional_head(&namespace).await,
-                        Ok(None)
-                    ) => {}
-            Err(_) => eprintln!("writer_service event=maintenance_failed"),
-        }
-        if waits(queue) {
-            break;
         }
     }
-    (turned, took)
 }
 
 /// The served head, as far as it matters to a worker; `None` when unreadable.
@@ -487,57 +333,8 @@ fn next_due(outcome: &crate::worker::Outcome) -> Option<chrono::DateTime<chrono:
 
 #[cfg(test)]
 mod tests {
-    use super::{Due, Runs, maintain, note, retry_delay};
-    use crate::WriterError;
-    use crate::commit::{Queue, direct};
-    use crate::lease::Held;
-    use std::sync::atomic::AtomicBool;
+    use super::retry_delay;
     use std::time::Duration;
-
-    /// No turn begins before a write that is to be published, unless it comes after a round and
-    /// the write waited behind none, nor in a namespace whose lease a write of it asks for. A turn
-    /// that begins here fails, as the namespace has no policy, and its run is forgotten.
-    #[tokio::test]
-    async fn a_turn_does_not_go_before_a_write_that_waits() {
-        let (config, root) = crate::lease::tests::local_config("turns");
-        crate::lease::tests::put_head(&config).await;
-        let name = config.namespace.name.as_str();
-        let stop = AtomicBool::new(false);
-        let run = || {
-            let mut runs = Runs::new();
-            let due = Due {
-                step: true,
-                ..Default::default()
-            };
-            note(&mut runs, name, &due);
-            runs
-        };
-        let begins = async |queue: &mut Queue, written| {
-            let mut runs = run();
-            maintain(&config, &mut runs, queue, written, &stop).await;
-            runs.is_empty()
-        };
-        let (writes, mut queue) = Queue::new();
-        assert!(begins(&mut queue, false).await);
-        let (waits, _answer) = crate::commit::direct::tests::write(&config, "");
-        assert!(writes.send(waits).is_ok());
-        assert!(!begins(&mut queue, false).await, "the timer fired");
-        assert!(begins(&mut queue, true).await, "it came meanwhile");
-        assert!(
-            !begins(&mut queue, true).await,
-            "it waited behind that turn"
-        );
-
-        // Another process has the lease: the namespace is asked for it.
-        let other = Held::acquire(&config).await.unwrap();
-        let busy = direct(&config, &mut queue, false, &stop).await.err();
-        assert_eq!(busy, Some(WriterError::CommitterBusy));
-        queue.end(name, true);
-        other.release().await.unwrap();
-        assert!(!begins(&mut queue, false).await);
-        queue.close().await;
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn the_retry_delay_doubles_from_the_base_up_to_the_interval() {

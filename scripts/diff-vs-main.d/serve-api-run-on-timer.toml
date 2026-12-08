@@ -1,0 +1,96 @@
+# #892: `writer serve` runs one task per namespace. A tick of the configured
+# namespace's commit timer is a round of every namespace's run, as when one
+# loop served them all: the run of an API namespace that the sweep found gets
+# its turns as on main.
+#
+# A first service, without maintenance, publishes to `diff-other`, which was
+# never maintained. The second service's sweep finds it due at once; its
+# commit timer fires every second, inside the 550 ms gap after which an idle
+# run's turn also comes.
+#
+# The configured namespace's timer keeps its 1 s rounds while the write to
+# `diff-other` publishes: each idle round reads `head.json` and lists
+# `envelopes`, once per tick as on main. Main's one loop skipped those rounds
+# until that write was answered, and how long it takes varies with the host:
+# 3 rounds in 20 s on main against 8 in 8 s on the head, and 1 in 5 s against
+# none in under 1 s (8 Dec). The service loads the configured namespace's
+# identity and policy once, whichever step that falls into: at most one read of
+# each per step. The stop steps leave out `idle` lines and compare every other
+# line of the log, in order.
+
+[[expect]]
+match = '^a write to another namespace \| (request|requests by kind) (GET (ok )?head\.json|LIST (ok )?envelopes): '
+why = "the configured namespace's idle timer rounds go on while another namespace's write publishes (#892), one read of the head and one list of envelopes per tick; how many fall into the write's answer depends on time"
+
+[[expect]]
+match = '^a write to another namespace \| (request GET ok (identity|policy)/\d+-\{hex\}\.json|requests by kind GET (identity|policy)): [01] -> [01]$'
+why = "the configured namespace's identity and policy are loaded once, in this step or the one before it, depending on time"
+
+[fixture]
+sources = false
+config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "1s"
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "seed service"
+host = "commit"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to another namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-other/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "other", text = "other", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "stop seed service"
+stop = "writer"
+snapshot = false
+ignore_messages = ['^writer_service event=idle$']
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "let the run of the other namespace end"
+sleep = 20
+snapshot = false
+
+# Every storage request of the second service's life, the turns of
+# `diff-other` included, and its log.
+[[step]]
+name = "stop writer"
+stop = "writer"
+snapshot_parts = ["history"]
+ignore_messages = ['^writer_service event=idle$']

@@ -1,7 +1,8 @@
-# `writer serve` pulls its directory inside its loop, as on main; a stop ends the
-# pull's read. While the pull holds the lease, a write to the configured
-# namespace and one to another namespace wait for it, as on main, and every
-# storage request of the service's life equals main's.
+# `writer serve` pulls its directory in the configured namespace's task; a stop
+# ends the pull's read. While the pull holds the lease, a write to the configured
+# namespace waits for it, as on main; one to another namespace no longer has to
+# (#892). Their answers and every storage request of the service's life equal
+# main's.
 #
 # The Keycloak realm answers each membership request 4 s late: with one user
 # the pull holds the lease about 12 s from the service's start.
