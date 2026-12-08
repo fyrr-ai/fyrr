@@ -48,7 +48,7 @@ mod schema;
 
 use execute::execute;
 use parse::{
-    Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
+    Object, Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
 pub(crate) use schema::schema_change_waits;
@@ -469,19 +469,10 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
-    let (parsed, exceeded, room) = tokio::task::spawn_blocking(move || {
-        ROWS_LEFT.set(MAX_ROWS);
-        ROWS_EXCEEDED.set(false);
-        let parsed = serde_json::from_slice::<Payload>(&bytes);
-        (parsed, ROWS_EXCEEDED.get(), room)
-    })
-    .await
-    .map_err(|_| ApiError::UNAVAILABLE)?;
-    let body = match parsed {
-        Ok(body) => body,
-        Err(_) if exceeded => return Err(ApiError::TOO_MANY_ROWS),
-        Err(_) => return Err(ApiError::BODY_INVALID),
-    };
+    let (body, room) = tokio::task::spawn_blocking(move || (parsed(&bytes), room))
+        .await
+        .map_err(|_| ApiError::UNAVAILABLE)?;
+    let body = body?;
     // Whether a condition holds, and how many documents a filter matches,
     // tells about documents the key may not read.
     if !admin
@@ -513,6 +504,22 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     .await
     .map_err(|_| ApiError::UNAVAILABLE)??;
     Ok(Json(done).into_response())
+}
+
+/// The body as the route reads it, of at most [`MAX_ROWS`] rows: upserts,
+/// patches and deletes together.
+fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
+    ROWS_LEFT.set(MAX_ROWS);
+    ROWS_EXCEEDED.set(false);
+    serde_json::from_slice::<Object<Payload>>(bytes)
+        .map(|Object(body)| body)
+        .map_err(|_| {
+            if ROWS_EXCEEDED.get() {
+                ApiError::TOO_MANY_ROWS
+            } else {
+                ApiError::BODY_INVALID
+            }
+        })
 }
 
 /// Checks the key for writing in `namespace`; whether it also holds `admin`.
@@ -655,6 +662,33 @@ mod tests {
             columns_unchanged(&order(&["a", "z"]), &order(&["z", "a"])),
             Err(ApiError::BUSY)
         ));
+    }
+
+    /// A body, and its `patch_where`, is an object: a list of the fields in
+    /// their order, which a derived struct reads too, is refused.
+    #[test]
+    fn a_body_that_is_a_list_of_its_fields_is_refused() {
+        let code = |body: &str| {
+            parsed(body.as_bytes())
+                .map(drop)
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+        let invalid = Err((400, "body_invalid"));
+        assert_eq!(code(r#"{"deletes":["a"]}"#), Ok(()));
+        assert_eq!(code(r#"[null,[],["a"]]"#), invalid);
+        assert_eq!(code("[]"), invalid);
+        let filter = r#"{"field":"price","op":"eq","value":1}"#;
+        let set = r#"{"price":2}"#;
+        assert_eq!(
+            code(&format!(
+                r#"{{"patch_where":{{"filter":{filter},"set":{set}}}}}"#
+            )),
+            Ok(())
+        );
+        assert_eq!(
+            code(&format!(r#"{{"patch_where":[{filter},{set}]}}"#)),
+            invalid
+        );
     }
 
     /// The body that `schemas/openapi.json` describes is the body the route
