@@ -1,6 +1,6 @@
 # Reader query and document fetch costs
 
-The release reader skips the embedding provider when a sub-query cannot match, shares overlapping live embeddings, and skips the reranker when its weight is zero. Ranking reads boost and cap columns in one Lance take. Fetch can read several small documents together and count stored UTF-8 bytes before it loads the next page of text.
+The release reader skips the embedding provider when every sub-query filter is empty, shares overlapping live embeddings, and skips the reranker when its weight is zero. In a mixed batch it skips leading empty selections. A text sub-query after the first nonempty selection can still reach the provider even if its own filter admits no rows. Ranking reads boost and cap columns in one Lance take. Fetch can read several small documents together and count stored UTF-8 bytes before it loads the next page of text.
 
 ## Workloads
 
