@@ -1186,6 +1186,54 @@ fn identity_groups_and_subject_bindings_fail_closed() {
     assert!(parse::<IdentityArtifact>(&value).is_err());
 }
 
+/// A repeated token, principal key or subject is refused with the error of
+/// the first entry that fails, as its list is read in order.
+#[test]
+fn identity_duplicates_are_refused_at_the_first_entry_that_fails() {
+    let base = common::read_json("fixtures/contracts/identity-artifact/artifact.json");
+    let artifact = parse::<IdentityArtifact>(&base).unwrap();
+    let refusal = |value: &Value| {
+        let parsed = parse::<IdentityArtifact>(value);
+        let indexed = parse::<fyrr_core::identity::IndexedIdentity>(value);
+        match (parsed, indexed) {
+            (
+                Err(ContractError::Invalid { message, .. }),
+                Err(ContractError::Invalid { message: same, .. }),
+            ) => {
+                assert_eq!(message, same);
+                message
+            }
+            (parsed, indexed) => panic!("not refused as invalid: {parsed:?} {indexed:?}"),
+        }
+    };
+    let token = &artifact.tokens[0];
+    for (tokens, expected) in [
+        (json!([token, token, "tok:bad"]), "tokens has duplicates"),
+        (
+            json!([token, "tok:bad", token]),
+            "tokens[1] is not a hashed token (tok:<64 hex>)",
+        ),
+    ] {
+        let mut value = base.clone();
+        value["tokens"] = tokens;
+        value["principals"][0]["tokens"] = json!([0]);
+        value["principals"][1]["tokens"] = json!([0]);
+        assert_eq!(refusal(&value), expected);
+    }
+    let mut value = base.clone();
+    value["principals"][1]["key"] = base["principals"][0]["key"].clone();
+    assert_eq!(refusal(&value), "principals[1]: duplicate key");
+    value["principals"][0]["tokens"] = json!([99]);
+    assert_eq!(refusal(&value), "principals[0]: token index out of range");
+    let mut value = base.clone();
+    let binding = json!({"subject":format!("key:{}", "a".repeat(64)),
+        "principal":artifact.principals[1].key});
+    value["subjects"] = json!([binding, binding]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"].as_array_mut().unwrap().pop();
+    assert!(parse::<IdentityArtifact>(&value).is_ok());
+}
+
 #[test]
 fn source_email_without_evidence_is_unverified_and_written_without_it() {
     use fyrr_core::connector::{EmailVerification, SourceUser};
