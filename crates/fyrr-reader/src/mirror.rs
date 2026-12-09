@@ -97,7 +97,13 @@ struct Shared {
     /// A data file up to this size is downloaded whole on its first read.
     whole_bytes: u64,
     oversized: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// The in-process lock of the directory, shared by every mirror kept
+    /// there and taken before the host lock: tasks of one process queue here,
+    /// and only processes poll the `flock`.
     lock: Arc<tokio::sync::Mutex<()>>,
+    /// Times the host lock was found held and polled again, for tests.
+    #[cfg(test)]
+    host_polls: Arc<AtomicU64>,
     totals: IoCounters,
     reported: Arc<ReportedBytes>,
     verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
@@ -177,6 +183,23 @@ impl IoCounters {
         }
     }
 }
+/// The in-process lock of `directory`, shared by every mirror kept there, as
+/// the host lock is: two mirrors of one directory in one process never poll
+/// the `flock` against each other.
+fn directory_lock(directory: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    static BY_DIRECTORY: std::sync::Mutex<
+        BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    > = std::sync::Mutex::new(BTreeMap::new());
+    let mut known = crate::sync::lock(&BY_DIRECTORY);
+    known.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = known.get(directory).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::default();
+    known.insert(directory.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
 /// What the mirrors of a directory last added to the size gauge; they take
 /// that back when the last mirror of the directory ends.
 #[derive(Debug, Default)]
@@ -290,6 +313,7 @@ struct DownloadLock {
 }
 impl DownloadLock {
     async fn finish(mut self) -> std::io::Result<()> {
+        let _lock = self.mirror.shared.lock.lock().await;
         let _host = self.mirror.host_lock().await?;
         MirrorStore::remove_partial(&self.path.with_extension("partial"))?;
         MirrorStore::remove_partial(&self.path)?;
@@ -308,6 +332,7 @@ impl Drop for DownloadLock {
             // Cancellation retains exclusion until cleanup owns the global lock.
             runtime.spawn(async move {
                 let _file = file;
+                let _lock = mirror.shared.lock.lock().await;
                 if let Ok(_host) = mirror.host_lock().await {
                     let _ = MirrorStore::remove_partial(&path.with_extension("partial"));
                     let _ = MirrorStore::remove_partial(&path);
@@ -576,6 +601,7 @@ impl MirrorStore {
         }
         let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
+        let lock = directory_lock(&directory);
         let usage = watch::Usage::of(&directory);
         Ok(Self {
             shared: Arc::new(Shared {
@@ -601,7 +627,9 @@ impl MirrorStore {
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
                 oversized: std::sync::Mutex::default(),
-                lock: Arc::default(),
+                lock,
+                #[cfg(test)]
+                host_polls: Arc::default(),
                 totals: IoCounters::default(),
                 reported,
                 verified: std::sync::Mutex::default(),
@@ -709,6 +737,7 @@ impl MirrorStore {
         let path = blob.with_extension("download");
         loop {
             {
+                let _lock = self.shared.lock.lock().await;
                 let _host = self.host_lock().await?;
                 let file = Self::private_file(&path, true)?;
                 match file.try_lock() {
@@ -726,8 +755,21 @@ impl MirrorStore {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }
+    /// The `flock` of the directory, which processes share. The caller holds
+    /// the in-process lock, so it waits here only for another process.
     async fn host_lock(&self) -> std::io::Result<std::fs::File> {
-        Self::lock_file(&self.shared.directory.join("mirror.lock")).await
+        let file = Self::private_file(&self.shared.directory.join("mirror.lock"), true)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    self.shared.host_polls.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
     }
     /// Both global locks, owned: work handed to the blocking pool takes them
     /// along, so a caller that gives up meanwhile does not release them
@@ -755,18 +797,6 @@ impl MirrorStore {
         })
         .await
         .map_err(std::io::Error::other)
-    }
-    async fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-        let file = Self::private_file(path, true)?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                Err(std::fs::TryLockError::Error(error)) => return Err(error),
-            }
-        }
     }
     fn live_files(&self) -> std::io::Result<std::collections::BTreeSet<String>> {
         Ok(self.live_leases()?.0)
@@ -815,6 +845,7 @@ impl MirrorStore {
     pub(crate) async fn pin(self: &Arc<Self>) -> std::io::Result<Arc<MirrorLease>> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
 
+        let _lock = self.shared.lock.lock().await;
         let _host = self.host_lock().await?;
         let files = self
             .files

@@ -605,6 +605,43 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Two mirrors of one directory in one process share its in-process lock,
+/// and every task takes it before the host lock (#1072): while one holds
+/// both, a pin, a fill and a download's end of the other queue in the
+/// process and never poll the `flock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
+    let directory = temporary_directory("directory-lock");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 2, 100).await;
+    let ours = bound_mirror(&directory, 1000);
+    let theirs = bound_mirror(&directory, 1000);
+    assert!(Arc::ptr_eq(&ours.shared.lock, &theirs.shared.lock));
+    let lock = ours.shared.lock.lock().await;
+    let host = ours.host_lock().await.unwrap();
+    let pin = tokio::spawn({
+        let (theirs, files) = (theirs.clone(), files.clone());
+        async move { theirs.pin(&files[..1]).await.map(|_| ()) }
+    });
+    let fill = tokio::spawn({
+        let (theirs, source, files) = (theirs.clone(), source.clone(), files.clone());
+        async move { theirs.prewarm(source, &files[1..]).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(!pin.is_finished() && !fill.is_finished());
+    drop(host);
+    drop(lock);
+    pin.await.unwrap().unwrap();
+    fill.await.unwrap().unwrap();
+    assert_eq!(blob_bytes(&directory), 100);
+    assert_eq!(
+        theirs.shared.host_polls.load(Ordering::SeqCst),
+        0,
+        "a task of this process polled the flock"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A caller that gives up while its download is published does not end the
 /// publication early: the locks stay held until the blob is renamed, so a
 /// sweep meanwhile neither removes the partial nor the checksum, and a second
