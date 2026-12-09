@@ -122,8 +122,11 @@ async fn tools_embedding_provider_vector_the_namespace_cannot_store_is_not_cache
     let mut client = Mcp::open(&live);
     let first = body(client.call("search", query("fixture huge")));
     assert!(first["hits"].is_array(), "{first}");
+    // The first text query of the reader process is one embedding call; it
+    // reads no model catalog.
+    assert_eq!(provider.state.models.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.state.requests.lock().unwrap().len(), 1);
     let calls = provider.calls();
-    assert!(calls > 0, "the provider was asked");
     let second = body(client.call("search", query("fixture huge")));
     assert!(second["hits"].is_array(), "{second}");
     assert!(provider.calls() > calls, "the refused vector was not kept");
