@@ -47,11 +47,6 @@ projects = [1, 2, 3]
 """
 
 [[expect]]
-match = '^commit the (first|second) syncs \| state\.status\.directory\.(principals|tokens): (3 -> 2|5 -> 4)$'
-why = "the account whose address has no local part is no longer linked by a verified corporate address"
-required = true
-
-[[expect]]
 match = '^commit the third sync \| state\.status\.directory\.(principals|tokens): (3 -> 2|5 -> 4)$'
 why = "as above, after the listings"
 

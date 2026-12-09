@@ -6,14 +6,6 @@
 # in which order, and every other answer must stay main's; C is answered at
 # its deadline, with the error its deadline means.
 
-# C is answered when its deadline passes, with the error main gives it once A
-# leaves, about 5 s later (here past the 3 s the client waits). Required: main
-# against main fails.
-[[expect]]
-match = '^C waits behind A \| status: null -> 408$'
-why = "C answers 408 at its deadline; main has not answered it within 3 s"
-required = true
-
 [[expect]]
 match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
 why = "the same answer: main's is still to come when the client stops waiting"

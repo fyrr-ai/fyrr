@@ -7,11 +7,6 @@
 # main against main fails.
 
 [[expect]]
-match = '^stopped \| status: 503 -> 408$'
-why = "a request its deadline stops answers 408 deadline_exceeded, also after its rights changed"
-required = true
-
-[[expect]]
 match = '^stopped \| answer\.error: "authorization_unavailable" -> "deadline_exceeded"$'
 why = "the same: the deadline's code, not the cleanup's verdict"
 

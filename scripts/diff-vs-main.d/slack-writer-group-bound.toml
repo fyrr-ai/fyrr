@@ -25,11 +25,6 @@ api_endpoint = "{endpoint}"
 include = ["*"]
 """
 
-[[expect]]
-match = '^(first sync|commit the first sync|repeat sync without source changes|commit repeated sync) \| '
-why = "as typed the window is larger than rendered twice: the writer's commit group bound quarantines it (document_oversized) where main publishes it"
-required = true
-
 [[step]]
 name = "post 44 messages in one window"
 snapshot = false

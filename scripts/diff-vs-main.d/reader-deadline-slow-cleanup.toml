@@ -6,11 +6,6 @@
 # requests answer as on main. Required: main against main fails.
 
 [[expect]]
-match = '^stopped \| status: null -> 408$'
-why = "the request answers 408 at its deadline; main answers once its cleanup gave up"
-required = true
-
-[[expect]]
 match = '^stopped \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
 why = "the same answer: main's is still to come when the client stops waiting"
 

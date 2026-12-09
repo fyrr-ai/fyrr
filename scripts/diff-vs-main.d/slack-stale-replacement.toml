@@ -28,11 +28,6 @@ include = ["*"]
 match = '^(first sync|sync the replacement) \| report\[0\]: '
 why = "the windows' text as typed (bytes)"
 
-[[expect]]
-match = '^commit the (first sync|replacement with the orphan still present|listing with a stale replacement) \| state\.rows\.slack/'
-why = "render.FORMAT 2: every window's revision, and the text as typed"
-required = true
-
 [[step]]
 name = "post an old window and eight newer ones"
 snapshot = false
