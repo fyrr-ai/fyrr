@@ -125,8 +125,10 @@ fn identity(users: usize) {
             serde_json::from_slice(&bytes).unwrap();
         black_box(members);
     });
+    // `parse_contract`'s one read: of the text the UTF-8 check returned.
+    let text = std::str::from_utf8(&bytes).unwrap();
     report(&format!("identity {users}: typed read"), repeat, || {
-        black_box(serde_json::from_slice::<IdentityArtifact>(&bytes).unwrap());
+        black_box(serde_json::from_str::<IdentityArtifact>(text).unwrap());
     });
     report(&format!("identity {users}: validate"), repeat, || {
         artifact.validate().unwrap();
@@ -143,8 +145,9 @@ fn identity(users: usize) {
     });
 }
 
-/// The `search` arguments of a typical request and of one at the bounds of
-/// every list (`limits::mcp`), as the reader parses and validates them.
+/// The `search` arguments of a typical request and of a filter-heavy one, with
+/// every filter list at its bound (`limits::mcp`) and no query vectors, as the
+/// MCP tool reads and validates them.
 #[allow(clippy::print_stdout)]
 fn search() {
     let typical = json!({
@@ -160,7 +163,7 @@ fn search() {
             .collect()
     };
     let leaf = |i: usize| json!({"field":"project","op":"eq","value":format!("p{i}")});
-    let maximal = json!({
+    let filter_heavy = json!({
         "query": "q".repeat(4096),
         "limit": 75,
         "output": "content",
@@ -177,7 +180,7 @@ fn search() {
         "filter": {"and": (0..63).map(leaf).collect::<Vec<_>>()},
         "deadline_ms": 30_000,
     });
-    for (case, arguments) in [("typical", typical), ("maximal", maximal)] {
+    for (case, arguments) in [("typical", typical), ("filter-heavy", filter_heavy)] {
         let text = serde_json::to_vec(&arguments).unwrap();
         let input = QueryRequest::from(decode::<SearchInput>(arguments.clone()).unwrap());
         input.validate().unwrap();
@@ -190,8 +193,15 @@ fn search() {
                 black_box(serde_json::from_slice::<Value>(&text).unwrap());
             },
         );
-        report(&format!("search {case}: value to input"), repeat, || {
-            black_box(QueryRequest::from(decode::<SearchInput>(arguments.clone()).unwrap()));
+        // The reader's read of the arguments it was handed, each run its own
+        // copy, made before the clock starts.
+        report(&format!("search {case}: value to request"), repeat, {
+            let mut copies: Vec<Value> = (0..repeat).map(|_| arguments.clone()).collect();
+            move || {
+                black_box(QueryRequest::from(
+                    decode::<SearchInput>(copies.pop().unwrap()).unwrap(),
+                ));
+            }
         });
         report(&format!("search {case}: validate"), repeat, || {
             input.validate().unwrap();
