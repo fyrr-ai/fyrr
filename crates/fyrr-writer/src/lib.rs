@@ -48,6 +48,7 @@ mod membership;
 pub mod prepare;
 mod providers;
 mod python;
+mod recovery;
 mod scratch;
 mod serve;
 mod sidecars;
