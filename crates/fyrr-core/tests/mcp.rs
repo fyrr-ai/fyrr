@@ -6,12 +6,13 @@
 use crate::common;
 
 use fyrr_core::config::DIMENSIONS_MAX;
+use fyrr_core::http_api::{Consistency, QueryRequest};
 use fyrr_core::limits::mcp::{
     MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_FILTER_VALUES, MAX_LISTING_WINDOW, MAX_ORDER_KEYS,
 };
 use fyrr_core::mcp::{
     Comparison, ErrorCode, FetchInput, FetchOutput, Filter, ListFiltersInput, ListFiltersOutput,
-    MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op, QueryMembers, SearchInput, SearchOutput,
+    MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op, SearchInput, SearchOutput,
     TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
 };
 use serde::Serialize;
@@ -55,36 +56,121 @@ fn truncation_is_optional_additive_and_has_bounded_numeric_counts() {
 /// The route of the JSON `query` splits the members that are no tool arguments off
 /// the body, whichever they are, and leaves exactly the arguments of the tool.
 #[test]
-fn query_members_split_off_the_arguments_of_the_search_tool() {
-    let (members, rest) = QueryMembers::split(json!({
+fn the_query_body_holds_the_search_arguments_its_members_and_consistency() {
+    let request: QueryRequest = serde_json::from_value(json!({
         "query": "text",
         "limit": 3,
         "query_match": "all",
         "group_documents": false,
         "fusion": null,
+        "consistency": "strong",
     }))
-    .expect("members decode");
-    assert_eq!(rest, json!({"query": "text", "limit": 3}));
-    assert_eq!(members.group_documents, Some(false));
-    assert!(members.query_match.is_some() && members.fusion.is_none());
-    assert!(serde_json::from_value::<SearchInput>(rest).is_ok());
-    // A member that does not decode is refused; a member of the tool is not one.
-    assert!(QueryMembers::split(json!({"query": "t", "query_match": "some"})).is_none());
-    assert!(QueryMembers::split(json!({"group_documents": "no"})).is_none());
+    .expect("the body decodes");
+    let search: SearchInput = serde_json::from_value(json!({"query": "text", "limit": 3})).unwrap();
+    assert_eq!(request.search, search);
+    assert_eq!(request.members.group_documents, Some(false));
+    assert!(request.members.query_match.is_some() && request.members.fusion.is_none());
+    assert_eq!(request.consistency, Some(Consistency::Strong));
+    // A member that does not decode is refused, and so is one of no part.
+    let mut refused = vec![
+        json!({"query": "t", "query_match": "some"}),
+        json!({"group_documents": "no"}),
+        json!({"consistency": "eventual"}),
+        json!({"nope": 1}),
+        json!({"query": "t", "members": {}}),
+        json!({"query": "t", "search": {}}),
+    ];
     for fuzziness in [json!("exact"), json!(1.5), json!(-1), json!("1")] {
-        assert!(QueryMembers::split(json!({"query_fuzziness": fuzziness})).is_none());
+        refused.push(json!({"query_fuzziness": fuzziness}));
     }
-    let (members, rest) = QueryMembers::split(json!({"nope": 1})).expect("splits");
-    assert_eq!(members, QueryMembers::default());
-    // What is left is refused by the tool's own arguments, and so is a member of the
-    // route: the `search` tool takes none of them.
-    assert!(serde_json::from_value::<SearchInput>(rest).is_err());
+    for body in refused {
+        assert!(
+            serde_json::from_value::<QueryRequest>(body.clone()).is_err(),
+            "{body}"
+        );
+    }
+    // The `search` tool takes none of the route's members.
     for arguments in [
         json!({"query": "t", "fusion": {"method": "rrf"}}),
-        json!({"query": "t", "members": {}}),
+        json!({"query": "t", "consistency": "cached"}),
     ] {
         assert!(serde_json::from_value::<SearchInput>(arguments).is_err());
     }
+}
+
+/// A body whose object repeats a member, at any depth, is refused; with each
+/// member once it decodes (#1082).
+#[test]
+fn a_repeated_member_is_refused_at_any_depth() {
+    use fyrr_core::http_api::{
+        AggregateRequest, DeleteNamespaceRequest, FetchRequest, PatchNamespaceRequest,
+        RecallRequest,
+    };
+    use fyrr_core::mcp::{decode_bytes, parse_unique};
+    let filter = r#"{"field":"f","op":"eq","value":"x"}"#;
+    let repeated_filter = r#"{"field":"f","field":"g","op":"eq","value":"x"}"#;
+    for (once, twice) in [
+        (r#"{"limit":1}"#, r#"{"limit":1,"limit":1000}"#),
+        (
+            r#"{"query":"a","consistency":"strong"}"#,
+            r#"{"query":"a","consistency":"cached","consistency":"strong"}"#,
+        ),
+        (
+            &format!(r#"{{"query":"a","filter":{filter}}}"#),
+            &format!(r#"{{"query":"a","filter":{repeated_filter}}}"#),
+        ),
+        (
+            r#"{"sub_queries":[{"query":"a","limit":1}]}"#,
+            r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#,
+        ),
+        (
+            r#"{"query":"a","fields":{"include":["t"]}}"#,
+            r#"{"query":"a","fields":{"include":["t"],"include":["u"]}}"#,
+        ),
+    ] {
+        assert!(
+            decode_bytes::<QueryRequest>(once.as_bytes()).is_some(),
+            "{once}"
+        );
+        assert!(
+            decode_bytes::<QueryRequest>(twice.as_bytes()).is_none(),
+            "{twice}"
+        );
+        assert!(parse_unique(twice.as_bytes()).is_none(), "{twice}");
+    }
+    for (once, twice) in [
+        (&br#"{"uri":"u"}"#[..], &br#"{"uri":"u","uri":"u"}"#[..]),
+        (
+            br#"{"documents":[{"source_id":"s","root_id":"r"}]}"#,
+            br#"{"documents":[{"source_id":"s","root_id":"r","root_id":"r"}]}"#,
+        ),
+    ] {
+        assert!(decode_bytes::<FetchRequest>(once).is_some());
+        assert!(decode_bytes::<FetchRequest>(twice).is_none());
+    }
+    assert!(decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count"}]}"#).is_some());
+    assert!(
+        decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count","op":"count"}]}"#)
+            .is_none()
+    );
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1}"#).is_some());
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1,"count":1}"#).is_none());
+    assert!(decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true}"#).is_some());
+    assert!(
+        decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true,"read_only":false}"#).is_none()
+    );
+    assert!(decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n"}"#).is_some());
+    assert!(
+        decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n","namespace":"n"}"#).is_none()
+    );
+    // Members of two objects are no repeat; a name and its escape are one.
+    assert!(parse_unique(br#"{"a":{"b":1},"b":{"a":1}}"#).is_some());
+    assert!(parse_unique(br#"{"a":1,"\u0061":1}"#).is_none());
+    // `serde_json::Value` reads a member of this name as the text of a JSON
+    // value, whose repeated members it would keep unseen: it is refused.
+    let raw = r#"{"$serde_json::private::RawValue":"{\"query\":\"a\",\"query\":\"b\"}"}"#;
+    assert!(parse_unique(raw.as_bytes()).is_none());
+    assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_none());
 }
 
 #[test]
@@ -95,10 +181,9 @@ fn search_validates_its_return_fields() {
         (json!({"include":[]}), false),
         (json!({"include":["a"],"exclude":["b"]}), false),
     ] {
-        let (members, rest) = QueryMembers::split(json!({"query":"text","fields":fields})).unwrap();
-        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
-        search.members = members;
-        assert_eq!(search.validate().is_ok(), valid, "{fields}");
+        let request: QueryRequest =
+            serde_json::from_value(json!({"query":"text","fields":fields})).unwrap();
+        assert_eq!(request.validate().is_ok(), valid, "{fields}");
     }
 }
 
@@ -118,13 +203,8 @@ fn single_and_batch_queries_publish_and_enforce_the_utf8_limit() {
     for text in ["a".repeat(4096), "ž".repeat(2048)] {
         for (text, valid) in [(text.clone(), true), (text + "a", false)] {
             for body in [json!({"query":text}), json!({"queries":["test",text]})] {
-                assert_eq!(
-                    serde_json::from_value::<SearchInput>(body)
-                        .unwrap()
-                        .validate()
-                        .is_ok(),
-                    valid
-                );
+                let search: SearchInput = serde_json::from_value(body).unwrap();
+                assert_eq!(QueryRequest::from(search).validate().is_ok(), valid);
             }
         }
     }
@@ -141,10 +221,8 @@ fn sub_query_count_matches_the_http_schema() {
     for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
         let body = json!({ "sub_queries": vec![json!({"query": "text", "limit": 1}); count] });
         assert_eq!(validator.is_valid(&body), valid, "schema: {count}");
-        let (members, rest) = QueryMembers::split(body).unwrap();
-        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
-        search.members = members;
-        assert_eq!(search.validate().is_ok(), valid, "reader: {count}");
+        let request: QueryRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.validate().is_ok(), valid, "reader: {count}");
     }
 }
 
@@ -317,9 +395,7 @@ fn examples_round_trip_and_match_tool_schemas() {
 fn validation_enforces_bytes_relations_and_bounds() {
     let dimensions_max = usize::try_from(DIMENSIONS_MAX).unwrap();
     let search = |value: Value| {
-        serde_json::from_value::<SearchInput>(value)
-            .unwrap()
-            .validate()
+        QueryRequest::from(serde_json::from_value::<SearchInput>(value).unwrap()).validate()
     };
     assert!(search(json!({"query":"é".repeat(2048)})).is_ok());
     assert!(search(json!({"query":"é".repeat(2049)})).is_err());
@@ -506,7 +582,7 @@ fn agent_tool_parameter_validation_and_limits() {
     ];
     for value in valid_search {
         let input: SearchInput = serde_json::from_value(value).unwrap();
-        assert!(input.validate().is_ok());
+        assert!(QueryRequest::from(input).validate().is_ok());
     }
     for value in [
         json!({"queries":["x"]}),
@@ -523,7 +599,7 @@ fn agent_tool_parameter_validation_and_limits() {
         json!({"query":"x","excerpt_chars":1,"output":"content"}),
     ] {
         let input: SearchInput = serde_json::from_value(value).unwrap();
-        assert!(input.validate().is_err());
+        assert!(QueryRequest::from(input).validate().is_err());
     }
     let documents = json!([{"source_id":"a","root_id":"1","window":{"record_id":"r","revision":"v","start":0,"end":1}},{"source_id":"a","root_id":"2"}]);
     assert!(
@@ -560,17 +636,14 @@ fn accepted(name: &str, arguments: &Value) -> bool {
         serde_json::from_value::<T>(arguments.clone()).is_ok_and(|input| validate(&input).is_ok())
     }
     match name {
-        "search" => check(arguments, SearchInput::validate),
+        "search" => check(arguments, |input: &SearchInput| {
+            QueryRequest::from(input.clone()).validate()
+        }),
         "fetch" => check(arguments, FetchInput::validate),
         "list_filters" => check(arguments, ListFiltersInput::validate),
         "aggregate" => check(arguments, AggregateInput::validate),
         "recall" => check(arguments, RecallInput::validate),
-        "query" => QueryMembers::split(arguments.clone()).is_some_and(|(members, rest)| {
-            serde_json::from_value::<SearchInput>(rest).is_ok_and(|mut search| {
-                search.members = members;
-                search.validate().is_ok()
-            })
-        }),
+        "query" => check(arguments, QueryRequest::validate),
         other => panic!("{other}: no check of its arguments"),
     }
 }

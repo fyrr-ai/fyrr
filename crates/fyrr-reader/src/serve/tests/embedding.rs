@@ -321,7 +321,7 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
     let returned: usize = page.documents.iter().map(|doc| doc.records.len()).sum();
     assert_eq!(returned, 6);
     assert_eq!(take_counts("searchable_text"), [returned]);
-    let mut args: SearchInput =
+    let mut args: QueryRequest =
         serde_json::from_value(json!({"query":"exactneedle","output":"metadata"})).unwrap();
     args.members = serde_json::from_value(json!({
         "boosts":[{"function":"recency","attribute":"updated_at","weight":2,
@@ -357,7 +357,7 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
 #[ignore = "real publication, native scheduler and a provider that fails on request"]
 async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     let fixture = ParkedEmbedding::open("10s").await;
-    let mut args: SearchInput = serde_json::from_value(json!({
+    let mut args: QueryRequest = serde_json::from_value(json!({
         "query": "exactneedle", "limit": 4, "output": "metadata"
     }))
     .unwrap();
@@ -462,7 +462,7 @@ async fn a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
 async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage() {
     // Two sub-queries of texts no cache holds.
     fn sub_queries(id: u32) -> ToolCall {
-        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries": [
             {"query": format!("exactneedle sub{id}a"), "limit": 2},
             {"query": format!("exactneedle sub{id}b"), "limit": 2},
@@ -501,7 +501,7 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
         "filter":{"field":"root_id", "op":"eq", "value":"no-such-root"}});
     let mut previous = None;
     for (subs, vector_index) in [([&empty, &supplied], 1), ([&supplied, &empty], 0)] {
-        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
         let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
         let (failed, result) = answer(reply).await;
@@ -648,7 +648,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         json!([active, empty]),
         json!([empty, active]),
     ] {
-        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
         assert_eq!(reader.search(&args).await.unwrap().hits.len(), 1);
         pages.push(reader.response_claim.take().unwrap().num_permits());
@@ -673,7 +673,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
                 json!({"vector": vec![1.0; dimensions], "vector_attribute": attribute, "limit": 1})
             })
             .collect();
-        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries": subs})).unwrap();
         // No row holds `small` or `large`: the claim comes before the search.
         let _ = reader.search(&args).await;
@@ -707,7 +707,7 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     let sub = json!({"vectors": [vec![1.0; 128]], "vector_attribute": "tokens", "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let answer = reader.search(&args).await;
     let Some(claim) = reader.response_claim.take() else {
@@ -751,7 +751,7 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;
-    let args: SearchInput = serde_json::from_value(json!({
+    let args: QueryRequest = serde_json::from_value(json!({
         "vector": vector, "exact": true, "limit": 1, "output": "metadata",
     }))
     .unwrap();
@@ -810,7 +810,7 @@ async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;
     let sub = json!({"vector": vector, "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let _held = leave_free(&reader, 40 << 20);
     let answer = reader.search(&args).await.unwrap();
@@ -834,7 +834,7 @@ async fn a_wide_multi_vector_batch_is_admitted_on_storage() {
     let mut vector = vec![0.0; 8192];
     vector[1] = 1.0;
     let sub = json!({"vectors": [vector], "vector_attribute": "wide", "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let _held = leave_free(&reader, 230 << 20);
     let answer = reader.search(&args).await.unwrap();

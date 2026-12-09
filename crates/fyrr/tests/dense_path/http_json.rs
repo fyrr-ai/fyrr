@@ -37,7 +37,9 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         .config
         .namespace
         .name;
-    let reader = Reader::start(&worker, &root, &issuer, 12, 1000).await;
+    // 16 requests a minute for each user: the most any user below sends,
+    // the one in the last check, is 14.
+    let reader = Reader::start(&worker, &root, &issuer, 16, 1000).await;
     let tokens: Vec<_> = (0..4)
         .map(|i| issuer.token(&format!("subject-{i}"), json!({}), json!({})))
         .collect();
@@ -177,15 +179,127 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         )
         .await;
     }
-    let malformed = reader
-        .client
-        .post(format!("{}{query}", reader.base))
-        .bearer_auth(&tokens[0])
-        .body("{")
-        .send()
-        .await
-        .unwrap();
-    refusal(malformed, 400, "invalid_argument").await;
+    // The per-user limit counts each of these: they are spread over two users.
+    let text = async |token: &str, path: &str, body: &str| {
+        reader
+            .client
+            .post(format!("{}{path}", reader.base))
+            .bearer_auth(token)
+            .header("Content-Type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+    };
+    refusal(text(&tokens[1], &query, "{").await, 400, "invalid_argument").await;
+    // A member named twice, at any depth, is refused; each once is served
+    // (#1082).
+    let document = format!("{namespace}-http-1");
+    for (token, path, once, twice) in [
+        (
+            &tokens[1],
+            &query,
+            r#"{"query":"fixture query","limit":5}"#.to_owned(),
+            r#"{"query":"fixture query","limit":5,"limit":5}"#.to_owned(),
+        ),
+        (
+            &tokens[1],
+            &query,
+            r#"{"query":"fixture query","filter":{"field":"source_id","op":"eq","value":"incremental"}}"#.to_owned(),
+            r#"{"query":"fixture query","filter":{"field":"source_id","field":"source_id","op":"eq","value":"incremental"}}"#.to_owned(),
+        ),
+        (
+            &tokens[2],
+            &fetch,
+            format!(r#"{{"source_id":"incremental","root_id":"{document}"}}"#),
+            format!(r#"{{"source_id":"incremental","root_id":"{document}","root_id":"{document}"}}"#),
+        ),
+    ] {
+        assert_eq!(text(token, path, &once).await.status(), 200, "{once}");
+        refusal(text(token, path, &twice).await, 400, "invalid_argument").await;
+    }
+    // So is a tool call over MCP whose message names a member twice.
+    let call = |arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
+        )
+    };
+    let mcp = async |message: String| {
+        reader
+            .client
+            .post(format!("{}/mcp", reader.base))
+            .bearer_auth(&tokens[2])
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Content-Type", "application/json")
+            .body(message)
+            .send()
+            .await
+            .unwrap()
+    };
+    let params = |params: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{params}}}"#)
+    };
+    for (message, error) in [
+        (call(r#"{"query":"fixture query","limit":5}"#), false),
+        (
+            call(r#"{"query":"fixture query","limit":5,"limit":5}"#),
+            true,
+        ),
+        // A member of the call's params named twice, which rmcp would read as
+        // a request of another method.
+        (
+            params(r#"{"name":"search","name":"fetch","arguments":{"query":"fixture query"}}"#),
+            true,
+        ),
+        (
+            params(
+                r#"{"name":"search","arguments":{"query":"fixture query"},"arguments":{"query":"x"}}"#,
+            ),
+            true,
+        ),
+        (
+            params(
+                r#"{"name":"search","arguments":{"query":"fixture query"},"_meta":{},"_meta":{}}"#,
+            ),
+            true,
+        ),
+    ] {
+        let response = mcp(message.clone()).await;
+        assert_eq!(response.status(), 200, "{message}");
+        let answer = response.json::<Value>().await.unwrap();
+        let result = &answer["result"];
+        assert_eq!(result["isError"], error, "{message}: {answer}");
+        if error {
+            assert_eq!(result["structuredContent"]["code"], "invalid_argument");
+        }
+    }
+    // A member of the JSON-RPC message itself named twice, known or not,
+    // makes no request: the answer is the JSON-RPC error of an invalid
+    // request. So is a message with a result, whatever its params repeat.
+    for envelope in [
+        r#"{"jsonrpc":"2.0","id":9,"id":10,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}},"x":1,"x":2}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","name":"fetch","arguments":{"query":"fixture query"}},"result":{}}"#,
+    ] {
+        let response = mcp(envelope.to_owned()).await;
+        assert_eq!(response.status(), 400, "{envelope}");
+        let answer = response.json::<Value>().await.unwrap();
+        assert_eq!(answer["error"]["code"], -32600, "{envelope}: {answer}");
+    }
+    // The reader's own answer to a repeated member of the message names no
+    // id, as JSON-RPC asks: `"id": null`.
+    let response = mcp(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}},"x":1,"x":2}"#.to_owned(),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"jsonrpc": "2.0", "id": null, "error": {
+            "code": -32600, "message": "a member of the message is named twice"
+        }})
+    );
     refusal(
         post(&reader, &tokens[1], &fetch, &json!({"cursor":"untrusted"})).await,
         409,

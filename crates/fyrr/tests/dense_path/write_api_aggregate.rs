@@ -495,6 +495,31 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         json!([])
     );
 
+    // A member named twice, at any depth, is refused; each once is served
+    // (#1082).
+    for (body, status) in [
+        (r#"{"aggregations":[{"op":"count"}]}"#, 200),
+        (
+            r#"{"aggregations":[{"op":"count"}],"aggregations":[{"op":"count"}]}"#,
+            400,
+        ),
+        (r#"{"aggregations":[{"op":"count","op":"count"}]}"#, 400),
+    ] {
+        let response = reader
+            .client
+            .post(format!(
+                "{}/v1/namespaces/dense-fixture/aggregate",
+                reader.base
+            ))
+            .bearer_auth(secret(READ_KEY))
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{body}");
+    }
+
     // Arguments the schema does not take.
     for body in [
         json!({"aggregations": []}),
@@ -650,6 +675,29 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             (400, json!({"error": "invalid_argument"})),
             "{body}"
         );
+    }
+    // A member named twice, at any depth, is refused; each once is served
+    // (#1082).
+    let red = r#"{"field":"tag","op":"eq","value":"red"}"#;
+    let twice = r#"{"field":"tag","op":"eq","op":"eq","value":"red"}"#;
+    for (body, status) in [
+        (format!(r#"{{"count":1,"filter":{red}}}"#), 200),
+        (format!(r#"{{"count":1,"count":1,"filter":{red}}}"#), 400),
+        (format!(r#"{{"count":1,"filter":{twice}}}"#), 400),
+    ] {
+        let response = reader
+            .client
+            .post(format!(
+                "{}/v1/namespaces/dense-fixture/recall",
+                reader.base
+            ))
+            .bearer_auth(secret(RECALL_KEY))
+            .header("Content-Type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{body}");
     }
     let tied: Vec<_> = (0..150)
         .map(|i| {

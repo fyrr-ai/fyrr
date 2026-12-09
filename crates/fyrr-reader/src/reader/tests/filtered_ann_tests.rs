@@ -13,10 +13,10 @@ async fn filtered_dense(
     if !sources.is_empty() {
         args["sources"] = serde_json::json!(sources);
     }
-    let args: SearchInput = serde_json::from_value(args).unwrap();
+    let args: QueryRequest = serde_json::from_value(args).unwrap();
     let (_, _, mut telemetry, _pin) = reader.request_prologue(true).await.unwrap();
     reader
-        .apply_filters(args.filter_tree().as_ref(), None)
+        .apply_filters(args.search.filter_tree().as_ref(), None)
         .await
         .unwrap();
     reader.route(&mut telemetry).await.unwrap();
@@ -75,7 +75,7 @@ async fn filtered_ann_on_storage() {
             // masks do not change the admission and do not leave a filter
             // selection behind.
             let all_sources: Vec<_> = config.sources.iter().map(|source| &source.id).collect();
-            let query = |sources: serde_json::Value| -> SearchInput {
+            let query = |sources: serde_json::Value| -> QueryRequest {
                 let mut input = serde_json::json!({"query":"routing-only query","limit":10});
                 if !sources.is_null() {
                     input["sources"] = sources;

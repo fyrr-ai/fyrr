@@ -9,6 +9,7 @@ use super::{
     TermMatch, bounded_text, bounded_values, valid_deadline, valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
+use crate::http_api::QueryRequest;
 use crate::limits::mcp::*;
 
 fn query_item_byte_limit(schema: &mut schemars::Schema) {
@@ -95,9 +96,6 @@ pub struct SearchInput {
     /// Deadline in milliseconds; default 10000.
     #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
-    /// The members of the HTTP `query` route that are no tool arguments; set by that route.
-    #[serde(skip)]
-    pub members: QueryMembers,
 }
 
 /// How much text a hit carries.
@@ -212,50 +210,18 @@ impl SearchInput {
             _ => Some(Filter::And { and: terms }),
         }
     }
-    /// Whether the request searches by query text or by sub-queries, not by a vector alone or as a listing.
-    pub fn has_text(&self) -> bool {
-        self.query.is_some() || self.queries.is_some() || self.members.sub_queries.is_some()
-    }
-    /// Whether the request has no ranking: it orders by scalar fields alone.
-    pub fn is_listing(&self) -> bool {
-        !self.has_text() && !self.has_dense()
-    }
-    pub fn effective_limit(&self) -> u32 {
-        self.limit.unwrap_or(
-            if self.queries.is_some() || self.members.sub_queries.is_some() {
+    /// The `limit` of the request, or its default: one for several queries,
+    /// or sub-queries, and one for a single search.
+    fn limit_or_default(&self, sub_queries: bool) -> u32 {
+        self.limit
+            .unwrap_or(if self.queries.is_some() || sub_queries {
                 MULTI_QUERY_LIMIT
             } else {
                 DEFAULT_SEARCH_LIMIT
-            },
-        )
-    }
-    pub fn validate(&self) -> Result<(), &'static str> {
-        use SearchMode::*;
-        let mode = match (
-            self.query.as_deref(),
-            self.queries.as_deref(),
-            self.members.sub_queries.as_deref(),
-            self.has_dense(),
-        ) {
-            (None, None, None, false) => Listing,
-            (text, None, None, _) => Single(text),
-            (None, Some(queries), None, false) => Queries(queries),
-            (None, None, Some(subs), false) => SubQueries(subs),
-            _ => return Err("invalid_argument"),
-        };
-        if self.valid_input(mode)
-            && self.valid_ranking(mode)
-            && self.valid_output(mode)
-            && self.valid_filters()
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+            })
     }
 
-    fn valid_input(&self, mode: SearchMode<'_>) -> bool {
+    fn valid_input(&self, mode: SearchMode<'_>, members: &QueryMembers) -> bool {
         use SearchMode::*;
         let valid = match mode {
             Listing => {
@@ -287,7 +253,7 @@ impl SearchInput {
                     && self.vector_attribute.is_none()
                     && (1..=MAX_QUERIES).contains(&subs.len())
                     && subs.iter().all(SubQuery::valid)
-                    && (self.members.fusion.is_some() || self.limit.is_none())
+                    && (members.fusion.is_some() || self.limit.is_none())
             }
         };
         valid
@@ -298,9 +264,8 @@ impl SearchInput {
                 .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES))
     }
 
-    fn valid_ranking(&self, mode: SearchMode<'_>) -> bool {
+    fn valid_ranking(&self, mode: SearchMode<'_>, members: &QueryMembers) -> bool {
         use SearchMode::*;
-        let members = &self.members;
         let text = matches!(mode, Single(Some(_)) | Queries(_));
         let request_ranking = matches!(mode, Single(_) | Queries(_));
         if let Some(fusion) = &members.fusion {
@@ -355,21 +320,22 @@ impl SearchInput {
             })
     }
 
-    fn valid_output(&self, mode: SearchMode<'_>) -> bool {
+    fn valid_output(&self, mode: SearchMode<'_>, members: &QueryMembers) -> bool {
         use SearchMode::*;
         let max_limit = match mode {
             Listing => MAX_LISTING_WINDOW,
             Queries(_) => MULTI_QUERY_LIMIT,
             Single(_) | SubQueries(_) => MAX_SEARCH_LIMIT,
         };
-        self.members
+        let effective_limit = self.limit_or_default(members.sub_queries.is_some());
+        members
             .fields
             .as_ref()
             .is_none_or(super::ReturnFields::is_valid)
             && self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
             && self.text_hits.is_none_or(|v| {
                 self.output != Some(OutputMode::Metadata)
-                    && (matches!(mode, SubQueries(_)) || v <= self.effective_limit())
+                    && (matches!(mode, SubQueries(_)) || v <= effective_limit)
             })
             && self.excerpt_chars.is_none_or(|v| {
                 (1..=EXCERPT_CODEPOINTS).contains(&v)
@@ -377,10 +343,7 @@ impl SearchInput {
             })
             && match mode {
                 Listing => {
-                    self.offset
-                        .unwrap_or(0)
-                        .saturating_add(self.effective_limit())
-                        <= MAX_LISTING_WINDOW
+                    self.offset.unwrap_or(0).saturating_add(effective_limit) <= MAX_LISTING_WINDOW
                 }
                 _ => self.offset.is_none(),
             }
@@ -455,6 +418,49 @@ pub(super) fn valid_dense_key(
                     .iter()
                     .all(|each| length(each) && each.len() == vectors[0].len())
         })
+}
+
+impl QueryRequest {
+    /// Whether the request searches by query text or by sub-queries, not by a vector alone or as a listing.
+    pub fn has_text(&self) -> bool {
+        self.search.query.is_some()
+            || self.search.queries.is_some()
+            || self.members.sub_queries.is_some()
+    }
+    /// Whether the request has no ranking: it orders by scalar fields alone.
+    pub fn is_listing(&self) -> bool {
+        !self.has_text() && !self.search.has_dense()
+    }
+    pub fn effective_limit(&self) -> u32 {
+        self.search
+            .limit_or_default(self.members.sub_queries.is_some())
+    }
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use SearchMode::*;
+        let (search, members) = (&self.search, &self.members);
+        let mode = match (
+            search.query.as_deref(),
+            search.queries.as_deref(),
+            members.sub_queries.as_deref(),
+            search.has_dense(),
+        ) {
+            (None, None, None, false) => Listing,
+            (text, None, None, _) => Single(text),
+            (None, Some(queries), None, false) => Queries(queries),
+            (None, None, Some(subs), false) => SubQueries(subs),
+            _ => return Err("invalid_argument"),
+        };
+        if search.valid_input(mode, members)
+            && search.valid_ranking(mode, members)
+            && search.valid_output(mode, members)
+            && search.valid_filters()
+            && valid_deadline(search.deadline_ms)
+        {
+            Ok(())
+        } else {
+            Err("invalid_argument")
+        }
+    }
 }
 
 impl SearchInput {

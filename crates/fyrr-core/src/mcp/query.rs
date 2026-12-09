@@ -9,8 +9,7 @@ use crate::limits::mcp::*;
 use crate::units::ConfigDuration;
 
 /// The members of the JSON `query` request that are no `search` tool arguments,
-/// declared once: the schema of the route flattens them next to `SearchInput`, and
-/// the route splits them off the body with [`QueryMembers::split`].
+/// declared once: `QueryRequest` flattens them next to `SearchInput`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct QueryMembers {
     /// What a hit returns besides its document fields.
@@ -40,23 +39,6 @@ pub struct QueryMembers {
     /// 1-4 caps of at most `max` hits per value of an attribute; the total `limit` still applies. Not with a listing, `queries` or `sub_queries`.
     #[schemars(length(min = 1, max = MAX_CAPS))]
     pub caps: Option<Vec<ValueCap>>,
-}
-
-impl QueryMembers {
-    /// Splits the members off the arguments of a JSON `query` request: the members,
-    /// and the arguments of the `search` tool that are left. `None` when a member does
-    /// not decode.
-    pub fn split(arguments: serde_json::Value) -> Option<(Self, serde_json::Value)> {
-        #[derive(Deserialize)]
-        struct Split {
-            #[serde(flatten)]
-            members: QueryMembers,
-            #[serde(flatten)]
-            rest: serde_json::Map<String, serde_json::Value>,
-        }
-        let split: Split = serde_json::from_value(arguments).ok()?;
-        Some((split.members, serde_json::Value::Object(split.rest)))
-    }
 }
 
 /// The `query_match` member of a JSON `query` request: whether a document

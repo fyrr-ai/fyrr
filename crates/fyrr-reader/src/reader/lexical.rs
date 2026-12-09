@@ -347,7 +347,7 @@ impl PreparedReader {
     /// an index of one document per element and one of one per row together
     /// (the pin test records it); lift it when a newer Lance does.
     /// The terms of `queries` that take edits are bounded, over all attributes.
-    pub(super) fn text_match(&self, args: &SearchInput, queries: &[&str]) -> Result<TextMatch> {
+    pub(super) fn text_match(&self, args: &QueryRequest, queries: &[&str]) -> Result<TextMatch> {
         let mut attributes = Vec::new();
         for named in args.members.query_attributes.iter().flatten() {
             if named.attribute != TextMatch::TEXT {

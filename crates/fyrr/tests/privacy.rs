@@ -1419,6 +1419,7 @@ fn mcp_validation_errors_keep_filter_cursor_and_window_values_private() {
         serde_json::from_value(serde_json::json!({"query":"x","authors":[filter.repeat(512)]}))
             .unwrap();
     let fetch:FetchInput=serde_json::from_value(serde_json::json!({"cursor":cursor,"source_id":"s","root_id":"r","window":{"record_id":"r:0","revision":revision,"start":2,"end":1}})).unwrap();
+    let search = fyrr_core::http_api::QueryRequest::from(search);
     for result in [search.validate(), fetch.validate()] {
         assert_eq!(result, Err("invalid_argument"));
         let error = ToolError {

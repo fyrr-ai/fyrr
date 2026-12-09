@@ -185,56 +185,59 @@ impl JsonRoute {
     fn principal(self) -> bool {
         !matches!(self, Self::List | Self::Report)
     }
-    /// The call its body makes, `None` for a route without one. A body that
-    /// asks for `consistency: "strong"` marks `parts` with [`StrongRead`].
+    /// The call its body makes, `None` for a route without one. The body is
+    /// read once into the route's request type; one that repeats a member, at
+    /// any depth, is refused. A body that asks for `consistency: "strong"`
+    /// marks `parts` with [`StrongRead`].
     fn call(
         self,
         bytes: &[u8],
         parts: &mut axum::http::request::Parts,
     ) -> Option<Result<crate::serve::ToolCall, ReaderError>> {
         use crate::serve::ToolCall;
-        let mut arguments = || {
-            serde_json::from_slice(bytes)
-                .map_err(|_| InvalidArgument)
-                .and_then(|mut arguments| {
-                    if strong_read(&mut arguments)? {
-                        parts.extensions.insert(StrongRead);
-                    }
-                    Ok(arguments)
-                })
+        use fyrr_core::http_api::{
+            AggregateRequest, Consistency, FetchRequest, QueryRequest, RecallRequest,
         };
-        Some(match self {
-            Self::List | Self::Prewarm => return None,
-            Self::Report => Ok(ToolCall::Report),
-            Self::Recall => arguments().and_then(ToolCall::recall),
-            Self::Search => arguments().and_then(ToolCall::query),
-            Self::Fetch => arguments().and_then(|arguments| ToolCall::parse("fetch", arguments)),
-            Self::Aggregate => {
-                arguments().and_then(|arguments| ToolCall::parse("aggregate", arguments))
+        let mut read = |consistency: Option<Consistency>| {
+            if consistency == Some(Consistency::Strong) {
+                parts.extensions.insert(StrongRead);
             }
-        })
+        };
+        let call = match self {
+            Self::List | Self::Prewarm => return None,
+            Self::Report => return Some(Ok(ToolCall::Report)),
+            Self::Search => fyrr_core::mcp::decode_bytes::<QueryRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Search(Box::new(request))
+                }),
+            Self::Fetch => fyrr_core::mcp::decode_bytes::<FetchRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Fetch(request.fetch)
+                }),
+            Self::Aggregate => fyrr_core::mcp::decode_bytes::<AggregateRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Aggregate(Box::new(request.aggregate))
+                }),
+            Self::Recall => fyrr_core::mcp::decode_bytes::<RecallRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Recall(Box::new(request.recall))
+                }),
+        };
+        Some(call.and_then(ToolCall::validated))
     }
 }
 
 /// Set on a JSON call that asked for `consistency: "strong"`.
 #[derive(Clone)]
 struct StrongRead;
-/// Takes `consistency` off the arguments of a JSON call, where it is no
-/// argument of the tool, and says whether it is `strong`; `cached` is the default,
-/// also for `null`.
-fn strong_read(arguments: &mut serde_json::Value) -> Result<bool, ReaderError> {
-    match arguments
-        .as_object_mut()
-        .and_then(|arguments| arguments.remove("consistency"))
-    {
-        None | Some(serde_json::Value::Null) => Ok(false),
-        Some(level) => match level.as_str() {
-            Some("cached") => Ok(false),
-            Some("strong") => Ok(true),
-            _ => Err(InvalidArgument),
-        },
-    }
-}
 
 /// What a request asks of its caller: the roles its route accepts, one of which
 /// the caller needs, and, for a route that names one, the namespace.
@@ -326,6 +329,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             parts,
             bytes,
             message,
+            invalid,
             deadline,
         } = match read_call(request, tool).await {
             Ok(call) => call,
@@ -338,11 +342,14 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             },
             None => None,
         };
-        let (subject, named) =
-            match authenticate_mcp(&state, h, token, &message, deadline, &expected, &needs).await {
-                Ok(admitted) => admitted,
-                Err(response) => return response,
-            };
+        let (subject, named) = match authenticate_mcp(
+            &state, h, token, &message, invalid, deadline, &expected, &needs,
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(response) => return response,
+        };
         request = Request::from_parts(parts, axum::body::Body::from(bytes));
         request.extensions_mut().insert(subject);
         if let Some(named) = named {
@@ -391,6 +398,8 @@ struct Call {
     bytes: axum::body::Bytes,
     /// The MCP message; none for a JSON route.
     message: Option<rmcp::model::ClientJsonRpcMessage>,
+    /// The MCP message names one of its own members twice: no valid request.
+    invalid: bool,
     /// The deadline of its tool call, or the default one, from its arrival.
     deadline: tokio::time::Instant,
 }
@@ -411,18 +420,21 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
                 return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
             }
         };
-    let (message, parsed) = if let Some(route) = tool {
-        (None, route.call(&bytes, &mut parts))
+    let (message, parsed, bytes, invalid, ms) = if let Some(route) = tool {
+        let parsed = route.call(&bytes, &mut parts);
+        let ms = deadline_ms(&parsed);
+        (None, parsed, bytes, false, ms)
     } else {
-        mcp_call(&bytes)
+        let read = mcp_call(&bytes);
+        let bytes = read.forward.map_or(bytes, Into::into);
+        (
+            read.message,
+            read.parsed,
+            bytes,
+            read.invalid,
+            read.deadline_ms,
+        )
     };
-    let ms = parsed
-        .as_ref()
-        .and_then(|result| result.as_ref().ok())
-        .map_or(
-            fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
-            crate::serve::ToolCall::deadline_ms,
-        );
     if let Some(parsed) = parsed {
         parts.extensions.insert(parsed);
     }
@@ -437,30 +449,227 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
         parts,
         bytes,
         message,
+        invalid,
         deadline,
     })
 }
-/// The MCP message of `bytes` and, when it calls a tool, the call parsed.
-fn mcp_call(
+#[cfg(test)]
+thread_local! {
+    /// The full parses of a request body on this thread.
+    static PARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// `parsed`, the result of a full parse of a request body in [`mcp_call`],
+/// which tests count.
+fn full_parse<T>(parsed: T) -> T {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
+    parsed
+}
+/// The deadline that the tool call `parsed` asks for, or the default one.
+fn deadline_ms(parsed: &Option<Result<crate::serve::ToolCall, ReaderError>>) -> u32 {
+    parsed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .map_or(
+            fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
+            crate::serve::ToolCall::deadline_ms,
+        )
+}
+/// What [`mcp_call`] reads of a body.
+struct McpRead {
+    /// The MCP message, which the boundary reads a cancellation from.
+    message: Option<rmcp::model::ClientJsonRpcMessage>,
+    /// The tool call of the message, or its refusal.
+    parsed: Option<Result<crate::serve::ToolCall, ReaderError>>,
+    /// The bytes to forward to rmcp in place of the body, if any.
+    forward: Option<Vec<u8>>,
+    /// The message names one of its own members twice: the reader answers
+    /// it as no valid request.
+    invalid: bool,
+    /// The deadline its call asks for, from its arrival.
+    deadline_ms: u32,
+}
+/// The MCP message of a body, the tool call it makes, and what to forward to
+/// rmcp. The body is read once, into the tree that refuses a repeated or
+/// reserved member; the arguments of a call are moved out of it and the
+/// message is read from the rest. Only a body that tree refuses is read
+/// again: as before, for everything decided before authentication, and to be
+/// answered after it. rmcp keeps the last of repeated members, and a tool
+/// call that repeats one inside its params, at any depth, is refused as JSON
+/// routes are.
+fn mcp_call(bytes: &[u8]) -> McpRead {
+    use fyrr_core::mcp::NotUnique;
+    use rmcp::model::{
+        CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest,
+    };
+    let mut tree = match full_parse(fyrr_core::mcp::unique(bytes)) {
+        Ok(tree) => tree,
+        Err(fault) => {
+            let envelope = full_parse(Envelope::read(bytes));
+            // Until authentication a refused body is read as before: its
+            // message, for the slot of a cancellation, and its call, for the
+            // deadline.
+            let (message, before) = as_before(bytes);
+            let deadline_ms = deadline_ms(&before);
+            // A member of the message itself named twice, known or not, is
+            // answered after authentication.
+            if envelope.as_ref().is_some_and(|envelope| envelope.repeated) {
+                return McpRead {
+                    message,
+                    parsed: before,
+                    forward: None,
+                    invalid: true,
+                    deadline_ms,
+                };
+            }
+            // A repeat inside the params of a call, whatever rmcp would make
+            // of the params, which may be another method or no message: rmcp
+            // is handed the call without its params, and `call_tool` answers
+            // it with the refusal put next to it.
+            let id = envelope.and_then(|envelope| envelope.tool_call_id());
+            if let (NotUnique::Repeat, Some(id)) = (fault, id) {
+                let call = ClientJsonRpcMessage::request(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(
+                        CallToolRequestParams::new(""),
+                    )),
+                    id,
+                );
+                return McpRead {
+                    forward: serde_json::to_vec(&call).ok(),
+                    message,
+                    parsed: Some(Err(InvalidArgument)),
+                    invalid: false,
+                    deadline_ms,
+                };
+            }
+            // Any other message, or no JSON: rmcp answers.
+            return McpRead {
+                message,
+                parsed: before.map(|_| Err(InvalidArgument)),
+                forward: None,
+                invalid: false,
+                deadline_ms,
+            };
+        }
+    };
+    // Arguments that are no object stay, for rmcp to refuse the message.
+    let arguments = tree
+        .pointer_mut("/params/arguments")
+        .filter(|arguments| arguments.is_object())
+        .map(serde_json::Value::take);
+    let message = serde_json::from_value::<ClientJsonRpcMessage>(tree).ok();
+    let parsed = match &message {
+        Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+                &call.params.name,
+                arguments.unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    McpRead {
+        deadline_ms: deadline_ms(&parsed),
+        message,
+        parsed,
+        forward: None,
+        invalid: false,
+    }
+}
+/// The MCP message of `bytes` as rmcp reads it, which keeps the last of
+/// repeated members, and the tool call it makes: the reading of a body before
+/// a repeated member was refused.
+fn as_before(
     bytes: &[u8],
 ) -> (
     Option<rmcp::model::ClientJsonRpcMessage>,
     Option<Result<crate::serve::ToolCall, ReaderError>>,
 ) {
-    let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok();
+    use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
+    let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
     let parsed = match &message {
-        Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
-            rmcp::model::ClientRequest::CallToolRequest(call) => {
-                Some(crate::serve::ToolCall::parse(
-                    &call.params.name,
-                    serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
-                ))
-            }
+        Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+                &call.params.name,
+                serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
+            )),
             _ => None,
         },
         _ => None,
     };
     (message, parsed)
+}
+/// The members of a JSON-RPC message as their JSON text; its params are not
+/// read.
+struct Envelope<'a> {
+    members: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+    /// A member is named twice, or as [`fyrr_core::mcp::RAW_VALUE`].
+    repeated: bool,
+}
+impl<'a> Envelope<'a> {
+    /// The members of the JSON object `bytes`.
+    fn read(bytes: &'a [u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+    /// The id of a `tools/call` request, which has params and neither a
+    /// result nor an error. The id is a JSON string or integer, read from its
+    /// text as it is: any other is none.
+    fn tool_call_id(&self) -> Option<rmcp::model::RequestId> {
+        use rmcp::model::NumberOrString;
+        let member = |name: &str| self.members.get(name).map(|raw| raw.get());
+        let text = |name: &str| serde_json::from_str::<String>(member(name)?).ok();
+        let request = text("jsonrpc")? == "2.0"
+            && text("method")? == "tools/call"
+            && member("params").is_some()
+            && member("result").is_none()
+            && member("error").is_none();
+        let id = member("id").filter(|_| request)?;
+        if id.starts_with('"') {
+            serde_json::from_str::<String>(id)
+                .ok()
+                .map(|id| NumberOrString::String(id.into()))
+        } else {
+            id.parse().ok().map(NumberOrString::Number)
+        }
+    }
+}
+impl<'de> serde::Deserialize<'de> for Envelope<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Envelope<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC message")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Envelope<'de>, A::Error> {
+                let mut envelope = Envelope {
+                    members: std::collections::BTreeMap::new(),
+                    repeated: false,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == fyrr_core::mcp::RAW_VALUE || envelope.members.contains_key(&key) {
+                        envelope.repeated = true;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        envelope.members.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+/// The answer to an MCP message that is no valid request: 400 and the
+/// JSON-RPC error `-32600`, with the `"id": null` of a request whose id
+/// cannot be read.
+fn invalid_request() -> Response {
+    let error = rmcp::ErrorData::invalid_request("a member of the message is named twice", None);
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": error});
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 /// The cancellation that `message` is, if it is one.
 fn cancellation_of(
@@ -489,11 +698,16 @@ async fn accounted(mut request: Request, next: Next) -> Response {
         }),
     )
 }
+/// Authenticates and admits an MCP or JSON request whose body reads as
+/// `message`, and runs a cancellation. A message that is `invalid` is
+/// answered once its caller is admitted, before anything it asks for runs.
+#[allow(clippy::too_many_arguments)]
 async fn authenticate_mcp(
     state: &HttpState,
     h: &fyrr_core::config::HttpConfig,
     token: Option<String>,
     message: &Option<rmcp::model::ClientJsonRpcMessage>,
+    invalid: bool,
     deadline: tokio::time::Instant,
     expected: &str,
     needs: &Needs<'_>,
@@ -536,19 +750,22 @@ async fn authenticate_mcp(
     };
     // Authenticated control traffic has its own concurrency bound and never
     // spends a user's or group's request allowance. IDs remain subject-scoped.
-    if let Some(cancel) = cancellation {
+    if cancellation.is_some() {
         if subject.api_key.is_some() {
             admit().await?;
         }
+    } else if needs.principal {
+        let (principal, groups, identity, read) = admit().await?;
+        subject.identity = Some(identity);
+        subject.read_storage = opened || read;
+        count_principal(state, h, deadline, principal, groups).await?;
+    }
+    if invalid {
+        return Err(invalid_request());
+    }
+    if let Some(cancel) = cancellation {
         return Err(control(state, cancel, fingerprint, &subject.key, deadline).await);
     }
-    if !needs.principal {
-        return Ok((subject, named));
-    }
-    let (principal, groups, identity, read) = admit().await?;
-    subject.identity = Some(identity);
-    subject.read_storage = opened || read;
-    count_principal(state, h, deadline, principal, groups).await?;
     Ok((subject, named))
 }
 /// The caller that `token` authenticates in `namespace`: an API key on a reader

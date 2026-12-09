@@ -19,6 +19,7 @@ use fyrr_core::attributes::{
     AttributeIndex, AttributeIndexes, AttributeSchema, IndexOption, possible_indexes,
 };
 use fyrr_core::config::{Config, ProcessEnvironment};
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::mcp::*;
 use fyrr_core::publication::*;

@@ -52,7 +52,15 @@ instructions.
 ```
 
 Unknown tools and arguments outside the schema return a tool error without
-ending the process. Byte limits (`x-maxUtf8Bytes`) are enforced on every
+ending the process. Over Streamable HTTP, a `tools/call` request in which an
+object inside its `params`, at any depth, names a member twice returns the
+tool error `invalid_argument`, as the JSON routes refuse such a body. A
+message that names one of its own members twice, such as `id` or one it does
+not know, is no valid request: it is answered with HTTP 400 and the JSON-RPC
+error `-32600`. Over stdio rmcp parses the message before the reader sees it:
+of a member repeated inside `arguments` the last one counts, and a call whose
+params name one of their own members twice, such as `name`, is answered with
+a JSON-RPC error (`-32601` for `name`), not with a tool error. Byte limits (`x-maxUtf8Bytes`) are enforced on every
 string before admission, next to the character limits.
 
 ## `search`
