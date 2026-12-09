@@ -59,7 +59,7 @@ pub(crate) async fn reconcile(
             return Ok(None);
         };
         present.extend(p.root_ids.iter().cloned());
-        previous = before.previous.clone();
+        previous.clone_from(&before.previous);
     }
     // The documents delivered since the read, by the digest of their ID, as
     // a quarantined one is: a root named like another's digest spares only itself.
