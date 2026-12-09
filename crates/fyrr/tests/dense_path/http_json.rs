@@ -26,6 +26,90 @@ async fn refusal(
     headers
 }
 
+/// A refused request names at most the member of the schema that failed: no
+/// value and no name the request gives reaches the answer, over the JSON route
+/// or MCP, nor the reader's log (#1085).
+#[tokio::test]
+#[ignore = "real HTTP reader executable, pinned JWKS and local storage; scripts/ci"]
+async fn identity_http_refusals_keep_the_values_of_the_request_private_on_storage() {
+    let (_, issuer_root) = setup();
+    let issuer = Issuer::new(&issuer_root).await;
+    let (worker, _, root, _) = fixture(&issuer).await;
+    let namespace = fyrr_core::config::load(&worker)
+        .unwrap()
+        .config
+        .namespace
+        .name;
+    let reader = Reader::start(&worker, &root, &issuer, 1000, 1000).await;
+    let token = issuer.token("subject-0", json!({}), json!({}));
+    let mut sentinels = crate::common::Sentinels::new();
+    let value = sentinels.mark("refused-value");
+    let key = sentinels.mark("refused-key");
+    let query = format!("/v1/namespaces/{namespace}/query");
+    let mut unknown = json!({"query": "x"});
+    unknown[&key] = json!(value);
+    // A value of another type under a member the schema declares, at the top
+    // and deeper; and a name the schema does not declare, holding a marker,
+    // at the top or in an object where the schema takes none.
+    let cases = [
+        (json!({"query": "x", "limit": value}), json!("limit")),
+        (json!({"query": "x", "limit": [value]}), json!("limit")),
+        (json!({"query": "x", "limit": {"x": value}}), Value::Null),
+        (
+            json!({"query": "x", "limit": [0, {"x": value}]}),
+            Value::Null,
+        ),
+        (
+            json!({"query": "x", "exclude": [{"source_id": "s", "root_id": [value]}]}),
+            json!("exclude[0].root_id"),
+        ),
+        (unknown, Value::Null),
+    ];
+    let mut answers = String::new();
+    for (id, (body, member)) in (20..).zip(&cases) {
+        let response = post(&reader, &token, &query, body).await;
+        assert_eq!(response.status(), 400, "{body}");
+        let answer: Value = response.json().await.unwrap();
+        assert_eq!(answer["error"], "invalid_argument", "{body}");
+        assert_eq!(answer["member"], *member, "{body}");
+        answers.push_str(&answer.to_string());
+        let result = reader.call(&token, id, "search", body.clone()).await;
+        assert_eq!(result["isError"], true, "{body}");
+        assert_eq!(result["structuredContent"]["code"], "invalid_argument");
+        assert_eq!(result["structuredContent"]["member"], *member, "{body}");
+        answers.push_str(&result.to_string());
+    }
+    // Values that fail a bound, and a cursor the reader cannot read, whatever
+    // the answer names.
+    let filter = sentinels.mark("filter");
+    let cursor = sentinels.mark("cursor");
+    let revision = sentinels.mark("window-revision");
+    let fetch = format!("/v1/namespaces/{namespace}/fetch");
+    for (id, (path, tool, body)) in (40..).zip([
+        (
+            &query,
+            "search",
+            json!({"query": "x", "authors": [filter.repeat(512)]}),
+        ),
+        (
+            &fetch,
+            "fetch",
+            json!({"source_id": "s", "root_id": "r", "window": {"record_id": "r:0", "revision": revision, "start": 2, "end": 1}}),
+        ),
+        (&fetch, "fetch", json!({"cursor": cursor})),
+    ]) {
+        let response = post(&reader, &token, path, &body).await;
+        assert!(response.status().is_client_error(), "{body}");
+        answers.push_str(&response.text().await.unwrap());
+        let result = reader.call(&token, id, tool, body.clone()).await;
+        assert_eq!(result["isError"], true, "{body}");
+        answers.push_str(&result.to_string());
+    }
+    for (what, text) in [("answers", answers), ("stderr", reader.stderr_text())] {
+        assert_eq!(sentinels.found_in(&text), Vec::<String>::new(), "{what}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "real HTTP reader executable, pinned JWKS and local storage; scripts/ci"]
 async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
@@ -166,18 +250,26 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         "a denied document is an empty result"
     );
 
-    // Tool errors keep their code, each at its status.
-    for body in [
-        json!({"query":"x","limit":76}),
-        json!({"query":"x","unknown":true}),
-        json!([]),
+    // Tool errors keep their code, each at its status. A refused argument
+    // names the member that failed by its path in the published schema, and
+    // never a key or a value of the body (#1085).
+    let caps = json!({"query":"x","caps":[{"attribute":"author","max":2},{"attribute":"project","max":0}]});
+    let unknown = json!({"query":"x","sentinel-key-7f3a":"sentinel-value-7f3a"});
+    for (body, answer) in [
+        (
+            json!({"query":"x","limit":76}),
+            json!({"error":"invalid_argument","member":"limit"}),
+        ),
+        (
+            caps.clone(),
+            json!({"error":"invalid_argument","member":"caps[1].max"}),
+        ),
+        (unknown.clone(), json!({"error":"invalid_argument"})),
+        (json!([]), json!({"error":"invalid_argument"})),
     ] {
-        refusal(
-            post(&reader, &tokens[0], &query, &body).await,
-            400,
-            "invalid_argument",
-        )
-        .await;
+        let response = post(&reader, &tokens[0], &query, &body).await;
+        assert_eq!(response.status(), 400, "{body}");
+        assert_eq!(response.json::<Value>().await.unwrap(), answer, "{body}");
     }
     // The per-user limit counts each of these: they are spread over two users.
     let text = async |token: &str, path: &str, body: &str| {
@@ -273,6 +365,22 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         if error {
             assert_eq!(result["structuredContent"]["code"], "invalid_argument");
         }
+    }
+    // A refused tool call names the member as the JSON route does, in the
+    // tool's own schema: `caps` is a member of the JSON body only.
+    for (arguments, member) in [
+        (&json!({"query":"x","limit":76}), json!("limit")),
+        (&caps, Value::Null),
+        (&unknown, Value::Null),
+    ] {
+        let result = reader
+            .call(&tokens[1], 10, "search", arguments.clone())
+            .await;
+        assert_eq!(result["isError"], true, "{arguments}");
+        let error = &result["structuredContent"];
+        assert_eq!(error["code"], "invalid_argument", "{arguments}");
+        assert_eq!(error["member"], member, "{arguments}");
+        assert!(!result.to_string().contains("sentinel"), "{result}");
     }
     // A member of the JSON-RPC message itself named twice, known or not,
     // makes no request: the answer is the JSON-RPC error of an invalid
@@ -521,7 +629,7 @@ async fn identity_http_json_query_returns_every_record_and_caps_the_hits_per_aut
     assert_eq!(response.status(), 400);
     assert_eq!(
         response.json::<Value>().await.unwrap(),
-        json!({"error": "invalid_argument"})
+        json!({"error": "invalid_argument", "member": "caps[0]"})
     );
 }
 
