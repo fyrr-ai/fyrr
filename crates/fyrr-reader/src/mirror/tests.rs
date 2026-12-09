@@ -4558,3 +4558,74 @@ async fn nodes_changed_once_published_are_checked_again() {
     assert!(verified(&handle, &blob).await);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// A healthy pinned copy whose nodes have a damaged trailer, without room
+/// for new ones, has no nodes: it is checked whole and served, as main
+/// serves it, also once its object is deleted.
+#[tokio::test]
+async fn a_pinned_copy_with_damaged_nodes_and_no_room_is_served_after_its_object_is_deleted() {
+    let (directory, _, blob, bytes) = verifiable("damaged-trailer").await;
+    let nodes = blob.with_extension("nodes");
+    let mut damaged = std::fs::read(&nodes).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    std::fs::write(&nodes, &damaged).unwrap();
+    let size = bytes.len() as u64;
+    let mirror = bound_mirror(&directory, size + nodes::nodes_len(size) - 1);
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert_eq!(
+        within(store.get_range(&path, 70_000..70_100))
+            .await
+            .unwrap(),
+        bytes[70_000..70_100]
+    );
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    assert!(blob.exists());
+    assert_eq!(handle.totals().requests, 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Two mirrors of one directory that read a pinned copy without room for
+/// its nodes at once share its check: both serve it, also once its object
+/// is deleted, and neither removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_mirrors_share_the_check_of_a_copy_without_nodes() {
+    let (directory, _, blob, bytes) = verifiable("two-mirrors").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let size = bytes.len() as u64;
+    let budget = size + nodes::nodes_len(size) - 1;
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (first, _first_lease) = pinned(&bound_mirror(&directory, budget), &files).await;
+    let (second, _second_lease) = pinned(&bound_mirror(&directory, budget), &files).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let read = |mirror: &Arc<MirrorStore>| {
+        let store = mirror.wrap("s3$bucket", source.clone());
+        let path = path.clone();
+        tokio::spawn(async move { store.get(&path).await?.bytes().await })
+    };
+    // The build waits for the stem's download lock, held here, until the
+    // second mirror has joined it.
+    let stem = first.download_lock(&blob).await.unwrap();
+    let reading = read(&first);
+    within(async {
+        while first.shared.builds.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let joining = read(&second);
+    joined(&second).await;
+    stem.finish().await.unwrap();
+    assert_eq!(within(reading).await.unwrap().unwrap(), bytes);
+    assert_eq!(within(joining).await.unwrap().unwrap(), bytes);
+    assert!(blob.exists());
+    assert_eq!(first.totals().requests + second.totals().requests, 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
