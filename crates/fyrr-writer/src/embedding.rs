@@ -828,71 +828,125 @@ mod tests {
         assert!(other.exists(), "the second request listed the cache again");
     }
 
-    /// A provider that answers each embedding call after `delay`, with the
-    /// number at the end of each text as its vector's values, and counts the
-    /// calls that wait at once.
-    async fn slow_provider(delay: std::time::Duration) -> (String, Arc<[AtomicUsize; 2]>) {
+    /// What [`provider`] saw.
+    #[derive(Default)]
+    struct Seen {
+        /// Requests of every kind, catalog included.
+        requests: AtomicUsize,
+        /// Embedding requests waiting at once now, and at most.
+        waiting: AtomicUsize,
+        most: AtomicUsize,
+        /// Whether the provider has answered 429.
+        throttled: std::sync::atomic::AtomicBool,
+        /// Attempts so far by a batch's least text number.
+        attempts: std::sync::Mutex<BTreeMap<usize, usize>>,
+        /// For each batch whose first attempt came after a 429: the other
+        /// embedding requests waiting then.
+        after_throttle: std::sync::Mutex<Vec<usize>>,
+    }
+
+    /// A provider that answers the embedding call of the batch whose least
+    /// text is "chunk N", on its attempt A, as `plan(N, A)` says (a delay and
+    /// a status), with the number at the end of each text as its vector's
+    /// values when that status is 200.
+    async fn provider(
+        plan: impl Fn(usize, usize) -> (std::time::Duration, u16) + Clone + Send + Sync + 'static,
+    ) -> (String, Arc<Seen>) {
         use axum::routing::{get, post};
-        let counts: Arc<[AtomicUsize; 2]> = Arc::default();
-        let state = counts.clone();
+        let seen = Arc::new(Seen::default());
+        let catalog = seen.clone();
+        let state = seen.clone();
         let app = axum::Router::new()
             .route(
                 "/embeddings/models",
-                get(|| async { axum::Json(serde_json::json!({"data": [{"id": "test/embed"}]})) }),
+                get(move || {
+                    catalog.requests.fetch_add(1, Ordering::SeqCst);
+                    async { axum::Json(serde_json::json!({"data": [{"id": "test/embed"}]})) }
+                }),
             )
             .route(
                 "/embeddings",
                 post(move |axum::Json(body): axum::Json<serde_json::Value>| {
-                    let state = state.clone();
+                    let (seen, plan) = (state.clone(), plan.clone());
                     async move {
-                        let now = state[0].fetch_add(1, Ordering::SeqCst) + 1;
-                        state[1].fetch_max(now, Ordering::SeqCst);
-                        tokio::time::sleep(delay).await;
-                        state[0].fetch_sub(1, Ordering::SeqCst);
-                        let data = body["input"]
+                        use axum::response::IntoResponse;
+                        let numbers = body["input"]
                             .as_array()
                             .unwrap()
                             .iter()
+                            .map(|text| {
+                                let text = text.as_str().unwrap();
+                                text.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
+                            })
+                            .collect::<Vec<_>>();
+                        let least = *numbers.iter().min().unwrap();
+                        seen.requests.fetch_add(1, Ordering::SeqCst);
+                        let others = seen.waiting.fetch_add(1, Ordering::SeqCst);
+                        seen.most.fetch_max(others + 1, Ordering::SeqCst);
+                        let attempt = {
+                            let mut attempts = seen.attempts.lock().unwrap();
+                            let attempt = attempts.entry(least).or_default();
+                            *attempt += 1;
+                            *attempt - 1
+                        };
+                        if attempt == 0 && seen.throttled.load(Ordering::SeqCst) {
+                            seen.after_throttle.lock().unwrap().push(others);
+                        }
+                        let (delay, status) = plan(least, attempt);
+                        tokio::time::sleep(delay).await;
+                        if status == 429 {
+                            seen.throttled.store(true, Ordering::SeqCst);
+                        }
+                        seen.waiting.fetch_sub(1, Ordering::SeqCst);
+                        if status != 200 {
+                            return axum::http::StatusCode::from_u16(status)
+                                .unwrap()
+                                .into_response();
+                        }
+                        let data = numbers
+                            .iter()
                             .enumerate()
-                            .map(|(index, text)| {
-                                let n: f32 = text
-                                    .as_str()
-                                    .unwrap()
-                                    .rsplit(' ')
-                                    .next()
-                                    .unwrap()
-                                    .parse()
-                                    .unwrap();
-                                serde_json::json!({"index": index, "embedding": vec![n + 1.0; 512]})
+                            .map(|(index, n)| {
+                                serde_json::json!({"index": index, "embedding": vec![*n as f32 + 1.0; 512]})
                             })
                             .collect::<Vec<_>>();
                         axum::Json(serde_json::json!({"model": "test/embed", "data": data}))
+                            .into_response()
                     }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (endpoint, counts)
+        (endpoint, seen)
     }
 
-    /// The batches of a text's chunks are embedded `BATCHES_AT_ONCE` at a time,
-    /// and their vectors come back in the order of the texts; each call
-    /// reserves as before. 1,280 texts in batches of 32 against a provider that
-    /// answers after 50 ms.
-    #[tokio::test]
-    async fn text_batches_are_embedded_four_at_a_time_in_their_order() {
-        let scratch = Scratch::new();
-        let (endpoint, counts) = slow_provider(std::time::Duration::from_millis(50)).await;
+    /// An embedding of `scratch` against `endpoint`, in batches of 32, where
+    /// each call reserves 1.
+    async fn embedding_against(scratch: &Scratch, endpoint: &str) -> WriterEmbedding {
         let config = scratch_config(
-            &scratch,
+            scratch,
             &format!(
                 "endpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\nbatch_size=32\n\
                  spend={{limit_microusd=1000,max_call_microusd=1}}"
             ),
         );
-        let mut embedding = WriterEmbedding::open(&config, "source").await.unwrap();
-        let texts: Vec<String> = (0..1280).map(|n| format!("chunk {n}")).collect();
+        WriterEmbedding::open(&config, "source").await.unwrap()
+    }
+
+    fn chunks(numbers: std::ops::Range<usize>) -> Vec<String> {
+        numbers.map(|n| format!("chunk {n}")).collect()
+    }
+
+    /// The batches of a text's chunks are embedded four at a time, each call
+    /// reserving as before. 1,280 texts in batches of 32 against a provider
+    /// that answers after 50 ms.
+    #[tokio::test]
+    async fn text_batches_are_embedded_four_at_a_time() {
+        let scratch = Scratch::new();
+        let (endpoint, seen) = provider(|_, _| (std::time::Duration::from_millis(50), 200)).await;
+        let mut embedding = embedding_against(&scratch, &endpoint).await;
+        let texts = chunks(0..1280);
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let started = std::time::Instant::now();
         let vectors = embedding.embed(&texts).await.unwrap();
@@ -900,13 +954,74 @@ mod tests {
         for (n, vector) in vectors.iter().enumerate() {
             assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
         }
-        assert_eq!(counts[1].load(Ordering::SeqCst), 4, "calls at once");
+        assert_eq!(seen.most.load(Ordering::SeqCst), 4, "calls at once");
         let stats = &embedding.stats;
         assert_eq!(
             (stats.calls, stats.embedding_calls, stats.reserved_microusd),
             (41, 40, 41),
             "{elapsed:?}"
         );
+    }
+
+    /// When a batch fails, no other goes out and the batches already sent
+    /// finish: what they reserved is reported with the failure, and their
+    /// vectors, paid for, are cached.
+    #[tokio::test]
+    async fn a_failed_batch_reports_and_keeps_the_batches_sent_with_it() {
+        let scratch = Scratch::new();
+        let (endpoint, seen) = provider(|least, attempt| match (least, attempt) {
+            (0, 0) => (std::time::Duration::from_millis(10), 400),
+            _ => (std::time::Duration::from_millis(200), 200),
+        })
+        .await;
+        let mut embedding = embedding_against(&scratch, &endpoint).await;
+        let texts = chunks(0..256);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        assert!(embedding.embed(&texts).await.is_err());
+        let requests = seen.requests.load(Ordering::SeqCst) as u64;
+        assert_eq!(
+            requests, 5,
+            "the model check and the four batches sent at once"
+        );
+        let stats = embedding.stats;
+        assert_eq!(
+            (stats.calls, stats.reserved_microusd),
+            (requests, requests),
+            "what was reserved is reported"
+        );
+        // Again: the failed batch and the four never sent go out (160
+        // texts, 5 calls); the three that succeeded were cached.
+        let vectors = embedding.embed(&texts).await.unwrap();
+        for (n, vector) in vectors.iter().enumerate() {
+            assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
+        }
+        assert_eq!(
+            seen.requests.load(Ordering::SeqCst) as u64,
+            requests + 5,
+            "the batches that succeeded were cached"
+        );
+    }
+
+    /// Once the provider answers 429, the text's next batches go out one at a
+    /// time: none starts while another call of the text waits.
+    #[tokio::test]
+    async fn a_throttled_text_sends_its_next_batches_one_at_a_time() {
+        let scratch = Scratch::new();
+        let (endpoint, seen) = provider(|least, attempt| match (least, attempt) {
+            (0, 0) => (std::time::Duration::from_millis(10), 429),
+            _ => (std::time::Duration::from_millis(50), 200),
+        })
+        .await;
+        let mut embedding = embedding_against(&scratch, &endpoint).await;
+        let texts = chunks(0..320);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let vectors = embedding.embed(&texts).await.unwrap();
+        for (n, vector) in vectors.iter().enumerate() {
+            assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
+        }
+        let after = seen.after_throttle.lock().unwrap().clone();
+        assert_eq!(after.len(), 6, "batches sent after the 429: {after:?}");
+        assert_eq!(after, vec![0; 6], "calls waiting when each was sent");
     }
 
     fn scratch_config(scratch: &Scratch, embedding: &str) -> Config {
