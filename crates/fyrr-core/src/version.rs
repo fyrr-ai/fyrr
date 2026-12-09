@@ -102,18 +102,14 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// The version this build writes. Its major is the only major it reads.
     const VERSION: SchemaVersion;
 
-    /// Whether [`Self::check_document`] reads the members. A contract that
-    /// does not is read in one pass when the document reads as `Self`.
-    const CHECKS_DOCUMENT: bool = false;
+    /// Checks on the members of the document before it is read as `Self`: what
+    /// the typed form cannot tell, such as a field that is absent and defaulted.
+    /// A contract without them is read in one pass when the document reads as
+    /// `Self`.
+    const CHECK_DOCUMENT: Option<fn(&Members<'_>) -> Result<(), String>> = None;
 
     /// The `schema_version` of the document read.
     fn schema_version(&self) -> SchemaVersion;
-
-    /// Checks on the members of the document before it is read as `Self`: what
-    /// the typed form cannot tell, such as a field that is absent and defaulted.
-    fn check_document(_members: &Members<'_>) -> Result<(), String> {
-        Ok(())
-    }
 
     /// Semantic checks beyond the JSON shape. Messages must not contain
     /// document values (identities, tokens, text).
@@ -178,12 +174,12 @@ pub(crate) fn check_compatible(
 /// pass over the bytes after a check that all of them are UTF-8, which the
 /// typed read does not make of a member it skips. Any other document is read
 /// as before, its members first, with no tree of the body, for the version
-/// and `check_document`; then as `T` from its bytes, so a data error has its
+/// and [`Contract::CHECK_DOCUMENT`]; then as `T` from its bytes, so a data error has its
 /// line and column. Both ways read every document to the same value or the
 /// same refusal; an array, which `T` would read by position, never takes the
 /// first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-    if !T::CHECKS_DOCUMENT
+    if T::CHECK_DOCUMENT.is_none()
         && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
         && let Ok(text) = std::str::from_utf8(bytes)
         && let Ok(document) = serde_json::from_str::<T>(text)
@@ -213,10 +209,12 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
             .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
     };
     check_compatible(T::NAME, T::VERSION, version)?;
-    T::check_document(&members).map_err(|message| ContractError::Invalid {
-        contract: T::NAME,
-        message,
-    })?;
+    if let Some(check) = T::CHECK_DOCUMENT {
+        check(&members).map_err(|message| ContractError::Invalid {
+            contract: T::NAME,
+            message,
+        })?;
+    }
     let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
     validated(document)
 }
@@ -394,7 +392,7 @@ mod tests {
     }
 
     /// `parse_contract` as it read every document before it had a path of one
-    /// read: the members first, for the version and `check_document`, then the
+    /// read: the members first, for the version and `CHECK_DOCUMENT`, then the
     /// typed read. The outcome every document must keep.
     fn reference_parse<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
         let members: Members<'_> = match serde_json::from_slice(bytes) {
@@ -417,10 +415,12 @@ mod tests {
                 .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
         };
         check_compatible(T::NAME, T::VERSION, version)?;
-        T::check_document(&members).map_err(|message| ContractError::Invalid {
-            contract: T::NAME,
-            message,
-        })?;
+        if let Some(check) = T::CHECK_DOCUMENT {
+            check(&members).map_err(|message| ContractError::Invalid {
+                contract: T::NAME,
+                message,
+            })?;
+        }
         let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
         document
             .validate()
@@ -528,6 +528,26 @@ mod tests {
                 }
                 tried += 1;
             }
+            if T::CHECK_DOCUMENT.is_some() {
+                // A member the typed read would default, which the check
+                // refuses.
+                let bytes = with(&|m| {
+                    if let Some(settings) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                        settings.remove("retrieval");
+                    }
+                });
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: no settings.retrieval");
+                assert_eq!(
+                    read.map(drop),
+                    Err(ContractError::Invalid {
+                        contract: T::NAME,
+                        message: "settings.retrieval is missing".into(),
+                    }),
+                    "{path:?}: no settings.retrieval"
+                );
+                tried += 1;
+            }
             // A byte that is no UTF-8 where it is skipped, where it is read and
             // in a name: each document is refused, as it was.
             let marker = "utf8-marker";
@@ -620,5 +640,15 @@ mod tests {
             same_outcome::<crate::provider::ProviderInfo>(&mut rng),
         ];
         assert!(tried.iter().all(|tried| *tried > 0));
+        // Every contract with golden documents, and `IndexedIdentity`, which
+        // reads those of `IdentityArtifact`.
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let contracts = std::fs::read_dir(root.join("../../fixtures/contracts"))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
+            .count();
+        assert_eq!(tried.len(), contracts + 1);
     }
 }

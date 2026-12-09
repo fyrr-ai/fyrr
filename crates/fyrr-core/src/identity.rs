@@ -342,14 +342,11 @@ impl<'de> Deserialize<'de> for IndexedIdentity {
 impl Contract for IndexedIdentity {
     const NAME: &'static str = IdentityArtifact::NAME;
     const VERSION: SchemaVersion = IdentityArtifact::VERSION;
-    const CHECKS_DOCUMENT: bool = IdentityArtifact::CHECKS_DOCUMENT;
+    const CHECK_DOCUMENT: Option<fn(&crate::version::Members<'_>) -> Result<(), String>> =
+        IdentityArtifact::CHECK_DOCUMENT;
 
     fn schema_version(&self) -> SchemaVersion {
         self.artifact.schema_version
-    }
-
-    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
-        IdentityArtifact::check_document(members)
     }
 
     fn validate(&self) -> Result<(), String> {

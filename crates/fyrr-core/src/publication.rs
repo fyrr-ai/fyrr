@@ -244,13 +244,11 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    const CHECKS_DOCUMENT: bool = true;
+    const CHECK_DOCUMENT: Option<fn(&crate::version::Members<'_>) -> Result<(), String>> =
+        Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
-    }
-    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
-        NamespaceSettings::check_complete(members)
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
@@ -534,14 +532,11 @@ pub struct Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
-    const CHECKS_DOCUMENT: bool = true;
+    const CHECK_DOCUMENT: Option<fn(&crate::version::Members<'_>) -> Result<(), String>> =
+        Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
-    }
-
-    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
-        NamespaceSettings::check_complete(members)
     }
 
     fn validate(&self) -> Result<(), String> {
