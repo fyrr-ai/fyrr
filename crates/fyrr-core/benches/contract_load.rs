@@ -108,11 +108,18 @@ fn identity(users: usize) {
         bytes.len() as f64 / 1_048_576.0
     );
     let repeat = 7;
+    // Each stage's time includes dropping what it builds, so the stages add up
+    // to more than `parse_contract`, which drops its reads once.
     report(&format!("identity {users}: digest"), repeat, || {
         black_box(fyrr_core::limits::digest(&bytes));
     });
-    // `parse_contract`'s first read: the members, for the version and
-    // `check_document`.
+    // `parse_contract`'s check before its one read.
+    report(&format!("identity {users}: utf-8 check"), repeat, || {
+        black_box(std::str::from_utf8(&bytes).unwrap());
+    });
+    // The read before the typed one that `parse_contract` made of every
+    // document before #1083: the members, for the version and
+    // `CHECK_DOCUMENT`.
     report(&format!("identity {users}: first read"), repeat, || {
         let members: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
             serde_json::from_slice(&bytes).unwrap();
