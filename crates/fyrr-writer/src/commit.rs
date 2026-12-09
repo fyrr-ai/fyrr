@@ -255,7 +255,10 @@ async fn tick(
     let idle = group::idle(config, &head, &policy, &mut read, pins).await?;
     stage(stage_timings, "idle_check", idle_start);
     if idle {
-        let (receipt, maintenance) = served_receipt(config, &head).await?;
+        let receipt_start = std::time::Instant::now();
+        let receipt = served_receipt(config, &head).await;
+        stage(stage_timings, "receipt", receipt_start);
+        let (receipt, maintenance) = receipt?;
         let tick = Tick {
             published: false,
             maintenance,

@@ -27,6 +27,7 @@ IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 KEYCLOAK = ("external: keycloak",)
+LIFECYCLE = ("local: publication-lifecycle",)
 # `local storage` in rows that each take less than the quick tier: the
 # writer's three, the reader's three.
 WRITER = ("local storage: idle writer", "local storage: writer service", "local storage: writer")
@@ -105,6 +106,11 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Pulling a directory from Keycloak: only the Keycloak fixture's cases
     # (`directory_ops`) read what it keeps of a user.
     ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),
+    # The stages a commit times (`writer commit --stage-timings`): only
+    # `publication_lifecycle` checks their order.
+    ("crates/fyrr-writer/src/commit.rs", LIFECYCLE),
+    ("crates/fyrr-writer/src/commit/group.rs", LIFECYCLE),
+    ("crates/fyrr-writer/src/commit/indexes.rs", LIFECYCLE),
 )
 # The workflow that runs these rows, and the table that shards them
 # (`scripts/ci-shards.json`): a change to either runs every row it can name.

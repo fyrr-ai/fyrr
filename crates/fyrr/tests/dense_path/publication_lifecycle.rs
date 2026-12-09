@@ -1,6 +1,6 @@
 //! Publication lifecycle through separate CLI hosts and the owned RustFS.
 use super::hosts::{host_command, publication, worker_sync};
-use super::incremental_source::{fixture, input, publish};
+use super::incremental_source::{fixture, fixture_host, input, publish};
 use super::*;
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
@@ -153,7 +153,30 @@ async fn broad_audit_detects_content_grant_and_key_changes_on_storage() {
 #[ignore = "real CLI and RustFS; scripts/ci"]
 async fn committer_indexes_and_stale_prepared_acl_on_storage() {
     {
-        let (config, commit, root) = fixture();
+        let (config, commit, root) = fixture_host(768, false);
+        // The first publication adds the attribute columns and builds every
+        // index, one line each; a group after it appends to them (#1094).
+        assert_groups(&timed_commit(&commit), &first_group());
+        // A tick with nothing to commit reads the receipt of what is served.
+        assert_eq!(timed_commit(&commit), ["idle_check", "receipt"]);
+        // A changed identity alone is published by a group that commits no data.
+        let text = std::fs::read_to_string(&commit).unwrap();
+        let readers = "stdio_readers = [\"grp:allow\"]";
+        let other = "stdio_readers = [\"grp:allow\", \"grp:deny\"]";
+        std::fs::write(&commit, text.replace_exactly(readers, other, 1)).unwrap();
+        assert_eq!(
+            timed_commit(&commit),
+            [
+                "idle_check",
+                "pending",
+                "envelopes",
+                "grants",
+                "data_commit",
+                "receipt"
+            ]
+        );
+        std::fs::write(&commit, text).unwrap();
+        publish(&commit);
         worker_sync(
             &config,
             &["incremental", "--kind", "permissions", "--kind", "members"],
@@ -164,21 +187,10 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
             json!({"epoch":1,"content":[[doc("a","r1","fixture document 1"),doc("b","r1","fixture document 2")]]}),
         );
         worker_sync(&config, &["incremental", "--kind", "content"]);
-        let result = host_command(&commit)
-            .args(["writer", "commit", "--stage-timings"])
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{}", report(&result));
-        // A first publication adds the attribute columns and builds every index,
-        // one line each; it appends to none (#1094).
-        let first = stages(&result.stderr);
-        for stage in ["attribute_columns", "attribute_indexes"]
-            .into_iter()
-            .chain(INDEX_NAMES)
-        {
-            assert!(first.contains(&stage), "{stage}: {first:?}");
-        }
-        assert!(!first.contains(&"index_append"), "{first:?}");
+        // A later publication times every step of its groups, in order, the
+        // read-back and the index append included, after the idle check and
+        // before the receipt (#1094).
+        assert_groups(&timed_commit(&commit), &LATER_GROUP);
         success(&commit, &["writer", "verify"]);
         let mut client = super::mcp::Mcp::open(&config);
         let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
@@ -202,38 +214,7 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
                 json!({"epoch":3,"permissions":[[{"id":"a","revision":"p2","readers":[]}]]}),
             );
             worker_sync(&config, &["incremental", "--kind", "permissions"]);
-            let result = host_command(&commit)
-                .args(["writer", "commit", "--stage-timings"])
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{}", report(&result));
-            // A later publication times every step of its groups, in order, the
-            // read-back and the index append included, after the idle check and
-            // before the receipt (#1094).
-            let later = stages(&result.stderr);
-            assert_eq!(later.first(), Some(&"idle_check"), "{later:?}");
-            assert_eq!(later.last(), Some(&"receipt"), "{later:?}");
-            let groups: Vec<_> = later[1..later.len() - 1]
-                .split_inclusive(|stage| *stage == "publication")
-                .collect();
-            assert!(!groups.is_empty(), "{later:?}");
-            for group in groups {
-                assert_eq!(
-                    group,
-                    [
-                        "pending",
-                        "envelopes",
-                        "grants",
-                        "data_commit",
-                        "verify",
-                        "listings",
-                        "index_append",
-                        "attribute_indexes",
-                        "publication",
-                    ],
-                    "{later:?}"
-                );
-            }
+            assert_groups(&timed_commit(&commit), &LATER_GROUP);
             success(&commit, &["writer", "verify"]);
             let mut client = super::mcp::Mcp::open(&config);
             let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
@@ -866,6 +847,66 @@ const INDEX_NAMES: [&str; 12] = [
     "attributes_idx",
     "fts_idx",
 ];
+
+/// The stages of a group that publishes after the first publication.
+const LATER_GROUP: [&str; 9] = [
+    "pending",
+    "envelopes",
+    "grants",
+    "data_commit",
+    "verify",
+    "listings",
+    "index_append",
+    "attribute_indexes",
+    "publication",
+];
+
+/// The stages of the group of a first publication: it adds the attribute
+/// columns and builds every index instead of appending to them.
+fn first_group() -> Vec<&'static str> {
+    let built = ["attribute_columns"].into_iter().chain(INDEX_NAMES);
+    (LATER_GROUP[..6].iter().copied())
+        .chain(built)
+        .chain(LATER_GROUP[7..].iter().copied())
+        .collect()
+}
+
+/// That a commit's `stages` are the idle check, a group of `first`, any later
+/// groups, and the receipt.
+fn assert_groups(stages: &[String], first: &[&str]) {
+    assert_eq!(
+        stages.first().map(String::as_str),
+        Some("idle_check"),
+        "{stages:?}"
+    );
+    assert_eq!(
+        stages.last().map(String::as_str),
+        Some("receipt"),
+        "{stages:?}"
+    );
+    let groups: Vec<_> = stages[1..stages.len() - 1]
+        .split_inclusive(|stage| stage == "publication")
+        .collect();
+    assert!(!groups.is_empty(), "{stages:?}");
+    for (at, group) in groups.into_iter().enumerate() {
+        let expected = if at == 0 { first } else { &LATER_GROUP[..] };
+        assert_eq!(group, expected, "{stages:?}");
+    }
+}
+
+/// The stages `writer commit --stage-timings` wrote, in order, of a commit that
+/// succeeded.
+fn timed_commit(commit: &Path) -> Vec<String> {
+    let result = host_command(commit)
+        .args(["writer", "commit", "--stage-timings"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", report(&result));
+    stages(&result.stderr)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
 
 /// The stages of `writer commit --stage-timings`, in the order it wrote them.
 fn stages(stderr: &[u8]) -> Vec<&str> {
