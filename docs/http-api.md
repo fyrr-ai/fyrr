@@ -797,7 +797,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
-| `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject its content version changed, or was issued by another release of the reader. |
+| `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
 | `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |

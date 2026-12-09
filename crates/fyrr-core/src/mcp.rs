@@ -180,7 +180,7 @@ impl ErrorCode {
             Self::DeadlineExceeded => "the request deadline passed",
             Self::Cancelled => "the request was cancelled",
             Self::StaleCursor => {
-                "the cursor is expired, belongs to another subject or its content version changed"
+                "the cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader"
             }
             Self::Busy => {
                 "the namespace concurrency cap, queue or per-call work budget is exhausted"
