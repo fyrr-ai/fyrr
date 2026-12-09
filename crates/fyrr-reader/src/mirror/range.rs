@@ -117,8 +117,15 @@ impl MirrorStore {
     }
     /// The size the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
+        self.expected(blob).map(|expected| expected.size)
+    }
+    /// The digest the publication of this handle states for the object behind `blob`.
+    pub(super) fn expected_digest(&self, blob: &std::path::Path) -> Option<String> {
+        self.expected(blob).map(|expected| expected.digest.clone())
+    }
+    fn expected(&self, blob: &std::path::Path) -> Option<&Expected> {
         let name = blob.file_name()?.to_str()?;
-        self.files.as_ref()?.get(name).map(|expected| expected.size)
+        self.files.as_ref()?.get(name)
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -512,11 +519,16 @@ impl MirrorStore {
         let locked = self.locked().await.map_err(|_| Self::failure())?;
         // The complete file, published or being downloaded, supersedes pages.
         // A partial left by a failed download is removed rather than obeyed.
-        let partial = blob.with_extension("partial");
-        if partial.exists() {
-            Self::remove_idle_partial(&partial).map_err(|_| Self::failure())?;
+        let (partial, nodes) = (
+            blob.with_extension("partial"),
+            blob.with_extension("npartial"),
+        );
+        for partial in [&partial, &nodes] {
+            if partial.exists() {
+                Self::remove_idle_partial(partial).map_err(|_| Self::failure())?;
+            }
         }
-        if blob.symlink_metadata().is_ok() || partial.exists() {
+        if blob.symlink_metadata().is_ok() || partial.exists() || nodes.exists() {
             return Ok(None);
         }
         if let Some(pages) = Self::open_pages(blob, size).map_err(|_| Self::failure())? {

@@ -72,11 +72,9 @@ impl MirrorStore {
         self.manifest_size(file)
             .is_some_and(|size| size != metadata.len())
     }
-    /// Removes a complete copy and its checksum; the caller holds the global locks.
-    fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
-        Self::remove_partial(&file.with_extension("checksum")).map_err(|_| Self::failure())?;
-        crate::sync::lock(&self.shared.verified).remove(file);
-        Verifications::forget(file);
+    /// Removes a complete copy and its nodes; the caller holds the global locks.
+    pub(super) fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
+        Self::remove_partial(&file.with_extension("nodes")).map_err(|_| Self::failure())?;
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
     /// This mirror reading through `original` under the Lance `store_prefix`.
@@ -234,30 +232,23 @@ impl MirrorStore {
         if crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
-        while let Some((opened, metadata)) = self
-            .open_verified_blob(&file)
+        // Nothing here holds a lock, so a copy without valid nodes may be
+        // built them again first.
+        let digest = self.expected_digest(&file);
+        let evict = fill.is_none_or(|fill| fill.evict);
+        // The trailer names the digest, which names the length, so a copy
+        // found stale has a manifest that states another length for it: it
+        // is discarded under its download lock below, where no other reader
+        // replaces it meanwhile.
+        if let Some(opened) = self
+            .open_or_rebuild(&file, digest.as_deref(), self.manifest_size(&file), evict)
             .await
             .map_err(|_| Self::failure())?
+            && !self.stale_length(&file, &opened.metadata)
         {
-            if !self.stale_length(&file, &metadata) {
-                let result = Self::blob_result(location, file, options, opened, metadata)?;
-                self.record(&counters, Io::Hit, 1);
-                return Ok(result);
-            }
-            // Only the copy found stale is discarded. One another reader put
-            // in its place meanwhile is checked as this one was: served if it
-            // has the manifest's length, discarded otherwise. The copy is held
-            // open until then, so its inode is not reused.
-            let _lock = self.shared.lock.lock().await;
-            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-            if file
-                .symlink_metadata()
-                .is_ok_and(|now| now.ino() == metadata.ino())
-            {
-                self.discard_blob(&file)?;
-                break;
-            }
-            drop(opened);
+            let result = self.blob_result(location, options, opened)?;
+            self.record(&counters, Io::Hit, 1);
+            return Ok(result);
         }
         // A complete file that failed verification is downloaded again whole.
         let unverified = file.symlink_metadata().is_ok();
@@ -266,12 +257,14 @@ impl MirrorStore {
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
             && (size > self.shared.whole_bytes || !self.whole_fits(&file, size).await?)
         {
-            if size > self.shared.max_bytes {
+            // Kept nowhere: neither whole with its nodes nor in pages.
+            let whole = size.saturating_add(nodes::nodes_len(size));
+            if whole > self.shared.max_bytes && !self.pages_fit(size) {
                 Self::remember_oversized(&self.shared.oversized, file);
                 return self.pass_through(location, options, &counters).await;
             }
-            // An object that fits the mirror whole but not with its page map
-            // is downloaded whole below: pages could not keep it.
+            // Pages come first; an object that fits the mirror whole but not
+            // with its page map is downloaded whole below.
             if self.pages_fit(size) {
                 let range = range.as_range(size).map_err(|source| Error::Generic {
                     store: "fyrr immutable mirror",
@@ -308,15 +301,19 @@ impl MirrorStore {
         // A fill states the size of the publication it warms; otherwise the
         // pinned manifest does.
         let expected = fill.map(|f| f.size).or(stated);
+        let digest = self.expected_digest(&file);
         let temporary = file.with_extension("partial");
+        let temporary_nodes = file.with_extension("npartial");
         let mut locked = self.locked().await.map_err(|_| Self::failure())?;
-        if let Some((opened, metadata)) = self
-            .open_verified_blob(&file)
+        // Under the locks a missing or invalid trailer only filters: a build
+        // here would wait on the download lock the caller holds.
+        if let Some(opened) = self
+            .open_blob(&file, digest.as_deref())
             .await
             .map_err(|_| Self::failure())?
         {
-            if !self.stale_length(&file, &metadata) {
-                let result = Self::blob_result(location, file, options, opened, metadata)?;
+            if !self.stale_length(&file, &opened.metadata) {
+                let result = self.blob_result(location, options, opened)?;
                 self.record(counters, Io::Hit, 1);
                 return Ok(result);
             }
@@ -343,18 +340,25 @@ impl MirrorStore {
         // counts them, as main does, and without room answers from the head.
         if let Some(size) = expected {
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
+            Self::remove_partial(&temporary_nodes).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
-            let paged_room = evict
-                && std::fs::symlink_metadata(file.with_extension("sparse"))
-                    .is_ok_and(|pages| pages.len() >= size);
-            let room = if size > self.shared.max_bytes {
-                Self::remember_oversized(&self.shared.oversized, file.clone());
+            let whole = size.saturating_add(nodes::nodes_len(size));
+            let paged = |extension| {
+                std::fs::symlink_metadata(file.with_extension(extension)).map_or(0, |m| m.len())
+            };
+            let paged_room =
+                evict && paged("sparse") > 0 && paged("sparse") + paged("map") >= whole;
+            let room = if whole > self.shared.max_bytes {
+                // Kept nowhere: neither whole nor, for a ranged class, in pages.
+                if !(self.ranged_class(location) && self.pages_fit(size)) {
+                    Self::remember_oversized(&self.shared.oversized, file.clone());
+                }
                 false
             } else if paged_room {
                 true
             } else {
                 let room;
-                (locked, room) = self.room(locked, size, evict).await?;
+                (locked, room) = self.room(locked, whole, evict).await?;
                 room
             };
             if !room {
@@ -365,16 +369,9 @@ impl MirrorStore {
                 return self.pass_through(location, options, counters).await;
             }
             if !paged_room {
-                let output = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&temporary)
-                    .map_err(|_| Self::failure())?;
-                output.set_len(size).map_err(|_| Self::failure())?;
                 // A partial that is left by a failed, cancelled or finished download
                 // is removed with its download lock, under the host lock.
-                reserved = Some(output);
+                reserved = Some(Self::reserve_download(&file, size)?);
             }
         }
         drop(locked);
@@ -385,35 +382,33 @@ impl MirrorStore {
         if expected.is_some_and(|size| size != metadata.size) {
             return Err(Self::failure());
         }
-        if metadata.size > self.shared.max_bytes {
-            Self::remember_oversized(&self.shared.oversized, file);
+        let whole = metadata
+            .size
+            .saturating_add(nodes::nodes_len(metadata.size));
+        if whole > self.shared.max_bytes {
+            if !(self.ranged_class(location) && self.pages_fit(metadata.size)) {
+                Self::remember_oversized(&self.shared.oversized, file);
+            }
             return self.pass_through(location, options, counters).await;
         }
-        let mut output = if let Some(reserved) = reserved {
+        let (mut output, nodes) = if let Some(reserved) = reserved {
             reserved
         } else {
             let locked = self.locked().await.map_err(|_| Self::failure())?;
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
+            Self::remove_partial(&temporary_nodes).map_err(|_| Self::failure())?;
             // The complete file supersedes any pages of the same object; their
             // room is released before the complete file reserves its own.
             self.remove_pages(&file).map_err(|_| Self::failure())?;
-            let (locked, room) = self.room(locked, metadata.size, true).await?;
+            let (locked, room) = self.room(locked, whole, true).await?;
             if !room {
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
-            let output = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| Self::failure())?;
-            // Sparse length reserves capacity across all processes before downloading.
-            output.set_len(metadata.size).map_err(|_| Self::failure())?;
-            output
+            Self::reserve_download(&file, metadata.size)?
         };
+        let mut nodes = nodes::NodesWriter::new(nodes, metadata.size);
         let mut stream = download.into_stream();
-        let mut hasher = Sha256::new();
         let mut written = 0u64;
         let mut batch = Vec::new();
         let mut batched = 0;
@@ -431,8 +426,8 @@ impl MirrorStore {
                 batch.push(chunk);
             }
             if !batch.is_empty() && (ended || batched >= Self::WRITE_BATCH) {
-                (output, hasher) = self
-                    .write_chunks(output, hasher, std::mem::take(&mut batch))
+                (output, nodes) = self
+                    .write_chunks(output, nodes, std::mem::take(&mut batch))
                     .await?;
                 self.record(counters, Io::Bytes, batched as u64);
                 batched = 0;
@@ -453,54 +448,98 @@ impl MirrorStore {
         // Off the runtime, as the writes above; the locks go with it, so a
         // caller that gives up meanwhile does not release them before the
         // blob is published.
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let root = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
             // Dropped in reverse: the host lock goes first, so a task of this
             // process that takes the in-process lock next finds it free.
             let _lock = lock;
             let _host = host;
-            let checksum = blob.with_extension("checksum");
-            // Readers never trust a checksum until it matches the complete immutable blob.
-            let mut proof = Self::private_file(&checksum, true)?;
-            proof.set_len(0)?;
-            proof.rewind()?;
-            write!(proof, "{}", hex::encode(hasher.finalize()))?;
-            // Both files are recoverable. Restart verifies their size and checksum.
+            let (root, _) = nodes.finish()?;
+            // A copy of other bytes than the publication names is not kept.
+            if digest.as_ref().is_some_and(|digest| *digest != root) {
+                return Ok(None);
+            }
+            // Both files are recoverable: a restart removes an idle partial,
+            // and nodes without their blob.
             #[cfg(test)]
-            tests::pause("proof");
+            tests::pause("nodes");
             #[cfg(test)]
             mirror.shared.write_hold.wait(true);
+            std::fs::rename(&temporary_nodes, blob.with_extension("nodes"))?;
+            #[cfg(test)]
+            tests::pause("renamed_nodes");
             std::fs::rename(&temporary, &blob)?;
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
             #[cfg(test)]
             tests::pause("published");
-            crate::sync::lock(&mirror.shared.verified)
-                .insert(blob, CachedFile::of(&output.metadata()?));
-            Ok(())
+            Ok(Some(root))
         })
         .await
         .map_err(|_| Self::failure())?
         .map_err(|_| Self::failure())?;
-        let (opened, metadata) = self
-            .open_verified_blob(&file)
+        let Some(root) = root else {
+            Self::digest_mismatch(&file);
+            return Err(Self::failure());
+        };
+        // Still under the download lock, so this open only filters too.
+        let opened = self
+            .open_blob(&file, Some(&root))
             .await
             .map_err(|_| Self::failure())?
             .ok_or_else(Self::failure)?;
-        Self::blob_result(location, file, options, opened, metadata)
+        self.blob_result(location, options, opened)
+    }
+
+    /// Logs, once per blob and process, a download whose bytes are not the
+    /// ones its publication names.
+    pub(super) fn digest_mismatch(file: &std::path::Path) {
+        static LOGGED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        if crate::sync::lock(&LOGGED).insert(file.to_owned()) {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            crate::telemetry::emit(format_args!(
+                "telemetry event=mirror_digest_mismatch blob={name}"
+            ));
+        }
+    }
+
+    /// The partial file of a download of `size` bytes and the partial nodes
+    /// it builds, both created at their full lengths, which reserves their
+    /// room across all processes; the caller holds the global locks and the
+    /// download lock.
+    fn reserve_download(
+        file: &std::path::Path,
+        size: u64,
+    ) -> Result<(std::fs::File, std::fs::File)> {
+        let create = |path: PathBuf, len: u64| -> std::io::Result<std::fs::File> {
+            let output = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(path)?;
+            output.set_len(len)?;
+            Ok(output)
+        };
+        let output = create(file.with_extension("partial"), size).map_err(|_| Self::failure())?;
+        let nodes = create(file.with_extension("npartial"), nodes::nodes_len(size))
+            .map_err(|_| Self::failure())?;
+        Ok((output, nodes))
     }
 
     /// Bytes of a download written and hashed at once.
     const WRITE_BATCH: usize = 256 * 1024;
 
-    /// Writes `chunks` to a download's partial file and hashes them, off the
+    /// Writes `chunks` to a download's partial file and its nodes, off the
     /// runtime: a write to a busy disk can take a second, which would hold up
     /// every other request of the runtime meanwhile.
     async fn write_chunks(
         &self,
         mut output: std::fs::File,
-        mut hasher: Sha256,
+        mut nodes: nodes::NodesWriter,
         chunks: Vec<axum::body::Bytes>,
-    ) -> Result<(std::fs::File, Sha256)> {
+    ) -> Result<(std::fs::File, nodes::NodesWriter)> {
         #[cfg(test)]
         let hold = self.shared.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
@@ -508,9 +547,9 @@ impl MirrorStore {
             hold.wait(false);
             for chunk in &chunks {
                 output.write_all(chunk)?;
-                hasher.update(chunk);
+                nodes.update(chunk)?;
             }
-            Ok((output, hasher))
+            Ok((output, nodes))
         })
         .await
         .map_err(|_| Self::failure())?
@@ -531,7 +570,7 @@ impl MirrorStore {
     /// Complete files and page files, counted against the byte budget at their
     /// apparent length.
     pub(super) fn counted(name: &str) -> bool {
-        [".blob", ".sparse", ".map"]
+        [".blob", ".nodes", ".sparse", ".map"]
             .iter()
             .any(|suffix| Self::cache_name(name, suffix))
     }
@@ -590,16 +629,17 @@ impl MirrorStore {
     /// warming replaces them, without a scan of the mirror. Population checks
     /// the room again.
     async fn whole_fits(&self, file: &std::path::Path, size: u64) -> Result<bool> {
-        if size > self.shared.max_bytes || file.with_extension("sparse").symlink_metadata().is_ok()
+        let whole = size.saturating_add(nodes::nodes_len(size));
+        if whole > self.shared.max_bytes || file.with_extension("sparse").symlink_metadata().is_ok()
         {
             return Ok(false);
         }
         // `used_bytes` records sizes and removes dead partials: global locks.
         let locked = self.locked().await.map_err(|_| Self::failure())?;
-        Ok(self.room(locked, size, false).await?.1)
+        Ok(self.room(locked, whole, false).await?.1)
     }
-    // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
-    // `.map`). A dead partial stays counted until the eviction path or a sweep
+    // Apparent bytes of every counted file (`.blob`, `.nodes`, `.partial`,
+    // `.npartial`, `.sparse` and `.map`). A dead partial stays counted until the eviction path or a sweep
     // removes it, which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
         watch::Usage::refresh(&self.shared.directory, &self.shared.usage);
@@ -640,7 +680,7 @@ impl MirrorStore {
         if !Self::owned_private_file(&meta) {
             return Err(Self::failure());
         }
-        if Self::cache_name(name, ".partial") {
+        if Self::partial_name(name) {
             let lock = Self::private_file(&path.with_extension("download"), true)
                 .map_err(|_| Self::failure())?;
             match lock.try_lock() {
@@ -671,7 +711,7 @@ impl MirrorStore {
         for entry in std::fs::read_dir(&self.shared.directory).map_err(|_| Self::failure())? {
             let entry = entry.map_err(|_| Self::failure())?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let partial = Self::cache_name(&name, ".partial");
+            let partial = Self::partial_name(&name);
             if !partial && !Self::counted(&name) {
                 continue;
             }
@@ -728,7 +768,7 @@ impl MirrorStore {
             let entry = entry.map_err(|_| Self::failure())?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if Self::cache_name(&name, ".partial") {
+            if Self::partial_name(&name) {
                 let path = entry.path();
                 let lock = Self::private_file(&path.with_extension("download"), true)
                     .map_err(|_| Self::failure())?;
@@ -766,8 +806,12 @@ impl MirrorStore {
                 return Err(Self::failure());
             }
             used += meta.len();
-            // A map is evicted with its sparse file, or alone if it has none.
+            // A map is evicted with its sparse file and nodes with their
+            // blob; either alone if the other is not there.
             if Self::cache_name(&name, ".map") && entry.path().with_extension("sparse").exists() {
+                continue;
+            }
+            if Self::cache_name(&name, ".nodes") && entry.path().with_extension("blob").exists() {
                 continue;
             }
             entries.push((
@@ -782,6 +826,13 @@ impl MirrorStore {
                 break;
             }
             let blob = path.with_extension("blob");
+            // Nodes without their blob serve nothing, pinned or not.
+            if path.extension().is_some_and(|e| e == "nodes") {
+                std::fs::remove_file(&path).map_err(|_| Self::failure())?;
+                crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
+                used = used.saturating_sub(size);
+                continue;
+            }
             let pinned = blob
                 .file_name()
                 .is_some_and(|name| pinned_files.contains(&name.to_string_lossy().to_string()));
@@ -799,12 +850,12 @@ impl MirrorStore {
                 used = used.saturating_sub(held);
                 continue;
             }
-            Self::remove_partial(&path.with_extension("checksum")).map_err(|_| Self::failure())?;
-            crate::sync::lock(&self.shared.verified).remove(&path);
-            Verifications::forget(&path);
+            let nodes = path.with_extension("nodes");
+            let nodes_size = nodes.symlink_metadata().map_or(0, |meta| meta.len());
+            Self::remove_partial(&nodes).map_err(|_| Self::failure())?;
             std::fs::remove_file(path).map_err(|_| Self::failure())?;
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
-            used -= size;
+            used = used.saturating_sub(size + nodes_size);
         }
         self.shared.reported.set(used);
         let fits = used + incoming <= self.shared.max_bytes;

@@ -11,8 +11,8 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path, *};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
-use std::io::{Read, Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::{
     Arc,
@@ -71,6 +71,7 @@ static PIN_CONFLICTS_LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>
 struct Shared {
     #[cfg(test)]
     sample_read: Arc<crate::serve::TestGate>,
+    /// Holds a read after its blob opened, for tests.
     #[cfg(test)]
     verified_read: Arc<crate::serve::TestGate>,
     #[cfg(test)]
@@ -83,15 +84,12 @@ struct Shared {
     /// Holds the next sweep or eviction walk of the directory, for tests.
     #[cfg(test)]
     walk_hold: Arc<WriteHold>,
-    /// Makes reading a checksum proof fail, for tests.
+    /// The nodes of complete files built again, for tests.
     #[cfg(test)]
-    checksum_read_fails: Arc<AtomicBool>,
-    /// Interrupts the next read of a file being verified once, after its first bytes, for tests.
+    rebuilds: Arc<AtomicU64>,
+    /// The pages read from complete files, for tests.
     #[cfg(test)]
-    data_read_interrupted: Arc<AtomicBool>,
-    /// The digests of files that verification computed, for tests.
-    #[cfg(test)]
-    digests: Arc<AtomicU64>,
+    pages_read: Arc<AtomicU64>,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -106,7 +104,6 @@ struct Shared {
     host_polls: Arc<AtomicU64>,
     totals: IoCounters,
     reported: Arc<ReportedBytes>,
-    verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
     /// The counted files of the directory, shared by every mirror kept there.
     usage: Arc<std::sync::Mutex<watch::Usage>>,
     /// The native cache prefix and root of the dataset, bound once.
@@ -125,7 +122,7 @@ struct Shared {
 }
 
 /// Holds the next write of a download, or with `publication` its next
-/// publication once the checksum is written, on the thread that does it,
+/// publication once its nodes are written, on the thread that does it,
 /// until the test releases it.
 #[cfg(test)]
 #[derive(Debug, Default)]
@@ -244,7 +241,8 @@ enum Io {
     Hit,
 }
 
-/// A checksum verification memo; changing the local inode or timestamps invalidates it.
+/// What a file was when it was looked at: a new inode, length or timestamp
+/// tells a changed file apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedFile {
     inode: u64,
@@ -263,39 +261,46 @@ impl CachedFile {
     }
 }
 
-type VerificationResult = std::result::Result<bool, Arc<std::io::Error>>;
+/// How a build of a complete file's nodes ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuilt {
+    /// The nodes are there, or the file changed meanwhile: open it again.
+    Again,
+    /// The file is gone, or was dropped: take the miss path.
+    Miss,
+}
 
-// Process-wide work ownership survives cancellation of every waiting caller.
-struct Verification {
-    file: CachedFile,
-    checksum: Option<CachedFile>,
-    result: tokio::sync::watch::Receiver<Option<VerificationResult>>,
-}
-struct Verifications {
+type RebuildResult = std::result::Result<Rebuilt, Arc<std::io::Error>>;
+/// The end of a build, once it is known.
+type RebuildEnd = tokio::sync::watch::Receiver<Option<RebuildResult>>;
+
+/// Builds of nodes in flight in this process, by blob and digest. A build
+/// owns its work, so a caller that leaves neither stops it nor starts
+/// another; at most two hash at once.
+struct Rebuilds {
     permits: Arc<tokio::sync::Semaphore>,
-    files: std::sync::Mutex<BTreeMap<PathBuf, Verification>>,
+    running: std::sync::Mutex<BTreeMap<(PathBuf, String), RebuildEnd>>,
 }
-impl Verifications {
+impl Rebuilds {
     const LIMIT: usize = 2;
     fn shared() -> &'static Self {
-        static SHARED: std::sync::OnceLock<Verifications> = std::sync::OnceLock::new();
+        static SHARED: std::sync::OnceLock<Rebuilds> = std::sync::OnceLock::new();
         SHARED.get_or_init(|| Self {
             permits: Arc::new(tokio::sync::Semaphore::new(Self::LIMIT)),
-            files: std::sync::Mutex::default(),
+            running: std::sync::Mutex::default(),
         })
     }
-    fn forget(path: &std::path::Path) {
-        if let Ok(path) = std::path::absolute(path) {
-            let mut files = crate::sync::lock(&Self::shared().files);
-            // A replacement must join an old hash until its blocking task ends.
-            if files
-                .get(&path)
-                .is_some_and(|v| v.result.borrow().is_some())
-            {
-                files.remove(&path);
-            }
-        }
-    }
+}
+
+/// A complete file opened with nodes whose trailer names its length and the
+/// digest it is read against.
+#[derive(Debug)]
+struct Opened {
+    path: PathBuf,
+    blob: std::fs::File,
+    nodes: std::fs::File,
+    metadata: std::fs::Metadata,
+    digest: String,
 }
 
 /// The in-process lock and the host lock of a mirror directory, held
@@ -318,6 +323,7 @@ impl DownloadLock {
         let _lock = self.mirror.shared.lock.lock().await;
         let _host = self.mirror.host_lock().await?;
         MirrorStore::remove_partial(&self.path.with_extension("partial"))?;
+        MirrorStore::remove_partial(&self.path.with_extension("npartial"))?;
         MirrorStore::remove_partial(&self.path)?;
         drop(self.file.take());
         Ok(())
@@ -337,6 +343,7 @@ impl Drop for DownloadLock {
                 let _lock = mirror.shared.lock.lock().await;
                 if let Ok(_host) = mirror.host_lock().await {
                     let _ = MirrorStore::remove_partial(&path.with_extension("partial"));
+                    let _ = MirrorStore::remove_partial(&path.with_extension("npartial"));
                     let _ = MirrorStore::remove_partial(&path);
                 }
             });
@@ -464,6 +471,11 @@ impl MirrorStore {
         name.strip_suffix(suffix)
             .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
     }
+    /// A partial complete file or partial nodes: alive while its download
+    /// lock is held, and counted at its full length.
+    fn partial_name(name: &str) -> bool {
+        Self::cache_name(name, ".partial") || Self::cache_name(name, ".npartial")
+    }
     /// Lance names version manifests by position (`_versions/{n}.manifest`), so a
     /// namespace recreated at the same URI reuses their names for other bytes. Their
     /// entries are bound to the content publication that pins them, and are not
@@ -589,14 +601,19 @@ impl MirrorStore {
                 if !Self::owned_private_file(&meta) {
                     return Err(StorageUnavailable);
                 }
-                if Self::cache_name(&entry.file_name().to_string_lossy(), ".partial") {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if Self::partial_name(&name) {
                     Self::remove_idle_partial(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
-                if Self::cache_name(&entry.file_name().to_string_lossy(), ".download") {
+                if Self::cache_name(&name, ".download") {
                     Self::remove_idle_download(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
-                if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum") {
-                    Self::remove_orphan_checksum(&entry.path()).map_err(|_| StorageUnavailable)?;
+                if Self::cache_name(&name, ".nodes") {
+                    Self::remove_orphan_nodes(&entry.path()).map_err(|_| StorageUnavailable)?;
+                }
+                // The proofs of an earlier format: nodes replace them.
+                if Self::cache_name(&name, ".checksum") {
+                    Self::remove_partial(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
             }
             Ok(())
@@ -630,11 +647,9 @@ impl MirrorStore {
                 #[cfg(test)]
                 walk_hold: Arc::default(),
                 #[cfg(test)]
-                checksum_read_fails: Arc::default(),
+                rebuilds: Arc::default(),
                 #[cfg(test)]
-                data_read_interrupted: Arc::default(),
-                #[cfg(test)]
-                digests: Arc::default(),
+                pages_read: Arc::default(),
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
@@ -644,7 +659,6 @@ impl MirrorStore {
                 host_polls: Arc::default(),
                 totals: IoCounters::default(),
                 reported,
-                verified: std::sync::Mutex::default(),
                 usage,
                 dataset_cache_key: std::sync::OnceLock::new(),
                 claims,
@@ -962,14 +976,14 @@ impl MirrorStore {
                 expired_pages.insert(entry.path().with_extension("blob"));
             }
             // A per-object lock protects active downloads outside the global lock.
-            if Self::cache_name(&name, ".partial") {
+            if Self::partial_name(&name) {
                 Self::remove_idle_partial(&entry.path())?;
             }
             if Self::cache_name(&name, ".download") {
                 Self::remove_idle_download(&entry.path())?;
             }
-            if Self::cache_name(&name, ".checksum") {
-                Self::remove_orphan_checksum(&entry.path())?;
+            if Self::cache_name(&name, ".nodes") {
+                Self::remove_orphan_nodes(&entry.path())?;
             }
             if Self::cache_name(&name, ".blob") && !allowed.contains(&name) {
                 expired.insert(entry.path());
@@ -982,9 +996,7 @@ impl MirrorStore {
                 }
                 std::fs::remove_file(&file)?;
             }
-            Self::remove_partial(&file.with_extension("checksum"))?;
-            crate::sync::lock(&self.shared.verified).remove(&file);
-            Verifications::forget(&file);
+            Self::remove_partial(&file.with_extension("nodes"))?;
         }
         for blob in expired_pages {
             self.remove_pages(&blob)?;
@@ -1017,13 +1029,13 @@ impl MirrorStore {
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
     }
-    /// Removes a checksum whose blob is not there: one written by a process
-    /// that died before it renamed the blob. Both happen under the global
-    /// locks, which the caller holds, so no live download leaves one.
-    fn remove_orphan_checksum(checksum: &std::path::Path) -> std::io::Result<()> {
-        match std::fs::symlink_metadata(checksum.with_extension("blob")) {
+    /// Removes nodes whose blob is not there: ones a process renamed before
+    /// it died, before it renamed the blob. Both renames happen under the
+    /// global locks, which the caller holds, so no live download leaves them.
+    fn remove_orphan_nodes(nodes: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(nodes.with_extension("blob")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::remove_partial(checksum)
+                Self::remove_partial(nodes)
             }
             Err(error) => Err(error),
             Ok(_) => Ok(()),
@@ -1071,61 +1083,243 @@ impl MirrorStore {
             source: "storage_unavailable".into(),
         }
     }
-    /// The descriptor returned here is the descriptor whose fingerprint was checked.
-    async fn open_verified_blob(
+    /// A complete file of `path` and its nodes, if their trailer names the
+    /// file's length and `digest`, or with no digest stated, any root. That
+    /// only filters: every page a read serves is checked up to that root.
+    /// Nothing is built here, so a caller that holds a lock may call it.
+    async fn open_blob(
         &self,
         path: &std::path::Path,
-    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let metadata = file.metadata()?;
-        if !Self::owned_private_file(&metadata) {
-            return Err(std::io::Error::other("storage_unavailable"));
-        }
-        let fingerprint = CachedFile::of(&metadata);
-        let known = crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint);
-        if !known {
-            if !self.verified_file(path).await? {
-                return Ok(None);
-            }
-            // Verification can join another caller's path lookup. Accept it only
-            // when it verified this opened inode and it did not change meanwhile.
-            let after = file.metadata()?;
-            if !Self::owned_private_file(&after) {
+        digest: Option<&str>,
+    ) -> std::io::Result<Option<Opened>> {
+        let open = |path: &std::path::Path| -> std::io::Result<Option<std::fs::File>> {
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                )
+                .open(path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if !Self::owned_private_file(&file.metadata()?) {
                 return Err(std::io::Error::other("storage_unavailable"));
             }
-            if CachedFile::of(&after) != fingerprint
-                || crate::sync::lock(&self.shared.verified).get(path) != Some(&fingerprint)
-            {
-                return Ok(None);
-            }
+            Ok(Some(file))
+        };
+        let Some(blob) = open(path)? else {
+            return Ok(None);
+        };
+        let Some(nodes) = open(&path.with_extension("nodes"))? else {
+            return Ok(None);
+        };
+        let metadata = blob.metadata()?;
+        let Some(root) = nodes::trailer_root(&nodes, metadata.len())? else {
+            return Ok(None);
+        };
+        if digest.is_some_and(|digest| digest != root) {
+            return Ok(None);
         }
         #[cfg(test)]
         self.shared.verified_read.wait_once().await;
-        Ok(Some((file, metadata)))
+        Ok(Some(Opened {
+            path: path.to_owned(),
+            blob,
+            nodes,
+            metadata,
+            digest: root,
+        }))
     }
 
+    /// [`Self::open_blob`], after building the nodes of a complete file of
+    /// `size` bytes that has none valid, once: only for a stated digest and
+    /// size, and only by a caller that holds no lock. A build that finds no
+    /// room evicts unpinned files only if `evict`.
+    async fn open_or_rebuild(
+        &self,
+        path: &std::path::Path,
+        digest: Option<&str>,
+        size: Option<u64>,
+        evict: bool,
+    ) -> std::io::Result<Option<Opened>> {
+        let mut built = false;
+        loop {
+            if let Some(opened) = self.open_blob(path, digest).await? {
+                return Ok(Some(opened));
+            }
+            let (Some(digest), Some(size), false) = (digest, size, built) else {
+                return Ok(None);
+            };
+            if !Self::file_fingerprint(path)?.is_some_and(|file| file.size == size) {
+                return Ok(None);
+            }
+            built = true;
+            if self.rebuild(path, digest, size, evict).await? == Rebuilt::Miss {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Builds the nodes of the complete file at `path` from its bytes, once
+    /// per file and digest at a time in this process.
+    async fn rebuild(
+        &self,
+        path: &std::path::Path,
+        digest: &str,
+        size: u64,
+        evict: bool,
+    ) -> std::io::Result<Rebuilt> {
+        let key = (std::path::absolute(path)?, digest.to_owned());
+        let pool = Rebuilds::shared();
+        let mut receiver = {
+            let mut running = crate::sync::lock(&pool.running);
+            match running.get(&key) {
+                Some(receiver) => receiver.clone(),
+                None => {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    running.insert(key.clone(), receiver.clone());
+                    let (mirror, path, digest) = (self.clone(), path.to_owned(), digest.to_owned());
+                    let mine = receiver.clone();
+                    // This task owns the build: a caller that leaves neither
+                    // stops it nor starts another.
+                    tokio::spawn(async move {
+                        let result = mirror
+                            .build_nodes(&path, &digest, size, evict)
+                            .await
+                            .map_err(Arc::new);
+                        let mut running = crate::sync::lock(&pool.running);
+                        if running.get(&key).is_some_and(|r| r.same_channel(&mine)) {
+                            running.remove(&key);
+                        }
+                        drop(running);
+                        sender.send_replace(Some(result));
+                    });
+                    receiver
+                }
+            }
+        };
+        while receiver.borrow().is_none() {
+            receiver.changed().await.map_err(std::io::Error::other)?;
+        }
+        let Some(result) = receiver.borrow().clone() else {
+            unreachable!("the build has ended");
+        };
+        result.map_err(std::io::Error::other)
+    }
+
+    /// The build of [`Self::rebuild`]. The lock order is the download's:
+    /// the stem's download lock, then the global locks, never the other way.
+    async fn build_nodes(
+        &self,
+        path: &std::path::Path,
+        digest: &str,
+        size: u64,
+        evict: bool,
+    ) -> std::io::Result<Rebuilt> {
+        let stem = self.download_lock(path).await?;
+        let result = self.build_nodes_locked(path, digest, size, evict).await;
+        stem.finish().await?;
+        result
+    }
+
+    async fn build_nodes_locked(
+        &self,
+        path: &std::path::Path,
+        digest: &str,
+        size: u64,
+        evict: bool,
+    ) -> std::io::Result<Rebuilt> {
+        let failure = |_| std::io::Error::other("storage_unavailable");
+        let temporary = path.with_extension("npartial");
+        let (fingerprint, output) = {
+            let locked = self.locked().await?;
+            let Some(fingerprint) = Self::file_fingerprint(path)? else {
+                return Ok(Rebuilt::Miss);
+            };
+            // Another build or download got there first, or the file changed.
+            if fingerprint.size != size || self.open_blob(path, Some(digest)).await?.is_some() {
+                return Ok(Rebuilt::Again);
+            }
+            Self::remove_partial(&temporary)?;
+            let need = nodes::nodes_len(size);
+            let (_locked, room) = self.room(locked, need, evict).await.map_err(failure)?;
+            // No nodes are written without room: the file goes instead.
+            if !room {
+                self.discard_blob(path).map_err(failure)?;
+                return Ok(Rebuilt::Miss);
+            }
+            let output = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&temporary)?;
+            output.set_len(need)?;
+            (fingerprint, output)
+        };
+        #[cfg(test)]
+        tests::pause("rebuilding");
+        let permit = Rebuilds::shared()
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(std::io::Error::other)?;
+        let source = path.to_owned();
+        #[cfg(test)]
+        let rebuilds = self.shared.rebuilds.clone();
+        let root = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+            let _permit = permit;
+            #[cfg(test)]
+            rebuilds.fetch_add(1, Ordering::SeqCst);
+            let file = Self::private_file(&source, false)?;
+            let mut nodes = nodes::NodesWriter::new(output, size);
+            let mut buffer = vec![0; 128 * 1024];
+            while nodes.len() < size {
+                let read = file.read_at(&mut buffer, nodes.len())?;
+                if read == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                let read = read.min(usize::try_from(size - nodes.len()).unwrap_or(usize::MAX));
+                nodes.update(&buffer[..read])?;
+            }
+            Ok(nodes.finish()?.0)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        let _locked = self.locked().await?;
+        let unchanged = Self::file_fingerprint(path)?.as_ref() == Some(&fingerprint);
+        if !unchanged {
+            Self::remove_partial(&temporary)?;
+            return Ok(Rebuilt::Again);
+        }
+        if root != digest {
+            Self::remove_partial(&temporary)?;
+            self.discard_blob(path).map_err(failure)?;
+            Self::digest_mismatch(path);
+            return Ok(Rebuilt::Miss);
+        }
+        std::fs::rename(&temporary, path.with_extension("nodes"))?;
+        Ok(Rebuilt::Again)
+    }
+
+    /// The answer of a read of a complete file: its bytes stream in runs,
+    /// each checked before it is yielded (see [`Self::verified_runs`]).
     fn blob_result(
+        &self,
         location: &Path,
-        path: PathBuf,
         options: GetOptions,
-        file: std::fs::File,
-        metadata: std::fs::Metadata,
+        opened: Opened,
     ) -> Result<GetResult> {
+        let metadata = &opened.metadata;
         let meta = ObjectMeta {
             location: location.clone(),
             last_modified: metadata.modified().map_err(|_| Self::failure())?.into(),
             size: metadata.len(),
-            e_tag: Some(crate::storage::local_file_e_tag(&metadata)),
+            e_tag: Some(crate::storage::local_file_e_tag(metadata)),
             version: None,
         };
         let range = match options.range {
@@ -1136,12 +1330,82 @@ impl MirrorStore {
             None => 0..meta.size,
         };
         Ok(GetResult {
-            payload: GetResultPayload::File(file, path),
+            payload: GetResultPayload::Stream(self.verified_runs(opened, range.clone())),
             meta,
             range,
             attributes: Default::default(),
             extensions: Default::default(),
         })
+    }
+
+    /// Bytes `range` of an opened file, in runs of up to 64 KiB of whole
+    /// pages, split where the request starts and ends. Each run takes its
+    /// bytes from the small pool, is read and checked off the runtime, and
+    /// gives them back before it is yielded. A page that fails its entry
+    /// drops the file and its nodes, a chunk that fails its parent the nodes
+    /// alone; either ends the body with an error before that run.
+    fn verified_runs(
+        &self,
+        opened: Opened,
+        range: std::ops::Range<u64>,
+    ) -> BoxStream<'static, Result<axum::body::Bytes>> {
+        const RUN: u64 = 64 * 1024;
+        let opened = Arc::new(opened);
+        let mirror = self.clone();
+        let size = opened.metadata.len();
+        let need = reserve::run_need(size);
+        futures::stream::unfold(Some(range.start), move |next| {
+            let (opened, mirror) = (opened.clone(), mirror.clone());
+            let end = range.end;
+            async move {
+                let start = next.filter(|start| *start < end)?;
+                let stop = ((start / RUN + 1) * RUN).min(end);
+                let permit = reserve::small_pool(need).await;
+                let file = opened.clone();
+                let read = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    nodes::read_verified(&file.blob, &file.nodes, size, &file.digest, start..stop)
+                })
+                .await;
+                #[cfg(test)]
+                {
+                    let pages = stop.div_ceil(4096) - start / 4096;
+                    mirror.shared.pages_read.fetch_add(pages, Ordering::SeqCst);
+                }
+                match read {
+                    Ok(Ok(bytes)) => Some((Ok(bytes.into()), Some(stop))),
+                    Ok(Err(nodes::Corrupt::Page)) => {
+                        mirror.drop_corrupt(&opened, true).await;
+                        Some((Err(Self::failure()), None))
+                    }
+                    Ok(Err(nodes::Corrupt::Node)) => {
+                        mirror.drop_corrupt(&opened, false).await;
+                        Some((Err(Self::failure()), None))
+                    }
+                    _ => Some((Err(Self::failure()), None)),
+                }
+            }
+        })
+        .boxed()
+    }
+
+    /// Removes a complete file whose page failed (`page`), with its nodes,
+    /// or its nodes alone whose chunk failed: only the ones read, not a copy
+    /// another reader put in their place meanwhile.
+    async fn drop_corrupt(&self, opened: &Opened, page: bool) {
+        let Ok(_locked) = self.locked().await else {
+            return;
+        };
+        let same = |path: &std::path::Path, file: &std::fs::File| {
+            let now = path.symlink_metadata().map(|meta| meta.ino());
+            file.metadata()
+                .is_ok_and(|then| now.is_ok_and(|now| now == then.ino()))
+        };
+        if page && same(&opened.path, &opened.blob) {
+            let _ = self.discard_blob(&opened.path);
+        } else if !page && same(&opened.path.with_extension("nodes"), &opened.nodes) {
+            let _ = Self::remove_partial(&opened.path.with_extension("nodes"));
+        }
     }
 
     fn file_fingerprint(path: &std::path::Path) -> std::io::Result<Option<CachedFile>> {
@@ -1150,147 +1414,6 @@ impl MirrorStore {
             Ok(_) => Err(std::io::Error::other("storage_unavailable")),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
-        }
-    }
-    fn verified_file_blocking(
-        &self,
-        path: &std::path::Path,
-        fingerprint: &CachedFile,
-        checksum: Option<&CachedFile>,
-    ) -> std::io::Result<bool> {
-        let mut file = Self::private_file(path, false)?;
-        if CachedFile::of(&file.metadata()?) != *fingerprint {
-            return Ok(false);
-        }
-        let proof = match Self::private_file(&path.with_extension("checksum"), false) {
-            Ok(mut proof) => {
-                let meta = proof.metadata()?;
-                if meta.len() != 64 || Some(&CachedFile::of(&meta)) != checksum {
-                    return Ok(false);
-                }
-                // A proof that cannot be read is an error, not a mismatch:
-                // only a computed digest that differs condemns the blob.
-                let mut text = Vec::new();
-                let read = proof.read_to_end(&mut text);
-                #[cfg(test)]
-                let read = if self.shared.checksum_read_fails.load(Ordering::Relaxed) {
-                    Err(std::io::Error::other("injected read error"))
-                } else {
-                    read
-                };
-                read?;
-                text
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        #[cfg(test)]
-        self.shared.digests.fetch_add(1, Ordering::SeqCst);
-        #[cfg(test)]
-        let digest = crate::file_digest::sha256(&mut InterruptedOnce {
-            file: &mut file,
-            pending: self
-                .shared
-                .data_read_interrupted
-                .swap(false, Ordering::SeqCst),
-            read: false,
-        })?;
-        #[cfg(not(test))]
-        let digest = crate::file_digest::sha256(&mut file)?;
-        if proof != digest.as_bytes()
-            || CachedFile::of(&file.metadata()?) != *fingerprint
-            || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
-        {
-            return Ok(false);
-        }
-        crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint.clone());
-        Ok(true)
-    }
-    async fn verified_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
-        loop {
-            let Some(fingerprint) = Self::file_fingerprint(path)? else {
-                return Ok(false);
-            };
-            // The common immutable-file hit never enters the blocking pool.
-            if crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint) {
-                return Ok(true);
-            }
-            let checksum = Self::file_fingerprint(&path.with_extension("checksum"))?;
-            let key = std::path::absolute(path)?;
-            let (mut receiver, same_fingerprint) = {
-                let pool = Verifications::shared();
-                let mut files = crate::sync::lock(&pool.files);
-                if let Some(v) = files.get(&key)
-                    && (v.result.borrow().is_none()
-                        || (v.file == fingerprint && v.checksum == checksum))
-                {
-                    (
-                        v.result.clone(),
-                        v.file == fingerprint && v.checksum == checksum,
-                    )
-                } else {
-                    let (sender, receiver) = tokio::sync::watch::channel(None);
-                    let (mine, key_of_task) = (receiver.clone(), key.clone());
-                    files.insert(
-                        key,
-                        Verification {
-                            file: fingerprint.clone(),
-                            checksum: checksum.clone(),
-                            result: receiver.clone(),
-                        },
-                    );
-                    let mirror = self.clone();
-                    let path = path.to_owned();
-                    let fingerprint = fingerprint.clone();
-                    let checksum = checksum.clone();
-                    // This task, and then the blocking task, own the work. Dropping
-                    // a caller cannot release the permit or launch another hash.
-                    tokio::spawn(async move {
-                        let Ok(permit) = pool.permits.clone().acquire_owned().await else {
-                            unreachable!("the shared verification pool is never closed");
-                        };
-                        let result = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            mirror.verified_file_blocking(&path, &fingerprint, checksum.as_ref())
-                        })
-                        .await
-                        .map_err(std::io::Error::other)
-                        .and_then(|r| r)
-                        .map_err(Arc::new);
-                        // An error is no verdict on the file: it is not kept, so
-                        // the next read verifies again, whoever still waits.
-                        if result.is_err() {
-                            let mut files = crate::sync::lock(&pool.files);
-                            if files
-                                .get(&key_of_task)
-                                .is_some_and(|v| v.result.same_channel(&mine))
-                            {
-                                files.remove(&key_of_task);
-                            }
-                        }
-                        sender.send_replace(Some(result));
-                    });
-                    (receiver, true)
-                }
-            };
-            while receiver.borrow().is_none() {
-                receiver.changed().await.map_err(std::io::Error::other)?;
-            }
-            // A caller for a replacement joins the old task, then verifies the
-            // new fingerprint rather than accepting an old result for new bytes.
-            if !same_fingerprint
-                || Self::file_fingerprint(path)?.as_ref() != Some(&fingerprint)
-                || Self::file_fingerprint(&path.with_extension("checksum"))? != checksum
-            {
-                continue;
-            }
-            let Some(result) = receiver.borrow().clone() else {
-                unreachable!("the verification task has completed");
-            };
-            if matches!(result, Ok(true)) {
-                crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint);
-            }
-            return result.map_err(std::io::Error::other);
         }
     }
     /// Files filled at once by `prewarm`. A download streams its body to disk in
@@ -1421,10 +1544,13 @@ impl MirrorStore {
             self.blob_name(prefix, path.as_ref())
                 .ok_or(StorageUnavailable)?,
         );
-        if !self
-            .verified_file(&blob)
+        // Nothing is held here, so a copy without valid nodes gets them.
+        let digest = self.expected_digest(&blob);
+        if self
+            .open_or_rebuild(&blob, digest.as_deref(), Some(file.size_bytes), evict)
             .await
             .map_err(|_| StorageUnavailable)?
+            .is_none()
         {
             return Err(MirrorCapacityExhausted);
         }
@@ -1451,27 +1577,10 @@ impl MirrorStore {
 }
 
 mod backend;
+mod nodes;
 mod range;
+mod reserve;
 mod watch;
-
-/// A file read whose second read is interrupted once, for tests.
-#[cfg(test)]
-struct InterruptedOnce<'a> {
-    file: &'a mut std::fs::File,
-    pending: bool,
-    read: bool,
-}
-#[cfg(test)]
-impl Read for InterruptedOnce<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        if self.pending && self.read {
-            self.pending = false;
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        self.read = true;
-        self.file.read(buffer)
-    }
-}
 
 #[cfg(test)]
 #[path = "mirror/tests.rs"]

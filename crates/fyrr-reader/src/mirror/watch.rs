@@ -158,7 +158,7 @@ impl Usage {
             let Some(name) = event.file_name().and_then(|name| name.to_str().ok()) else {
                 continue;
             };
-            let counted = MirrorStore::counted(name) || MirrorStore::cache_name(name, ".partial");
+            let counted = MirrorStore::counted(name) || MirrorStore::partial_name(name);
             if counted || MirrorStore::cache_name(name, ".lease") {
                 changed.generation += 1;
             }

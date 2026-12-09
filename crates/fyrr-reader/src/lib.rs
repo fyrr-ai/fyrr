@@ -26,7 +26,6 @@ pub mod cli;
 pub mod embedding;
 mod error;
 mod excerpt;
-mod file_digest;
 mod generation;
 mod hashing;
 mod http;
