@@ -144,7 +144,7 @@ struct Key {
 impl Drop for Key {
     fn drop(&mut self) {
         #[cfg(feature = "test-store")]
-        let _ = super::test_store::sync::unlocked(&self.path);
+        let _ = point(Point::Unlocked, &self.path);
     }
 }
 
@@ -357,8 +357,7 @@ impl LocalStore {
             store
                 .reap(&root)
                 .map_err(|error| failure(&store.root_path, error))?;
-            #[cfg(feature = "test-store")]
-            super::test_store::sync::acknowledged("cleanup", &store.root_path)
+            point(Point::Acknowledged("cleanup"), &store.root_path)
                 .map_err(|error| failure(&store.root_path, error))?;
             Ok(())
         })
@@ -584,9 +583,8 @@ impl LocalStore {
                 }
                 return Err(io(contended()));
             }
-            #[cfg(feature = "test-store")]
             if result.is_ok() {
-                super::test_store::sync::acknowledged("put", &place.path).map_err(io)?;
+                point(Point::Acknowledged("put"), &place.path).map_err(io)?;
             }
             return result;
         }
@@ -660,17 +658,17 @@ impl LocalStore {
         for chunk in payload.iter() {
             file.write_all(chunk).map_err(io)?;
         }
-        #[cfg(test)]
-        tests::pause("staged");
+        point(Point::Staged, &place.path).map_err(io)?;
         set_version(&stage.file, stage.tag).map_err(io)?;
         sync_file(&stage.file, &stage.path).map_err(io)?;
-        #[cfg(test)]
-        tests::pause("versioned");
-        #[cfg(feature = "test-store")]
-        super::test_store::sync::publishing(&place.path, &stage.path, payload).map_err(io)?;
+        point(Point::Versioned, &place.path).map_err(io)?;
+        let publishing = Point::Publishing {
+            staged: &stage.path,
+            payload,
+        };
+        point(publishing, &place.path).map_err(io)?;
         let replace = |key: Key| -> Result<()> {
-            #[cfg(test)]
-            tests::pause("locked");
+            point(Point::Renaming, &place.path).map_err(io)?;
             rustix::fs::renameat(
                 &stage.directory.file,
                 stage.name.as_str(),
@@ -719,13 +717,10 @@ impl LocalStore {
         };
         // The published inode still carries this writer's staging lock, which
         // is now a lock on the object. Release it before anything slow.
-        #[cfg(feature = "test-store")]
-        super::test_store::sync::stage_locked(&place.path).map_err(io)?;
+        point(Point::StageLocked, &place.path).map_err(io)?;
         stage.file.unlock().map_err(io)?;
-        #[cfg(feature = "test-store")]
-        super::test_store::sync::stage_unlocked(&place.path).map_err(io)?;
-        #[cfg(test)]
-        tests::pause("published");
+        point(Point::StageUnlocked, &place.path).map_err(io)?;
+        point(Point::Published, &place.path).map_err(io)?;
         parent.sync().map_err(io)?;
         if created {
             // Another writer or Lance may have created these directory names
@@ -803,13 +798,11 @@ impl LocalStore {
             if !is_regular(&opened) {
                 return Err(std::io::Error::other("not a regular file"));
             }
-            #[cfg(test)]
-            tests::hold("opened");
+            point(Point::Opened, &place.path)?;
             lock_exclusive(&file)?;
             match parent.entry(name)? {
                 Some(named) if (named.st_dev, named.st_ino) == (opened.st_dev, opened.st_ino) => {
-                    #[cfg(feature = "test-store")]
-                    super::test_store::sync::locked(&place.path)?;
+                    point(Point::Locked, &place.path)?;
                     return Ok(Some(Key {
                         file,
                         #[cfg(feature = "test-store")]
@@ -837,8 +830,7 @@ impl LocalStore {
         for directory in place.chain.iter().rev() {
             directory.sync()?;
         }
-        #[cfg(feature = "test-store")]
-        super::test_store::sync::existing(&place.path)?;
+        point(Point::Existing, &place.path)?;
         Ok(())
     }
 
@@ -1155,12 +1147,10 @@ impl LocalStore {
             }
             parent.unlink(&place.name).map_err(io)?;
             drop(key);
-            #[cfg(feature = "test-store")]
-            super::test_store::sync::unlinked(&place.path).map_err(io)?;
+            point(Point::Unlinked, &place.path).map_err(io)?;
             parent.sync().map_err(io)?;
             store.remove_empty(&place.chain, &place.names);
-            #[cfg(feature = "test-store")]
-            super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
+            point(Point::Acknowledged("delete"), &place.path).map_err(io)?;
             Ok(())
         })
         .await
@@ -1185,8 +1175,6 @@ impl LocalStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         };
-        // Only the test fault points and the sync recorder tell the two apart.
-        #[cfg_attr(not(any(test, feature = "test-store")), allow(unused_variables))]
         let removed = if self.is_native_file(location) {
             // Lance's files are immutable and never replaced through this
             // store, so there is no comparison to protect.
@@ -1211,12 +1199,8 @@ impl LocalStore {
         // before its parent was synced: the parent is owed the same sync as
         // for a fresh unlink before the delete answers, and the emptied
         // directories are removed after it.
-        #[cfg(any(test, feature = "test-store"))]
         if removed {
-            #[cfg(test)]
-            tests::pause("removed");
-            #[cfg(feature = "test-store")]
-            super::test_store::sync::unlinked(&place.path).map_err(io)?;
+            point(Point::Removed, &place.path).map_err(io)?;
         }
         if let Some(directories) = &self.cleanup_directories {
             let mut directories = directories.lock().expect("cleanup directories lock");
@@ -1241,18 +1225,15 @@ impl LocalStore {
                 }
             }
             drop(directories);
-            #[cfg(test)]
-            tests::pause("unlinked");
-            #[cfg(feature = "test-store")]
+            point(Point::Batched, &place.path).map_err(io)?;
             if removed {
-                super::test_store::sync::acknowledged("deferred", &place.path).map_err(io)?;
+                point(Point::Acknowledged("deferred"), &place.path).map_err(io)?;
             }
         } else {
             parent.sync().map_err(io)?;
             self.remove_empty(&place.chain, &place.names);
-            #[cfg(feature = "test-store")]
             if removed {
-                super::test_store::sync::acknowledged("delete", &place.path).map_err(io)?;
+                point(Point::Acknowledged("delete"), &place.path).map_err(io)?;
             }
         }
         Ok(())
@@ -1466,14 +1447,73 @@ fn micros(at: SystemTime) -> u128 {
 
 fn sync_file(file: &File, path: &std::path::Path) -> std::io::Result<()> {
     file.sync_all()?;
+    point(Point::Synced(file), path)
+}
+
+/// A named point of the write and delete paths, where a test build records
+/// what happened (the sync log of `test-store`) or stops the process (the
+/// pauses and holds of this file's tests). A shipping build does nothing.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "test-store"), allow(dead_code))]
+enum Point<'a> {
+    /// The staged bytes are written, before their version and sync.
+    Staged,
+    /// The staged file is versioned and synced.
+    Versioned,
+    /// The staged file is about to be published with `payload`.
+    Publishing {
+        staged: &'a std::path::Path,
+        payload: &'a PutPayload,
+    },
+    /// The object is locked and about to be replaced by the staged file.
+    Renaming,
+    /// The published inode still carries its writer's staging lock, which
+    /// locks the object until the writer drops it.
+    StageLocked,
+    StageUnlocked,
+    /// Published, before the parent directory is synced.
+    Published,
+    /// An object opened for its lock, not yet locked.
+    Opened,
+    Locked,
+    Unlocked,
+    /// A create is about to report that its object already exists.
+    Existing,
+    Unlinked,
+    /// A delete found its object already unlinked by an earlier one.
+    Removed,
+    /// A delete's parent directory is left to its cleanup batch to sync.
+    Batched,
+    /// A mutation is about to report success: `put`, `delete`, a `deferred`
+    /// delete of a cleanup batch, or the `cleanup` batch itself.
+    Acknowledged(&'static str),
+    Synced(&'a File),
+}
+
+/// Passes `point` of the object at `path` to the test hooks of this build.
+fn point(point: Point<'_>, path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
-    tests::synced(path);
+    tests::point(point, path);
     #[cfg(feature = "test-store")]
-    if std::env::var_os("FYRR_TEST_SYNC_LOG").is_some() {
-        super::test_store::sync::synced(path, file.metadata()?.is_dir())?;
+    {
+        use super::test_store::sync;
+        match point {
+            Point::Publishing { staged, payload } => sync::publishing(path, staged, payload)?,
+            Point::StageLocked => sync::stage_locked(path)?,
+            Point::StageUnlocked => sync::stage_unlocked(path)?,
+            Point::Locked => sync::locked(path)?,
+            Point::Unlocked => sync::unlocked(path)?,
+            Point::Existing => sync::existing(path)?,
+            Point::Unlinked | Point::Removed => sync::unlinked(path)?,
+            Point::Acknowledged(operation) => sync::acknowledged(operation, path)?,
+            Point::Synced(file) if std::env::var_os("FYRR_TEST_SYNC_LOG").is_some() => {
+                sync::synced(path, file.metadata()?.is_dir())?;
+            }
+            _ => {}
+        }
     }
-    #[cfg(not(feature = "test-store"))]
-    let _ = path;
+    #[cfg(not(any(test, feature = "test-store")))]
+    let _ = (point, path);
     Ok(())
 }
 
