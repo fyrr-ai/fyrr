@@ -100,6 +100,119 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Pending envelopes of the source in
+/// `a_content_kind_with_pending_envelopes_stays_within_its_storage_request_budget`.
+const PENDING: usize = 100;
+
+/// Requests of `fyrr writer sync SRC --kind content` of a source with
+/// `PENDING` envelopes of its content waiting, whose provider sends one new
+/// document, measured on main: each pending envelope is read twice (2 × P,
+/// not the "up to 4 × P" the review derived), once by the listing and once
+/// by the summary of what waits; with nothing sent, once.
+const PENDING_CONTENT_REQUESTS: [(&str, usize); 12] = [
+    ("GET .namespace-delete.json", 2),
+    ("GET cursors", 1),
+    ("GET dataset.lance", 9),
+    ("GET envelopes", 2 * PENDING),
+    ("GET head.json", 5),
+    ("GET policy", 1),
+    ("GET publications", 2),
+    ("HEAD dataset.lance", 3),
+    ("LIST envelopes", 1),
+    ("PUT cursors", 4),
+    ("PUT dataset.lance", 1),
+    ("PUT envelopes", 1),
+];
+
+/// A due content kind of a source whose content waits in `PENDING` envelopes
+/// stays within what was measured: the envelopes are read where the review
+/// derived "up to 4 × P" reads. They are read several at a time, as the
+/// committer reads them, and never more than 8 at once.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_budget() {
+    use super::hosts::{command, worker_command};
+    use super::incremental_source::{doc, fixture, input, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // One envelope per page: `PENDING` of them wait for the committer. The
+    // texts are the fixture's, which its provider embeds.
+    let pages = (0..PENDING)
+        .map(|n| {
+            json!([doc(
+                &format!("p{n}"),
+                "r1",
+                &format!("fixture document {}", n + 2)
+            )])
+        })
+        .collect::<Vec<_>>();
+    input(&root, json!({"epoch": 2, "content": pages}));
+    let first = worker_command(&worker)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", report(&first));
+    let status = command(&worker, &["writer", "status"]);
+    assert_eq!(status["pending_envelopes"], PENDING, "{status}");
+    // What the run reads of them when its provider sends one new document.
+    input(
+        &root,
+        json!({"epoch": 3, "content": [[doc("q", "r1", "fixture document 300")]]}),
+    );
+    let seen = Seen::default();
+    let text = unrenewed(&worker);
+    // The envelope reads that wait at once now, and at most, of the listing
+    // (an envelope's first read) and of the summary (its second); each waits
+    // 5 ms so that reads sent together are seen together.
+    let reads: Arc<[[std::sync::atomic::AtomicUsize; 2]; 2]> = Arc::default();
+    let times = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, usize>::new(),
+    ));
+    let (inner, counted) = (seen.hook(), reads.clone());
+    let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET ") && line.contains("/envelopes/") {
+            let read = {
+                let mut times = times.lock().unwrap();
+                let read = times.entry(line.to_owned()).or_default();
+                if !after {
+                    *read += 1;
+                }
+                *read
+            };
+            let pass = &counted[usize::from(read > 1)];
+            if after {
+                pass[0].fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                let now = pass[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                pass[1].fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        inner(request, body, after)
+    });
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, hook);
+    let output = worker_command(&observed)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", report(&output));
+    as_measured(
+        &format!("one due content kind, {PENDING} pending envelopes"),
+        &seen.all(0),
+        &PENDING_CONTENT_REQUESTS,
+    );
+    for (pass, reads) in ["listing", "summary"].iter().zip(reads.iter()) {
+        let most = reads[1].load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            (2..=8).contains(&most),
+            "{most} envelope reads of the {pass} at once"
+        );
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Requests of `writer sync --directory` with the snapshot provider by method
 /// and kind, measured on main: a pull that publishes a changed directory, the
 /// `writer commit` after that publication, with nothing pending, and the same
