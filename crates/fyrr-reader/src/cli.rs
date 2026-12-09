@@ -34,6 +34,7 @@ pub enum ReaderCommand {
 /// The values of `--output`, by their names in the tool contract: `fyrr-core`
 /// knows no command line.
 fn output_mode() -> impl clap::builder::TypedValueParser<Value = OutputMode> {
+    use clap::builder::TypedValueParser;
     clap::builder::PossibleValuesParser::new(["metadata", "excerpt", "content"])
         .map(|mode| serde_json::from_value(mode.into()).expect("a listed output mode"))
 }
