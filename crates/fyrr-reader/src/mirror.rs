@@ -32,7 +32,39 @@ pub struct MirrorStore {
     publication: Option<String>,
     /// The version manifests of that publication, relative to the dataset root.
     version_manifests: Option<Arc<std::collections::BTreeSet<String>>>,
+    /// The files of that publication, by blob name: what each must be.
+    files: Option<Arc<BTreeMap<String, Expected>>>,
 }
+
+/// What a pinned file must be: the size and the digest its manifest states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Expected {
+    size: u64,
+    digest: String,
+}
+
+/// What the pins of this process state for each blob name of a directory.
+type Claims = std::sync::Mutex<BTreeMap<String, Expected>>;
+
+/// The claims of `directory`, a canonical path, shared by every mirror of
+/// this process kept there.
+fn directory_claims(directory: &std::path::Path) -> Arc<Claims> {
+    static BY_DIRECTORY: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<Claims>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let key = directory.to_path_buf();
+    let mut known = crate::sync::lock(&BY_DIRECTORY);
+    known.retain(|_, claims| claims.strong_count() > 0);
+    if let Some(claims) = known.get(&key).and_then(std::sync::Weak::upgrade) {
+        return claims;
+    }
+    let claims = Arc::default();
+    known.insert(key, Arc::downgrade(&claims));
+    claims
+}
+
+/// The blob names whose refused pin this process has logged.
+static PIN_CONFLICTS_LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// The state every handle on one mirror shares.
 #[derive(Debug)]
@@ -73,8 +105,11 @@ struct Shared {
     usage: Arc<std::sync::Mutex<watch::Usage>>,
     /// The native cache prefix and root of the dataset, bound once.
     dataset_cache_key: std::sync::OnceLock<(String, String)>,
-    /// Object sizes stated by the pinned manifests, by blob name.
-    manifest_sizes: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// What the pins of every mirror of this process in the directory state
+    /// for each blob name. A claim lives until a sweep finds no lease of its
+    /// name, of this or another process. Reads check a handle's own `files`;
+    /// this only finds two pins that disagree.
+    claims: Arc<Claims>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
     verified_pages: std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>,
     /// Requests that hold a pin of this mirror now. Warming downloads nothing
@@ -505,6 +540,10 @@ impl MirrorStore {
     }
     pub fn new(directory: PathBuf, max_bytes: u64) -> Result<Self, ReaderError> {
         Self::private_directory(&directory).map_err(|_| StorageUnavailable)?;
+        // One path for the lock, the leases and the per-directory registries:
+        // a symlink above the directory retargeted later, or a relative path
+        // after the working directory changes, moves none of them.
+        let directory = std::fs::canonicalize(&directory).map_err(|_| StorageUnavailable)?;
         let guard = Self::private_file(&directory.join("mirror.lock"), true)
             .map_err(|_| StorageUnavailable)?;
         match guard.try_lock() {
@@ -535,6 +574,7 @@ impl MirrorStore {
             Err(std::fs::TryLockError::WouldBlock) => {} // A live download owns its partial.
             Err(_) => return Err(StorageUnavailable),
         }
+        let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);
         Ok(Self {
@@ -567,7 +607,7 @@ impl MirrorStore {
                 verified: std::sync::Mutex::default(),
                 usage,
                 dataset_cache_key: std::sync::OnceLock::new(),
-                manifest_sizes: std::sync::Mutex::default(),
+                claims,
                 verified_pages: std::sync::Mutex::default(),
                 requests: tokio::sync::watch::Sender::new(0),
             }),
@@ -576,6 +616,7 @@ impl MirrorStore {
             prefix: String::new(),
             publication: None,
             version_manifests: None,
+            files: None,
         })
     }
     /// The same mirror with its version manifest entries bound to `manifest`.
@@ -586,6 +627,30 @@ impl MirrorStore {
         let mut bound = self.clone();
         bound.publication = Some(digest_json(manifest, Json::Contract));
         bound.version_manifests = Some(Self::version_manifests(&manifest.files));
+        bound.expecting(&manifest.files)
+    }
+    /// The same mirror reading `files` as what they must be, by blob name
+    /// under the bound dataset: nothing is stated, and nothing can be pinned,
+    /// before it is bound or for a file without a name.
+    fn expecting(&self, files: &[fyrr_core::envelope::FileRef]) -> Self {
+        let mut bound = self.clone();
+        let key = self.shared.dataset_cache_key.get().cloned();
+        let Some((prefix, root)) = key else {
+            bound.files = None;
+            return bound;
+        };
+        let files = files
+            .iter()
+            .map(|file| {
+                let name = self.blob_name(&prefix, &format!("{root}/{}", file.path))?;
+                let expected = Expected {
+                    size: file.size_bytes,
+                    digest: file.digest.clone(),
+                };
+                Some((name, expected))
+            })
+            .collect::<Option<BTreeMap<_, _>>>();
+        bound.files = files.map(Arc::new);
         bound
     }
     /// The version manifests among a publication's files.
@@ -746,24 +811,27 @@ impl MirrorStore {
         }
         Ok((live, leases))
     }
-    pub(crate) async fn pin(
-        self: &Arc<Self>,
-        files: &[fyrr_core::envelope::FileRef],
-    ) -> std::io::Result<Arc<MirrorLease>> {
+    /// Pins the files of this handle's publication.
+    pub(crate) async fn pin(self: &Arc<Self>) -> std::io::Result<Arc<MirrorLease>> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
 
         let _host = self.host_lock().await?;
-        let (prefix, root) = self
-            .shared
-            .dataset_cache_key
-            .get()
+        let files = self
+            .files
+            .clone()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
-        let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
-        let blobs = paths
+        let blobs: Vec<_> = files.keys().cloned().collect();
+        // Names are unique per write, so two pins that state different files
+        // for one name contradict each other: the second is refused.
+        let mut claims = crate::sync::lock(&self.shared.claims);
+        if let Some(name) = files
             .iter()
-            .map(|p| self.blob_name(prefix, &format!("{root}/{p}")))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
+            .find(|(name, expected)| claims.get(*name).is_some_and(|c| c != *expected))
+            .map(|(name, _)| name)
+        {
+            Self::pin_conflict(name);
+            return Err(std::io::Error::other("storage_unavailable"));
+        }
 
         let name = digest(
             format!(
@@ -791,12 +859,12 @@ impl MirrorStore {
         // Read only while this process holds its lock; after a crash the lock
         // is gone and the lease with it, so it needs no sync.
         serde_json::to_writer(&mut holder, &blobs)?;
-        crate::sync::lock(&self.shared.manifest_sizes).extend(
-            blobs
+        claims.extend(
+            files
                 .iter()
-                .cloned()
-                .zip(files.iter().map(|f| f.size_bytes)),
+                .map(|(name, expected)| (name.clone(), expected.clone())),
         );
+        drop(claims);
         Ok(Arc::new(MirrorLease {
             mirror: self.clone(),
             holder: std::sync::Mutex::new(Some(Arc::new(holder))),
@@ -805,6 +873,14 @@ impl MirrorStore {
             sweep_requested: AtomicBool::new(false),
             expiry: tokio_util::sync::CancellationToken::new(),
         }))
+    }
+    /// Logs a pin refused for `name` once per name and process.
+    fn pin_conflict(name: &str) {
+        if crate::sync::lock(&PIN_CONFLICTS_LOGGED).insert(name.to_owned()) {
+            crate::telemetry::emit(format_args!(
+                "telemetry event=mirror_pin_conflict blob={name}"
+            ));
+        }
     }
     pub(crate) async fn evict_unpinned(&self) -> std::io::Result<()> {
         self.sweep(false).await
@@ -824,10 +900,10 @@ impl MirrorStore {
         #[cfg(test)]
         self.shared.walk_hold.wait(false);
         let allowed = self.live_files()?;
+        crate::sync::lock(&self.shared.claims).retain(|name, _| allowed.contains(name));
         if preserve_last_cache && allowed.is_empty() {
             return Ok(());
         }
-        crate::sync::lock(&self.shared.manifest_sizes).retain(|name, _| allowed.contains(name));
         crate::sync::lock(&self.shared.verified_pages).retain(|blob, _| {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
