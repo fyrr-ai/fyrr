@@ -420,20 +420,21 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
                 return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
             }
         };
-    let (message, parsed, bytes, invalid) = if let Some(route) = tool {
-        (None, route.call(&bytes, &mut parts), bytes, false)
+    let (message, parsed, bytes, invalid, ms) = if let Some(route) = tool {
+        let parsed = route.call(&bytes, &mut parts);
+        let ms = deadline_ms(&parsed);
+        (None, parsed, bytes, false, ms)
     } else {
         let read = mcp_call(&bytes);
         let bytes = read.forward.map_or(bytes, Into::into);
-        (read.message, read.parsed, bytes, read.invalid)
+        (
+            read.message,
+            read.parsed,
+            bytes,
+            read.invalid,
+            read.deadline_ms,
+        )
     };
-    let ms = parsed
-        .as_ref()
-        .and_then(|result| result.as_ref().ok())
-        .map_or(
-            fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
-            crate::serve::ToolCall::deadline_ms,
-        );
     if let Some(parsed) = parsed {
         parts.extensions.insert(parsed);
     }
@@ -464,6 +465,16 @@ fn full_parse<T>(parsed: T) -> T {
     PARSES.with(|n| n.set(n.get() + 1));
     parsed
 }
+/// The deadline that the tool call `parsed` asks for, or the default one.
+fn deadline_ms(parsed: &Option<Result<crate::serve::ToolCall, ReaderError>>) -> u32 {
+    parsed
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .map_or(
+            fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
+            crate::serve::ToolCall::deadline_ms,
+        )
+}
 /// What [`mcp_call`] reads of a body.
 struct McpRead {
     /// The MCP message, which the boundary reads a cancellation from.
@@ -475,14 +486,17 @@ struct McpRead {
     /// The message names one of its own members twice: the reader answers
     /// it as no valid request.
     invalid: bool,
+    /// The deadline its call asks for, from its arrival.
+    deadline_ms: u32,
 }
 /// The MCP message of a body, the tool call it makes, and what to forward to
 /// rmcp. The body is read once, into the tree that refuses a repeated or
 /// reserved member; the arguments of a call are moved out of it and the
 /// message is read from the rest. Only a body that tree refuses is read
-/// again, to be answered: rmcp keeps the last of repeated members, and a
-/// tool call that repeats one inside its params, at any depth, is refused as
-/// JSON routes are.
+/// again: as before, for everything decided before authentication, and to be
+/// answered after it. rmcp keeps the last of repeated members, and a tool
+/// call that repeats one inside its params, at any depth, is refused as JSON
+/// routes are.
 fn mcp_call(bytes: &[u8]) -> McpRead {
     use fyrr_core::mcp::NotUnique;
     use rmcp::model::{
@@ -492,17 +506,20 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         Ok(tree) => tree,
         Err(fault) => {
             let envelope = full_parse(Envelope::read(bytes));
+            // Until authentication a refused body is read as before: its
+            // message, for the slot of a cancellation, and its call, for the
+            // deadline.
+            let (message, before) = as_before(bytes);
+            let deadline_ms = deadline_ms(&before);
             // A member of the message itself named twice, known or not, is
-            // answered after authentication; until then the message and its
-            // call are read as before, for the slot of a cancellation and the
-            // deadline of a call.
+            // answered after authentication.
             if envelope.as_ref().is_some_and(|envelope| envelope.repeated) {
-                let (message, parsed) = as_before(bytes);
                 return McpRead {
                     message,
-                    parsed,
+                    parsed: before,
                     forward: None,
                     invalid: true,
+                    deadline_ms,
                 };
             }
             // A repeat inside the params of a call, whatever rmcp would make
@@ -519,18 +536,19 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
                 );
                 return McpRead {
                     forward: serde_json::to_vec(&call).ok(),
-                    message: Some(call),
+                    message,
                     parsed: Some(Err(InvalidArgument)),
                     invalid: false,
+                    deadline_ms,
                 };
             }
             // Any other message, or no JSON: rmcp answers.
-            let (message, parsed) = as_before(bytes);
             return McpRead {
                 message,
-                parsed: parsed.map(|_| Err(InvalidArgument)),
+                parsed: before.map(|_| Err(InvalidArgument)),
                 forward: None,
                 invalid: false,
+                deadline_ms,
             };
         }
     };
@@ -551,6 +569,7 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         _ => None,
     };
     McpRead {
+        deadline_ms: deadline_ms(&parsed),
         message,
         parsed,
         forward: None,
