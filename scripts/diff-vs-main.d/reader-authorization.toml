@@ -53,11 +53,6 @@ user_requests_per_minute = 1000000
 group_requests_per_minute = 1000000
 """
 
-[[expect]]
-match = '^all counts its rows( per parity)? \| metrics\.fyrr_reader_mirror_hits_total: '
-why = "#1063: a count in a write API namespace reads no source_id or root_id pages, so fewer reads hit the mirror"
-required = true
-
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]
