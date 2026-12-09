@@ -798,7 +798,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
 | `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject or its content version changed. |
-| `busy` | `503` | The in-flight limit, the concurrency cap or the queue is exhausted. |
+| `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. Without `exact` the query answers from the lexical lane, with `degraded: ["dense"]`. |
@@ -817,8 +817,8 @@ The listener bounds every route, `/mcp` included:
 
 | Limit | Value | Beyond it |
 | --- | --- | --- |
-| Open connections | 64 | The connection is closed at accept. |
-| Requests in flight | 64 | `503 busy`. Cancellation notices to `/mcp` have their own 8. |
+| Open connections, each serving one request at a time (HTTP/1) | 64 | The connection is closed at accept. |
+| Cancellation notices to `/mcp` in flight | 8 | `503 busy`. |
 | Concurrently executing requests | `reader.concurrency` (default 8), with an equal queue | `503 busy`. |
 | Body | 1 MiB | `413 invalid_argument`. |
 | Headers | 64 fields, 32 KiB | `431` (see below). |

@@ -29,8 +29,9 @@ const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BEARER_BYTES: usize = 16 * 1024;
+/// A connection is HTTP/1 and serves one request at a time, so this also
+/// bounds the requests in flight.
 pub(crate) const MAX_CONNECTIONS: usize = 64;
-const MAX_REQUESTS_IN_FLIGHT: usize = 64;
 const MAX_CONTROLS_IN_FLIGHT: usize = 8;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -51,7 +52,6 @@ struct HttpState {
     public: reqwest::Url,
     /// Absent when only API keys authenticate callers.
     auth: Option<crate::auth::Authenticator>,
-    permits: Arc<Semaphore>,
     controls: Arc<Semaphore>,
     control_limits: Arc<Mutex<ControlLimits>>,
     limits: Arc<Mutex<Windows<String, u32>>>,
@@ -303,14 +303,6 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
         prewarm: tool == Some(JsonRoute::Prewarm),
         namespace: namespace.as_deref(),
     };
-    let _permit = if request.uri().path() != "/mcp" && tool.is_none() {
-        match state.permits.clone().try_acquire_owned() {
-            Ok(p) => Some(p),
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, Busy),
-        }
-    } else {
-        None
-    };
     if request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -331,13 +323,12 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             Ok(call) => call,
             Err(response) => return response,
         };
-        let permits = if cancellation_of(&message).is_some() {
-            state.controls.clone()
-        } else {
-            state.permits.clone()
-        };
-        let Ok(_mcp_permit) = permits.try_acquire_owned() else {
-            return error(StatusCode::SERVICE_UNAVAILABLE, Busy);
+        let _control = match cancellation_of(&message) {
+            Some(_) => match state.controls.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, Busy),
+            },
+            None => None,
         };
         let (subject, named) =
             match authenticate_mcp(&state, h, token, &message, deadline, &expected, &needs).await {
@@ -1127,7 +1118,6 @@ pub(crate) async fn serve(
         config: config.clone(),
         public: public.clone(),
         auth,
-        permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
             subjects: Windows::default(),
