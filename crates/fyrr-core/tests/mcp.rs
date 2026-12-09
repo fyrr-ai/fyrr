@@ -674,7 +674,7 @@ fn replaced(example: &Value, path: &[common::Step], value: Value) -> Option<Valu
 
 /// The value at a bound of `example` at `path`, and the values one past it:
 /// the next integer and the next float. `None` when the example cannot hold it.
-/// Text is ASCII, one byte per character; only the probe past `x-maxUtf8Bytes`
+/// Text is ASCII, one byte per character; the probe past `x-maxUtf8Bytes`
 /// holds a two-byte character.
 fn probes(
     example: &Value,
@@ -733,9 +733,9 @@ fn probes(
 /// is the bound the check enforces: some request at the bound passes, and the
 /// same request one past it fails (#1081). The bounds come from the generated
 /// schemas, so a bound added to an argument is probed, or reported as
-/// unreached until an example in `bound_examples` holds it. Lengths are probed
-/// in ASCII only: a `maxLength` the schema counts in characters and the check
-/// in bytes passes here.
+/// unreached until an example in `bound_examples` holds it. A `maxLength`
+/// without `x-maxUtf8Bytes` counts characters, so as many two-byte characters
+/// must pass too: a bound the check counts in bytes fails here.
 #[test]
 fn every_published_bound_is_enforced() {
     const KEYWORDS: [&str; 7] = [
@@ -780,8 +780,16 @@ fn every_published_bound_is_enforced() {
                 "{name}: example {example} is refused"
             );
         }
-        for (path, keyword, bound) in common::collect_constraints(root, schema, &KEYWORDS) {
+        let constraints = common::collect_constraints(root, schema, &KEYWORDS);
+        let in_bytes: Vec<String> = constraints
+            .iter()
+            .filter(|(_, keyword, _)| *keyword == "x-maxUtf8Bytes")
+            .map(|(path, _, _)| common::render(path))
+            .collect();
+        for (path, keyword, bound) in constraints {
             let at = format!("{name} {} {keyword} {bound}", common::render(&path));
+            let in_characters =
+                keyword == "maxLength" && !in_bytes.contains(&common::render(&path));
             let mut reached = false;
             for example in &examples {
                 let Some((inside, outside)) = probes(example, &path, keyword, &bound) else {
@@ -791,6 +799,14 @@ fn every_published_bound_is_enforced() {
                     continue;
                 }
                 reached = true;
+                if in_characters {
+                    let length = usize::try_from(bound.as_u64().unwrap()).unwrap();
+                    let wide = replaced(example, &path, json!("é".repeat(length))).unwrap();
+                    assert!(
+                        accepted(name, &wide),
+                        "{at}: {length} two-byte characters are refused"
+                    );
+                }
                 for value in outside {
                     assert!(!accepted(name, &value), "{at}: {value} passed");
                 }
