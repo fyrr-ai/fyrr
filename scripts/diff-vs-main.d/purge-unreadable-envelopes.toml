@@ -91,12 +91,12 @@ snapshot = false
 name = "commit after the purge"
 host = "commit"
 run = ["writer", "commit"]
-want = { base = 1, head = 0 }
+want = 0
 
 [[step]]
 name = "status after the purge"
 host = "commit"
 run = ["writer", "status"]
-want = { base = 1, head = 0 }
+want = 0
 snapshot = false
 

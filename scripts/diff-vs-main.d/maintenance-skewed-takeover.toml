@@ -59,7 +59,7 @@ name = "writer status"
 host = "commit"
 run = ["writer", "status"]
 snapshot = false
-want = { base = 1, head = 0 }
+want = 0
 
 [[step]]
 name = "writer maintain again"
@@ -67,25 +67,25 @@ host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
 snapshot = false
-want = { base = 1, head = 0 }
+want = 0
 
 [[step]]
 name = "change a third file"
 files = { "sources/3.txt" = "fixture document changed" }
 run = ["writer", "sync", "allowed"]
 snapshot = false
-want = { base = 1, head = 0 }
+want = 0
 
 [[step]]
 name = "commit after"
 host = "commit"
 run = ["writer", "commit"]
 snapshot = false
-want = { base = 1, head = 0 }
+want = 0
 
 [[step]]
 name = "writer status after"
 host = "commit"
 run = ["writer", "status"]
 snapshot = false
-want = { base = 1, head = 0 }
+want = 0
