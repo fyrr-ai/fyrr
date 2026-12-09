@@ -36,6 +36,13 @@ Setting a deployment up (topology, images, scheduling) is in
   an exact search: measured by the reader in the background, and on request.
 - Every successful MCP tool response carries stage timings and S3 request counts in
   `metadata.telemetry`.
+- A tool call or JSON route answered under a code other than its internal one
+  (most often `storage_unavailable` for a failed embedding of an exact search,
+  a publication or a configuration fault) logs one line on stderr with both
+  fixed names and the tool, for example
+  `telemetry error=renamed internal=embedding_timeout client=storage_unavailable tool=search`.
+  `tool` is `search`, `fetch`, `list_filters`, `aggregate`, `recall` or
+  `report`. Many of these internal codes do not heal by retrying.
 
 ## Metrics
 

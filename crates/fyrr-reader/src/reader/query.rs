@@ -794,13 +794,19 @@ impl PreparedReader {
             }
         }
         // An exact search never settles for the lexical lane alone. A provider
-        // that refused the text is named: asking again does not help.
+        // that refused the text is named: asking again does not help. Otherwise
+        // the first failure is, for the operator's log: a timeout is not a
+        // missing credential or a spent limit.
         if failed && args.exact == Some(true) {
-            let refused =
-                (vectors.vectors.iter()).any(|v| matches!(v, Err(EmbeddingProviderRefused)));
-            return Err(match refused {
+            let codes = || {
+                vectors
+                    .vectors
+                    .iter()
+                    .filter_map(|v| v.as_ref().err().copied())
+            };
+            return Err(match codes().any(|code| code == EmbeddingProviderRefused) {
                 true => EmbeddingProviderRefused,
-                false => EmbeddingUnavailable,
+                false => codes().next().unwrap_or(EmbeddingUnavailable),
             });
         }
         // A parked request can only return its prepared lexical answer. With a

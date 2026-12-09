@@ -793,7 +793,7 @@ statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` an
 | --- | --- | --- |
 | `invalid_argument` | `400` | The body or its arguments are invalid. `404` when `{namespace}` is not a namespace name. |
 | `authorization_unavailable` | `503` | The caller's identity or policy cannot be decided. |
-| `storage_unavailable` | `503` | Storage could not be read, or the head check of a [`strong`](#consistency) request failed. |
+| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |

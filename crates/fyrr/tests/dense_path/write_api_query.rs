@@ -371,7 +371,9 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         .enumerate()
         .map(|(n, text)| {
             let id = ["a", "b", "c", "d", "e", "f"][n];
-            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": ["grp:allow"]})
+            // `usr:x` is the read key of the JSON routes.
+            let readers = ["grp:allow", "usr:x"];
+            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": readers})
         })
         .collect();
     // As close to the query as a row can be, but nobody may read it.
@@ -382,7 +384,8 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
             .await,
         (200, json!({"upserted": 7, "deleted": 0}))
     );
-    let mut client = Mcp::open(&config);
+    let log = root.join("exact.stderr");
+    let mut client = Mcp::open_logged(&config, &log);
     let mut listed = |arguments: Value| -> Vec<String> {
         let mut arguments = arguments;
         arguments["output"] = json!("metadata");
@@ -433,6 +436,40 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         client.call("search", json!({"query": "alpha", "exact": true})),
         "storage_unavailable",
     );
+    // The client sees the closed code; the operator's log names the internal
+    // one: the provider's `502` is `embedding_provider_unavailable`.
+    let logs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_provider_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
+    );
+    // The JSON route answers and logs alike.
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let refused = ask(&reader, json!({"query": "alpha", "exact": true})).await;
+    assert_eq!(refused.0, 503, "{}", refused.1);
+    assert_eq!(refused.1["error"], "storage_unavailable");
+    let logs = reader.stderr_text();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_provider_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
+    );
+    reader.stop().await;
 
     // A cached text with no lexical match must still contribute its dense hit
     // when the provider refuses a sibling. Exact queries still fail as a whole.
