@@ -754,11 +754,13 @@ async fn purge(
         {
             return Err(WriterError::NamespaceDeleting);
         }
+        // The fence before every `CONCURRENCY` deletes, as many as a run
+        // may send after another has taken the name.
         for batch in rest.chunks(crate::io::CONCURRENCY) {
             if !fence_held(config, store, root, &held).await? {
                 return fence_removed(config).await;
             }
-            crate::io::bounded(batch, |path| async move { remove(store, path).await }).await?;
+            crate::io::delete_all(store, batch.iter().cloned()).await?;
         }
         last = rest;
     }
@@ -1134,6 +1136,61 @@ pub(crate) mod tests {
             let _ = std::fs::remove_dir_all(root);
             std::fs::remove_dir_all(export).unwrap();
         }
+    }
+
+    /// A deletion reads its fence before every `CONCURRENCY` deletes: as many
+    /// as it may send after another run has taken the name.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_checks_its_fence_before_every_eight_deletes() {
+        let _serial = crate::sidecars::tests::SERIAL.lock().await;
+        let (config, root) = crate::lease::tests::local_config("purge-fence");
+        let (inner, ns) = namespace_store(&config).unwrap();
+        let fence = ns.clone().join(DELETE_FENCE);
+        let body = serde_json::json!({
+            "version": 1, "namespace": "purge-fence", "incarnation": "",
+            "holder": format!("holder-{}", "0".repeat(32)), "epoch": 1,
+        });
+        inner
+            .put(&fence, serde_json::to_vec(&body).unwrap().into())
+            .await
+            .unwrap();
+        for i in 0..30 {
+            let key = ns.clone().join(format!("data/{i}.bin"));
+            inner.put(&key, "x".into()).await.unwrap();
+        }
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone())
+            .on_get({
+                let (calls, fence) = (calls.clone(), fence.clone());
+                move |inner, location, options| {
+                    if location == fence {
+                        calls.lock().unwrap().push("fence");
+                    }
+                    async move { inner.get_opts(&location, options).await }
+                }
+            })
+            .on_delete({
+                let calls = calls.clone();
+                move |inner, location| {
+                    calls.lock().unwrap().push("delete");
+                    async move { inner.delete(&location).await.map(|()| location) }
+                }
+            });
+        purge(&config, &store, &ns, None).await.unwrap();
+        let calls = calls.lock().unwrap().clone();
+        let runs: Vec<_> = calls
+            .split(|call| *call == "fence")
+            .map(<[_]>::len)
+            .collect();
+        assert_eq!(runs.iter().sum::<usize>(), 30, "{calls:?}");
+        assert_eq!(
+            runs.iter().max(),
+            Some(&crate::io::CONCURRENCY),
+            "{calls:?}"
+        );
+        let left: Vec<_> = inner.list(Some(&ns)).try_collect().await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A listing that holds a head is another creation's: a creation removes

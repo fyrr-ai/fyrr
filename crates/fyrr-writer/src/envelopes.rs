@@ -726,14 +726,11 @@ pub(crate) async fn cleanup_held(
         }
         retired.push(held.path);
     }
-    let deletion_store = store.as_ref();
-    let deleted = crate::io::bounded(retired, |path| async move {
+    let mut deleted = 0;
+    for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
         lease.head().await?;
-        deletion_store.delete(&path).await?;
-        Ok(())
-    })
-    .await?
-    .len();
+        deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
+    }
     durability.finish().await?;
     Ok((deleted, unreadable.is_empty().then_some(members)))
 }
