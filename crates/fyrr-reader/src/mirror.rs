@@ -183,20 +183,22 @@ impl IoCounters {
         }
     }
 }
-/// The in-process lock of `directory`, shared by every mirror kept there, as
-/// the host lock is: two mirrors of one directory in one process never poll
-/// the `flock` against each other.
-fn directory_lock(directory: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
-    static BY_DIRECTORY: std::sync::Mutex<
-        BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    > = std::sync::Mutex::new(BTreeMap::new());
-    let mut known = crate::sync::lock(&BY_DIRECTORY);
+/// The in-process lock of the directory whose `mirror.lock` is `host`, shared
+/// by every mirror kept there, as the host lock is: two mirrors of one
+/// directory in one process never poll the `flock` against each other. It is
+/// keyed by the lock file's device and inode, so every path that reaches the
+/// directory gets the same one.
+fn directory_lock(host: &std::fs::Metadata) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = BTreeMap<(u64, u64), std::sync::Weak<tokio::sync::Mutex<()>>>;
+    static BY_LOCK_FILE: std::sync::Mutex<Locks> = std::sync::Mutex::new(BTreeMap::new());
+    let key = (host.dev(), host.ino());
+    let mut known = crate::sync::lock(&BY_LOCK_FILE);
     known.retain(|_, lock| lock.strong_count() > 0);
-    if let Some(lock) = known.get(directory).and_then(std::sync::Weak::upgrade) {
+    if let Some(lock) = known.get(&key).and_then(std::sync::Weak::upgrade) {
         return lock;
     }
     let lock = Arc::default();
-    known.insert(directory.to_path_buf(), Arc::downgrade(&lock));
+    known.insert(key, Arc::downgrade(&lock));
     lock
 }
 
@@ -571,8 +573,14 @@ impl MirrorStore {
         let directory = std::fs::canonicalize(&directory).map_err(|_| StorageUnavailable)?;
         let guard = Self::private_file(&directory.join("mirror.lock"), true)
             .map_err(|_| StorageUnavailable)?;
-        match guard.try_lock() {
-            Ok(()) => {
+        let lock = directory_lock(&guard.metadata().map_err(|_| StorageUnavailable)?);
+        // Startup cleanup is optional: it runs only when no task of this
+        // process holds the directory and no other process does, taking the
+        // in-process lock before the `flock`, as every task does.
+        let idle = lock.try_lock().ok();
+        match idle.as_ref().map(|_| guard.try_lock()) {
+            None => {} // A task of this process owns the directory now.
+            Some(Ok(())) => {
                 for entry in std::fs::read_dir(&directory).map_err(|_| StorageUnavailable)? {
                     let entry = entry.map_err(|_| StorageUnavailable)?;
                     let meta = match std::fs::symlink_metadata(entry.path()) {
@@ -596,12 +604,13 @@ impl MirrorStore {
                     }
                 }
             }
-            Err(std::fs::TryLockError::WouldBlock) => {} // A live download owns its partial.
-            Err(_) => return Err(StorageUnavailable),
+            Some(Err(std::fs::TryLockError::WouldBlock)) => {} // A live download owns its partial.
+            Some(Err(_)) => return Err(StorageUnavailable),
         }
+        drop(guard);
+        drop(idle);
         let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
-        let lock = directory_lock(&directory);
         let usage = watch::Usage::of(&directory);
         Ok(Self {
             shared: Arc::new(Shared {

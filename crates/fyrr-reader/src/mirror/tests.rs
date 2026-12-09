@@ -605,18 +605,28 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// Two mirrors of one directory in one process share its in-process lock,
-/// and every task takes it before the host lock (#1072): while one holds
-/// both, a pin, a fill and a download's end of the other queue in the
-/// process and never poll the `flock`.
+/// Two mirrors of one directory in one process, reached by two paths, share
+/// its in-process lock, and every task takes it before the host lock (#1072):
+/// while one holds both, a pin and a fill of the other queue in the process
+/// and never poll the `flock`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
     let directory = temporary_directory("directory-lock");
     let source = Arc::new(object_store::memory::InMemory::new());
     let files = numbered_files(&source, 2, 100).await;
     let ours = bound_mirror(&directory, 1000);
-    let theirs = bound_mirror(&directory, 1000);
+    // The same directory by another path.
+    let theirs = bound_mirror(
+        &directory.join("..").join(directory.file_name().unwrap()),
+        1000,
+    );
     assert!(Arc::ptr_eq(&ours.shared.lock, &theirs.shared.lock));
+    assert!(!Arc::ptr_eq(
+        &ours.shared.lock,
+        &bound_mirror(&temporary_directory("directory-lock-other"), 1000)
+            .shared
+            .lock
+    ));
     let lock = ours.shared.lock.lock().await;
     let host = ours.host_lock().await.unwrap();
     let pin = tokio::spawn({
@@ -639,6 +649,79 @@ async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
         0,
         "a task of this process polled the flock"
     );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A download's end and its cleanup after a cancel take the directory's
+/// in-process lock before its `flock` too (#1072): while another mirror of the
+/// directory holds both, they wait in the process without polling, and run
+/// once the locks are free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_download_ends_and_is_cleaned_up_without_polling_the_flock() {
+    let directory = temporary_directory("download-lock-end");
+    let ours = bound_mirror(&directory, 1000);
+    let theirs = bound_mirror(&directory, 1000);
+    let finished = directory.join(format!("{}.blob", "1".repeat(64)));
+    let cancelled = directory.join(format!("{}.blob", "2".repeat(64)));
+    let finishing = theirs.download_lock(&finished).await.unwrap();
+    let dropping = theirs.download_lock(&cancelled).await.unwrap();
+    for blob in [&finished, &cancelled] {
+        assert!(blob.with_extension("download").exists());
+    }
+    let lock = ours.shared.lock.lock().await;
+    let host = ours.host_lock().await.unwrap();
+    let finish = tokio::spawn(finishing.finish());
+    drop(dropping);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !finish.is_finished(),
+        "a download ended under another's locks"
+    );
+    for blob in [&finished, &cancelled] {
+        assert!(blob.with_extension("download").exists());
+    }
+    drop(host);
+    drop(lock);
+    finish.await.unwrap().unwrap();
+    assert!(!finished.with_extension("download").exists());
+    let started = std::time::Instant::now();
+    while cancelled.with_extension("download").exists() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the cancelled download was never cleaned up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        theirs.shared.host_polls.load(Ordering::SeqCst),
+        0,
+        "a task of this process polled the flock"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A mirror opened while a task of this process holds the directory's
+/// in-process lock skips its startup cleanup: it takes that lock before the
+/// `flock`, as every task does, so it never holds the `flock` that task is
+/// about to take (#1072).
+#[tokio::test]
+async fn a_mirror_opened_while_the_directory_is_held_skips_its_cleanup() {
+    let directory = temporary_directory("held-at-open");
+    let ours = bound_mirror(&directory, 1000);
+    let partial = directory.join(format!("{}.partial", "3".repeat(64)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .unwrap();
+    {
+        let _lock = ours.shared.lock.lock().await;
+        MirrorStore::new(directory.clone(), 1000).unwrap();
+        assert!(partial.exists(), "cleanup ran under another task's lock");
+    }
+    MirrorStore::new(directory.clone(), 1000).unwrap();
+    assert!(!partial.exists(), "an idle directory was not cleaned up");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
