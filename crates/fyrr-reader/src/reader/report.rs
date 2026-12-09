@@ -10,7 +10,7 @@ impl PreparedReader {
     /// generation, which is kept for the next report. The numbers are not
     /// filtered by row permissions.
     pub(crate) async fn report(&self) -> Result<serde_json::Value> {
-        let current: ServingHead = self
+        let current = self
             .head_cache
             .read(&self.control_store, &self.control_root)
             .await

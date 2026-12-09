@@ -72,10 +72,11 @@ impl<T> Default for HeadState<T> {
 struct HeldHead<T> {
     started: tokio::time::Instant,
     started_at: chrono::DateTime<chrono::Utc>,
-    head: T,
+    /// Shared with every check that is handed it: a check copies no part of it.
+    head: Arc<T>,
 }
 /// A head read and the instant it started.
-type HeadRead<T> = (tokio::time::Instant, Result<T, StorageError>);
+type HeadRead<T> = (tokio::time::Instant, Result<Arc<T>, StorageError>);
 type SharedHeadRead<T> = futures::future::Shared<futures::future::BoxFuture<'static, HeadRead<T>>>;
 impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
@@ -95,7 +96,7 @@ impl HeadCache {
         crate::sync::lock(&cache.state).held = Some(HeldHead {
             started,
             started_at,
-            head,
+            head: Arc::new(head),
         });
         Ok(Some(cache))
     }
@@ -141,7 +142,7 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         &self,
         store: &Arc<dyn ObjectStore>,
         root: &Path,
-    ) -> Result<T, StorageError> {
+    ) -> Result<Arc<T>, StorageError> {
         self.read_for(store, root, &mut false).await
     }
     /// `read`, which sets `read` when it started a read of storage.
@@ -150,10 +151,12 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         store: &Arc<dyn ObjectStore>,
         root: &Path,
         read: &mut bool,
-    ) -> Result<T, StorageError> {
+    ) -> Result<Arc<T>, StorageError> {
         if self.max_age.is_zero() {
             *read = true;
-            return read_contract(store.as_ref(), &root.clone().join(self.file)).await;
+            return read_contract(store.as_ref(), &root.clone().join(self.file))
+                .await
+                .map(Arc::new);
         }
         let reading = {
             let mut state = crate::sync::lock(&self.state);
@@ -222,9 +225,11 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         &self,
         store: &dyn ObjectStore,
         root: &Path,
-    ) -> Result<T, StorageError> {
+    ) -> Result<Arc<T>, StorageError> {
         if self.max_age.is_zero() {
-            return read_contract(store, &root.clone().join(self.file)).await;
+            return read_contract(store, &root.clone().join(self.file))
+                .await
+                .map(Arc::new);
         }
         let state = crate::sync::lock(&self.state);
         state
@@ -242,13 +247,15 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         &self,
         store: &dyn ObjectStore,
         root: &Path,
-    ) -> Result<T, StorageError> {
+    ) -> Result<Arc<T>, StorageError> {
         self.fresh(store, root).await.1
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
         let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-        let outcome: Result<T, _> = read_contract(store, &root.clone().join(self.file)).await;
+        let outcome = read_contract(store, &root.clone().join(self.file))
+            .await
+            .map(Arc::new);
         if self.max_age.is_zero() {
             return (started, outcome);
         }
