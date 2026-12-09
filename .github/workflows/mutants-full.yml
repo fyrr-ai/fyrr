@@ -1,0 +1,168 @@
+# Full mutation testing of the scope in .cargo/mutants.toml (on 9 Dec 2026:
+# 120 mutants in fyrr-core, 1171 in fyrr-reader, 645 in fyrr-writer), sharded across hosted runners: free and unlimited for a public
+# repository, but the organization runs at most 20 jobs at once, so a run holds
+# up to `max_parallel` of them and CI queues behind it. Start it by hand, at
+# night. Advisory: shards never fail on mutants; the last job lists the
+# mutants no test catches.
+name: mutants-full
+
+on:
+  workflow_dispatch:
+    inputs:
+      reader_shards:
+        description: Shards for fyrr-reader (0 skips it)
+        type: number
+        default: 24
+      writer_shards:
+        description: Shards for fyrr-writer (0 skips it; fyrr-core always runs as one)
+        type: number
+        default: 12
+      max_parallel:
+        description: Shards running at once (the organization's limit is 20 jobs)
+        type: number
+        default: 16
+      minutes:
+        description: Deadline per shard in minutes (a job may run 360)
+        type: number
+        default: 320
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-full
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  # As in ci.yml: build-script OUT_DIRs stay in target/, which the cache holds.
+  MBX_SHARE_OUT_DIR: "0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          READER: ${{ inputs.reader_shards }}
+          WRITER: ${{ inputs.writer_shards }}
+        run: |
+          for n in "$READER" "$WRITER"; do
+            if [[ ! "$n" =~ ^[0-9]+$ ]] || ((n > 120)); then
+              echo "shards must be 0..120: $n" >&2
+              exit 1
+            fi
+          done
+          matrix="$(jq -cn --argjson r "$READER" --argjson w "$WRITER" '{include: (
+            [{package: "fyrr-core", shard: "0/1"}] +
+            [range($r) as $k | {package: "fyrr-reader", shard: "\($k)/\($r)"}] +
+            [range($w) as $k | {package: "fyrr-writer", shard: "\($k)/\($w)"}]
+          )}')"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  shard:
+    name: ${{ matrix.package }} ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      # Restores main's target cache. A workflow_dispatch run saves none
+      # (`save-on-workflow-dispatch` is off by default), so it cannot evict
+      # the one `ci` restores.
+      - name: Shared Cargo compilation cache
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants --version 27.1.0
+
+      # doctor prepares connectors/.venv, which the writer's Python diagnostics
+      # tests need: without it they fail for every mutant.
+      - name: Prepare the test environment
+        run: scripts/doctor
+
+      - name: Mutants in the shard
+        id: run
+        continue-on-error: true
+        env:
+          PACKAGE: ${{ matrix.package }}
+          SHARD: ${{ matrix.shard }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          echo "artifact=mutants-full-$PACKAGE-${SHARD/\//-of-}" >> "$GITHUB_OUTPUT"
+          scripts/mutants-shard "$PACKAGE" "$SHARD" "$RUNNER_TEMP/mutants" "$MINUTES"
+
+      - name: Upload mutants.out
+        if: ${{ !cancelled() && steps.run.outputs.artifact != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.run.outputs.artifact }}
+          path: ${{ runner.temp }}/mutants/
+          if-no-files-found: warn
+          retention-days: 30
+
+  summary:
+    needs: shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-full-*
+          path: ${{ runner.temp }}/shards
+
+      - name: Summary
+        shell: bash
+        run: |
+          shards="$RUNNER_TEMP/shards"
+          list() {
+            # Every shard's $1, sorted, as Markdown list items.
+            # shellcheck disable=SC2016 # literal backquotes
+            find "$shards" -path "*/mutants.out/$1" -exec cat {} + | sort | sed 's/^/- `/; s/$/`/'
+          }
+          {
+            echo "### Mutation testing of .cargo/mutants.toml (advisory)"
+            echo
+            echo "Shards:"
+            echo
+            find "$shards" -name summary.md -exec cat {} + | sort -V
+            echo
+            echo "Totals: $(find "$shards" -path '*/mutants.out/caught.txt' -exec cat {} + | grep -c .) caught," \
+              "$(find "$shards" -path '*/mutants.out/missed.txt' -exec cat {} + | grep -c .) missed," \
+              "$(find "$shards" -path '*/mutants.out/timeout.txt' -exec cat {} + | grep -c .) timed out," \
+              "$(find "$shards" -path '*/mutants.out/unviable.txt' -exec cat {} + | grep -c .) unviable"
+            echo
+            echo "#### Missed (no test of the package fails with this change)"
+            echo
+            list missed.txt
+            echo
+            echo "#### Timed out"
+            echo
+            list timeout.txt
+          } >> "$GITHUB_STEP_SUMMARY"
