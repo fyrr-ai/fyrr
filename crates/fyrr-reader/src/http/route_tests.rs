@@ -296,6 +296,30 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             mcp(r#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":1}}"#),
             REFUSED,
         ),
+        // `serde_json::Value` reads a member of this name as the text of a
+        // JSON value, repeated members included.
+        (
+            "query",
+            r#"{"$serde_json::private::RawValue":"{\"query\":\"a\"}"}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"query":"a","filter":{"field":"f","op":"eq","value":{"$serde_json::private::RawValue":"1"}}}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "mcp",
+            mcp(r#"{"query":"a","limit":{"$serde_json::private::RawValue":"1"}}"#),
+            REFUSED,
+        ),
+        (
+            "mcp",
+            mcp(
+                r#"{"query":"a","filter":{"$serde_json::private::RawValue":"{\"field\":\"f\",\"field\":\"g\",\"op\":\"eq\",\"value\":1}"}}"#,
+            ),
+            REFUSED,
+        ),
     ];
     let mut table = String::new();
     let mut wrong = Vec::new();
@@ -319,4 +343,29 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
         }
     }
     assert!(wrong.is_empty(), "{table}{wrong:#?}");
+}
+
+/// A tool call over MCP is parsed from its body once; only a body that
+/// repeats a member is parsed again, as rmcp parses it, to be answered (#1082).
+#[test]
+fn a_tool_call_is_parsed_once() {
+    let call = |arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
+        )
+    };
+    for (body, parses, served) in [
+        (
+            call(r#"{"query":"a","limit":10,"projects":["ENG"]}"#),
+            1,
+            true,
+        ),
+        (call(r#"{"query":"a","limit":1,"limit":2}"#), 2, false),
+    ] {
+        let before = PARSES.with(std::cell::Cell::get);
+        let (message, parsed) = mcp_call(body.as_bytes());
+        assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
+        assert!(message.is_some(), "{body}");
+        assert_eq!(matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
+    }
 }

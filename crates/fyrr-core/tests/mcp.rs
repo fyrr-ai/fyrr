@@ -163,9 +163,14 @@ fn a_repeated_member_is_refused_at_any_depth() {
     assert!(
         decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n","namespace":"n"}"#).is_none()
     );
-    // A value whose members differ, also only by an escape, is no repeat.
+    // Members of two objects are no repeat; a name and its escape are one.
     assert!(parse_unique(br#"{"a":{"b":1},"b":{"a":1}}"#).is_some());
     assert!(parse_unique(br#"{"a":1,"a":1}"#).is_none());
+    // `serde_json::Value` reads a member of this name as the text of a JSON
+    // value, whose repeated members it would keep unseen: it is refused.
+    let raw = r#"{"$serde_json::private::RawValue":"{\"query\":\"a\",\"query\":\"b\"}"}"#;
+    assert!(parse_unique(raw.as_bytes()).is_none());
+    assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_none());
 }
 
 #[test]

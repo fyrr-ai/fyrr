@@ -443,6 +443,17 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
         deadline,
     })
 }
+#[cfg(test)]
+thread_local! {
+    /// The full parses of a request body on this thread.
+    static PARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// `parsed`, the result of a full parse of a request body, which tests count.
+fn full_parse<T>(parsed: T) -> T {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
+    parsed
+}
 /// The MCP message of `bytes` and, when it calls a tool, the call parsed.
 fn mcp_call(
     bytes: &[u8],
@@ -450,13 +461,14 @@ fn mcp_call(
     Option<rmcp::model::ClientJsonRpcMessage>,
     Option<Result<crate::serve::ToolCall, ReaderError>>,
 ) {
-    let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok();
+    let message =
+        full_parse(serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok());
     let parsed = match &message {
         Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
             // rmcp keeps the last of repeated members; a call that repeats
             // one, at any depth of its message, is refused as JSON routes are.
             rmcp::model::ClientRequest::CallToolRequest(_)
-                if fyrr_core::mcp::parse_unique(bytes).is_none() =>
+                if full_parse(fyrr_core::mcp::parse_unique(bytes)).is_none() =>
             {
                 Some(Err(InvalidArgument))
             }

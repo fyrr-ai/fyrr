@@ -222,21 +222,24 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
             r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
         )
     };
-    for (arguments, error) in [
-        (r#"{"query":"fixture query","limit":5}"#, false),
-        (r#"{"query":"fixture query","limit":5,"limit":5}"#, true),
-    ] {
-        let response = reader
+    let mcp = async |message: String| {
+        reader
             .client
             .post(format!("{}/mcp", reader.base))
             .bearer_auth(&tokens[2])
             .header("Accept", "application/json, text/event-stream")
             .header("MCP-Protocol-Version", "2025-11-25")
             .header("Content-Type", "application/json")
-            .body(call(arguments))
+            .body(message)
             .send()
             .await
-            .unwrap();
+            .unwrap()
+    };
+    for (arguments, error) in [
+        (r#"{"query":"fixture query","limit":5}"#, false),
+        (r#"{"query":"fixture query","limit":5,"limit":5}"#, true),
+    ] {
+        let response = mcp(call(arguments)).await;
         assert_eq!(response.status(), 200);
         let result = response.json::<Value>().await.unwrap()["result"].clone();
         assert_eq!(result["isError"], error, "{arguments}: {result}");
@@ -244,6 +247,13 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
             assert_eq!(result["structuredContent"]["code"], "invalid_argument");
         }
     }
+    // A member of the JSON-RPC message itself named twice makes no request:
+    // the answer is the JSON-RPC error of an invalid request.
+    let envelope = r#"{"jsonrpc":"2.0","id":9,"id":10,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}}}"#;
+    let response = mcp(envelope.to_owned()).await;
+    assert_eq!(response.status(), 400);
+    let answer = response.json::<Value>().await.unwrap();
+    assert_eq!(answer["error"]["code"], -32600, "{answer}");
     refusal(
         post(&reader, &tokens[1], &fetch, &json!({"cursor":"untrusted"})).await,
         409,
