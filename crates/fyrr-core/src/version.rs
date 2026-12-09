@@ -95,6 +95,10 @@ impl JsonSchema for SchemaVersion {
 /// The top-level members of a contract document, each as it is written.
 pub(crate) type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
 
+/// A check on the members of a contract document; the message must not
+/// contain document values.
+pub(crate) type DocumentCheck = fn(&Members<'_>) -> Result<(), String>;
+
 /// A versioned contract document with a top-level `schema_version` field.
 pub trait Contract: Serialize + DeserializeOwned {
     /// Stable contract name, used in errors and golden-fixture paths.
@@ -106,7 +110,7 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// the typed form cannot tell, such as a field that is absent and defaulted.
     /// A contract without them is read in one pass when the document reads as
     /// `Self`.
-    const CHECK_DOCUMENT: Option<fn(&Members<'_>) -> Result<(), String>> = None;
+    const CHECK_DOCUMENT: Option<DocumentCheck> = None;
 
     /// The `schema_version` of the document read.
     fn schema_version(&self) -> SchemaVersion;

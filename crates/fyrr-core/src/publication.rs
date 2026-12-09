@@ -244,7 +244,7 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    const CHECK_DOCUMENT: Option<fn(&crate::version::Members<'_>) -> Result<(), String>> =
+    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
@@ -532,7 +532,7 @@ pub struct Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
-    const CHECK_DOCUMENT: Option<fn(&crate::version::Members<'_>) -> Result<(), String>> =
+    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
