@@ -10,6 +10,7 @@ use object_store::{
     aws::{AmazonS3Builder, AmazonS3ConfigKey},
     path::Path,
 };
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 // object_store 0.14 falls back to IMDS after these sources. Respect the AWS
@@ -376,8 +377,38 @@ pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), S
 /// What the objects of `config`'s namespace are reached by: a digest of every
 /// input its store client is built from, and the namespace. What a process
 /// keeps of a namespace is keyed by it, never by how a store names itself.
+///
+/// Computed once per configuration in a process: the namespace and its storage
+/// settings name it, and a later call with equal ones returns what the first
+/// computed, without reading the environment again (#1072).
 pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
-    location_in(config, &ProcessEnvironment, client_environment())
+    type Located = BTreeMap<String, (fyrr_core::config::StorageConfig, String)>;
+    static LOCATED: std::sync::Mutex<Located> = std::sync::Mutex::new(BTreeMap::new());
+    let name = &config.namespace.name;
+    if let Some((storage, location)) = crate::sync::lock(&LOCATED).get(name)
+        && *storage == config.storage
+    {
+        return Ok(location.clone());
+    }
+    #[cfg(test)]
+    LOCATIONS_COMPUTED.with(|computed| computed.set(computed.get() + 1));
+    let location = location_in(config, &ProcessEnvironment, client_environment())?;
+    let mut located = crate::sync::lock(&LOCATED);
+    // A process serves a bounded set of namespaces; a test makes many.
+    if located.len() >= LOCATED_MAX {
+        located.clear();
+    }
+    located.insert(name.clone(), (config.storage.clone(), location.clone()));
+    Ok(location)
+}
+
+/// Namespaces whose location a process keeps.
+const LOCATED_MAX: usize = 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// Locations [`namespace_location`] computed on this thread, for tests.
+    pub(super) static LOCATIONS_COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`namespace_location`] with secrets from `env` and `aws` the variables of

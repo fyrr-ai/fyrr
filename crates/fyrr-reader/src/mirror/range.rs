@@ -102,16 +102,18 @@ struct Fetched {
 impl MirrorStore {
     /// A `data/` or `_indices/` file of the bound dataset.
     pub(super) fn ranged_class(&self, location: &Path) -> bool {
-        let key = crate::sync::lock(&self.shared.dataset_cache_key);
-        key.as_ref().is_some_and(|(_, root)| {
-            location
-                .as_ref()
-                .strip_prefix(root.as_str())
-                .and_then(|relative| relative.strip_prefix('/'))
-                .is_some_and(|relative| {
-                    relative.starts_with("data/") || relative.starts_with("_indices/")
-                })
-        })
+        self.shared
+            .dataset_cache_key
+            .get()
+            .is_some_and(|(_, root)| {
+                location
+                    .as_ref()
+                    .strip_prefix(root.as_str())
+                    .and_then(|relative| relative.strip_prefix('/'))
+                    .is_some_and(|relative| {
+                        relative.starts_with("data/") || relative.starts_with("_indices/")
+                    })
+            })
     }
     /// The size a pinned manifest states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {

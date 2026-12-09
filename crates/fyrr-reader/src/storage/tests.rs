@@ -894,6 +894,36 @@ fn another_signature_token_or_proxy_is_another_location() {
     }
 }
 
+/// The location of a namespace is computed once per configuration (#1072): an
+/// equal configuration gets it without reading the environment again, and
+/// another namespace or other storage settings are computed anew.
+#[test]
+fn a_namespace_location_is_computed_once_per_configuration() {
+    let config = |name: &str, endpoint: &str| {
+        fyrr_core::config::parse(&format!(
+            "[namespace]\nname='{name}'\n[storage]\nuri='s3://located-once'\n\
+             endpoint='{endpoint}'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n"
+        ))
+        .unwrap()
+        .config
+    };
+    let computed = || super::stores::LOCATIONS_COMPUTED.with(std::cell::Cell::get);
+    let before = computed();
+    let first = namespace_location(&config("located-once", "https://one.example")).unwrap();
+    let again = namespace_location(&config("located-once", "https://one.example")).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(
+        computed() - before,
+        1,
+        "an equal configuration was computed again"
+    );
+    let moved = namespace_location(&config("located-once", "https://two.example")).unwrap();
+    let other = namespace_location(&config("located-twice", "https://one.example")).unwrap();
+    assert_eq!(computed() - before, 3);
+    assert_ne!(first, moved);
+    assert_ne!(first, other);
+}
+
 /// A root that is no UTF-8 is keyed by its bytes.
 #[test]
 fn a_root_that_is_no_utf8_has_a_location() {
