@@ -728,6 +728,81 @@ mod tests {
         );
     }
 
+    /// A body that names a member twice, in any object of it, is refused as
+    /// the reader's JSON routes refuse one: `serde_json::Value` and the maps of
+    /// a row keep the last of them. So is a member named as `serde_json`'s raw
+    /// value, which a later read takes as the JSON of its text.
+    #[test]
+    fn a_body_that_names_a_member_twice_is_refused() {
+        let code = |body: &str| {
+            parsed(body.as_bytes())
+                .map(drop)
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+        let filter = r#"{"field":"price","op":"eq","value":1}"#;
+        let raw = "$serde_json::private::RawValue";
+        for (once, twice) in [
+            (
+                r#"{"upserts":[{"id":"a","text":"t"}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","text":"u"}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t"}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","text":"u"}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2]}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2],"vector":[3,4]}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","meta":{"k":1}}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","meta":{"k":1,"k":2}}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2]}]}"#.to_owned(),
+                format!(r#"{{"upserts":[{{"id":"a","text":"t","vector":{{"{raw}":"[1,2]"}}}}]}}"#),
+            ),
+            (
+                r#"{"patches":[{"id":"a","price":1}]}"#.to_owned(),
+                r#"{"patches":[{"id":"a","price":1,"price":2}]}"#.to_owned(),
+            ),
+            (
+                r#"{"settings":{"attributes":{"price":"float"}}}"#.to_owned(),
+                r#"{"settings":{"attributes":{"price":"float","price":"int"}}}"#.to_owned(),
+            ),
+            (
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter},"a":{filter}}}}}"#),
+            ),
+            (
+                format!(r#"{{"delete_where":{filter}}}"#),
+                r#"{"delete_where":{"field":"price","field":"stock","op":"eq","value":1}}"#
+                    .to_owned(),
+            ),
+            (
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2}}}}}}"#),
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2,"price":3}}}}}}"#),
+            ),
+            (
+                r#"{"deletes":["a"]}"#.to_owned(),
+                r#"{"deletes":["a"],"deletes":["b"]}"#.to_owned(),
+            ),
+        ] {
+            assert_eq!(code(&once), Ok(()), "{once}");
+            assert_eq!(code(&twice), Err((400, "body_invalid")), "{twice}");
+        }
+        // A body with no repeat is left to the reading of its parts, even when
+        // the walk for repeats cannot read through it: these settings are
+        // refused when they are read, with their own code.
+        let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        for body in [
+            r#"{"settings":{"attributes":{"price":1e400}}}"#.to_owned(),
+            format!(r#"{{"settings":{{"attributes":{deep}}}}}"#),
+        ] {
+            assert_eq!(code(&body), Ok(()), "{body}");
+        }
+    }
+
     /// The body that `schemas/openapi.json` describes is the body the route
     /// parses: `Payload` refuses a member that `WriteRequest` has and it lacks.
     #[test]
