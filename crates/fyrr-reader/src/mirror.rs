@@ -110,6 +110,17 @@ struct Shared {
     /// for tests.
     #[cfg(test)]
     fail_verified_read: AtomicBool,
+    /// Callers that joined a build of nodes already running, for tests.
+    #[cfg(test)]
+    joins: AtomicU64,
+    /// Holds the next build of nodes that found no room without evicting,
+    /// before it gives up, for tests.
+    #[cfg(test)]
+    rebuild_room: crate::serve::TestGate,
+    /// After each run of a stream: the pool bytes its stream keeps and the
+    /// bytes of the node chunks it carries to the next run, for tests.
+    #[cfg(test)]
+    carried: std::sync::Mutex<(u64, u64)>,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -695,6 +706,12 @@ impl MirrorStore {
                 pages_read: AtomicU64::default(),
                 #[cfg(test)]
                 fail_verified_read: AtomicBool::default(),
+                #[cfg(test)]
+                joins: AtomicU64::default(),
+                #[cfg(test)]
+                rebuild_room: crate::serve::TestGate::default(),
+                #[cfg(test)]
+                carried: std::sync::Mutex::default(),
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
@@ -1232,6 +1249,8 @@ impl MirrorStore {
                     // Read when the build makes room, which it has not yet
                     // if this caller still waits for it.
                     may_evict.fetch_or(evict, Ordering::SeqCst);
+                    #[cfg(test)]
+                    self.shared.joins.fetch_add(1, Ordering::SeqCst);
                     receiver.clone()
                 }
                 None => {
@@ -1309,6 +1328,10 @@ impl MirrorStore {
             let need = nodes::nodes_len(size);
             let evict = evict.load(Ordering::SeqCst);
             let (_locked, room) = self.room(locked, need, evict).await.map_err(failure)?;
+            #[cfg(test)]
+            if !room && !evict {
+                self.shared.rebuild_room.wait_once().await;
+            }
             // No nodes are written without room: the file goes instead.
             if !room {
                 self.discard_blob(path).map_err(failure)?;
@@ -1435,6 +1458,8 @@ impl MirrorStore {
                 let permit = reserve::small_pool(need).await;
                 let file = opened.clone();
                 #[cfg(test)]
+                let carrying = mirror.clone();
+                #[cfg(test)]
                 let failing = mirror
                     .shared
                     .fail_verified_read
@@ -1454,6 +1479,11 @@ impl MirrorStore {
                         &mut checked,
                         &mut cost,
                     );
+                    #[cfg(test)]
+                    {
+                        let carried = checked.values().map(|chunk| chunk.len() as u64).sum();
+                        *crate::sync::lock(&carrying.shared.carried) = (0, carried);
+                    }
                     *crate::sync::lock(&file.checked) = checked;
                     #[cfg(test)]
                     let read = if failing {
