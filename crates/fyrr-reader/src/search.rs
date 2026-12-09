@@ -72,8 +72,10 @@ impl lance_index::prefilter::FilterLoader for RowAdmission {
     }
 }
 
-// Shared host resources: one session/cache envelope, mirror and process caches.
+// Shared host resources: the namespace's control store and root, one
+// session/cache envelope, mirror and process caches.
 type SharedReaderResources = (
+    (Arc<dyn object_store::ObjectStore>, Path),
     std::sync::Weak<NativeSession>,
     Arc<MirrorStore>,
     Arc<std::sync::Mutex<AuthorizationCache>>,

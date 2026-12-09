@@ -1259,12 +1259,14 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     publish("denied");
 
     let (store, root) = namespace_store(&config).unwrap();
-    let head = read_contract(store.as_ref(), &root.join("head.json"))
+    let kept = store.clone();
+    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
         .await
         .unwrap();
     let new = PreparedReader::open_shared(
         &config,
         Some((
+            (store, root),
             Arc::downgrade(&old.native_session),
             old.mirror.clone(),
             old.admission_cache.clone(),
@@ -1279,6 +1281,8 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     )
     .await
     .unwrap();
+    // The new generation reads its head through the backend it was given.
+    assert!(Arc::ptr_eq(&new.control_backend, &kept));
     assert_ne!(new.manifest.incarnation, old.manifest.incarnation);
     assert_eq!(new.manifest.lance_version, old.manifest.lance_version);
     assert_eq!(new.head.identity, old.head.identity);

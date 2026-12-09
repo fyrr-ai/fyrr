@@ -57,12 +57,12 @@ impl PreparedReader {
         preparation_budget: MemoryPool,
         mirror_directory: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let (store, root) = namespace_store(config)?;
         let options = config
             .storage
             .object_store_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)?;
         let (
+            (control_backend, root),
             shared_session,
             mirror,
             admission_cache,
@@ -71,10 +71,20 @@ impl PreparedReader {
             identity_cache,
             head_cache,
             head,
-        ) = if let Some((session, mirror, cache, queries, policies, identities, heads, head)) =
-            shared
+        ) = if let Some((
+            control,
+            session,
+            mirror,
+            cache,
+            queries,
+            policies,
+            identities,
+            heads,
+            head,
+        )) = shared
         {
             (
+                control,
                 session.upgrade(),
                 mirror,
                 cache,
@@ -86,6 +96,7 @@ impl PreparedReader {
             )
         } else {
             (
+                namespace_store(config)?,
                 None,
                 Arc::new(MirrorStore::new(
                     match mirror_directory {
@@ -111,7 +122,6 @@ impl PreparedReader {
             )
         };
         mirror.bind_dataset(&dataset_uri(config))?;
-        let control_backend = store;
         let store = mirror.wrap("control", control_backend.clone());
         // The generation's own head: requests of it never check an older one.
         // A version check passes the head it decided on, so the open cannot
