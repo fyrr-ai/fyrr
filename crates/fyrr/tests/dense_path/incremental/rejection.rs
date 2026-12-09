@@ -5,8 +5,9 @@ use super::*;
 
 /// Points the first file of `payload` at a copy of its bytes, its digests kept:
 /// in Lance's fragment alone (`another-file`), or in both lists under a name
-/// with a `/` (`nested-file`). The nested name is copied twice: where the bound
-/// path puts it, and where Lance joins it to `data/` as one segment.
+/// that object storage changes: with a `/` (`nested-file`), or with a character
+/// it encodes (`percent-file`, `tilde-file`). The name is copied where the
+/// bound path puts it and where Lance joins it to `data/` as one segment.
 async fn point_at_copy(
     store: &dyn object_store::ObjectStore,
     ns: &object_store::path::Path,
@@ -25,19 +26,20 @@ async fn point_at_copy(
     .await
     .unwrap();
     let name = match case {
-        "nested-file" => {
-            let name = format!("nested/{copy}");
-            store
-                .put(&data.clone().join(name.as_str()), bytes.clone().into())
-                .await
-                .unwrap();
-            *file = format!("data/{name}");
-            name
-        }
+        "nested-file" => format!("nested/{copy}"),
+        "percent-file" => format!("a%2F{copy}"),
+        "tilde-file" => format!("a~{copy}"),
         _ => copy.to_owned(),
     };
-    let at = object_store::path::Path::from(format!("{data}/{name}"));
-    store.put(&at, bytes.into()).await.unwrap();
+    if case != "another-file" {
+        *file = format!("data/{name}");
+    }
+    for at in [
+        data.clone().join(name.as_str()),
+        object_store::path::Path::from(format!("{data}/{name}")),
+    ] {
+        store.put(&at, bytes.clone().into()).await.unwrap();
+    }
     payload.fragments[0].lance_fragment["files"][0]["path"] = json!(name);
 }
 
@@ -462,6 +464,8 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         ("duplicate-records", "r4"),
         ("another-file", "r5"),
         ("nested-file", "r6"),
+        ("percent-file", "r7"),
+        ("tilde-file", "r8"),
     ] {
         input(
             &root,
@@ -512,7 +516,13 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
-    for case in ["undeclared-row", "another-file", "nested-file"] {
+    for case in [
+        "undeclared-row",
+        "another-file",
+        "nested-file",
+        "percent-file",
+        "tilde-file",
+    ] {
         let (worker, commit, root) = fixture_host(768, false);
         initial(&root);
         worker_sync(&worker, &["incremental", "--kind", "content"]);

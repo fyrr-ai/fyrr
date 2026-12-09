@@ -10,6 +10,7 @@ use fyrr_core::envelope::{
 use fyrr_reader::storage::namespace_store;
 use lance::Dataset;
 use lance::table::format::Fragment;
+use object_store::path::PathPart;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What it means that the rows of `envelope` cannot be read now. That refuses no write
@@ -62,8 +63,9 @@ pub(crate) async fn verify_files(
 }
 /// Whether Lance reads `fragment` from exactly `files`, in their order: the data
 /// files the worker wrote under `data/`, and nothing else. Each is one name
-/// directly under `data/`: Lance joins a name as one path segment, a bound path
-/// splits it at each `/`, so a nested name would name two objects.
+/// directly under `data/` that object storage keeps as it is: Lance joins a
+/// name as one path segment, a bound path splits it at each `/`, and the
+/// publication's inventory compares listed objects with the name as written.
 fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
     fragment.deletion_file.is_none()
         && fragment.overlays.is_empty()
@@ -71,9 +73,7 @@ fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
         && fragment.files.iter().zip(files).all(|(read, bound)| {
             read.base_id.is_none()
                 && !read.path.is_empty()
-                && !read.path.contains('/')
-                && !read.path.contains("..")
-                && read.path != "."
+                && PathPart::from(read.path.as_str()).as_ref() == read.path
                 && bound.path.strip_prefix("data/") == Some(read.path.as_str())
         })
 }
@@ -209,7 +209,7 @@ mod tests {
             "committed_version": 1,
         });
         type Change = fn(&mut Fragment, &mut Vec<FileRef>);
-        let cases: [(&str, Change); 12] = [
+        let cases: [(&str, Change); 14] = [
             ("another file", |f, _| f.files[1].path = "c.lance".into()),
             ("a file it did not bind", |_, b| drop(b.pop())),
             ("a file it bound and does not read", |f, _| {
@@ -228,6 +228,14 @@ mod tests {
             ("a leading slash", |f, b| {
                 f.files[0].path = "/a.lance".into();
                 b[0].path = "data//a.lance".into();
+            }),
+            ("an encoded name", |f, b| {
+                f.files[0].path = "a%2Fb.lance".into();
+                b[0].path = "data/a%2Fb.lance".into();
+            }),
+            ("a character storage encodes", |f, b| {
+                f.files[0].path = "a~b.lance".into();
+                b[0].path = "data/a~b.lance".into();
             }),
             ("an empty name", |f, b| {
                 f.files[0].path = String::new();
