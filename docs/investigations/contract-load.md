@@ -22,18 +22,23 @@ Stages at 100,000 users, fastest of 7, two runs. #1159 is in, so `validate` uses
 
 | stage | ms |
 |---|---|
-| sha256 of the bytes | 32–41 |
-| first read (the members, for the version and `check_document`) | 67–78 |
-| typed read | 83–98 |
+| sha256 of the bytes | 30–41 |
+| UTF-8 check of the bytes | 3.3–3.7 |
+| first read (the members, for the version and `CHECK_DOCUMENT`) | 62–78 |
+| typed read | 80–98 |
 | `validate` | 26–35 |
 | index (`IndexedIdentity`) | 29–38 |
 
-`parse_contract::<IndexedIdentity>` covers everything above except the sha256. Fastest of 7, two runs each:
+Each stage's time includes dropping what it built, so the stages add up to more than the parse, which drops its reads once.
 
-| users | first read, then the typed read | one read (#1083) |
-|---|---|---|
-| 10,000 | 21.7, 21.8 ms | 10.7, 11.9 ms |
-| 100,000 | 187, 222 ms | 121, 128 ms |
+`parse_contract::<IndexedIdentity>` runs the typed read, `validate` and the index. Before #1083 it also ran the first read; with #1083 it runs the UTF-8 check instead. Fastest of 7, two runs each:
+
+| users | first read, then the typed read | one read (#1083) | one read after a UTF-8 check |
+|---|---|---|---|
+| 10,000 | 21.7, 21.8 ms | 10.2–11.9 ms | 9.3, 9.8 ms |
+| 100,000 | 187, 222 ms | 115–128 ms | 112, 116 ms |
+
+The UTF-8 check (3.3–3.7 ms at 100,000 users) is within the spread between runs.
 
 Before #1159, `validate` took 189–205 ms at 100,000 users, about half of the parse. That number comes from an earlier harness built at `opt-level = 3`.
 
