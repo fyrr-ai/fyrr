@@ -106,7 +106,7 @@ These are not constants of `limits.rs`:
   checks each range against `schemas/config.schema.json`.
 - The argument ranges of the MCP tools are in [MCP tools](mcp-tools.md),
   checked against `fixtures/mcp/tools-list.json`.
-- The bounds of the HTTP listener (connections, requests in flight, body and
+- The bounds of the HTTP listener (connections, cancellation notices, body and
   header sizes) are in [HTTP JSON API](http-api.md#limits). The sizes of a
   write request (record text, settings) are in
   [Write documents](http-api.md#write-documents). No script checks these two

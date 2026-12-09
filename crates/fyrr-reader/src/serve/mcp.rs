@@ -280,12 +280,8 @@ impl McpService {
         tokio::select! {
             biased;
             answer = &mut response => return answer.unwrap_or(Err(StorageUnavailable)),
-            () = async {
-                tokio::select! {
-                    () = left.cancelled() => {},
-                    () = tokio::time::sleep_until(deadline) => {},
-                }
-            } => {}
+            () = left.cancelled() => {},
+            () = tokio::time::sleep_until(deadline) => {},
         }
         if queued.swap(false, std::sync::atomic::Ordering::AcqRel) {
             return Err(if left.is_cancelled() {

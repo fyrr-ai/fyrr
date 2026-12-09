@@ -8,11 +8,8 @@ use std::time::Instant;
 /// one moment, read once for the pass, and visits only those: a queue holds
 /// the entries in the order they were written, and every entry is written with
 /// a start no earlier than the one before (the callers read the clock under
-/// the map's lock). `retain(|_, (t, _)| t.elapsed() < RATE_WINDOW)` read the
-/// clock for each entry, a little later for the later ones, so a window that
-/// ends during such a pass can be removed one request later than by `retain`,
-/// never earlier. The map is otherwise the one main keeps, and every check of
-/// it decides as main does.
+/// the map's lock). An entry is removed exactly when a scan of the whole map
+/// at that moment would remove it.
 pub(crate) struct Windows<K, V> {
     entries: BTreeMap<K, (Instant, V)>,
     /// `(start, key)` of every entry written, oldest first. An entry written
@@ -84,16 +81,16 @@ mod tests {
     use fyrr_core::testgen::Rng;
     use std::time::Duration;
 
-    /// Against main's map and its `retain`, with the moments of a request
+    /// Against a map expired by a scan (`retain`), with the moments of a request
     /// read from a clock that moves forward by 0 to 20 s at a time, so that
     /// windows pass, are written again and land exactly on their edge.
     #[test]
-    fn windows_keep_mains_map() {
+    fn windows_expire_as_a_scanned_map_does() {
         let window = super::super::RATE_WINDOW;
         for seed in 0..64 {
             let mut rng = Rng::new(seed);
             let origin = Instant::now();
-            let (mut at, mut main, mut windows) = (
+            let (mut at, mut scanned, mut windows) = (
                 origin,
                 BTreeMap::<u8, (Instant, u32)>::new(),
                 Windows::<u8, u32>::default(),
@@ -109,77 +106,29 @@ mod tests {
                 let key = u8::try_from(rng.below(24)).unwrap();
                 match rng.below(4) {
                     0 => {
-                        main.retain(|_, (t, _)| at.saturating_duration_since(*t) < window);
+                        scanned.retain(|_, (t, _)| at.saturating_duration_since(*t) < window);
                         windows.expire(at);
                     }
                     1 => {
-                        main.entry(key).or_insert((at, 0)).1 += 1;
+                        scanned.entry(key).or_insert((at, 0)).1 += 1;
                         windows.or_insert(key, at, 0).1 += 1;
                     }
                     2 => {
-                        main.insert(key, (at, 7));
+                        scanned.insert(key, (at, 7));
                         windows.insert(key, at, 7);
                     }
                     _ => {
-                        assert_eq!(windows.get(&key), main.get(&key), "seed {seed} step {step}");
+                        assert_eq!(
+                            windows.get(&key),
+                            scanned.get(&key),
+                            "seed {seed} step {step}"
+                        );
                     }
                 }
-                assert_eq!(windows.len(), main.len(), "seed {seed} step {step}");
-                assert_eq!(windows.contains_key(&key), main.contains_key(&key));
-                assert!(windows.entries == main, "seed {seed} step {step}");
+                assert_eq!(windows.len(), scanned.len(), "seed {seed} step {step}");
+                assert_eq!(windows.contains_key(&key), scanned.contains_key(&key));
+                assert!(windows.entries == scanned, "seed {seed} step {step}");
             }
-        }
-    }
-
-    /// A local measurement for #744, not a check: one critical section of the
-    /// user and group limit (expire, check two keys, count them) with `n` live
-    /// windows, as main does it (`retain` over the map) and with `expire`. Run
-    /// by hand: `cargo test -p fyrr-reader --lib windows_microbench --
-    /// --ignored --nocapture`.
-    #[test]
-    #[ignore = "a measurement, run by hand"]
-    #[allow(clippy::print_stderr)]
-    fn windows_microbench() {
-        let window = super::super::RATE_WINDOW;
-        for n in [0usize, 100, 1_000, 10_000, 32_766] {
-            let now = Instant::now();
-            let mut main = BTreeMap::<String, (Instant, u32)>::new();
-            let mut windows = Windows::<String, u32>::default();
-            for k in 0..n {
-                main.insert(format!("user:{k:064}"), (now, 1));
-                windows.insert(format!("user:{k:064}"), now, 1);
-            }
-            let keys = [format!("user:{:064}", 1), format!("group:{:064}", 2)];
-            let rounds = 2_000u32;
-            let started = Instant::now();
-            for _ in 0..rounds {
-                main.retain(|_, (t, _)| t.elapsed() < window);
-                if keys
-                    .iter()
-                    .any(|k| main.get(k).is_some_and(|(_, c)| *c == u32::MAX))
-                {
-                    unreachable!();
-                }
-                for key in &keys {
-                    main.entry(key.clone()).or_insert((Instant::now(), 0)).1 += 1;
-                }
-            }
-            let by_retain = started.elapsed() / rounds;
-            let started = Instant::now();
-            for _ in 0..rounds {
-                windows.expire(Instant::now());
-                if keys
-                    .iter()
-                    .any(|k| windows.get(k).is_some_and(|(_, c)| *c == u32::MAX))
-                {
-                    unreachable!();
-                }
-                for key in &keys {
-                    windows.or_insert(key.clone(), Instant::now(), 0).1 += 1;
-                }
-            }
-            let by_queue = started.elapsed() / rounds;
-            eprintln!("{n} live windows: retain {by_retain:?}, expire {by_queue:?} per section");
         }
     }
 

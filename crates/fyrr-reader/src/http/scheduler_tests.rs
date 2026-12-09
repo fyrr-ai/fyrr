@@ -52,7 +52,6 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
             .unwrap(),
         auth: Some(crate::auth::Authenticator::new(&Arc::new(config.clone())).unwrap()),
         config: Arc::new(config),
-        permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
             subjects: Windows::default(),
