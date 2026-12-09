@@ -11,6 +11,8 @@ use fyrr_reader::storage::{Hasher, hash_principal, namespace_store};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The directory snapshot that the head names, read without the lease: the
+/// snapshot is read from storage, as it is at the time.
 pub(crate) async fn current(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
@@ -24,12 +26,13 @@ pub(crate) async fn current(
         &head.identity,
     )
     .await?;
-    stored(config, &identity).await
+    stored(config, crate::membership::Holding::Fresh, &identity).await
 }
 
 /// The directory snapshot that `identity` holds, if any. Its read validates it.
 pub(crate) async fn stored(
     config: &Config,
+    holding: crate::membership::Holding<'_>,
     identity: &IdentityArtifact,
 ) -> Result<Option<DirectorySnapshot>> {
     let (store, root) = namespace_store(config)?;
@@ -43,9 +46,10 @@ pub(crate) async fn stored(
         config,
         store.as_ref(),
         &root,
+        holding,
         &input.object,
         &input.digest,
-        crate::membership::Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
+        crate::membership::Stored::Directory,
         |snapshot: &DirectorySnapshot| Some(snapshot.schema_version),
         WriterError::DirectorySnapshotInvalid,
     )

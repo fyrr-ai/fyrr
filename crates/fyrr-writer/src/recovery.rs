@@ -46,7 +46,12 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
                     .closed()
                     .ok_or(WriterError::RecoveryNotPending)?
                     .copied_at;
-                let stored = crate::directory_pull::stored(config, &current).await?;
+                let stored = crate::directory_pull::stored(
+                    config,
+                    crate::membership::Holding::Fresh,
+                    &current,
+                )
+                .await?;
                 let written = |snapshot: &fyrr_core::directory::DirectorySnapshot| {
                     snapshot.state.is_some()
                         || (snapshot.users.is_empty()
@@ -189,6 +194,7 @@ async fn publish(
         &[],
         crate::commit::configured_identity(config, generation)?,
         lease.holder().epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
         None,
     )
     .await?;

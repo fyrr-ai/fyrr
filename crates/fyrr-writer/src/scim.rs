@@ -378,34 +378,47 @@ fn apply(resource: &mut Value, field: &str, op: &str, item: &Value) -> Result<()
     Ok(())
 }
 impl ScimState {
+    /// The state that `snapshot` names, read under `holding`.
     pub(crate) async fn load(
         config: &Config,
         snapshot: Option<&DirectorySnapshot>,
+        holding: crate::membership::Holding<'_>,
     ) -> Result<Self> {
         let Some(pointer) = snapshot.and_then(|s| s.state.as_ref()) else {
             return Ok(Self::default());
         };
         let (store, root) = namespace_store(config)?;
         // Immutable under its name, and checked against the snapshot's digest
-        // when it was read or written: a held state is not read again.
-        let key = fyrr_core::publication::GenerationPointer {
-            generation: 0,
-            object: pointer.object.clone(),
-            digest: pointer.digest.clone(),
-        };
-        if let Some(held) = fyrr_reader::storage::held::<Self>(config, &root, "", &key)? {
+        // as it was read: a held state is not read again.
+        let scope = holding.scope(config, true)?;
+        if let Some(scope) = &scope
+            && let Some(held) =
+                fyrr_reader::storage::held::<Self>(config, &root, scope, &Self::key(pointer))?
+        {
             return Ok((*held).clone());
         }
-        let state: Self = crate::secrets::read_json(
+        let bytes = crate::secrets::read_bytes(
             config,
             store.as_ref(),
             &Path::from(format!("{root}/{}", pointer.object)),
             crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
+        let (state, size) = Self::checked(&bytes, &pointer.digest)?;
+        if let Some(scope) = &scope {
+            Self::hold(config, &root, scope, pointer, size, || state.clone())?;
+        }
+        Ok(state)
+    }
+    /// The state that `bytes` hold, checked as every read checks it: its
+    /// digest, `digest`, is of the JSON it parses to, and each resource is
+    /// valid. With the size of that JSON.
+    fn checked(bytes: &[u8], digest: &str) -> Result<(Self, usize)> {
+        let state: Self = serde_json::from_slice(bytes)
+            .map_err(|_| ScimError::from(WriterError::EncryptedInputInvalid))?;
         let bytes = serde_json::to_vec(&state)
             .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))?;
-        if fyrr_reader::embedding::digest(&bytes) != pointer.digest {
+        if fyrr_reader::embedding::digest(&bytes) != digest {
             return Err(ScimError::new(503, "temporarilyUnavailable"));
         }
         for value in state.users.values() {
@@ -414,31 +427,38 @@ impl ScimState {
         for value in state.groups.values() {
             validate(value, false)?;
         }
-        state.hold(config, &root, pointer, bytes.len())?;
-        Ok(state)
+        Ok((state, bytes.len()))
     }
-    /// Holds this state, stored at `pointer` as `size` bytes, for [`Self::load`].
+    /// Holds the state that `state` makes, checked, stored at `pointer` as
+    /// `size` bytes, in `scope` for [`Self::load`]: within
+    /// `identity.max_state_bytes`, which a state read over it is read again.
     fn hold(
-        &self,
         config: &Config,
         root: &Path,
+        scope: &str,
         pointer: &DirectoryStatePointer,
         size: usize,
+        state: impl FnOnce() -> Self,
     ) -> Result<()> {
-        let key = fyrr_core::publication::GenerationPointer {
-            generation: 0,
-            object: pointer.object.clone(),
-            digest: pointer.digest.clone(),
-        };
-        let held = std::sync::Arc::new(self.clone());
+        if size as u64 > config.identity.max_state_bytes.as_u64() {
+            return Ok(());
+        }
         Ok(fyrr_reader::storage::hold(
             config,
             root,
-            "",
-            &key,
+            scope,
+            &Self::key(pointer),
             size as u64,
-            held,
+            || std::sync::Arc::new(state()),
         )?)
+    }
+    /// The key of a state in the artifacts this process holds.
+    fn key(pointer: &DirectoryStatePointer) -> fyrr_core::publication::GenerationPointer {
+        fyrr_core::publication::GenerationPointer {
+            generation: 0,
+            object: pointer.object.clone(),
+            digest: pointer.digest.clone(),
+        }
     }
     fn snapshot(&self, config: &Config) -> Result<DirectorySnapshot> {
         let mut snapshot = crate::directory_pull::base(config, "scim");
@@ -659,7 +679,8 @@ async fn build(
     if current.as_ref().is_some_and(|s| s.provider != "scim") {
         return Err(ScimError::new(409, "invalidValue"));
     }
-    let mut state = ScimState::load(config, current.as_ref()).await?;
+    let holding = crate::membership::Holding::Leased(&head.incarnation);
+    let mut state = ScimState::load(config, current.as_ref(), holding).await?;
     let value = match apply_mutation(&mut state, request, revision)? {
         MutationResult::Unchanged(body) => return Ok(Built::Unchanged(body)),
         MutationResult::Changed(value) => value,
@@ -695,7 +716,13 @@ async fn build(
         config.identity.max_state_bytes.as_u64(),
     )
     .await?;
-    state.hold(config, &root, &pointer, bytes.len())?;
+    // The next change takes the state from here as it would read it back:
+    // parsed from the stored bytes and checked, or not at all.
+    if let Some(scope) = holding.scope(config, true)?
+        && let Ok((stored, size)) = ScimState::checked(&bytes, &pointer.digest)
+    {
+        ScimState::hold(config, &root, &scope, &pointer, size, || stored)?;
+    }
     let (_, published) =
         crate::directory::prepare(config, &snapshot, lease, Some(prior), None).await?;
     Ok(Built::Changed(Box::new(Change {
@@ -724,7 +751,7 @@ async fn published(config: &Config) -> Result<ScimState> {
         .await?
         .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
     let snapshot = crate::directory_pull::current(config, &head).await?;
-    ScimState::load(config, snapshot.as_ref()).await
+    ScimState::load(config, snapshot.as_ref(), crate::membership::Holding::Fresh).await
 }
 
 /// Discovery describes the supported SCIM attributes, including issuer-scoped bindings.

@@ -52,10 +52,54 @@ pub(crate) fn referenced(identity: &IdentityArtifact) -> Result<Vec<&IdentityInp
 }
 
 /// How a stored identity input is kept: sealed with the namespace's
-/// encryption key, at most so many bytes, or as a plain contract.
+/// encryption key, at most so many bytes; a directory snapshot, sealed, read
+/// up to the largest bound it may be set to; or as a plain contract.
+#[derive(Clone, Copy)]
 pub(crate) enum Stored {
     Sealed(u64),
+    Directory,
     Contract,
+}
+
+impl Stored {
+    fn sealed(self) -> bool {
+        !matches!(self, Self::Contract)
+    }
+
+    /// The most bytes of one that is held: a directory snapshot within
+    /// `identity.max_snapshot_bytes`, one read over it is read again.
+    fn held_max(self, config: &Config) -> u64 {
+        match self {
+            Self::Sealed(max) => max,
+            Self::Directory => config.identity.max_snapshot_bytes.as_u64(),
+            Self::Contract => u64::MAX,
+        }
+    }
+}
+
+/// Which identity inputs a read takes from those this process holds.
+#[derive(Clone, Copy)]
+pub(crate) enum Holding<'a> {
+    /// Under the namespace lease, with the head of this incarnation: what is
+    /// read or written is held in its scope, and served again without a request.
+    Leased(&'a str),
+    /// Every input read from storage, and none held.
+    Fresh,
+}
+
+impl Holding<'_> {
+    /// The scope that a held input is kept in: the incarnation, and for a
+    /// sealed one the ID of the key that opened it. None when none is held.
+    pub(crate) fn scope(self, config: &Config, sealed: bool) -> Result<Option<String>> {
+        let Self::Leased(incarnation) = self else {
+            return Ok(None);
+        };
+        Ok(Some(if sealed {
+            format!("{incarnation}/{}", crate::secrets::key_id(config)?)
+        } else {
+            incarnation.to_owned()
+        }))
+    }
 }
 
 /// The stored identity input at `object`. One that a writer wrote, of a newer
@@ -66,27 +110,34 @@ pub(crate) enum Stored {
 /// fields this build does not know dropped. Then its digest must be `digest`,
 /// or it is `invalid`.
 ///
-/// An input is immutable under its name, and its digest is checked: this
-/// process holds the ones it read or wrote ([`hold_stored`]) as it holds
-/// artifacts, and reads a held one again without a request.
+/// An input is immutable under its name, and its digest is checked: under
+/// the lease, this process holds the ones it read or wrote ([`hold_stored`])
+/// as it holds artifacts, and reads a held one again without a request.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_stored<T: fyrr_core::Contract + Clone + Send + Sync + 'static>(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     object: &str,
     digest: &str,
     stored: Stored,
     version: impl Fn(&T) -> Option<fyrr_core::SchemaVersion>,
     invalid: WriterError,
 ) -> Result<T> {
+    let scope = holding.scope(config, stored.sealed())?;
     let pointer = stored_pointer(object, digest);
-    if let Some(held) = fyrr_reader::storage::held::<T>(config, root, "", &pointer)? {
+    if let Some(scope) = &scope
+        && let Some(held) = fyrr_reader::storage::held::<T>(config, root, scope, &pointer)?
+    {
         return Ok((*held).clone());
     }
     let path = Path::from(format!("{root}/{object}"));
     let value: T = match stored {
         Stored::Sealed(max) => crate::secrets::read(config, store, &path, max).await?,
+        Stored::Directory => {
+            crate::secrets::read(config, store, &path, crate::secrets::DIRECTORY_READ_MAX).await?
+        }
         Stored::Contract => fyrr_reader::storage::read_contract(store, &path).await?,
     };
     if let Some(version) = version(&value) {
@@ -96,27 +147,46 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract + Clone + Send + Sync + '
     if read != digest {
         return Err(invalid);
     }
-    hold_stored(config, root, object, digest, size as u64, value.clone())?;
+    hold_stored(
+        config,
+        root,
+        holding,
+        stored,
+        object,
+        digest,
+        size as u64,
+        || value.clone(),
+    )?;
     Ok(value)
 }
 
-/// Holds `value`, the identity input stored at `object` with `digest` over
-/// `size` bytes of its contract form, for [`read_stored`].
+/// Holds the value that `value` makes, the identity input stored at `object`
+/// with `digest` over `size` bytes of its contract form, for [`read_stored`]
+/// under `holding`. One over the bound of its kind is not made.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hold_stored<T: Send + Sync + 'static>(
     config: &Config,
     root: &Path,
+    holding: Holding<'_>,
+    stored: Stored,
     object: &str,
     digest: &str,
     size: u64,
-    value: T,
+    value: impl FnOnce() -> T,
 ) -> Result<()> {
+    let Some(scope) = holding.scope(config, stored.sealed())? else {
+        return Ok(());
+    };
+    if size > stored.held_max(config) {
+        return Ok(());
+    }
     Ok(fyrr_reader::storage::hold(
         config,
         root,
-        "",
+        &scope,
         &stored_pointer(object, digest),
         size,
-        std::sync::Arc::new(value),
+        || std::sync::Arc::new(value()),
     )?)
 }
 
@@ -155,6 +225,7 @@ pub(crate) async fn build(
     envelopes: &[PreparedEnvelope],
     mut configured: IdentityArtifact,
     epoch: u64,
+    holding: Holding<'_>,
     written: Option<(&fyrr_core::directory::DirectorySnapshot, &str, bool)>,
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
@@ -208,6 +279,7 @@ pub(crate) async fn build(
                     config,
                     store.as_ref(),
                     &root,
+                    holding,
                     envelopes,
                     envelope,
                     payload,
@@ -225,7 +297,8 @@ pub(crate) async fn build(
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let prior =
-                            prior_grants(config, store.as_ref(), &root, &id, &inputs).await?;
+                            prior_grants(config, store.as_ref(), &root, holding, &id, &inputs)
+                                .await?;
                         entry.insert((prior, envelope))
                     }
                 };
@@ -248,7 +321,16 @@ pub(crate) async fn build(
         }
     }
     for (id, (grants, newest)) in held {
-        let input = grant_input(config, store.as_ref(), &root, newest, grants, epoch).await?;
+        let input = grant_input(
+            config,
+            store.as_ref(),
+            &root,
+            holding,
+            newest,
+            grants,
+            epoch,
+        )
+        .await?;
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
@@ -273,6 +355,7 @@ pub(crate) async fn build(
         config,
         store.as_ref(),
         &root,
+        holding,
         &inputs,
         &configured.hashing,
         written.map(|(snapshot, digest, _)| (snapshot, digest)),
@@ -335,6 +418,7 @@ pub(crate) async fn build(
             &hasher,
             store.as_ref(),
             &root,
+            holding,
             input,
             resolver.as_ref(),
             &mut grants,
@@ -342,7 +426,7 @@ pub(crate) async fn build(
         )
         .await?;
     }
-    container_grants(config, store.as_ref(), &root, &inputs, &mut grants).await?;
+    container_grants(config, store.as_ref(), &root, holding, &inputs, &mut grants).await?;
     set_principals(&mut configured, grants, &memberships);
     configured.directory = directory.is_some();
     configured.inputs = Some(inputs);
@@ -526,6 +610,7 @@ async fn member_input(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     group: &[PreparedEnvelope],
     envelope: &PreparedEnvelope,
     payload: &MembersPayload,
@@ -583,6 +668,7 @@ async fn member_input(
             config,
             store,
             root,
+            holding,
             &p.snapshot_object,
             &p.snapshot_digest,
             Stored::Sealed(crate::secrets::SEAL_MAX),
@@ -619,7 +705,16 @@ async fn member_input(
         crate::secrets::SEAL_MAX,
     )
     .await?;
-    hold_stored(config, root, &object, &hash, size as u64, batch)?;
+    hold_stored(
+        config,
+        root,
+        holding,
+        Stored::Sealed(crate::secrets::SEAL_MAX),
+        &object,
+        &hash,
+        size as u64,
+        || batch,
+    )?;
     Ok(input(object, hash))
 }
 
@@ -631,6 +726,7 @@ async fn prior_grants(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     id: &str,
     inputs: &[IdentityInput],
 ) -> Result<Grants> {
@@ -640,6 +736,7 @@ async fn prior_grants(
             config,
             store,
             root,
+            holding,
             &old.object,
             &old.digest,
             Stored::Contract,
@@ -669,6 +766,7 @@ async fn grant_input(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     envelope: &PreparedEnvelope,
     grants: Grants,
     epoch: u64,
@@ -685,10 +783,12 @@ async fn grant_input(
     hold_stored(
         config,
         root,
+        holding,
+        Stored::Contract,
         &pointer.object,
         &pointer.digest,
         size,
-        snapshot,
+        || snapshot,
     )?;
     Ok(IdentityInput {
         kind: IdentityInputKind::Source,
@@ -703,6 +803,7 @@ async fn read_directory(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     inputs: &[IdentityInput],
     hashing: &fyrr_core::identity::HashingScheme,
     written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
@@ -725,9 +826,10 @@ async fn read_directory(
                     config,
                     store,
                     root,
+                    holding,
                     &input.object,
                     &input.digest,
-                    Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
+                    Stored::Directory,
                     |snapshot: &fyrr_core::directory::DirectorySnapshot| {
                         Some(snapshot.schema_version)
                     },
@@ -825,6 +927,7 @@ async fn source_grants(
     hasher: &Hasher<'_>,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     input: &IdentityInput,
     resolver: Option<&crate::directory::DirectoryResolver<'_>>,
     grants: &mut UserTokens,
@@ -834,6 +937,7 @@ async fn source_grants(
         config,
         store,
         root,
+        holding,
         &input.object,
         &input.digest,
         Stored::Sealed(crate::secrets::SEAL_MAX),
@@ -935,6 +1039,7 @@ async fn container_grants(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     inputs: &[IdentityInput],
     grants: &mut UserTokens,
 ) -> Result<()> {
@@ -956,6 +1061,7 @@ async fn container_grants(
             config,
             store,
             root,
+            holding,
             &input.object,
             &input.digest,
             Stored::Contract,
@@ -1055,6 +1161,7 @@ pub(crate) async fn published_members_equal(
         config,
         store.as_ref(),
         &root,
+        Holding::Fresh,
         &input.object,
         &input.digest,
         Stored::Sealed(crate::secrets::SEAL_MAX),
@@ -1172,7 +1279,15 @@ pub(crate) async fn published_container_grants(
         &head.identity,
     )
     .await?;
-    container_grants_of(config, store.as_ref(), &root, &identity, source).await
+    container_grants_of(
+        config,
+        store.as_ref(),
+        &root,
+        Holding::Fresh,
+        &identity,
+        source,
+    )
+    .await
 }
 
 /// The container grants of `source` that `identity` holds, by container ID,
@@ -1181,6 +1296,7 @@ pub(crate) async fn container_grants_of(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
+    holding: Holding<'_>,
     identity: &IdentityArtifact,
     source: &str,
 ) -> Result<BTreeMap<String, fyrr_core::connector::ContainerGrant>> {
@@ -1192,6 +1308,7 @@ pub(crate) async fn container_grants_of(
         config,
         store,
         root,
+        holding,
         &input.object,
         &input.digest,
         Stored::Contract,
@@ -1294,9 +1411,9 @@ mod tests {
         let config = &config;
         let build = async |envelope: &PreparedEnvelope, inputs: &[IdentityInput], epoch| {
             let id = format!("permissions:{}", envelope.source_id);
-            let mut grants = prior_grants(config, store, root, &id, inputs).await?;
+            let mut grants = prior_grants(config, store, root, Holding::Fresh, &id, inputs).await?;
             merge(&mut grants, payload);
-            grant_input(config, store, root, envelope, grants, epoch).await
+            grant_input(config, store, root, Holding::Fresh, envelope, grants, epoch).await
         };
         let error = Some(WriterError::NewerReleaseRequired);
         assert_eq!(build(&newer, &[], 1).await.err(), error);
@@ -1349,7 +1466,15 @@ mod tests {
             let mut configured = fixture_identity();
             configured.inputs = None;
             let identity = build(
-                &config, inputs, None, &policy, envelopes, configured, epoch, None,
+                &config,
+                inputs,
+                None,
+                &policy,
+                envelopes,
+                configured,
+                epoch,
+                Holding::Fresh,
+                None,
             )
             .await
             .unwrap();
@@ -1379,6 +1504,7 @@ mod tests {
             &config,
             store.as_ref(),
             &root,
+            Holding::Fresh,
             &input.object,
             &input.digest,
             Stored::Contract,
@@ -1480,6 +1606,7 @@ mod tests {
                 config,
                 store,
                 root,
+                Holding::Fresh,
                 &permissions.id,
                 std::slice::from_ref(&permissions)
             )
@@ -1495,6 +1622,7 @@ mod tests {
                 config,
                 store,
                 root,
+                Holding::Fresh,
                 std::slice::from_ref(&directory_input),
                 &hashing,
                 None,
@@ -1509,6 +1637,7 @@ mod tests {
                 config,
                 store,
                 root,
+                Holding::Fresh,
                 std::slice::from_ref(&directory_input),
                 &hashing,
                 Some((&directory, &directory_input.digest)),
@@ -1524,6 +1653,7 @@ mod tests {
                 config,
                 store,
                 root,
+                Holding::Fresh,
                 std::slice::from_ref(&permissions),
                 &mut grants_of
             )
@@ -1638,9 +1768,19 @@ mod tests {
         payload.last = true;
         let payload = payload.clone();
         let group = [first, last.clone()];
-        member_input(config, store, root, &group, &last, &payload, &[], 1)
-            .await
-            .unwrap();
+        member_input(
+            config,
+            store,
+            root,
+            Holding::Fresh,
+            &group,
+            &last,
+            &payload,
+            &[],
+            1,
+        )
+        .await
+        .unwrap();
         // A source's principal snapshot.
         let (mut grants, mut memberships) = (BTreeMap::new(), BTreeMap::new());
         source_grants(
@@ -1648,6 +1788,7 @@ mod tests {
             &Hasher::new(config),
             store,
             root,
+            Holding::Fresh,
             &members,
             None,
             &mut grants,
@@ -1690,13 +1831,32 @@ mod tests {
         let (store, hashing) = (store.as_ref(), &snapshot.hashing);
         // Nothing is stored under the input's object: only a read fails.
         let written = Some((&snapshot, digest.as_str()));
-        let taken = read_directory(config, store, &root, inputs, hashing, written).await;
+        let taken = read_directory(
+            config,
+            store,
+            &root,
+            Holding::Fresh,
+            inputs,
+            hashing,
+            written,
+        )
+        .await;
         assert_eq!(taken.unwrap(), Some(snapshot.clone()));
         let other = format!("sha256:{}", "0".repeat(64));
         let written = Some((&snapshot, other.as_str()));
-        let read = read_directory(config, store, &root, inputs, hashing, written).await;
+        let read = read_directory(
+            config,
+            store,
+            &root,
+            Holding::Fresh,
+            inputs,
+            hashing,
+            written,
+        )
+        .await;
         assert!(read.is_err());
-        let read = read_directory(config, store, &root, inputs, hashing, None).await;
+        let read =
+            read_directory(config, store, &root, Holding::Fresh, inputs, hashing, None).await;
         assert!(read.is_err());
     }
 
@@ -1722,9 +1882,16 @@ mod tests {
             read_at: envelope.created_at,
         };
         assert_eq!(
-            prior_grants(config, store, root, &prior.id, std::slice::from_ref(&prior))
-                .await
-                .err(),
+            prior_grants(
+                config,
+                store,
+                root,
+                Holding::Fresh,
+                &prior.id,
+                std::slice::from_ref(&prior)
+            )
+            .await
+            .err(),
             Some(WriterError::PermissionSnapshotInvalid)
         );
     }
@@ -1850,6 +2017,7 @@ mod tests {
             &[],
             configured,
             1,
+            Holding::Fresh,
             None,
         )
         .await
@@ -2031,6 +2199,7 @@ mod tests {
                 &[],
                 configured,
                 1,
+                Holding::Fresh,
                 None,
             )
             .await
@@ -2249,17 +2418,32 @@ mod tests {
                            envelopes: &[PreparedEnvelope]| {
             let configured = crate::commit::configured_identity(&config, 2).unwrap();
             build(
-                &config, inputs, recovery, &policy, envelopes, configured, 1, None,
+                &config,
+                inputs,
+                recovery,
+                &policy,
+                envelopes,
+                configured,
+                1,
+                Holding::Fresh,
+                None,
             )
             .await
             .unwrap()
         };
         let held = async |identity: &IdentityArtifact| -> Vec<String> {
-            container_grants_of(&config, store.as_ref(), &root, identity, "chat")
-                .await
-                .unwrap()
-                .into_keys()
-                .collect()
+            container_grants_of(
+                &config,
+                store.as_ref(),
+                &root,
+                Holding::Fresh,
+                identity,
+                "chat",
+            )
+            .await
+            .unwrap()
+            .into_keys()
+            .collect()
         };
         // Grants read before, as a copy's first reads would have published them.
         let before = build(
@@ -2444,6 +2628,7 @@ mod tests {
                 &[],
                 configured,
                 1,
+                Holding::Fresh,
                 None,
             )
             .await

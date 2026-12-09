@@ -933,6 +933,7 @@ pub(super) async fn next_identity(
         envelopes,
         configured,
         epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
         None,
     )
     .await?;
@@ -1037,6 +1038,7 @@ pub(super) async fn clear_listings(
         &[],
         configured_identity(config, generation)?,
         lease.holder().epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
         None,
     )
     .await?;

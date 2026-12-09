@@ -296,30 +296,34 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
 }
 
 /// What [`artifact`] would serve for `pointer` without a request: an object
-/// this process read or wrote under that name and digest, still held.
+/// this process read or wrote under that name and digest in `scope`, still
+/// held. `scope` is what else the value depends on, the incarnation first.
 pub fn held<T: Send + Sync + 'static>(
     config: &Config,
     root: &Path,
-    incarnation: &str,
+    scope: &str,
     pointer: &GenerationPointer,
 ) -> Result<Option<Arc<T>>, StorageError> {
-    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, scope, pointer);
     Ok(held_artifact(&key)?.and_then(|held| held.downcast::<T>().ok()))
 }
 
 /// Holds `value`, which this process has just stored at `pointer` as `bytes`
-/// bytes of that digest, as [`artifact`] holds what it reads: the next read of
-/// that object is served without a request, within the same bounds.
+/// bytes of that digest, or read and checked, in `scope` for [`held`], within
+/// the bounds of what [`artifact`] holds. One over them is not made.
 pub fn hold<T: Send + Sync + 'static>(
     config: &Config,
     root: &Path,
-    incarnation: &str,
+    scope: &str,
     pointer: &GenerationPointer,
     bytes: u64,
-    value: Arc<T>,
+    value: impl FnOnce() -> Arc<T>,
 ) -> Result<(), StorageError> {
-    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
-    hold_artifact(key, bytes, value)
+    if bytes > ARTIFACT_BYTES_KEPT {
+        return Ok(());
+    }
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, scope, pointer);
+    hold_artifact(key, bytes, value())
 }
 
 /// [`artifact`] read from storage whatever this process holds, as a write that

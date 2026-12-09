@@ -161,7 +161,8 @@ impl Prior {
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<Self> {
         let identity = Self::identity(config, head).await?;
-        let snapshot = crate::directory_pull::stored(config, &identity).await?;
+        let holding = crate::membership::Holding::Leased(&head.incarnation);
+        let snapshot = crate::directory_pull::stored(config, holding, &identity).await?;
         Ok(Self {
             pointer: head.identity.clone(),
             identity,
@@ -269,7 +270,8 @@ pub(crate) async fn prepare(
             if snapshot.hashing != identity.hashing {
                 return Err(WriterError::DirectorySnapshotInvalid);
             }
-            let stored = crate::directory_pull::stored(config, &identity).await?;
+            let holding = crate::membership::Holding::Leased(&head.incarnation);
+            let stored = crate::directory_pull::stored(config, holding, &identity).await?;
             (identity, stored)
         }
     };
@@ -325,10 +327,12 @@ pub(crate) async fn prepare(
     crate::membership::hold_stored(
         config,
         &root,
+        crate::membership::Holding::Leased(&head.incarnation),
+        crate::membership::Stored::Directory,
         &object,
         &hash,
         bytes.len() as u64,
-        snapshot.clone(),
+        || snapshot.clone(),
     )?;
     inputs.retain(|i| i.kind != IdentityInputKind::Directory);
     inputs.push(IdentityInput {
@@ -363,6 +367,7 @@ pub(crate) async fn prepare(
         &[],
         configured,
         epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
         Some((snapshot, &hash, clears)),
     )
     .await?;
@@ -380,7 +385,7 @@ pub(crate) async fn prepare(
         &head.incarnation,
         &head.identity,
         size,
-        identity.clone(),
+        || identity.clone(),
     )?;
     Ok((
         Published::Changed {
