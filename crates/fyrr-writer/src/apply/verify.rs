@@ -23,17 +23,6 @@ const PAGE_MIN_ROOTS: usize = 1_000;
 /// The rows past which a page of more than [`PAGE_MIN_ROOTS`] roots ends: those of
 /// 1,000 documents of 50 rows each.
 const PAGE_ROWS: u64 = 50_000;
-/// The columns [`verify_publication`] reads of a row: none of the attributes.
-const VERIFIED_COLUMNS: [&str; 8] = [
-    "root_id",
-    "record_id",
-    "source_id",
-    "metadata_json",
-    "vector",
-    "readers",
-    "searchable_text",
-    "source_revision",
-];
 
 /// `roots` in the pages that one scan each reads: at most [`PAGE_ROOTS`] roots,
 /// and past [`PAGE_MIN_ROOTS`] no more than [`PAGE_ROWS`] by the `rows` of each.
@@ -129,9 +118,7 @@ pub(crate) async fn verify_publication(
             // The rows of a page are read in batches: a root of many rows is
             // never held whole.
             let mut scan = dataset.scan();
-            scan.project(&VERIFIED_COLUMNS)
-                .map_err(|_| WriterError::ChangedRowsInvalid)?
-                .filter(&keys_filter(source_id, page))
+            scan.filter(&keys_filter(source_id, page))
                 .map_err(|_| WriterError::ChangedRowsInvalid)?;
             // A read that fails says nothing of the rows: storage did not give them.
             // A file of the table that is gone is.
