@@ -726,14 +726,19 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
 }
 
 /// `writer status` of `config` run as a worker, which discovers the
-/// providers: the recovery gate it reports, or null when there is none.
-fn recovery(config: &Path) -> Value {
+/// providers.
+fn status(config: &Path) -> Value {
     let output = super::hosts::worker_command(config)
         .args(["writer", "status"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", report(&output));
-    serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"].clone()
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The recovery gate `writer status` reports, or null when there is none.
+fn recovery(config: &Path) -> Value {
+    status(config)["recovery"].clone()
 }
 
 /// The objects a copy carried, as its identity names them.
@@ -1235,14 +1240,17 @@ fn found(config: &Path) -> BTreeSet<String> {
 /// members are synchronized holds a document `a` its staff group reads and a
 /// record `b` only its secret group reads; alice is in staff, bob in both. A
 /// destination without an encryption key is refused before anything is
-/// written; a copy that stopped before its head is no namespace, and the
-/// command run again completes it. Then the original storage is gone, and
-/// upstream bob leaves the secret group. Until the copy's reads follow it,
-/// alice, whom its configuration names, reads neither, and bob, whom only the
-/// carried members knew, is no subject of it. Once they have, each reads by
-/// search and by fetch what the current authority grants, not what the backup
-/// held: bob no longer reads `b`. The copy's writer then builds the next identity generation from
-/// its own reads, and a grant made upstream after the recovery reaches alice.
+/// written. The backup is a copy; one that stopped before its head is no
+/// namespace, and the command run again completes it. Then the original
+/// storage is gone, upstream bob leaves the secret group, and the backup is
+/// copied into storage of its own, behind the same gate. Until its reads
+/// follow it, alice, whom its configuration names, reads neither, and bob,
+/// whom only the carried members knew, is no subject of it. Once they have,
+/// each reads by search and by fetch what the current authority grants, not
+/// what the backup held: bob no longer reads `b`, and `writer status` has no
+/// `recovery` key. The copy's writer then builds the next identity generation
+/// from its own reads, and a grant made upstream after the recovery reaches
+/// alice.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_local_storage() {
@@ -1333,30 +1341,38 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     refused(&copy(&commit, &unkeyed), "encryption_key_missing");
     assert!(!storage_of(&unkeyed).exists());
 
-    // A copy that stopped before its head is no namespace; run again, the
-    // command completes it.
-    let to = elsewhere(&commit, "recovered", None);
-    copied(&commit, &to);
-    std::fs::remove_file(storage_of(&to).join("namespaces/dense-fixture/head.json")).unwrap();
-    let stopped = run(&to, &["reader", "check"]);
-    assert!(!stopped.status.success(), "{}", report(&stopped));
-    let done = copied(&commit, &to);
-    assert_eq!(
-        done["recovery"]["carried"], 1,
-        "the members snapshot: {done}"
-    );
-    let required = done["recovery"]["required"].as_array().unwrap();
-    for entry in [
-        "incremental:members",
-        "incremental:permissions",
-        "incremental:reconcile",
+    // The gate a copy requires and carries.
+    let gated = |done: &Value| {
+        assert_eq!(
+            done["recovery"]["carried"], 1,
+            "the members snapshot: {done}"
+        );
+        let required = done["recovery"]["required"].as_array().unwrap();
+        for entry in [
+            "incremental:members",
+            "incremental:permissions",
+            "incremental:reconcile",
+        ] {
+            assert!(required.contains(&json!(entry)), "{done}");
+        }
+    };
+    // The backup. A copy that stopped before its head is no namespace: no
+    // reader opens it. Run again, the command completes it.
+    let backup = elsewhere(&commit, "backup", None);
+    copied(&commit, &backup);
+    std::fs::remove_file(storage_of(&backup).join("namespaces/dense-fixture/head.json")).unwrap();
+    for args in [
+        &["reader", "check"][..],
+        &["reader", "search", "fixture query"],
     ] {
-        assert!(required.contains(&json!(entry)), "{done}");
+        let stopped = run(&backup, args);
+        assert!(!stopped.status.success(), "{args:?}: {}", report(&stopped));
     }
-    let to_bob = bob_of(&to);
+    let backed_up = copied(&commit, &backup);
+    gated(&backed_up);
 
     // The original storage is gone; upstream, bob leaves the secret group
-    // after the copy.
+    // after the backup.
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
     incremental_source::input(
         &root,
@@ -1365,6 +1381,16 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
             "listing":[{"last":true,"complete":true,"roots":["a","b"]}],
             "members":members(&[])}),
     );
+    // The recovery: a copy of the backup, which was itself behind a gate,
+    // into storage of its own. It keeps the backup's `rights_as_of`.
+    let to = elsewhere(&backup, "recovered", None);
+    let done = copied(&backup, &to);
+    gated(&done);
+    assert_eq!(
+        done["recovery"]["rights_as_of"], backed_up["recovery"]["rights_as_of"],
+        "{done}"
+    );
+    let to_bob = bob_of(&to);
     success(&to, &["writer", "commit"]);
     assert_eq!(served(&to).0["recovering"], true);
     // Closed: alice, whom the copy's configuration names, reads neither, and
@@ -1393,7 +1419,9 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     let (head, identity) = served(&to);
     assert_eq!(head.get("recovering"), None, "{head}");
     assert_eq!(identity.get("recovery"), None, "{identity}");
-    assert_eq!(recovery(&to), Value::Null);
+    // An open gate is no key of `writer status`, not a null one.
+    let open = status(&to);
+    assert_eq!(open.get("recovery"), None, "{open}");
     // The current authority: bob reads `a`, which staff still grants, and no
     // longer `b`, by fetch or by search.
     assert_eq!(reads(&to, &to_bob), [[1, 0], [1, 0]]);
@@ -1414,6 +1442,7 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     assert_eq!(reads(&to, &to_bob), [[1, 1], [1, 0]]);
     assert_eq!(found(&to), BTreeSet::from(["a".to_owned(), "b".to_owned()]));
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&backup)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

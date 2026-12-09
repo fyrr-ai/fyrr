@@ -474,21 +474,29 @@ sources or a directory) holds the rights as the source last read them, as of
 `rights_as_of`, and serves none of them until the reads they came from are made
 again after the copy. A reader removed upstream after the backup therefore reads
 nothing it lost, and the copy serves the current authority, not the backup's.
+A backup is such a copy, and so is the copy made from it to recover: it keeps
+the backup's `rights_as_of` and waits for the same reads.
 
 What the recovery needs, besides the two configuration files:
 
 - `identity.hashing_key`: the same in both files.
-- `identity.encryption_key`: the destination's seals the snapshots the copy
-  carries, the source's opens them. A destination without one fails with
+- `identity.encryption_key`, when the copy carries sealed snapshots (the
+  members a source read, or a directory): the source's opens them and the
+  destination's seals them again. Grants alone need no key. A configuration
+  with a `permissions = "sync"` source, or a snapshot or Keycloak directory, is
+  refused without a key when it is loaded; any other destination fails with
   `encryption_key_missing`, before anything is written.
-- Each synchronized source's upstream access. Stored credentials are not copied:
-  the copy prints the ones it left in `credentials_not_copied`; store each again
-  with `writer credential` before the copy's first read.
+- Each synchronized source's upstream access. No copy holds stored credentials:
+  `credentials_not_copied` counts the ones a copy left, and a copy of a backup
+  prints `0`, because the backup had none. Store every credential that
+  `[writer.credentials]` of `restored.toml` maps, whatever the count, with
+  `writer credential --name NAME --from-env VARIABLE`, before the first read.
 - The directory: for Keycloak, the pull's client credentials; for a snapshot
   file, a file built after the copy (see above); for SCIM, the identity
   provider provisioning the copy again.
 
-The sequence, with the copy's configuration `restored.toml`:
+The sequence, with the backup's configuration `backup.toml` and the copy's
+`restored.toml`:
 
 1. `fyrr --config backup.toml writer namespace copy --to-config restored.toml`.
    Its `recovery` names the reads the gate requires. A copy that stopped leaves
@@ -502,27 +510,39 @@ The sequence, with the copy's configuration `restored.toml`:
    provider has provisioned the copy, run
    `writer namespace recovery confirm --directory`: it checks where the
    directory the identity holds came from before it clears the entry.
-4. `writer commit`. Once nothing is pending the gate opens: the head no longer
-   says `recovering`, and `writer status` prints `"recovery": null`.
-5. Check with `reader check`, then point readers and writers at the copy. Its
+4. `writer commit`.
+5. `writer status` again: the gate is open once its output has no `recovery`
+   key (or, after `accept-backup-rights` below, a `recovery` with
+   `accepted_at` and an empty `pending`). `reader check` passes while the gate
+   is still closed, so it does not tell. Otherwise go back to step 2.
+6. Check with `reader check`, then point readers and writers at the copy. Its
    writer builds the next identity generations from its own reads.
 
 | Reason | What it waits for |
 |---|---|
-| `awaiting_read` | The read has not been made since the copy: run it. |
+| `awaiting_read` | The read has not been made since the copy, or it has and the `writer commit` that publishes it has not run yet. |
 | `awaiting_confirmation` | A SCIM directory: `writer namespace recovery confirm --directory` once the provider has provisioned it again. |
 | `kind_not_configured` | `restored.toml` has no `members` interval for the source, so the read never runs: add it. |
 | `not_configured`, `not_sync` | `restored.toml` lacks the source or the directory, or fixes the source's permissions: the read never comes. |
 | `provider_unavailable`, `provider_lacks:KIND` | The source's provider is not installed on this host, or does not make that kind of read. |
-| `stale_snapshot`, `snapshot_unverified` | The snapshot file was built before the copy, or cannot be checked; see above. |
+| `stale_snapshot` | The snapshot file's `built_at` is not later than `built_after`, also for a file made after the copy; build it again and pull it. |
+| `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
 
 While the gate is closed, only the readers that `restored.toml` names literally
 to its stdio subject and API keys are served, less those scoped to a source the
-copy carried. When the upstream system is gone and its reads will not come,
-`writer namespace recovery accept-backup-rights` opens the gate with the rights
-the copy carried instead: a revocation made upstream after `rights_as_of` is then
-not applied until a later read of that source. The gate keeps `rights_as_of`,
-and `writer status` shows it, so the choice stays visible.
+copy carried; a subject that only the carried rights knew is no subject of the
+copy yet.
+
+When a source's or the directory's reads will not come, as when the upstream
+system is gone, `writer namespace recovery accept-backup-rights` opens the gate
+with the rights the copy carried instead. It opens it for every read still
+pending, not only for the one that will not come. Make every read that can
+still come first; accept only for the rest. A read that followed the copy keeps
+what it read. For every input not read since the copy, a reader whose access
+was revoked upstream after `rights_as_of` keeps the access the copy carried
+until that source's or the directory's next read; if the source or the
+directory is gone for good, it keeps it for good. The gate keeps `rights_as_of` and `accepted_at`, and
+`writer status` shows them under `recovery`, so the choice stays visible.
 
 ## Retiring and purging sources
 
