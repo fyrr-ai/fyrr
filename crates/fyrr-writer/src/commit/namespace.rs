@@ -1111,21 +1111,24 @@ pub(crate) mod tests {
     pub(crate) use super::create_in;
 
     /// `store`, in which `late` appears once a deletion found the prefix `ns` empty but for its
-    /// fence, while it waits to list it again: as a late sidecar could. The flag tells whether it
-    /// appeared.
+    /// fence, while it waits to list it again: as a late sidecar could. The state ends at 3 when
+    /// `late` was written after that, and a listing of `ns` found it.
     fn late_after_settled(
         store: Arc<dyn ObjectStore>,
         ns: &Path,
         late: Path,
     ) -> (Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicU8>) {
         use std::sync::atomic::{AtomicU8, Ordering};
-        // 0: not yet found empty; 1: found empty; 2: `late` written.
+        // 0: not yet settled; 1: `ns` listed with only its fence; 2: `late` written; 3: `late`
+        // listed. Each step follows the one before.
         let state = Arc::new(AtomicU8::new(0));
         let appeared = state.clone();
         let fence = ns.clone().join(DELETE_FENCE);
+        let ns = ns.clone();
         let hooked =
             fyrr_reader::storage::hooked::Hooked::new(store).on_list(move |inner, prefix| {
-                let (state, fence, late) = (state.clone(), fence.clone(), late.clone());
+                let (state, fence, late, ns) =
+                    (state.clone(), fence.clone(), late.clone(), ns.clone());
                 async move {
                     if state
                         .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
@@ -1134,8 +1137,18 @@ pub(crate) mod tests {
                         inner.put(&late, "x".into()).await?;
                     }
                     let listed: Vec<_> = inner.list(prefix.as_ref()).try_collect().await?;
-                    if listed.iter().all(|object| object.location == fence) {
-                        let _ = state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                    if prefix.as_ref() == Some(&ns) {
+                        let step = match listed.as_slice() {
+                            [only] if only.location == fence => (0, 1),
+                            _ if listed.iter().any(|object| object.location == late) => (2, 3),
+                            _ => (u8::MAX, u8::MAX),
+                        };
+                        let _ = state.compare_exchange(
+                            step.0,
+                            step.1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     }
                     Ok(listed)
                 }
@@ -1206,8 +1219,8 @@ pub(crate) mod tests {
             if let Some(late) = late {
                 assert_eq!(
                     late.load(std::sync::atomic::Ordering::Acquire),
-                    2,
-                    "no late sidecar"
+                    3,
+                    "no sidecar written after the prefix settled and listed again"
                 );
             }
             let left: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
