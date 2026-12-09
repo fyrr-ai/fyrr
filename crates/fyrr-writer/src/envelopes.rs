@@ -575,7 +575,7 @@ pub(crate) async fn discard(
                 .filter(|file| !named.contains(&file.path))
                 .collect::<Vec<_>>();
             for file in &files {
-                if !file.path.starts_with("data/") || file.path.contains("..") {
+                if crate::apply::staged_name(&file.path).is_none() {
                     return Err(WriterError::ChangedRowsInvalid);
                 }
             }

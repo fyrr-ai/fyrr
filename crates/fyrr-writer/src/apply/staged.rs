@@ -62,20 +62,24 @@ pub(crate) async fn verify_files(
     Ok(fragments)
 }
 /// Whether Lance reads `fragment` from exactly `files`, in their order: the data
-/// files the worker wrote under `data/`, and nothing else. Each is one name
-/// directly under `data/` that object storage keeps as it is: Lance joins a
-/// name as one path segment, a bound path splits it at each `/`, and the
-/// publication's inventory compares listed objects with the name as written.
+/// files the worker wrote under `data/`, and nothing else.
 fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
     fragment.deletion_file.is_none()
         && fragment.overlays.is_empty()
         && fragment.files.len() == files.len()
         && fragment.files.iter().zip(files).all(|(read, bound)| {
-            read.base_id.is_none()
-                && !read.path.is_empty()
-                && PathPart::from(read.path.as_str()).as_ref() == read.path
-                && bound.path.strip_prefix("data/") == Some(read.path.as_str())
+            read.base_id.is_none() && staged_name(&bound.path) == Some(read.path.as_str())
         })
+}
+/// The name under `data/` of a staged file's `path`, if it is one: the committer
+/// takes and a purge deletes only such files. One name directly under `data/`
+/// that object storage keeps as it is, without `..`: Lance joins a name as one
+/// path segment, a bound path splits it at each `/`, and the publication's
+/// inventory compares listed objects with the name as written.
+pub(crate) fn staged_name(path: &str) -> Option<&str> {
+    path.strip_prefix("data/").filter(|name| {
+        !name.is_empty() && !name.contains("..") && PathPart::from(*name).as_ref() == *name
+    })
 }
 /// Whether this build commits `payload`: fragments of its table major and,
 /// once the table exists, a table that holds connector maps in their rows.
@@ -268,5 +272,37 @@ mod tests {
         let overlaid: Fragment = serde_json::from_value(overlaid).unwrap();
         assert!(!overlaid.overlays.is_empty());
         assert!(!reads_only(&overlaid, &files), "an overlay");
+    }
+
+    /// The committer takes a staged file and a purge deletes it by the same
+    /// judgment of its name.
+    #[test]
+    fn a_staged_name_is_one_the_committer_takes() {
+        for (name, staged) in [
+            ("7d1e4c2a-0b3f-4f8e-9a51-2c6d8e0f1a23.lance", true),
+            (".hidden.lance", true),
+            ("a b.lance", true),
+            ("a..b.lance", false),
+            ("..", false),
+            (".", false),
+            ("", false),
+            ("x/a.lance", false),
+            ("a%2Fb.lance", false),
+            ("a~b.lance", false),
+            ("a\\b.lance", false),
+            ("a\nb.lance", false),
+        ] {
+            let mut fragment = Fragment::new(0);
+            (fragment.files).push(DataFile::new_legacy_from_fields(name, vec![0], None));
+            let path = format!("data/{name}");
+            let bound = [FileRef {
+                path: path.clone(),
+                size_bytes: 1,
+                digest: String::new(),
+            }];
+            assert_eq!(staged_name(&path).is_some(), staged, "{name:?}");
+            assert_eq!(reads_only(&fragment, &bound), staged, "{name:?}");
+        }
+        assert_eq!(staged_name("a.lance"), None);
     }
 }

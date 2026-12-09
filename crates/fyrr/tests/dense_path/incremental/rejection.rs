@@ -4,10 +4,11 @@
 use super::*;
 
 /// Points the first file of `payload` at a copy of its bytes, its digests kept:
-/// in Lance's fragment alone (`another-file`), or in both lists under a name
-/// that object storage changes: with a `/` (`nested-file`), or with a character
-/// it encodes (`percent-file`, `tilde-file`). The name is copied where the
-/// bound path puts it and where Lance joins it to `data/` as one segment.
+/// in Lance's fragment alone (`another-file`), or in both lists under a name the
+/// committer does not take: with a `/` (`nested-file`), with a character object
+/// storage encodes (`percent-file`, `tilde-file`), or with `..` (`dots-file`).
+/// The name is copied where the bound path puts it and where Lance joins it to
+/// `data/` as one segment.
 async fn point_at_copy(
     store: &dyn object_store::ObjectStore,
     ns: &object_store::path::Path,
@@ -29,6 +30,7 @@ async fn point_at_copy(
         "nested-file" => format!("nested/{copy}"),
         "percent-file" => format!("a%2F{copy}"),
         "tilde-file" => format!("a~{copy}"),
+        "dots-file" => format!("a..{copy}"),
         _ => copy.to_owned(),
     };
     if case != "another-file" {
@@ -466,6 +468,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         ("nested-file", "r6"),
         ("percent-file", "r7"),
         ("tilde-file", "r8"),
+        ("dots-file", "r9"),
     ] {
         input(
             &root,
@@ -522,6 +525,7 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
         "nested-file",
         "percent-file",
         "tilde-file",
+        "dots-file",
     ] {
         let (worker, commit, root) = fixture_host(768, false);
         initial(&root);
