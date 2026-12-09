@@ -8,6 +8,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::StreamExt;
+
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
 use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, digest, validate};
@@ -15,6 +17,8 @@ use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, di
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"FYRRWC01";
 const HEADER_BYTES: usize = 8 + 4 + 71;
+/// The embedding calls of one text batch that run at once, as the reranker's.
+const BATCHES_AT_ONCE: usize = 4;
 
 fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
     digest(&[key.as_bytes(), &dimensions.to_le_bytes(), bytes].concat())
@@ -256,13 +260,22 @@ impl WriterEmbedding {
             }
         }
         let missing = missing.into_iter().collect::<Vec<_>>();
-        for batch in missing.chunks(self.config.batch_size as usize) {
-            let client = initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?;
-            let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
-            let embedded = client
-                .embed(&input, Role::Document, &mut self.stats)
-                .await
-                .map_err(WriterError::from)?;
+        if missing.is_empty() {
+            return answer(&keys, &vectors);
+        }
+        let client = initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?;
+        // At most `BATCHES_AT_ONCE` calls at a time; their vectors are kept in
+        // the order of the batches.
+        let calls = missing
+            .chunks(self.config.batch_size as usize)
+            .map(|batch| embed_batch(client, batch))
+            .collect::<Vec<_>>();
+        let mut calls = futures::stream::iter(calls).buffered(BATCHES_AT_ONCE);
+        while let Some((batch, embedded, stats)) = calls.next().await {
+            self.stats.calls += stats.calls;
+            self.stats.embedding_calls += stats.embedding_calls;
+            self.stats.reserved_microusd += stats.reserved_microusd;
+            let embedded = embedded.map_err(WriterError::from)?;
             for ((key, _), vector) in batch.iter().zip(embedded) {
                 // Before it is kept: a vector the namespace cannot store would
                 // fail every retry from the cache, after the provider is fixed.
@@ -272,14 +285,7 @@ impl WriterEmbedding {
                 vectors.insert(key.clone(), vector);
             }
         }
-        keys.iter()
-            .map(|key| {
-                vectors
-                    .get(key)
-                    .cloned()
-                    .ok_or(WriterError::EmbeddingBatchInvalid)
-            })
-            .collect()
+        answer(&keys, &vectors)
     }
 
     /// Makes `calls` of [`Self::embed`] now, as they will be made later, with
@@ -311,6 +317,33 @@ impl WriterEmbedding {
             .await
             .map_err(WriterError::from)
     }
+}
+
+/// One call for the texts of `batch`, with what it reserved and sent.
+async fn embed_batch<'a, 'b>(
+    client: &EmbeddingClient,
+    batch: &'a [(String, &'b str)],
+) -> (
+    &'a [(String, &'b str)],
+    std::result::Result<Vec<Vec<f32>>, fyrr_reader::embedding::EmbeddingError>,
+    ProviderStats,
+) {
+    let mut stats = ProviderStats::default();
+    let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
+    let embedded = client.embed(&input, Role::Document, &mut stats).await;
+    (batch, embedded, stats)
+}
+
+/// The vectors of `keys`, in their order.
+fn answer(keys: &[String], vectors: &BTreeMap<String, Vec<f32>>) -> Result<Vec<Vec<f32>>> {
+    keys.iter()
+        .map(|key| {
+            vectors
+                .get(key)
+                .cloned()
+                .ok_or(WriterError::EmbeddingBatchInvalid)
+        })
+        .collect()
 }
 
 /// The client of `slot`, made again when it was made for another configuration.
