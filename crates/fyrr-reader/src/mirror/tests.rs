@@ -265,6 +265,18 @@ async fn mirror_population_child_process() {
     }
 }
 
+/// A child process that is killed and waited for when this is dropped, so
+/// that no exit of the parent, a panic included, leaves it running.
+struct KilledOnDrop(std::process::Child);
+
+impl Drop for KilledOnDrop {
+    fn drop(&mut self) {
+        // It may have exited already; either way it is reaped.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[tokio::test]
 async fn mirror_population_crash_boundaries_recover_verified_bytes() {
     for stage in ["downloaded", "proof", "published"] {
@@ -277,18 +289,20 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         )
         .unwrap();
         let marker = root.join("paused");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "--ignored",
-                "mirror::tests::mirror_population_child_process",
-            ])
-            .env("FYRR_TEST_MIRROR_ROOT", &root)
-            .env("FYRR_TEST_MIRROR_STAGE", stage)
-            .env("FYRR_TEST_MIRROR_MARKER", &marker)
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = KilledOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "mirror::tests::mirror_population_child_process",
+                ])
+                .env("FYRR_TEST_MIRROR_ROOT", &root)
+                .env("FYRR_TEST_MIRROR_STAGE", stage)
+                .env("FYRR_TEST_MIRROR_MARKER", &marker)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
         let start = std::time::Instant::now();
         while !marker.exists() {
             assert!(
@@ -319,10 +333,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
                 Ok::<_, String>((mirror, lease, bytes))
             })
             .await;
-            // Kill before asserting so a failure cannot leave a paused child.
             let Ok(Ok((mirror, _lease, bytes))) = result else {
-                child.kill().unwrap();
-                child.wait().unwrap();
                 panic!("unrelated object blocked behind a paused download: {result:?}");
             };
             assert_eq!(bytes, "other");
@@ -336,8 +347,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
                 "startup and sweep preserve the active download"
             );
         }
-        child.kill().unwrap();
-        child.wait().unwrap();
+        drop(child);
         let cache = root.join("mirror");
         // A power loss may retain either file, truncate it, or lose its pair.
         for entry in std::fs::read_dir(&cache).unwrap() {
