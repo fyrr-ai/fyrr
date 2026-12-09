@@ -336,13 +336,7 @@ pub(crate) mod fuzz {
 
     pub fn check_body(bytes: &[u8], config: &Config) -> Result<(), (u16, &'static str)> {
         let refused = |ApiError(status, code)| (status, code);
-        ROWS_LEFT.set(MAX_ROWS);
-        ROWS_EXCEEDED.set(false);
-        let mut body = match serde_json::from_slice::<Payload>(bytes) {
-            Ok(body) => body,
-            Err(_) if ROWS_EXCEEDED.get() => return Err(refused(ApiError::TOO_MANY_ROWS)),
-            Err(_) => return Err(refused(ApiError::BODY_INVALID)),
-        };
+        let mut body = parsed(bytes).map_err(refused)?;
         let text_key = config
             .namespace
             .settings
@@ -544,19 +538,28 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
 }
 
 /// The body as the route reads it, of at most [`MAX_ROWS`] rows: upserts,
-/// patches and deletes together.
+/// patches and deletes together. No object of it may name a member twice:
+/// its rows and settings are kept as JSON text, and the maps they are read
+/// into later keep the last of repeated members, so the whole body is
+/// checked once more, after the rows are counted. Only a repeat is refused
+/// there; any other fault is left to the reading of its part, and its code.
+/// That check stops at the first part it cannot read and sees no repeat after
+/// it, which the reading of that part refuses later: whatever stops the check
+/// refuses the body.
 fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
     ROWS_LEFT.set(MAX_ROWS);
     ROWS_EXCEEDED.set(false);
-    serde_json::from_slice::<Object<Payload>>(bytes)
-        .map(|Object(body)| body)
-        .map_err(|_| {
-            if ROWS_EXCEEDED.get() {
-                ApiError::TOO_MANY_ROWS
-            } else {
-                ApiError::BODY_INVALID
-            }
-        })
+    let Object(body) = serde_json::from_slice::<Object<Payload>>(bytes).map_err(|_| {
+        if ROWS_EXCEEDED.get() {
+            ApiError::TOO_MANY_ROWS
+        } else {
+            ApiError::BODY_INVALID
+        }
+    })?;
+    if fyrr_core::mcp::repeats_a_member(bytes) {
+        return Err(ApiError::BODY_INVALID);
+    }
+    Ok(body)
 }
 
 /// Checks the key for writing in `namespace`; whether it also holds `admin`.
@@ -726,6 +729,81 @@ mod tests {
             code(&format!(r#"{{"patch_where":[{filter},{set}]}}"#)),
             invalid
         );
+    }
+
+    /// A body that names a member twice, in any object of it, is refused as
+    /// the reader's JSON routes refuse one: `serde_json::Value` and the maps of
+    /// a row keep the last of them. So is a member named as `serde_json`'s raw
+    /// value, which a later read takes as the JSON of its text.
+    #[test]
+    fn a_body_that_names_a_member_twice_is_refused() {
+        let code = |body: &str| {
+            parsed(body.as_bytes())
+                .map(drop)
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+        let filter = r#"{"field":"price","op":"eq","value":1}"#;
+        let raw = "$serde_json::private::RawValue";
+        for (once, twice) in [
+            (
+                r#"{"upserts":[{"id":"a","text":"t"}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","text":"u"}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t"}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","\u0074ext":"u"}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2]}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2],"vector":[3,4]}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","meta":{"k":1}}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","meta":{"k":1,"k":2}}]}"#.to_owned(),
+            ),
+            (
+                r#"{"upserts":[{"id":"a","text":"t","vector":[1,2]}]}"#.to_owned(),
+                format!(r#"{{"upserts":[{{"id":"a","text":"t","vector":{{"{raw}":"[1,2]"}}}}]}}"#),
+            ),
+            (
+                r#"{"patches":[{"id":"a","price":1}]}"#.to_owned(),
+                r#"{"patches":[{"id":"a","price":1,"price":2}]}"#.to_owned(),
+            ),
+            (
+                r#"{"settings":{"attributes":{"price":"float"}}}"#.to_owned(),
+                r#"{"settings":{"attributes":{"price":"float","price":"int"}}}"#.to_owned(),
+            ),
+            (
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter}}}}}"#),
+                format!(r#"{{"deletes":["a"],"conditions":{{"a":{filter},"a":{filter}}}}}"#),
+            ),
+            (
+                format!(r#"{{"delete_where":{filter}}}"#),
+                r#"{"delete_where":{"field":"price","field":"stock","op":"eq","value":1}}"#
+                    .to_owned(),
+            ),
+            (
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2}}}}}}"#),
+                format!(r#"{{"patch_where":{{"filter":{filter},"set":{{"price":2,"price":3}}}}}}"#),
+            ),
+            (
+                r#"{"deletes":["a"]}"#.to_owned(),
+                r#"{"deletes":["a"],"deletes":["b"]}"#.to_owned(),
+            ),
+        ] {
+            assert_eq!(code(&once), Ok(()), "{once}");
+            assert_eq!(code(&twice), Err((400, "body_invalid")), "{twice}");
+        }
+        // A body with no repeat is left to the reading of its parts, even when
+        // the walk for repeats cannot read through it: these settings are
+        // refused when they are read, with their own code.
+        let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+        for body in [
+            r#"{"settings":{"attributes":{"price":1e400}}}"#.to_owned(),
+            format!(r#"{{"settings":{{"attributes":{deep}}}}}"#),
+        ] {
+            assert_eq!(code(&body), Ok(()), "{body}");
+        }
     }
 
     /// The body that `schemas/openapi.json` describes is the body the route

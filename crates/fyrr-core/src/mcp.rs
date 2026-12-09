@@ -338,6 +338,96 @@ pub fn unique(bytes: &[u8]) -> Result<Value, NotUnique> {
 /// The member name by which `serde_json::Value` reads a string as JSON text.
 pub const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
+/// Whether an object in the JSON of `bytes` repeats a member or names
+/// [`RAW_VALUE`], which [`parse_unique`] refuses, found without building the
+/// value: for a body too large to hold as a tree. The walk stops at the first
+/// JSON it cannot read through, such as a number out of range or nesting
+/// deeper than serde_json reads, and finds no repeat after it, at any depth.
+/// A caller relies on whatever stops the walk being refused later, when its
+/// part is read, so that such a body is refused either way.
+pub fn repeats_a_member(bytes: &[u8]) -> bool {
+    // Only `Distinct` raises a data error: every other error is the JSON's.
+    serde_json::from_slice::<Distinct>(bytes).is_err_and(|error| error.is_data())
+}
+
+/// A JSON value read only to see that its objects repeat no member and name
+/// no [`RAW_VALUE`].
+struct Distinct;
+impl<'de> Deserialize<'de> for Distinct {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Distinct;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_unit<E>(self) -> Result<Distinct, E> {
+                Ok(Distinct)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Distinct, A::Error> {
+                while seq.next_element::<Distinct>()?.is_some() {}
+                Ok(Distinct)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Distinct, A::Error> {
+                let mut keys = std::collections::HashSet::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    if key == RAW_VALUE || !keys.insert(key) {
+                        return Err(serde::de::Error::custom("repeated member"));
+                    }
+                    map.next_value::<Distinct>()?;
+                }
+                Ok(Distinct)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// A member name, borrowed from the JSON unless it is escaped there.
+struct Key<'de>(std::borrow::Cow<'de, str>);
+impl<'de> Deserialize<'de> for Key<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Key<'de>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a member name")
+            }
+            fn visit_borrowed_str<E>(self, key: &'de str) -> Result<Key<'de>, E> {
+                Ok(Key(key.into()))
+            }
+            fn visit_str<E>(self, key: &str) -> Result<Key<'de>, E> {
+                Ok(Key(key.to_owned().into()))
+            }
+            fn visit_string<E>(self, key: String) -> Result<Key<'de>, E> {
+                Ok(Key(key.into()))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 /// A JSON value whose objects repeat no member and name no [`RAW_VALUE`].
 struct Unique(Value);
 impl<'de> Deserialize<'de> for Unique {

@@ -1251,6 +1251,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`400 body_invalid`), as the documentation states: the body is one object. Before,
   a list was read as the fields of the request in their order, so `[null,[],["a"]]`
   deleted `a` and `[]` was `400 empty_request`.
+- The write API refuses a body in which an object, at any depth, names a member
+  twice (`400 body_invalid`), as the reader's JSON routes refuse one. Before, a
+  row or the settings kept the last of the repeated members, so
+  `{"id":"a","text":"t","text":"u"}` was written with the text `u`.
 - A content batch whose Arrow schema names a field twice, at the top or inside
   `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
   read the first column of that name and ignored the other, which another reader of the

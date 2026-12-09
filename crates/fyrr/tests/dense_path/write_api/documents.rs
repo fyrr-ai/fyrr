@@ -140,6 +140,43 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
             (400, json!({"error": code}))
         );
     }
+    // A row that names a member twice is refused, not written with the last,
+    // also after a row that cannot be read, where the walk for repeats stops.
+    // Settings that cannot be read keep their own code.
+    let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+    for (text, code) in [
+        (
+            r#"{"upserts":[{"id":"x","text":"green coat","text":"red hat"}]}"#.to_owned(),
+            "body_invalid",
+        ),
+        (
+            r#"{"upserts":[{"id":"x","text":"t","price":1e400},{"id":"y","text":"green coat","text":"red hat"}]}"#.to_owned(),
+            "body_invalid",
+        ),
+        (
+            r#"{"settings":{"attributes":{"price":1e400}}}"#.to_owned(),
+            "settings_invalid",
+        ),
+        (
+            format!(r#"{{"settings":{{"attributes":{deep}}}}}"#),
+            "settings_invalid",
+        ),
+    ] {
+        let response = writer
+            .documents(namespace)
+            .bearer_auth(secret(WRITE_KEY))
+            .header("Content-Type", "application/json")
+            .body(text.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{text}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({ "error": code }),
+            "{text}"
+        );
+    }
     let oversized = json!({"upserts": [{"id": "x", "text": "a".repeat(16385)}]});
     assert_eq!(writer.post(WRITE_KEY, namespace, &oversized).await.0, 413);
     let rows: Vec<_> = (0..50_001).map(|n| format!("d{n}")).collect();
