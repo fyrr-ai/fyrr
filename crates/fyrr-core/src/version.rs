@@ -525,14 +525,58 @@ mod tests {
                 }
                 tried += 1;
             }
+            // A byte that is no UTF-8 where it is skipped, where it is read and
+            // in a name: each document is refused, as it was.
+            let marker = "utf8-marker";
+            let poisoned = |bytes: Vec<u8>| {
+                let at = bytes
+                    .windows(marker.len())
+                    .position(|window| window == marker.as_bytes())
+                    .unwrap_or_else(|| unreachable!("the marker is written"));
+                [&bytes[..at], &b"a\xffb"[..], &bytes[at + marker.len()..]].concat()
+            };
+            let known = golden
+                .as_object()
+                .and_then(|members| {
+                    members
+                        .iter()
+                        .find(|(key, value)| *key != "schema_version" && value.is_string())
+                })
+                .map_or("schema_version".to_owned(), |(key, _)| key.clone());
+            let invalid = [
+                (
+                    "a byte that is no UTF-8 in an unknown member's value",
+                    poisoned(with(&|m| drop(m.insert("unknown".into(), json!(marker))))),
+                ),
+                (
+                    "a byte that is no UTF-8 in a known string",
+                    poisoned(with(&|m| drop(m.insert(known.clone(), json!(marker))))),
+                ),
+                (
+                    "a byte that is no UTF-8 in a name",
+                    poisoned(with(&|m| drop(m.insert(marker.into(), json!(1))))),
+                ),
+            ];
+            for (case, bytes) in invalid {
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                assert!(read.is_err(), "{path:?}: {case}");
+                tried += 1;
+            }
+            let unknown = with(&|m| drop(m.insert("unknown".into(), json!("ünknown text"))));
             for case in 0..200 {
-                let mut bytes = valid.clone();
+                let mut bytes = if rng.chance(0.5) {
+                    valid.clone()
+                } else {
+                    unknown.clone()
+                };
                 for _ in 0..rng.between(1, 3) {
                     let at = rng.index(bytes.len());
-                    match rng.below(4) {
+                    match rng.below(5) {
                         0 => drop(bytes.remove(at)),
                         1 => bytes[at] = rng.next_u64().to_le_bytes()[0],
                         2 => bytes.insert(at, *rng.pick(b"\"{}[],:0e-.\\ \x00\xff")),
+                        3 => bytes[at] = 0x80 | rng.next_u64().to_le_bytes()[0],
                         _ => bytes.truncate(at),
                     }
                     if bytes.is_empty() {
