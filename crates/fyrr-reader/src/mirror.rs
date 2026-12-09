@@ -87,6 +87,19 @@ struct Shared {
     /// The nodes of complete files built again, for tests.
     #[cfg(test)]
     rebuilds: Arc<AtomicU64>,
+    /// Builds of nodes started, whether they hash or not, for tests.
+    #[cfg(test)]
+    builds: AtomicU64,
+    /// Holds the next build of nodes once its room is reserved, for tests.
+    #[cfg(test)]
+    rebuild_hold: crate::serve::TestGate,
+    /// Removes the nodes of the next download once it is published, before
+    /// it is opened, for tests.
+    #[cfg(test)]
+    unpublish_nodes: AtomicBool,
+    /// Downloads that found their nodes gone once published, for tests.
+    #[cfg(test)]
+    published_misses: AtomicU64,
     /// The pages read from complete files, for tests.
     #[cfg(test)]
     pages_read: Arc<AtomicU64>,
@@ -648,6 +661,14 @@ impl MirrorStore {
                 walk_hold: Arc::default(),
                 #[cfg(test)]
                 rebuilds: Arc::default(),
+                #[cfg(test)]
+                builds: AtomicU64::default(),
+                #[cfg(test)]
+                rebuild_hold: crate::serve::TestGate::default(),
+                #[cfg(test)]
+                unpublish_nodes: AtomicBool::default(),
+                #[cfg(test)]
+                published_misses: AtomicU64::default(),
                 #[cfg(test)]
                 pages_read: Arc::default(),
                 directory,
@@ -1218,6 +1239,8 @@ impl MirrorStore {
         size: u64,
         evict: bool,
     ) -> std::io::Result<Rebuilt> {
+        #[cfg(test)]
+        self.shared.builds.fetch_add(1, Ordering::SeqCst);
         let stem = self.download_lock(path).await?;
         let result = self.build_nodes_locked(path, digest, size, evict).await;
         stem.finish().await?;
@@ -1261,7 +1284,10 @@ impl MirrorStore {
             (fingerprint, output)
         };
         #[cfg(test)]
-        tests::pause("rebuilding");
+        {
+            tests::pause("rebuilding");
+            self.shared.rebuild_hold.wait_once().await;
+        }
         let permit = Rebuilds::shared()
             .permits
             .clone()

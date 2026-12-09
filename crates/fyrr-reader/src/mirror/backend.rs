@@ -471,7 +471,12 @@ impl MirrorStore {
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
             #[cfg(test)]
-            tests::pause("published");
+            {
+                tests::pause("published");
+                if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
+                    std::fs::remove_file(blob.with_extension("nodes"))?;
+                }
+            }
             Ok(Some(root))
         })
         .await
@@ -481,12 +486,18 @@ impl MirrorStore {
             Self::digest_mismatch(&file);
             return Err(Self::failure());
         };
-        // Still under the download lock, so this open only filters too.
+        // Still under the download lock, so this open only filters too: nodes
+        // removed since they were renamed fail this read, whose retry builds
+        // them again with no lock held.
         let opened = self
             .open_blob(&file, Some(&root))
             .await
             .map_err(|_| Self::failure())?
-            .ok_or_else(Self::failure)?;
+            .ok_or_else(|| {
+                #[cfg(test)]
+                self.shared.published_misses.fetch_add(1, Ordering::SeqCst);
+                Self::failure()
+            })?;
         self.blob_result(location, options, opened)
     }
 

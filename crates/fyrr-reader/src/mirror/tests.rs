@@ -190,11 +190,13 @@ async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
 }
 
 /// The same process-kill boundary mechanism used by the local storage tests.
+/// A child given `FYRR_TEST_MIRROR_RESUME` goes on once that file exists.
 pub(super) fn pause(stage: &str) {
     if std::env::var("FYRR_TEST_MIRROR_STAGE").as_deref() == Ok(stage) {
         std::fs::write(std::env::var_os("FYRR_TEST_MIRROR_MARKER").unwrap(), b"").unwrap();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        let resume = std::env::var_os("FYRR_TEST_MIRROR_RESUME").map(PathBuf::from);
+        while !resume.as_ref().is_some_and(|resume| resume.exists()) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }
@@ -2967,15 +2969,20 @@ async fn verified(mirror: &MirrorStore, blob: &std::path::Path) -> bool {
         .is_some()
 }
 
+/// The bytes of the file [`verifiable`] prewarms: 37 pages, the last short.
+fn verifiable_bytes() -> Vec<u8> {
+    (0..150_000_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect()
+}
+
 /// A file prewarmed, as a new process finds it: `(directory, mirror, blob, bytes)`.
 async fn verifiable(name: &str) -> (PathBuf, Arc<MirrorStore>, PathBuf, Vec<u8>) {
     let directory = temporary_directory(name);
     let mirror = bound_mirror(&directory, 1 << 20);
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("dataset.lance/data/f.lance");
-    let bytes: Vec<u8> = (0..150_000_u32)
-        .map(|i| u8::try_from(i % 251).unwrap())
-        .collect();
+    let bytes = verifiable_bytes();
     source.put(&path, bytes.clone().into()).await.unwrap();
     let files = vec![file_ref("data/f.lance", &bytes)];
     mirror.prewarm(source, &files).await.unwrap();
@@ -3471,5 +3478,316 @@ async fn a_tampered_object_of_the_stated_size_is_refused_and_not_kept() {
             .count();
         assert_eq!(kept, 0, "nothing of it is kept");
     }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// `future`, which must end within 30 seconds: a deadlock fails the test
+/// instead of hanging it.
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .expect("ends within its deadline")
+}
+
+/// Holds the next build of nodes of `mirror` once its room is reserved.
+fn hold_rebuild(mirror: &MirrorStore) {
+    mirror
+        .shared
+        .rebuild_hold
+        .enabled
+        .store(true, Ordering::SeqCst);
+}
+
+/// A complete file without nodes in a mirror that has room for it but not
+/// for them gets none: the build discards it before hashing a byte, and the
+/// read takes the miss path.
+#[tokio::test]
+async fn a_rebuild_without_room_for_nodes_takes_the_miss_path() {
+    let (directory, _, blob, bytes) = verifiable("rebuild-no-room").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let size = bytes.len() as u64;
+    let mirror = bound_mirror(&directory, kept(size) - 1);
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let store = handle.wrap("s3$bucket", source);
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    assert_eq!(handle.shared.builds.load(Ordering::SeqCst), 1, "built");
+    assert_eq!(
+        handle.shared.rebuilds.load(Ordering::SeqCst),
+        0,
+        "nothing hashed"
+    );
+    assert_eq!(handle.totals().requests, 1, "read from the object");
+    for extension in ["blob", "nodes", "npartial"] {
+        assert!(!blob.with_extension(extension).exists(), "{extension}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A complete file replaced while its nodes are built gets none from that
+/// build: the build drops what it wrote, serves nothing, and leaves the
+/// replacement in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blob_replaced_during_its_rebuild_gets_no_nodes() {
+    let (directory, mirror, blob, bytes) = verifiable("rebuild-replaced").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    hold_rebuild(&handle);
+    let build = tokio::spawn({
+        let (handle, blob) = (handle.clone(), blob.clone());
+        let size = bytes.len() as u64;
+        async move {
+            let digest = handle.expected_digest(&blob);
+            handle
+                .open_or_rebuild(&blob, digest.as_deref(), Some(size), true)
+                .await
+                .map(|opened| opened.is_some())
+        }
+    });
+    within(handle.shared.rebuild_hold.entered.notified()).await;
+    assert!(blob.with_extension("npartial").exists(), "room reserved");
+    // A copy of the same bytes takes the name meanwhile.
+    let replacement = blob.with_extension("replacement");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&replacement)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
+    std::fs::rename(&replacement, &blob).unwrap();
+    let replaced = inode(&blob);
+    handle.shared.rebuild_hold.release.add_permits(1);
+    assert!(!within(build).await.unwrap().unwrap(), "nothing is served");
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1, "hashed");
+    assert_eq!(inode(&blob), replaced, "the replacement stays");
+    assert!(!blob.with_extension("nodes").exists());
+    assert!(!blob.with_extension("npartial").exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The child of [`a_rebuild_in_one_process_survives_a_sweep_in_another`]:
+/// it reads the copy without nodes in `FYRR_TEST_MIRROR_ROOT`, its build
+/// paused once its room is reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "child of the rebuild sweep test"]
+async fn rebuild_child_process() {
+    let directory = PathBuf::from(std::env::var_os("FYRR_TEST_MIRROR_ROOT").unwrap());
+    let bytes = verifiable_bytes();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.totals().requests, 0);
+}
+
+/// A build of nodes in one process, paused once its room is reserved, keeps
+/// its reservation through the start, a sweep and a scan for room of another
+/// process, and ends with valid nodes.
+#[tokio::test]
+async fn a_rebuild_in_one_process_survives_a_sweep_in_another() {
+    let (directory, _, blob, bytes) = verifiable("rebuild-sweep").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let marker = directory.with_extension("paused");
+    let resume = directory.with_extension("resume");
+    let mut child = KilledOnDrop(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--ignored",
+                "mirror::tests::rebuild_child_process",
+            ])
+            .env("FYRR_TEST_MIRROR_ROOT", &directory)
+            .env("FYRR_TEST_MIRROR_STAGE", "rebuilding")
+            .env("FYRR_TEST_MIRROR_MARKER", &marker)
+            .env("FYRR_TEST_MIRROR_RESUME", &resume)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    within(async {
+        while !marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let reserved = blob.with_extension("npartial");
+    assert!(reserved.exists(), "room reserved before the pause");
+    // Another process: its start, a sweep, and a scan for more room than
+    // anything unpinned frees.
+    let other = bound_mirror(&directory, 1 << 20);
+    other.evict_unpinned().await.unwrap();
+    other.make_room(1 << 20).unwrap();
+    assert!(reserved.exists(), "the reservation survives");
+    std::fs::write(&resume, b"").unwrap();
+    let status = within(async {
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(status.success(), "the child read the copy: {status}");
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&other, &files).await;
+    assert!(verified(&handle, &blob).await, "valid nodes");
+    assert!(!reserved.exists());
+    drop(child);
+    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    std::fs::remove_file(resume).unwrap();
+}
+
+/// A prewarm fill of a complete file without nodes builds them from the
+/// copy, with no request.
+#[tokio::test]
+async fn a_prewarm_fill_of_a_main_format_blob_rebuilds_its_nodes() {
+    let (directory, mirror, blob, bytes) = verifiable("prewarm-rebuild").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    // Every request fails: only the copy can fill it.
+    handle
+        .prewarm(Arc::new(object_store::memory::InMemory::new()), &files)
+        .await
+        .unwrap();
+    assert!(verified(&handle, &blob).await);
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.totals().requests, 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Two reads of a complete file without nodes, the second while the first
+/// one's build is held, share that build: one build, one hash, both served
+/// from the copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_reads_of_a_main_format_blob_rebuild_once() {
+    let (directory, mirror, blob, bytes) = verifiable("two-reads").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    let read = || {
+        let store = store.clone();
+        tokio::spawn(within(async move {
+            let path = Path::from("dataset.lance/data/f.lance");
+            store.get(&path).await?.bytes().await
+        }))
+    };
+    hold_rebuild(&handle);
+    let first = read();
+    within(handle.shared.rebuild_hold.entered.notified()).await;
+    let second = read();
+    // Time for the second read to reach the build it waits for.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!second.is_finished(), "the second read waits");
+    handle.shared.rebuild_hold.release.add_permits(1);
+    assert_eq!(first.await.unwrap().unwrap(), bytes);
+    assert_eq!(second.await.unwrap().unwrap(), bytes);
+    assert_eq!(handle.shared.builds.load(Ordering::SeqCst), 1, "one build");
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1, "one hash");
+    assert_eq!(handle.totals().requests, 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Nodes removed between their rename and the open after publication fail
+/// that read at the open, which builds nothing under its download lock. A
+/// Lance reader's retry of the request, with no lock held, builds them and is
+/// served from the copy. A prewarm fill in the same window ends with that
+/// file failed, and the next round builds them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nodes_removed_after_publication_do_not_block_the_read() {
+    use lance_io::traits::Reader;
+    let bytes = verifiable_bytes();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let path = Path::from("dataset.lance/data/f.lance");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    for fill in [false, true] {
+        let directory = temporary_directory("unpublished-nodes");
+        let mirror = bound_mirror(&directory, 1 << 20);
+        let (handle, _lease) = pinned(&mirror, &files).await;
+        let blob = directory.join(handle.blob_name("s3$bucket", path.as_ref()).unwrap());
+        handle.shared.unpublish_nodes.store(true, Ordering::SeqCst);
+        if fill {
+            assert_eq!(
+                within(handle.prewarm(source.clone(), &files)).await,
+                Err(StorageUnavailable)
+            );
+            assert!(!verified(&handle, &blob).await);
+            within(handle.prewarm(source.clone(), &files))
+                .await
+                .unwrap();
+        } else {
+            let reader = lance_io::object_reader::CloudObjectReader::new(
+                handle.wrap("s3$bucket", source.clone()),
+                path.clone(),
+                4096,
+                None,
+                3,
+            )
+            .unwrap();
+            assert_eq!(within(reader.get_all()).await.unwrap(), bytes);
+        }
+        assert_eq!(
+            handle.shared.published_misses.load(Ordering::SeqCst),
+            1,
+            "fill {fill}: the open after publication found no nodes"
+        );
+        assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.totals().requests, 1, "downloaded once");
+        assert!(verified(&handle, &blob).await);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+/// A page of the copy that fails its entry in the middle of a range read
+/// through Lance's reader fails that body; the reader sends the request
+/// again, which, the copy being gone, takes the miss path: the bytes are
+/// right and come from one request.
+#[tokio::test]
+async fn a_corrupt_local_run_mid_range_is_read_again_through_the_miss_path() {
+    use lance_io::traits::Reader;
+    let (directory, mirror, blob, bytes) = verifiable("corrupt-run").await;
+    let mut corrupt = bytes.clone();
+    corrupt[70_000] ^= 1;
+    std::fs::write(&blob, &corrupt).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let reader = lance_io::object_reader::CloudObjectReader::new(
+        handle.wrap("s3$bucket", source),
+        path,
+        4096,
+        None,
+        3,
+    )
+    .unwrap();
+    // The first run is served from the copy; the second holds the bad page.
+    let range = 10_000..140_000;
+    assert_eq!(
+        within(reader.get_range(range.clone())).await.unwrap(),
+        bytes[range]
+    );
+    assert!(!blob.exists() && !blob.with_extension("nodes").exists());
+    assert_eq!(handle.totals().requests, 1, "one request");
     std::fs::remove_dir_all(directory).unwrap();
 }
