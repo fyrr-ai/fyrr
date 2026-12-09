@@ -587,6 +587,12 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
             (403, json!({"error": "forbidden"}))
         );
     }
+    // The body is one JSON object: the positional array form of its members
+    // is refused (#1080).
+    assert_eq!(
+        ask(RECALL_KEY, json!([3, null, null])).await,
+        (400, json!({"error": "invalid_argument"}))
+    );
 
     // Every row of a namespace this small is found. The answer holds numbers
     // alone: the hidden row is in no count, and no key, text or tag shows.
