@@ -3,15 +3,15 @@
 use super::steps::STEP_ROWS;
 use super::steps::{Steps, in_steps};
 use super::{
-    PermissionState, container_token, deleted, effective_readers, keys_filter, marker_row,
-    own_readers, state_source, states, strings, with_state,
+    PermissionState, container_token, content_state, deleted, effective_readers, keys_filter,
+    marker_row, own_readers, state_source, strings, with_state,
 };
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use lance::Dataset;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-row permissions are reapplied from their separate revision before content,
 /// in the publication `sequence`.
@@ -33,7 +33,9 @@ pub(crate) async fn permissions(
         .iter()
         .map(|d| d.root_id.clone())
         .collect::<Vec<_>>();
-    let previous = states(dataset, &envelope.source_id, &roots).await?;
+    let previous = content_state(dataset, &envelope.source_id, &roots, &BTreeSet::new())
+        .await?
+        .0;
     let mut steps = Steps::default();
     // Each changed document, with its state and permission.
     let mut writes = Vec::new();

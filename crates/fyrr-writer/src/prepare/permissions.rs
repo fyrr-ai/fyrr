@@ -63,7 +63,13 @@ impl PermissionRepeats {
         unknown.sort();
         unknown.dedup();
         if !unknown.is_empty() {
-            let states = crate::apply::states(&self.dataset, source, &unknown).await?;
+            let (states, _) = crate::apply::content_state(
+                &self.dataset,
+                source,
+                &unknown,
+                &std::collections::BTreeSet::new(),
+            )
+            .await?;
             for root in unknown {
                 let revision = states
                     .get(&root)
