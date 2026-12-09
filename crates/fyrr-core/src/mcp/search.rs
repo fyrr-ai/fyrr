@@ -26,7 +26,7 @@ pub struct SearchInput {
     pub query: Option<String>,
     /// Alternative to query: 2–16 queries, sharing filters and deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 2, max = MAX_QUERIES), inner(length(min = 1, max = MAX_QUERY_BYTES)), transform = query_item_byte_limit)]
+    #[schemars(length(min = MIN_QUERIES, max = MAX_QUERIES), inner(length(min = 1, max = MAX_QUERY_BYTES)), transform = query_item_byte_limit)]
     pub queries: Option<Vec<String>>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query. Without query the search is dense only and makes no embedding call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,14 +40,14 @@ pub struct SearchInput {
     pub exact: Option<bool>,
     /// Named vector attribute the dense search reads; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub vector_attribute: Option<String>,
     /// Hits carrying text, at most `limit`; default all. Per query before deduplication; with `sub_queries` per sub-query and unbounded; with `fusion` over the fused ranking. Not with output metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_hits: Option<u32>,
     /// Excerpt length in Unicode codepoints; default 1200; excerpt output only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 1200))]
+    #[schemars(range(min = 1, max = EXCERPT_CODEPOINTS))]
     pub excerpt_chars: Option<u32>,
     /// Hits per query; default 50 for query, default/max 20 for queries. A listing takes up to 1000 less its offset.
     #[schemars(range(min = 1, max = MAX_LISTING_WINDOW))]
@@ -66,26 +66,26 @@ pub struct SearchInput {
     #[schemars(length(min = 1, max = MAX_ORDER_KEYS))]
     pub order_by: Option<Vec<OrderKey>>,
     /// Source IDs.
-    #[schemars(length(min = 1, max = 64), inner(length(min = 1, max = 512)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
     pub sources: Option<Vec<String>>,
     /// Source types.
-    #[schemars(length(min = 1, max = 64), inner(length(min = 1, max = 512)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
     pub source_types: Option<Vec<String>>,
     /// Project IDs.
-    #[schemars(length(min = 1, max = 64), inner(length(min = 1, max = 512)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
     pub projects: Option<Vec<String>>,
     /// Authors.
-    #[schemars(length(min = 1, max = 64), inner(length(min = 1, max = 512)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_FILTER_VALUE_BYTES)))]
     pub authors: Option<Vec<String>>,
     /// Exclusive lower bound on updated_at (RFC 3339).
     pub updated_after: Option<McpTime>,
     /// Exclusive upper bound on updated_at (RFC 3339).
     pub updated_before: Option<McpTime>,
     /// Connector attributes; a hit matches every entry.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_ATTRIBUTE_FILTERS))]
     pub attributes: Option<Vec<AttributeFilter>>,
     /// Documents to omit, e.g. ones already returned.
-    #[schemars(length(min = 1, max = 100))]
+    #[schemars(length(min = 1, max = MAX_EXCLUSIONS))]
     pub exclude: Option<Vec<DocumentKey>>,
     /// Filter tree of `and`, `or`, `not` and comparisons; a hit also matches the arguments above.
     pub filter: Option<Filter>,
@@ -93,7 +93,7 @@ pub struct SearchInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phrase: Option<Phrase>,
     /// Deadline in milliseconds; default 10000.
-    #[schemars(range(min = 1, max = 300_000))]
+    #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
     /// The members of the HTTP `query` route that are no tool arguments; set by that route.
     #[serde(skip)]
@@ -125,7 +125,7 @@ pub enum SearchOrder {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OrderKey {
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub field: String,
     pub direction: SortDirection,
 }
@@ -141,9 +141,9 @@ pub enum SortDirection {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttributeFilter {
-    #[schemars(length(min = 1, max = 128), regex(pattern = "^[a-z0-9._-]+$"))]
+    #[schemars(length(min = 1, max = MAX_ATTRIBUTE_KEY_BYTES), regex(pattern = "^[a-z0-9._-]+$"))]
     pub key: String,
-    #[schemars(length(min = 1, max = 64), inner(length(min = 1, max = 384)))]
+    #[schemars(length(min = 1, max = MAX_FILTER_VALUES), inner(length(min = 1, max = MAX_ATTRIBUTE_FILTER_VALUE_BYTES)))]
     pub values: Vec<String>,
 }
 
@@ -267,7 +267,9 @@ impl SearchInput {
                         Some(keys) => {
                             self.order.is_none()
                                 && (1..=MAX_ORDER_KEYS).contains(&keys.len())
-                                && keys.iter().all(|key| bounded_text(&key.field, 128))
+                                && keys
+                                    .iter()
+                                    .all(|key| bounded_text(&key.field, MAX_NAME_BYTES))
                         }
                         None => self.order == Some(SearchOrder::UpdatedAt),
                     }
@@ -276,7 +278,7 @@ impl SearchInput {
             Queries(queries) => {
                 self.order_by.is_none()
                     && self.order != Some(SearchOrder::UpdatedAt)
-                    && (2..=MAX_QUERIES).contains(&queries.len())
+                    && (MIN_QUERIES..=MAX_QUERIES).contains(&queries.len())
                     && queries.iter().all(|q| valid_query_text(q))
             }
             SubQueries(subs) => {
@@ -295,7 +297,7 @@ impl SearchInput {
             && self
                 .vector_attribute
                 .as_ref()
-                .is_none_or(|name| bounded_text(name, crate::limits::schema::MAX_NAME_BYTES))
+                .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES))
     }
 
     fn valid_ranking(&self, mode: SearchMode<'_>) -> bool {
@@ -348,7 +350,7 @@ impl SearchInput {
                 matches!(mode, Single(_))
                     && (1..=MAX_CAPS).contains(&caps.len())
                     && caps.iter().enumerate().all(|(i, cap)| {
-                        bounded_text(&cap.attribute, 128)
+                        bounded_text(&cap.attribute, MAX_NAME_BYTES)
                             && (1..=MAX_SEARCH_LIMIT).contains(&cap.max)
                             && caps[..i].iter().all(|c| c.attribute != cap.attribute)
                     })
@@ -398,20 +400,24 @@ impl SearchInput {
             && !matches!((self.updated_after,self.updated_before), (Some(a),Some(b)) if a >= b)
             && self.exclude.as_ref().is_none_or(|v| {
                 (1..=MAX_EXCLUSIONS).contains(&v.len())
-                    && v.iter()
-                        .all(|k| bounded_text(&k.source_id, 512) && bounded_text(&k.root_id, 512))
+                    && v.iter().all(|k| {
+                        bounded_text(&k.source_id, MAX_ID_BYTES)
+                            && bounded_text(&k.root_id, MAX_ID_BYTES)
+                    })
             })
             && self.attributes.as_ref().is_none_or(|v| {
                 (1..=MAX_ATTRIBUTE_FILTERS).contains(&v.len())
                     && v.iter().all(|a| {
-                        bounded_text(&a.key, 128)
+                        bounded_text(&a.key, MAX_ATTRIBUTE_KEY_BYTES)
                             && a.key.bytes().all(|b| {
                                 b.is_ascii_lowercase()
                                     || b.is_ascii_digit()
                                     || matches!(b, b'.' | b'_' | b'-')
                             })
                             && (1..=MAX_FILTER_VALUES).contains(&a.values.len())
-                            && a.values.iter().all(|s| bounded_text(s, 384))
+                            && a.values
+                                .iter()
+                                .all(|s| bounded_text(s, MAX_ATTRIBUTE_FILTER_VALUE_BYTES))
                     })
             })
     }

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{McpTime, is_zero};
+use crate::limits::mcp::{MAX_QUERIES, MAX_TELEMETRY_STAGES};
 use crate::version::SchemaVersion;
 
 /// `search` result.
@@ -22,7 +23,7 @@ pub struct SearchOutput {
 pub struct SearchHit {
     /// Winning query's zero-based index, present only for multi-query search and sub-queries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = 15))]
+    #[schemars(range(max = MAX_QUERIES - 1))]
     pub query_index: Option<u32>,
     pub source_id: String,
     pub root_id: String,
@@ -172,9 +173,9 @@ pub struct ResponseMetadata {
 // Tail hits are dropped first; text of the lowest-ranked hits only as a last resort.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Truncation {
-    #[schemars(range(min = 0, max = 4294967295u64))]
+    #[schemars(range(min = 0, max = u64::from(u32::MAX)))]
     pub text_dropped: u32,
-    #[schemars(range(min = 0, max = 4294967295u64))]
+    #[schemars(range(min = 0, max = u64::from(u32::MAX)))]
     pub hits_dropped: u32,
 }
 
@@ -197,14 +198,14 @@ pub struct Telemetry {
     pub queue_wait_ms: u64,
     /// Fixed stage names, microseconds; no query or identity labels.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[schemars(length(max = 16))]
+    #[schemars(length(max = MAX_TELEMETRY_STAGES))]
     pub stage_us: std::collections::BTreeMap<String, u64>,
     /// Requests and bytes on the same bounded stages.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[schemars(length(max = 16))]
+    #[schemars(length(max = MAX_TELEMETRY_STAGES))]
     pub stage_s3_requests: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    #[schemars(length(max = 16))]
+    #[schemars(length(max = MAX_TELEMETRY_STAGES))]
     pub stage_s3_bytes: std::collections::BTreeMap<String, u64>,
     pub unindexed_rows_scanned: u64,
     /// Authorized rows inspected for this call's document counts, never cached.

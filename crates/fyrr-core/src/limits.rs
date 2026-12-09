@@ -53,6 +53,12 @@ const _: () =
 
 /// Public request contract.
 pub mod mcp {
+    // Identifiers, URIs and revisions are looked up as connectors write them;
+    // field and attribute names as a namespace declares them.
+    pub(crate) use super::schema::MAX_NAME_BYTES;
+    pub(crate) use super::{
+        MAX_ATTRIBUTE_KEY_BYTES, MAX_ID_BYTES, MAX_REVISION_BYTES, MAX_URI_BYTES,
+    };
     pub(crate) const MAX_QUERY_BYTES: usize = 4096;
     pub(crate) const DEFAULT_SEARCH_LIMIT: u32 = 50;
     pub const MAX_SEARCH_LIMIT: u32 = 75;
@@ -60,6 +66,8 @@ pub mod mcp {
     /// reads every matching row before the first batch of an ordered scan, so a
     /// page deeper than this is a scan by the document key instead.
     pub const MAX_LISTING_WINDOW: u32 = 1_000;
+    /// The fewest texts of `queries`: one is a `query`.
+    pub(crate) const MIN_QUERIES: usize = 2;
     pub(crate) const MAX_QUERIES: usize = 16;
     /// The most query vectors of a search of a multi-vector attribute: Lance
     /// searches the index once for each.
@@ -78,11 +86,14 @@ pub mod mcp {
     /// matches exactly. The automaton of a long term takes tens of milliseconds and
     /// over 40 characters Lance refuses some.
     pub const MAX_FUZZY_TERM_CHARS: usize = 24;
+    /// The most edits of a character `query_fuzziness` allows.
+    pub(crate) const MAX_FUZZINESS: u32 = 2;
     /// The smallest weight of an attribute of the text ranking: it stays a
     /// positive, normal number as the `f32` boost of a match query.
     pub(crate) const MIN_QUERY_ATTRIBUTE_WEIGHT: f64 = 0.000001;
-    /// The largest weight of an attribute of the text ranking.
-    pub(crate) const MAX_QUERY_ATTRIBUTE_WEIGHT: f64 = 100.0;
+    /// The largest weight of an attribute of the text ranking. An integer, so
+    /// that the schema states it as one.
+    pub(crate) const MAX_QUERY_ATTRIBUTE_WEIGHT: u32 = 100;
     /// The most `boosts` of one query.
     pub(crate) const MAX_BOOSTS: usize = 8;
     /// The most attributes `caps` limits in one query.
@@ -101,6 +112,10 @@ pub mod mcp {
     pub const MAX_HIGHLIGHTS: usize = 100;
     pub(crate) const MAX_EXCLUSIONS: usize = 100;
     pub const MAX_FILTER_VALUES: usize = 64;
+    /// Bytes of one value of `sources`, `source_types`, `projects` and `authors`.
+    pub(crate) const MAX_FILTER_VALUE_BYTES: usize = 512;
+    /// Bytes of one value of an `attributes` filter.
+    pub(crate) const MAX_ATTRIBUTE_FILTER_VALUE_BYTES: usize = 384;
     /// Bytes of the regular expression of a `matches` filter.
     pub const MAX_REGEX_BYTES: usize = 512;
     /// Bytes the compiled program of a `matches` filter may take.
@@ -132,6 +147,8 @@ pub mod mcp {
     pub(crate) const MAX_GROUP_BY_FIELDS: usize = 4;
     /// Groups one `aggregate` answer holds: more, and the request fails.
     pub const MAX_AGGREGATE_GROUPS: usize = 1_000;
+    /// Stages one map of the telemetry of an answer names.
+    pub(crate) const MAX_TELEMETRY_STAGES: usize = 16;
     /// Hits each query keeps while the response budget still has tail hits to drop.
     pub const RESPONSE_MIN_HITS_PER_QUERY: usize = 4;
 }

@@ -2,7 +2,7 @@
 //! rejected, cross-field validation, secrets only as environment references
 //! (never echoed), the generated JSON Schema, and value origins.
 
-use crate::common;
+use crate::common::{self, Step, collect_constraints, render};
 
 use std::collections::HashMap;
 
@@ -1019,81 +1019,6 @@ fn http_without_a_login_method_stays_valid_for_the_writer_and_the_check_warns() 
     assert!(!parse(MINIMAL).unwrap().config.http_authentication_missing());
 }
 
-/// One step of a path into the configuration.
-#[derive(Debug, Clone)]
-enum Step {
-    Key(String),
-    Index(usize),
-}
-
-fn render(path: &[Step]) -> String {
-    let mut text = String::new();
-    for step in path {
-        match step {
-            Step::Key(key) if text.is_empty() => text.push_str(key),
-            Step::Key(key) => {
-                text.push('.');
-                text.push_str(key);
-            }
-            Step::Index(index) => text.push_str(&format!("[{index}]")),
-        }
-    }
-    text
-}
-
-/// Collects every (path, keyword, bound) constraint of the schema, following
-/// `$ref`, `anyOf`/`oneOf`, object properties and array items.
-fn collect_constraints(
-    root: &serde_json::Value,
-    node: &serde_json::Value,
-    path: &mut Vec<Step>,
-    found: &mut Vec<(Vec<Step>, &'static str, serde_json::Value)>,
-) {
-    if let Some(reference) = node.get("$ref").and_then(serde_json::Value::as_str) {
-        let target = root
-            .pointer(reference.trim_start_matches('#'))
-            .unwrap_or_else(|| panic!("unresolved {reference}"));
-        collect_constraints(root, target, path, found);
-    }
-    for keyword in [
-        "pattern",
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "enum",
-    ] {
-        if let Some(bound) = node.get(keyword) {
-            found.push((path.clone(), keyword, bound.clone()));
-        }
-    }
-    for combinator in ["anyOf", "oneOf", "allOf"] {
-        for branch in node
-            .get(combinator)
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            collect_constraints(root, branch, path, found);
-        }
-    }
-    if let Some(properties) = node
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (key, property) in properties {
-            path.push(Step::Key(key.clone()));
-            collect_constraints(root, property, path, found);
-            path.pop();
-        }
-    }
-    if let Some(items) = node.get("items") {
-        path.push(Step::Index(0));
-        collect_constraints(root, items, path, found);
-        path.pop();
-    }
-}
-
 /// An ASCII string `offset` bytes longer than a length bound.
 fn text(bound: &serde_json::Value, offset: i64) -> toml::Value {
     let length = bound.as_i64().expect("integer bound") + offset;
@@ -1145,8 +1070,18 @@ fn check(table: &toml::Table) -> Vec<String> {
 #[test]
 fn every_schema_constraint_is_enforced() {
     let schema = common::read_json("schemas/config.schema.json");
-    let mut constraints = Vec::new();
-    collect_constraints(&schema, &schema, &mut Vec::new(), &mut constraints);
+    let constraints = collect_constraints(
+        &schema,
+        &schema,
+        &[
+            "pattern",
+            "minimum",
+            "maximum",
+            "minLength",
+            "maxLength",
+            "enum",
+        ],
+    );
     let rendered: Vec<String> = constraints
         .iter()
         .map(|(path, keyword, _)| format!("{} {keyword}", render(path)))
