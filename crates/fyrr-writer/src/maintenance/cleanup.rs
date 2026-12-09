@@ -990,6 +990,52 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Before every 64th delete of the count a deletion reads the publication's
+    /// log, which a head read alone does not: with the served publication's
+    /// manifest missing, it sends no delete of that chunk and fails.
+    #[tokio::test]
+    async fn a_deletion_reads_the_publication_log_before_every_64th_delete() {
+        let (config, root) = crate::lease::tests::created("delete-each-boundary").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let fixture: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        let mut head = lease.head().await.unwrap();
+        head.content = fixture.content.clone();
+        lease.publish(head).await.unwrap();
+        let head = lease.head().await.unwrap();
+        // Deleted before the call, objects, deletes sent before the failure.
+        for (before, count, sent) in [(0, 10, 0), (60, 10, 4)] {
+            let store = object_store::memory::InMemory::new();
+            for i in 0..count {
+                store
+                    .put(&Path::from(format!("o/{i}")), "x".into())
+                    .await
+                    .unwrap();
+            }
+            let objects = (0..count).map(|i| Ok(Path::from(format!("o/{i}"))));
+            let mut deleted = before;
+            let (mut log_read, start) = (commit::Read::default(), std::time::Instant::now());
+            let done = delete_each(
+                &config,
+                &lease,
+                &mut log_read,
+                &head,
+                &store,
+                start,
+                futures::stream::iter(objects),
+                &mut deleted,
+            );
+            assert_eq!(done.await, Err(WriterError::StorageUnavailable), "{before}");
+            assert_eq!(deleted, before + sent, "{before}");
+            let left: Vec<_> = store.list(None).try_collect().await.unwrap();
+            assert_eq!(left.len(), count - sent, "{before}");
+        }
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The orphan step reads no manifest that the run's chain read: a missing
     /// manifest shows any read. It reads one the chain has not, once, and a
     /// sidecar whose newest publication is no longer kept is an orphan. Of

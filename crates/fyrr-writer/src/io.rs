@@ -1,7 +1,7 @@
 //! Bound independent store operations and drain admitted work before releasing authority.
 use crate::{Result, WriterError};
 use futures::{StreamExt, stream::FuturesUnordered};
-use object_store::{ObjectStore, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +13,10 @@ pub(crate) const CONCURRENCY: usize = 8;
 pub(crate) const DELETE_CHUNK: usize = 64;
 
 /// Deletes `paths` through `delete_stream`, and returns how many are gone; one
-/// that is not there is gone too. That is told by a `NotFound` of its own key: a
-/// request of many keys that fails with `NotFound` (on S3 a `DeleteObjects`
-/// answered 404, whose path joins the keys) is an error. After the first error
+/// that is not there is gone too. A `NotFound` of many keys (on S3 a
+/// `DeleteObjects` answered 404, whose path joins the keys) is an error. One of a
+/// single key is the same answer for a request of that key alone, so it counts
+/// only once a `head` of the key answers `NotFound` too. After the first error
 /// it starts no more deletes, joins the ones in flight, and returns that error.
 pub(crate) async fn delete_all(
     store: &dyn ObjectStore,
@@ -23,7 +24,10 @@ pub(crate) async fn delete_all(
 ) -> Result<usize> {
     let failed = Arc::new(AtomicBool::new(false));
     let paths: Vec<_> = paths.into_iter().collect();
-    let keys: std::collections::HashSet<String> = paths.iter().map(Path::to_string).collect();
+    let keys: std::collections::HashMap<String, Path> = paths
+        .iter()
+        .map(|path| (path.to_string(), path.clone()))
+        .collect();
     let open = failed.clone();
     let paths = futures::stream::iter(paths)
         .take_while(move |_| std::future::ready(!open.load(Ordering::Relaxed)))
@@ -34,7 +38,12 @@ pub(crate) async fn delete_all(
     while let Some(result) = results.next().await {
         match result {
             Ok(_) => gone += 1,
-            Err(object_store::Error::NotFound { path, .. }) if keys.contains(&path) => gone += 1,
+            Err(object_store::Error::NotFound { path, .. }) if keys.contains_key(&path) => {
+                match store.head(&keys[&path]).await {
+                    Err(object_store::Error::NotFound { .. }) => gone += 1,
+                    _ => failed.store(true, Ordering::Relaxed),
+                }
+            }
             Err(_) => failed.store(true, Ordering::Relaxed),
         }
     }
@@ -82,7 +91,6 @@ where
 mod tests {
     use super::*;
     use futures::TryStreamExt;
-    use object_store::ObjectStoreExt;
 
     /// A failed delete starts no more: the paths after it stay, and the error
     /// is returned; one that is not there counts as gone.
@@ -115,10 +123,12 @@ mod tests {
     }
 
     /// A request of many keys that fails with `NotFound` deletes nothing that
-    /// counts: it is an error. A `NotFound` of one key is that key gone.
+    /// counts: it is an error. A `NotFound` of one key is that key gone only
+    /// if the key is not there; one that is still there is an error.
     #[tokio::test]
     async fn a_batch_answered_not_found_is_an_error() {
         let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        inner.put(&Path::from("o/3"), "x".into()).await.unwrap();
         // As S3 answers a `DeleteObjects` with 404: one error, its path the keys joined.
         let store =
             fyrr_reader::storage::hooked::Hooked::new(inner).on_delete_stream(|_, locations| {
@@ -140,5 +150,9 @@ mod tests {
             Err(WriterError::StorageUnavailable)
         );
         assert_eq!(delete_all(&store, batch(&["o/1"])).await, Ok(1));
+        assert_eq!(
+            delete_all(&store, batch(&["o/3"])).await,
+            Err(WriterError::StorageUnavailable)
+        );
     }
 }
