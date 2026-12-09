@@ -639,3 +639,48 @@ pub(super) fn writes_storage(request: &str) -> bool {
         .iter()
         .any(|read| request.starts_with(read))
 }
+
+/// Prints the report of a budget; CI keeps the report of a passing run too.
+#[allow(clippy::print_stderr)]
+pub(super) fn keep(report: &str) {
+    eprint!("{report}");
+    if let Some(directory) = std::env::var_os("FYRR_CI_LOG_DIR") {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&directory).join("storage-budget.txt"))
+            .and_then(|mut file| file.write_all(report.as_bytes()))
+            .unwrap();
+    }
+}
+
+/// Asserts the requests of `what` by method and kind (`by_kind`) against what
+/// was measured: each write exactly, each read at most, and no kind that
+/// `measured` does not name.
+pub(super) fn as_measured(what: &str, requests: &[String], measured: &[(&str, usize)]) {
+    let kinds = by_kind(requests);
+    let report = format!("budget {what}: {kinds:?}\n{}\n", requests.join("\n"));
+    keep(&report);
+    let named = measured.iter().map(|(kind, _)| *kind);
+    for kind in kinds.keys().map(String::as_str).chain(named) {
+        let made = kinds.get(kind).copied().unwrap_or(0);
+        let budget = measured.iter().find(|(k, _)| *k == kind).map_or(0, |k| k.1);
+        assert!(
+            made == budget || (made < budget && !writes_storage(kind)),
+            "{what} made {made} {kind}, {budget} measured\n{report}"
+        );
+    }
+}
+
+/// Requests by method and the first part of the object key: `GET policy`,
+/// `GET head.json`.
+pub(super) fn by_kind(requests: &[String]) -> std::collections::BTreeMap<String, usize> {
+    let mut kinds = std::collections::BTreeMap::new();
+    for request in requests {
+        let (method, path) = request.split_once(' ').unwrap();
+        let kind = path.split('/').next().unwrap();
+        *kinds.entry(format!("{method} {kind}")).or_insert(0) += 1;
+    }
+    kinds
+}
