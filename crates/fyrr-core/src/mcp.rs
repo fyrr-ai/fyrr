@@ -311,8 +311,10 @@ pub fn arrays_fit<T: JsonSchema + 'static>(arguments: &Value) -> bool {
 
 /// [`arrays_fit`] of `value` at `schema`, whose `$ref`s point into `root`.
 fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
+    // `false`, a member a closed object does not declare, admits nothing; so
+    // an `anyOf` branch matches only on the members it declares.
     let Some(schema) = schema.as_object() else {
-        return true;
+        return schema != &Value::Bool(false);
     };
     let reference = schema.get("$ref").and_then(Value::as_str);
     let target = reference.and_then(|path| root.pointer(path.strip_prefix('#')?));
