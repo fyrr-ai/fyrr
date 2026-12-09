@@ -371,7 +371,9 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         .enumerate()
         .map(|(n, text)| {
             let id = ["a", "b", "c", "d", "e", "f"][n];
-            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": ["grp:allow"]})
+            // `usr:x` is the read key of the JSON routes.
+            let readers = ["grp:allow", "usr:x"];
+            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": readers})
         })
         .collect();
     // As close to the query as a row can be, but nobody may read it.
