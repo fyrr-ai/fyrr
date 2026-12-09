@@ -336,13 +336,7 @@ pub(crate) mod fuzz {
 
     pub fn check_body(bytes: &[u8], config: &Config) -> Result<(), (u16, &'static str)> {
         let refused = |ApiError(status, code)| (status, code);
-        ROWS_LEFT.set(MAX_ROWS);
-        ROWS_EXCEEDED.set(false);
-        let mut body = match serde_json::from_slice::<Payload>(bytes) {
-            Ok(body) => body,
-            Err(_) if ROWS_EXCEEDED.get() => return Err(refused(ApiError::TOO_MANY_ROWS)),
-            Err(_) => return Err(refused(ApiError::BODY_INVALID)),
-        };
+        let mut body = parsed(bytes).map_err(refused)?;
         let text_key = config
             .namespace
             .settings
@@ -544,19 +538,25 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
 }
 
 /// The body as the route reads it, of at most [`MAX_ROWS`] rows: upserts,
-/// patches and deletes together.
+/// patches and deletes together. No object of it may name a member twice:
+/// its rows and settings are kept as JSON text, and the maps they are read
+/// into later keep the last of repeated members, so the whole body is
+/// checked once more, after the rows are counted. Only a repeat is refused
+/// there; any other fault is left to the reading of its part, and its code.
 fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
     ROWS_LEFT.set(MAX_ROWS);
     ROWS_EXCEEDED.set(false);
-    serde_json::from_slice::<Object<Payload>>(bytes)
-        .map(|Object(body)| body)
-        .map_err(|_| {
-            if ROWS_EXCEEDED.get() {
-                ApiError::TOO_MANY_ROWS
-            } else {
-                ApiError::BODY_INVALID
-            }
-        })
+    let Object(body) = serde_json::from_slice::<Object<Payload>>(bytes).map_err(|_| {
+        if ROWS_EXCEEDED.get() {
+            ApiError::TOO_MANY_ROWS
+        } else {
+            ApiError::BODY_INVALID
+        }
+    })?;
+    if fyrr_core::mcp::repeats_a_member(bytes) {
+        return Err(ApiError::BODY_INVALID);
+    }
+    Ok(body)
 }
 
 /// Checks the key for writing in `namespace`; whether it also holds `admin`.
