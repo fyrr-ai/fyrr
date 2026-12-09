@@ -23,17 +23,13 @@ fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
 pub(crate) struct WriterEmbedding {
     config: EmbeddingConfig,
     element: DenseElement,
-    client: Option<EmbeddingClient>,
     cap: Option<u64>,
     /// What the calls of the scope reserve, when other requests share its limit.
     spent: Option<Arc<std::sync::atomic::AtomicU64>>,
-    /// The cache of the scope, opened at once or, when other requests of the
-    /// process share it, at the first text to embed.
-    local: Option<LocalCache>,
-    /// Where a shared cache is, and the lock that makes its user the only one.
-    shared: Option<(PathBuf, Arc<tokio::sync::Mutex<()>>)>,
-    /// The turn on a shared cache, from its opening until [`Self::release`].
-    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// The cache directory of the scope.
+    root: PathBuf,
+    /// The cache and the client this one uses.
+    slot: Slot,
     /// The calls made ahead ([`Self::embed_ahead`]), in order: the texts of each
     /// and the vectors it gave, which the same call of [`Self::embed`] gives
     /// again without a look at the cache or the provider.
@@ -54,115 +50,175 @@ impl std::fmt::Debug for WriterEmbedding {
     }
 }
 
+/// The opened cache of a scope and the client of the provider, which the
+/// requests of a `writer serve` process take turns at ([`WriterEmbedding::open_shared`]).
+pub(crate) struct KeptEmbedding {
+    root: PathBuf,
+    local: LocalCache,
+    /// The client, with the configuration it was made for: one that differs
+    /// makes a new one.
+    client: Option<(EmbeddingConfig, EmbeddingClient)>,
+}
+
+impl std::fmt::Debug for KeptEmbedding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("KeptEmbedding")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeptEmbedding {
+    fn open(root: &Path) -> Result<Self> {
+        Ok(Self {
+            root: root.to_owned(),
+            local: LocalCache::open(root.to_owned())?,
+            client: None,
+        })
+    }
+}
+
+/// The turn on the process's cache and client: one request at a time has it.
+pub(crate) type SharedEmbedding = Arc<tokio::sync::Mutex<Option<KeptEmbedding>>>;
+
+enum Slot {
+    /// Opened for this pass alone.
+    Own(Box<KeptEmbedding>),
+    /// The process's, taken at the first text to embed and held until
+    /// [`WriterEmbedding::release`].
+    Shared {
+        cell: SharedEmbedding,
+        turn: Option<tokio::sync::OwnedMutexGuard<Option<KeptEmbedding>>>,
+    },
+}
+
+impl Slot {
+    /// The cache and client of `root`: for a shared slot, after its turn,
+    /// opened once for the process and again only for another scope.
+    async fn kept(&mut self, root: &Path) -> Result<&mut KeptEmbedding> {
+        let (cell, turn) = match self {
+            Self::Own(kept) => return Ok(kept),
+            Self::Shared { cell, turn } => (cell, turn),
+        };
+        if turn.is_none() {
+            *turn = Some(cell.clone().lock_owned().await);
+        }
+        let kept = turn
+            .as_deref_mut()
+            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
+        if kept.as_ref().is_none_or(|kept| kept.root != root) {
+            *kept = Some(KeptEmbedding::open(root)?);
+        }
+        kept.as_mut()
+            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)
+    }
+}
+
 impl WriterEmbedding {
     pub(crate) async fn open(config: &Config, source: &str) -> Result<Self> {
-        let mut opened = Self::unopened(config, source)?;
-        let root = opened.shared.take().map(|(root, _)| root);
-        opened.local = root.map(LocalCache::open).transpose()?;
-        Ok(opened)
+        let (root, cap) = scope(config, source)?;
+        let kept = KeptEmbedding::open(&root)?;
+        Ok(Self::with(config, root, cap, Slot::Own(Box::new(kept))))
     }
 
-    /// As [`Self::open`], for a scope whose cache other requests of the
-    /// process use too: the cache is opened, and `lock` taken until
-    /// [`Self::release`], only once there is a text to embed. A request whose
-    /// rows bring their vectors never waits for one that embeds.
+    /// As [`Self::open`], for a scope whose cache and client the other requests
+    /// of the process use too: `cell` keeps them for the process, and its turn
+    /// is taken, until [`Self::release`], only once there is a text to embed. A
+    /// request whose rows bring their vectors never waits for one that embeds.
     /// Their calls are charged to `spent` too: the spend limit is theirs together.
     pub(crate) fn open_shared(
         config: &Config,
         source: &str,
-        lock: Arc<tokio::sync::Mutex<()>>,
+        cell: SharedEmbedding,
         spent: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
-        let mut opened = Self::unopened(config, source)?;
-        opened.shared = opened.shared.take().map(|(root, _)| (root, lock));
+        let (root, cap) = scope(config, source)?;
+        let mut opened = Self::with(config, root, cap, Slot::Shared { cell, turn: None });
         opened.spent = Some(spent);
         Ok(opened)
     }
 
-    /// Gives up the turn on a shared cache. The cache is opened again at the
-    /// next text to embed.
+    /// Gives up the turn on the process's cache and client, which stay open.
     pub(crate) fn release(&mut self) {
-        if self.shared.is_some() {
-            self.local = None;
-            self.turn = None;
+        if let Slot::Shared { turn, .. } = &mut self.slot {
+            *turn = None;
         }
     }
 
-    /// Everything but the cache, whose directory is made and checked.
-    fn unopened(config: &Config, source: &str) -> Result<Self> {
-        let embedding = config.embedding.clone();
-        let cap = std::env::var("FYRR_WRITER_EMBEDDING_CAP")
-            .ok()
-            .map(|limit| {
-                limit
-                    .parse::<u64>()
-                    .map_err(|_| WriterError::EmbeddingSpendConfigurationInvalid)
-            })
-            .transpose()?;
-        let stats = ProviderStats::default();
-        let local = {
-            let base = embedding
-                .local_cache
-                .as_ref()
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("XDG_CACHE_HOME")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
-                        })
-                        .map(|root| root.join("fyrr/writer-embeddings"))
-                })
-                .ok_or(WriterError::EmbeddingLocalCacheConfigurationInvalid)?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&base)
-                .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-            let base =
-                fs::canonicalize(base).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-            // Separate namespaces and sources never share mutable cache ownership.
-            let scope = digest_json(
-                &serde_json::json!([
-                    config.storage.uri,
-                    config.storage.endpoint,
-                    config.namespace.name,
-                    source
-                ]),
-                Json::Compact,
-            );
-            let local = base.join(&scope[7..]);
-            match fs::DirBuilder::new().mode(0o700).create(&local) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
-            }
-            let metadata = fs::symlink_metadata(&local)
-                .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
-            if !metadata.is_dir()
-                || metadata.file_type().is_symlink()
-                || metadata.permissions().mode() & 0o077 != 0
-            {
-                return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
-            }
-            local
-        };
-        Ok(Self {
-            config: embedding,
+    fn with(config: &Config, root: PathBuf, cap: Option<u64>, slot: Slot) -> Self {
+        Self {
+            config: config.embedding.clone(),
             element: config.namespace.settings.dense_element,
-            client: None,
             cap,
             spent: None,
+            root,
+            slot,
             ahead: VecDeque::new(),
-            local: None,
-            shared: Some((local, Arc::default())),
-            turn: None,
             hits: 0,
             misses: 0,
-            stats,
-        })
+            stats: ProviderStats::default(),
+        }
     }
+}
 
+/// The cap of the process, and the cache directory of the scope of `source`,
+/// made and checked.
+fn scope(config: &Config, source: &str) -> Result<(PathBuf, Option<u64>)> {
+    let cap = std::env::var("FYRR_WRITER_EMBEDDING_CAP")
+        .ok()
+        .map(|limit| {
+            limit
+                .parse::<u64>()
+                .map_err(|_| WriterError::EmbeddingSpendConfigurationInvalid)
+        })
+        .transpose()?;
+    let base = config
+        .embedding
+        .local_cache
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+                .map(|root| root.join("fyrr/writer-embeddings"))
+        })
+        .ok_or(WriterError::EmbeddingLocalCacheConfigurationInvalid)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+    let base = fs::canonicalize(base).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+    // Separate namespaces and sources never share mutable cache ownership.
+    let scope = digest_json(
+        &serde_json::json!([
+            config.storage.uri,
+            config.storage.endpoint,
+            config.namespace.name,
+            source
+        ]),
+        Json::Compact,
+    );
+    let local = base.join(&scope[7..]);
+    match fs::DirBuilder::new().mode(0o700).create(&local) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
+    }
+    let metadata =
+        fs::symlink_metadata(&local).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o077 != 0
+    {
+        return Err(WriterError::EmbeddingLocalCacheConfigurationInvalid);
+    }
+    Ok((local, cap))
+}
+
+impl WriterEmbedding {
     pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if let Some((made, _)) = self.ahead.front()
             && made.len() == texts.len()
@@ -174,18 +230,8 @@ impl WriterEmbedding {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        if self.local.is_none() {
-            let (root, lock) = self
-                .shared
-                .clone()
-                .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
-            self.turn = Some(lock.lock_owned().await);
-            self.local = Some(LocalCache::open(root)?);
-        }
-        let local = self
-            .local
-            .as_mut()
-            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
+        let kept = self.slot.kept(&self.root).await?;
+        let local = &mut kept.local;
         let mut vectors = BTreeMap::new();
         let mut missing = BTreeMap::new();
         let keys = texts
@@ -211,7 +257,7 @@ impl WriterEmbedding {
         }
         let missing = missing.into_iter().collect::<Vec<_>>();
         for batch in missing.chunks(self.config.batch_size as usize) {
-            let client = initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?;
+            let client = initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?;
             let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
             let embedded = client
                 .embed(&input, Role::Document, &mut self.stats)
@@ -259,43 +305,53 @@ impl WriterEmbedding {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }
-        initialize_client(&self.config, self.cap, &self.spent, &mut self.client)?
+        let kept = self.slot.kept(&self.root).await?;
+        initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?
             .verify_model(&mut self.stats)
             .await
             .map_err(WriterError::from)
     }
 }
 
+/// The client of `slot`, made again when it was made for another configuration.
 fn initialize_client<'a>(
     config: &EmbeddingConfig,
     cap: Option<u64>,
     spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
-    slot: &'a mut Option<EmbeddingClient>,
+    slot: &'a mut Option<(EmbeddingConfig, EmbeddingClient)>,
 ) -> Result<&'a EmbeddingClient> {
-    match slot {
-        Some(client) => Ok(client),
-        slot @ None => {
-            if config.endpoint.is_empty() {
-                return Err(WriterError::EmbeddingConfigurationInvalid);
-            }
-            let mut config = config.clone();
-            let spend = config
-                .spend
-                .as_mut()
-                .ok_or(WriterError::EmbeddingSpendLimitRequired)?;
-            if let Some(cap) = cap {
-                spend.limit_microusd = spend.limit_microusd.min(cap);
-            }
-            if spend.limit_microusd < spend.max_call_microusd {
-                return Err(WriterError::EmbeddingSpendLimitExceeded);
-            }
-            let client = EmbeddingClient::new(&config, None).map_err(WriterError::from)?;
-            Ok(slot.insert(match spent {
-                Some(spent) => client.charging(spent.clone()),
-                None => client,
-            }))
-        }
+    if !slot.as_ref().is_some_and(|(made, _)| made == config) {
+        *slot = Some((config.clone(), new_client(config, cap, spent)?));
     }
+    slot.as_ref()
+        .map(|(_, client)| client)
+        .ok_or(WriterError::EmbeddingConfigurationInvalid)
+}
+
+fn new_client(
+    config: &EmbeddingConfig,
+    cap: Option<u64>,
+    spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<EmbeddingClient> {
+    if config.endpoint.is_empty() {
+        return Err(WriterError::EmbeddingConfigurationInvalid);
+    }
+    let mut config = config.clone();
+    let spend = config
+        .spend
+        .as_mut()
+        .ok_or(WriterError::EmbeddingSpendLimitRequired)?;
+    if let Some(cap) = cap {
+        spend.limit_microusd = spend.limit_microusd.min(cap);
+    }
+    if spend.limit_microusd < spend.max_call_microusd {
+        return Err(WriterError::EmbeddingSpendLimitExceeded);
+    }
+    let client = EmbeddingClient::new(&config, None).map_err(WriterError::from)?;
+    Ok(match spent {
+        Some(spent) => client.charging(spent.clone()),
+        None => client,
+    })
 }
 
 fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Option<Vec<f32>>> {
@@ -422,7 +478,13 @@ impl LocalCache {
             if let Some(present) = &mut self.present {
                 present.remove(&path);
             }
-            fs::remove_file(path).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+            // Gone already: another process on the host removed it, as the
+            // cache stays open between the requests of a `writer serve`.
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
+            }
             self.bytes -= size;
         }
         Ok(())
@@ -686,7 +748,8 @@ mod tests {
     }
     /// Requests that share the cache of a scope: one whose rows bring their
     /// vectors never opens it, and of two that embed, the second waits until
-    /// the first releases it.
+    /// the first releases it, and then finds it open: the directory is not
+    /// listed again, so what another process is writing there stays.
     #[tokio::test]
     async fn a_shared_cache_is_used_by_one_request_that_embeds_at_a_time() {
         let scratch = Scratch::new();
@@ -698,13 +761,13 @@ mod tests {
         ))
         .unwrap()
         .config;
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = SharedEmbedding::default();
         let spent = Arc::default();
         let mut first =
             WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
                 .unwrap();
         let mut beside = WriterEmbedding::open_shared(&config, "_api", lock, spent).unwrap();
-        let (root, _) = first.shared.clone().unwrap();
+        let root = first.root.clone();
         // The text is cached: no provider is asked.
         let key = cache_key(&config.embedding, "cached", Role::Document);
         LocalCache::open(root.clone())
@@ -723,8 +786,12 @@ mod tests {
         )
         .await;
         assert!(waited.is_err(), "two requests used the cache at once");
+        // A temporary file of another process: a listing removes it.
+        let other = root.join(format!(".{}-{}", u32::MAX, "c".repeat(64)));
+        fs::write(&other, b"").unwrap();
         first.release();
         assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
+        assert!(other.exists(), "the second request listed the cache again");
     }
 
     fn scratch_config(scratch: &Scratch, embedding: &str) -> Config {
@@ -746,7 +813,7 @@ mod tests {
         let opened =
             WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
                 .unwrap();
-        let (scope, _) = opened.shared.clone().unwrap();
+        let scope = opened.root.clone();
         fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
