@@ -543,6 +543,9 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
 /// into later keep the last of repeated members, so the whole body is
 /// checked once more, after the rows are counted. Only a repeat is refused
 /// there; any other fault is left to the reading of its part, and its code.
+/// That check stops at the first part it cannot read and sees no repeat after
+/// it, which the reading of that part refuses later: whatever stops the check
+/// refuses the body.
 fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
     ROWS_LEFT.set(MAX_ROWS);
     ROWS_EXCEEDED.set(false);
