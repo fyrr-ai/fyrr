@@ -28,13 +28,13 @@ pub(crate) struct Applied {
     pub deleted: u64,
 }
 
-pub(crate) use content_apply::content;
+pub(crate) use content_apply::{content, content_state};
 pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;
 pub(crate) use reconcile::{part_of, reconcile};
 pub(crate) use row_state::{
-    DocumentState, PermissionState, container_token, keys_filter, rows_filter, states,
+    DocumentState, PermissionState, container_token, keys_filter, rows_filter,
 };
 pub(crate) use row_state::{
     OWN_READERS, SourceTokens, effective_readers, has_readers, marker_row, own_readers, with_patch,

@@ -711,7 +711,7 @@ impl Patched<'_> {
 type RecordReaders = BTreeMap<(String, String), Vec<String>>;
 /// The state of each document of `roots`, and the readers of each stored row
 /// of the documents `readers_of`.
-pub(super) async fn content_state(
+pub(crate) async fn content_state(
     dataset: &Dataset,
     source: &str,
     roots: &[String],

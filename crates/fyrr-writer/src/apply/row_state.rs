@@ -249,42 +249,6 @@ pub fn state(batch: &RecordBatch, row: usize) -> Result<DocumentState> {
         .ok_or(WriterError::DocumentStateInvalid)?;
     serde_json::from_value(value.clone()).map_err(|_| WriterError::DocumentStateInvalid)
 }
-pub(crate) async fn states(
-    dataset: &Dataset,
-    source: &str,
-    roots: &[String],
-) -> Result<BTreeMap<String, DocumentState>> {
-    use futures::TryStreamExt;
-    let mut result = BTreeMap::new();
-    for page in roots.chunks(256) {
-        let mut scan = dataset.scan();
-        scan.project(&["root_id", "source_revision", "metadata_json", "readers"])
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-            .filter(&keys_filter(source, page))
-            .map_err(|_| WriterError::ChangedRowsInvalid)?;
-        // The rows of a page are read in batches: a root of many rows is never
-        // held whole.
-        let mut stream = in_steps(&mut scan)
-            .try_into_stream()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        while let Some(batch) = stream
-            .try_next()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?
-        {
-            for row in 0..batch.num_rows() {
-                let root = strings(&batch, "root_id")?.value(row).to_owned();
-                let value = state(&batch, row)?;
-                if result.get(&root).is_some_and(|previous| previous != &value) {
-                    return Err(WriterError::DocumentStateInvalid);
-                }
-                result.insert(root, value);
-            }
-        }
-    }
-    Ok(result)
-}
 fn replace(batch: &RecordBatch, name: &str, array: ArrayRef) -> Result<RecordBatch> {
     let mut columns = batch.columns().to_vec();
     columns[batch
