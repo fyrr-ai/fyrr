@@ -342,14 +342,14 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             },
             None => None,
         };
-        let (subject, named) =
-            match authenticate_mcp(&state, h, token, &message, deadline, &expected, &needs).await {
-                Ok(admitted) => admitted,
-                Err(response) => return response,
-            };
-        if invalid {
-            return invalid_request();
-        }
+        let (subject, named) = match authenticate_mcp(
+            &state, h, token, &message, invalid, deadline, &expected, &needs,
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(response) => return response,
+        };
         request = Request::from_parts(parts, axum::body::Body::from(bytes));
         request.extensions_mut().insert(subject);
         if let Some(named) = named {
@@ -493,12 +493,14 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         Err(fault) => {
             let envelope = full_parse(Envelope::read(bytes));
             // A member of the message itself named twice, known or not, is
-            // answered after authentication; until then the message is read
-            // as rmcp parses it, so a cancellation still takes its slot.
+            // answered after authentication; until then the message and its
+            // call are read as before, for the slot of a cancellation and the
+            // deadline of a call.
             if envelope.as_ref().is_some_and(|envelope| envelope.repeated) {
+                let (message, parsed) = as_before(bytes);
                 return McpRead {
-                    message: full_parse(serde_json::from_slice(bytes).ok()),
-                    parsed: None,
+                    message,
+                    parsed,
                     forward: None,
                     invalid: true,
                 };
@@ -523,12 +525,10 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
                 };
             }
             // Any other message, or no JSON: rmcp answers.
-            let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
-            let call = matches!(&message, Some(ClientJsonRpcMessage::Request(rpc))
-                if matches!(rpc.request, ClientRequest::CallToolRequest(_)));
+            let (message, parsed) = as_before(bytes);
             return McpRead {
                 message,
-                parsed: call.then_some(Err(InvalidArgument)),
+                parsed: parsed.map(|_| Err(InvalidArgument)),
                 forward: None,
                 invalid: false,
             };
@@ -556,6 +556,29 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         forward: None,
         invalid: false,
     }
+}
+/// The MCP message of `bytes` as rmcp reads it, which keeps the last of
+/// repeated members, and the tool call it makes: the reading of a body before
+/// a repeated member was refused.
+fn as_before(
+    bytes: &[u8],
+) -> (
+    Option<rmcp::model::ClientJsonRpcMessage>,
+    Option<Result<crate::serve::ToolCall, ReaderError>>,
+) {
+    use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
+    let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
+    let parsed = match &message {
+        Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+                &call.params.name,
+                serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    (message, parsed)
 }
 /// The members of a JSON-RPC message as their JSON text; its params are not
 /// read.
@@ -656,11 +679,16 @@ async fn accounted(mut request: Request, next: Next) -> Response {
         }),
     )
 }
+/// Authenticates and admits an MCP or JSON request whose body reads as
+/// `message`, and runs a cancellation. A message that is `invalid` is
+/// answered once its caller is admitted, before anything it asks for runs.
+#[allow(clippy::too_many_arguments)]
 async fn authenticate_mcp(
     state: &HttpState,
     h: &fyrr_core::config::HttpConfig,
     token: Option<String>,
     message: &Option<rmcp::model::ClientJsonRpcMessage>,
+    invalid: bool,
     deadline: tokio::time::Instant,
     expected: &str,
     needs: &Needs<'_>,
@@ -703,19 +731,22 @@ async fn authenticate_mcp(
     };
     // Authenticated control traffic has its own concurrency bound and never
     // spends a user's or group's request allowance. IDs remain subject-scoped.
-    if let Some(cancel) = cancellation {
+    if cancellation.is_some() {
         if subject.api_key.is_some() {
             admit().await?;
         }
+    } else if needs.principal {
+        let (principal, groups, identity, read) = admit().await?;
+        subject.identity = Some(identity);
+        subject.read_storage = opened || read;
+        count_principal(state, h, deadline, principal, groups).await?;
+    }
+    if invalid {
+        return Err(invalid_request());
+    }
+    if let Some(cancel) = cancellation {
         return Err(control(state, cancel, fingerprint, &subject.key, deadline).await);
     }
-    if !needs.principal {
-        return Ok((subject, named));
-    }
-    let (principal, groups, identity, read) = admit().await?;
-    subject.identity = Some(identity);
-    subject.read_storage = opened || read;
-    count_principal(state, h, deadline, principal, groups).await?;
     Ok((subject, named))
 }
 /// The caller that `token` authenticates in `namespace`: an API key on a reader
