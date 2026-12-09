@@ -194,8 +194,14 @@ async fn authorization_checks_share_one_head_read_per_interval() {
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
     // Concurrent checks that find no head share one read.
-    let first = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
-    let first = first.into_iter().next().unwrap().unwrap();
+    let reads = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
+    let reads: Vec<_> = reads.into_iter().map(Result::unwrap).collect();
+    let first = reads[0].clone();
+    // Each of them is handed the one head read, as stored.
+    for read in &reads {
+        assert!(Arc::ptr_eq(read, &first));
+        assert_eq!(**read, heads.head);
+    }
     assert_eq!(heads.reads(), 1);
     let changed = heads.publish(1).await;
     // Every check is handed the one head held, not a copy of it.
