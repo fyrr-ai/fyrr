@@ -412,9 +412,8 @@ async fn warming_keeps_a_failed_check() {
 }
 
 /// A request whose provider answers while its lexical lane still runs keeps
-/// its native slot and never parks: it needs no lexical answer of its own. One
-/// still waiting when the lane ends gives the slot up, and stays parked if the
-/// provider then fails and the slot is taken.
+/// its native slot. One still waiting when the lane ends gives the slot up,
+/// and waits for one when the provider has answered.
 #[tokio::test]
 async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
@@ -426,11 +425,8 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
         )
     };
     let early = slot();
-    assert!(!early.provider_answered(), "nothing answered yet");
     early.begin_provider_wait();
-    assert!(!early.provider_answered());
     early.resume().await.unwrap();
-    assert!(early.provider_answered());
     early.lexical_finished();
     assert!(early.held());
     drop(early);
@@ -440,14 +436,11 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     late.lexical_finished();
     assert!(!late.held());
     let taken = pool.clone().try_acquire_owned().unwrap();
-    assert!(!late.try_resume());
-    assert!(
-        !late.provider_answered(),
-        "parked: the lexical answer is sent"
-    );
+    let mut resumed = Box::pin(late.resume());
+    assert!(futures::FutureExt::now_or_never(&mut resumed).is_none());
     drop(taken);
-    assert!(late.try_resume());
-    assert!(late.provider_answered());
+    resumed.await.unwrap();
+    assert!(late.held());
 }
 
 /// The publication fixture served warm at a concurrency of 1, without live

@@ -11,6 +11,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 - A `fetch` cursor has a new form: one issued by another release answers `stale_cursor`;
   fetch again without it. A cursor expires after 15 minutes anyway (#1066).
+- **Breaking:** a search that gives its execution slot up while it waits for the
+  embedding provider, and cannot take a slot back before its deadline, answers
+  `408 deadline_exceeded` (MCP `deadline_exceeded`). It answered with its lexical
+  results, marked `degraded: ["dense"]`, before.
 - **Breaking:** `writer namespace copy` copies a namespace whose rights are synchronized
   (`permissions = "sync"` sources or a directory); it failed with `copy_inputs_unsupported`,
   which is gone. The copy carries the source's member, grant and directory snapshots,
@@ -1343,9 +1347,6 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   of floats for one value, as `contains` does.
 - The schemas say that the `dimensions` of a vector attribute are a multiple of 8 from 8,
   as the server does.
-- A search whose embedding provider failed while another request took its place reads
-  no attribute of `boosts` and `caps` any more: the result was thrown away, and a failed
-  read discarded the prepared degraded answer.
 - `queries` and `sub_queries` claim memory for the largest `dimensions` of the vector
   attributes they name, when those are above the built-in vector's.
 - A namespace that failed to open is not closed in place of an idle one when memory or

@@ -23,9 +23,6 @@ struct ExecutionState {
     held: Option<tokio::sync::OwnedSemaphorePermit>,
     provider_waiting: bool,
     lexical_finished: bool,
-    /// The provider has answered, or failed, and the request has taken its
-    /// slot back or kept it.
-    provider_answered: bool,
 }
 /// One request's native turn. The reader and its content pin remain owned by
 /// the executing future while only this permit is released for provider wait.
@@ -50,7 +47,6 @@ impl ExecutionSlot {
                 held: Some(held),
                 provider_waiting: false,
                 lexical_finished: false,
-                provider_answered: false,
             }),
         })
     }
@@ -86,30 +82,10 @@ impl ExecutionSlot {
     pub(crate) fn held(&self) -> bool {
         crate::sync::lock(&self.state).held.is_some()
     }
-    /// Whether the provider answered before the lexical lane finished: the
-    /// slot was never given up, and no longer will be.
-    pub(crate) fn provider_answered(&self) -> bool {
-        let state = crate::sync::lock(&self.state);
-        state.provider_answered && state.held.is_some()
-    }
-    pub(crate) fn try_resume(&self) -> bool {
-        let mut state = crate::sync::lock(&self.state);
-        state.provider_waiting = false;
-        state.provider_answered = true;
-        if state.held.is_some() {
-            return true;
-        }
-        if let Ok(permit) = self.pool.clone().try_acquire_owned() {
-            state.held = Some(permit);
-            return true;
-        }
-        false
-    }
     pub(crate) async fn resume(&self) -> Result<()> {
         let acquire = {
             let mut state = crate::sync::lock(&self.state);
             state.provider_waiting = false;
-            state.provider_answered = true;
             state.held.is_none()
         };
         if acquire {
