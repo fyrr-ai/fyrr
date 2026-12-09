@@ -124,7 +124,7 @@ impl Filter {
             }
             value => scalar(value),
         };
-        if bounded_text(&comparison.field, 128) && value_fits {
+        if bounded_text(&comparison.field, MAX_NAME_BYTES) && value_fits {
             Ok(Self::Compare(comparison))
         } else {
             Err("filter comparison is out of bounds")

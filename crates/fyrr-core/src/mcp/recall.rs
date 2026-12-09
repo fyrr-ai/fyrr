@@ -16,7 +16,7 @@ pub struct RecallInput {
     /// The rows to sample and search, as in `search`: they must also be rows the caller may read.
     pub filter: Option<Filter>,
     /// Deadline in milliseconds; default 10000.
-    #[schemars(range(min = 1, max = 300_000))]
+    #[schemars(range(min = 1, max = crate::limits::mcp::MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
 }
 

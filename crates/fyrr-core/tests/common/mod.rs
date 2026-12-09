@@ -88,3 +88,91 @@ macro_rules! for_each_contract {
 }
 #[allow(unused_imports)]
 pub(crate) use for_each_contract;
+
+/// One step of a path into a document a schema describes.
+#[derive(Debug, Clone)]
+pub enum Step {
+    Key(String),
+    Index(usize),
+}
+
+pub fn render(path: &[Step]) -> String {
+    let mut text = String::new();
+    for step in path {
+        match step {
+            Step::Key(key) if text.is_empty() => text.push_str(key),
+            Step::Key(key) => {
+                text.push('.');
+                text.push_str(key);
+            }
+            Step::Index(index) => text.push_str(&format!("[{index}]")),
+        }
+    }
+    text
+}
+
+/// Every (path, keyword, bound) constraint of `node` among `keywords`,
+/// following `$ref` (a recursive one once), `anyOf`/`oneOf`/`allOf`, object
+/// properties and array items.
+pub fn collect_constraints(
+    root: &Value,
+    node: &Value,
+    keywords: &[&'static str],
+) -> Vec<(Vec<Step>, &'static str, Value)> {
+    fn walk<'a>(
+        root: &'a Value,
+        node: &'a Value,
+        keywords: &[&'static str],
+        references: &mut Vec<&'a str>,
+        path: &mut Vec<Step>,
+        found: &mut Vec<(Vec<Step>, &'static str, Value)>,
+    ) {
+        if let Some(reference) = node.get("$ref").and_then(Value::as_str)
+            && !references.contains(&reference)
+        {
+            let target = root
+                .pointer(reference.trim_start_matches('#'))
+                .unwrap_or_else(|| panic!("unresolved {reference}"));
+            references.push(reference);
+            walk(root, target, keywords, references, path, found);
+            references.pop();
+        }
+        for &keyword in keywords {
+            if let Some(bound) = node.get(keyword) {
+                found.push((path.clone(), keyword, bound.clone()));
+            }
+        }
+        for combinator in ["anyOf", "oneOf", "allOf"] {
+            for branch in node
+                .get(combinator)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                walk(root, branch, keywords, references, path, found);
+            }
+        }
+        if let Some(properties) = node.get("properties").and_then(Value::as_object) {
+            for (key, property) in properties {
+                path.push(Step::Key(key.clone()));
+                walk(root, property, keywords, references, path, found);
+                path.pop();
+            }
+        }
+        if let Some(items) = node.get("items") {
+            path.push(Step::Index(0));
+            walk(root, items, keywords, references, path, found);
+            path.pop();
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        root,
+        node,
+        keywords,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        &mut found,
+    );
+    found
+}

@@ -17,12 +17,12 @@ pub struct AggregateInput {
     #[schemars(with = "Vec<Aggregation>", length(min = 1, max = MAX_AGGREGATIONS))]
     pub aggregations: Vec<Aggregation>,
     /// Scalar fields to group by; without any, the whole selection is one group.
-    #[schemars(length(min = 1, max = 4), inner(length(min = 1, max = 128)))]
+    #[schemars(length(min = 1, max = MAX_GROUP_BY_FIELDS), inner(length(min = 1, max = MAX_NAME_BYTES)))]
     pub group_by: Option<Vec<String>>,
     /// The documents to aggregate, as in `search`.
     pub filter: Option<Filter>,
     /// Deadline in milliseconds; default 10000.
-    #[schemars(range(min = 1, max = 300_000))]
+    #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
 }
 
@@ -38,7 +38,7 @@ fn aggregation_objects<'de, D: serde::Deserializer<'de>>(
 #[serde(deny_unknown_fields)]
 pub struct Aggregation {
     pub op: AggregateOp,
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub field: Option<String>,
 }
 
@@ -76,12 +76,14 @@ impl AggregateInput {
                 .group_by
                 .as_ref()
                 .is_none_or(|fields| !fields.is_empty())
-            && group_by.iter().all(|field| bounded_text(field, 128))
+            && group_by
+                .iter()
+                .all(|field| bounded_text(field, MAX_NAME_BYTES))
             && self.aggregations.iter().all(|aggregation| {
                 aggregation
                     .field
                     .as_ref()
-                    .is_some_and(|field| bounded_text(field, 128))
+                    .is_some_and(|field| bounded_text(field, MAX_NAME_BYTES))
                     || (aggregation.field.is_none() && aggregation.op == AggregateOp::Count)
             })
             && valid_deadline(self.deadline_ms)

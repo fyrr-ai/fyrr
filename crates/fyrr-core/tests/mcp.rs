@@ -202,32 +202,6 @@ fn tools_have_names_annotations_and_version() {
 }
 
 #[test]
-fn schemas_state_the_effective_limits() {
-    let search = tool("search")["inputSchema"].clone();
-    let properties = &search["properties"];
-    assert_eq!(properties["query"]["maxLength"], json!(4096));
-    assert_eq!(properties["query"]["x-maxUtf8Bytes"], json!(4096));
-    assert_eq!(properties["limit"]["minimum"], json!(1));
-    assert_eq!(properties["limit"]["maximum"], json!(1000));
-    assert_eq!(properties["offset"]["maximum"], json!(999));
-    assert_eq!(properties["exclude"]["maxItems"], json!(100));
-    assert_eq!(properties["deadline_ms"]["maximum"], json!(300_000));
-    for filter in ["sources", "source_types", "projects", "authors"] {
-        assert_eq!(properties[filter]["maxItems"], json!(64), "{filter}");
-    }
-    assert_eq!(properties["attributes"]["maxItems"], json!(16));
-    assert!(
-        search
-            .get("required")
-            .is_none_or(|required| required == &json!([]))
-    );
-
-    let fetch = tool("fetch")["inputSchema"].clone();
-    assert_eq!(fetch["properties"]["cursor"]["maxLength"], json!(16384));
-    assert_eq!(fetch["properties"]["uri"]["maxLength"], json!(4096));
-}
-
-#[test]
 fn inputs_reject_unknown_fields() {
     let parse = |value: Value| serde_json::from_value::<SearchInput>(value);
     assert!(parse(json!({ "query": "x" })).is_ok());
@@ -574,13 +548,262 @@ fn agent_tool_parameter_validation_and_limits() {
                 .is_err()
         );
     }
-    let properties = tool("search")["inputSchema"]["properties"].clone();
-    assert_eq!(properties["queries"]["minItems"], 2);
-    assert_eq!(properties["queries"]["maxItems"], 16);
-    assert_eq!(properties["queries"]["items"]["x-maxUtf8Bytes"], 4096);
-    assert_eq!(properties["excerpt_chars"]["maximum"], 1200);
-    assert_eq!(
-        tool("fetch")["inputSchema"]["properties"]["documents"]["maxItems"],
-        5
+}
+
+/// Whether the tool or JSON route `name` decodes and accepts `arguments`.
+fn accepted(name: &str, arguments: &Value) -> bool {
+    use fyrr_core::mcp::{AggregateInput, RecallInput};
+    fn check<T: DeserializeOwned>(
+        arguments: &Value,
+        validate: impl Fn(&T) -> Result<(), &'static str>,
+    ) -> bool {
+        serde_json::from_value::<T>(arguments.clone()).is_ok_and(|input| validate(&input).is_ok())
+    }
+    match name {
+        "search" => check(arguments, SearchInput::validate),
+        "fetch" => check(arguments, FetchInput::validate),
+        "list_filters" => check(arguments, ListFiltersInput::validate),
+        "aggregate" => check(arguments, AggregateInput::validate),
+        "recall" => check(arguments, RecallInput::validate),
+        "query" => QueryMembers::split(arguments.clone()).is_some_and(|(members, rest)| {
+            serde_json::from_value::<SearchInput>(rest).is_ok_and(|mut search| {
+                search.members = members;
+                search.validate().is_ok()
+            })
+        }),
+        other => panic!("{other}: no check of its arguments"),
+    }
+}
+
+/// Requests of the tool or JSON route `name` that together hold every bounded
+/// argument, in each mode that takes it.
+fn bound_examples(name: &str) -> Vec<Value> {
+    let search = [
+        json!({"query": "q", "vector_attribute": "v", "text_hits": 1, "excerpt_chars": 1,
+               "limit": 1, "sources": ["s"], "source_types": ["t"], "projects": ["p"],
+               "authors": ["a"], "attributes": [{"key": "k", "values": ["v"]}],
+               "exclude": [{"source_id": "s", "root_id": "r"}],
+               "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1}),
+        json!({"queries": ["a", "b"]}),
+        json!({"vectors": [[0.5]], "vector_attribute": "v"}),
+        json!({"order_by": [{"field": "f", "direction": "asc"}], "limit": 1, "offset": 0}),
+    ];
+    let window = json!({"record_id": "c", "revision": "v", "start": 0});
+    let with = |extra: Value| {
+        let mut window = window.clone();
+        window
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        window
+    };
+    let (ending, around) = (with(json!({"end": 0})), with(json!({"context": 0})));
+    match name {
+        "search" => search.to_vec(),
+        "query" => [
+            json!({"query": "q", "rerank": {"attribute": "a", "query": "r"},
+                   "query_fuzziness": 1, "query_attributes": [{"attribute": "a", "weight": 1}],
+                   "contains": [{"attribute": "a", "all": "x"}],
+                   "boosts": [{"function": "attribute", "attribute": "a", "weight": 1, "midpoint": 1}],
+                   "caps": [{"attribute": "a", "max": 1}]}),
+            json!({"query": "q", "contains": [{"attribute": "a", "any": "x"}],
+                   "boosts": [{"function": "recency", "attribute": "a", "weight": 1,
+                               "midpoint": "1s", "origin": "2026-09-01T00:00:00Z"}]}),
+            json!({"queries": ["a", "b"], "fusion": {"method": "rrf", "rank_constant": 1}}),
+            json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1}]}),
+            json!({"sub_queries": [{"vectors": [[0.5]], "vector_attribute": "v", "limit": 1}]}),
+        ]
+        .into_iter()
+        .chain(search)
+        .collect(),
+        "fetch" => vec![
+            json!({"documents": [{"source_id": "s", "root_id": "r", "window": ending}],
+                   "deadline_ms": 1}),
+            json!({"documents": [{"source_id": "s", "root_id": "r", "window": around}]}),
+            json!({"uri": "u"}),
+            json!({"source_id": "s", "root_id": "r", "window": ending}),
+            json!({"source_id": "s", "root_id": "r", "window": around}),
+            json!({"cursor": "c"}),
+        ],
+        "list_filters" => vec![json!({})],
+        "aggregate" => vec![json!({"aggregations": [{"op": "count", "field": "f"}], "group_by": ["g"]})],
+        "recall" => vec![json!({"count": 1})],
+        other => panic!("{other}: no examples"),
+    }
+}
+
+/// Item `i` of a list made from `item`: a name that tells items apart ends in
+/// `i`, as one list may not name a document or an attribute twice.
+fn nth(item: &Value, i: usize) -> Value {
+    let numbered = |text: &str| json!(format!("{text}{i}"));
+    match item {
+        Value::String(text) => numbered(text),
+        Value::Object(members) => members
+            .iter()
+            .map(|(key, value)| {
+                let value = match (key.as_str(), value) {
+                    ("attribute" | "source_id" | "root_id", Value::String(text)) => numbered(text),
+                    _ => value.clone(),
+                };
+                (key.clone(), value)
+            })
+            .collect(),
+        other => other.clone(),
+    }
+}
+
+/// `example` with `value` at `path`; `None` when it has no object or list there.
+fn replaced(example: &Value, path: &[common::Step], value: Value) -> Option<Value> {
+    use common::Step;
+    let mut example = example.clone();
+    let (last, parent) = path.split_last()?;
+    let parent = parent
+        .iter()
+        .try_fold(&mut example, |node, step| match step {
+            Step::Key(key) => node.get_mut(key.as_str()),
+            Step::Index(index) => node.get_mut(*index),
+        })?;
+    match last {
+        Step::Key(key) => {
+            parent.as_object_mut()?.insert(key.clone(), value);
+        }
+        Step::Index(index) => *parent.get_mut(*index)? = value,
+    }
+    Some(example)
+}
+
+/// The value at a bound of `example` at `path`, and the values one past it:
+/// the next integer and the next float. `None` when the example cannot hold it.
+/// Text is ASCII, one byte per character; only the probe past `x-maxUtf8Bytes`
+/// holds a two-byte character.
+fn probes(
+    example: &Value,
+    path: &[common::Step],
+    keyword: &str,
+    bound: &Value,
+) -> Option<(Value, Vec<Value>)> {
+    let count = || usize::try_from(bound.as_u64().expect("a count")).unwrap();
+    let text = |length: usize| json!("a".repeat(length));
+    let (inside, outside) = match keyword {
+        "minLength" => (text(count()), vec![text(count() - 1)]),
+        "maxLength" => (text(count()), vec![text(count() + 1)]),
+        // As many characters, one byte more.
+        "x-maxUtf8Bytes" => (
+            text(count()),
+            vec![json!(format!("é{}", "a".repeat(count() - 1)))],
+        ),
+        "minItems" | "maxItems" => {
+            let target = path.iter().try_fold(example, |node, step| match step {
+                common::Step::Key(key) => node.get(key.as_str()),
+                common::Step::Index(index) => node.get(*index),
+            })?;
+            let item = target.as_array()?.first()?;
+            let list = |length: usize| Value::Array((0..length).map(|i| nth(item, i)).collect());
+            let past = if keyword == "minItems" {
+                count() - 1
+            } else {
+                count() + 1
+            };
+            (list(count()), vec![list(past)])
+        }
+        "minimum" | "maximum" => {
+            let below = keyword == "minimum";
+            let float = bound.as_f64().expect("a numeric bound");
+            let mut outside = vec![json!(if below {
+                float.next_down()
+            } else {
+                float.next_up()
+            })];
+            if let Some(integer) = bound.as_i64() {
+                outside.push(json!(if below { integer - 1 } else { integer + 1 }));
+            }
+            (bound.clone(), outside)
+        }
+        other => unreachable!("{other}"),
+    };
+    let inside = replaced(example, path, inside)?;
+    let outside = outside
+        .into_iter()
+        .map(|value| replaced(example, path, value))
+        .collect::<Option<_>>()?;
+    Some((inside, outside))
+}
+
+/// Every bound that `tools/list` and the reader's JSON request bodies publish
+/// is the bound the check enforces: some request at the bound passes, and the
+/// same request one past it fails (#1081). The bounds come from the generated
+/// schemas, so a bound added to an argument is probed, or reported as
+/// unreached until an example in `bound_examples` holds it. Lengths are probed
+/// in ASCII only: a `maxLength` the schema counts in characters and the check
+/// in bytes passes here.
+#[test]
+fn every_published_bound_is_enforced() {
+    const KEYWORDS: [&str; 7] = [
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "x-maxUtf8Bytes",
+    ];
+    let openapi = common::read_json("schemas/openapi.json");
+    let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            let name = tool["name"].as_str().unwrap().to_owned();
+            (
+                name,
+                tool["inputSchema"].clone(),
+                tool["inputSchema"].clone(),
+            )
+        })
+        .collect();
+    for (name, body) in [
+        ("query", "QueryRequest"),
+        ("fetch", "FetchRequest"),
+        ("aggregate", "AggregateRequest"),
+        ("recall", "RecallRequest"),
+    ] {
+        let schema = openapi["components"]["schemas"][body].clone();
+        inputs.push((name.to_owned(), openapi.clone(), schema));
+    }
+    let mut unreached = Vec::new();
+    let mut probed = 0;
+    for (name, root, schema) in &inputs {
+        let examples = bound_examples(name);
+        for example in &examples {
+            assert!(
+                accepted(name, example),
+                "{name}: example {example} is refused"
+            );
+        }
+        for (path, keyword, bound) in common::collect_constraints(root, schema, &KEYWORDS) {
+            let at = format!("{name} {} {keyword} {bound}", common::render(&path));
+            let mut reached = false;
+            for example in &examples {
+                let Some((inside, outside)) = probes(example, &path, keyword, &bound) else {
+                    continue;
+                };
+                if !accepted(name, &inside) {
+                    continue;
+                }
+                reached = true;
+                for value in outside {
+                    assert!(!accepted(name, &value), "{at}: {value} passed");
+                }
+            }
+            probed += 1;
+            if !reached {
+                unreached.push(at);
+            }
+        }
+    }
+    assert!(probed >= 250, "only {probed} bounds found");
+    assert!(
+        unreached.is_empty(),
+        "no request at these bounds passes: {unreached:?}"
     );
 }

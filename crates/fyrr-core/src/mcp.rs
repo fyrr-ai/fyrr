@@ -92,9 +92,9 @@ impl JsonSchema for McpTime {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DocumentKey {
-    #[schemars(length(min = 1, max = 512))]
+    #[schemars(length(min = 1, max = MAX_ID_BYTES))]
     pub source_id: String,
-    #[schemars(length(min = 1, max = 512))]
+    #[schemars(length(min = 1, max = MAX_ID_BYTES))]
     pub root_id: String,
 }
 
@@ -103,7 +103,7 @@ pub struct DocumentKey {
 #[serde(deny_unknown_fields)]
 pub struct ListFiltersInput {
     /// Deadline in milliseconds; default 10000.
-    #[schemars(range(min = 1, max = 300_000))]
+    #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
 }
 
@@ -394,7 +394,8 @@ fn bounded_text(value: &str, max: usize) -> bool {
 }
 fn bounded_values(values: &Option<Vec<String>>) -> bool {
     values.as_ref().is_none_or(|v| {
-        (1..=MAX_FILTER_VALUES).contains(&v.len()) && v.iter().all(|s| bounded_text(s, 512))
+        (1..=MAX_FILTER_VALUES).contains(&v.len())
+            && v.iter().all(|s| bounded_text(s, MAX_FILTER_VALUE_BYTES))
     })
 }
 fn valid_deadline(value: Option<u32>) -> bool {
