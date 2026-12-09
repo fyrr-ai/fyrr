@@ -51,6 +51,10 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/http/*", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
+    # The documents a count, an aggregate and `list_filters` scan: one row each
+    # in a namespace written through the API (`write_api_aggregate` in
+    # `local: identity`), and the requests of their scan (`storage_budget`).
+    ("crates/fyrr-reader/src/tools/filters.rs", IDENTITY + ("local storage: reader requests",)),
     # The reader's `local storage` rows check the mirror (`mirror_identity`, the
     # mirror budgets of `storage_budget` and `api_keys`), the scheduler and
     # preparation (the prewarm and request budgets of `storage_budget`, the

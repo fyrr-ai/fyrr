@@ -57,6 +57,12 @@ loader.exec_module(rows)
             [*READ, "local: identity", *STORAGE_READER],
         ),
         (["crates/fyrr/tests/dense_path/storage_budget.rs"], STORAGE_READER + WRITER),
+        # The documents a count scans: the write API's one-row documents and
+        # the scan's requests.
+        (
+            ["crates/fyrr-reader/src/tools/filters.rs"],
+            [*READ, "local: identity", "local storage: reader requests"],
+        ),
         (["crates/fyrr-reader/src/mirror/range.rs"], READ + STORAGE_READER),
         # A fetch and its cursor: the reader's `local storage` rows and the
         # identity row, which fetch with a cursor across keys and roles.
@@ -176,6 +182,7 @@ loader.exec_module(rows)
         "reader-mirror",
         "reader-serve",
         "storage-tests",
+        "reader-document-scan",
         "reader-mirror-module",
         "reader-fetch",
         "reader-fetch-types",
