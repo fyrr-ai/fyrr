@@ -169,6 +169,11 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         ),
         "invalid_argument",
     );
+    // With its optional window spelled out, as serde's positional form needs.
+    error(
+        client.call("fetch", json!({"documents":[["allowed","public",null]]})),
+        "invalid_argument",
+    );
     error(
         client.call("fetch", json!({"source_id":"allowed"})),
         "invalid_argument",

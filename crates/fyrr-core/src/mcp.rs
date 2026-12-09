@@ -290,7 +290,20 @@ fn tool_schema<T: JsonSchema>(serialize: bool) -> Value {
 pub fn decode<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
     arguments: Value,
 ) -> Option<T> {
-    arrays_fit::<T>(&arguments).then(|| serde_json::from_value(arguments).ok())?
+    arrays_fit::<T>(&arguments)
+        .then(|| serde_json::from_value(arguments).ok())
+        .flatten()
+}
+
+/// A JSON body as `T`, as [`decode`] reads arguments. It is parsed from the
+/// bytes, so a repeated member is refused, as the typed parse refuses it.
+pub fn decode_bytes<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
+    bytes: &[u8],
+) -> Option<T> {
+    serde_json::from_slice::<Value>(bytes)
+        .is_ok_and(|value| arrays_fit::<T>(&value))
+        .then(|| serde_json::from_slice(bytes).ok())
+        .flatten()
 }
 
 /// Whether `arguments` hold an array only where the schema of `T` lets one
@@ -298,14 +311,23 @@ pub fn decode<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
 /// schema of a request allows; the arguments of every tool and the body of
 /// every JSON route are checked here before they are decoded.
 pub fn arrays_fit<T: JsonSchema + 'static>(arguments: &Value) -> bool {
+    use std::sync::{PoisonError, RwLock};
     type Schemas = std::collections::HashMap<std::any::TypeId, &'static Value>;
-    static SCHEMAS: std::sync::LazyLock<std::sync::Mutex<Schemas>> =
+    static SCHEMAS: std::sync::LazyLock<RwLock<Schemas>> =
         std::sync::LazyLock::new(Default::default);
-    let schema = *(SCHEMAS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))
-    .entry(std::any::TypeId::of::<T>())
-    .or_insert_with(|| Box::leak(Box::new(tool_schema::<T>(false))));
+    let id = std::any::TypeId::of::<T>();
+    let cached = SCHEMAS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&id)
+        .copied();
+    let schema = cached.unwrap_or_else(|| {
+        *SCHEMAS
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_insert_with(|| Box::leak(Box::new(tool_schema::<T>(false))))
+    });
     fits(arguments, schema, schema)
 }
 
@@ -316,11 +338,20 @@ fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
     let Some(schema) = schema.as_object() else {
         return schema != &Value::Bool(false);
     };
-    let reference = schema.get("$ref").and_then(Value::as_str);
-    let target = reference.and_then(|path| root.pointer(path.strip_prefix('#')?));
+    if !(value.is_array() || value.is_object()) {
+        return true;
+    }
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        // A reference that resolves to nothing admits nothing.
+        let target = reference
+            .strip_prefix('#')
+            .and_then(|path| root.pointer(path));
+        if !target.is_some_and(|target| fits(value, target, root)) {
+            return false;
+        }
+    }
     let branches = |key: &str| schema.get(key).and_then(Value::as_array);
-    if target.is_some_and(|target| !fits(value, target, root))
-        || branches("allOf").is_some_and(|all| !all.iter().all(|s| fits(value, s, root)))
+    if branches("allOf").is_some_and(|all| !all.iter().all(|s| fits(value, s, root)))
         || ["anyOf", "oneOf"]
             .into_iter()
             .any(|key| branches(key).is_some_and(|any| !any.iter().any(|s| fits(value, s, root))))
@@ -336,20 +367,24 @@ fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
     };
     match value {
         Value::Array(items) => {
+            let prefix = schema.get("prefixItems").and_then(Value::as_array);
+            let rest = schema.get("items");
             admits("array")
                 && items.iter().enumerate().all(|(at, item)| {
-                    let prefix = schema.get("prefixItems").and_then(|items| items.get(at));
                     prefix
-                        .or(schema.get("items"))
+                        .and_then(|prefix| prefix.get(at))
+                        .or(rest)
                         .is_none_or(|s| fits(item, s, root))
                 })
         }
         Value::Object(members) => {
+            let properties = schema.get("properties");
+            let rest = schema.get("additionalProperties");
             admits("object")
                 && members.iter().all(|(name, member)| {
-                    let property = schema.get("properties").and_then(|p| p.get(name));
-                    property
-                        .or(schema.get("additionalProperties"))
+                    properties
+                        .and_then(|properties| properties.get(name))
+                        .or(rest)
                         .is_none_or(|s| fits(member, s, root))
                 })
         }

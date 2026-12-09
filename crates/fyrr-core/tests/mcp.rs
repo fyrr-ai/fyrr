@@ -885,9 +885,9 @@ fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
     found
 }
 
-/// Every tool refuses an array where its schema says object, at the top and in
-/// any member, as the JSON routes do (#1080). A tool without a check of its
-/// arguments fails here.
+/// The check of every tool's arguments and of every JSON request body refuses
+/// an array where the schema says object, at the top and in any member (#1080).
+/// That each route calls it is the reader's and the writer's tests' to show.
 #[test]
 fn arguments_refuse_an_array_where_the_schema_says_object() {
     use fyrr_core::mcp::{AggregateInput, RecallInput, arrays_fit};
@@ -898,6 +898,8 @@ fn arguments_refuse_an_array_where_the_schema_says_object() {
         "aggregate" => arrays_fit::<AggregateInput>(value),
         "recall" => arrays_fit::<RecallInput>(value),
         "query" => arrays_fit::<fyrr_core::http_api::QueryRequest>(value),
+        "patch" => arrays_fit::<fyrr_core::http_api::PatchNamespaceRequest>(value),
+        "delete" => arrays_fit::<fyrr_core::http_api::DeleteNamespaceRequest>(value),
         other => panic!("{other}: no check of its arguments"),
     };
     let openapi = common::read_json("schemas/openapi.json");
@@ -914,7 +916,12 @@ fn arguments_refuse_an_array_where_the_schema_says_object() {
             )
         })
         .collect();
-    for (name, body) in [("recall", "RecallRequest"), ("query", "QueryRequest")] {
+    for (name, body) in [
+        ("recall", "RecallRequest"),
+        ("query", "QueryRequest"),
+        ("patch", "PatchNamespaceRequest"),
+        ("delete", "DeleteNamespaceRequest"),
+    ] {
         let schema = openapi["components"]["schemas"][body].clone();
         inputs.push((name.to_owned(), schema, openapi.clone()));
     }
@@ -940,4 +947,6 @@ fn arguments_refuse_an_array_where_the_schema_says_object() {
     ] {
         assert!(fits(name, &value), "{name}: {value}");
     }
+    // A unit variant is a string: its map form is an object, which main served.
+    assert!(!fits("search", &json!({"output": {"content": null}})));
 }
