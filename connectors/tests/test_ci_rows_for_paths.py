@@ -23,6 +23,7 @@ EVERY = [
     "local: tools",
     "local: identity",
     *STORAGE_READER,
+    "local: error-codes",
     *WRITER,
     "local: maintenance",
     "local: incremental",
@@ -176,6 +177,8 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path.rs"], EVERY),
         # A helper that more than one module uses lives in the harness.
         (["crates/fyrr/tests/dense_path/harness/hosts.rs"], EVERY),
+        # The tool argument decoder is what `local: error-codes` exercises.
+        (["crates/fyrr-core/src/mcp.rs"], ["local: error-codes"]),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
         (["connectors/src/fyrr_connectors/jira/connector.py"], []),
         (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
@@ -232,6 +235,7 @@ loader.exec_module(rows)
         "unmapped-tests",
         "harness",
         "harness-module",
+        "core-mcp",
         "docs",
         "connector",
         "other",
