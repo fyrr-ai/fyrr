@@ -46,7 +46,12 @@ pub(super) fn prepare_warm(
             }
             let latest = prepared
                 .head_cache
-                .read_fresh(prepared.control_store.as_ref(), &prepared.control_root)
+                .read_serving(
+                    &config,
+                    prepared.control_store.as_ref(),
+                    &prepared.control_root,
+                    &prepared.identity_cache,
+                )
                 .await?;
             if latest
                 .content
@@ -119,8 +124,12 @@ pub(super) fn prepare_version(
             let root = context.control_root.clone();
             let store = context.mirror.wrap("control", store);
             // A version check, a refresh and SIGHUP read the head here; the
-            // authorization checks of requests see what they saw.
-            let head = context.head_cache.read_fresh(store.as_ref(), &root).await?;
+            // authorization checks of requests see what they saw, once the
+            // identity it names is read.
+            let head = context
+                .head_cache
+                .read_serving(config, store.as_ref(), &root, &context.identity_cache)
+                .await?;
             let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
             if let Some((sequence, _, committed, pin, (publication_id, incarnation))) = &current {
                 let replaced =
@@ -129,7 +138,8 @@ pub(super) fn prepare_version(
                     // The identity can change alone. The reader holds the one the
                     // head names in the one place a request holds it, read once
                     // when it changes, so readiness follows it and the next
-                    // request uses it.
+                    // request uses it. The head's read put it there; this reads
+                    // it again only when that failed, to report the failure.
                     let mut cached = context.identity_cache.lock().await;
                     if cached
                         .as_ref()

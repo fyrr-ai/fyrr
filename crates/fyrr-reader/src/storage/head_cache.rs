@@ -8,8 +8,9 @@ use super::stores::namespace_location;
 use super::test_store;
 use fyrr_core::Contract;
 use fyrr_core::config::Config;
+use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::limits::digest;
-use fyrr_core::publication::GenerationPointer;
+use fyrr_core::publication::{GenerationPointer, ServingHead};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ pub(crate) type ArtifactCache<T> = Arc<tokio::sync::Mutex<Option<(GenerationPoin
 /// ages and reads: a removed key is refused within two intervals, a held copy
 /// older than that is read again, and only a failed read refuses callers.
 #[derive(Debug, Clone)]
-pub(crate) struct HeadCache<T = fyrr_core::publication::ServingHead> {
+pub(crate) struct HeadCache<T = ServingHead> {
     pub(super) max_age: std::time::Duration,
     /// The object read under the root given to each call.
     file: &'static str,
@@ -105,6 +106,34 @@ impl HeadCache {
         let state = crate::sync::lock(&self.state);
         let live = state.held.as_ref().and_then(|h| h.head.content.as_ref());
         live.is_some_and(|live| live.sequence > sequence)
+    }
+    /// [`Self::read_fresh`], which holds the head for the checks of requests
+    /// only once `identities` holds the identity it names. A directory's
+    /// identity takes a second or more to read and parse: it is read before
+    /// the head is held and with no lock on `identities` held, so requests go
+    /// on meanwhile with the head and identity they hold instead of waiting
+    /// for it. A failed read holds the head all the same; whatever needs that
+    /// identity next reads it again and reports the failure.
+    pub(crate) async fn read_serving(
+        &self,
+        config: &Config,
+        store: &dyn ObjectStore,
+        root: &Path,
+        identities: &ArtifactCache<IndexedIdentity>,
+    ) -> Result<Arc<ServingHead>, StorageError> {
+        self.read_fresh_after(store, root, async |head: &ServingHead| {
+            let held = identities.lock().await;
+            if held.as_ref().is_some_and(|(at, _)| *at == head.identity) {
+                return;
+            }
+            drop(held);
+            if let Ok(identity) =
+                artifact(config, store, root, &head.incarnation, &head.identity).await
+            {
+                *identities.lock().await = Some((head.identity.clone(), identity));
+            }
+        })
+        .await
     }
     /// A zero age reads the head for every check; only test suites ask for it.
     #[cfg(test)]
@@ -174,7 +203,7 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
                     // Its own task: no waiting check has to poll it, and a
                     // cancelled check does not cancel the read of the others.
                     let task = tokio::spawn(async move {
-                        let outcome = cache.fresh(store.as_ref(), &root).await;
+                        let outcome = cache.fresh(store.as_ref(), &root, async |_| ()).await;
                         let mut state = crate::sync::lock(&cache.state);
                         if state.reading.as_ref().is_some_and(|(at, _)| *at == started) {
                             state.reading = None;
@@ -248,16 +277,36 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         store: &dyn ObjectStore,
         root: &Path,
     ) -> Result<Arc<T>, StorageError> {
-        self.fresh(store, root).await.1
+        self.fresh(store, root, async |_| ()).await.1
     }
-    /// `read_fresh` with the instant its read started.
-    async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
+    /// `read_fresh`, which holds the head it read only once `ready` has run
+    /// on it: until then checks keep the head held before, within its age.
+    /// The held head is still the one whose read started last, and its age
+    /// counts from that start.
+    pub(crate) async fn read_fresh_after(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        ready: impl AsyncFnOnce(&T),
+    ) -> Result<Arc<T>, StorageError> {
+        self.fresh(store, root, ready).await.1
+    }
+    /// `read_fresh_after` with the instant its read started.
+    async fn fresh(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        ready: impl AsyncFnOnce(&T),
+    ) -> HeadRead<T> {
         let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
         let outcome = read_contract(store, &root.clone().join(self.file))
             .await
             .map(Arc::new);
         if self.max_age.is_zero() {
             return (started, outcome);
+        }
+        if let Ok(head) = &outcome {
+            ready(head).await;
         }
         let mut state = crate::sync::lock(&self.state);
         if state.latest.is_none_or(|latest| latest <= started) {

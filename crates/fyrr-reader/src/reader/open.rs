@@ -173,7 +173,10 @@ impl PreparedReader {
             if code != StorageUnavailable {
                 return code;
             }
-            match head_cache.read_fresh(store.as_ref(), &root).await {
+            match head_cache
+                .read_serving(&config, store.as_ref(), &root, &identity_cache)
+                .await
+            {
                 Ok(latest)
                     if !Self::same_lineage(
                         &latest,
@@ -264,7 +267,12 @@ impl PreparedReader {
         // the head read here.
         let latest = reader
             .head_cache
-            .read_fresh(reader.control_store.as_ref(), &reader.control_root)
+            .read_serving(
+                &reader.config,
+                reader.control_store.as_ref(),
+                &reader.control_root,
+                &reader.identity_cache,
+            )
             .await?;
         if !Self::same_lineage(
             &latest,
