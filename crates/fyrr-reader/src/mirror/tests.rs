@@ -482,7 +482,7 @@ async fn runs_while_walk_is_held<T: Send + 'static>(
         timed_out
     });
     let walk = tokio::spawn(walk);
-    walk_entered(&mirror).await;
+    walk_entered(mirror).await;
     // This task runs while the walk is held.
     let _ = stop.send(());
     assert!(
