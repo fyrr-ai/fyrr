@@ -433,6 +433,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut refused = None;
     let entries = envelopes(&worker).await;
     let (_, pending) = entries
         .iter()
@@ -512,6 +513,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         if case.ends_with("-file") {
             let reason = rejected_for(store.as_ref(), &ns, &envelope.envelope_id).await;
             assert_eq!(reason, "changed_rows_invalid", "{case}");
+            refused = Some((path, envelope));
         }
         assert_eq!(rows(&worker).await.num_rows(), 2);
         input(
@@ -523,7 +525,25 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     }
     // Purge reads the refused envelopes too. A name commit refuses never stops it
     // and is left in place: `a~tilde-file.lance` is the key a version that reads
-    // the name would read.
+    // the name would read. A name it takes that no file can be at, too long or a
+    // directory, is a delete of nothing.
+    let (path, mut envelope) = refused.unwrap();
+    let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+        unreachable!()
+    };
+    let named = payload.fragments[0].files[0].clone();
+    for name in [
+        format!("data/{}", "l".repeat(256)),
+        "data/nested".to_owned(),
+    ] {
+        let mut file = named.clone();
+        file.path = name;
+        payload.fragments[0].files.push(file);
+    }
+    store
+        .put(&path, fyrr_core::write_contract(&envelope).into())
+        .await
+        .unwrap();
     command(&commit, &["writer", "source", "retire", "incremental"]);
     publish(&commit);
     command(

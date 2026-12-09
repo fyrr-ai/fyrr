@@ -799,6 +799,11 @@ impl LocalStore {
                 Err(error) => return Err(error.into()),
             };
             let opened = rustix::fs::fstat(&file)?;
+            if rustix::fs::FileType::from_raw_mode(opened.st_mode)
+                == rustix::fs::FileType::Directory
+            {
+                return Err(ErrorKind::IsADirectory.into());
+            }
             if !is_regular(&opened) {
                 return Err(std::io::Error::other("not a regular file"));
             }
@@ -1160,11 +1165,19 @@ impl LocalStore {
         .await
     }
 
-    /// Deleting a missing object succeeds, as on S3.
+    /// Deleting a key no object is at succeeds, as on S3: a missing one, and
+    /// one no file can be at ([`no_object`]).
     fn delete_blocking(&self, location: &Path) -> Result<()> {
         let place = match self.place(location, false) {
             Ok(place) => place,
             Err(Error::NotFound { .. }) => return Ok(()),
+            Err(Error::Generic { source, .. })
+                if source
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(no_object) =>
+            {
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
         let io = |error| failure(&place.path, error);
@@ -1176,13 +1189,13 @@ impl LocalStore {
         }
         let gone = |result: std::io::Result<()>| match result {
             Ok(()) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) if no_object(&error) => Ok(false),
             Err(error) => Err(error),
         };
         let removed = if self.is_native_file(location) {
             // Lance's files are immutable and never replaced through this
             // store, so there is no comparison to protect.
-            match parent.entry(&place.name).map_err(io)? {
+            match absent(parent.entry(&place.name)).map_err(io)? {
                 Some(entry) if is_symlink(&entry) => {
                     return Err(io(std::io::Error::other("symlink in storage path")));
                 }
@@ -1190,7 +1203,7 @@ impl LocalStore {
                 None => false,
             }
         } else {
-            match self.key(&place).map_err(io)? {
+            match absent(self.key(&place)).map_err(io)? {
                 Some(key) => {
                     let removed = gone(parent.unlink(&place.name)).map_err(io)?;
                     drop(key);
@@ -1519,6 +1532,27 @@ fn point(point: Point<'_>, path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(not(any(test, feature = "test-store")))]
     let _ = (point, path);
     Ok(())
+}
+
+/// Whether `error` says no object can be at a key: nothing is there, its name is
+/// longer than the filesystem holds, it is a directory, or a component above it
+/// is a file.
+fn no_object(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::InvalidFilename
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+    )
+}
+
+/// `found`, with a key no object can be at answered as missing.
+fn absent<T>(found: std::io::Result<Option<T>>) -> std::io::Result<Option<T>> {
+    match found {
+        Err(error) if no_object(&error) => Ok(None),
+        found => found,
+    }
 }
 
 fn failure(target: &std::path::Path, error: std::io::Error) -> Error {

@@ -1891,6 +1891,38 @@ async fn local_store_delete_removes_emptied_directories_up_to_the_namespace() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Deleting a key no file can be at succeeds and changes nothing, as on S3: a
+/// name longer than the filesystem holds, a directory, and a key beneath a file,
+/// for Lance's files and for control objects alike.
+#[tokio::test]
+async fn local_store_delete_of_a_key_no_file_can_be_at_succeeds() {
+    let root = scratch("no-object");
+    let store = LocalStore::open(&root).unwrap();
+    let long = "l".repeat(256);
+    for base in ["namespaces/ns/dataset.lance/data", "namespaces/ns/leases"] {
+        store
+            .put(
+                &at(&store, &format!("{base}/dir/kept")),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        for key in [
+            format!("{base}/{long}"),
+            format!("{base}/{long}/x"),
+            format!("{base}/dir"),
+            format!("{base}/dir/kept/x"),
+        ] {
+            store.delete(&at(&store, &key)).await.unwrap();
+        }
+        assert_eq!(
+            std::fs::read(root.join(base).join("dir/kept")).unwrap(),
+            b"{}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A put whose directory a delete removed after the put opened it, as the
 /// delete of that directory's last object does, opens its directories again
 /// and publishes the object.
