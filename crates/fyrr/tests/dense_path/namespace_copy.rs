@@ -1496,7 +1496,8 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
 /// identity provider provisioned everything again. The operator confirms the
 /// directory once it has: a user removed after the backup stays absent. With
 /// no change at all, confirming publishes an empty directory, so that the
-/// readers configured with it serve the operator's keys.
+/// readers configured with it serve the operator's keys. Only a directory
+/// that SCIM wrote since the copy is confirmed.
 #[tokio::test]
 #[ignore = "writer HTTP and local storage; scripts/ci"]
 async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on_local_storage() {
@@ -1507,11 +1508,12 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
     let (config, root) = setup_sized(Backend::Local, 8);
     let carol = Key::new("rc-carol-s4x", "FYRR_TEST_SCIM_CAROL", 44, "grp:allow");
     let address = free_address().to_string();
+    let scim = "\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={env='SCIM_TOKEN'}\nsync_interval='5m'\n";
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
         format!(
-            "{text}{}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n",
+            "{text}{}{scim}[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n",
             carol.table()
         ),
     )
@@ -1556,7 +1558,8 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
 
     let to = elsewhere(&config, "scim-confirmed", None);
     let empty = elsewhere(&config, "scim-empty", None);
-    for destination in [&to, &empty] {
+    let stale = elsewhere(&config, "scim-stale", None);
+    for destination in [&to, &empty, &stale] {
         let done = succeeds(
             &config,
             &[
@@ -1618,7 +1621,52 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
     let mut reader = Reader::start_appended(&empty, &root, key_http).await;
     assert_eq!(fetched_by(&reader, &carol, "allowed", "0.txt").await, 1);
     reader.stop().await;
-    for path in [&to, &empty] {
+
+    // A directory pulled from a file made before the copy, under another
+    // provider, keeps the entry pending; confirming it as SCIM is refused,
+    // and no user of that file is a principal.
+    let loaded = fyrr_core::config::load(&stale).unwrap();
+    let gone = super::directory::user(&loaded.config, "gone@example.test");
+    let mut file = super::directory::snapshot(&loaded.config, "scim");
+    file.hashing = super::directory::artifact(&stale).await.1.hashing;
+    file.built_at = fyrr_core::clock::now() - chrono::TimeDelta::hours(1);
+    file.users.push(gone.clone());
+    let pulling = stale.with_file_name("scim-stale-pull.toml");
+    let snapshot_file = stale.with_file_name("scim-stale-directory.json");
+    std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
+    std::fs::write(
+        &pulling,
+        std::fs::read_to_string(&stale).unwrap().replace_exactly(
+            scim,
+            &format!(
+                "\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
+                snapshot_file.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    succeeds(&pulling, &["writer", "sync", "--directory"]);
+    assert!(
+        served(&stale).1["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| input["kind"] == "directory")
+    );
+    assert_eq!(served(&stale).0["recovering"], true);
+    refused(&writer(&stale, &CONFIRM), "recovery_not_pending");
+    let (head, identity) = served(&stale);
+    assert_eq!(head["recovering"], true, "{head}");
+    assert!(
+        identity["principals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|principal| principal["key"] != gone.key.as_str()),
+        "{identity}"
+    );
+    for path in [&to, &empty, &stale] {
         std::fs::remove_dir_all(storage_of(path)).unwrap();
     }
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
