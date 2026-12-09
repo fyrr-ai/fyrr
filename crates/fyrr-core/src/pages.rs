@@ -191,15 +191,25 @@ impl Table {
     /// file of that length never grow past what was counted. A level given 0
     /// grows as it fills.
     pub fn keeping_sized(entries: &[u64]) -> Self {
-        let kept = (entries.iter())
-            .map(|entries| {
-                let bytes = entries.saturating_mul(ENTRY_BYTES as u64);
-                Vec::with_capacity(usize::try_from(bytes).unwrap_or(0))
-            })
-            .collect();
-        Self {
-            kept: Some(kept),
-            ..Self::default()
+        let mut table = Self::keeping();
+        table.reserve_kept(entries);
+        table
+    }
+
+    /// Grows each kept level `i` to hold `entries[i]` entries in all, exactly,
+    /// so that what it holds stays what [`levels`] counts as it grows.
+    pub fn reserve_kept(&mut self, entries: &[u64]) {
+        let Some(kept) = &mut self.kept else {
+            return;
+        };
+        for (level, entries) in entries.iter().enumerate() {
+            if kept.len() == level {
+                kept.push(Vec::new());
+            }
+            let bytes = entries.saturating_mul(ENTRY_BYTES as u64);
+            let bytes = usize::try_from(bytes).unwrap_or(0);
+            let have = &mut kept[level];
+            have.reserve_exact(bytes.saturating_sub(have.len()));
         }
     }
 

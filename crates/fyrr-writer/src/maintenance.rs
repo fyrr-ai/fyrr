@@ -177,10 +177,11 @@ impl From<ContentManifest> for Kept {
 struct Chain {
     under: Option<(String, u64)>,
     read: BTreeMap<String, Arc<Kept>>,
-    /// Of each file that a publication of `read` lists, by its path and
-    /// digest, the newest such publication (sequence, ID): what the orphan
-    /// step asks ([`cleanup::orphan_sidecars`]) without reading a manifest
-    /// again. One entry per file the kept history names, not per publication.
+    /// Of each file above `SIDECAR_MIN_BYTES` that a publication of `read`
+    /// lists, by its path and digest, the newest such publication (sequence,
+    /// ID): what the orphan step asks ([`cleanup::orphan_sidecars`]) without
+    /// reading a manifest again. Only such files have sidecars. One entry per
+    /// file the kept history names, not per publication.
     sidecars: std::collections::HashMap<(String, String), (u64, String)>,
 }
 
@@ -202,7 +203,9 @@ impl Chain {
         let held = manifest_id(path) == Some(manifest.publication_id.as_str());
         if held {
             let (sequence, id) = (manifest.sequence, &manifest.publication_id);
-            for file in &manifest.files {
+            let large = (manifest.files.iter())
+                .filter(|file| file.size_bytes > fyrr_core::pages::SIDECAR_MIN_BYTES);
+            for file in large {
                 let of = (file.path.clone(), file.digest.clone());
                 let newest = self.sidecars.entry(of).or_insert((sequence, id.clone()));
                 if newest.0 < sequence {

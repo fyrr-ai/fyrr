@@ -14,6 +14,9 @@ pub(crate) enum Stage {
 pub(crate) static RETRY: Mutex<Option<Duration>> = Mutex::new(None);
 /// `PART_BYTES` while a test sets it.
 pub(crate) static PART: Mutex<Option<usize>> = Mutex::new(None);
+/// `KEPT_FOR` and how often a waiting job gives its room back, while a test
+/// sets them.
+pub(crate) static KEPT: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
 
 struct Gate {
     path: String,
@@ -1063,6 +1066,82 @@ async fn a_sink_never_grows_its_buffer() {
     }
     sink.finish().await.unwrap();
     *PART.lock().unwrap() = None;
+}
+
+/// A read-back waiting for W takes the room the recorder holds for an object
+/// no publication took within `KEPT_FOR`: [`room`] gives it back while the job
+/// waits. W leaves the job one permit short but for the recorder's tree.
+#[tokio::test]
+async fn a_read_back_waiting_for_w_takes_the_room_of_a_tree_no_publication_took() {
+    use arrow_array::{BinaryArray, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-kept-room").await;
+    let manifest = served(&config, &[("data/w.lance", bytes(47, BIG), None)]).await;
+    let file = &manifest.files[0];
+    let target = target(&config).await;
+    // An object above 1 MiB written through the recorder, which no
+    // publication takes.
+    written::enable();
+    let (left, left_root) = crate::lease::tests::local_config("sidecar-kept-room-left");
+    // Bytes no encoding shrinks below 1 MiB (xorshift).
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let noise: Vec<u8> = (0..3 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "blob",
+        DataType::Binary,
+        false,
+    )]));
+    let blobs = Arc::new(BinaryArray::from_iter_values(noise.chunks(1 << 20)));
+    let batch = RecordBatch::try_new(schema.clone(), vec![blobs]).unwrap();
+    let params = lance::dataset::WriteParams {
+        store_params: Some(fyrr_reader::storage::native_store_params(None)),
+        ..Default::default()
+    };
+    let uri = fyrr_reader::storage::dataset_uri(&left);
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    lance::Dataset::write(reader, &uri, Some(params))
+        .await
+        .unwrap();
+    let mut tree = 0;
+    let mut pending = vec![left_root.clone()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let len = entry.metadata().unwrap().len();
+            match entry.path().is_dir() {
+                true => pending.push(entry.path()),
+                false if len > SIDECAR_MIN_BYTES => tree += sidecar_len(len),
+                false => {}
+            }
+        }
+    }
+    assert!(tree > 0, "no object above 1 MiB");
+    let w = leaving(need(file.size_bytes, false) - 1 + tree).await;
+    *KEPT.lock().unwrap() = Some((Duration::ZERO, Duration::from_millis(20)));
+    enqueue(
+        &target,
+        &file.path,
+        file.size_bytes,
+        &file.digest,
+        How::Fresh,
+    );
+    let tally = tokio::time::timeout(Duration::from_secs(30), finished(&target)).await;
+    *KEPT.lock().unwrap() = None;
+    drop(w);
+    assert_eq!(
+        tally.expect("the recorder's room never came back").written,
+        1
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(left_root).unwrap();
 }
 
 /// A publication's sidecar jobs start only once its head is written: a

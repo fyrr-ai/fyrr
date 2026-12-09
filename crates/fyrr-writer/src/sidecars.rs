@@ -132,14 +132,25 @@ const KEPT_FOR: Duration = SIDECAR_RETRY;
 /// that failed before its publication holds no room for good. None once the
 /// process closes W.
 async fn room(need: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let (kept_for, every) = kept_for();
     let acquire = written::budget().acquire_many_owned(need);
     tokio::pin!(acquire);
     loop {
         tokio::select! {
             permit = &mut acquire => return permit.ok(),
-            () = tokio::time::sleep(Duration::from_secs(60)) => written::release(KEPT_FOR),
+            () = tokio::time::sleep(every) => written::release(kept_for),
         }
     }
+}
+
+/// `KEPT_FOR`, and how often a job waiting for W gives back what the recorder
+/// kept that long; what a test sets instead.
+fn kept_for() -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(kept) = *tests::KEPT.lock().unwrap() {
+        return kept;
+    }
+    (KEPT_FOR, Duration::from_secs(60))
 }
 
 /// A sidecar written as it is produced: one PUT when it fits one part or

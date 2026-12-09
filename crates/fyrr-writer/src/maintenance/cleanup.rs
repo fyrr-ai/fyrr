@@ -893,8 +893,9 @@ mod tests {
 
     /// The orphan step reads no manifest that the run's chain read: a missing
     /// manifest shows any read. It reads one the chain has not, once, and a
-    /// sidecar whose newest publication is no longer kept is an orphan. Only
-    /// the newer publication lists the file.
+    /// sidecar whose newest publication is no longer kept is an orphan. Of
+    /// the kept ones only the newer lists the file; one older than every kept
+    /// publication lists it too, and does not make it an orphan.
     #[tokio::test]
     async fn the_orphan_step_reads_no_manifest_the_chain_read() {
         let store = object_store::memory::InMemory::new();
@@ -921,6 +922,9 @@ mod tests {
                 .map(|manifest| Arc::new(Kept::from((*manifest).clone())))
                 .collect()
         };
+        let mut ancient = manifest.clone();
+        ancient.publication_id = format!("pub-{}", "2".repeat(32));
+        ancient.sequence -= 2;
         let (newer, none) = (kept(&[&manifest, &older]), kept(&[&older]));
         let left = async |chain: &mut Chain, kept: &[Arc<Kept>]| {
             let orphans = HashMap::from([(sidecar.clone(), Path::from("x"))]);
@@ -935,6 +939,9 @@ mod tests {
         chain.insert(&path, manifest.clone());
         let older_path = format!("publications/{}.json", older.publication_id);
         chain.insert(&older_path, older.clone());
+        // Read after the newest, the oldest is not the file's newest.
+        let ancient_path = format!("publications/{}.json", ancient.publication_id);
+        chain.insert(&ancient_path, ancient.clone());
         assert_eq!(left(&mut chain, &newer).await, Some(Vec::new()));
         // One the chain did not read is read once, then held.
         let mut chain = Chain::default();

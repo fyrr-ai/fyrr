@@ -12,7 +12,7 @@
 //! sidecar, while the sidecar budget ([`budget`]) has room for it, so that the
 //! writer writes the sidecar without reading the object back.
 use futures::stream::BoxStream;
-use fyrr_core::pages::{SIDECAR_MIN_BYTES, Table, sidecar_len};
+use fyrr_core::pages::{SIDECAR_MIN_BYTES, Table, levels, sidecar_len};
 use object_store::{path::Path, *};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -204,7 +204,7 @@ impl Recorder {
     fn table(&self, len: u64) -> (Table, Option<OwnedSemaphorePermit>) {
         let mut held = None;
         if len > SIDECAR_MIN_BYTES && reserve(&self.budget, &mut held, sidecar_len(len)) {
-            (Table::keeping(), held)
+            (Table::keeping_sized(&levels(len)), held)
         } else {
             (Table::new(), None)
         }
@@ -364,6 +364,8 @@ impl MultipartUpload for Upload {
             self.table.stop_keeping();
             self.budget = None;
         }
+        // Its levels grow part by part to what the room held counts.
+        self.table.reserve_kept(&levels(len));
         for chunk in data.iter() {
             self.table.update(chunk);
         }
