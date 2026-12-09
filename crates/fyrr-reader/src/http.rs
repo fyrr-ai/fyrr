@@ -207,11 +207,7 @@ impl JsonRoute {
             Self::List | Self::Prewarm => return None,
             Self::Report => Ok(ToolCall::Report),
             Self::Recall => arguments().and_then(ToolCall::recall),
-            Self::Search => arguments().and_then(|arguments| {
-                let (members, arguments) =
-                    fyrr_core::mcp::QueryMembers::split(arguments).ok_or(InvalidArgument)?;
-                ToolCall::query(arguments, members)
-            }),
+            Self::Search => arguments().and_then(ToolCall::query),
             Self::Fetch => arguments().and_then(|arguments| ToolCall::parse("fetch", arguments)),
             Self::Aggregate => {
                 arguments().and_then(|arguments| ToolCall::parse("aggregate", arguments))

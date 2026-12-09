@@ -400,6 +400,15 @@ async fn identity_http_json_query_returns_every_record_and_caps_the_hits_per_aut
         ask(json!({"group_documents": false, "caps": by_author(4)})).await,
         every
     );
+    // A cap is an object, as the schema says: the positional array form of its
+    // fields is refused (#1080).
+    let positional = json!({"query": "alpha", "caps": [["author", 1]]});
+    let response = post(&reader, &token, &query, &positional).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_argument"})
+    );
 }
 
 /// `reader.max_response_bytes` bounds what is sent: the JSON body of a query

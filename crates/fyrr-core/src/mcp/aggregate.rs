@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Filter, ResponseMetadata, bounded_text, valid_deadline};
-use crate::http_api::Object;
 use crate::limits::mcp::*;
 
 /// `aggregate` arguments, of the MCP tool and the JSON route alike.
@@ -13,8 +12,7 @@ use crate::limits::mcp::*;
 #[serde(deny_unknown_fields)]
 pub struct AggregateInput {
     /// The aggregates to compute, in the order of every group's `values`.
-    #[serde(deserialize_with = "aggregation_objects")]
-    #[schemars(with = "Vec<Aggregation>", length(min = 1, max = MAX_AGGREGATIONS))]
+    #[schemars(length(min = 1, max = MAX_AGGREGATIONS))]
     pub aggregations: Vec<Aggregation>,
     /// Scalar fields to group by; without any, the whole selection is one group.
     #[schemars(length(min = 1, max = MAX_GROUP_BY_FIELDS), inner(length(min = 1, max = MAX_NAME_BYTES)))]
@@ -24,13 +22,6 @@ pub struct AggregateInput {
     /// Deadline in milliseconds; default 10000.
     #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
-}
-
-fn aggregation_objects<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<Aggregation>, D::Error> {
-    let objects = Vec::<Object<Aggregation>>::deserialize(deserializer)?;
-    Ok(objects.into_iter().map(|Object(item)| item).collect())
 }
 
 /// One aggregate: `count` takes an optional field, the others need one.

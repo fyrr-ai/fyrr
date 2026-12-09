@@ -160,6 +160,20 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         client.call("search", json!({"query":"x","authors":["é".repeat(257)]})),
         "invalid_argument",
     );
+    // A member the schema makes an object is one: the positional array form
+    // of its fields is refused (#1080).
+    error(
+        client.call(
+            "search",
+            json!({"query":"x","attributes":[["test.label",["label4"]]]}),
+        ),
+        "invalid_argument",
+    );
+    // With its optional window spelled out, as serde's positional form needs.
+    error(
+        client.call("fetch", json!({"documents":[["allowed","public",null]]})),
+        "invalid_argument",
+    );
     error(
         client.call("fetch", json!({"source_id":"allowed"})),
         "invalid_argument",

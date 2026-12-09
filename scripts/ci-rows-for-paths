@@ -76,6 +76,9 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/mirror/*", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
+    # How every request's arguments are decoded (`decode`): the code each
+    # refusal answers (`error_codes`).
+    ("crates/fyrr-core/src/mcp.rs", ("local: error-codes",)),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
     ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
     # The writer code the writer's `local storage` rows check: the writer
