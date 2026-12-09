@@ -805,11 +805,11 @@ async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
 }
 /// Runs the parsed call the boundary authenticated through the scheduler that
 /// serves MCP and answers its output as plain JSON.
-async fn tool_json(request: Request) -> Response {
-    let extensions = request.extensions();
+async fn tool_json(mut request: Request) -> Response {
+    let extensions = request.extensions_mut();
     let (Some(arrived), Some(parsed), Some(claims), Some(Named::Served(served))) = (
         extensions.get::<tokio::time::Instant>().copied(),
-        extensions.get::<Result<crate::serve::ToolCall>>().cloned(),
+        extensions.remove::<Result<crate::serve::ToolCall>>(),
         extensions
             .get::<Arc<crate::serve::ResponseClaims>>()
             .cloned(),
@@ -831,7 +831,9 @@ async fn tool_json(request: Request) -> Response {
         .call_json(call, subject, arrived, claims, strong)
         .await
     {
-        Ok(value) => return axum::Json(value).into_response(),
+        Ok(body) => {
+            return ([(header::CONTENT_TYPE, "application/json")], body).into_response();
+        }
         Err(code) => {
             code.log_if_renamed(tool);
             code.mcp_code()

@@ -77,7 +77,7 @@ fn wire_size_accounting_matches_serde_with_escaped_text_and_counters() {
                     .iter()
                     .map(|hit| hit_size(hit, sent).unwrap().sent)
                     .sum();
-                let envelope = envelope_len(&out, sent).unwrap();
+                let envelope = envelope_len(&mut out, sent).unwrap();
                 assert_eq!(
                     sized_response_len(envelope, bytes, out.hits.len(), sent),
                     answer_len(&out, sent).unwrap(),

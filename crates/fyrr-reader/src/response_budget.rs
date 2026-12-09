@@ -1,5 +1,5 @@
 use crate::error::*;
-use fyrr_core::limits::{Json, json_len};
+use fyrr_core::limits::{Json, json_len, try_json_len};
 use fyrr_core::mcp::{SearchHit, SearchOutput, Truncation};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ fn serialized_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 }
 
 fn serialized_len<T: Serialize>(value: &T) -> Result<usize> {
-    let len = json_len(value, Json::Compact);
+    let len = try_json_len(value).map_err(|_| StorageUnavailable)?;
     #[cfg(test)]
     BUDGET_SERIALIZED_BYTES.with(|count| count.set(count.get() + len));
     Ok(len)
@@ -60,13 +60,11 @@ struct HitSize {
 /// A hit appears as JSON, and in an MCP tool result also inside a JSON string
 /// in the text copy. The escaped string is counted, not kept.
 fn hit_size(hit: &SearchHit, sent: Sent) -> Result<HitSize> {
-    let json = serialized_json(hit)?;
     if sent == Sent::Json {
-        return Ok(HitSize {
-            json: json.len(),
-            sent: json.len(),
-        });
+        let json = serialized_len(hit)?;
+        return Ok(HitSize { json, sent: json });
     }
+    let json = serialized_json(hit)?;
     let text = std::str::from_utf8(&json).map_err(|_| StorageUnavailable)?;
     Ok(HitSize {
         json: json.len(),
@@ -75,13 +73,11 @@ fn hit_size(hit: &SearchHit, sent: Sent) -> Result<HitSize> {
 }
 
 /// The answer without its hits: the envelope with its counters.
-fn envelope_len(output: &SearchOutput, sent: Sent) -> Result<usize> {
-    let empty = SearchOutput {
-        hits: Vec::new(),
-        truncated: output.truncated.clone(),
-        metadata: output.metadata.clone(),
-    };
-    answer_len(&empty, sent)
+fn envelope_len(output: &mut SearchOutput, sent: Sent) -> Result<usize> {
+    let hits = std::mem::take(&mut output.hits);
+    let len = answer_len(output, sent);
+    output.hits = hits;
+    len
 }
 
 /// The answer's size from its envelope and the sent bytes of its `hits` hits.

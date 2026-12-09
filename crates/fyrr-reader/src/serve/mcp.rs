@@ -9,10 +9,32 @@ pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
         retryable: code.retryable(),
     }))
 }
+/// An answer as its transport sends it, made on the worker that answered:
+/// an MCP tool result takes a JSON value, a JSON route sends the bytes.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Reply {
+    Mcp(Value),
+    Json(Vec<u8>),
+}
+impl Reply {
+    fn of(value: Value, sent: crate::response_budget::Sent) -> Result<Self> {
+        match sent {
+            crate::response_budget::Sent::Mcp => Ok(Self::Mcp(value)),
+            crate::response_budget::Sent::Json => json(&value),
+        }
+    }
+}
+/// `answer` as the body of a JSON route.
+fn json(answer: &impl serde::Serialize) -> Result<Reply> {
+    serde_json::to_vec(answer)
+        .map(Reply::Json)
+        .map_err(|_| StorageUnavailable)
+}
 /// The MCP tool result of an answer of the scheduler.
-pub(super) fn tool_result(answer: Result<Value>) -> CallToolResult {
+pub(super) fn tool_result(answer: Result<Reply>) -> CallToolResult {
     match answer {
-        Ok(value) => CallToolResult::structured(value),
+        Ok(Reply::Mcp(value)) => CallToolResult::structured(value),
+        Ok(Reply::Json(_)) => unreachable!("an MCP call is answered as a value"),
         Err(code) => tool_error(code),
     }
 }
@@ -189,7 +211,7 @@ pub(super) async fn execute(
                 value["metadata"]["telemetry"]["stage_us"]["total"] =
                     json!(micros(context.arrived.elapsed()));
             }
-            Ok(value)
+            Reply::of(value, job.sent)
         }
     });
     #[cfg(test)]
@@ -210,19 +232,22 @@ pub(super) async fn execute(
 }
 
 /// A search's answer: without hits, no telemetry; within the response budget,
-/// sized as it is `sent`.
+/// sized as it is `sent`, and serialized once.
 pub(crate) fn search_answer(
     mut output: fyrr_core::mcp::SearchOutput,
     max_response_bytes: Option<usize>,
     sent: crate::response_budget::Sent,
-) -> Result<Value> {
+) -> Result<Reply> {
     if output.hits.is_empty() {
         output.metadata.telemetry = fyrr_core::mcp::Telemetry::default();
     }
     if let Some(max) = max_response_bytes {
         crate::response_budget::fit_response(&mut output, max, sent)?;
     }
-    serde_json::to_value(output).map_err(|_| StorageUnavailable)
+    match sent {
+        crate::response_budget::Sent::Mcp => value(output).map(Reply::Mcp),
+        crate::response_budget::Sent::Json => json(&output),
+    }
 }
 
 impl McpService {
@@ -254,7 +279,7 @@ impl McpService {
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
         strong: bool,
         sent: crate::response_budget::Sent,
-    ) -> Result<Value> {
+    ) -> Result<Reply> {
         let (reply, mut response) = oneshot::channel();
         let deadline = arrived + Duration::from_millis(u64::from(call.deadline_ms()));
         let queued = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -304,7 +329,8 @@ impl McpService {
         response.await.unwrap_or(Err(StorageUnavailable))
     }
     /// An authenticated HTTP call without an MCP request ID: the caller's
-    /// disconnect, which drops `cancelled`'s guard, cancels it.
+    /// disconnect, which drops `cancelled`'s guard, cancels it. The answer is
+    /// the body.
     pub(crate) async fn call_json(
         &self,
         call: ToolCall,
@@ -312,7 +338,7 @@ impl McpService {
         arrived: Instant,
         response_claims: Arc<ResponseClaims>,
         strong: bool,
-    ) -> Result<Value> {
+    ) -> Result<Vec<u8>> {
         if subject.is_none() {
             return Err(AuthorizationUnavailable);
         }
@@ -334,6 +360,10 @@ impl McpService {
             crate::response_budget::Sent::Json,
         )
         .await
+        .map(|reply| match reply {
+            Reply::Json(body) => body,
+            Reply::Mcp(_) => unreachable!("a JSON call is answered as bytes"),
+        })
     }
     pub(crate) async fn publication(&self) -> Value {
         let mut readiness = self.publication.read().await.clone();

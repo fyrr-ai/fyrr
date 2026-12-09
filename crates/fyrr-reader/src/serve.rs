@@ -164,9 +164,9 @@ type StdioResponseClaims =
 
 struct Job {
     request: ToolCall,
-    /// The answer, or the code it failed with. Only `call_tool` makes an MCP
-    /// tool result of it.
-    reply: oneshot::Sender<Result<Value>>,
+    /// The answer as `sent` sends it, or the code it failed with. Only
+    /// `call_tool` makes an MCP tool result of it.
+    reply: oneshot::Sender<Result<mcp::Reply>>,
     /// How the answer is sent: the response budget sizes what is sent.
     sent: crate::response_budget::Sent,
     timing: RequestTiming,
@@ -393,7 +393,9 @@ pub(crate) async fn cache_test_enqueue_for(
 
 /// The MCP tool result of the scheduler's answer, as `call_tool` builds it.
 #[cfg(test)]
-fn tool_results(answer: oneshot::Receiver<Result<Value>>) -> oneshot::Receiver<CallToolResult> {
+fn tool_results(
+    answer: oneshot::Receiver<Result<mcp::Reply>>,
+) -> oneshot::Receiver<CallToolResult> {
     let (sender, receiver) = oneshot::channel();
     tokio::spawn(async move {
         if let Ok(answer) = answer.await {
