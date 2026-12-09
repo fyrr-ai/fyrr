@@ -85,9 +85,9 @@ The body is one JSON object, at most 1 MiB, with the arguments of the tool
 and no wrapper. Arguments outside the tool's schema or limits, and bodies
 that are not such an object, answer `400 invalid_argument`; nothing is
 clamped. So does a body in which an object, at any depth, names a member
-twice, such as `{"limit": 1, "limit": 1000}`. A `200` body is the tool's `structuredContent`, with the same
-`metadata` as over MCP. A request that the caller drops before the answer
-is cancelled like a cancelled MCP call.
+twice, such as `{"limit": 1, "limit": 1000}`. A `200` body is the tool's
+`structuredContent`, with the same `metadata` as over MCP. A request that
+the caller drops before the answer is cancelled like a cancelled MCP call.
 
 A request is checked in this order: `Host` and `Origin`, the
 [limits](#limits), the bearer token, the role and `namespace_prefix` of an

@@ -11,6 +11,8 @@ use crate::limits::mcp::*;
 /// comparison of a field with a value. At most [`MAX_FILTER_NODES`] nodes in
 /// [`MAX_FILTER_DEPTH`] levels. It is read from the request in one pass that
 /// stops at the first bound it exceeds.
+// The doc above is the published schema's description. The pass walks a
+// `Value`: the filter's JSON is read whole before it.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Filter {

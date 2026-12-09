@@ -306,13 +306,18 @@ pub fn decode_bytes<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
 
 /// `bytes` as a JSON value, `None` when they are no JSON or an object in them
 /// repeats a member. `serde_json::Value` keeps the last of repeated members.
+/// Also `None` for a member named [`RAW_VALUE`], which a `Value` read later
+/// would replace by the JSON of its text, repeated members included.
 pub fn parse_unique(bytes: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Unique>(bytes)
         .ok()
         .map(|Unique(value)| value)
 }
 
-/// A JSON value whose objects repeat no member.
+/// The member name by which `serde_json::Value` reads a string as JSON text.
+const RAW_VALUE: &str = "$serde_json::private::RawValue";
+
+/// A JSON value whose objects repeat no member and name no [`RAW_VALUE`].
 struct Unique(Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -337,9 +342,6 @@ impl<'de> Deserialize<'de> for Unique {
             fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
                 Ok(Unique(Value::from(value)))
             }
-            fn visit_string<E>(self, value: String) -> Result<Unique, E> {
-                Ok(Unique(Value::String(value)))
-            }
             fn visit_unit<E>(self) -> Result<Unique, E> {
                 Ok(Unique(Value::Null))
             }
@@ -359,10 +361,10 @@ impl<'de> Deserialize<'de> for Unique {
             ) -> Result<Unique, A::Error> {
                 let mut members = serde_json::Map::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    let Unique(value) = map.next_value()?;
-                    if members.contains_key(&key) {
+                    if key == RAW_VALUE || members.contains_key(&key) {
                         return Err(serde::de::Error::custom("repeated member"));
                     }
+                    let Unique(value) = map.next_value()?;
                     members.insert(key, value);
                 }
                 Ok(Unique(Value::Object(members)))

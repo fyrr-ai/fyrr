@@ -455,29 +455,36 @@ fn full_parse<T>(parsed: T) -> T {
     parsed
 }
 /// The MCP message of `bytes` and, when it calls a tool, the call parsed.
+/// The body is read once, into the tree that refuses a repeated member; the
+/// arguments of a call are moved out of it and the message is read from the
+/// rest. Only a body that repeats a member is read again, as rmcp reads it,
+/// to be answered: rmcp keeps the last of repeated members, and a tool call
+/// that repeats one, at any depth, is refused as JSON routes are.
 fn mcp_call(
     bytes: &[u8],
 ) -> (
     Option<rmcp::model::ClientJsonRpcMessage>,
     Option<Result<crate::serve::ToolCall, ReaderError>>,
 ) {
-    let message =
-        full_parse(serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok());
+    use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
+    let Some(mut tree) = full_parse(fyrr_core::mcp::parse_unique(bytes)) else {
+        let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
+        let call = matches!(&message, Some(ClientJsonRpcMessage::Request(rpc))
+            if matches!(rpc.request, ClientRequest::CallToolRequest(_)));
+        return (message, call.then_some(Err(InvalidArgument)));
+    };
+    // Arguments that are no object stay, for rmcp to refuse the message.
+    let arguments = tree
+        .pointer_mut("/params/arguments")
+        .filter(|arguments| arguments.is_object())
+        .map(serde_json::Value::take);
+    let message = serde_json::from_value::<ClientJsonRpcMessage>(tree).ok();
     let parsed = match &message {
-        Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
-            // rmcp keeps the last of repeated members; a call that repeats
-            // one, at any depth of its message, is refused as JSON routes are.
-            rmcp::model::ClientRequest::CallToolRequest(_)
-                if full_parse(fyrr_core::mcp::parse_unique(bytes)).is_none() =>
-            {
-                Some(Err(InvalidArgument))
-            }
-            rmcp::model::ClientRequest::CallToolRequest(call) => {
-                Some(crate::serve::ToolCall::parse(
-                    &call.params.name,
-                    serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
-                ))
-            }
+        Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+                &call.params.name,
+                arguments.unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+            )),
             _ => None,
         },
         _ => None,

@@ -54,9 +54,11 @@ instructions.
 Unknown tools and arguments outside the schema return a tool error without
 ending the process. Over Streamable HTTP, a `tools/call` message in which an
 object, at any depth, names a member twice returns the tool error
-`invalid_argument`, as the JSON routes refuse such a body. Over stdio the
-message is parsed before the reader sees it, and of a repeated member the
-last one counts. Byte limits (`x-maxUtf8Bytes`) are enforced on every
+`invalid_argument`, as the JSON routes refuse such a body. A message that
+names one of its own JSON-RPC members twice, such as `id`, is no valid
+request: it is answered with HTTP 400 and the JSON-RPC error `-32600`. Over
+stdio the message is parsed before the reader sees it, and of a repeated
+member the last one counts. Byte limits (`x-maxUtf8Bytes`) are enforced on every
 string before admission, next to the character limits.
 
 ## `search`
