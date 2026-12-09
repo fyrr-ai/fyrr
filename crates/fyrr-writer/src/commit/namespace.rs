@@ -625,10 +625,12 @@ async fn verify_export(
         if let Some(lease) = lease {
             lease.head().await?;
         }
-        let relative = fyrr_reader::storage::relative_path(&object.location, root);
-        let bytes = store.get(&object.location).await?.bytes().await?;
-        let saved = std::fs::read(export.join(relative)).map_err(|_| WriterError::ExportInvalid)?;
+        let saved = export.join(fyrr_reader::storage::relative_path(&object.location, root));
         let matches = if object.location == root.clone().join("head.json") {
+            let bytes = store.get(&object.location).await?.bytes().await?;
+            let saved = tokio::fs::read(saved)
+                .await
+                .map_err(|_| WriterError::ExportInvalid)?;
             // Taking/renewing the fence changes only volatile lease fields.
             let mut current: ServingHead =
                 fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::ExportInvalid)?;
@@ -638,7 +640,7 @@ async fn verify_export(
             exported.lease = None;
             write_contract(&current) == write_contract(&exported)
         } else {
-            digest(&saved) == digest(&bytes)
+            same_bytes(store, &object, &saved).await?
         };
         if !matches {
             return Err(WriterError::ExportInvalid);
@@ -670,6 +672,44 @@ async fn verify_export(
         return Err(WriterError::ExportInvalid);
     }
     Ok(verified.into_keys().collect())
+}
+
+/// Whether the exported file `saved` holds the bytes of `object`: the size the
+/// listing states first, then both read in step, one chunk of the stored
+/// object at a time, so that neither is held whole.
+async fn same_bytes(
+    store: &dyn ObjectStore,
+    object: &object_store::ObjectMeta,
+    saved: &std::path::Path,
+) -> Result<bool> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(saved)
+        .await
+        .map_err(|_| WriterError::ExportInvalid)?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|_| WriterError::ExportInvalid)?
+        .len();
+    if size != object.size {
+        return Ok(false);
+    }
+    let mut stored = store.get(&object.location).await?.into_stream();
+    let (mut read, mut buffer) = (0, Vec::new());
+    while let Some(chunk) = stored.try_next().await? {
+        read += chunk.len() as u64;
+        if read > size {
+            return Ok(false);
+        }
+        buffer.resize(chunk.len(), 0);
+        file.read_exact(&mut buffer)
+            .await
+            .map_err(|_| WriterError::ExportInvalid)?;
+        if buffer != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(read == size)
 }
 
 /// Whether `held` is still the fence in storage: another run that finished
@@ -1136,6 +1176,35 @@ pub(crate) mod tests {
             let _ = std::fs::remove_dir_all(root);
             std::fs::remove_dir_all(export).unwrap();
         }
+    }
+
+    /// An export whose copy of an object differs from it in its last byte, or in
+    /// its size, is refused; the exact copy is verified. The object spans many
+    /// chunks of a read.
+    #[tokio::test]
+    async fn an_export_that_differs_in_one_byte_or_its_size_is_refused() {
+        let _serial = crate::sidecars::tests::SERIAL.lock().await;
+        let (config, root) = crate::lease::tests::created("export-bytes").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let bytes: Vec<u8> = (0..300_000_u32).map(|i| (i % 251) as u8).collect();
+        let object = ns.clone().join("data").join("large.bin");
+        store.put(&object, bytes.clone().into()).await.unwrap();
+        let export = export_of(&root, &config.namespace.name);
+        let verified = verify_export(store.as_ref(), &ns, None, &export).await;
+        assert!(verified.unwrap().contains(&object));
+        let mut last = bytes.clone();
+        *last.last_mut().unwrap() ^= 1;
+        for (case, copy) in [
+            ("last byte", last),
+            ("shorter", bytes[1..].to_vec()),
+            ("longer", [&bytes[..], b"x"].concat()),
+        ] {
+            std::fs::write(export.join("data/large.bin"), copy).unwrap();
+            let refused = verify_export(store.as_ref(), &ns, None, &export).await;
+            assert!(matches!(refused, Err(WriterError::ExportInvalid)), "{case}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(export).unwrap();
     }
 
     /// A deletion reads its fence before every `CONCURRENCY` deletes: as many
