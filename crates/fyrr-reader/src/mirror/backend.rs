@@ -563,6 +563,8 @@ impl MirrorStore {
                 if evict {
                     mirror.make_room(incoming)
                 } else {
+                    #[cfg(test)]
+                    mirror.shared.walk_hold.wait(false);
                     Ok(mirror.used_bytes()?.saturating_add(incoming) <= mirror.shared.max_bytes)
                 }
             })

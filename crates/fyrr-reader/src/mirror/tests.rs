@@ -448,6 +448,18 @@ fn a_mirror_binds_its_dataset_once() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// Waits until a walk reaches its hold, for at most 5 s: a walk that fails
+/// before it gets there fails the test instead of hanging it.
+async fn walk_entered(mirror: &MirrorStore) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !mirror.shared.walk_hold.entered.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the walk never reached its hold");
+}
+
 /// Whether the runtime that awaits `walk` runs its other tasks while the
 /// walk is held: another thread releases it after 5 s otherwise.
 async fn runs_while_walk_is_held<T: Send + 'static>(
@@ -470,9 +482,7 @@ async fn runs_while_walk_is_held<T: Send + 'static>(
         timed_out
     });
     let walk = tokio::spawn(walk);
-    while !mirror.shared.walk_hold.entered.load(Ordering::SeqCst) {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    walk_entered(&mirror).await;
     // This task runs while the walk is held.
     let _ = stop.send(());
     assert!(
@@ -513,6 +523,26 @@ async fn a_sweep_and_an_eviction_walk_the_directory_off_the_runtime() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// The room check of a small data file, which does not evict, also counts
+/// the directory off the runtime (#1072).
+#[tokio::test(flavor = "current_thread")]
+async fn a_room_check_without_eviction_runs_off_the_runtime() {
+    let expected = PagedFixture::bytes(0);
+    let (directory, mirror, store, _lease, path) =
+        small_file("room-off-runtime", 10 * PAGED_SIZE as u64, expected.clone()).await;
+    let read = async move { store.get_range(&path, 0..4096).await };
+    assert_eq!(
+        runs_while_walk_is_held(&mirror, read).await.unwrap(),
+        expected[..4096]
+    );
+    assert_eq!(
+        blob_bytes(&directory),
+        PAGED_SIZE as u64,
+        "the file was kept whole"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A caller that gives up during a sweep does not release the locks before
 /// the sweep ends: a fill meanwhile waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -527,9 +557,7 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
         let mirror = mirror.clone();
         async move { mirror.evict_unpinned().await }
     });
-    while !mirror.shared.walk_hold.entered.load(Ordering::SeqCst) {
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    walk_entered(&mirror).await;
     sweep.abort();
     assert!(sweep.await.unwrap_err().is_cancelled());
     let fill = tokio::spawn({
