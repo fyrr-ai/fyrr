@@ -259,7 +259,11 @@ fn authenticated(
     chunk_entries: usize,
 ) -> bool {
     let levels = levels_in(bytes.len() as u64, page_bytes, chunk_entries);
-    let entry = |at: u64| &nodes[at as usize..at as usize + ENTRY_BYTES];
+    // A file of no page has no level: its top is empty.
+    if levels.is_empty() {
+        return nodes.is_empty() && authentic(&[], Parent::Root(digest));
+    }
+    let entry = |at: u64| -> &Entry { nodes[at as usize..][..ENTRY_BYTES].try_into().unwrap() };
     let pages = bytes
         .chunks(page_bytes)
         .enumerate()
@@ -359,7 +363,14 @@ fn the_top_is_checked_by_its_whole_sha256() {
         &top,
         Parent::Root(&format!("sha256:{}", hex::encode(full)))
     ));
-    assert!(authentic(&top, Parent::Entry(&full[..ENTRY_BYTES])));
+    let entry: Entry = full[..ENTRY_BYTES].try_into().unwrap();
+    assert!(authentic(&top, Parent::Entry(&entry)));
+    let mut last = entry;
+    last[ENTRY_BYTES - 1] ^= 1;
+    assert!(
+        !authentic(&top, Parent::Entry(&last)),
+        "an entry is compared to its last byte"
+    );
     let mut half = full;
     half[31] ^= 1;
     assert!(!authentic(
@@ -367,12 +378,49 @@ fn the_top_is_checked_by_its_whole_sha256() {
         Parent::Root(&format!("sha256:{}", hex::encode(half)))
     ));
     assert!(!authentic(&top, Parent::Root("sha256:00")));
-    assert!(!authentic(&top, Parent::Entry(&full[..ENTRY_BYTES - 1])));
+}
+
+/// Against the entry of a valid chunk, only that chunk checks: not one cut
+/// short, one longer, another chunk of its level, nor its entries reordered.
+#[test]
+fn only_the_chunk_its_entry_names_checks() {
+    let (page_bytes, chunk_entries) = (2, 4);
+    let bytes = sample(70);
+    let mut table = Table {
+        kept: Some(Vec::new()),
+        ..Table::shaped(page_bytes, chunk_entries)
+    };
+    table.update(&bytes);
+    let nodes = table.finish_levels().1.concat();
+    let shape = levels_in(70, page_bytes, chunk_entries);
+    let span = |chunk: &Chunk| chunk.bytes.start as usize..chunk.bytes.end as usize;
+    for level in 0..shape.len() - 1 {
+        let chunk = chunk_in(&shape, chunk_entries, level, 0).unwrap();
+        let next = chunk_in(&shape, chunk_entries, level, chunk_entries as u64).unwrap();
+        let at = chunk.parent.unwrap() as usize;
+        let entry: &Entry = nodes[at..][..ENTRY_BYTES].try_into().unwrap();
+        let valid = &nodes[span(&chunk)];
+        assert!(authentic(valid, Parent::Entry(entry)), "level {level}");
+        let mut reordered = valid.to_vec();
+        reordered[..2 * ENTRY_BYTES].rotate_left(ENTRY_BYTES);
+        let longer = &nodes[chunk.bytes.start as usize..chunk.bytes.end as usize + ENTRY_BYTES];
+        for (what, other) in [
+            ("cut short", &valid[..valid.len() - ENTRY_BYTES]),
+            ("longer", longer),
+            ("another chunk", &nodes[span(&next)]),
+            ("reordered", &reordered[..]),
+        ] {
+            assert!(
+                !authentic(other, Parent::Entry(entry)),
+                "level {level}: {what}"
+            );
+        }
+    }
 }
 
 /// The nodes of a file are its levels laid out as a sidecar lays them out,
 /// for files of no page, one short page, exactly the threshold, one byte
-/// more and three levels' worth of length: every level where
+/// more and more than one chunk of pages (two levels): every level where
 /// [`level_offsets`] says, and every page and chunk checks up to the digest.
 #[test]
 fn the_nodes_of_a_file_are_laid_out_as_its_sidecar() {
@@ -411,4 +459,7 @@ fn the_nodes_of_a_file_are_laid_out_as_its_sidecar() {
         }
     }
     assert_eq!(chunk_of(0, 0, 0), None);
+    // The empty top of a file of no page checks against its digest only.
+    let other = digest(b"x");
+    assert!(!authenticated(&[], &[], &other, PAGE_BYTES, CHUNK_ENTRIES));
 }
