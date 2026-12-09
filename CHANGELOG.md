@@ -638,12 +638,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 - The writer writes a sidecar for each file above 1 MiB that it publishes,
   `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
   so that a later reader can check a single page. It is written in the background
-  after the publication, from the tree kept while the file was written (64 MiB per
-  process) or by reading the file back, and never for bytes other than the manifest
-  records. Writers that publish content list `pages/` at most every 5 minutes and
-  write missing sidecars; `writer repair-sidecars` does it at once. Maintenance
-  removes sidecars no kept publication lists, a namespace delete removes them
-  without an export entry, and `namespace create` removes those a delete left.
+  once the head that publishes the file is written, from the tree kept while the
+  file was written (64 MiB per process) or by reading the file back, streamed in
+  5 MiB multipart parts, and never for bytes other than the manifest records.
+  Writers that publish content list `pages/` at most every 5 minutes and write
+  missing sidecars; `writer repair-sidecars` does it at once and also rewrites a
+  sidecar that does not hold. A namespace copy carries the source's sidecars,
+  checked against its manifest. Maintenance removes sidecars no kept publication
+  lists, a namespace delete removes them without an export entry, and `namespace
+  create` removes those a delete left. S3 buckets need the lifecycle rule
+  `AbortIncompleteMultipartUpload` (docs/deployment.md).
   New: `fyrr_writer_sidecars_total{outcome}`, `fyrr_writer_sidecar_queue_age_seconds`,
   and the codes `file_digest_mismatch` and `sidecar_too_large`
   ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).

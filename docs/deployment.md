@@ -49,7 +49,12 @@ and a writer that runs on its own.
    write and delete access to the prefix; readers never write to S3, so give
    them read-only credentials. Without `access_key_id`, credentials come
    from AWS environment variables, web identity, container credentials or
-   instance metadata; AWS shared profile files are not loaded.
+   instance metadata; AWS shared profile files are not loaded. Give the
+   bucket one lifecycle rule: `AbortIncompleteMultipartUpload` after 1 day for
+   the prefix `namespaces/` (with the bucket's prefix in front, if you use
+   one). A writer stopped while it uploads a [sidecar](operations.md#sidecars)
+   in parts leaves an incomplete upload, which S3 bills until it is aborted.
+   The rule removes no object; do not add one that expires objects.
 2. **Configuration.** One file, shared by writers and readers:
 
    ```toml

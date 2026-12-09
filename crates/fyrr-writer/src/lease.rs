@@ -323,7 +323,7 @@ impl LeaseGuard {
 
     /// `body` under the lease, for a caller that publishes no content: rights,
     /// secrets, sources, the switches of a namespace, its deletion. It scans
-    /// no sidecar.
+    /// no sidecar. A restore takes it too: it scans what it publishes.
     pub(crate) async fn with_unscanned<T, E, F, Fut>(config: &Config, body: F) -> Result<T, E>
     where
         E: From<WriterError>,

@@ -12,6 +12,8 @@ pub(crate) enum Stage {
 
 /// `SIDECAR_RETRY` while a test sets it.
 pub(crate) static RETRY: Mutex<Option<Duration>> = Mutex::new(None);
+/// `PART_BYTES` while a test sets it.
+pub(crate) static PART: Mutex<Option<usize>> = Mutex::new(None);
 
 struct Gate {
     path: String,
@@ -289,8 +291,9 @@ async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
         &file.digest,
         How::Repair,
     );
-    // 17 GiB: its sidecar needs 68 MiB, more than W.
-    let huge = 17 << 30;
+    // 4 TiB: even streamed, its levels above 0 need more than W.
+    let huge = 4 << 40;
+    assert!(need(huge, false, false) > written::budget_bytes() as u64);
     enqueue(&target, "data/huge.lance", huge, &file.digest, How::Fresh);
     let tally = finished(&target).await;
     assert_eq!(
@@ -393,9 +396,10 @@ async fn a_failed_delete_does_not_stop_sidecars() {
     std::fs::remove_dir(export).unwrap();
 }
 
-/// `repair-sidecars` writes every missing sidecar and answers once a scan
-/// finds none missing; a file of other bytes than its publication records
-/// fails it with `file_digest_mismatch`.
+/// `repair-sidecars` writes every missing sidecar, and one of the right length
+/// that does not hold, and answers once a scan finds none missing; a file of
+/// other bytes than its publication records fails it with
+/// `file_digest_mismatch`.
 #[tokio::test]
 async fn repair_sidecars_writes_every_missing_sidecar() {
     let _serial = SERIAL.lock().await;
@@ -413,6 +417,19 @@ async fn repair_sidecars_writes_every_missing_sidecar() {
         assert!(holds(&config, file).await, "{}", file.path);
     }
     assert_eq!(repair(&config).await.unwrap()["written"], 0);
+    // One of the right length that does not hold is written again.
+    let file = &manifest.files[1];
+    let mut corrupt = stored(&config, file).await.unwrap();
+    corrupt[7] ^= 1;
+    let (store, ns) = namespace_store(&config).unwrap();
+    let key = sidecar_key(&file.path, &file.digest).unwrap();
+    store
+        .put(&Path::from(format!("{ns}/{key}")), corrupt.into())
+        .await
+        .unwrap();
+    assert!(!holds(&config, file).await);
+    assert_eq!(repair(&config).await.unwrap()["written"], 1);
+    assert!(holds(&config, file).await);
     let other = bytes(9, BIG);
     served(&config, &[("data/3.lance", bytes(8, BIG), Some(&other))]).await;
     assert_eq!(repair(&config).await, Err(WriterError::FileDigestMismatch));
@@ -752,5 +769,227 @@ async fn a_repair_backlog_does_not_hold_w() {
         hold.open();
     }
     assert_eq!(finished(&target).await.written, 6);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A target on `store`, a copy of the namespace of `config` (its head), that
+/// takes multipart uploads as S3 does.
+async fn on(config: &Config, store: Arc<dyn ObjectStore>) -> Target {
+    let mut target = target(config).await;
+    let head = (target
+        .store
+        .get(&target.root.clone().join("head.json"))
+        .await)
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    store
+        .put(&target.root.clone().join("head.json"), head.into())
+        .await
+        .unwrap();
+    target.store = store;
+    target
+}
+
+/// Holds W but `left` permits until dropped.
+async fn leaving(left: u64) -> tokio::sync::OwnedSemaphorePermit {
+    let held = w_permits() - u32::try_from(left).unwrap();
+    written::budget().acquire_many_owned(held).await.unwrap()
+}
+
+/// A sidecar larger than one part streams level 0 in parts as it is built:
+/// it is written, and holds, with W giving it only one part, what one feed
+/// adds, and the levels above 0 (`need`), far less than the sidecar. On
+/// local storage, which has no multipart upload, it is one PUT.
+#[tokio::test]
+async fn a_sidecar_larger_than_w_streams_in_parts() {
+    let _serial = SERIAL.lock().await;
+    *PART.lock().unwrap() = Some(4096);
+    let (config, root) = crate::lease::tests::created("sidecar-streamed").await;
+    let data = bytes(40, 3 << 20);
+    let manifest = served(&config, &[("data/s.lance", data.clone(), None)]).await;
+    let file = &manifest.files[0];
+    let (size, digest) = (file.size_bytes, file.digest.as_str());
+    let streamed = need(size, false, false);
+    assert_eq!(streamed, 4096 + 256 + 3 * 16 + 64);
+    assert!(streamed < sidecar_len(size) / 2);
+    let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let parts = on(&config, memory.clone()).await;
+    memory
+        .put(&parts.file(&file.path), data.into())
+        .await
+        .unwrap();
+    let w = leaving(streamed).await;
+    enqueue(&parts, &file.path, size, digest, How::Fresh);
+    let tally = tokio::time::timeout(Duration::from_secs(30), finished(&parts)).await;
+    assert_eq!(tally.expect("waited for more W than it needs").written, 1);
+    drop(w);
+    let key = sidecar_key(&file.path, digest).unwrap();
+    let sidecar = (memory
+        .get(&Path::from(format!("{}/{key}", parts.root)))
+        .await)
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(fyrr_core::pages::sidecar_holds(&sidecar, size, digest));
+    // Local storage: one PUT, of the whole sidecar. The same namespace in
+    // this process: written already, unless repaired.
+    let local = target(&config).await;
+    enqueue(&local, &file.path, size, digest, How::Repair);
+    assert_eq!(finished(&local).await.written, 1);
+    assert!(holds(&config, file).await);
+    *PART.lock().unwrap() = None;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy carries the source's sidecar, checked whole against the manifest
+/// as it streams, without the file and with W giving it far less than the
+/// sidecar. A source sidecar of the right length that does not hold, or of
+/// another length, is not carried: the copy builds one from the copied file,
+/// and a copied file of other bytes is `copy_incomplete`.
+#[tokio::test]
+async fn a_copy_carries_a_source_sidecar_that_holds_and_builds_the_rest() {
+    let _serial = SERIAL.lock().await;
+    *PART.lock().unwrap() = Some(4096);
+    let data = bytes(41, 3 << 20);
+    let mut table = Table::keeping();
+    table.update(&data);
+    let (digest, parts) = table.finish_sidecar();
+    let sidecar = parts.unwrap().concat();
+    let size = data.len() as u64;
+    let path = "data/c.lance";
+    let key = sidecar_key(path, &digest).unwrap();
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files = vec![FileRef {
+        path: path.to_owned(),
+        size_bytes: size,
+        digest: digest.clone(),
+    }];
+    let (from, to) = (Path::from("from"), Path::from("to"));
+    let mut corrupt = sidecar.clone();
+    corrupt[100] ^= 1;
+    let longer = [sidecar.clone(), vec![0; 16]].concat();
+    let other = bytes(42, data.len());
+    for (source, copied, carried) in [
+        (Some(&sidecar), None, Ok(())),
+        (Some(&corrupt), Some(&data), Ok(())),
+        (Some(&longer), Some(&data), Ok(())),
+        (None, Some(&data), Ok(())),
+        (
+            Some(&corrupt),
+            Some(&other),
+            Err(WriterError::CopyIncomplete),
+        ),
+    ] {
+        let source_store = object_store::memory::InMemory::new();
+        let store = object_store::memory::InMemory::new();
+        if let Some(source) = source {
+            let location = Path::from(format!("{from}/{key}"));
+            source_store
+                .put(&location, source.clone().into())
+                .await
+                .unwrap();
+        }
+        if let Some(copied) = copied {
+            let location = Path::from(format!("{to}/dataset.lance/{path}"));
+            store.put(&location, copied.clone().into()).await.unwrap();
+        }
+        let w = leaving(need(size, false, true)).await;
+        let copy = copy_into((&source_store, &from), (&store, &to), &manifest);
+        let result = tokio::time::timeout(Duration::from_secs(30), copy).await;
+        drop(w);
+        assert_eq!(result.expect("waited for more W than it needs"), carried);
+        let written = store.get(&Path::from(format!("{to}/{key}"))).await;
+        match carried {
+            Ok(()) => {
+                let written = written.unwrap().bytes().await.unwrap();
+                assert_eq!(written.as_ref(), &sidecar[..]);
+            }
+            Err(_) => assert!(written.is_err()),
+        }
+    }
+    *PART.lock().unwrap() = None;
+}
+
+/// A publication's sidecar jobs start only once its head is written: a
+/// publication that fails before queues none, and gives back the room in W of
+/// the sidecar the recorder kept.
+#[tokio::test]
+async fn no_sidecar_job_starts_before_its_head_is_written() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-pending").await;
+    let data = bytes(43, BIG);
+    let manifest = served(&config, &[("data/p.lance", data.clone(), None)]).await;
+    let file = &manifest.files[0];
+    let target = target(&config).await;
+    let kept = || {
+        let mut table = Table::keeping();
+        table.update(&data);
+        let parts = table.finish_sidecar().1.unwrap();
+        let budget = written::budget().try_acquire_many_owned(1).unwrap();
+        How::Kept(Sidecar { parts, budget })
+    };
+    let mut failed = Pending::new(target.clone());
+    failed.push(&file.path, file.size_bytes, &file.digest, kept());
+    drop(failed);
+    assert_eq!(finished(&target).await, Tally::default());
+    assert_eq!(stored(&config, file).await, None);
+    assert_eq!(
+        written::budget().available_permits(),
+        written::budget_bytes()
+    );
+    let mut published = Pending::new(target.clone());
+    published.push(&file.path, file.size_bytes, &file.digest, kept());
+    published.start();
+    assert_eq!(finished(&target).await.written, 1);
+    assert!(holds(&config, file).await);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A restore's scan of what it publishes is the lease's one scan: none when
+/// the namespace was scanned within `REPAIR_SCAN`, and one counts as that.
+#[tokio::test(start_paused = true)]
+async fn a_restore_scan_respects_the_five_minutes() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-restore-scan").await;
+    let manifest = served(&config, &[("data/r.lance", bytes(44, BIG), None)]).await;
+    let target = target(&config).await;
+    let incarnation = target.incarnation.clone();
+    for (after, written) in [(0, 1), (60, 0), (REPAIR_SCAN.as_secs(), 1)] {
+        let file = &manifest.files[0];
+        let key = sidecar_key(&file.path, &file.digest).unwrap();
+        let _ = (target.store)
+            .delete(&Path::from(format!("{}/{key}", target.root)))
+            .await;
+        tokio::time::advance(Duration::from_secs(after)).await;
+        scan_published(&config, &incarnation, &manifest).await;
+        // A lease taken now scans nothing either.
+        crate::lease::Held::acquire(&config)
+            .await
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+        assert_eq!(finished(&target).await.written, written, "{after} s later");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A publication without a file above the threshold has nothing to scan: a
+/// scan of it does not list `pages/` (it would stop at the gate).
+#[tokio::test]
+async fn a_scan_of_small_files_lists_nothing() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-small-scan").await;
+    let manifest = served(&config, &[("data/small.lance", bytes(45, 1 << 20), None)]).await;
+    let target = target(&config).await;
+    let _hold = Hold::at(&target.space, Stage::List);
+    let scanned = tokio::time::timeout(Duration::from_secs(5), scan_of(&target, &manifest)).await;
+    assert_eq!(scanned.expect("it listed").unwrap(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }

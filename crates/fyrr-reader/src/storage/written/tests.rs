@@ -84,7 +84,7 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     // compaction before its publication takes them.
     let held: usize = crate::sync::lock(&recorder.map)
         .iter()
-        .map(|(path, written)| path.len() + written.digest.len() + size_of::<(String, Written)>())
+        .map(|(path, entry)| path.len() + entry.written.digest.len() + size_of::<(String, Entry)>())
         .sum();
     eprintln!(
         "recorder: {} entries, {held} B",
@@ -258,6 +258,31 @@ async fn an_object_above_the_threshold_keeps_its_sidecar_while_there_is_room() {
     assert!(second.sidecar.is_none());
     assert_eq!(plain(second), (bytes.len() as u64, digest(&bytes)));
     assert!(recorder.take("small").unwrap().sidecar.is_none());
+}
+
+/// A sidecar kept for an object that no publication takes, as of a commit
+/// that failed before its publication, gives its room back once it is
+/// `release`d at its age: the digest stays, without the sidecar. A younger one
+/// keeps it.
+#[tokio::test]
+async fn an_object_no_publication_takes_gives_its_room_back() {
+    let bytes = sample((2 << 20) + 1);
+    let need = usize::try_from(fyrr_core::pages::sidecar_len(bytes.len() as u64)).unwrap();
+    let budget = Arc::new(Semaphore::new(need));
+    let recorder = Recorder::with_budget(budget.clone());
+    let store = recorder.wrap("memory", Arc::new(memory::InMemory::new()));
+    store
+        .put(&Path::from("left"), bytes.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(budget.available_permits(), 0);
+    recorder.release(std::time::Duration::from_secs(600));
+    assert_eq!(budget.available_permits(), 0, "younger than the age");
+    recorder.release(std::time::Duration::ZERO);
+    assert_eq!(budget.available_permits(), need);
+    let left = recorder.take("left").unwrap();
+    assert!(left.sidecar.is_none());
+    assert_eq!(plain(left), (bytes.len() as u64, digest(&bytes)));
 }
 
 /// A multipart upload takes its sidecar's room part by part: with room for all

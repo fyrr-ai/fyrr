@@ -1,14 +1,16 @@
 //! The sidecars of published files (#105, [`fyrr_core::pages`]): every file
-//! above [`SIDECAR_MIN_BYTES`] gets one, written in the background after the
-//! file. No publication waits for a sidecar: it is checked against the root its
-//! manifest records, so it may appear at any time after the head, or never.
+//! above [`SIDECAR_MIN_BYTES`] gets one, written in the background once the
+//! head that publishes the file is written ([`Pending`]). No publication waits
+//! for a sidecar: it is checked against the root its manifest records, so it
+//! may appear at any time after the head, or never.
 //!
 //! - **Kept** (`TABLE_SLOTS`): files whose sidecar the recorder kept, within
 //!   the budget W ([`written::budget`]). The job writes it without reading the
 //!   file.
 //! - **Read** (`READ_SLOTS`): every other file. The job takes a slot, then its
-//!   room in W (after the jobs that asked before it), reads the file, checks its
-//!   length and root against the publication's, and writes the sidecar. Two
+//!   room in W (after the jobs that asked before it), streams the file through
+//!   its tree into the sidecar ([`Sink`]), and completes the sidecar only once
+//!   the file's length and root are the publication's. Two
 //!   lanes: `Fresh` (just published) and `Repair` (found by a scan). One slot
 //!   serves fresh jobs first, the other repairs first, so neither waits behind
 //!   the other.
@@ -22,18 +24,27 @@
 //!   the files of the served publication that have no sidecar.
 //! - A one-shot command waits up to `DRAIN` for the jobs before it exits.
 //!
-//! A sidecar is one PUT, so a stopped job leaves no part of one behind. W
-//! bounds it: a file whose sidecar needs more than W (above 16 GiB with the
-//! default budget) ends with `sidecar_too_large`.
+//! A sidecar that fits one part (`PART_BYTES`, files up to about 1.25 GiB) is
+//! one PUT. A larger one is a multipart upload of level 0 as it is built, its
+//! upper levels and trailer last: it takes one part, the levels above 0 and
+//! the trailer of W ([`need`]), about 5.3 MiB for a 20 GiB file, and only a
+//! file above about 3.7 TiB ends with `sidecar_too_large`. A stopped job
+//! leaves such an upload incomplete, which storage removes by its lifecycle
+//! rule (docs/deployment.md). Local storage has no multipart upload: there a
+//! sidecar is one PUT, and one above W is not written.
 
 use crate::telemetry::{SIDECAR_QUEUE_AGE, SIDECARS};
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
-use fyrr_core::pages::{SIDECAR_MIN_BYTES, Table, sidecar_key, sidecar_len, sidecar_of};
+use fyrr_core::envelope::FileRef;
+use fyrr_core::pages::{
+    ENTRY_BYTES, PAGE_BYTES, SIDECAR_MIN_BYTES, Table, levels, sidecar_key, sidecar_len,
+    sidecar_of, trailer,
+};
 use fyrr_core::publication::{ContentManifest, ServingHead};
 use fyrr_reader::storage::written::{self, Sidecar};
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload, path::Path};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt, PutPayload, path::Path};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -44,6 +55,12 @@ use tokio::time::Instant;
 type Bytes = <PutPayload as IntoIterator>::Item;
 
 const TABLE_SLOTS: usize = 4;
+/// Bytes of each part of a sidecar written in parts, the last aside: the
+/// least S3 takes.
+const PART_BYTES: usize = 5 << 20;
+/// File bytes a read-back hashes before it takes level 0 again: level 0 grows
+/// by at most 16 entries in between.
+const FEED_BYTES: usize = 64 << 10;
 const READ_SLOTS: usize = 2;
 const SIDECAR_RETRY: Duration = Duration::from_secs(600);
 pub(crate) const REPAIR_SCAN: Duration = Duration::from_secs(300);
@@ -64,6 +81,252 @@ fn retry() -> Duration {
         .flatten()
         .and_then(|ms| ms.parse().ok())
         .map_or(SIDECAR_RETRY, Duration::from_millis)
+}
+
+/// `PART_BYTES`, or what a test sets.
+fn part_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(part) = *tests::PART.lock().unwrap() {
+        return part;
+    }
+    PART_BYTES
+}
+
+/// The bytes of W that writing the sidecar of a file of `size` bytes holds at
+/// most: level 0 whole when the sidecar is one PUT (`whole`, or it fits one
+/// part), otherwise one part and what one feed adds; the levels above 0 and
+/// the trailer; with `checked` those levels once more, as checking a source
+/// sidecar computes them.
+fn need(size: u64, whole: bool, checked: bool) -> u64 {
+    let total = sidecar_len(size);
+    let level0 = levels(size)
+        .first()
+        .map_or(0, |entries| entries * ENTRY_BYTES as u64);
+    let upper = total - level0;
+    let held = if whole || total <= part_bytes() as u64 {
+        level0
+    } else {
+        let feed = (FEED_BYTES / PAGE_BYTES * ENTRY_BYTES) as u64;
+        level0.min(part_bytes() as u64 + feed)
+    };
+    held + upper * if checked { 2 } else { 1 }
+}
+
+/// `need` in permits of W, when W can ever give them.
+fn permits(need: u64) -> Option<u32> {
+    u32::try_from(need)
+        .ok()
+        .filter(|need| *need as usize <= written::budget_bytes())
+}
+
+/// How long the recorder holds the sidecar of an object no publication took:
+/// past it, a job waiting for W takes that room ([`room`]).
+const KEPT_FOR: Duration = SIDECAR_RETRY;
+
+/// `need` permits of W, after those who asked before. While it waits, it
+/// gives back each minute what the recorder kept for objects that no
+/// publication took within `KEPT_FOR` ([`written::release`]), so that a commit
+/// that failed before its publication holds no room for good. None once the
+/// process closes W.
+async fn room(need: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let acquire = written::budget().acquire_many_owned(need);
+    tokio::pin!(acquire);
+    loop {
+        tokio::select! {
+            permit = &mut acquire => return permit.ok(),
+            () = tokio::time::sleep(Duration::from_secs(60)) => written::release(KEPT_FOR),
+        }
+    }
+}
+
+/// A sidecar written as it is produced: one PUT when it fits one part or
+/// `whole`, otherwise a multipart upload of parts of `part_bytes()`. Nothing
+/// of it is visible before [`Sink::finish`].
+struct Sink<'a> {
+    store: &'a dyn ObjectStore,
+    location: &'a Path,
+    buffer: Vec<u8>,
+    upload: Option<Box<dyn MultipartUpload>>,
+}
+
+impl<'a> Sink<'a> {
+    /// The sink of a sidecar of `len` bytes at `location`; none when it needs
+    /// parts and `store` has no multipart upload, as local storage has none.
+    async fn open(
+        store: &'a dyn ObjectStore,
+        location: &'a Path,
+        len: u64,
+        whole: bool,
+    ) -> object_store::Result<Option<Self>> {
+        let upload = if whole || len <= part_bytes() as u64 {
+            None
+        } else {
+            match store.put_multipart(location).await {
+                Ok(upload) => Some(upload),
+                Err(
+                    object_store::Error::NotSupported { .. }
+                    | object_store::Error::NotImplemented { .. },
+                ) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        };
+        Ok(Some(Self {
+            store,
+            location,
+            buffer: Vec::new(),
+            upload,
+        }))
+    }
+
+    /// Adds `bytes`, putting each full part as it fills.
+    async fn write(&mut self, mut bytes: &[u8]) -> object_store::Result<()> {
+        let Some(upload) = &mut self.upload else {
+            self.buffer.extend_from_slice(bytes);
+            return Ok(());
+        };
+        let part = part_bytes();
+        while !bytes.is_empty() {
+            let take = (part - self.buffer.len()).min(bytes.len());
+            self.buffer.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.buffer.len() == part {
+                upload
+                    .put_part(std::mem::take(&mut self.buffer).into())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the sidecar visible: its PUT, or the last part and the upload's
+    /// completion; an upload that fails is aborted.
+    async fn finish(mut self) -> object_store::Result<()> {
+        let buffer = std::mem::take(&mut self.buffer);
+        let Some(mut upload) = self.upload.take() else {
+            return self.store.put(self.location, buffer.into()).await.map(drop);
+        };
+        let mut done = Ok(());
+        if !buffer.is_empty() {
+            done = upload.put_part(buffer.into()).await;
+        }
+        if done.is_ok() {
+            done = upload.complete().await.map(drop);
+        }
+        if done.is_err() {
+            let _ = upload.abort().await;
+        }
+        done
+    }
+
+    /// Discards what it holds and the parts it put.
+    async fn abort(mut self) {
+        if let Some(mut upload) = self.upload.take() {
+            let _ = upload.abort().await;
+        }
+    }
+}
+
+/// What streaming a sidecar into a [`Sink`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Streamed {
+    /// It holds for the file's length and root: the sink has all of it.
+    Holds,
+    /// There is nothing to read.
+    Gone,
+    /// What was read is not of the file's length and root.
+    Mismatch,
+}
+
+/// Streams the file at `file` through its tree into `sink`, level 0 as it is
+/// built and the levels above it at the end.
+async fn from_file(
+    store: &dyn ObjectStore,
+    file: &Path,
+    size: u64,
+    digest: &str,
+    sink: &mut Sink<'_>,
+) -> object_store::Result<Streamed> {
+    let mut stream = match store.get(file).await {
+        Ok(result) => result.into_stream(),
+        Err(object_store::Error::NotFound { .. }) => return Ok(Streamed::Gone),
+        Err(error) => return Err(error),
+    };
+    let mut table = Table::keeping();
+    while let Some(bytes) = stream.try_next().await? {
+        for feed in bytes.chunks(FEED_BYTES) {
+            table.update(feed);
+            if table.len() > size {
+                return Ok(Streamed::Mismatch);
+            }
+            sink.write(&table.take_level0()).await?;
+        }
+    }
+    let len = table.len();
+    match table.finish_sidecar() {
+        (root, Some(rest)) if len == size && root == digest => {
+            for piece in rest {
+                sink.write(&piece).await?;
+            }
+            Ok(Streamed::Holds)
+        }
+        _ => Ok(Streamed::Mismatch),
+    }
+}
+
+/// Streams the sidecar at `from` into `sink` (none to check it alone),
+/// checked whole on the way against the file's `size` and `digest`. Its length
+/// is checked before any of it is read.
+async fn from_sidecar(
+    store: &dyn ObjectStore,
+    from: &Path,
+    size: u64,
+    digest: &str,
+    mut sink: Option<&mut Sink<'_>>,
+) -> object_store::Result<Streamed> {
+    let result = match store.get(from).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(Streamed::Gone),
+        Err(error) => return Err(error),
+    };
+    let total = sidecar_len(size);
+    if result.meta.size != total {
+        return Ok(Streamed::Mismatch);
+    }
+    let level0 = levels(size)
+        .first()
+        .map_or(0, |entries| entries * ENTRY_BYTES as u64);
+    // Level 0 read as a file has level 1 as its level 0, and the same top.
+    let (mut table, mut tail, mut read) = (Table::keeping(), Vec::new(), 0u64);
+    let mut stream = result.into_stream();
+    while let Some(bytes) = stream.try_next().await? {
+        if read + bytes.len() as u64 > total {
+            return Ok(Streamed::Mismatch);
+        }
+        let split = usize::try_from(level0.saturating_sub(read))
+            .map_or(bytes.len(), |rest| rest.min(bytes.len()));
+        let (level, rest) = bytes.split_at(split);
+        table.update(level);
+        if let Some(sink) = sink.as_deref_mut() {
+            sink.write(level).await?;
+        }
+        tail.extend_from_slice(rest);
+        read += bytes.len() as u64;
+    }
+    let (root, upper) = table.finish_levels();
+    let holds = read == total
+        && root == digest
+        && trailer(size, digest).is_some_and(|trailer| {
+            tail.len() == upper.iter().map(Vec::len).sum::<usize>() + trailer.len()
+                && tail.ends_with(&trailer)
+                && tail.starts_with(&upper.concat())
+        });
+    if !holds {
+        return Ok(Streamed::Mismatch);
+    }
+    if let Some(sink) = sink {
+        sink.write(&tail).await?;
+    }
+    Ok(Streamed::Holds)
 }
 
 /// The namespace a job writes into, and the incarnation it was made under.
@@ -379,57 +642,80 @@ async fn read(job: &Job, lane: usize) -> Outcome {
     let Some(_slot) = read_slot(lane).await else {
         return Outcome::Stopped;
     };
-    let need = sidecar_len(job.size);
-    let Some(need) = u32::try_from(need)
-        .ok()
-        .filter(|need| *need as usize <= written::budget_bytes())
-    else {
-        return Outcome::TooLarge;
-    };
-    if job.cancelled() {
-        return Outcome::Dropped;
-    }
-    let Ok(_budget) = written::budget().acquire_many_owned(need).await else {
-        return Outcome::Stopped;
-    };
-    let until = Instant::now() + retry();
-    let mut wait = Duration::from_millis(100);
+    let mut whole = false;
     loop {
-        match build(job).await {
-            Ok(Ok(parts)) => {
-                let payload: PutPayload = parts.into_iter().map(Bytes::from).collect();
-                return put(job, payload, until).await;
-            }
-            Ok(Err(outcome)) => return outcome,
-            Err(()) if Instant::now() + wait < until => {
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(Duration::from_secs(30));
-            }
-            Err(()) => return Outcome::RetryExhausted,
+        let Some(need) = permits(need(job.size, whole, false)) else {
+            return Outcome::TooLarge;
+        };
+        if job.cancelled() {
+            return Outcome::Dropped;
+        }
+        let Some(_budget) = room(need).await else {
+            return Outcome::Stopped;
+        };
+        match streamed(job, whole).await {
+            Some(outcome) => return outcome,
+            // No multipart upload: one PUT, with all of it in W.
+            None => whole = true,
         }
     }
 }
 
-/// The sidecar of the file, read whole, when it has the publication's length
-/// and root; an error when storage fails.
-async fn build(job: &Job) -> std::result::Result<std::result::Result<Vec<Vec<u8>>, Outcome>, ()> {
+/// Streams the file into its sidecar and writes it, again from the start
+/// with backoff until `retry()` when storage fails; none when it needs parts
+/// and the store has no multipart upload.
+async fn streamed(job: &Job, whole: bool) -> Option<Outcome> {
+    let until = Instant::now() + retry();
+    let mut wait = Duration::from_millis(100);
+    loop {
+        match stream_once(job, whole).await {
+            Ok(outcome) => return outcome,
+            Err(()) if Instant::now() + wait < until => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+            Err(()) => return Some(Outcome::RetryExhausted),
+        }
+    }
+}
+
+async fn stream_once(job: &Job, whole: bool) -> std::result::Result<Option<Outcome>, ()> {
     if job.cancelled() {
-        return Ok(Err(Outcome::Dropped));
+        return Ok(Some(Outcome::Dropped));
     }
-    let mut stream = match job.target.store.get(&job.target.file(&job.path)).await {
-        Ok(result) => result.into_stream(),
-        Err(object_store::Error::NotFound { .. }) => return Ok(Err(Outcome::FileGone)),
-        Err(_) => return Err(()),
+    let store = job.target.store.as_ref();
+    let len = sidecar_len(job.size);
+    let Some(mut sink) = Sink::open(store, &job.sidecar, len, whole)
+        .await
+        .map_err(drop)?
+    else {
+        return Ok(None);
     };
-    let mut table = Table::keeping();
-    while let Some(bytes) = stream.try_next().await.map_err(|_| ())? {
-        table.update(&bytes);
-    }
-    let size = table.len();
-    match table.finish_sidecar() {
-        (digest, Some(parts)) if size == job.size && digest == job.digest => Ok(Ok(parts)),
-        _ => Ok(Err(Outcome::Mismatch)),
-    }
+    let file = job.target.file(&job.path);
+    let outcome = match from_file(store, &file, job.size, &job.digest, &mut sink).await {
+        Ok(Streamed::Holds) => {
+            return match may_write(job).await {
+                Ok(true) => sink
+                    .finish()
+                    .await
+                    .map(|()| Some(Outcome::Written))
+                    .map_err(drop),
+                Ok(false) => {
+                    sink.abort().await;
+                    Ok(Some(Outcome::Dropped))
+                }
+                Err(()) => {
+                    sink.abort().await;
+                    Err(())
+                }
+            };
+        }
+        Ok(Streamed::Gone) => Ok(Some(Outcome::FileGone)),
+        Ok(Streamed::Mismatch) => Ok(Some(Outcome::Mismatch)),
+        Err(_) => Err(()),
+    };
+    sink.abort().await;
+    outcome
 }
 
 /// Writes the sidecar, unless the namespace is gone or being deleted, retrying
@@ -449,25 +735,28 @@ async fn put(job: &Job, payload: PutPayload, until: Instant) -> Outcome {
 }
 
 async fn put_once(job: &Job, payload: PutPayload) -> std::result::Result<Outcome, ()> {
-    #[cfg(test)]
-    tests::before_put(&job.path).await;
-    if job.cancelled() {
+    if !may_write(job).await? {
         return Ok(Outcome::Dropped);
     }
-    let target = &job.target;
-    match gone(target).await {
-        Ok(true) => return Ok(Outcome::Dropped),
-        Ok(false) => {}
-        Err(_) => return Err(()),
-    }
-    #[cfg(test)]
-    tests::after_check(&job.path).await;
-    target
+    job.target
         .store
         .put(&job.sidecar, payload)
         .await
         .map(|_| Outcome::Written)
         .map_err(|_| ())
+}
+
+/// Whether the job may make its sidecar visible now: false when its namespace
+/// is gone or being deleted ([`gone`]); an error when storage fails.
+async fn may_write(job: &Job) -> std::result::Result<bool, ()> {
+    #[cfg(test)]
+    tests::before_put(&job.path).await;
+    if job.cancelled() || gone(&job.target).await.map_err(drop)? {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    tests::after_check(&job.path).await;
+    Ok(true)
 }
 
 /// Whether the namespace of `target` is gone for its jobs: no head, a head of
@@ -504,13 +793,8 @@ pub(crate) fn after_acquire(config: &Config, head: &ServingHead) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    {
-        let mut state = state();
-        let now = Instant::now();
-        if (state.scanned.get(&target.space)).is_some_and(|at| now < *at + REPAIR_SCAN) {
-            return;
-        }
-        state.scanned.insert(target.space.clone(), now);
+    if !due(&target) {
+        return;
     }
     let scan = Scanning::start(&target);
     let (config, head) = (config.clone(), head.clone());
@@ -520,6 +804,18 @@ pub(crate) fn after_acquire(config: &Config, head: &ServingHead) {
             let _ = scan_of(&target, &manifest).await;
         }
     });
+}
+
+/// Whether the namespace of `target` was not scanned in this process within
+/// `REPAIR_SCAN`; if so, it counts as scanned now.
+fn due(target: &Target) -> bool {
+    let mut state = state();
+    let now = Instant::now();
+    if (state.scanned.get(&target.space)).is_some_and(|at| now < *at + REPAIR_SCAN) {
+        return false;
+    }
+    state.scanned.insert(target.space.clone(), now);
+    true
 }
 
 /// A scan counted as running, so that a drain waits for what it queues.
@@ -544,9 +840,28 @@ impl Drop for Scanning {
 
 /// Lists `pages/` once and queues, in the repair lane, every file of
 /// `manifest` above the threshold without a sidecar of its size. Returns how
-/// many it found without one.
+/// many it queued.
 pub(crate) async fn scan_of(target: &Target, manifest: &ContentManifest) -> Result<usize> {
     let _scan = Scanning::start(target);
+    let (missing, _) = listed(target, manifest).await?;
+    queue(target, &missing);
+    Ok(missing.len())
+}
+
+/// The files of `manifest` above the threshold without a sidecar of its size
+/// in one listing of `pages/`, and those with one and its key. It lists
+/// nothing when there is no such file.
+async fn listed<'a>(
+    target: &Target,
+    manifest: &'a ContentManifest,
+) -> Result<(Vec<&'a FileRef>, Vec<(&'a FileRef, String)>)> {
+    let large: Vec<_> = (manifest.files.iter())
+        .filter(|file| file.size_bytes > SIDECAR_MIN_BYTES)
+        .filter_map(|file| Some((file, sidecar_key(&file.path, &file.digest)?)))
+        .collect();
+    if large.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     #[cfg(test)]
     tests::before_list(&target.space).await;
     let pages = target.root.clone().join("pages");
@@ -560,50 +875,108 @@ pub(crate) async fn scan_of(target: &Target, manifest: &ContentManifest) -> Resu
         .try_collect()
         .await
         .map_err(|_| WriterError::StorageUnavailable)?;
-    let mut missing = 0;
-    for file in &manifest.files {
-        if file.size_bytes <= SIDECAR_MIN_BYTES {
-            continue;
-        }
-        let Some(key) = sidecar_key(&file.path, &file.digest) else {
-            continue;
-        };
-        if listed.get(&key) != Some(&sidecar_len(file.size_bytes)) {
-            missing += 1;
-            enqueue(
-                target,
-                &file.path,
-                file.size_bytes,
-                &file.digest,
-                How::Repair,
-            );
+    let (mut missing, mut present) = (Vec::new(), Vec::new());
+    for (file, key) in large {
+        match listed.get(&key) == Some(&sidecar_len(file.size_bytes)) {
+            true => present.push((file, key)),
+            false => missing.push(file),
         }
     }
-    Ok(missing)
+    Ok((missing, present))
 }
 
-/// After a publication whose files came from an older one, as a restore
-/// publishes them: scans `manifest` in the background, whenever the last scan
-/// of the namespace was, since no job was queued for those files.
-pub(crate) fn scan_published(config: &Config, incarnation: &str, manifest: ContentManifest) {
+/// Of `present`, the files whose sidecar does not hold, each read whole.
+async fn broken<'a>(
+    target: &Target,
+    present: Vec<(&'a FileRef, String)>,
+) -> Result<Vec<&'a FileRef>> {
+    let broken = crate::io::bounded(present, |(file, key)| async move {
+        // One that W cannot check, no job could write either.
+        let Some(need) = permits(need(file.size_bytes, false, true)) else {
+            return Ok(None);
+        };
+        let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;
+        let location = Path::from(format!("{}/{key}", target.root));
+        let store = target.store.as_ref();
+        match from_sidecar(store, &location, file.size_bytes, &file.digest, None).await {
+            Ok(Streamed::Holds) => Ok(None),
+            Ok(Streamed::Gone | Streamed::Mismatch) => Ok(Some(file)),
+            Err(_) => Err(WriterError::StorageUnavailable),
+        }
+    })
+    .await?;
+    Ok(broken.into_iter().flatten().collect())
+}
+
+/// Queues the sidecar of each of `files` in the repair lane.
+fn queue(target: &Target, files: &[&FileRef]) {
+    for file in files {
+        enqueue(
+            target,
+            &file.path,
+            file.size_bytes,
+            &file.digest,
+            How::Repair,
+        );
+    }
+}
+
+/// Under the lease of a publication whose files came from an older one, as a
+/// restore publishes them: scans `manifest`, for whose files no job was
+/// queued, before the lease is given back. It is the lease's one scan: none
+/// when the namespace was scanned within `REPAIR_SCAN`, and the restore takes
+/// its lease without one ([`crate::lease::LeaseGuard::with_unscanned`]).
+pub(crate) async fn scan_published(config: &Config, incarnation: &str, manifest: &ContentManifest) {
     let Ok(target) = Target::of(config, incarnation) else {
         return;
     };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let scan = Scanning::start(&target);
-    runtime.spawn(async move {
-        let _scan = scan;
-        let _ = scan_of(&target, &manifest).await;
-    });
+    if due(&target) {
+        let _ = scan_of(&target, manifest).await;
+    }
+}
+
+/// The sidecar jobs of a publication, queued only once its head is written
+/// ([`Pending::start`]): no job reads or writes for a file that no head
+/// publishes. Dropped, it queues none, and gives back the room in W of the
+/// sidecars the recorder kept.
+#[must_use]
+pub(crate) struct Pending {
+    target: Target,
+    jobs: Vec<(String, u64, String, How)>,
+}
+
+impl Pending {
+    pub(crate) fn new(target: Target) -> Self {
+        Self {
+            target,
+            jobs: Vec::new(),
+        }
+    }
+
+    /// The sidecar of the file at `path`, to queue with [`enqueue`].
+    pub(crate) fn push(&mut self, path: &str, size: u64, digest: &str, how: How) {
+        if size > SIDECAR_MIN_BYTES {
+            self.jobs
+                .push((path.to_owned(), size, digest.to_owned(), how));
+        }
+    }
+
+    /// Queues every job: the head that publishes their files is written.
+    pub(crate) fn start(self) {
+        for (path, size, digest, how) in self.jobs {
+            enqueue(&self.target, &path, size, &digest, how);
+        }
+    }
 }
 
 /// Writes into the namespace at `to` the sidecar of each file of `manifest`
 /// above the threshold, before its head exists: the source's (at `from`),
-/// checked whole on the way, or one built from the copied file when the
-/// source has none that holds. A copied file without the manifest's length
-/// and root is `CopyIncomplete`. A file too large for any sidecar has none.
+/// checked whole against `manifest`'s length and root as it streams, or one
+/// built from the copied file when the source has none that holds. The
+/// manifest's digests are of the copied bytes ([`super::commit`]'s inventory
+/// reads back a file this process did not write), so neither stands for other
+/// bytes. A copied file without the manifest's length and root is
+/// `CopyIncomplete`. A file whose sidecar needs more than W has none.
 pub(crate) async fn copy_into(
     from: (&dyn ObjectStore, &Path),
     to: (&dyn ObjectStore, &Path),
@@ -617,47 +990,45 @@ pub(crate) async fn copy_into(
         let Some(key) = sidecar_key(&file.path, &file.digest) else {
             return Err(WriterError::CopyIncomplete);
         };
-        let need = sidecar_len(file.size_bytes);
-        let Some(need) = u32::try_from(need)
-            .ok()
-            .filter(|need| *need as usize <= written::budget_bytes())
-        else {
-            return Ok(());
-        };
-        let _budget = written::budget()
-            .acquire_many_owned(need)
-            .await
-            .map_err(|_| WriterError::RuntimeUnavailable)?;
-        let source = match from.0.get(&Path::from(format!("{}/{key}", from.1))).await {
-            Ok(object) => Some(object.bytes().await?),
-            Err(object_store::Error::NotFound { .. }) => None,
-            Err(_) => return Err(WriterError::StorageUnavailable),
-        };
-        let payload: PutPayload = match source {
-            Some(bytes)
-                if fyrr_core::pages::sidecar_holds(&bytes, file.size_bytes, &file.digest) =>
-            {
-                bytes.into()
-            }
-            _ => {
-                let location = Path::from(format!("{}/dataset.lance/{}", to.1, file.path));
-                let mut stream = to.0.get(&location).await?.into_stream();
-                let mut table = Table::keeping();
-                while let Some(bytes) = stream.try_next().await? {
-                    table.update(&bytes);
-                }
-                let size = table.len();
-                match table.finish_sidecar() {
-                    (digest, Some(parts)) if size == file.size_bytes && digest == file.digest => {
-                        parts.into_iter().map(Bytes::from).collect()
-                    }
-                    _ => return Err(WriterError::CopyIncomplete),
+        let (size, digest) = (file.size_bytes, file.digest.as_str());
+        let source = Path::from(format!("{}/{key}", from.1));
+        let location = Path::from(format!("{}/{key}", to.1));
+        let copied = Path::from(format!("{}/dataset.lance/{}", to.1, file.path));
+        let len = sidecar_len(size);
+        let mut whole = false;
+        loop {
+            let Some(need) = permits(need(size, whole, true)) else {
+                return Ok(());
+            };
+            let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;
+            let Some(mut sink) = Sink::open(to.0, &location, len, whole).await? else {
+                whole = true;
+                continue;
+            };
+            match from_sidecar(from.0, &source, size, digest, Some(&mut sink)).await {
+                Ok(Streamed::Holds) => return Ok(sink.finish().await?),
+                Ok(Streamed::Gone | Streamed::Mismatch) => sink.abort().await,
+                Err(error) => {
+                    sink.abort().await;
+                    return Err(error.into());
                 }
             }
-        };
-        to.0.put(&Path::from(format!("{}/{key}", to.1)), payload)
-            .await?;
-        Ok(())
+            let Some(mut sink) = Sink::open(to.0, &location, len, whole).await? else {
+                whole = true;
+                continue;
+            };
+            return match from_file(to.0, &copied, size, digest, &mut sink).await {
+                Ok(Streamed::Holds) => Ok(sink.finish().await?),
+                Ok(Streamed::Gone | Streamed::Mismatch) => {
+                    sink.abort().await;
+                    Err(WriterError::CopyIncomplete)
+                }
+                Err(error) => {
+                    sink.abort().await;
+                    Err(error.into())
+                }
+            };
+        }
     })
     .await
     .map(drop)
@@ -665,14 +1036,17 @@ pub(crate) async fn copy_into(
 
 /// `writer repair-sidecars`: queues the sidecar of every file of the served
 /// publication that has none, and waits until each is written. It takes the
-/// lease to find them and gives it back before it waits. A job dropped
+/// lease only to list them, and gives it back before it reads or writes a
+/// sidecar. A job dropped
 /// meanwhile makes it take the lease and look again: the namespace deleted,
-/// or created again, is `namespace_deleting`. It answers once a scan finds
-/// none missing, or fails with `file_digest_mismatch` or `sidecar_too_large`.
+/// or created again, is `namespace_deleting`. Its first scan reads every
+/// sidecar whole, so that one of the right length that does not hold is
+/// written again. It answers once a scan finds none missing, or fails with
+/// `file_digest_mismatch` or `sidecar_too_large`.
 pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
     let until = Instant::now() + retry();
     let mut incarnation = None;
-    let mut written = 0;
+    let (mut written, mut first) = (0, true);
     loop {
         let held = loop {
             match crate::lease::Held::acquire_unscanned(config).await {
@@ -692,7 +1066,7 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
             }
             let target = Target::of(config, &head.incarnation)?;
             let Some(pointer) = &head.content else {
-                return Ok((target, 0));
+                return Ok((target, Vec::new(), Vec::new()));
             };
             let manifest = fyrr_reader::storage::read_manifest(
                 target.store.as_ref(),
@@ -700,12 +1074,29 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
                 &pointer.manifest,
             )
             .await?;
-            let missing = scan_of(&target, &manifest).await?;
-            Ok((target, missing))
+            let (missing, present) = listed(&target, &manifest).await?;
+            let owned = |file: &FileRef| file.clone();
+            let present = (present.into_iter())
+                .map(|(file, key)| (owned(file), key))
+                .collect::<Vec<_>>();
+            Ok((target, missing.into_iter().map(owned).collect(), present))
         }
         .await;
         held.release().await?;
-        let (target, missing) = scanned?;
+        let (target, mut missing, present) = scanned?;
+        // The first look reads every sidecar whole; one that a job wrote
+        // since was checked as it was written.
+        if std::mem::take(&mut first) {
+            let present = present.iter().map(|(file, key)| (file, key.clone()));
+            missing.extend(
+                broken(&target, present.collect())
+                    .await?
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+        queue(&target, &missing.iter().collect::<Vec<_>>());
+        let missing = missing.len();
         let tally = finished(&target).await;
         written += tally.written;
         if let Some(error) = tally.failure() {

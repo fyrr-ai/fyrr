@@ -162,15 +162,22 @@ fn a_sidecar_holds_every_level_and_its_trailer() {
     for len in [(1 << 20) + 1, 3 << 20, (256 << 20) + 4097] {
         let bytes = sample(len);
         let mut table = Table::keeping();
+        // Level 0 taken as it is built, as a streamed sidecar takes it.
+        let (mut streamed, mut taken) = (Table::keeping(), Vec::new());
         let mut rest = &bytes[..];
         while !rest.is_empty() {
             let take = (rng.below(1 << 20) as usize + 1).min(rest.len());
             table.update(&rest[..take]);
+            streamed.update(&rest[..take]);
+            taken.extend(streamed.take_level0());
             rest = &rest[take..];
         }
         let (digest, sidecar) = table.finish_sidecar();
         assert_eq!(digest, reference(&bytes, PAGE_BYTES, CHUNK_ENTRIES));
         let sidecar = sidecar.unwrap().concat();
+        let (root, rest) = streamed.finish_sidecar();
+        taken.extend(rest.unwrap().concat());
+        assert_eq!((root, &taken), (digest.clone(), &sidecar), "{len}");
         let expected = reference_levels(&bytes);
         assert_eq!(expected.len(), levels(len as u64).len());
         let (tree, end) = sidecar.split_at(sidecar.len() - TRAILER_BYTES);

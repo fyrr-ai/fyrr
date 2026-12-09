@@ -31,7 +31,8 @@ pub(crate) async fn restore(config: &Config, publication: &str) -> Result<serde_
     if let Some(head) = fyrr_reader::storage::optional_head(config).await? {
         restorable(config, &head).await?;
     }
-    crate::lease::LeaseGuard::with(config, |lease| async move {
+    // Its one scan is of what it publishes ([`crate::sidecars::scan_published`]).
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         restorable(config, &lease.head().await?).await?;
         // Keep the native publication future off the caller's stack.
         Box::pin(restore_held(config, &lease, publication)).await
@@ -61,7 +62,7 @@ pub(crate) async fn restore_missing_head(config: &Config) -> Result<serde_json::
         return Ok(serde_json::json!({"restored": false}));
     }
     recoverable(config, &head).await?;
-    crate::lease::LeaseGuard::with(config, |lease| async move {
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         Box::pin(restore_missing_held(config, &lease)).await
     })
     .await
@@ -160,7 +161,7 @@ pub(super) async fn restore_missing_held(
         },
     )
     .await?;
-    crate::sidecars::scan_published(config, &incarnation, manifest);
+    crate::sidecars::scan_published(config, &incarnation, &manifest).await;
     Ok(serde_json::json!({
         "restored": true,
         "lance_version": missing.lance_version,
@@ -389,7 +390,7 @@ pub(super) async fn restore_held(
     .await?;
     let version = manifest.lance_version;
     // Its files come from `target`, so no job was queued for their sidecars.
-    crate::sidecars::scan_published(config, &incarnation, manifest);
+    crate::sidecars::scan_published(config, &incarnation, &manifest).await;
     Ok(serde_json::json!({
         "restored": true,
         "lance_version": version,

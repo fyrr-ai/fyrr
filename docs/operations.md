@@ -143,8 +143,11 @@ removes unreadable rows, compacts fragments, updates indexes and deletes
 retired versions, old envelopes, the publication manifests that only older
 versions named, the member, container grant and directory objects that no
 head of the last hour names, and the [sidecars](#sidecars) older than an hour
-that no kept publication lists, with one more `LIST` of `pages/`. A run that
-cannot read every kept manifest deletes no sidecar.
+that no kept publication lists, with one more `LIST` of `pages/` and no
+further read of a manifest: it takes the files of each kept publication from
+the manifests the run reads anyway. A run that cannot read every kept manifest
+deletes no sidecar. A namespace without a publication, such as one created
+again, keeps no old sidecar.
 Whether a version that leaves the window while a run is under way is deleted by
 that run or the next one depends on when the run reads its history.
 Before it deletes from what a listing of publication manifests, policy or
@@ -178,22 +181,40 @@ content.
 
 A file of a version larger than 1 MiB gets a sidecar,
 `namespaces/<ns>/pages/<path>.<digest>`: the levels of the page tree whose
-root is the file's digest in the manifest, about 1/128 of the file. The writer
-that published the file writes it in the background, after the publication, so
-it never delays a commit: from the tree it kept while the file went to storage,
-or, when its 64 MiB of sidecar memory were taken, by reading the file back.
-It checks the file's length and digest first, and writes nothing for other
-bytes (`file_digest_mismatch` in the log). A one-shot command such as
-`writer commit` waits up to 30 s for its sidecars before it exits.
+root is the file's digest in the manifest, about 1/256 of the file. The writer
+that published the file writes it in the background once the head that
+publishes the file is written, so it never delays a commit and is never
+written for a publication that failed: from the tree it kept while the file
+went to storage, or, when its 64 MiB of sidecar memory were taken, by reading
+the file back. A read-back streams level 0 of the tree to storage as it is
+built, in 5 MiB parts of a multipart upload once the sidecar is larger than
+one part (files above about 1.25 GiB), and completes the upload only once the
+file's length and digest are the manifest's; other bytes get no sidecar
+(`file_digest_mismatch` in the log). It holds one part and the levels above 0
+of the sidecar memory, about 5.3 MiB for a 20 GiB file. A tree kept for a
+file that no publication takes within 10 minutes, as of a commit that failed
+before its publication, gives its memory back to a read-back that waits for it,
+and the file is read back if it is published later. A one-shot command such
+as `writer commit` waits up to 30 s for its sidecars before it exits.
 
 A sidecar can be missing: after a crash, a one-shot command that exited
-first, a job that a delete stopped, or a file of more than about 16 GiB
-(`sidecar_too_large`). A writer that takes the lease to publish content
-(`commit`, `serve`, `maintain`, `restore`, the write API) lists `pages/` in the
-background at most every 5 minutes per process and namespace, and writes the
-missing ones; `writer repair-sidecars` does so at once and waits. Other
-commands that take the lease (sources, secrets, SCIM, `read-only`, a delete)
-do not list. No reader reads a sidecar yet.
+first, a job that a delete stopped, or a file of more than about 3.7 TiB
+(`sidecar_too_large`). Local storage has no multipart upload: there a sidecar
+is one write, and a file of more than about 16 GiB has none. A writer that
+takes the lease to publish content (`commit`, `serve`, `maintain`, the write
+API) lists `pages/` in the background at most every 5 minutes per process and
+namespace, and writes the missing ones. `writer restore` lists instead after
+it publishes, under its lease, for the files it restored, within the same
+5 minutes. `writer repair-sidecars` lists at once, reads every sidecar whole
+to find one of the right length that does not hold, and waits until the
+missing ones are written. Other commands that take the lease (sources,
+secrets, SCIM, `read-only`, a delete) do not list. No reader reads a sidecar
+yet.
+
+A job that stops during a multipart upload leaves an incomplete upload, which
+S3 bills as storage until it is aborted: give the bucket the lifecycle rule
+`AbortIncompleteMultipartUpload` after 1 day for the prefix `namespaces/`
+([deployment](deployment.md)). It removes no object.
 
 Sidecars are derived. A sidecar job writes nothing once the head is gone, is
 of another incarnation, or a delete holds its lease; a delete that failed does

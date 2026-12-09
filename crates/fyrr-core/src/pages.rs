@@ -196,6 +196,17 @@ impl Table {
         self.kept.is_some()
     }
 
+    /// Takes the entries of level 0 kept so far, so that a sidecar streams
+    /// level 0 as it is built: [`Table::finish_levels`] and
+    /// [`Table::finish_sidecar`] then hold only the entries kept after it.
+    pub fn take_level0(&mut self) -> Vec<u8> {
+        self.kept
+            .as_mut()
+            .and_then(|kept| kept.first_mut())
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Bytes of the levels kept so far.
     pub fn kept_bytes(&self) -> usize {
         self.kept.iter().flatten().map(Vec::len).sum()

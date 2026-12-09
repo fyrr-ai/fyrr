@@ -84,8 +84,15 @@ fn reserve(budget: &Arc<Semaphore>, held: &mut Option<OwnedSemaphorePermit>, byt
 /// clone shares what is recorded.
 #[derive(Debug, Clone)]
 pub struct Recorder {
-    map: Arc<Mutex<HashMap<String, Written>>>,
+    map: Arc<Mutex<HashMap<String, Entry>>>,
     budget: Arc<Semaphore>,
+}
+
+/// What was written at a path, and when.
+#[derive(Debug)]
+struct Entry {
+    written: Written,
+    at: std::time::Instant,
 }
 
 impl Default for Recorder {
@@ -114,6 +121,14 @@ pub fn take(path: &str) -> Option<Written> {
     RECORDER.get()?.take(path)
 }
 
+/// Gives back the budget of the sidecars kept for objects recorded at least
+/// `age` ago, as [`Recorder::release`].
+pub fn release(age: std::time::Duration) {
+    if let Some(recorder) = RECORDER.get() {
+        recorder.release(age);
+    }
+}
+
 /// Forgets what was written under the dataset at `uri`, as [`Recorder::forget`].
 pub fn forget(uri: &str) {
     if let Some(recorder) = RECORDER.get() {
@@ -140,7 +155,21 @@ impl Recorder {
         }
     }
     pub fn take(&self, path: &str) -> Option<Written> {
-        crate::sync::lock(&self.map).remove(path)
+        crate::sync::lock(&self.map)
+            .remove(path)
+            .map(|entry| entry.written)
+    }
+    /// Drops the sidecars of the objects recorded at least `age` ago, and the
+    /// budget they hold: an object no publication took by then, such as one
+    /// of a commit that failed before its publication, holds none of the
+    /// budget any longer. Its digest stays; a publication that takes it later
+    /// reads its sidecar back.
+    pub fn release(&self, age: std::time::Duration) {
+        for entry in crate::sync::lock(&self.map).values_mut() {
+            if entry.at.elapsed() >= age {
+                entry.written.sidecar = None;
+            }
+        }
     }
     /// Forgets every object under the dataset at `uri` (as `dataset_uri` names
     /// it): one this process wrote but did not publish, after the publication
@@ -185,7 +214,8 @@ impl Recorder {
         if map.len() >= LIMIT {
             map.clear();
         }
-        map.insert(path.to_owned(), written);
+        let at = std::time::Instant::now();
+        map.insert(path.to_owned(), Entry { written, at });
     }
     /// What `from` holds is at `to` now (moved, or copied when `keep`): its
     /// digest, or none when this process did not write it, so that a stale
@@ -194,10 +224,13 @@ impl Recorder {
     fn relocate(&self, from: &str, to: &str, keep: bool) {
         let mut map = crate::sync::lock(&self.map);
         let written = if keep {
-            map.get(from).map(|written| Written {
-                size: written.size,
-                digest: written.digest.clone(),
-                sidecar: None,
+            map.get(from).map(|entry| Entry {
+                written: Written {
+                    size: entry.written.size,
+                    digest: entry.written.digest.clone(),
+                    sidecar: None,
+                },
+                at: entry.at,
             })
         } else {
             map.remove(from)

@@ -16,7 +16,7 @@ use fyrr_core::publication::{ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, Se
 use fyrr_reader::storage::{namespace_store, pinned};
 use lance::dataset::cleanup::CleanupPolicy;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// At most the keys of one page of an S3 listing: the history cleanup takes what a listing
@@ -574,9 +574,12 @@ pub(super) async fn cleanup_versions(
     log_read: &mut commit::Read,
     head: &ServingHead,
     kept: &[Arc<Kept>],
+    chain: &mut Chain,
 ) -> Result<(usize, usize, usize, bool)> {
     if head.content.is_none() {
-        return Ok((0, 0, 0, true));
+        // A namespace created again keeps no late sidecar of the one before.
+        let orphans = orphan_sidecars(config, lease, log_read, head, kept, chain).await?;
+        return Ok((orphans, 0, 0, true));
     }
     let dataset = pinned(config, head).await?;
     let versions: BTreeSet<_> = kept.iter().map(|m| m.lance_version).collect();
@@ -693,7 +696,7 @@ pub(super) async fn cleanup_versions(
     durability.finish().await?;
     // Complete: nothing the plan found remains, protected files aside.
     let complete = listed_all && removed == candidates.len();
-    let orphans = orphan_sidecars(config, lease, log_read, head, kept).await?;
+    let orphans = orphan_sidecars(config, lease, log_read, head, kept, chain).await?;
     Ok((
         removed + orphans,
         protected_count,
@@ -709,41 +712,42 @@ pub(super) async fn cleanup_versions(
 /// deleted namespace, and one whose file version cleanup removed. A sidecar of
 /// a publication in flight is younger than the grace. Nothing is removed when
 /// a retained manifest cannot be read.
+///
+/// It reads no manifest a run read already: the served one is held
+/// ([`commit::served_files`]), and `chain` holds the files of each it read
+/// ([`unneeded`]).
 pub(super) async fn orphan_sidecars(
     config: &Config,
     lease: &LeaseGuard,
     log_read: &mut commit::Read,
     head: &ServingHead,
     kept: &[Arc<Kept>],
+    chain: &mut Chain,
 ) -> Result<usize> {
     let (store, root) = namespace_store(config)?;
     let listed: Vec<_> = store
         .list(Some(&root.clone().join("pages")))
         .try_collect()
         .await?;
-    let mut orphans: Vec<_> = listed
+    let orphans: HashMap<Of, Path> = listed
         .into_iter()
         .filter_map(|object| {
             let key = fyrr_reader::storage::relative_path(&object.location, &root);
             let (path, digest) = fyrr_core::pages::sidecar_of(&key)?;
             let old = age(object.last_modified).is_some_and(|age| age >= VERSION_GRACE);
-            old.then(|| (object.location, (path.to_owned(), digest)))
+            old.then(|| ((path.to_owned(), digest), object.location))
         })
         .collect();
     if orphans.is_empty() {
         return Ok(0);
     }
-    let mut needed = BTreeSet::new();
-    for manifest in kept {
-        let path = format!("publications/{}.json", manifest.publication_id);
-        match fyrr_reader::storage::read_manifest(store.as_ref(), &root, &path).await {
-            Ok(manifest) => needed.extend(manifest.files.into_iter().map(|f| (f.path, f.digest))),
-            Err(_) => return Ok(0),
-        }
-    }
-    orphans.retain(|(_, file)| !needed.contains(file));
+    let served = commit::served_files(config, head).await?;
+    let retained = (store.as_ref(), &root, kept);
+    let Some(orphans) = unneeded(served.as_deref(), chain, retained, orphans).await else {
+        return Ok(0);
+    };
     let mut deleted = 0;
-    let objects = futures::stream::iter(orphans.into_iter().map(|(location, _)| Ok(location)));
+    let objects = futures::stream::iter(orphans.into_values().map(Ok));
     let start = std::time::Instant::now();
     delete_each(
         config,
@@ -757,6 +761,49 @@ pub(super) async fn orphan_sidecars(
     )
     .await?;
     Ok(deleted)
+}
+
+/// What a sidecar is of: the path of a file and its digest.
+type Of = (String, String);
+
+/// Of `orphans`, the sidecars that neither `served` nor a publication of
+/// `kept` (whose manifests are at `root` in the store) needs; none when a
+/// manifest it reads cannot be read. A publication of `kept` that `chain`
+/// read is not read again: `chain` names the newest publication it read that
+/// lists each file, and `kept` holds every publication from the oldest it
+/// keeps up to the head, so that file is needed exactly when that publication
+/// is kept. Only one `chain` has not read is read, once, and then held there.
+async fn unneeded(
+    served: Option<&ContentManifest>,
+    chain: &mut Chain,
+    (store, root, kept): (&dyn ObjectStore, &Path, &[Arc<Kept>]),
+    mut orphans: HashMap<Of, Path>,
+) -> Option<HashMap<Of, Path>> {
+    for file in served.iter().flat_map(|manifest| &manifest.files) {
+        orphans.remove(&(file.path.clone(), file.digest.clone()));
+    }
+    let retained: HashSet<&str> = kept.iter().map(|m| m.publication_id.as_str()).collect();
+    chain
+        .sidecars
+        .retain(|_, (_, publication)| retained.contains(publication.as_str()));
+    orphans.retain(|file, _| !chain.sidecars.contains_key(file));
+    for manifest in kept {
+        if orphans.is_empty() {
+            break;
+        }
+        if chain.read.contains_key(&manifest.publication_id) {
+            continue;
+        }
+        let path = format!("publications/{}.json", manifest.publication_id);
+        let read = fyrr_reader::storage::read_manifest(store, root, &path)
+            .await
+            .ok()?;
+        for file in &read.files {
+            orphans.remove(&(file.path.clone(), file.digest.clone()));
+        }
+        chain.insert(&path, read);
+    }
+    Some(orphans)
 }
 
 #[cfg(test)]
@@ -828,11 +875,13 @@ mod tests {
         };
         let before = listed().await;
         let both = kept(&[&manifest, &unreadable]);
-        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &both);
+        let mut chain = Chain::default();
+        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &both, &mut chain);
         assert_eq!(gone.await.unwrap(), 0);
         assert_eq!(listed().await, before);
         let one = kept(&[&manifest]);
-        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &one);
+        let mut chain = Chain::default();
+        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &one, &mut chain);
         assert_eq!(gone.await.unwrap(), 2);
         let mut left = vec![retained, young];
         left.sort();
@@ -840,5 +889,68 @@ mod tests {
         assert!(!listed().await.contains(&other_bytes) && !listed().await.contains(&no_file));
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The orphan step reads no manifest that the run's chain read: a missing
+    /// manifest shows any read. It reads one the chain has not, once, and a
+    /// sidecar whose newest publication is no longer kept is an orphan. Only
+    /// the newer publication lists the file.
+    #[tokio::test]
+    async fn the_orphan_step_reads_no_manifest_the_chain_read() {
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/needed");
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        let digest = fyrr_core::pages::digest(b"a");
+        manifest.files = vec![fyrr_core::envelope::FileRef {
+            path: "data/a.lance".into(),
+            size_bytes: 2 << 20,
+            digest: digest.clone(),
+        }];
+        let path = format!("publications/{}.json", manifest.publication_id);
+        let mut older = manifest.clone();
+        older.publication_id = format!("pub-{}", "1".repeat(32));
+        older.sequence -= 1;
+        older.files.clear();
+        let sidecar: Of = ("data/a.lance".into(), digest);
+        let kept = |manifests: &[&ContentManifest]| -> Vec<Arc<Kept>> {
+            manifests
+                .iter()
+                .map(|manifest| Arc::new(Kept::from((*manifest).clone())))
+                .collect()
+        };
+        let (newer, none) = (kept(&[&manifest, &older]), kept(&[&older]));
+        let left = async |chain: &mut Chain, kept: &[Arc<Kept>]| {
+            let orphans = HashMap::from([(sidecar.clone(), Path::from("x"))]);
+            let retained = (&store as &dyn ObjectStore, &root, kept);
+            let left = unneeded(None, chain, retained, orphans).await;
+            left.map(|left| left.into_keys().collect::<Vec<_>>())
+        };
+        // Neither manifest stored: a read fails.
+        assert_eq!(left(&mut Chain::default(), &newer).await, None);
+        // The run's chain read both: nothing is read.
+        let mut chain = Chain::default();
+        chain.insert(&path, manifest.clone());
+        let older_path = format!("publications/{}.json", older.publication_id);
+        chain.insert(&older_path, older.clone());
+        assert_eq!(left(&mut chain, &newer).await, Some(Vec::new()));
+        // One the chain did not read is read once, then held.
+        let mut chain = Chain::default();
+        chain.insert(&older_path, older.clone());
+        let location = root
+            .clone()
+            .join("publications")
+            .join(format!("{}.json", manifest.publication_id));
+        store
+            .put(&location, fyrr_core::write_contract(&manifest).into())
+            .await
+            .unwrap();
+        assert_eq!(left(&mut chain, &newer).await, Some(Vec::new()));
+        store.delete(&location).await.unwrap();
+        assert_eq!(left(&mut chain, &newer).await, Some(Vec::new()));
+        // Its newest publication no longer kept: an orphan, with no read.
+        assert_eq!(left(&mut chain, &none).await, Some(vec![sidecar.clone()]));
     }
 }
