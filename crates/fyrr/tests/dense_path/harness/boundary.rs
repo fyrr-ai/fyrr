@@ -655,6 +655,14 @@ pub(super) fn keep(report: &str) {
     }
 }
 
+/// The text of `config` with a lease that lives an hour: no renewal (a third
+/// of it) falls inside a measured window, however slow the host, and the
+/// exact writes of `as_measured` stay exact.
+pub(super) fn unrenewed(config: &Path) -> String {
+    let text = std::fs::read_to_string(config).unwrap();
+    format!("{text}\n# fyrr-test-lease-ttl = 1h\n")
+}
+
 /// Asserts the requests of `what` by method and kind (`by_kind`) against what
 /// was measured: each write exactly, each read at most, and no kind that
 /// `measured` does not name.

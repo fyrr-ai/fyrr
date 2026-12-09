@@ -1061,6 +1061,7 @@ async fn scim_requests_on(backend: Option<Backend>) {
         None => fixture(),
     };
     publish_initial(&worker, &commit, &root);
+    std::fs::write(&commit, super::boundary::unrenewed(&commit)).unwrap();
     let service = Service::start(&commit, &root).await;
     let first = service
         .request(

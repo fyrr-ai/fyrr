@@ -3,7 +3,7 @@
 //! change that adds requests fails this test until the budget is raised on
 //! purpose.
 use super::boundary::{BoundaryHook, proxy_at_boundary};
-use super::boundary::{as_measured, by_kind, keep, writes_storage};
+use super::boundary::{as_measured, by_kind, keep, unrenewed, writes_storage};
 use super::mirror::{EXTRA, KEPT, served, sync_texts};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};

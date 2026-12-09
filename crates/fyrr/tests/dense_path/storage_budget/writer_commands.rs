@@ -46,7 +46,7 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
         .unwrap();
     assert!(first.status.success(), "{}", report(&first));
     let seen = Seen::default();
-    let text = std::fs::read_to_string(&worker).unwrap();
+    let text = unrenewed(&worker);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let output = worker_command(&observed)
         .args(["writer", "sync", "incremental", "--due"])
@@ -157,7 +157,7 @@ async fn a_directory_pull_and_the_commit_after_it_stay_within_their_budget() {
         "fixture@example.test",
     ));
     let seen = Seen::default();
-    let text = std::fs::read_to_string(&commit).unwrap();
+    let text = unrenewed(&commit);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let observed = super::directory::snapshot_config(&observed, &directory);
     let mut steps = Vec::new();
