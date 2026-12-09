@@ -244,6 +244,11 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
+    const CHECKS_DOCUMENT: bool = true;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
         NamespaceSettings::check_complete(members)
     }
@@ -373,6 +378,10 @@ pub const HISTORY_CUT_OBJECT: &str = "history-cut.json";
 impl Contract for HistoryCut {
     const NAME: &'static str = "history-cut";
     const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("publication_id", &self.publication_id)?;
@@ -525,6 +534,11 @@ pub struct Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
+    const CHECKS_DOCUMENT: bool = true;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
 
     fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
         NamespaceSettings::check_complete(members)
@@ -591,6 +605,10 @@ impl Contract for ContentManifest {
 impl Contract for ServingHead {
     const NAME: &'static str = "serving-head";
     const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
 
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;

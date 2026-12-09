@@ -102,6 +102,13 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// The version this build writes. Its major is the only major it reads.
     const VERSION: SchemaVersion;
 
+    /// Whether [`Self::check_document`] reads the members. A contract that
+    /// does not is read in one pass when the document reads as `Self`.
+    const CHECKS_DOCUMENT: bool = false;
+
+    /// The `schema_version` of the document read.
+    fn schema_version(&self) -> SchemaVersion;
+
     /// Checks on the members of the document before it is read as `Self`: what
     /// the typed form cannot tell, such as a field that is absent and defaulted.
     fn check_document(_members: &Members<'_>) -> Result<(), String> {
@@ -163,12 +170,24 @@ pub(crate) fn check_compatible(
     }
 }
 
-/// Parses a contract document, refusing an unknown major version before the
-/// body is interpreted (fail closed), then validates it.
+/// Parses a contract document, refusing an unknown major version (fail
+/// closed), then validates it.
 ///
-/// The members are read as written, with no tree of the body: the document is
-/// then read as `T` from its bytes, so a data error has its line and column.
+/// An object that reads as `T` at once, of a contract that does not check its
+/// members, is judged by the version it holds, with nothing more read: one
+/// pass over the bytes. Any other document is read as before, its members
+/// first, with no tree of the body, for the version and `check_document`; then
+/// as `T` from its bytes, so a data error has its line and column. Both ways
+/// read every document to the same value or the same refusal; an array, which
+/// `T` would read by position, never takes the first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
+    if !T::CHECKS_DOCUMENT
+        && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && let Ok(document) = serde_json::from_slice::<T>(bytes)
+    {
+        check_compatible(T::NAME, T::VERSION, document.schema_version())?;
+        return validated(document);
+    }
     let members: Members<'_> = match serde_json::from_slice(bytes) {
         Ok(members) => members,
         // JSON of another kind is no object; anything that is no JSON is
@@ -196,6 +215,10 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
         message,
     })?;
     let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
+    validated(document)
+}
+
+fn validated<T: Contract>(document: T) -> Result<T, ContractError> {
     document
         .validate()
         .map_err(|message| ContractError::Invalid {

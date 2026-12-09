@@ -83,6 +83,10 @@ pub struct AccountLink {
 impl Contract for DirectorySnapshot {
     const NAME: &'static str = "directory-snapshot";
     const VERSION: SchemaVersion = DIRECTORY_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         crate::limits::check_id("namespace", &self.namespace)?;
         crate::limits::check_id("provider", &self.provider)?;

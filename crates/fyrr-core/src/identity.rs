@@ -342,6 +342,11 @@ impl<'de> Deserialize<'de> for IndexedIdentity {
 impl Contract for IndexedIdentity {
     const NAME: &'static str = IdentityArtifact::NAME;
     const VERSION: SchemaVersion = IdentityArtifact::VERSION;
+    const CHECKS_DOCUMENT: bool = IdentityArtifact::CHECKS_DOCUMENT;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.artifact.schema_version
+    }
 
     fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
         IdentityArtifact::check_document(members)
@@ -355,6 +360,10 @@ impl Contract for IndexedIdentity {
 impl Contract for IdentityArtifact {
     const NAME: &'static str = "identity-artifact";
     const VERSION: SchemaVersion = IDENTITY_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
 
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
@@ -483,6 +492,10 @@ impl ApiKeyGrant {
 impl Contract for ApiKeysArtifact {
     const NAME: &'static str = "api-keys-artifact";
     const VERSION: SchemaVersion = API_KEYS_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
 
     fn validate(&self) -> Result<(), String> {
         let mut subjects = BTreeSet::new();

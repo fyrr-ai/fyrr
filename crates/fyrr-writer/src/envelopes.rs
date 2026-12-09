@@ -800,6 +800,9 @@ mod tests {
     impl Contract for TrackedEnvelope {
         const NAME: &'static str = PreparedEnvelope::NAME;
         const VERSION: SchemaVersion = PreparedEnvelope::VERSION;
+        fn schema_version(&self) -> SchemaVersion {
+            self.envelope.schema_version
+        }
         fn validate(&self) -> Result<(), String> {
             self.envelope.validate()
         }
