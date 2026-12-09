@@ -196,6 +196,7 @@ pub enum Boost {
         #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
         attribute: String,
         /// 0 to 1000000.
+        #[schemars(range(min = 0, max = MAX_BOOST_WEIGHT))]
         weight: f64,
         /// Greater than 0, the value of `x` that earns half the weight.
         midpoint: f64,
@@ -209,6 +210,7 @@ pub enum Boost {
         #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
         attribute: String,
         /// 0 to 1000000.
+        #[schemars(range(min = 0, max = MAX_BOOST_WEIGHT))]
         weight: f64,
         /// Greater than 0: an integer followed by ms, s, m, h or d.
         midpoint: ConfigDuration,
@@ -234,7 +236,7 @@ impl Boost {
             Self::Recency { midpoint, .. } => midpoint.as_millis() > 0,
         };
         bounded_text(self.attribute(), MAX_NAME_BYTES)
-            && (0.0..=MAX_BOOST_WEIGHT).contains(&self.weight())
+            && (0.0..=f64::from(MAX_BOOST_WEIGHT)).contains(&self.weight())
             && positive_midpoint
     }
 }

@@ -99,8 +99,8 @@ pub mod mcp {
     /// The most attributes `caps` limits in one query.
     pub(crate) const MAX_CAPS: usize = 4;
     /// The largest weight of a boost: the sum of `MAX_BOOSTS` of them added to
-    /// a score stays finite.
-    pub(crate) const MAX_BOOST_WEIGHT: f64 = 1e6;
+    /// a score stays finite. An integer, so that the schema states it as one.
+    pub(crate) const MAX_BOOST_WEIGHT: u32 = 1_000_000;
     /// The rank constant of a reciprocal rank fusion that names none.
     pub(crate) const DEFAULT_RANK_CONSTANT: u32 = 60;
     /// The largest weight of a fusion: with a rank constant of 1 the score of a

@@ -578,12 +578,13 @@ fn accepted(name: &str, arguments: &Value) -> bool {
 /// Requests of the tool or JSON route `name` that together hold every bounded
 /// argument, in each mode that takes it.
 fn bound_examples(name: &str) -> Vec<Value> {
+    let filter = json!({"field": "f", "op": "eq", "value": "x"});
     let search = [
         json!({"query": "q", "vector_attribute": "v", "text_hits": 1, "excerpt_chars": 1,
                "limit": 1, "sources": ["s"], "source_types": ["t"], "projects": ["p"],
                "authors": ["a"], "attributes": [{"key": "k", "values": ["v"]}],
                "exclude": [{"source_id": "s", "root_id": "r"}],
-               "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1}),
+               "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1, "filter": filter}),
         json!({"queries": ["a", "b"]}),
         json!({"vectors": [[0.5]], "vector_attribute": "v"}),
         json!({"order_by": [{"field": "f", "direction": "asc"}], "limit": 1, "offset": 0}),
@@ -610,7 +611,8 @@ fn bound_examples(name: &str) -> Vec<Value> {
                    "boosts": [{"function": "recency", "attribute": "a", "weight": 1,
                                "midpoint": "1s", "origin": "2026-09-01T00:00:00Z"}]}),
             json!({"queries": ["a", "b"], "fusion": {"method": "rrf", "rank_constant": 1}}),
-            json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1}]}),
+            json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1,
+                                    "filter": filter}]}),
             json!({"sub_queries": [{"vectors": [[0.5]], "vector_attribute": "v", "limit": 1}]}),
         ]
         .into_iter()
@@ -626,8 +628,9 @@ fn bound_examples(name: &str) -> Vec<Value> {
             json!({"cursor": "c"}),
         ],
         "list_filters" => vec![json!({})],
-        "aggregate" => vec![json!({"aggregations": [{"op": "count", "field": "f"}], "group_by": ["g"]})],
-        "recall" => vec![json!({"count": 1})],
+        "aggregate" => vec![json!({"aggregations": [{"op": "count", "field": "f"}],
+                                   "group_by": ["g"], "filter": filter})],
+        "recall" => vec![json!({"count": 1, "filter": filter})],
         other => panic!("{other}: no examples"),
     }
 }
@@ -674,7 +677,7 @@ fn replaced(example: &Value, path: &[common::Step], value: Value) -> Option<Valu
 
 /// The value at a bound of `example` at `path`, and the values one past it:
 /// the next integer and the next float. `None` when the example cannot hold it.
-/// Text is ASCII, one byte per character; only the probe past `x-maxUtf8Bytes`
+/// Text is ASCII, one byte per character; the probe past `x-maxUtf8Bytes`
 /// holds a two-byte character.
 fn probes(
     example: &Value,
@@ -733,9 +736,9 @@ fn probes(
 /// is the bound the check enforces: some request at the bound passes, and the
 /// same request one past it fails (#1081). The bounds come from the generated
 /// schemas, so a bound added to an argument is probed, or reported as
-/// unreached until an example in `bound_examples` holds it. Lengths are probed
-/// in ASCII only: a `maxLength` the schema counts in characters and the check
-/// in bytes passes here.
+/// unreached until an example in `bound_examples` holds it. A `maxLength`
+/// without `x-maxUtf8Bytes` counts characters, so as many two-byte characters
+/// must pass too: a bound the check counts in bytes fails here.
 #[test]
 fn every_published_bound_is_enforced() {
     const KEYWORDS: [&str; 7] = [
@@ -780,8 +783,9 @@ fn every_published_bound_is_enforced() {
                 "{name}: example {example} is refused"
             );
         }
-        for (path, keyword, bound) in common::collect_constraints(root, schema, &KEYWORDS) {
+        for (path, keyword, bound, node) in common::collect_constraints(root, schema, &KEYWORDS) {
             let at = format!("{name} {} {keyword} {bound}", common::render(&path));
+            let in_characters = keyword == "maxLength" && node.get("x-maxUtf8Bytes").is_none();
             let mut reached = false;
             for example in &examples {
                 let Some((inside, outside)) = probes(example, &path, keyword, &bound) else {
@@ -791,6 +795,14 @@ fn every_published_bound_is_enforced() {
                     continue;
                 }
                 reached = true;
+                if in_characters {
+                    let length = usize::try_from(bound.as_u64().unwrap()).unwrap();
+                    let wide = replaced(example, &path, json!("é".repeat(length))).unwrap();
+                    assert!(
+                        accepted(name, &wide),
+                        "{at}: {length} two-byte characters are refused"
+                    );
+                }
                 for value in outside {
                     assert!(!accepted(name, &value), "{at}: {value} passed");
                 }
@@ -801,9 +813,27 @@ fn every_published_bound_is_enforced() {
             }
         }
     }
-    assert!(probed >= 250, "only {probed} bounds found");
+    assert!(probed >= 320, "only {probed} bounds found");
     assert!(
         unreached.is_empty(),
         "no request at these bounds passes: {unreached:?}"
     );
+}
+
+/// The prepared envelope carries a filter, whose strings `Filter::parse`
+/// counts in bytes: every `maxLength` of its schema states `x-maxUtf8Bytes`
+/// beside it (#1081).
+#[test]
+fn the_envelope_states_its_string_bounds_in_bytes() {
+    let schema = common::read_json("schemas/prepared-envelope.schema.json");
+    let constraints = common::collect_constraints(&schema, &schema, &["maxLength"]);
+    assert!(!constraints.is_empty(), "no maxLength found");
+    for (path, _, bound, node) in constraints {
+        assert_eq!(
+            node.get("x-maxUtf8Bytes"),
+            Some(&bound),
+            "{}: maxLength {bound} without the same x-maxUtf8Bytes",
+            common::render(&path)
+        );
+    }
 }
