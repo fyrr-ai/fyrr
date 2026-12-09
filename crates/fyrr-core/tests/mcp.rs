@@ -797,10 +797,8 @@ fn every_published_bound_is_enforced() {
         }
     }
     assert!(probed >= 250, "only {probed} bounds found");
-    // A listing ends at the window: `offset` reaches it only with no hit left.
-    assert_eq!(
-        unreached,
-        ["search offset maximum 1000", "query offset maximum 1000",],
-        "no request at these bounds passes"
+    assert!(
+        unreached.is_empty(),
+        "no request at these bounds passes: {unreached:?}"
     );
 }
