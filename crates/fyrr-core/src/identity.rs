@@ -4,7 +4,7 @@
 //! Principal keys and tokens are hashed; the artifact is a token dictionary
 //! with compact per-user index lists, published as full snapshots.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -362,7 +362,7 @@ impl Contract for IdentityArtifact {
         if self.hashing.algorithm != "hmac-sha256" {
             return Err("hashing.algorithm must be hmac-sha256".into());
         }
-        let mut tokens = BTreeSet::new();
+        let mut tokens = HashSet::with_capacity(self.tokens.len());
         for (index, token) in self.tokens.iter().enumerate() {
             if !is_hashed(token, TOKEN_PREFIX) {
                 return Err(format!(
@@ -373,7 +373,7 @@ impl Contract for IdentityArtifact {
                 return Err("tokens has duplicates".into());
             }
         }
-        let mut keys = BTreeSet::new();
+        let mut keys = HashSet::with_capacity(self.principals.len());
         for (index, principal) in self.principals.iter().enumerate() {
             if !is_hashed(&principal.key, KEY_PREFIX) {
                 return Err(format!(
@@ -391,7 +391,7 @@ impl Contract for IdentityArtifact {
                 return Err(format!("principals[{index}]: token index out of range"));
             }
         }
-        let mut subjects = BTreeSet::new();
+        let mut subjects = HashSet::with_capacity(self.subjects.len());
         for binding in &self.subjects {
             if !is_hashed(&binding.subject, KEY_PREFIX)
                 || !keys.contains(&binding.principal)
