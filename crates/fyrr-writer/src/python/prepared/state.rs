@@ -188,20 +188,33 @@ pub(super) fn stamp(object: &object_store::ObjectMeta) -> Result<String> {
     .map_err(|_| WriterError::PublicationInvalid)
 }
 
-/// A content envelope of this source: its path, ID, the ID before it and its
-/// bytes.
-type OwnContent = (Path, String, Option<String>, u64);
+/// A content envelope of this source: its path, ID, the ID before it, its
+/// bytes and the size of its object (`MAX_ENVELOPE_BYTES` when no listing
+/// showed it).
+type OwnContent = (Path, String, Option<String>, u64, u64);
 
 /// An envelope body kept in the command's index: the stamp of the listing that
 /// showed it, and the body with the e-tag of the GET that read it.
 pub(super) type Kept = (String, fyrr_reader::storage::Held<PreparedEnvelope>);
+
+/// A listed envelope's body: kept in the command's index, or read now.
+enum Body {
+    Kept(Kept),
+    Read(
+        std::result::Result<
+            fyrr_reader::storage::Held<PreparedEnvelope>,
+            fyrr_reader::storage::StorageError,
+        >,
+    ),
+}
 
 pub(super) struct Pending {
     /// Whether an envelope of the source, of any kind but members, which change
     /// no row, is in the log and no publication applied or rejected it. A
     /// members read or a listing reads no log to tell.
     pub(super) source_pending: bool,
-    pub(super) content_paths: Vec<Path>,
+    /// The pending content envelopes, each with the size of its object.
+    pub(super) content_paths: Vec<(Path, u64)>,
     /// Whether no publication took the newest envelope the cursor confirmed.
     pub(super) confirmed_waits: bool,
     pub(super) store: Arc<dyn ObjectStore>,
@@ -262,14 +275,14 @@ impl Preparation<'_> {
                 published,
                 &mut own_content,
             )?;
-            for (path, id, _, bytes) in own_content {
+            for (path, id, _, bytes, size) in own_content {
                 if !on_chain.contains(&id) {
                     continue;
                 }
                 source_pending = true;
                 content_count += 1;
                 content_bytes += bytes;
-                content_paths.push(path);
+                content_paths.push((path, size));
             }
         }
         Ok(Pending {
@@ -301,55 +314,88 @@ impl Preparation<'_> {
         // confirmed is known: (path, ID, previous, bytes).
         let mut own_content = Vec::new();
         let mut listed = std::collections::BTreeSet::new();
-        for object in objects {
-            let stamp = stamp(&object)?;
-            let path = object.location;
-            // What is taken is none of what waits, and an ID states its source.
-            if crate::commit::envelope_id_of(&path).is_some_and(|id| {
-                published.contains(id)
-                    || chain_position(id).is_some_and(|at| at.source_id != self.source.id)
-            }) {
-                continue;
+        // What is taken is none of what waits, and an ID states its source.
+        let objects = objects
+            .into_iter()
+            .filter(|object| {
+                !crate::commit::envelope_id_of(&object.location).is_some_and(|id| {
+                    published.contains(id)
+                        || chain_position(id).is_some_and(|at| at.source_id != self.source.id)
+                })
+            })
+            .collect::<Vec<_>>();
+        // A run of them is read at once, as the committer reads envelopes,
+        // those this command kept from its index; each is then taken in
+        // listing order.
+        let mut rest = objects.as_slice();
+        while !rest.is_empty() {
+            let (run, after) = rest.split_at(crate::commit::read_run(rest));
+            rest = after;
+            let mut kept = Vec::with_capacity(run.len());
+            for object in run {
+                kept.push(index.get::<Kept>(
+                    crate::scratch::index::Evidence::Preparation,
+                    object.location.as_ref(),
+                )?);
             }
-            let cached: Option<Kept> =
-                index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
-            let envelope = if let Some((old, held)) = cached {
-                if old != stamp {
-                    return Err(WriterError::RestoreHistoryIdentityChanged);
-                }
-                held.value
-            } else {
-                // One that does not parse is attributed by the chain that names
-                // it: the worker of that source fails when it walks it.
-                let held: fyrr_reader::storage::Held<PreparedEnvelope> = match self
-                    .rt
-                    .block_on(fyrr_reader::storage::Held::read(store, &path))
-                {
-                    Ok(held) => held,
-                    Err(fyrr_reader::storage::StorageError::PublicationInvalid) => continue,
-                    Err(error) => return Err(error.into()),
+            let bodies = self
+                .rt
+                .block_on(futures::future::join_all(run.iter().zip(kept).map(
+                    |(object, kept)| async move {
+                        match kept {
+                            Some(kept) => Body::Kept(kept),
+                            None => Body::Read(
+                                fyrr_reader::storage::Held::read(store, &object.location).await,
+                            ),
+                        }
+                    },
+                )));
+            for (object, body) in run.iter().zip(bodies) {
+                let stamp = stamp(object)?;
+                let path = object.location.clone();
+                let envelope = match body {
+                    Body::Kept((old, held)) => {
+                        if old != stamp {
+                            return Err(WriterError::RestoreHistoryIdentityChanged);
+                        }
+                        held.value
+                    }
+                    // One that does not parse is attributed by the chain that
+                    // names it: the worker of that source fails when it walks it.
+                    Body::Read(Err(fyrr_reader::storage::StorageError::PublicationInvalid)) => {
+                        continue;
+                    }
+                    Body::Read(Err(error)) => return Err(error.into()),
+                    Body::Read(Ok(held)) => {
+                        if object.e_tag.is_some() || object.version.is_some() {
+                            index.put(
+                                crate::scratch::index::Evidence::Preparation,
+                                path.as_ref(),
+                                &(stamp, &held),
+                            )?;
+                        }
+                        held.value
+                    }
                 };
-                if object.e_tag.is_some() || object.version.is_some() {
-                    index.put(
-                        crate::scratch::index::Evidence::Preparation,
-                        path.as_ref(),
-                        &(stamp, &held),
-                    )?;
+                if envelope.namespace != self.config.namespace.name {
+                    return Err(WriterError::EnvelopeNamespaceInvalid);
                 }
-                held.value
-            };
-            if envelope.namespace != self.config.namespace.name {
-                return Err(WriterError::EnvelopeNamespaceInvalid);
-            }
-            if envelope.source_id != self.source.id {
-                continue;
-            }
-            if let EnvelopePayload::Content(payload) = &envelope.payload {
-                let bytes = content_bytes_of(payload);
-                listed.insert(path.as_ref().to_owned());
-                own_content.push((path, envelope.envelope_id, envelope.previous, bytes));
-            } else if envelope.kind != SyncKind::Members {
-                source_pending = true;
+                if envelope.source_id != self.source.id {
+                    continue;
+                }
+                if let EnvelopePayload::Content(payload) = &envelope.payload {
+                    let bytes = content_bytes_of(payload);
+                    listed.insert(path.as_ref().to_owned());
+                    own_content.push((
+                        path,
+                        envelope.envelope_id,
+                        envelope.previous,
+                        bytes,
+                        object.size,
+                    ));
+                } else if envelope.kind != SyncKind::Members {
+                    source_pending = true;
+                }
             }
         }
         Ok((own_content, listed, source_pending))
@@ -420,6 +466,7 @@ impl Preparation<'_> {
                 id.clone(),
                 envelope.previous.clone(),
                 content_bytes_of(payload),
+                fyrr_core::limits::MAX_ENVELOPE_BYTES,
             ));
             next = envelope.previous;
         }

@@ -335,13 +335,18 @@ pub(super) async fn read_envelopes_held<T>(
 /// How many of the first of `listed` are read at once: at most
 /// [`crate::io::CONCURRENCY`], of at most [`MAX_ENVELOPE_BYTES`] listed bytes together,
 /// and one at least.
-pub(super) fn read_run(listed: &[object_store::ObjectMeta]) -> usize {
+pub(crate) fn read_run(listed: &[object_store::ObjectMeta]) -> usize {
+    run_of(listed.iter().map(|object| object.size))
+}
+
+/// [`read_run`] of objects of `sizes`.
+pub(crate) fn run_of(sizes: impl IntoIterator<Item = u64>) -> usize {
     let mut bytes = 0u64;
-    let fits = listed
-        .iter()
+    let fits = sizes
+        .into_iter()
         .take(crate::io::CONCURRENCY)
-        .take_while(|object| {
-            bytes = bytes.saturating_add(object.size);
+        .take_while(|size| {
+            bytes = bytes.saturating_add(*size);
             bytes <= MAX_ENVELOPE_BYTES
         });
     fits.count().max(1)

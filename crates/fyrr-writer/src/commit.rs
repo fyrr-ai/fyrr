@@ -56,10 +56,11 @@ use lance_steps::INDEXES;
 pub(crate) use lance_steps::{apply_staged, native_step, record_transaction};
 use log::pending_of;
 pub(crate) use log::{
-    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with,
+    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with, read_run,
+    run_of,
 };
 #[cfg(test)]
-use log::{Kept, READ_BYTES_MAX, read_run};
+use log::{Kept, READ_BYTES_MAX};
 pub use log::{envelope_objects, pending};
 pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;

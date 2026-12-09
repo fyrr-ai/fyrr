@@ -34,7 +34,8 @@ fn presence_only(doc: &fyrr_core::envelope::EnvelopeDocument) -> bool {
 /// The pending envelopes of one source, read once into a summary, with the
 /// store they are read from and the configuration the summary is built under.
 pub(super) struct PendingRevisions {
-    paths: Arc<Vec<Path>>,
+    /// The pending envelopes, each with the size of its object.
+    paths: Arc<Vec<(Path, u64)>>,
     source: String,
     store: Arc<dyn ObjectStore>,
     /// The command's index of envelope bodies.
@@ -51,7 +52,7 @@ pub(super) struct PendingRevisions {
 }
 impl PendingRevisions {
     pub(super) fn new(
-        paths: Arc<Vec<Path>>,
+        paths: Arc<Vec<(Path, u64)>>,
         source: String,
         store: Arc<dyn ObjectStore>,
         bodies: Arc<Index>,
@@ -98,42 +99,53 @@ impl PendingRevisions {
 
     /// A summary of the pending envelopes, each asked of storage now: one
     /// whose e-tag changed since it was read is read again, so a summary never
-    /// mixes versions of an object read at different moments.
+    /// mixes versions of an object read at different moments. A run of them is
+    /// asked at once, as the committer reads envelopes; each is then taken in
+    /// their order.
     async fn summarized(&self) -> Result<Index> {
         let index = Index::command(&self.config)?;
-        for path in self.paths.iter() {
-            let envelope = self.body(path).await?;
-            if envelope.source_id != self.source {
-                continue;
-            }
-            let EnvelopePayload::Content(payload) = envelope.payload else {
-                continue;
-            };
-            let sequence = envelope.sequence;
-            for doc in &payload.documents {
-                let old: Option<Summary> = index.get(Evidence::PendingRevision, &doc.root_id)?;
-                let mut new = old.clone();
-                if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
-                    let revision = if doc.intent == DocumentIntent::Delete {
-                        None
-                    } else {
-                        doc.source_revision.clone()
-                    };
-                    let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                    new = Some((sequence, revision, rows));
+        let mut rest = self.paths.as_slice();
+        while !rest.is_empty() {
+            let (run, after) =
+                rest.split_at(crate::commit::run_of(rest.iter().map(|(_, size)| *size)));
+            rest = after;
+            let bodies =
+                futures::future::join_all(run.iter().map(|(path, _)| self.body(path))).await;
+            for envelope in bodies {
+                let envelope = envelope?;
+                if envelope.source_id != self.source {
+                    continue;
                 }
-                if !presence_only(doc)
-                    && let Some((.., rows)) = &mut new
-                {
-                    let item = rows.get_or_insert((0, 0));
-                    if sequence > item.0 {
-                        *item = (sequence, doc.records as u64);
+                let EnvelopePayload::Content(payload) = envelope.payload else {
+                    continue;
+                };
+                let sequence = envelope.sequence;
+                for doc in &payload.documents {
+                    let old: Option<Summary> =
+                        index.get(Evidence::PendingRevision, &doc.root_id)?;
+                    let mut new = old.clone();
+                    if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                        let revision = if doc.intent == DocumentIntent::Delete {
+                            None
+                        } else {
+                            doc.source_revision.clone()
+                        };
+                        let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                        new = Some((sequence, revision, rows));
                     }
-                }
-                if new != old
-                    && let Some(new) = &new
-                {
-                    index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                    if !presence_only(doc)
+                        && let Some((.., rows)) = &mut new
+                    {
+                        let item = rows.get_or_insert((0, 0));
+                        if sequence > item.0 {
+                            *item = (sequence, doc.records as u64);
+                        }
+                    }
+                    if new != old
+                        && let Some(new) = &new
+                    {
+                        index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                    }
                 }
             }
         }
@@ -412,7 +424,10 @@ impl Preparation<'_> {
             .boxed();
         let effective_pending = pending.clone();
         let pending_stream = futures::stream::iter(
-            revision_paths.iter().cloned().collect::<Vec<_>>(),
+            revision_paths
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
         )
         .then(move |path| {
             let source = source_pending.clone();
@@ -601,7 +616,7 @@ mod tests {
                     .unwrap();
             }
             let pending = PendingRevisions::new(
-                Arc::new(paths),
+                Arc::new(paths.into_iter().map(|path| (path, 0)).collect()),
                 template.source_id.clone(),
                 store.clone(),
                 bodies,
@@ -756,7 +771,7 @@ mod tests {
         fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
         let bodies = Arc::new(Index::command(&config).unwrap());
         let pending = PendingRevisions::new(
-            Arc::new(paths.clone()),
+            Arc::new(paths.iter().map(|path| (path.clone(), 0)).collect()),
             tail.source_id,
             store.clone(),
             bodies,
