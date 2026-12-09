@@ -294,20 +294,30 @@ async fn identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_
         gate.release();
         gate
     });
-    let created = service
-        .request(
-            Method::POST,
-            "/scim/v2/Users",
-            user("held@example.test"),
-            None,
-            201,
-        )
-        .await;
+    // The answer is checked last: before it, that the change is published.
+    let response = service
+        .client
+        .post(format!("{}/scim/v2/Users", service.endpoint))
+        .bearer_auth(SCIM_TOKEN)
+        .json(&user("held@example.test"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let created: Value = response.json().await.unwrap_or(Value::Null);
     drop(held.join().unwrap());
-    assert_eq!(state(&commit).await.identity.generation, before + 1);
+    let generation = state(&commit).await.identity.generation;
     let listed = service
         .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
         .await;
+    let names: Vec<_> = (listed["Resources"].as_array().unwrap().iter())
+        .map(|user| user["userName"].clone())
+        .collect();
+    assert_eq!(
+        (generation, names),
+        (before + 1, vec![json!("held@example.test")])
+    );
+    assert_eq!(status, 201, "{created}");
     assert_eq!(listed["Resources"][0]["id"], created["id"]);
 }
 

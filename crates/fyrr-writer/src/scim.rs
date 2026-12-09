@@ -4,6 +4,7 @@ use fyrr_core::{
     Contract,
     config::Config,
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser},
+    publication::ServingHead,
 };
 use fyrr_reader::storage::{Hasher, namespace_store};
 use object_store::path::Path;
@@ -510,102 +511,99 @@ impl std::fmt::Debug for Mutation {
         f.write_str("Mutation(<redacted>)")
     }
 }
-/// How long a SCIM change may take to read what is published and build what it
-/// publishes. The head write that publishes it is not under it: once sent it is
-/// awaited, as a directory pull's is, since storage may take it after the
-/// response is lost (#1116).
+/// How long a SCIM change may take to read what is published and write what
+/// it publishes, all but the head write. That write is not under it: once
+/// sent it is awaited, as a directory pull's is, since storage may take it
+/// after the response is lost (#1116).
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
-/// A change whose head write was sent and failed, while the head no longer
-/// names this lease or cannot be read: it may be published or not.
+/// A change whose head write was sent and failed, while the release of the
+/// lease could not tell whether storage took it: it may be published or not.
 const OUTCOME_UNKNOWN: ScimError = ScimError {
     status: 500,
     kind: "outcomeUnknown",
     code: Some("outcome_unknown"),
 };
-/// What a mutation publishes, read and built within [`DEADLINE`].
+/// What a mutation publishes, read and written within [`DEADLINE`].
 enum Built {
     /// Nothing changes: the answer.
     Unchanged(Value),
     Changed(Box<Change>),
 }
-/// A change to publish.
+/// A change, written but for its head.
 struct Change {
-    snapshot: DirectorySnapshot,
-    prior: crate::directory::Prior,
+    /// The head that publishes it; none when the snapshot is the published one.
+    head: Option<ServingHead>,
     /// The identity of the head it was read from.
     before: fyrr_core::publication::GenerationPointer,
     value: Option<Value>,
 }
 pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, Value)> {
-    // The answer of a published change: a release of the lease that fails after
-    // it changes nothing that was published.
-    let answered = std::sync::Mutex::new(None);
-    let published = &answered;
-    let result = crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
-        let built = tokio::time::timeout(DEADLINE, build(config, &request, &lease))
-            .await
-            .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")))?;
-        let Change {
-            snapshot,
-            prior,
-            before,
-            value,
-        } = match built {
-            Built::Unchanged(body) => return Ok((200, body)),
-            Built::Changed(change) => *change,
-        };
-        match crate::directory::publish_read(config, &snapshot, &lease, Some(prior), None).await {
-            Ok(_) => {}
-            // The head write was sent, and its response may be lost after
-            // storage took it. No other holder writes the head while it names
-            // this lease: its identity says whether the change is published.
-            Err(WriterError::HeadCasFailed) => match head_written(config, &lease, &before).await {
-                Some(true) => {}
-                Some(false) => return Err(WriterError::HeadCasFailed.into()),
-                None => return Err(OUTCOME_UNKNOWN),
-            },
-            Err(error) => return Err(error.into()),
+    let held = crate::lease::Held::acquire_unscanned(config).await?;
+    let built = tokio::time::timeout(DEADLINE, build(config, &request, held.lease()))
+        .await
+        .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")));
+    let Change {
+        head,
+        before,
+        value,
+    } = match built {
+        Ok(Built::Changed(change)) => *change,
+        Ok(Built::Unchanged(body)) => {
+            held.release().await?;
+            return Ok((200, body));
         }
-        let body = value
-            .as_ref()
-            .map_or(Value::Null, |v| response(v, request.users));
-        let answer = (
-            if request.method == "POST" {
-                201
-            } else if request.method == "DELETE" {
-                204
-            } else {
-                200
-            },
-            body,
-        );
-        *published
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer.clone());
-        Ok(answer)
-    })
-    .await;
-    match answered
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        Some(answer) => Ok(answer),
-        None => result,
+        Err(error) => {
+            let _ = held.release().await;
+            return Err(error);
+        }
+    };
+    let status = match request.method.as_str() {
+        "POST" => 201,
+        "DELETE" => 204,
+        _ => 200,
+    };
+    let answer = (
+        status,
+        value.map_or(Value::Null, |v| response(&v, request.users)),
+    );
+    match head.map(|head| held.lease().publish(head)) {
+        None => {}
+        Some(write) => match write.await {
+            Ok(()) => {}
+            // The head write was sent, and its response may be lost after
+            // storage took it: the release says. See [`after_lost_write`].
+            Err(WriterError::HeadCasFailed) => {
+                return after_lost_write(held.release_head().await, &before).map(|()| answer);
+            }
+            Err(error) => {
+                let _ = held.release().await;
+                return Err(error.into());
+            }
+        },
     }
+    // Published: a release that fails after it changes nothing that was.
+    let _ = held.release().await;
+    Ok(answer)
 }
-/// Whether the head write of a change read from the identity `before` took: none
-/// when the head no longer names this lease, or cannot be read.
-async fn head_written(
-    config: &Config,
-    lease: &crate::lease::LeaseGuard,
+/// The outcome of a change read from the identity `before` whose head write
+/// failed, from the head that the release of its lease wrote back. The release
+/// reads the stored head while it names this lease and writes it back under
+/// the version it read (on S3 a PUT with `If-Match`). That head is final: the
+/// change's own write carried `If-Match` on the version before it, so once
+/// the release changed that version, the write can no longer land. A head
+/// with another identity than `before` published the change; one with
+/// `before` did not, and the change answers `503`, which a provider retries.
+/// A release that failed, the head gone or naming another lease, says
+/// neither: `500`.
+fn after_lost_write(
+    released: crate::Result<Option<ServingHead>>,
     before: &fyrr_core::publication::GenerationPointer,
-) -> Option<bool> {
-    let head = fyrr_reader::storage::optional_head(config).await.ok()??;
-    let held = lease.holder();
-    head.lease
-        .as_ref()
-        .is_some_and(|l| l.holder == held.holder && l.epoch == held.epoch)
-        .then(|| head.identity != *before)
+) -> Result<()> {
+    match released {
+        Ok(Some(head)) if head.identity != *before => Ok(()),
+        Ok(Some(_)) => Err(WriterError::HeadCasFailed.into()),
+        Ok(None) | Err(_) => Err(OUTCOME_UNKNOWN),
+    }
 }
 /// What `request` publishes, read under `lease`.
 async fn build(
@@ -661,9 +659,10 @@ async fn build(
         config.identity.max_state_bytes.as_u64(),
     )
     .await?;
+    let (_, published) =
+        crate::directory::prepare(config, &snapshot, lease, Some(prior), None).await?;
     Ok(Built::Changed(Box::new(Change {
-        snapshot,
-        prior,
+        head: published,
         before: head.identity,
         value,
     })))
@@ -859,6 +858,30 @@ fn apply_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change whose head write failed is published when the head that the
+    /// release wrote back holds another identity than the one it read, is
+    /// refused with `503` when it holds that one, and is unknown, `500`, when
+    /// the release failed or found no head.
+    #[test]
+    fn a_lost_head_write_is_answered_by_the_head_the_release_wrote() {
+        let head: ServingHead = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        let before = head.identity.clone();
+        let mut published = head.clone();
+        published.identity.generation += 1;
+        let answer = |released| after_lost_write(released, &before).map_err(|e| (e.status, e.code));
+        assert_eq!(answer(Ok(Some(published))), Ok(()));
+        assert_eq!(
+            answer(Ok(Some(head))),
+            Err((503, Some(WriterError::HeadCasFailed.as_str())))
+        );
+        for unknown in [Ok(None), Err(WriterError::LeaseLost)] {
+            assert_eq!(answer(unknown), Err((500, Some("outcome_unknown"))));
+        }
+    }
 
     #[test]
     fn replay_at_live_capacity_preserves_the_resource_and_refuses_new_posts() {
