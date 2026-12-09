@@ -77,6 +77,7 @@ pub(crate) async fn commit_as(
     .await?;
     let rejected = &mut outcome.rejected;
     stage(stage_timings, "envelopes", preparation_start);
+    let grants_start = std::time::Instant::now();
     // What the head was, before the grants of these envelopes were prepared.
     let unchanged = head.clone();
     let identity_changed = configures
@@ -104,6 +105,7 @@ pub(crate) async fn commit_as(
         }
         false => (false, false),
     };
+    stage(stage_timings, "grants", grants_start);
     let data_start = std::time::Instant::now();
     let mut work = native::ContentWork::open(config, lease, &head, acl_changed).await?;
     if envelopes.is_empty()
@@ -154,6 +156,7 @@ pub(crate) async fn commit_as(
         listed,
         ..
     } = work;
+    let verify_start = std::time::Instant::now();
     let verified = match &dataset {
         Some(dataset) => {
             verify_content(
@@ -163,6 +166,7 @@ pub(crate) async fn commit_as(
         }
         None => None,
     };
+    stage(stage_timings, "verify", verify_start);
     let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
         publish_rejections(
             config, lease, head, unchanged, &envelopes, &judged, rejected,
@@ -174,6 +178,7 @@ pub(crate) async fn commit_as(
     // A listing that applied every delete it derives clears what a recovery
     // gate waits for of it, in the publication that serves those deletes.
     if configures {
+        let listings_start = std::time::Instant::now();
         clear_listings(
             config,
             lease,
@@ -184,6 +189,7 @@ pub(crate) async fn commit_as(
             &listed,
         )
         .await?;
+        stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
     build_indexes(

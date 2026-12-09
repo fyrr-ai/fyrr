@@ -197,6 +197,26 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{}", report(&result));
+            // A later publication times every step of its groups, the read-back
+            // and the index append included (#1094).
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            for stage in [
+                "pending",
+                "envelopes",
+                "grants",
+                "data_commit",
+                "verify",
+                "listings",
+                "index_append",
+                "attribute_indexes",
+                "publication",
+                "receipt",
+            ] {
+                assert!(
+                    stderr.contains(&format!("writer_stage stage={stage} elapsed_us=")),
+                    "{stage}: {stderr}"
+                );
+            }
             success(&commit, &["writer", "verify"]);
             let mut client = super::mcp::Mcp::open(&config);
             let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));

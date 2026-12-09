@@ -366,6 +366,8 @@ async fn drain(
 ) -> Result<(CommitReceipt, Due)> {
     let known = |head: &ServingHead| (head.policy == pointer).then_some(&policy);
     let mut next = None;
+    // The reads around each group: what it commits, and whether another follows.
+    let mut reads_start = std::time::Instant::now();
     loop {
         let current = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
@@ -380,9 +382,11 @@ async fn drain(
             commit_group(config, envelopes, &head, &current).await?
         };
         let empty = group.is_empty();
+        stage(stage_timings, "pending", reads_start);
         if !stopped {
             commit_one(config, stage_timings, lease, group, &mut Default::default()).await?;
         }
+        reads_start = std::time::Instant::now();
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
             || empty
@@ -393,7 +397,9 @@ async fn drain(
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
-            return served_receipt(config, &lease.head().await?).await;
+            let receipt = served_receipt(config, &lease.head().await?).await;
+            stage(stage_timings, "receipt", reads_start);
+            return receipt;
         }
     }
 }
