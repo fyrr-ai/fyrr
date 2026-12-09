@@ -378,7 +378,7 @@ fn mcp_call_parses_a_tool_call_body_once() {
         (call(r#"{"query":"a","limit":1,"limit":2}"#), 2, false),
     ] {
         let before = PARSES.with(std::cell::Cell::get);
-        let (message, parsed) = mcp_call(body.as_bytes());
+        let (message, parsed, _) = mcp_call(body.as_bytes());
         assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
         assert!(message.is_some(), "{body}");
         assert_eq!(matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");

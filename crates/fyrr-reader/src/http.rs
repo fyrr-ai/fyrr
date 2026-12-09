@@ -414,10 +414,11 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
                 return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
             }
         };
-    let (message, parsed) = if let Some(route) = tool {
-        (None, route.call(&bytes, &mut parts))
+    let (message, parsed, bytes) = if let Some(route) = tool {
+        (None, route.call(&bytes, &mut parts), bytes)
     } else {
-        mcp_call(&bytes)
+        let (message, parsed, forwarded) = mcp_call(&bytes);
+        (message, parsed, forwarded.map_or(bytes, Into::into))
     };
     let ms = parsed
         .as_ref()
@@ -448,30 +449,48 @@ thread_local! {
     /// The full parses of a request body on this thread.
     static PARSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
-/// `parsed`, the result of a full parse of a request body, which tests count.
+/// `parsed`, the result of a full parse of a request body in [`mcp_call`],
+/// which tests count.
 fn full_parse<T>(parsed: T) -> T {
     #[cfg(test)]
     PARSES.with(|n| n.set(n.get() + 1));
     parsed
 }
-/// The MCP message of `bytes` and, when it calls a tool, the call parsed.
-/// The body is read once, into the tree that refuses a repeated member; the
-/// arguments of a call are moved out of it and the message is read from the
-/// rest. Only a body that repeats a member is read again, as rmcp reads it,
-/// to be answered: rmcp keeps the last of repeated members, and a tool call
-/// that repeats one, at any depth, is refused as JSON routes are.
-fn mcp_call(
-    bytes: &[u8],
-) -> (
+/// What [`mcp_call`] reads of a body.
+type McpCall = (
     Option<rmcp::model::ClientJsonRpcMessage>,
     Option<Result<crate::serve::ToolCall, ReaderError>>,
-) {
-    use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
+    Option<Vec<u8>>,
+);
+/// The MCP message of `bytes`, when it calls a tool the call parsed, and the
+/// bytes to forward to rmcp in place of `bytes`, if any. The body is read
+/// once, into the tree that refuses a repeated member; the arguments of a
+/// call are moved out of it and the message is read from the rest. Only a
+/// body that repeats a member is read again, as rmcp reads it, to be
+/// answered: rmcp keeps the last of repeated members, and a tool call that
+/// repeats one, at any depth, is refused as JSON routes are.
+fn mcp_call(bytes: &[u8]) -> McpCall {
+    use rmcp::model::{
+        CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest,
+    };
     let Some(mut tree) = full_parse(fyrr_core::mcp::parse_unique(bytes)) else {
         let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
-        let call = matches!(&message, Some(ClientJsonRpcMessage::Request(rpc))
-            if matches!(rpc.request, ClientRequest::CallToolRequest(_)));
-        return (message, call.then_some(Err(InvalidArgument)));
+        let id = match &message {
+            Some(ClientJsonRpcMessage::Request(rpc)) if rpc.request.method() == "tools/call" => {
+                rpc.id.clone()
+            }
+            _ => return (message, None, None),
+        };
+        // A call whose params name a member twice is no `CallToolRequest` to
+        // rmcp, which would answer it as a request of an unknown method. rmcp
+        // is handed the call without its params instead, and `call_tool`
+        // answers it with the refusal put next to it.
+        let call = ClientJsonRpcMessage::request(
+            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(""))),
+            id,
+        );
+        let forwarded = serde_json::to_vec(&call).ok();
+        return (Some(call), Some(Err(InvalidArgument)), forwarded);
     };
     // Arguments that are no object stay, for rmcp to refuse the message.
     let arguments = tree
@@ -489,7 +508,7 @@ fn mcp_call(
         },
         _ => None,
     };
-    (message, parsed)
+    (message, parsed, None)
 }
 /// The cancellation that `message` is, if it is one.
 fn cancellation_of(
