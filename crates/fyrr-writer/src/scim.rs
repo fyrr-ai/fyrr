@@ -557,34 +557,36 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
             return Err(error);
         }
     };
-    let status = match request.method.as_str() {
-        "POST" => 201,
-        "DELETE" => 204,
-        _ => 200,
-    };
-    let answer = (
-        status,
-        value.map_or(Value::Null, |v| response(&v, request.users)),
-    );
+    // Nothing but the head write between the deadline and the publication:
+    // the answer is built once its outcome is known.
     let written = match head {
         Some(head) => held.lease().publish(head).await,
         None => Ok(()),
     };
     match written {
-        Ok(()) => {}
+        // Published: a release that fails after it changes nothing that was.
+        Ok(()) => {
+            let _ = held.release().await;
+        }
         // The head write was sent, and its response may be lost after
         // storage took it: the release says. See [`after_lost_write`].
         Err(WriterError::HeadCasFailed) => {
-            return after_lost_write(held.release_head().await, &before).map(|()| answer);
+            after_lost_write(held.release_head().await, &before)?;
         }
         Err(error) => {
             let _ = held.release().await;
             return Err(error.into());
         }
     }
-    // Published: a release that fails after it changes nothing that was.
-    let _ = held.release().await;
-    Ok(answer)
+    let status = match request.method.as_str() {
+        "POST" => 201,
+        "DELETE" => 204,
+        _ => 200,
+    };
+    Ok((
+        status,
+        value.map_or(Value::Null, |v| response(&v, request.users)),
+    ))
 }
 /// The outcome of a change read from the identity `before` whose head write
 /// failed, from the head that the release of its lease wrote back. The release

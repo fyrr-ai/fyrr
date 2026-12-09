@@ -262,8 +262,8 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
 
 /// A SCIM change whose head write storage takes, but answers only after the
 /// change's 30 s deadline, is published, and the client is told so (#1116): a
-/// `503` would have a provider repeat a create that answers `409` for the user
-/// it made.
+/// `503` would tell the provider that nothing changed while the user it made
+/// is stored.
 #[tokio::test]
 #[ignore = "writer HTTP and real S3; scripts/ci"]
 async fn identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3()
