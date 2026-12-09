@@ -1,0 +1,175 @@
+//! The effective values of a configuration for `fyrr config show`, with
+//! their origins and secrets redacted, and the secret references it holds.
+
+use super::secret::{as_secret_ref, collect_secret_refs, secret_like};
+use super::{Environment, Issue, LoadedConfig};
+
+/// Where an effective value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Default,
+    File,
+    Env,
+}
+
+impl Origin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::File => "file",
+            Self::Env => "env",
+        }
+    }
+}
+
+/// One effective configuration value for `fyrr config show`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveValue {
+    pub path: String,
+    /// TOML rendering; a secret shows only `env:NAME (set|unset)`.
+    pub value: String,
+    pub origin: Origin,
+}
+
+impl LoadedConfig {
+    /// Every secret reference in the file whose variable is unset.
+    pub fn missing_secrets(&self, env: &dyn Environment) -> Vec<Issue> {
+        let mut found = Vec::new();
+        collect_secret_refs("", &toml::Value::Table(self.effective_table()), &mut found);
+        let mut issues = Vec::new();
+        for (path, secret) in found {
+            if self.config.writer.credentials.contains_key(&secret.env)
+                && path != "identity.encryption_key"
+            {
+                continue;
+            }
+            if let Err(issue) = secret.resolve(env) {
+                issues.push(Issue::error(path, issue.message));
+            }
+        }
+        issues
+    }
+
+    fn effective_table(&self) -> toml::Table {
+        toml::Table::try_from(&self.config)
+            .unwrap_or_else(|error| unreachable!("config types serialize to TOML: {error}"))
+    }
+
+    /// Every effective value with its origin, in file order of sections.
+    pub fn effective_values(&self, env: &dyn Environment) -> Vec<EffectiveValue> {
+        let mut values = Vec::new();
+        let raw = toml::Value::Table(self.raw.clone());
+        walk_effective(
+            "",
+            &toml::Value::Table(self.effective_table()),
+            Some(&raw),
+            Context::default(),
+            env,
+            &mut values,
+        );
+        for value in &mut values {
+            if value.path == "identity.stdio_user"
+                || value.path.starts_with("identity.stdio_readers")
+                || (value.path.starts_with("identity.api_keys[")
+                    && value.path.ends_with(".readers"))
+            {
+                value.value = "<redacted: identity>".into();
+            }
+        }
+        values
+    }
+}
+
+pub(super) fn join(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+/// Where a value sits: inside a source's opaque `scope`/`settings`, and
+/// under a secret-like key there.
+#[derive(Debug, Clone, Copy, Default)]
+struct Context {
+    opaque: bool,
+    secret: bool,
+}
+
+/// Rendering of a value the inline-secret check refuses.
+pub const REDACTED: &str = "<redacted: inline secret>";
+
+fn walk_effective(
+    path: &str,
+    value: &toml::Value,
+    raw: Option<&toml::Value>,
+    context: Context,
+    env: &dyn Environment,
+    out: &mut Vec<EffectiveValue>,
+) {
+    if let Some(secret) = as_secret_ref(value) {
+        let state = if env.var(&secret.env).is_some_and(|value| !value.is_empty()) {
+            "set"
+        } else {
+            "unset"
+        };
+        out.push(EffectiveValue {
+            path: path.to_owned(),
+            value: format!("env:{} ({state})", secret.env),
+            origin: Origin::Env,
+        });
+        return;
+    }
+    let source_entry = path.starts_with("sources[") && path.ends_with(']') && !path.contains('.');
+    match value {
+        toml::Value::Table(table) if !table.is_empty() => {
+            for (key, inner) in table {
+                let opaque =
+                    context.opaque || (source_entry && (key == "scope" || key == "settings"));
+                let child = Context {
+                    opaque,
+                    secret: context.secret || (context.opaque && secret_like(key)),
+                };
+                let raw_inner = raw.and_then(|raw| raw.get(key));
+                walk_effective(&join(path, key), inner, raw_inner, child, env, out);
+            }
+        }
+        // An array holding a table anywhere (also mixed with scalars or nested
+        // in inner arrays) is walked element by element, so a secret-like key
+        // inside it is redacted like any other.
+        toml::Value::Array(items) if items.iter().any(holds_table) => {
+            for (index, inner) in items.iter().enumerate() {
+                let raw_inner = raw.and_then(|raw| raw.get(index));
+                walk_effective(
+                    &format!("{path}[{index}]"),
+                    inner,
+                    raw_inner,
+                    context,
+                    env,
+                    out,
+                );
+            }
+        }
+        leaf => out.push(EffectiveValue {
+            path: path.to_owned(),
+            value: if context.secret && !matches!(leaf, toml::Value::Boolean(_)) {
+                REDACTED.to_owned()
+            } else {
+                leaf.to_string()
+            },
+            origin: if raw.is_some() {
+                Origin::File
+            } else {
+                Origin::Default
+            },
+        }),
+    }
+}
+
+fn holds_table(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::Table(_) => true,
+        toml::Value::Array(items) => items.iter().any(holds_table),
+        _ => false,
+    }
+}
