@@ -1501,8 +1501,8 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
 #[ignore = "writer HTTP and local storage; scripts/ci"]
 async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on_local_storage() {
     use super::api_key::{Key, key_http};
-    use super::directory_ops::{OP_TOKEN, SCIM_TOKEN, Service, user};
     use super::http_reader::Reader;
+    use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, user};
     use reqwest::Method;
     let (config, root) = setup_sized(Backend::Local, 8);
     let carol = Key::new("rc-carol-s4x", "FYRR_TEST_SCIM_CAROL", 44, "grp:allow");
