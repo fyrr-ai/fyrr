@@ -1,0 +1,219 @@
+//! Run with cargo bench -p fyrr-core --bench contract_load.
+//!
+//! What the reader pays inside `fyrr-core` per stored contract and per
+//! request: the load of an identity artifact by its stages, the parse and
+//! validation of a `search` request, and `Config::with_settings`. Each case
+//! prints the fastest and the median of its repetitions in microseconds.
+use std::collections::BTreeSet;
+use std::hint::black_box;
+use std::time::Instant;
+
+use fyrr_core::http_api::QueryRequest;
+use fyrr_core::identity::{
+    HashingScheme, IDENTITY_CONTRACT_VERSION, IdentityArtifact, IndexedIdentity, Principal,
+    SubjectBinding,
+};
+use fyrr_core::mcp::{SearchInput, decode};
+use fyrr_core::publication::PolicyArtifact;
+use fyrr_core::{Contract, parse_contract, write_contract};
+use serde_json::{Value, json};
+
+/// Groups each user is in.
+const GROUPS_EACH: usize = 8;
+
+#[allow(clippy::print_stdout)] // Print one result per benchmark case.
+fn main() {
+    for users in [10_000, 100_000] {
+        identity(users);
+    }
+    search();
+    with_settings();
+}
+
+/// The fastest and the median of `repeat` runs of `run`, in microseconds.
+fn time(repeat: usize, mut run: impl FnMut()) -> (f64, f64) {
+    let mut runs: Vec<f64> = (0..repeat)
+        .map(|_| {
+            let started = Instant::now();
+            run();
+            started.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    runs.sort_by(f64::total_cmp);
+    (runs[0], runs[repeat / 2])
+}
+
+#[allow(clippy::print_stdout)]
+fn report(case: &str, repeat: usize, run: impl FnMut()) {
+    let (fastest, median) = time(repeat, run);
+    println!("{case}: fastest {fastest:.1} µs, median {median:.1} µs ({repeat} runs)");
+}
+
+/// A hashed name of `kind` (`tok` or `key`), distinct per `n`.
+fn hashed(kind: &str, n: usize) -> String {
+    let digest = fyrr_core::limits::digest(format!("{kind}{n}").as_bytes());
+    format!("{kind}:{}", &digest["sha256:".len()..])
+}
+
+/// An identity of `users` principals as the writer stores it: each user has
+/// its own token and is in `GROUPS_EACH` of `users / 20` groups, and has one
+/// subject binding.
+fn artifact(users: usize) -> IdentityArtifact {
+    let groups = users / 20;
+    let principals = (0..users)
+        .map(|user| {
+            let groups: Vec<u32> = (0..GROUPS_EACH)
+                .map(|k| u32::try_from(users + (user * 7 + k * 131) % groups).unwrap())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut tokens = vec![u32::try_from(user).unwrap()];
+            tokens.extend(&groups);
+            Principal {
+                key: hashed("key", user),
+                tokens,
+                groups,
+            }
+        })
+        .collect();
+    IdentityArtifact {
+        schema_version: IDENTITY_CONTRACT_VERSION,
+        namespace: "bench".into(),
+        generation: 1,
+        hashing: HashingScheme {
+            algorithm: "hmac-sha256".into(),
+            key_id: "bench-key".into(),
+        },
+        tokens: (0..users + groups).map(|n| hashed("tok", n)).collect(),
+        principals,
+        directory: true,
+        inputs: None,
+        subjects: (0..users)
+            .map(|user| SubjectBinding {
+                subject: hashed("key", users * 10 + user),
+                principal: hashed("key", user),
+            })
+            .collect(),
+        recovery: None,
+    }
+}
+
+#[allow(clippy::print_stdout)]
+fn identity(users: usize) {
+    let artifact = artifact(users);
+    let bytes = write_contract(&artifact);
+    println!(
+        "identity of {users} principals: {} bytes ({:.1} MiB)",
+        bytes.len(),
+        bytes.len() as f64 / 1_048_576.0
+    );
+    let repeat = 7;
+    report(&format!("identity {users}: digest"), repeat, || {
+        black_box(fyrr_core::limits::digest(&bytes));
+    });
+    // `parse_contract`'s first read: the members, for the version and
+    // `check_document`.
+    report(&format!("identity {users}: first read"), repeat, || {
+        let members: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_slice(&bytes).unwrap();
+        black_box(members);
+    });
+    report(&format!("identity {users}: typed read"), repeat, || {
+        black_box(serde_json::from_slice::<IdentityArtifact>(&bytes).unwrap());
+    });
+    report(&format!("identity {users}: validate"), repeat, || {
+        artifact.validate().unwrap();
+    });
+    let parsed = || serde_json::from_slice::<IdentityArtifact>(&bytes).unwrap();
+    report(&format!("identity {users}: index"), repeat, {
+        let mut copies: Vec<_> = (0..repeat).map(|_| parsed()).collect();
+        move || {
+            black_box(IndexedIdentity::from(copies.pop().unwrap()));
+        }
+    });
+    report(&format!("identity {users}: parse_contract"), repeat, || {
+        black_box(parse_contract::<IndexedIdentity>(&bytes).unwrap());
+    });
+}
+
+/// The `search` arguments of a typical request and of one at the bounds of
+/// every list (`limits::mcp`), as the reader parses and validates them.
+#[allow(clippy::print_stdout)]
+fn search() {
+    let typical = json!({
+        "query": "quarterly revenue forecast for the northern region",
+        "limit": 10,
+        "output": "excerpt",
+        "sources": ["jira-acme", "slack-acme"],
+        "updated_after": "2026-01-01T00:00:00Z",
+    });
+    let values = |n: usize, bytes: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("{i:0>width$}", width = bytes))
+            .collect()
+    };
+    let leaf = |i: usize| json!({"field":"project","op":"eq","value":format!("p{i}")});
+    let maximal = json!({
+        "query": "q".repeat(4096),
+        "limit": 75,
+        "output": "content",
+        "sources": values(64, 512),
+        "source_types": values(64, 512),
+        "projects": values(64, 512),
+        "authors": values(64, 512),
+        "attributes": (0..16)
+            .map(|i| json!({"key": format!("attribute.{i}"), "values": values(64, 384)}))
+            .collect::<Vec<_>>(),
+        "exclude": (0..100)
+            .map(|i| json!({"source_id": format!("{i:0>512}"), "root_id": format!("{i:0>512}")}))
+            .collect::<Vec<_>>(),
+        "filter": {"and": (0..63).map(leaf).collect::<Vec<_>>()},
+        "deadline_ms": 30_000,
+    });
+    for (case, arguments) in [("typical", typical), ("maximal", maximal)] {
+        let text = serde_json::to_vec(&arguments).unwrap();
+        let input = QueryRequest::from(decode::<SearchInput>(arguments.clone()).unwrap());
+        input.validate().unwrap();
+        println!("search {case}: {} bytes of arguments", text.len());
+        let repeat = if case == "typical" { 10_001 } else { 101 };
+        report(
+            &format!("search {case}: bytes to JSON value"),
+            repeat,
+            || {
+                black_box(serde_json::from_slice::<Value>(&text).unwrap());
+            },
+        );
+        report(&format!("search {case}: value to input"), repeat, || {
+            black_box(QueryRequest::from(decode::<SearchInput>(arguments.clone()).unwrap()));
+        });
+        report(&format!("search {case}: validate"), repeat, || {
+            input.validate().unwrap();
+        });
+    }
+}
+
+/// `Config::with_settings` of the policy fixture over a minimal configuration.
+fn with_settings() {
+    let config = fyrr_core::config::parse(
+        r#"
+[namespace]
+name = "acme"
+[storage]
+uri = "s3://fyrr-data/acme"
+[identity]
+hashing_key = { env = "FYRR_IDENTITY_KEY" }
+[embedding]
+endpoint = "https://embeddings.example/v1"
+"#,
+    )
+    .unwrap()
+    .config;
+    let policy: PolicyArtifact = parse_contract(include_bytes!(
+        "../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    assert!(config.with_settings(&policy.settings).is_some());
+    report("with_settings", 10_001, || {
+        black_box(config.with_settings(&policy.settings));
+    });
+}
