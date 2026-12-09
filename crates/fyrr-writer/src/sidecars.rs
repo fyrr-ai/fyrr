@@ -28,7 +28,8 @@
 //! one PUT. A larger one is a multipart upload of level 0 as it is built, its
 //! upper levels and trailer last: it takes one part, the levels above 0 and
 //! the trailer of W ([`need`]), about 5.3 MiB for a 20 GiB file, and only a
-//! file above about 3.7 TiB ends with `sidecar_too_large`. A stopped job
+//! file above about 3.7 TiB ends with `sidecar_too_large`. Checking a sidecar,
+//! a copy's source or one `repair-sidecars` reads, takes the same room. A stopped job
 //! leaves such an upload incomplete, which storage removes by its lifecycle
 //! rule (docs/deployment.md). Local storage has no multipart upload: there a
 //! sidecar is one PUT, and one above W is not written.
@@ -92,24 +93,26 @@ fn part_bytes() -> usize {
     PART_BYTES
 }
 
-/// The bytes of W that writing the sidecar of a file of `size` bytes holds at
-/// most: level 0 whole when the sidecar is one PUT (`whole`, or it fits one
-/// part), otherwise one part and what one feed adds; the levels above 0 and
-/// the trailer; with `checked` those levels once more, as checking a source
-/// sidecar computes them.
-fn need(size: u64, whole: bool, checked: bool) -> u64 {
+/// The bytes of W that writing or checking the sidecar of a file of `size`
+/// bytes holds at most: what the [`Sink`] buffers, the whole sidecar when it
+/// is one PUT (`whole`, or it fits one part), otherwise one part and what one
+/// feed adds; and the levels above 0 and the trailer as they are computed.
+/// Checking a sidecar compares what it reads against those computed levels
+/// and holds nothing more ([`from_sidecar`]), so checking a sidecar and
+/// writing it take the same room: one W cannot check, it cannot write either.
+fn need(size: u64, whole: bool) -> u64 {
     let total = sidecar_len(size);
     let level0 = levels(size)
         .first()
         .map_or(0, |entries| entries * ENTRY_BYTES as u64);
     let upper = total - level0;
-    let held = if whole || total <= part_bytes() as u64 {
-        level0
+    let buffered = if whole || total <= part_bytes() as u64 {
+        total
     } else {
         let feed = (FEED_BYTES / PAGE_BYTES * ENTRY_BYTES) as u64;
         level0.min(part_bytes() as u64 + feed)
     };
-    held + upper * if checked { 2 } else { 1 }
+    buffered + upper
 }
 
 /// `need` in permits of W, when W can ever give them.
@@ -141,7 +144,8 @@ async fn room(need: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
 
 /// A sidecar written as it is produced: one PUT when it fits one part or
 /// `whole`, otherwise a multipart upload of parts of `part_bytes()`. Nothing
-/// of it is visible before [`Sink::finish`].
+/// of it is visible before [`Sink::finish`]. Its buffer is allocated once, of
+/// the sidecar's length or of one part, and never grows past it.
 struct Sink<'a> {
     store: &'a dyn ObjectStore,
     location: &'a Path,
@@ -170,10 +174,14 @@ impl<'a> Sink<'a> {
                 Err(error) => return Err(error),
             }
         };
+        let capacity = match upload {
+            Some(_) => part_bytes(),
+            None => usize::try_from(len).unwrap_or(usize::MAX),
+        };
         Ok(Some(Self {
             store,
             location,
-            buffer: Vec::new(),
+            buffer: Vec::with_capacity(capacity),
             upload,
         }))
     }
@@ -190,9 +198,8 @@ impl<'a> Sink<'a> {
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.buffer.len() == part {
-                upload
-                    .put_part(std::mem::take(&mut self.buffer).into())
-                    .await?;
+                let full = std::mem::replace(&mut self.buffer, Vec::with_capacity(part));
+                upload.put_part(full.into()).await?;
             }
         }
         Ok(())
@@ -275,7 +282,9 @@ async fn from_file(
 
 /// Streams the sidecar at `from` into `sink` (none to check it alone),
 /// checked whole on the way against the file's `size` and `digest`. Its length
-/// is checked before any of it is read.
+/// is checked before any of it is read. It holds, besides what `sink` buffers,
+/// only the levels above 0 that level 0 gives: the rest of the sidecar is
+/// compared with them as it streams, never kept ([`need`]).
 async fn from_sidecar(
     store: &dyn ObjectStore,
     from: &Path,
@@ -289,6 +298,9 @@ async fn from_sidecar(
         Err(error) => return Err(error),
     };
     let total = sidecar_len(size);
+    let Some(trailer) = trailer(size, digest) else {
+        return Ok(Streamed::Mismatch);
+    };
     if result.meta.size != total {
         return Ok(Streamed::Mismatch);
     }
@@ -296,37 +308,80 @@ async fn from_sidecar(
         .first()
         .map_or(0, |entries| entries * ENTRY_BYTES as u64);
     // Level 0 read as a file has level 1 as its level 0, and the same top.
-    let (mut table, mut tail, mut read) = (Table::keeping(), Vec::new(), 0u64);
+    let (mut table, mut rest, mut read) = (Some(Table::keeping()), None, 0u64);
     let mut stream = result.into_stream();
     while let Some(bytes) = stream.try_next().await? {
         if read + bytes.len() as u64 > total {
             return Ok(Streamed::Mismatch);
         }
         let split = usize::try_from(level0.saturating_sub(read))
-            .map_or(bytes.len(), |rest| rest.min(bytes.len()));
-        let (level, rest) = bytes.split_at(split);
-        table.update(level);
-        if let Some(sink) = sink.as_deref_mut() {
-            sink.write(level).await?;
-        }
-        tail.extend_from_slice(rest);
+            .map_or(bytes.len(), |left| left.min(bytes.len()));
+        let (level, tail) = bytes.split_at(split);
         read += bytes.len() as u64;
+        if let Some(mut built) = table.take() {
+            built.update(level);
+            if read < level0 {
+                table = Some(built);
+            } else {
+                let (root, upper) = built.finish_levels();
+                if root != digest {
+                    return Ok(Streamed::Mismatch);
+                }
+                rest = Some(Expected::new(upper, trailer.to_vec()));
+            }
+        }
+        if !tail.is_empty() && !rest.as_mut().is_some_and(|rest| rest.matches(tail)) {
+            return Ok(Streamed::Mismatch);
+        }
+        if let Some(sink) = sink.as_deref_mut() {
+            sink.write(&bytes).await?;
+        }
     }
-    let (root, upper) = table.finish_levels();
-    let holds = read == total
-        && root == digest
-        && trailer(size, digest).is_some_and(|trailer| {
-            tail.len() == upper.iter().map(Vec::len).sum::<usize>() + trailer.len()
-                && tail.ends_with(&trailer)
-                && tail.starts_with(&upper.concat())
-        });
-    if !holds {
-        return Ok(Streamed::Mismatch);
+    match read == total && rest.is_some_and(|rest| rest.done()) {
+        true => Ok(Streamed::Holds),
+        false => Ok(Streamed::Mismatch),
     }
-    if let Some(sink) = sink {
-        sink.write(&tail).await?;
+}
+
+/// What a sidecar holds after level 0, in pieces, and how far a read of it got.
+struct Expected {
+    pieces: Vec<Vec<u8>>,
+    at: (usize, usize),
+}
+
+impl Expected {
+    fn new(mut upper: Vec<Vec<u8>>, trailer: Vec<u8>) -> Self {
+        upper.push(trailer);
+        Self {
+            pieces: upper,
+            at: (0, 0),
+        }
     }
-    Ok(Streamed::Holds)
+
+    /// Whether `bytes` are what comes next.
+    fn matches(&mut self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            let (piece, offset) = &mut self.at;
+            let Some(next) = self.pieces.get(*piece).map(|next| &next[*offset..]) else {
+                return false;
+            };
+            let take = next.len().min(bytes.len());
+            if next[..take] != bytes[..take] {
+                return false;
+            }
+            bytes = &bytes[take..];
+            *offset += take;
+            if *offset == self.pieces[*piece].len() {
+                (*piece, *offset) = (*piece + 1, 0);
+            }
+        }
+        true
+    }
+
+    /// Whether every piece was read.
+    fn done(&self) -> bool {
+        self.at.0 == self.pieces.len()
+    }
 }
 
 /// The namespace a job writes into, and the incarnation it was made under.
@@ -644,7 +699,7 @@ async fn read(job: &Job, lane: usize) -> Outcome {
     };
     let mut whole = false;
     loop {
-        let Some(need) = permits(need(job.size, whole, false)) else {
+        let Some(need) = permits(need(job.size, whole)) else {
             return Outcome::TooLarge;
         };
         if job.cancelled() {
@@ -885,15 +940,17 @@ async fn listed<'a>(
     Ok((missing, present))
 }
 
-/// Of `present`, the files whose sidecar does not hold, each read whole.
+/// Of `present`, the files whose sidecar does not hold, each read whole, and
+/// those whose sidecar W cannot check.
 async fn broken<'a>(
     target: &Target,
     present: Vec<(&'a FileRef, String)>,
 ) -> Result<Vec<&'a FileRef>> {
     let broken = crate::io::bounded(present, |(file, key)| async move {
-        // One that W cannot check, no job could write either.
-        let Some(need) = permits(need(file.size_bytes, false, true)) else {
-            return Ok(None);
+        // One that W cannot check, it cannot write either: its job ends
+        // with `sidecar_too_large`, never as checked.
+        let Some(need) = permits(need(file.size_bytes, false)) else {
+            return Ok(Some(file));
         };
         let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;
         let location = Path::from(format!("{}/{key}", target.root));
@@ -997,7 +1054,10 @@ pub(crate) async fn copy_into(
         let len = sidecar_len(size);
         let mut whole = false;
         loop {
-            let Some(need) = permits(need(size, whole, true)) else {
+            // Checking the source's sidecar takes the room building one
+            // does: when neither fits, the file has no sidecar, as after a
+            // commit.
+            let Some(need) = permits(need(size, whole)) else {
                 return Ok(());
             };
             let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;

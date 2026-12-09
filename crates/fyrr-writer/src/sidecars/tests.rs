@@ -293,7 +293,7 @@ async fn a_file_of_other_bytes_or_too_large_for_w_writes_no_sidecar() {
     );
     // 4 TiB: even streamed, its levels above 0 need more than W.
     let huge = 4 << 40;
-    assert!(need(huge, false, false) > written::budget_bytes() as u64);
+    assert!(need(huge, false) > written::budget_bytes() as u64);
     enqueue(&target, "data/huge.lance", huge, &file.digest, How::Fresh);
     let tally = finished(&target).await;
     assert_eq!(
@@ -751,9 +751,9 @@ async fn a_repair_backlog_does_not_hold_w() {
     }
     holds[0].reached().await;
     holds[1].reached().await;
-    let need = usize::try_from(sidecar_len(BIG as u64)).unwrap();
+    let each = usize::try_from(need(BIG as u64, false)).unwrap();
     let w = written::budget();
-    assert_eq!(w.available_permits(), written::budget_bytes() - 2 * need);
+    assert_eq!(w.available_permits(), written::budget_bytes() - 2 * each);
     enqueue(
         &target,
         &fresh.path,
@@ -811,7 +811,7 @@ async fn a_sidecar_larger_than_w_streams_in_parts() {
     let manifest = served(&config, &[("data/s.lance", data.clone(), None)]).await;
     let file = &manifest.files[0];
     let (size, digest) = (file.size_bytes, file.digest.as_str());
-    let streamed = need(size, false, false);
+    let streamed = need(size, false);
     assert_eq!(streamed, 4096 + 256 + 3 * 16 + 64);
     assert!(streamed < sidecar_len(size) / 2);
     let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -899,7 +899,8 @@ async fn a_copy_carries_a_source_sidecar_that_holds_and_builds_the_rest() {
             let location = Path::from(format!("{to}/dataset.lance/{path}"));
             store.put(&location, copied.clone().into()).await.unwrap();
         }
-        let w = leaving(need(size, false, true)).await;
+        // What writing the sidecar needs: checking the source's takes no more.
+        let w = leaving(need(size, false)).await;
         let copy = copy_into((&source_store, &from), (&store, &to), &manifest);
         let result = tokio::time::timeout(Duration::from_secs(30), copy).await;
         drop(w);
@@ -913,6 +914,107 @@ async fn a_copy_carries_a_source_sidecar_that_holds_and_builds_the_rest() {
             Err(_) => assert!(written.is_err()),
         }
     }
+    *PART.lock().unwrap() = None;
+}
+
+/// Checking a sidecar takes no more of W than writing it: with W giving only
+/// what the write needs, one of the right length whose level 0 or upper levels
+/// differ is found, and one that holds is not. A file whose sidecar W cannot
+/// check is reported with them, so its job ends `sidecar_too_large` and
+/// `repair-sidecars` never takes it as checked.
+#[tokio::test]
+async fn a_sidecar_check_takes_the_room_of_its_write() {
+    let _serial = SERIAL.lock().await;
+    *PART.lock().unwrap() = Some(4096);
+    let data = bytes(45, 3 << 20);
+    let mut table = Table::keeping();
+    table.update(&data);
+    let (digest, parts) = table.finish_sidecar();
+    let sidecar = parts.unwrap().concat();
+    let size = data.len() as u64;
+    let level0 = levels(size)[0] as usize * ENTRY_BYTES;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let target = Target {
+        store: store.clone(),
+        root: Path::from("check"),
+        namespace: "check".to_owned(),
+        incarnation: "check".to_owned(),
+        space: "memory/check".to_owned(),
+    };
+    let file = FileRef {
+        path: "data/k.lance".to_owned(),
+        size_bytes: size,
+        digest: digest.clone(),
+    };
+    let huge = FileRef {
+        path: "data/huge.lance".to_owned(),
+        size_bytes: 4 << 40,
+        digest: digest.clone(),
+    };
+    let key = sidecar_key(&file.path, &digest).unwrap();
+    let huge_key = sidecar_key(&huge.path, &digest).unwrap();
+    let flipped = |at: usize| {
+        let mut flipped = sidecar.clone();
+        flipped[at] ^= 1;
+        flipped
+    };
+    for (stored, broken_too) in [
+        (sidecar.clone(), false),
+        (flipped(100), true),
+        (flipped(level0 + 10), true),
+        (flipped(sidecar.len() - 1), true),
+    ] {
+        let location = Path::from(format!("{}/{key}", target.root));
+        store.put(&location, stored.into()).await.unwrap();
+        let w = leaving(need(size, false)).await;
+        let present = vec![(&file, key.clone()), (&huge, huge_key.clone())];
+        let check = broken(&target, present);
+        let found = tokio::time::timeout(Duration::from_secs(30), check).await;
+        drop(w);
+        let found = found
+            .expect("waited for more W than writing needs")
+            .unwrap();
+        let mut found: Vec<_> = found.iter().map(|file| file.path.as_str()).collect();
+        found.sort_unstable();
+        let expected = match broken_too {
+            true => vec!["data/huge.lance", "data/k.lance"],
+            false => vec!["data/huge.lance"],
+        };
+        assert_eq!(found, expected);
+    }
+    *PART.lock().unwrap() = None;
+}
+
+/// A sink allocates its buffer once, of one part or of the whole sidecar, and
+/// never grows it: fed 256 B at a time, its capacity stays one part.
+#[tokio::test]
+async fn a_sink_never_grows_its_buffer() {
+    let _serial = SERIAL.lock().await;
+    *PART.lock().unwrap() = Some(4096);
+    let store = object_store::memory::InMemory::new();
+    let location = Path::from("sink/parts");
+    let len = 3 * 4096 + 100;
+    let mut sink = Sink::open(&store, &location, len, false)
+        .await
+        .unwrap()
+        .unwrap();
+    for piece in vec![7u8; len as usize].chunks(256) {
+        sink.write(piece).await.unwrap();
+        assert_eq!(sink.buffer.capacity(), 4096);
+    }
+    sink.finish().await.unwrap();
+    let written = store.get(&location).await.unwrap().bytes().await.unwrap();
+    assert_eq!(written.len() as u64, len);
+    let whole = Path::from("sink/whole");
+    let mut sink = Sink::open(&store, &whole, len, true)
+        .await
+        .unwrap()
+        .unwrap();
+    for piece in vec![7u8; len as usize].chunks(256) {
+        sink.write(piece).await.unwrap();
+        assert_eq!(sink.buffer.capacity(), len as usize);
+    }
+    sink.finish().await.unwrap();
     *PART.lock().unwrap() = None;
 }
 
