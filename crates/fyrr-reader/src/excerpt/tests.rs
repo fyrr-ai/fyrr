@@ -238,14 +238,17 @@ fn highlights(
     (start, end): (usize, usize),
     query: &str,
 ) -> Vec<[u32; 2]> {
-    let mut tokenizer = params.build().unwrap();
+    let tokenizer = params.build().unwrap();
     let mut excerpt = Excerpt {
         text: record.chars().skip(start).take(end - start).collect(),
         start: u32::try_from(start).unwrap(),
         end: u32::try_from(end).unwrap(),
         highlights: None,
     };
-    highlight(tokenizer.as_mut(), kind, query, record, &mut excerpt).unwrap();
+    Terms::new(tokenizer.as_ref(), kind, query)
+        .unwrap()
+        .highlight(record, &mut excerpt)
+        .unwrap();
     excerpt.highlights.unwrap()
 }
 
@@ -325,6 +328,11 @@ fn highlights_skip_a_token_the_passage_cuts() {
         highlights(Tokenizer::Simple, plain(), record, (9, 12), "cat"),
         [[9, 12]]
     );
+    // A query without terms marks nothing.
+    assert_eq!(
+        highlights(Tokenizer::Simple, plain(), "a cat", (0, 5), "!"),
+        Vec::<[u32; 2]>::new()
+    );
     let record = "concat é";
     assert_eq!(
         highlights(Tokenizer::Simple, plain(), record, (3, 6), "cat"),
@@ -334,14 +342,10 @@ fn highlights_skip_a_token_the_passage_cuts() {
     // `cat` that starts `catapult`, which is no token of the index.
     let mut excerpt = select("catapult cat", "cat", 3);
     assert_eq!((excerpt.start, excerpt.text.as_str()), (9, "cat"));
-    highlight(
-        plain().build().unwrap().as_mut(),
-        Tokenizer::Simple,
-        "cat",
-        "catapult cat",
-        &mut excerpt,
-    )
-    .unwrap();
+    Terms::new(plain().build().unwrap().as_ref(), Tokenizer::Simple, "cat")
+        .unwrap()
+        .highlight("catapult cat", &mut excerpt)
+        .unwrap();
     assert_eq!(excerpt.highlights, Some(vec![[9, 12]]));
     // A token set off by punctuation or a space is whole.
     let record = "a cat, b";
@@ -377,13 +381,12 @@ fn highlights_end_where_the_tokenizer_ends_a_token() {
         ("simple", '\u{a0}', &[[0, 3], [4, 7]]),
     ] {
         let settings = namespace(serde_json::json!({"analyzer": {"tokenizer": tokenizer}}));
-        let kind = settings.settings.analyzer.tokenizer;
-        let mut analyzer = fts_params(&settings).unwrap().build().unwrap();
+        let terms = terms(&settings, "cat");
         let record = format!("cat cat{separator}dog");
         for (cap, text) in [(11, record.as_str()), (7, "cat cat")] {
-            let mut excerpt = terms(&settings, "cat").select(&record, cap).unwrap();
+            let mut excerpt = terms.select(&record, cap).unwrap();
             assert_eq!((excerpt.start, excerpt.text.as_str()), (0, text));
-            highlight(analyzer.as_mut(), kind, "cat", &record, &mut excerpt).unwrap();
+            terms.highlight(&record, &mut excerpt).unwrap();
             assert_eq!(excerpt.highlights.as_deref(), Some(ranges), "{tokenizer}");
         }
     }
@@ -464,6 +467,7 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
         let kind = namespace.settings.analyzer.tokenizer;
         let mut tokenizer = fts_params(&namespace).unwrap().build().unwrap();
         for (record, query) in records {
+            let terms = terms(&namespace, query);
             let length = record.chars().count();
             for start in 0..=length {
                 for end in start..=length {
@@ -473,7 +477,7 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
                         end: u32::try_from(end).unwrap(),
                         highlights: None,
                     };
-                    highlight(tokenizer.as_mut(), kind, query, record, &mut excerpt).unwrap();
+                    terms.highlight(record, &mut excerpt).unwrap();
                     assert_eq!(
                         excerpt.highlights.unwrap(),
                         whole_record_matches(tokenizer.as_mut(), record, (start, end), query),
@@ -483,9 +487,9 @@ fn highlights_of_every_passage_are_the_tokens_of_the_whole_record() {
             }
             // And the passage `select` picks.
             for cap in 1..=u32::try_from(length).unwrap() + 1 {
-                let mut excerpt = terms(&namespace, query).select(record, cap).unwrap();
+                let mut excerpt = terms.select(record, cap).unwrap();
                 let window = (excerpt.start as usize, excerpt.end as usize);
-                highlight(tokenizer.as_mut(), kind, query, record, &mut excerpt).unwrap();
+                terms.highlight(record, &mut excerpt).unwrap();
                 assert_eq!(
                     excerpt.highlights.unwrap(),
                     whole_record_matches(tokenizer.as_mut(), record, window, query),
