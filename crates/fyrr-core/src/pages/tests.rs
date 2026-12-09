@@ -162,8 +162,11 @@ fn a_sidecar_holds_every_level_and_its_trailer() {
     for len in [(1 << 20) + 1, 3 << 20, (256 << 20) + 4097] {
         let bytes = sample(len);
         let mut table = Table::keeping();
-        // Level 0 taken as it is built, as a streamed sidecar takes it.
-        let (mut streamed, mut taken) = (Table::keeping(), Vec::new());
+        // Level 0 taken as it is built, as a streamed sidecar takes it; the
+        // levels above it allocated once, of their length.
+        let mut sized = levels(len as u64);
+        sized[0] = 0;
+        let (mut streamed, mut taken) = (Table::keeping_sized(&sized), Vec::new());
         let mut rest = &bytes[..];
         while !rest.is_empty() {
             let take = (rng.below(1 << 20) as usize + 1).min(rest.len());
@@ -176,7 +179,11 @@ fn a_sidecar_holds_every_level_and_its_trailer() {
         assert_eq!(digest, reference(&bytes, PAGE_BYTES, CHUNK_ENTRIES));
         let sidecar = sidecar.unwrap().concat();
         let (root, rest) = streamed.finish_sidecar();
-        taken.extend(rest.unwrap().concat());
+        let rest = rest.unwrap();
+        for level in &rest[1..rest.len() - 1] {
+            assert_eq!(level.capacity(), level.len(), "{len}: a level grew");
+        }
+        taken.extend(rest.concat());
         assert_eq!((root, &taken), (digest.clone(), &sidecar), "{len}");
         let expected = reference_levels(&bytes);
         assert_eq!(expected.len(), levels(len as u64).len());

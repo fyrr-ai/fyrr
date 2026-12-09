@@ -186,6 +186,23 @@ impl Table {
         }
     }
 
+    /// A table that keeps every level, level `i` allocated once for
+    /// `entries[i]` entries, as [`levels`] counts them: kept levels of a
+    /// file of that length never grow past what was counted. A level given 0
+    /// grows as it fills.
+    pub fn keeping_sized(entries: &[u64]) -> Self {
+        let kept = (entries.iter())
+            .map(|entries| {
+                let bytes = entries.saturating_mul(ENTRY_BYTES as u64);
+                Vec::with_capacity(usize::try_from(bytes).unwrap_or(0))
+            })
+            .collect();
+        Self {
+            kept: Some(kept),
+            ..Self::default()
+        }
+    }
+
     /// Drops what it kept and keeps nothing more: the root alone remains.
     pub fn stop_keeping(&mut self) {
         self.kept = None;

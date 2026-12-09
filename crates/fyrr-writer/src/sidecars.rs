@@ -186,7 +186,8 @@ impl<'a> Sink<'a> {
         }))
     }
 
-    /// Adds `bytes`, putting each full part as it fills.
+    /// Adds `bytes`, putting each full part as it fills. A part is put before
+    /// the buffer of the next is allocated: one part at a time.
     async fn write(&mut self, mut bytes: &[u8]) -> object_store::Result<()> {
         let Some(upload) = &mut self.upload else {
             self.buffer.extend_from_slice(bytes);
@@ -194,12 +195,16 @@ impl<'a> Sink<'a> {
         };
         let part = part_bytes();
         while !bytes.is_empty() {
+            if self.buffer.capacity() == 0 {
+                self.buffer.reserve_exact(part);
+            }
             let take = (part - self.buffer.len()).min(bytes.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.buffer.len() == part {
-                let full = std::mem::replace(&mut self.buffer, Vec::with_capacity(part));
-                upload.put_part(full.into()).await?;
+                upload
+                    .put_part(std::mem::take(&mut self.buffer).into())
+                    .await?;
             }
         }
         Ok(())
@@ -258,7 +263,13 @@ async fn from_file(
         Err(object_store::Error::NotFound { .. }) => return Ok(Streamed::Gone),
         Err(error) => return Err(error),
     };
-    let mut table = Table::keeping();
+    // Level 0 streams out as it is built; the levels above it are allocated
+    // once, of their length.
+    let mut sized = levels(size);
+    if let Some(level0) = sized.first_mut() {
+        *level0 = 0;
+    }
+    let mut table = Table::keeping_sized(&sized);
     while let Some(bytes) = stream.try_next().await? {
         for feed in bytes.chunks(FEED_BYTES) {
             table.update(feed);
@@ -307,8 +318,10 @@ async fn from_sidecar(
     let level0 = levels(size)
         .first()
         .map_or(0, |entries| entries * ENTRY_BYTES as u64);
-    // Level 0 read as a file has level 1 as its level 0, and the same top.
-    let (mut table, mut rest, mut read) = (Some(Table::keeping()), None, 0u64);
+    // Level 0 read as a file has level 1 as its level 0, and the same top;
+    // those levels are allocated once, of their length.
+    let upper = levels(size).split_off(1);
+    let (mut table, mut rest, mut read) = (Some(Table::keeping_sized(&upper)), None, 0u64);
     let mut stream = result.into_stream();
     while let Some(bytes) = stream.try_next().await? {
         if read + bytes.len() as u64 > total {
@@ -1099,14 +1112,17 @@ pub(crate) async fn copy_into(
 /// lease only to list them, and gives it back before it reads or writes a
 /// sidecar. A job dropped
 /// meanwhile makes it take the lease and look again: the namespace deleted,
-/// or created again, is `namespace_deleting`. Its first scan reads every
-/// sidecar whole, so that one of the right length that does not hold is
-/// written again. It answers once a scan finds none missing, or fails with
+/// or created again, is `namespace_deleting`. Its first scan of each
+/// publication reads every sidecar whole, so that one of the right length
+/// that does not hold is written again, also of a file a publication made
+/// while it waited lists. It answers once a scan finds none missing, or fails with
 /// `file_digest_mismatch` or `sidecar_too_large`.
 pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
     let until = Instant::now() + retry();
     let mut incarnation = None;
-    let (mut written, mut first) = (0, true);
+    // The publication whose sidecars were each read whole: a scan of another
+    // reads them again, as a publication made meanwhile may list new files.
+    let (mut written, mut checked) = (0, None::<String>);
     loop {
         let held = loop {
             match crate::lease::Held::acquire_unscanned(config).await {
@@ -1126,7 +1142,7 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
             }
             let target = Target::of(config, &head.incarnation)?;
             let Some(pointer) = &head.content else {
-                return Ok((target, Vec::new(), Vec::new()));
+                return Ok((target, Vec::new(), Vec::new(), None));
             };
             let manifest = fyrr_reader::storage::read_manifest(
                 target.store.as_ref(),
@@ -1139,14 +1155,16 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
             let present = (present.into_iter())
                 .map(|(file, key)| (owned(file), key))
                 .collect::<Vec<_>>();
-            Ok((target, missing.into_iter().map(owned).collect(), present))
+            let missing = missing.into_iter().map(owned).collect();
+            Ok((target, missing, present, Some(pointer.manifest.clone())))
         }
         .await;
         held.release().await?;
-        let (target, mut missing, present) = scanned?;
-        // The first look reads every sidecar whole; one that a job wrote
-        // since was checked as it was written.
-        if std::mem::take(&mut first) {
+        let (target, mut missing, present, manifest) = scanned?;
+        // Each publication's first look reads every sidecar whole; one that
+        // a job wrote since was checked as it was written.
+        if manifest.is_some() && manifest != checked {
+            checked = manifest;
             let present = present.iter().map(|(file, key)| (file, key.clone()));
             missing.extend(
                 broken(&target, present.collect())

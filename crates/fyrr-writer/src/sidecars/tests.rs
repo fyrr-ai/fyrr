@@ -106,11 +106,17 @@ fn bytes(seed: u8, len: usize) -> Vec<u8> {
 type Stored<'a> = (&'a str, Vec<u8>, Option<&'a [u8]>);
 
 async fn served(config: &Config, files: &[Stored<'_>]) -> ContentManifest {
+    served_as(config, "pub-000042", files).await
+}
+
+/// [`served`], as the publication `id`.
+async fn served_as(config: &Config, id: &str, files: &[Stored<'_>]) -> ContentManifest {
     let (store, root) = namespace_store(config).unwrap();
     let mut manifest: ContentManifest = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
+    manifest.publication_id = id.to_owned();
     manifest.files.clear();
     for (path, stored, recorded) in files {
         let location = Path::from(format!("{root}/dataset.lance/{path}"));
@@ -433,6 +439,42 @@ async fn repair_sidecars_writes_every_missing_sidecar() {
     let other = bytes(9, BIG);
     served(&config, &[("data/3.lance", bytes(8, BIG), Some(&other))]).await;
     assert_eq!(repair(&config).await, Err(WriterError::FileDigestMismatch));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `repair-sidecars` reads whole every sidecar of a publication made while it
+/// waited: one of the right length that does not hold, of a file the first
+/// publication did not list, is written again.
+#[tokio::test]
+async fn repair_sidecars_reads_whole_the_sidecars_of_a_publication_made_meanwhile() {
+    let _serial = SERIAL.lock().await;
+    let (config, root) = crate::lease::tests::created("sidecar-repair-meanwhile").await;
+    let a: Stored = ("data/a.lance", bytes(11, BIG), None);
+    let manifest = served(&config, std::slice::from_ref(&a)).await;
+    let hold = Hold::at(&manifest.files[0].path, Stage::Check);
+    let repairing = tokio::spawn({
+        let config = config.clone();
+        async move { repair(&config).await }
+    });
+    hold.reached().await;
+    let b: Stored = ("data/b.lance", bytes(12, BIG), None);
+    let later = served_as(&config, "pub-000043", &[a, b]).await;
+    let file = &later.files[1];
+    let mut table = Table::keeping();
+    table.update(&bytes(12, BIG));
+    let mut corrupt = table.finish_sidecar().1.unwrap().concat();
+    corrupt[7] ^= 1;
+    let (store, ns) = namespace_store(&config).unwrap();
+    let key = sidecar_key(&file.path, &file.digest).unwrap();
+    store
+        .put(&Path::from(format!("{ns}/{key}")), corrupt.into())
+        .await
+        .unwrap();
+    hold.open();
+    assert_eq!(repairing.await.unwrap().unwrap()["written"], 2);
+    for file in &later.files {
+        assert!(holds(&config, file).await, "{}", file.path);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -985,8 +1027,10 @@ async fn a_sidecar_check_takes_the_room_of_its_write() {
     *PART.lock().unwrap() = None;
 }
 
-/// A sink allocates its buffer once, of one part or of the whole sidecar, and
-/// never grows it: fed 256 B at a time, its capacity stays one part.
+/// A sink allocates its buffer of one part or of the whole sidecar, and never
+/// grows it: fed 256 B at a time, its capacity stays one part at most, and none
+/// right after a part is put, so the next part's buffer exists only once the
+/// last one went.
 #[tokio::test]
 async fn a_sink_never_grows_its_buffer() {
     let _serial = SERIAL.lock().await;
@@ -1000,7 +1044,10 @@ async fn a_sink_never_grows_its_buffer() {
         .unwrap();
     for piece in vec![7u8; len as usize].chunks(256) {
         sink.write(piece).await.unwrap();
-        assert_eq!(sink.buffer.capacity(), 4096);
+        match sink.buffer.len() {
+            0 => assert_eq!(sink.buffer.capacity(), 0),
+            _ => assert_eq!(sink.buffer.capacity(), 4096),
+        }
     }
     sink.finish().await.unwrap();
     let written = store.get(&location).await.unwrap().bytes().await.unwrap();
