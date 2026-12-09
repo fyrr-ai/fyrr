@@ -382,6 +382,7 @@ class Provider(http.server.ThreadingHTTPServer):
     def __init__(self, delay, dimensions):
         super().__init__(("127.0.0.1", 0), ProviderHandler)
         self.delay, self.dimensions = delay, dimensions
+        self.calls, self.lock = 0, threading.Lock()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
     @property
@@ -405,6 +406,8 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"data": [{"id": "caller-supplied"}]})
 
     def do_POST(self):
+        with self.server.lock:
+            self.server.calls += 1
         call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         time.sleep(self.server.delay)
         data = []
@@ -861,7 +864,7 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                 # reader's counters is theirs: a mirror hit is one read
                 # (`get_opts`) served from the mirror (#1072).
                 after = storage_counters(run.metrics_address)
-                case = {"lane": lane, "clients": args.clients, "errors": failed}
+                case = {"lane": lane, "errors": failed}
                 case["storage_requests_and_bytes"] = {
                     k: after[k] - before[k] for k in after
                 }
@@ -1353,6 +1356,29 @@ def exact_top(stored, unit, every):
     return best_row.tolist()
 
 
+def incomplete(arms):
+    """Each subject of each arm that did not answer every warm query: not run,
+    not served (`ready_error`), not warm (`warm_skipped`) or with errors."""
+    missing = []
+    for arm_ in arms:
+        memory = arm_["memory_max_bytes"]
+        seen = {out["subject"] for out in arm_["subjects"]}
+        missing += [
+            "%s at %d: not run" % (subject, memory)
+            for subject, _ in SUBJECTS
+            if subject not in seen
+        ]
+        for out in arm_["subjects"]:
+            reasons = [key for key in ("ready_error", "warm_skipped") if key in out]
+            if any(case["errors"] for case in out.get("warm", ())):
+                reasons.append("errors")
+            if reasons:
+                missing.append(
+                    "%s at %d: %s" % (out["subject"], memory, ", ".join(reasons))
+                )
+    return missing
+
+
 def table(report):
     print(
         "\nwarm latency (ms), %d queries each, %d at once, provider delay %s ms"
@@ -1462,6 +1488,8 @@ def main():
         help="with --authorization: filtered dense and hybrid queries per subject",
     )
     args = parser.parse_args()
+    if args.authorization and args.clients != 1:
+        parser.error("--authorization sends its queries one at a time: --clients 1")
     if args.rows % WRITE_ROWS and args.rows > WRITE_ROWS:
         raise SystemExit("--rows must be a multiple of %d" % WRITE_ROWS)
 
@@ -1544,6 +1572,7 @@ def main():
             "queries": args.queries,
             "clients": args.clients,
             "provider_delay_ms": args.provider_delay,
+            "provider_calls": run.provider.calls if run.provider else None,
             "version": version,
             "commit": commit,
             "machine": {
@@ -1558,6 +1587,15 @@ def main():
         authorization_table(report["authorization"])
     else:
         table(report)
+    # A missing sample is a busy or late answer, or a subject not measured: the
+    # measurement of concurrent clients or of a slow provider is void without it.
+    missing = []
+    if not args.authorization and (args.clients > 1 or args.provider_delay is not None):
+        missing = incomplete(report["arms"])
+    if run.provider and not run.provider.calls:
+        missing.append("the provider was never called")
+    if missing:
+        raise SystemExit("samples missing: " + "; ".join(missing))
 
 
 if __name__ == "__main__":
