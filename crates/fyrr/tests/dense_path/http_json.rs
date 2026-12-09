@@ -37,7 +37,9 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         .config
         .namespace
         .name;
-    let reader = Reader::start(&worker, &root, &issuer, 12, 1000).await;
+    // 16 requests a minute for each user: the most any user below sends,
+    // the one in the last check, is 14.
+    let reader = Reader::start(&worker, &root, &issuer, 16, 1000).await;
     let tokens: Vec<_> = (0..4)
         .map(|i| issuer.token(&format!("subject-{i}"), json!({}), json!({})))
         .collect();
