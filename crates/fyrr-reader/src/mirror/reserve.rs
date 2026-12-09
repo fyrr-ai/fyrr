@@ -30,7 +30,17 @@ pub(super) fn bytes(units: usize) -> u64 {
 /// `need` units of the small pool, held until the permit is dropped.
 pub(super) async fn small_pool(need: u32) -> OwnedSemaphorePermit {
     static POOL: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| Arc::new(Semaphore::new((SMALL_POOL / UNIT) as usize)));
+    let pool = POOL.get_or_init(|| {
+        // A child process of a test may run on a smaller pool.
+        #[cfg(test)]
+        if let Some(units) = std::env::var("FYRR_TEST_SMALL_POOL_UNITS")
+            .ok()
+            .and_then(|units| units.parse().ok())
+        {
+            return Arc::new(Semaphore::new(units));
+        }
+        Arc::new(Semaphore::new((SMALL_POOL / UNIT) as usize))
+    });
     let Ok(permit) = pool.clone().acquire_many_owned(need).await else {
         unreachable!("the small pool is never closed");
     };

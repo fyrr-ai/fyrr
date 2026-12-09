@@ -110,6 +110,17 @@ struct Shared {
     /// for tests.
     #[cfg(test)]
     fail_verified_read: AtomicBool,
+    /// Holds a drop of a corrupt copy once its blob is removed, for tests.
+    #[cfg(test)]
+    drop_hold: crate::serve::TestGate,
+    /// Reads that chose between a copy, pages and a whole download, for
+    /// tests.
+    #[cfg(test)]
+    range_decisions: AtomicU64,
+    /// Changes a byte of the nodes of the next download once it is
+    /// published, before it is opened, for tests.
+    #[cfg(test)]
+    alter_published_nodes: AtomicBool,
     /// Callers that joined a build of nodes already running, for tests.
     #[cfg(test)]
     joins: AtomicU64,
@@ -720,6 +731,12 @@ impl MirrorStore {
                 pages_read: AtomicU64::default(),
                 #[cfg(test)]
                 fail_verified_read: AtomicBool::default(),
+                #[cfg(test)]
+                drop_hold: crate::serve::TestGate::default(),
+                #[cfg(test)]
+                range_decisions: AtomicU64::default(),
+                #[cfg(test)]
+                alter_published_nodes: AtomicBool::default(),
                 #[cfg(test)]
                 joins: AtomicU64::default(),
                 #[cfg(test)]
@@ -1342,16 +1359,16 @@ impl MirrorStore {
             let need = nodes::nodes_len(size);
             let evicting = evict.load(Ordering::SeqCst);
             let (locked, room) = self.room(locked, need, evicting).await.map_err(failure)?;
-            #[cfg(test)]
-            if !room && !evicting {
-                self.shared.rebuild_room.wait_once().await;
-            }
             // A caller that may evict joined meanwhile: it makes room so.
             let (_locked, room) = if !room && !evicting && evict.load(Ordering::SeqCst) {
                 self.room(locked, need, true).await.map_err(failure)?
             } else {
                 (locked, room)
             };
+            #[cfg(test)]
+            if !room {
+                self.shared.rebuild_room.wait_once().await;
+            }
             // No nodes are written without room: the file goes instead.
             if !room {
                 self.discard_blob(path).map_err(failure)?;
@@ -1571,7 +1588,10 @@ impl MirrorStore {
                 .is_ok_and(|then| now.is_ok_and(|now| now == then.ino()))
         };
         if page && same(&opened.path, &opened.blob) {
-            if self.discard_blob(&opened.path).is_ok() {
+            let discarded = self.discard_blob(&opened.path).is_ok();
+            #[cfg(test)]
+            self.shared.drop_hold.wait_once().await;
+            if discarded {
                 crate::sync::lock(&self.shared.refetch).insert(opened.path.clone());
             }
         } else if !page && same(&opened.path.with_extension("nodes"), &opened.nodes) {

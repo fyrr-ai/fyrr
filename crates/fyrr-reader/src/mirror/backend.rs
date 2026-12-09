@@ -271,6 +271,8 @@ impl MirrorStore {
         }
         // A complete file of the stated length that failed verification, or
         // one dropped as corrupt, is downloaded again whole.
+        #[cfg(test)]
+        self.shared.range_decisions.fetch_add(1, Ordering::SeqCst);
         let unverified = refetch || file.symlink_metadata().is_ok();
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
@@ -516,6 +518,16 @@ impl MirrorStore {
                 tests::pause("published");
                 if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
                     std::fs::remove_file(blob.with_extension("nodes"))?;
+                }
+                if mirror
+                    .shared
+                    .alter_published_nodes
+                    .swap(false, Ordering::SeqCst)
+                {
+                    let nodes = Self::private_file(&blob.with_extension("nodes"), false)?;
+                    let mut first = [0];
+                    nodes.read_exact_at(&mut first, 0)?;
+                    nodes.write_all_at(&[first[0] ^ 1], 0)?;
                 }
             }
             Ok(Some(root))
