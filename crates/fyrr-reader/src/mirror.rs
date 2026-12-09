@@ -183,16 +183,16 @@ impl IoCounters {
         }
     }
 }
-/// The in-process lock of the directory whose `mirror.lock` is `host`, shared
-/// by every mirror kept there, as the host lock is: two mirrors of one
-/// directory in one process never poll the `flock` against each other. It is
-/// keyed by the lock file's device and inode, so every path that reaches the
-/// directory gets the same one.
-fn directory_lock(host: &std::fs::Metadata) -> Arc<tokio::sync::Mutex<()>> {
-    type Locks = BTreeMap<(u64, u64), std::sync::Weak<tokio::sync::Mutex<()>>>;
-    static BY_LOCK_FILE: std::sync::Mutex<Locks> = std::sync::Mutex::new(BTreeMap::new());
-    let key = (host.dev(), host.ino());
-    let mut known = crate::sync::lock(&BY_LOCK_FILE);
+/// The in-process lock of `directory`, shared by every mirror kept there, as
+/// the host lock is: two mirrors of one directory in one process never poll
+/// the `flock` against each other. `directory` is the canonical path the
+/// claims are keyed by, so every path that reaches the directory gets the same
+/// lock, whatever becomes of its `mirror.lock`.
+fn directory_lock(directory: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
+    static BY_DIRECTORY: std::sync::Mutex<Locks> = std::sync::Mutex::new(BTreeMap::new());
+    let key = directory.to_path_buf();
+    let mut known = crate::sync::lock(&BY_DIRECTORY);
     known.retain(|_, lock| lock.strong_count() > 0);
     if let Some(lock) = known.get(&key).and_then(std::sync::Weak::upgrade) {
         return lock;
@@ -573,42 +573,45 @@ impl MirrorStore {
         let directory = std::fs::canonicalize(&directory).map_err(|_| StorageUnavailable)?;
         let guard = Self::private_file(&directory.join("mirror.lock"), true)
             .map_err(|_| StorageUnavailable)?;
-        let lock = directory_lock(&guard.metadata().map_err(|_| StorageUnavailable)?);
+        let lock = directory_lock(&directory);
         // Startup cleanup is optional: it runs only when no task of this
         // process holds the directory and no other process does, taking the
         // in-process lock before the `flock`, as every task does.
         let idle = lock.try_lock().ok();
-        match idle.as_ref().map(|_| guard.try_lock()) {
-            None => {} // A task of this process owns the directory now.
-            Some(Ok(())) => {
-                for entry in std::fs::read_dir(&directory).map_err(|_| StorageUnavailable)? {
-                    let entry = entry.map_err(|_| StorageUnavailable)?;
-                    let meta = match std::fs::symlink_metadata(entry.path()) {
-                        Ok(meta) => meta,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(_) => return Err(StorageUnavailable),
-                    };
-                    if !Self::owned_private_file(&meta) {
-                        return Err(StorageUnavailable);
-                    }
-                    if Self::cache_name(&entry.file_name().to_string_lossy(), ".partial") {
-                        Self::remove_idle_partial(&entry.path()).map_err(|_| StorageUnavailable)?;
-                    }
-                    if Self::cache_name(&entry.file_name().to_string_lossy(), ".download") {
-                        Self::remove_idle_download(&entry.path())
-                            .map_err(|_| StorageUnavailable)?;
-                    }
-                    if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum") {
-                        Self::remove_orphan_checksum(&entry.path())
-                            .map_err(|_| StorageUnavailable)?;
-                    }
+        let cleanup = || -> Result<(), ReaderError> {
+            for entry in std::fs::read_dir(&directory).map_err(|_| StorageUnavailable)? {
+                let entry = entry.map_err(|_| StorageUnavailable)?;
+                let meta = match std::fs::symlink_metadata(entry.path()) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err(StorageUnavailable),
+                };
+                if !Self::owned_private_file(&meta) {
+                    return Err(StorageUnavailable);
+                }
+                if Self::cache_name(&entry.file_name().to_string_lossy(), ".partial") {
+                    Self::remove_idle_partial(&entry.path()).map_err(|_| StorageUnavailable)?;
+                }
+                if Self::cache_name(&entry.file_name().to_string_lossy(), ".download") {
+                    Self::remove_idle_download(&entry.path()).map_err(|_| StorageUnavailable)?;
+                }
+                if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum") {
+                    Self::remove_orphan_checksum(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
             }
-            Some(Err(std::fs::TryLockError::WouldBlock)) => {} // A live download owns its partial.
-            Some(Err(_)) => return Err(StorageUnavailable),
-        }
+            Ok(())
+        };
+        let cleaned = match idle.as_ref().map(|_| guard.try_lock()) {
+            None => Ok(()), // A task of this process owns the directory now.
+            Some(Ok(())) => cleanup(),
+            Some(Err(std::fs::TryLockError::WouldBlock)) => Ok(()), // A live download owns its partial.
+            Some(Err(_)) => Err(StorageUnavailable),
+        };
+        // The flock goes before the in-process lock, on every path, so the
+        // task the mutex wakes finds the flock free.
         drop(guard);
         drop(idle);
+        cleaned?;
         let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);

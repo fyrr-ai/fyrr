@@ -605,6 +605,25 @@ async fn a_caller_that_gives_up_during_a_sweep_keeps_the_locks_until_it_ends() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// The lock of a directory does not follow its `mirror.lock`: a mirror
+/// opened after the file was replaced shares the in-process lock of the
+/// mirror opened before, and so does not race it on the new file's `flock`.
+#[test]
+fn a_replaced_lock_file_keeps_the_directory_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let directory = temporary_directory("directory-lock-replaced");
+    let first = MirrorStore::new(directory.clone(), 1000).unwrap();
+    let lock_file = directory.join("mirror.lock");
+    let before = std::fs::metadata(&lock_file).unwrap().ino();
+    // Kept open, so the new file cannot reuse the old inode.
+    let _old = std::fs::File::open(&lock_file).unwrap();
+    std::fs::remove_file(&lock_file).unwrap();
+    let second = MirrorStore::new(directory.clone(), 1000).unwrap();
+    assert_ne!(std::fs::metadata(&lock_file).unwrap().ino(), before);
+    assert!(Arc::ptr_eq(&first.shared.lock, &second.shared.lock));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// Two mirrors of one directory in one process, reached by two paths, share
 /// its in-process lock, and every task takes it before the host lock (#1072):
 /// while one holds both, a pin and a fill of the other queue in the process
@@ -621,12 +640,12 @@ async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
         1000,
     );
     assert!(Arc::ptr_eq(&ours.shared.lock, &theirs.shared.lock));
+    let other = temporary_directory("directory-lock-other");
     assert!(!Arc::ptr_eq(
         &ours.shared.lock,
-        &bound_mirror(&temporary_directory("directory-lock-other"), 1000)
-            .shared
-            .lock
+        &bound_mirror(&other, 1000).shared.lock
     ));
+    std::fs::remove_dir_all(other).unwrap();
     let lock = ours.shared.lock.lock().await;
     let host = ours.host_lock().await.unwrap();
     let pin = tokio::spawn({
