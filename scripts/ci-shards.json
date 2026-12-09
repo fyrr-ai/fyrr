@@ -384,6 +384,10 @@
       "shard": 2,
       "seconds": 57.5
     },
+    "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_keeps_its_embedding_client_and_cache_on_storage": {
+      "shard": 1,
+      "seconds": 5
+    },
     "full:fyrr:test:integration/dense_path::write_api::vectors::identity_write_api_maintains_a_sparse_vector_attribute_on_storage": {
       "shard": 1,
       "seconds": 15.6
