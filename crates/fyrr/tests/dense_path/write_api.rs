@@ -3,8 +3,9 @@
 use super::hosts::host_command;
 use super::mcp::{Mcp, body};
 use super::write_service::{
-    ADMIN_KEY, READ_KEY, SCOPED_KEY, WRITE_KEY, Writer, configure, embed, enqueued, held_lease,
-    hits, objects, publish_keys, run_when_free, secret, staged, started, storage, stored, vector,
+    ADMIN_KEY, READ_KEY, RECALL_KEY, SCOPED_KEY, WRITE_KEY, Writer, configure, embed, enqueued,
+    held_lease, hits, objects, publish_keys, run_when_free, secret, staged, started, storage,
+    stored, vector,
 };
 use super::*;
 use std::time::{Duration, Instant};
@@ -86,4 +87,88 @@ async fn held(root: &FixtureRoot, text: &str) {
         },
     )
     .await
+}
+
+/// Every path and method that `schemas/openapi.json` gives the reader or the
+/// writer is served by it, and a `/v1/` path outside the document is not: a
+/// route added to a server and not to the document, or the reverse, fails here
+/// (#1086). A served route answers anything but 404 and 405. The reader is
+/// asked with a key that may read, list and measure recall, the writer with
+/// one that may neither write nor freeze or delete the namespace.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let (address, writer_metrics, reader_metrics) =
+        (free_address(), free_address(), free_address());
+    configure(&config, &address, "");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[writer.serve]\nmetrics_listen='{writer_metrics}'\n"
+    ));
+    std::fs::write(&config, text).unwrap();
+    let writer = Writer::start(&config, &root, address).await;
+    embed(&root, &["alpha"]);
+    let document = json!({"upserts": [{"id": "a", "text": "alpha", "readers": ["usr:x"]}]});
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &document).await,
+        (200, json!({"upserted": 1, "deleted": 0}))
+    );
+    let reader = super::http_reader::Reader::start_appended(&config, &root, |address, base| {
+        format!(
+            "\n[reader.http]\nlisten='{address}'\npublic_url='{base}/mcp'\nmetrics_listen='{reader_metrics}'\n"
+        )
+    })
+    .await;
+    let ask = async |key: usize, base: &str, method: &str, path: &str| {
+        let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+        let mut request = writer
+            .client
+            .request(method.clone(), format!("{base}{path}"))
+            .bearer_auth(secret(key));
+        if method != reqwest::Method::GET {
+            request = request.json(&json!({}));
+        }
+        request.send().await.unwrap().status().as_u16()
+    };
+    let server = |tag: &str, path: &str| match (tag, path) {
+        ("reader", "/metrics") => (RECALL_KEY, format!("http://{reader_metrics}")),
+        ("writer", "/metrics") => (READ_KEY, format!("http://{writer_metrics}")),
+        ("reader", _) => (RECALL_KEY, reader.base.clone()),
+        ("writer", _) => (READ_KEY, writer.base.clone()),
+        other => panic!("{other:?}: no server"),
+    };
+    let document: Value = serde_json::from_str(
+        &std::fs::read_to_string(common::repo().join("schemas/openapi.json")).unwrap(),
+    )
+    .unwrap();
+    let mut served = 0;
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        let concrete = path.replace("{namespace}", "dense-fixture");
+        for (method, operation) in operations.as_object().unwrap() {
+            for tag in operation["tags"].as_array().unwrap() {
+                let tag = tag.as_str().unwrap();
+                let (key, base) = server(tag, path);
+                let status = ask(key, &base, method, &concrete).await;
+                assert!(
+                    status != 404 && status != 405,
+                    "{tag}: {method} {path} answers {status}"
+                );
+                served += 1;
+            }
+        }
+    }
+    assert_eq!(served, 12, "the reader's and the writer's routes");
+    for (key, base) in [(RECALL_KEY, &reader.base), (READ_KEY, &writer.base)] {
+        for (method, path) in [
+            ("get", "/v1/unknown"),
+            ("post", "/v1/namespaces/dense-fixture/unknown"),
+        ] {
+            assert_eq!(
+                ask(key, base, method, path).await,
+                404,
+                "{base}: {method} {path}"
+            );
+        }
+    }
 }
