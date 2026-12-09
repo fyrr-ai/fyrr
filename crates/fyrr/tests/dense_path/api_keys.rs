@@ -1836,6 +1836,90 @@ async fn a_revocation_that_overtakes_a_reload_binds_the_request_after_it() {
     drop(proxy);
 }
 
+/// A version check that finds a new identity reads it before requests check
+/// their grants against the head that names it: while that read is held at
+/// the storage boundary, requests are answered with the head and identity the
+/// reader held, and once it ends the identity applies.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "real writer, HTTP reader executable and local storage; scripts/ci"]
+async fn requests_are_answered_while_a_new_identity_is_read() {
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
+    let kept = Key::new("nm-kept-r5t", "FYRR_TEST_API_KEY_KEPT", 76, "usr:u1");
+    let removed = Key::new("nm-gone-r5t", "FYRR_TEST_API_KEY_GONE", 77, "usr:u1");
+    let published = deployment.publish(&[&kept, &removed], &[&kept, &removed], "");
+    assert!(published.status.success(), "{}", report(&published));
+    let (before, _) = identity(&deployment.commit).await;
+
+    // The object of the new identity, once it is published.
+    let object = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let held = object.clone();
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, _, after| {
+        !after
+            && request.starts_with("GET ")
+            && held
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|object| request.contains(object.as_str()))
+    });
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy) = super::boundary::proxy_at_boundary("local-storage".into(), stop, hook);
+    let observed = deployment.root.join("observed.toml");
+    std::fs::write(
+        &observed,
+        std::fs::read_to_string(deployment.shipped())
+            .unwrap()
+            .replace_exactly("local-storage", &endpoint, 1),
+    )
+    .unwrap();
+    let mut reader = Reader::start_appended(&observed, &deployment.root, key_http).await;
+    let (status, body) = path_query(&reader, &kept.secret, &deployment.namespace).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(1)]);
+
+    // An identity alone: the second key's binding is removed.
+    let revoked = deployment.publish(&[&kept], &[&kept], "");
+    assert!(revoked.status.success(), "{}", report(&revoked));
+    let (after, _) = identity(&deployment.commit).await;
+    assert!(after > before, "identity generation {before} -> {after}");
+    let loaded = fyrr_core::config::load(&deployment.commit).unwrap().config;
+    let head = fyrr_reader::storage::optional_head(&loaded).await.unwrap();
+    *object.lock().unwrap() = Some(head.unwrap().identity.object);
+    let reload = tokio::spawn(
+        reader
+            .client
+            .post(format!("{}/admin/refresh", reader.base))
+            .bearer_auth("owned-http-operator-canary")
+            .timeout(Duration::from_secs(120))
+            .send(),
+    );
+    tokio::task::block_in_place(|| gate.entered());
+    for n in 0..3 {
+        let answered = tokio::time::timeout(
+            Duration::from_secs(10),
+            path_query(&reader, &kept.secret, &deployment.namespace),
+        )
+        .await;
+        let Ok((status, body)) = answered else {
+            gate.release();
+            panic!("request {n} waited for the identity read");
+        };
+        assert_eq!(status, 200, "request {n}: {body}");
+        assert_eq!(hits_of(&body), [deployment.doc(1)], "request {n}");
+    }
+    gate.release();
+    let reloaded = reload.await.unwrap().unwrap();
+    assert_eq!(reloaded.status().as_u16(), 200);
+    let (status, body) = path_query(&reader, &kept.secret, &deployment.namespace).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits_of(&body), [deployment.doc(1)]);
+    assert_eq!(refusal(&reader, &removed.secret).await.0, 401);
+    reader.stop().await;
+    drop(gate);
+    drop(proxy);
+}
+
 /// A field of the last line the reader reported about its memory envelope.
 fn accounting(log: &str, field: &str) -> u64 {
     log.lines()
