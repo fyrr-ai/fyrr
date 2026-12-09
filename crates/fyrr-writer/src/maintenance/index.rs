@@ -54,8 +54,9 @@ pub(super) async fn build_indexes(
 
 /// One merge step of an index, and its kind, `skip` if it ran out of time; none if the index has
 /// one segment, or no step for it. `listed` is the incarnation and Lance version at which the
-/// caller counted the index's segments, and their number: at that version the dataset is not
-/// opened again to count them.
+/// caller counted the index's segments, and their number. While the head the lease holds is
+/// still at that version, one segment needs neither the revocation boundary nor the dataset:
+/// only a publication adds a segment, and under the lease only a boundary of this run publishes.
 pub(super) async fn merge_once(
     config: &Config,
     lease: &LeaseGuard,
@@ -64,12 +65,15 @@ pub(super) async fn merge_once(
     name: &str,
     listed: Option<((&str, u64), usize)>,
 ) -> Result<Option<&'static str>> {
-    let head = boundary(config, lease, log_read).await?;
-    if listed.is_some_and(|(at, segments)| {
-        at == (head.incarnation.as_str(), version(&head)) && segments <= 1
-    }) {
-        return Ok(None);
+    if let Some((at, segments)) = listed
+        && segments <= 1
+    {
+        let held = lease.head().await?;
+        if at == (held.incarnation.as_str(), version(&held)) {
+            return Ok(None);
+        }
     }
+    let head = boundary(config, lease, log_read).await?;
     let dataset = pinned(config, &head).await?;
     let segments = dataset
         .load_indices()

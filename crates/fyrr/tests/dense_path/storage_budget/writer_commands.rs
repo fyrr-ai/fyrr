@@ -768,6 +768,12 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         short_settled.versions <= 94 && long_settled.versions <= 143,
         "{all:?}"
     );
+    // A settled run lists the envelope log 8 times (main: 26): the merge phase
+    // takes no revocation boundary for an index of one segment (#1100).
+    assert!(
+        short_settled.envelope_listings <= 8 && long_settled.envelope_listings <= 8,
+        "{all:?}"
+    );
 }
 
 /// `writer source purge` reads only the envelopes of the source it plans for (an

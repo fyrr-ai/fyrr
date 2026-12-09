@@ -2,7 +2,10 @@
 # `writer maintain` is inside its merge phase, after it listed the indexes (one
 # segment each). The next `boundary` publishes it, which adds index segments: the
 # skip must not use the count of the older version. Each index is passed over
-# only at the version it was listed at.
+# only at the version it was listed at. The revoke lands at the fourth listing of
+# the envelope log: the one right after the indexes are listed, on main the first
+# index's boundary and since #1100 the cleanup's, as the merge phase takes none for
+# an index of one segment at the version the lease holds.
 
 storage = ["local"]
 
@@ -52,7 +55,7 @@ host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
 events = [
-  { phase = "before", method = "LIST", path = "envelopes", nth = 10, do = "run", steps = [
+  { phase = "before", method = "LIST", path = "envelopes", nth = 4, do = "run", steps = [
     { name = "revoke a", input = { epoch = 2, permissions = [[{ id = "a", revision = "p2", readers = [] }]] }, run = ["writer", "sync", "incremental", "--kind", "permissions"], snapshot = false },
   ] },
 ]
