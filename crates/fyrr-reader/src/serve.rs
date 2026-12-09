@@ -33,15 +33,20 @@ struct ExecutionState {
 #[derive(Debug)]
 pub(crate) struct ExecutionSlot {
     pool: Arc<tokio::sync::Semaphore>,
+    /// Wakes the scheduler, which dispatches pending requests with a permit
+    /// given up here.
+    released: Arc<tokio::sync::Notify>,
     state: std::sync::Mutex<ExecutionState>,
 }
 impl ExecutionSlot {
     fn new(
         pool: Arc<tokio::sync::Semaphore>,
+        released: Arc<tokio::sync::Notify>,
         held: tokio::sync::OwnedSemaphorePermit,
     ) -> Arc<Self> {
         Arc::new(Self {
             pool,
+            released,
             state: std::sync::Mutex::new(ExecutionState {
                 held: Some(held),
                 provider_waiting: false,
@@ -54,14 +59,14 @@ impl ExecutionSlot {
         let mut state = crate::sync::lock(&self.state);
         state.provider_waiting = true;
         if state.lexical_finished {
-            state.held.take();
+            self.release(&mut state);
         }
     }
     pub(crate) fn lexical_finished(&self) {
         let mut state = crate::sync::lock(&self.state);
         state.lexical_finished = true;
         if state.provider_waiting {
-            state.held.take();
+            self.release(&mut state);
         }
     }
     /// Gives the slot up for a provider wait during which the request runs
@@ -69,7 +74,15 @@ impl ExecutionSlot {
     pub(crate) fn park(&self) {
         let mut state = crate::sync::lock(&self.state);
         state.provider_waiting = true;
-        state.held.take();
+        self.release(&mut state);
+    }
+    /// Returns the permit before waking the scheduler, so that its dispatch
+    /// finds it free unless a resumer queued for it takes it first.
+    fn release(&self, state: &mut ExecutionState) {
+        if let Some(permit) = state.held.take() {
+            drop(permit);
+            self.released.notify_one();
+        }
     }
     pub(crate) fn held(&self) -> bool {
         crate::sync::lock(&self.state).held.is_some()
@@ -105,6 +118,14 @@ impl ExecutionSlot {
             crate::sync::lock(&self.state).held = Some(permit);
         }
         Ok(())
+    }
+}
+/// A slot dropped with its permit, as by a request that ends while it holds
+/// the slot, wakes the scheduler as a release does.
+impl Drop for ExecutionSlot {
+    fn drop(&mut self) {
+        let mut state = crate::sync::lock(&self.state);
+        self.release(&mut state);
     }
 }
 /// Shared local resources, without ownership of a serving generation's claim.
@@ -250,6 +271,9 @@ type RecordedTakes = Vec<(Vec<String>, usize)>;
 pub(crate) struct TestHooks {
     pub(crate) scheduler_failed: tokio::sync::Notify,
     pub(crate) embedding_parked: tokio::sync::Notify,
+    /// Set before `start`: the scheduler's busy tick comes once an hour, so
+    /// that only what wakes it dispatches a pending request.
+    pub(crate) held_tick: std::sync::atomic::AtomicBool,
     pub(crate) request_finished: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
     pub(crate) sample_plan: std::sync::atomic::AtomicBool,
