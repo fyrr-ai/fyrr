@@ -31,6 +31,15 @@ pub(crate) static FILE_READ_BACKS: Metric = Metric::counter(
     "Files a publication read back to take their digest: written by an earlier process, or copied by Lance on the server.",
 );
 
+pub(crate) static SIDECARS: Metric = Metric::counter(
+    "fyrr_writer_sidecars_total",
+    "Sidecar jobs ended, by outcome: written, namespace_gone (deleted or being deleted), file_gone, file_digest_mismatch, sidecar_too_large, retry_exhausted or stopped.",
+);
+pub(crate) static SIDECAR_QUEUE_AGE: Metric = Metric::histogram(
+    "fyrr_writer_sidecar_queue_age_seconds",
+    "Time from a file's sidecar job being queued to its sidecar written: how long a published file above 1 MiB had none.",
+);
+
 /// The last pending count of each namespace, which [`PENDING_ENVELOPES`] sums.
 static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());

@@ -251,7 +251,7 @@ pub(crate) async fn credential_put(
     let secret = SecretRef { env: from.into() }
         .resolve(&ProcessEnvironment)
         .map_err(|_| WriterError::CredentialUnavailable)?;
-    crate::lease::LeaseGuard::with(config, |lease| async move {
+    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         async {
             let (store, root) = fyrr_reader::storage::namespace_store(config)?;
             let path = credential_path(&root, name);

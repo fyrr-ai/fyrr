@@ -155,7 +155,7 @@ pub async fn unopened_head(
 }
 
 /// The head under `root`; `None` when there is none.
-async fn head_in(
+pub async fn head_in(
     store: &dyn ObjectStore,
     root: &Path,
 ) -> Result<Option<fyrr_core::publication::ServingHead>, StorageError> {

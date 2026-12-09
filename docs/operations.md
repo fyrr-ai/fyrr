@@ -67,6 +67,8 @@ every label has a few fixed values.
 | writer | `fyrr_writer_pending_envelopes` | Envelopes waiting, summed over the namespaces the writer committed, each as of its last read; an idle round does not read them again. |
 | writer | `fyrr_writer_maintenance_steps_total{step}` | Maintenance steps done: `compaction` or `index_merge`. |
 | writer | `fyrr_writer_rejected_envelopes_total` | Envelopes the committer rejected. |
+| writer | `fyrr_writer_sidecars_total{outcome}` | [Sidecar](#sidecars) jobs that ended: `written`; `namespace_gone` (the namespace was deleted, is being deleted, or is another one now); `file_gone` (version cleanup removed the file first); `file_digest_mismatch`; `sidecar_too_large`; `retry_exhausted` (storage failed for 10 minutes); `stopped` (the process ended first). All but `written` leave the file to a later scan. |
+| writer | `fyrr_writer_sidecar_queue_age_seconds` | Histogram of the time from a sidecar's job being queued to its sidecar being written. |
 | writer | `fyrr_writer_file_read_backs_total` | Files a publication read back to take their digest (`FileRef.digest`): written by an earlier process that stopped, or copied by Lance on the server. A file this process wrote, or one a worker prepared, is never read back. |
 
 Histogram buckets are 5 ms to 120 s. The metrics count since the process
@@ -139,8 +141,13 @@ one hour after they stop serving. `fyrr writer
 maintain` runs in lease-held steps: it publishes pending permission changes,
 removes unreadable rows, compacts fragments, updates indexes and deletes
 retired versions, old envelopes, the publication manifests that only older
-versions named, and the member, container grant and directory objects that no
-head of the last hour names.
+versions named, the member, container grant and directory objects that no
+head of the last hour names, and the [sidecars](#sidecars) older than an hour
+that no kept publication lists, with one more `LIST` of `pages/` and no
+further read of a manifest: it takes the files of each kept publication from
+the manifests the run reads anyway. A run that cannot read every kept manifest
+deletes no sidecar. A namespace without a publication, such as one created
+again, keeps no old sidecar.
 Whether a version that leaves the window while a run is under way is deleted by
 that run or the next one depends on when the run reads its history.
 Before it deletes from what a listing of publication manifests, policy or
@@ -169,6 +176,51 @@ A document that is new or returns after a delete has no readers until a
 permissions read names them. When maintenance removes its text before, it is
 served again after its next change or `fyrr writer sync --full` of the source's
 content.
+
+### Sidecars
+
+A file of a version larger than 1 MiB gets a sidecar,
+`namespaces/<ns>/pages/<path>.<digest>`: the levels of the page tree whose
+root is the file's digest in the manifest, about 1/256 of the file. The writer
+that published the file writes it in the background once the head that
+publishes the file is written, so it never delays a commit and is never
+written for a publication that failed: from the tree it kept while the file
+went to storage, or, when its 64 MiB of sidecar memory were taken, by reading
+the file back. A read-back streams level 0 of the tree to storage as it is
+built, in 5 MiB parts of a multipart upload once the sidecar is larger than
+one part (files above about 1.25 GiB), and completes the upload only once the
+file's length and digest are the manifest's; other bytes get no sidecar
+(`file_digest_mismatch` in the log). It holds one part and the levels above 0
+of the sidecar memory, about 5.3 MiB for a 20 GiB file. A tree kept for a
+file that no publication takes within 10 minutes, as of a commit that failed
+before its publication, gives its memory back to a read-back that waits for it,
+and the file is read back if it is published later. A one-shot command such
+as `writer commit` waits up to 30 s for its sidecars before it exits.
+
+A sidecar can be missing: after a crash, a one-shot command that exited
+first, a job that a delete stopped, or a file of more than about 3.7 TiB
+(`sidecar_too_large`). Local storage has no multipart upload: there a sidecar
+is one write, and a file of more than about 16 GiB has none. A writer that
+takes the lease to publish content (`commit`, `serve`, `maintain`, the write
+API) lists `pages/` in the background at most every 5 minutes per process and
+namespace, and writes the missing ones. `writer restore` lists instead after
+it publishes, under its lease, for the files it restored, within the same
+5 minutes. `writer repair-sidecars` lists at once, reads every sidecar whole
+to find one of the right length that does not hold, and waits until the
+missing ones are written. Other commands that take the lease (sources,
+secrets, SCIM, `read-only`, a delete) do not list. No reader reads a sidecar
+yet.
+
+A job that stops during a multipart upload leaves an incomplete upload, which
+S3 bills as storage until it is aborted: give the bucket the lifecycle rule
+`AbortIncompleteMultipartUpload` after 1 day for the prefix `namespaces/`
+([deployment](deployment.md)). It removes no object.
+
+Sidecars are derived. A sidecar job writes nothing once the head is gone, is
+of another incarnation, or a delete holds its lease; a delete that failed does
+not stop it. `writer namespace delete` removes sidecars without asking the
+export for them, also one that lands while it runs, and `writer namespace
+create` removes the sidecars a delete left behind before it creates the head.
 
 ### Maintenance and waiting writes
 
@@ -301,7 +353,7 @@ jq -r '[.committed_at, .sequence, .publication_id] | @tsv' \
 A publication older than `writer.purge_window` fails with
 `restore_horizon_expired`, also while its manifest is still there, and so does
 one a file of which is gone: a data or deletion file of its version, or a file
-of an index the restore keeps. That is checked before anything is written. The
+of an index the restore keeps. That is checked before a version is written. The
 files of an index the settings have switched off since are not needed.
 
 Only a namespace written through the [write API](http-api.md) is restored.
@@ -681,7 +733,14 @@ through `writer serve` with its administration listener before
 Then point writers and readers at the new file. Keep the old file for
 cleanup: first copy every namespace object byte-for-byte into an export
 directory, preserving paths relative to the namespace root. The delete
-command checks each saved object against storage before it deletes anything:
+command checks each saved object against storage before it deletes anything.
+[Sidecars](#sidecars) are the exception: they are derived, need no export entry,
+and are removed with the namespace whether the export holds them or not. One
+that a writer's job writes after the deletion settled is removed by the same
+run; one that lands after `namespace create` listed the prefix again is
+removed by the first maintenance that finds it an hour later, or by the next
+delete.
+
 
 `fyrr --config fyrr-old.toml writer namespace delete --export EXPORT_DIR`
 unpublishes the old namespace and then deletes every object under its prefix.

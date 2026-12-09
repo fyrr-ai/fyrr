@@ -518,11 +518,50 @@ struct Maintained {
     envelope_listings: usize,
     /// `GET dataset.lance/_versions/`: the dataset opened, and older versions read.
     versions: usize,
-    /// Every `DELETE`.
+    /// Every `DELETE` but of a sidecar.
     deletes: usize,
+    /// `DELETE pages/`: of the old sidecar no publication lists.
+    sidecar_deletes: usize,
 }
 
-fn maintain_requests(publications: usize) -> [Maintained; 2] {
+/// Puts two sidecars two hours old into the namespace of `config`: one of a
+/// file of 1 MiB or less the served publication lists, and one of a file none
+/// lists. Maintenance deletes both: only larger files have sidecars, and the
+/// fixture has none. That it keeps the sidecar of a larger file a kept
+/// publication lists is `cleanup::tests`. Their keys.
+async fn old_sidecars(config: &std::path::Path) -> [String; 2] {
+    let loaded = fyrr_core::config::load(config).unwrap().config;
+    let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    let head = fyrr_reader::storage::optional_head(&loaded)
+        .await
+        .unwrap()
+        .unwrap();
+    let served = &head.content.unwrap().manifest;
+    let manifest = fyrr_reader::storage::read_manifest(store.as_ref(), &namespace, served)
+        .await
+        .unwrap();
+    let file = &manifest.files[0];
+    assert!(file.size_bytes <= fyrr_core::pages::SIDECAR_MIN_BYTES);
+    let orphan = fyrr_core::pages::digest(b"no publication lists it");
+    let keys = [
+        fyrr_core::pages::sidecar_key(&file.path, &file.digest).unwrap(),
+        fyrr_core::pages::sidecar_key("data/orphan.lance", &orphan).unwrap(),
+    ];
+    let Some(fyrr_core::config::StorageBackend::Local { root }) = loaded.storage.backend() else {
+        panic!("local fixture");
+    };
+    let directory = root.join("namespaces").join(&loaded.namespace.name);
+    let at = fyrr_core::clock::now() - chrono::Duration::hours(2);
+    for key in &keys {
+        let location = object_store::path::Path::from(format!("{namespace}/{key}"));
+        store.put(&location, "x".into()).await.unwrap();
+        let file = std::fs::File::open(directory.join(key)).unwrap();
+        file.set_modified(at.into()).unwrap();
+    }
+    keys
+}
+
+async fn maintain_requests(publications: usize) -> [Maintained; 2] {
     let (config, root) = setup_on(Backend::Local);
     let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
     assert_eq!(endpoint, "local-storage", "owned by the local CI row");
@@ -559,10 +598,21 @@ fn maintain_requests(publications: usize) -> [Maintained; 2] {
             most_of_one: manifests.into_values().max().unwrap_or(0),
             envelope_listings: count("LIST envelopes/"),
             versions: count("GET dataset.lance/_versions/"),
-            deletes: count("DELETE "),
+            deletes: count("DELETE ") - count("DELETE pages/"),
+            sidecar_deletes: count("DELETE pages/"),
         }
     };
-    let runs = [run(), run()];
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let [small, orphan] = old_sidecars(&config).await;
+        runs.push(run());
+        let loaded = fyrr_core::config::load(&config).unwrap().config;
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+        let at = |key: &str| object_store::path::Path::from(format!("{namespace}/{key}"));
+        assert!(store.head(&at(&small)).await.is_err(), "{small} deleted");
+        assert!(store.head(&at(&orphan)).await.is_err(), "{orphan} deleted");
+    }
+    let runs = [runs[0], runs[1]];
     stop.store(true, Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
     runs
@@ -578,11 +628,14 @@ fn maintain_requests(publications: usize) -> [Maintained; 2] {
 /// - The envelope listings do not grow with the history.
 /// - A settled run deletes nothing, and the merge phase opens no index with one
 ///   segment (#882): its version reads stay at what the history costs.
+/// - Sidecars older than an hour, of a small served file and an orphan, cost no
+///   further read of a manifest (#105): the orphan step knows the files of what
+///   the run read.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
 async fn a_maintenance_run_reads_each_publication_once_on_storage() {
-    let [short_first, short_settled] = maintain_requests(4);
-    let [long_first, long_settled] = maintain_requests(12);
+    let [short_first, short_settled] = maintain_requests(4).await;
+    let [long_first, long_settled] = maintain_requests(12).await;
     let all = [short_first, short_settled, long_first, long_settled];
     for (first, settled) in [(short_first, short_settled), (long_first, long_settled)] {
         assert!(first.deletes > 0 && settled.deletes == 0, "{all:?}");
@@ -592,9 +645,12 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         assert_eq!(long.envelope_listings, short.envelope_listings, "{all:?}");
     }
     assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
-    // Measured: 25, 26, 33 and 34 manifests; 300, 94, 354 and 143 version reads.
+    assert!(all.iter().all(|run| run.sidecar_deletes == 2), "{all:?}");
+    // Measured: 26, 27, 34 and 35 manifests; 300, 94, 354 and 143 version reads.
+    // One manifest read of each is the sidecar scan's (#105): a new process
+    // reads the served manifest once to find files without a sidecar.
     assert!(
-        short_first.manifests <= 25 && long_settled.manifests <= 34,
+        short_first.manifests <= 26 && long_settled.manifests <= 35,
         "{all:?}"
     );
     assert!(

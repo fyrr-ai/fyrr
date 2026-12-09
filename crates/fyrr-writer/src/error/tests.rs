@@ -130,6 +130,8 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("copy_incomplete", false),
         ("copy_source_changed", false),
         ("file_inventory_unavailable", false),
+        ("file_digest_mismatch", false),
+        ("sidecar_too_large", false),
         ("foreign_lineage", false),
         ("incompatible_index", false),
         ("index_build_failed", false),

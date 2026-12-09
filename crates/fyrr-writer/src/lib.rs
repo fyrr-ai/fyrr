@@ -50,6 +50,7 @@ mod providers;
 mod python;
 mod scratch;
 mod serve;
+mod sidecars;
 mod source;
 mod sweep;
 mod sync;

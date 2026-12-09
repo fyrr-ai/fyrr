@@ -137,7 +137,9 @@ async fn create_new(
     // head would be removed with them: run the deletion again first. Any other
     // object under the prefix, the fence included, refuses the creation. The
     // objects of this creation are tolerated, so that it can be repeated after
-    // an interruption or run concurrently.
+    // an interruption or run concurrently. So are sidecars, which a job of the
+    // deleted namespace may write late: without a head they are removed, and
+    // the prefix is listed again before the head is written.
     let own: Vec<_> = [
         crate::prepare::generation_object("identity", 1, &identity).0,
         crate::prepare::generation_object("policy", 1, &policy).0,
@@ -146,15 +148,42 @@ async fn create_new(
     .into_iter()
     .map(|object| Path::from(format!("{root}/{object}")))
     .collect();
-    let mut present = store.list(Some(root));
-    while let Some(object) = present.try_next().await? {
-        if !own.contains(&object.location) {
+    let mut debris = clear_to_create(store, root, &own).await?;
+    while !debris.is_empty() {
+        crate::io::bounded(&debris, |path| remove(store, path)).await?;
+        #[cfg(test)]
+        tests::debris_removed().await;
+        debris = clear_to_create(store, root, &own).await?;
+    }
+    let head = new_head(config, store, root, &identity, &policy).await?;
+    put_immutable(store, &root.clone().join("head.json"), &head).await
+}
+
+/// Whether `location` is a sidecar of the namespace at `root`.
+fn sidecar(location: &Path, root: &Path) -> bool {
+    crate::sidecars::is_sidecar(&fyrr_reader::storage::relative_path(location, root))
+}
+
+/// The sidecars under `root` that a creation removes first, read from one
+/// whole listing: none when it holds a head. Any object that is neither one of
+/// `own` nor a sidecar refuses the creation.
+async fn clear_to_create(store: &dyn ObjectStore, root: &Path, own: &[Path]) -> Result<Vec<Path>> {
+    let listed: Vec<_> = store.list(Some(root)).try_collect().await?;
+    let mut debris = Vec::new();
+    for object in listed.iter().map(|object| &object.location) {
+        if sidecar(object, root) {
+            debris.push(object.clone());
+        } else if !own.contains(object) {
             return Err(WriterError::NamespaceDeleting);
         }
     }
-    drop(present);
-    let head = new_head(config, store, root, &identity, &policy).await?;
-    put_immutable(store, &root.clone().join("head.json"), &head).await
+    if listed
+        .iter()
+        .any(|object| object.location == root.clone().join("head.json"))
+    {
+        debris.clear();
+    }
+    Ok(debris)
 }
 
 /// Writes generation 1 of the identity and policy of a new namespace, and
@@ -190,7 +219,7 @@ const DELETE_FENCE: &str = ".namespace-delete.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeleteFence {
+pub(crate) struct DeleteFence {
     version: u8,
     namespace: String,
     incarnation: String,
@@ -200,6 +229,42 @@ struct DeleteFence {
 
 async fn deletion_fence(
     config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+) -> Result<
+    Option<(
+        DeleteFence,
+        object_store::UpdateVersion,
+        chrono::DateTime<chrono::Utc>,
+    )>,
+> {
+    fence_in(&config.namespace.name, store, root).await
+}
+
+/// The deletion fence of the namespace `namespace` under `root`.
+pub(crate) async fn fence_of(
+    namespace: &str,
+    store: &dyn ObjectStore,
+    root: &Path,
+) -> Result<Option<DeleteFence>> {
+    Ok(fence_in(namespace, store, root)
+        .await?
+        .map(|(fence, ..)| fence))
+}
+
+/// Whether `fence` is a deletion that holds the lease `head` carries: one that
+/// runs, or one that stopped with no lease taken since. A fence that a failed
+/// deletion left behind stops counting at the next lease taken.
+pub(crate) fn deleting(fence: &DeleteFence, head: &ServingHead) -> bool {
+    head.incarnation == fence.incarnation
+        && head
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.holder == fence.holder && lease.epoch == fence.epoch)
+}
+
+async fn fence_in(
+    namespace: &str,
     store: &dyn ObjectStore,
     root: &Path,
 ) -> Result<
@@ -222,7 +287,7 @@ async fn deletion_fence(
     let fence: DeleteFence =
         serde_json::from_slice(&object.bytes().await?).map_err(|_| WriterError::LeaseInvalid)?;
     if fence.version != 1
-        || fence.namespace != config.namespace.name
+        || fence.namespace != namespace
         || (!fence.incarnation.is_empty() && !fyrr_core::limits::ascii_hex(&fence.incarnation, 32))
         || !fence
             .holder
@@ -291,7 +356,7 @@ pub(crate) async fn set_read_only(config: &Config, read_only: bool) -> Result<bo
     fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    LeaseGuard::with(config, |lease| async move {
+    LeaseGuard::with_unscanned(config, |lease| async move {
         set_read_only_held(config, &lease, read_only).await
     })
     .await
@@ -362,12 +427,7 @@ pub(crate) async fn sources_allowed(
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    if head.incarnation == fence.incarnation
-        && head
-            .lease
-            .as_ref()
-            .is_some_and(|lease| lease.holder == fence.holder && lease.epoch == fence.epoch)
-    {
+    if deleting(&fence, &head) {
         if head
             .lease
             .as_ref()
@@ -377,7 +437,7 @@ pub(crate) async fn sources_allowed(
         }
         // An expired deleter may still have a conditional request in flight.
         // Advance the namespace token before permitting a source to write.
-        LeaseGuard::with(config, |_| async { Ok::<(), WriterError>(()) }).await?;
+        LeaseGuard::with_unscanned(config, |_| async { Ok::<(), WriterError>(()) }).await?;
     }
     Ok(())
 }
@@ -511,13 +571,18 @@ async fn unpublish(
     root: &Path,
     export: Option<&std::path::Path>,
 ) -> Result<Option<BTreeSet<Path>>> {
-    LeaseGuard::with(config, |lease| async move {
+    LeaseGuard::with_unscanned(config, |lease| async move {
+        let head = lease.head().await?;
         fence_sources(config, store.as_ref(), root, &lease).await?;
         let verified = match export {
             Some(export) => Some(verify_export(store.as_ref(), root, Some(&lease), export).await?),
             None => None,
         };
         lease.delete_head(config).await?;
+        // This process writes no more sidecars into it. Until here a job
+        // drops on the fence, which a deletion that fails leaves for the
+        // next lease to end.
+        crate::sidecars::cancel(&crate::sidecars::Target::of(config, &head.incarnation)?);
         Ok(verified)
     })
     .await
@@ -530,7 +595,11 @@ async fn verify_export(
     lease: Option<&LeaseGuard>,
     export: &std::path::Path,
 ) -> Result<BTreeSet<Path>> {
-    let objects: Vec<_> = store.list(Some(root)).try_collect().await?;
+    // Sidecars are derived from verified files: no export lists them, and
+    // one may land while this runs ([`crate::sidecars`]).
+    let derived = |location: &Path| sidecar(location, root);
+    let mut objects: Vec<_> = store.list(Some(root)).try_collect().await?;
+    objects.retain(|object| !derived(&object.location));
     let verified: BTreeMap<_, _> = objects
         .iter()
         .filter(|object| {
@@ -583,6 +652,7 @@ async fn verify_export(
         .filter(|object| {
             object.location != root.clone().join(DELETE_FENCE)
                 && object.location != root.clone().join("head.json")
+                && !derived(&object.location)
         })
         .map(|object| {
             (
@@ -626,6 +696,13 @@ async fn fence_held(
 /// error too. With an export only the verified keys are removed; any other
 /// key stops the deletion with nothing more removed. It also stops at once,
 /// before every batch, when the fence is no longer the one it read.
+///
+/// Sidecars (`pages/<path>.<root>`, [`crate::sidecars`]) are the exception:
+/// they are derived from files the export verified, so they are removed
+/// without an export entry, and one that a job wrote after the prefix settled
+/// is removed too. A sidecar that lands after the last listing is removed by
+/// the next deletion, or by a recreation ([`create_new`]), or by the first
+/// orphan cleanup that finds it.
 async fn purge(
     config: &Config,
     store: &dyn ObjectStore,
@@ -652,7 +729,10 @@ async fn purge(
             .map(|object| object.location)
             .filter(|location| *location != fence)
             .collect();
-        if verified.is_some_and(|keys| rest.iter().any(|key| settled || !keys.contains(key))) {
+        // A sidecar needs no export, and one that a job wrote late is removed
+        // like any other, also once the prefix has settled.
+        let kept: Vec<_> = rest.iter().filter(|key| !sidecar(key, root)).collect();
+        if verified.is_some_and(|keys| kept.iter().any(|key| settled || !keys.contains(key))) {
             return Err(WriterError::ExportInvalid);
         }
         if rest.is_empty() {
@@ -660,11 +740,18 @@ async fn purge(
                 break;
             }
             settled = true;
+            #[cfg(test)]
+            tests::settled().await;
             tokio::time::sleep(ttl).await;
             continue;
         }
         // A delete does not remove the folder marker `x/` of S3, which is listed as `x`.
-        if rest == last {
+        if !kept.is_empty()
+            && last
+                .iter()
+                .filter(|key| !sidecar(key, root))
+                .eq(kept.iter().copied())
+        {
             return Err(WriterError::NamespaceDeleting);
         }
         for batch in rest.chunks(crate::io::CONCURRENCY) {
@@ -962,8 +1049,117 @@ pub(super) async fn refresh_policy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Objects a test has appear right after a creation removed sidecars, before
+    /// it lists again: as a deletion's fence could.
+    pub(crate) static AFTER_DEBRIS: std::sync::Mutex<Vec<(Arc<dyn ObjectStore>, Path)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) async fn debris_removed() {
+        let objects = std::mem::take(&mut *AFTER_DEBRIS.lock().unwrap());
+        for (store, path) in objects {
+            store.put(&path, "{}".into()).await.unwrap();
+        }
+    }
+
+    /// Objects a test has appear once a deletion found the prefix empty, while
+    /// it waits to list it again: as a late sidecar could.
+    static AFTER_SETTLED: std::sync::Mutex<Vec<(Arc<dyn ObjectStore>, Path)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) async fn settled() {
+        let objects = std::mem::take(&mut *AFTER_SETTLED.lock().unwrap());
+        for (store, path) in objects {
+            store.put(&path, "x".into()).await.unwrap();
+        }
+    }
+
+    /// A copy of every object of the namespace at `ns`, as an export is.
+    fn export_of(root: &std::path::Path, ns: &str) -> std::path::PathBuf {
+        let from = root.join("namespaces").join(ns);
+        let to = root.with_extension("export");
+        let mut pending = vec![from.clone()];
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let copy = to.join(path.strip_prefix(&from).unwrap());
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                    std::fs::copy(&path, copy).unwrap();
+                }
+            }
+        }
+        to
+    }
+
+    /// A sidecar under `ns`, of the sidecars' grammar.
+    fn a_sidecar(ns: &Path, seed: &[u8]) -> Path {
+        let key = fyrr_core::pages::sidecar_key("data/a.lance", &fyrr_core::pages::digest(seed));
+        Path::from(format!("{ns}/{}", key.unwrap()))
+    }
+
+    /// A deletion with an export removes the sidecars no export lists: one
+    /// written before the export was taken, and one that lands after the
+    /// prefix was found empty. A deletion stopped after its head went, a
+    /// sidecar landing since, runs again with the same export.
+    #[tokio::test(start_paused = true)]
+    async fn an_export_delete_removes_unlisted_and_late_sidecars() {
+        let _serial = crate::sidecars::tests::SERIAL.lock().await;
+        for case in ["before", "settled", "interrupted"] {
+            let (config, root) = crate::lease::tests::created("export-sidecars").await;
+            let (store, ns) = namespace_store(&config).unwrap();
+            let export = export_of(&root, &config.namespace.name);
+            match case {
+                "before" => {
+                    store.put(&a_sidecar(&ns, b"1"), "x".into()).await.unwrap();
+                }
+                "settled" => AFTER_SETTLED
+                    .lock()
+                    .unwrap()
+                    .push((store.clone(), a_sidecar(&ns, b"2"))),
+                _ => {
+                    unpublish(&config, store.clone(), &ns, Some(&export))
+                        .await
+                        .unwrap();
+                    store.put(&a_sidecar(&ns, b"3"), "x".into()).await.unwrap();
+                }
+            }
+            delete(&config, Some(&export), None).await.unwrap();
+            let left: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
+            assert!(left.is_empty(), "{case}: {left:?}");
+            let _ = std::fs::remove_dir_all(root);
+            std::fs::remove_dir_all(export).unwrap();
+        }
+    }
+
+    /// A listing that holds a head is another creation's: a creation removes
+    /// nothing from it, sidecars included.
+    #[tokio::test]
+    async fn a_creation_removes_nothing_beside_a_head() {
+        let (config, root) = crate::lease::tests::local_config("debris-head");
+        let (store, ns) = namespace_store(&config).unwrap();
+        let sidecar =
+            fyrr_core::pages::sidecar_key("data/a", &fyrr_core::pages::digest(b"")).unwrap();
+        let sidecar = Path::from(format!("{ns}/{sidecar}"));
+        store.put(&sidecar, "x".into()).await.unwrap();
+        let own = [ns.clone().join("head.json")];
+        assert_eq!(
+            clear_to_create(store.as_ref(), &ns, &own).await.unwrap(),
+            std::slice::from_ref(&sidecar)
+        );
+        store.put(&own[0], "{}".into()).await.unwrap();
+        assert!(
+            clear_to_create(store.as_ref(), &ns, &own)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn parse(namespace: &str, embedding: &str) -> Config {
         fyrr_core::config::parse(&format!(

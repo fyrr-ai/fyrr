@@ -138,3 +138,112 @@ fn a_level_of_exactly_one_chunk_is_the_top() {
         );
     }
 }
+
+/// Every level of the module docs, built in memory, level 0 first.
+fn reference_levels(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let short =
+        |bytes: &[u8]| -> Entry { Sha256::digest(bytes)[..ENTRY_BYTES].try_into().unwrap() };
+    let mut level: Vec<Entry> = bytes.chunks(PAGE_BYTES).map(short).collect();
+    let mut levels = vec![level.concat()];
+    while level.len() > CHUNK_ENTRIES {
+        level = level
+            .chunks(CHUNK_ENTRIES)
+            .map(|chunk| short(&chunk.concat()))
+            .collect();
+        levels.push(level.concat());
+    }
+    levels
+}
+
+#[test]
+fn a_sidecar_holds_every_level_and_its_trailer() {
+    let mut rng = Rng::new(7);
+    // Two levels, one more page, and three levels (64 MiB + 1 page of entries).
+    for len in [(1 << 20) + 1, 3 << 20, (256 << 20) + 4097] {
+        let bytes = sample(len);
+        let mut table = Table::keeping();
+        // Level 0 taken as it is built, as a streamed sidecar takes it; the
+        // levels above it allocated once, of their length.
+        let mut sized = levels(len as u64);
+        sized[0] = 0;
+        let (mut streamed, mut taken) = (Table::keeping_sized(&sized), Vec::new());
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            let take = (rng.below(1 << 20) as usize + 1).min(rest.len());
+            table.update(&rest[..take]);
+            streamed.update(&rest[..take]);
+            taken.extend(streamed.take_level0());
+            rest = &rest[take..];
+        }
+        let (digest, sidecar) = table.finish_sidecar();
+        assert_eq!(digest, reference(&bytes, PAGE_BYTES, CHUNK_ENTRIES));
+        let sidecar = sidecar.unwrap().concat();
+        let (root, rest) = streamed.finish_sidecar();
+        let rest = rest.unwrap();
+        for level in &rest[1..rest.len() - 1] {
+            assert_eq!(level.capacity(), level.len(), "{len}: a level grew");
+        }
+        taken.extend(rest.concat());
+        assert_eq!((root, &taken), (digest.clone(), &sidecar), "{len}");
+        let expected = reference_levels(&bytes);
+        assert_eq!(expected.len(), levels(len as u64).len());
+        let (tree, end) = sidecar.split_at(sidecar.len() - TRAILER_BYTES);
+        assert_eq!(tree, expected.concat(), "{len}");
+        assert_eq!(&end[..8], b"FYRRPGS1");
+        assert_eq!(end[8..16], (len as u64).to_le_bytes());
+        assert_eq!(hex::encode(&end[16..48]), digest["sha256:".len()..]);
+        assert_eq!(end[48..], [0; 16]);
+        assert_eq!(sidecar.len() as u64, sidecar_len(len as u64));
+        assert!(sidecar_holds(&sidecar, len as u64, &digest));
+        // A changed byte anywhere, a wrong length or root, does not hold.
+        for at in [0, tree.len() - 1, sidecar.len() - 40, sidecar.len() - 1] {
+            let mut changed = sidecar.clone();
+            changed[at] ^= 1;
+            assert!(
+                !sidecar_holds(&changed, len as u64, &digest),
+                "{len} at {at}"
+            );
+        }
+        assert!(!sidecar_holds(&sidecar[1..], len as u64, &digest));
+        assert!(!sidecar_holds(&sidecar, len as u64 + 1, &digest));
+        assert!(!sidecar_holds(
+            &sidecar,
+            len as u64,
+            &super::digest(b"other")
+        ));
+    }
+}
+
+#[test]
+fn a_file_up_to_the_threshold_has_no_sidecar() {
+    for len in [0, 1, 1 << 20] {
+        let mut table = Table::keeping();
+        table.update(&sample(len));
+        assert!(table.finish_sidecar().1.is_none(), "{len}");
+    }
+    let mut table = Table::new();
+    table.update(&sample(2 << 20));
+    assert!(table.finish_sidecar().1.is_none());
+}
+
+#[test]
+fn a_sidecar_key_is_its_path_and_root_and_nothing_else() {
+    let digest = super::digest(b"x");
+    let hex = &digest["sha256:".len()..];
+    let key = sidecar_key("data/a.lance", &digest).unwrap();
+    assert_eq!(key, format!("pages/data/a.lance.{hex}"));
+    assert_eq!(sidecar_of(&key), Some(("data/a.lance", digest.clone())));
+    for other in [
+        "pages/".to_owned(),
+        "pages/x".to_owned(),
+        format!("pages/.{hex}"),
+        format!("pages/data/a.lance.{}", hex.to_uppercase()),
+        format!("pages/data/a.lance.{}", &hex[1..]),
+        format!("pages/data/a.lance.{hex}0"),
+        format!("data/a.lance.{hex}"),
+        format!("other/pages/a.{hex}"),
+    ] {
+        assert_eq!(sidecar_of(&other), None, "{other}");
+    }
+    assert_eq!(sidecar_key("data/a", "md5:00"), None);
+}

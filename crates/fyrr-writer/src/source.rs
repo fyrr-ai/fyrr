@@ -202,7 +202,7 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
 }
 
 pub(crate) async fn retire(config: &Config, source: &str) -> Result<serde_json::Value> {
-    LeaseGuard::with(config, |lease| async move {
+    LeaseGuard::with_unscanned(config, |lease| async move {
         is_known(config, &lease.head().await?, source).await?;
         let changed = mark(config, &lease, source, false).await?;
         Ok(serde_json::json!({"source_id":source,"retired":true,"changed":changed}))
@@ -220,7 +220,7 @@ pub(crate) async fn purge(
     source: &str,
     confirm: bool,
 ) -> Result<serde_json::Value> {
-    LeaseGuard::with(config, |lease| async move {
+    LeaseGuard::with_unscanned(config, |lease| async move {
         let head = lease.head().await?;
         let held = known(config, &head, source).await?;
         // Staging files cannot be attributed to one source. Report namespace-wide

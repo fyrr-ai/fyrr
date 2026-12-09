@@ -96,6 +96,10 @@ pub enum WriterCommand {
     },
     /// Verify the full published content on demand.
     Verify,
+    /// Write the sidecar of every file of the served publication that has
+    /// none, and wait until each is written. Takes the namespace lease only to
+    /// find them.
+    RepairSidecars,
     /// Create, freeze, delete or copy the namespace, or list the namespaces.
     Namespace {
         #[command(subcommand)]
@@ -385,6 +389,9 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 action: SourceAction::Purge { source, confirm },
             } => runtime_command(runtime, crate::source::purge(config, source, *confirm)),
             WriterCommand::Verify => runtime_command(runtime, crate::maintenance::verify(config)),
+            WriterCommand::RepairSidecars => {
+                runtime_command(runtime, crate::sidecars::repair(config))
+            }
         }
     })
 }
@@ -451,7 +458,11 @@ fn with_config(
                     report_error(&error);
                     return ExitCode::from(exit::FAILURE);
                 }
-                body(&loaded, &runtime)
+                let code = body(&loaded, &runtime);
+                // Its answer is out and its lease given back: the sidecars it
+                // queued get a bounded wait, and what remains is left to a scan.
+                runtime.block_on(crate::sidecars::drain(crate::sidecars::DRAIN));
+                code
             }
         }
         Err(issue) => {

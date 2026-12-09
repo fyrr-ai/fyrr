@@ -7,8 +7,10 @@ use fyrr_core::connector::CursorState;
 
 mod inputs;
 
-/// What a copy writes before its head exists. Whatever else lies under the
-/// destination's prefix, a deletion's fence included, is not its debris.
+/// What a copy writes before its head exists, with its sidecars
+/// ([`crate::sidecars::is_sidecar`]). Whatever else lies under the
+/// destination's prefix, a deletion's fence or another key under `pages/`
+/// included, is not its debris.
 const DEBRIS: [&str; 8] = [
     "dataset.lance/",
     "identity/",
@@ -228,7 +230,9 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     let mut present = store.list(Some(&root));
     while let Some(object) = present.try_next().await? {
         let relative = fyrr_reader::storage::relative_path(&object.location, &root);
-        if !DEBRIS.iter().any(|dir| relative.starts_with(dir)) {
+        if !DEBRIS.iter().any(|dir| relative.starts_with(dir))
+            && !crate::sidecars::is_sidecar(&relative)
+        {
             return Err(WriterError::NamespaceDeleting);
         }
         stale.push(object.location);
@@ -280,7 +284,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     };
     // The copy continues the source's publication sequence: its rows' state
     // is compared with it.
-    let copied = write_manifest(
+    let (copied, _) = write_manifest(
         &destination,
         &cloned,
         &mut created,
@@ -291,6 +295,13 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             ..PublishOptions::default()
         },
         Some(&manifest),
+    )
+    .await?;
+
+    crate::sidecars::copy_into(
+        (source_store.as_ref(), &source_root),
+        (store.as_ref(), &root),
+        &copied,
     )
     .await?;
 

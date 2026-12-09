@@ -167,7 +167,8 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
             .collect::<BTreeSet<_>>()
     };
     assert_eq!(whole(&manifest), whole(&source_manifest));
-    super::write_service::digests_hold(&backup).await;
+    let sidecars = super::write_service::digests_hold(&backup).await;
+    eprintln!("namespace copy: {sidecars} sidecars hold");
     success(&backup, &["reader", "check"]);
     assert_eq!(success(&backup, &["writer", "verify"])["verified"], true);
     assert_eq!(
@@ -279,11 +280,14 @@ async fn local_copy_is_one_version_independent_and_completes_after_interruption(
     // What is not a copy's own debris is not removed.
     let loaded = fyrr_core::config::load(&live).unwrap();
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let kept = namespace.join("fence/kept.json");
-    store.put(&kept, "{}".into()).await.unwrap();
-    refused(&copy(&config, &live), "namespace_deleting");
-    assert!(store.head(&kept).await.is_ok());
-    store.delete(&kept).await.unwrap();
+    // A key under `pages/` outside the sidecars' grammar is not either.
+    for kept in ["fence/kept.json", "pages/kept.json"] {
+        let kept = object_store::path::Path::from(format!("{namespace}/{kept}"));
+        store.put(&kept, "{}".into()).await.unwrap();
+        refused(&copy(&config, &live), "namespace_deleting");
+        assert!(store.head(&kept).await.is_ok());
+        store.delete(&kept).await.unwrap();
+    }
     copied(&config, &live);
     success(&live, &["reader", "check"]);
     assert_eq!(success(&live, &["writer", "verify"])["verified"], true);

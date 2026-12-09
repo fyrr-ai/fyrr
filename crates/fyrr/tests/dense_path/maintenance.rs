@@ -549,6 +549,20 @@ async fn maintenance_restore_publishes_again_past_a_missing_head_manifest_on_sto
         report(&status)
     );
 
+    // A version that keeps an index whose files Lance does not name, as a
+    // listing that failed at commit leaves it, is not taken as whole.
+    assert!(!missing.indexes.is_empty());
+    let unknown = [("FYRR_TEST_INDEX_FILES_UNKNOWN", "1")];
+    let refused = run_with(&commit, &["writer", "restore", "--missing-head"], &unknown);
+    assert!(!refused.status.success(), "{}", report(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("head_unrecoverable"),
+        "{}",
+        report(&refused)
+    );
+    let after = fyrr_reader::storage::optional_head(&loaded.config).await;
+    assert_eq!(after.unwrap().unwrap().content, head.content);
+
     let restored = command(&commit, &["writer", "restore", "--missing-head"]);
     assert_eq!(restored["restored"], true, "{restored}");
     assert_eq!(restored["after_publication"], first.publication_id.as_str());

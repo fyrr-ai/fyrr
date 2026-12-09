@@ -143,6 +143,27 @@ vector index reads every kept segment of that index twice, the segments concurre
 write of one row makes about 55 `GET`s without them, and 65, 95 and 137 with 5, 20 and 40
 segments; maintenance merges them).
 
+**Sidecars** (from the code, not measured): each file above 1 MiB that a
+publication adds gets one `PUT` of its [sidecar](operations.md#sidecars),
+after 2 `GET` (the deletion fence and the head); a retry repeats them. When
+the writer did not keep the file's tree, it also reads the file back, one
+`GET`. A sidecar above 5 MiB that is read back (a file above about 1.25 GiB)
+is a multipart upload instead of the `PUT`: one `POST` to start it, one `PUT`
+per 5 MiB part, one `POST` to complete it, and an abort (free) when it fails;
+a retry starts again. A writer that takes the lease to publish content also
+lists `pages/`, 1 `LIST` per 1,000 sidecars, at most every 5 minutes per
+process and namespace, and reads the served manifest when it does not hold it
+(measured: one more manifest `GET` per `writer maintain`, CI bound); an idle
+tick takes no lease and lists nothing. `writer restore` lists the same way
+after it publishes, and not when it takes the lease. `writer repair-sidecars`
+adds one `GET` per sidecar of the served publication. A copy reads each
+sidecar of its source once, one `GET`, and writes it as above. Each history
+cleanup of `writer maintain` adds 1 `LIST` of `pages/` and a `DELETE` per
+sidecar no kept publication lists, and no `GET`: it takes the files of the
+kept publications from the manifests the run reads anyway (CI bound, with an
+old sidecar and an orphan in the namespace). A scan of a publication without a
+file above 1 MiB lists nothing.
+
 **Document writes of the HTTP API** read `api-keys.json` in the storage root,
 with a published key or without, and never without a request. A process has at
 most one such read in flight and one waiting (CI bound), however many requests
@@ -156,7 +177,7 @@ once in every reader that switches to it.
 
 | Side | Requests per publication |
 | --- | --- |
-| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and two `GET`s for each kept segment of a vector index that gets another |
+| Writer | the envelopes the syncs wrote, the Lance data and index files of the change, the manifest and the head: growing with the changed documents, and two `GET`s for each kept segment of a vector index that gets another; one `PUT` and two `GET`s per new file above 1 MiB, for its sidecar |
 | Each reader | the new head, manifest and policy, then each file the publication adds or rewrites, once (at most 25 for a one-document change, the CI bound) |
 
 Changes that rewrite more index files cost more. The estimates below assume

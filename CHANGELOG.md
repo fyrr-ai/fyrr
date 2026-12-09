@@ -47,11 +47,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   stopped. The contracts stay 6.0, and a namespace published before this change
   fails with `publication_invalid`: create it again
   ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
-- `writer restore` refuses with `restore_horizon_expired`, before it writes
-  anything, a publication a file of which is gone: a data or deletion file of its
-  version, or a file of an index it keeps. It was published without the file.
-  So does a publication that keeps an index Lance recorded no file list for,
-  whose files cannot be checked ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+- `writer restore` refuses with `restore_horizon_expired` a publication a file of
+  which is gone: a data or deletion file of its version, or a file of an index it
+  keeps. It was published without the file. So does a publication that keeps an
+  index Lance recorded no file list for, whose files cannot be checked. The refusal
+  comes before any version is written or published: only the lease, which the
+  head records, was taken ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
+- `writer restore --missing-head` fails with `head_unrecoverable` when Lance recorded
+  no file list for an index of the head's version: its files could not be checked, and
+  the version could be published again without one
+  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 - `writer serve` runs one task per namespace. A directory pull or a maintenance turn of one
   namespace no longer delays the publication of a write to another; maintenance does not
   hold a write that arrives during a turn of another namespace. Publications of the write
@@ -629,6 +634,23 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   ([#625](https://github.com/fyrr-ai/fyrr/issues/625)).
 
 ### Added
+
+- The writer writes a sidecar for each file above 1 MiB that it publishes,
+  `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
+  so that a later reader can check a single page. It is written in the background
+  once the head that publishes the file is written, from the tree kept while the
+  file was written (64 MiB per process) or by reading the file back, streamed in
+  5 MiB multipart parts, and never for bytes other than the manifest records.
+  Writers that publish content list `pages/` at most every 5 minutes and write
+  missing sidecars; `writer repair-sidecars` does it at once and also rewrites a
+  sidecar that does not hold. A namespace copy carries the source's sidecars,
+  checked against its manifest. Maintenance removes sidecars no kept publication
+  lists, a namespace delete removes them without an export entry, and `namespace
+  create` removes those a delete left. S3 buckets need the lifecycle rule
+  `AbortIncompleteMultipartUpload` (docs/deployment.md).
+  New: `fyrr_writer_sidecars_total{outcome}`, `fyrr_writer_sidecar_queue_age_seconds`,
+  and the codes `file_digest_mismatch` and `sidecar_too_large`
+  ([#105](https://github.com/fyrr-ai/fyrr/issues/105)).
 
 - `writer restore --missing-head` publishes the head's version again when the publication
   manifest it names is missing, in a namespace of either kind, after the newest publication

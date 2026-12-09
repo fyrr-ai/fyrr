@@ -177,6 +177,12 @@ impl From<ContentManifest> for Kept {
 struct Chain {
     under: Option<(String, u64)>,
     read: BTreeMap<String, Arc<Kept>>,
+    /// Of each file above `SIDECAR_MIN_BYTES` that a publication of `read`
+    /// lists, by its path and digest, the newest such publication (sequence,
+    /// ID): what the orphan step asks ([`cleanup::orphan_sidecars`]) without
+    /// reading a manifest again. Only such files have sidecars. One entry per
+    /// file the kept history names, not per publication.
+    sidecars: std::collections::HashMap<(String, String), (u64, String)>,
 }
 
 impl Chain {
@@ -187,14 +193,28 @@ impl Chain {
         });
         if !follows {
             self.read.clear();
+            self.sidecars.clear();
         }
         self.under = Some((incarnation.to_owned(), epoch));
     }
 
     /// `manifest`, read at `path`: held when it is the publication its path names.
     fn insert(&mut self, path: &str, manifest: ContentManifest) -> Arc<Kept> {
+        let held = manifest_id(path) == Some(manifest.publication_id.as_str());
+        if held {
+            let (sequence, id) = (manifest.sequence, &manifest.publication_id);
+            let large = (manifest.files.iter())
+                .filter(|file| file.size_bytes > fyrr_core::pages::SIDECAR_MIN_BYTES);
+            for file in large {
+                let of = (file.path.clone(), file.digest.clone());
+                let newest = self.sidecars.entry(of).or_insert((sequence, id.clone()));
+                if newest.0 < sequence {
+                    *newest = (sequence, id.clone());
+                }
+            }
+        }
         let kept = Arc::new(Kept::from(manifest));
-        if manifest_id(path) == Some(kept.publication_id.as_str()) {
+        if held {
             (self.read).insert(kept.publication_id.clone(), kept.clone());
         }
         kept
@@ -642,7 +662,7 @@ async fn turn_held(
     if run.cleanup == 1 {
         let (removed, protected, unverified_protected, cleaned) = within_step(
             config,
-            cleanup_versions(config, lease, log_read, &head, &kept),
+            cleanup_versions(config, lease, log_read, &head, &kept, &mut run.chain),
         )
         .await?;
         run.deleted_files += removed;
