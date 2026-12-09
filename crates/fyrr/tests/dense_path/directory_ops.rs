@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 const USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const EXT: &str = "urn:fyrr:params:scim:schemas:extension:identity:2.0:User";
-const SCIM_TOKEN: &str = "owned-fixture-scim-token-only";
-const OP_TOKEN: &str = "owned-fixture-operator-token-only";
+pub(super) const SCIM_TOKEN: &str = "owned-fixture-scim-token-only";
+pub(super) const OP_TOKEN: &str = "owned-fixture-operator-token-only";
 
-struct Service {
+pub(super) struct Service {
     child: std::process::Child,
     endpoint: String,
     client: Client,
@@ -65,7 +65,7 @@ impl Service {
         std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
         address.to_string()
     }
-    async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
+    pub(super) async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
         let log = root.join("service-storage.jsonl");
         let child = super::hosts::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
@@ -108,7 +108,7 @@ impl Service {
         .await;
         service
     }
-    async fn request(
+    pub(super) async fn request(
         &self,
         method: Method,
         path: &str,
@@ -140,7 +140,7 @@ impl Service {
 fn patch(ops: Value) -> Value {
     json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":ops})
 }
-fn user(email: &str) -> Value {
+pub(super) fn user(email: &str) -> Value {
     json!({"schemas":[USER],"userName":email,"active":true,"emails":[{"value":email,"primary":true,"type":"work"}]})
 }
 fn path(resource: &Value, users: bool) -> String {

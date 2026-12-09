@@ -2,21 +2,11 @@
 //! gate it opens the copy with: the rights it carried serve no one until the
 //! reads they came from have been made again after the copy.
 use super::*;
+use crate::membership::entry;
 use fyrr_core::config::{PermissionsMode, SourceConfig};
 use fyrr_core::connector::{ConnectorBatch, STATE_SOURCE_PREFIX};
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::limits::{Json, digest_json};
-
-/// The read an identity input comes from.
-fn entry(input: &IdentityInput) -> String {
-    match input.kind {
-        IdentityInputKind::Directory => RECOVERY_DIRECTORY.to_owned(),
-        IdentityInputKind::Source => match input.id.strip_prefix("permissions:") {
-            Some(source) => format!("{source}:permissions"),
-            None => format!("{}:members", input.id),
-        },
-    }
-}
 
 /// The source of a required read; none for the directory's.
 fn source_of(entry: &str) -> Option<&str> {
@@ -398,11 +388,20 @@ pub(super) fn recovery(to: &Config, held: Held<'_>) -> Result<Option<Recovery>> 
         return Ok(None);
     }
     // The oldest read of what it carries, a read made again since in place of
-    // what it replaced; with nothing carried, the source's own date.
+    // what it replaced, and of what an accepted gate kept, which its inputs
+    // hold with the dates of the reads that replaced some of it; with nothing
+    // carried, the source's own date.
+    let accepted = held
+        .identity
+        .recovery
+        .as_ref()
+        .filter(|recovery| recovery.accepted_at.is_some())
+        .map(|recovery| recovery.rights_as_of);
     let rights_as_of = held
         .carried
         .iter()
         .map(|input| input.read_at)
+        .chain(accepted)
         .min()
         .or(gate.map(|gate| gate.rights_as_of))
         .unwrap_or(held.updated_at);
@@ -566,6 +565,28 @@ mod tests {
         let gate = recovery(&destination(), held(&copied, &[], &[], &chains, &fixed))
             .unwrap()
             .unwrap();
+        assert_eq!(gate.rights_as_of, at(1_000));
+
+        // An accepted gate's inputs hold a read made again since: they are
+        // carried, and the copy keeps the date of the rights it accepted.
+        copied.inputs = Some(vec![members("chat", at(3_000))]);
+        copied.recovery = Some(Recovery {
+            rights_as_of: at(1_000),
+            copied_at: at(3_500),
+            carried: None,
+            required: BTreeSet::new(),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: Some(at(4_000)),
+        });
+        let carried = super::carried(&copied).unwrap();
+        assert_eq!(carried, [members("chat", at(3_000))]);
+        let gate = recovery(
+            &destination(),
+            held(&copied, &carried, &[], &chains, &fixed),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(gate.rights_as_of, at(1_000));
     }
 

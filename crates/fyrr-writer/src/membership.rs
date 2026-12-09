@@ -26,10 +26,22 @@ pub(crate) fn inputs(identity: &IdentityArtifact) -> Result<&[IdentityInput]> {
     inputs.ok_or(WriterError::NewerReleaseRequired)
 }
 
+/// The read of a recovery gate an identity input comes from.
+pub(crate) fn entry(input: &IdentityInput) -> String {
+    match input.kind {
+        IdentityInputKind::Directory => fyrr_core::identity::RECOVERY_DIRECTORY.to_owned(),
+        IdentityInputKind::Source => match input.id.strip_prefix("permissions:") {
+            Some(source) => format!("{source}:permissions"),
+            None => format!("{}:members", input.id),
+        },
+    }
+}
+
 /// The inputs of an identity and those its recovery carried: maintenance keeps
 /// every object they name.
 pub(crate) fn referenced(identity: &IdentityArtifact) -> Result<Vec<&IdentityInput>> {
-    let carried = match &identity.recovery {
+    // An accepted gate holds nothing carried: its inputs took what it kept.
+    let carried = match identity.closed() {
         Some(recovery) => recovery
             .carried
             .as_deref()

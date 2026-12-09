@@ -39,6 +39,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,
   `credentials_not_copied` and `recovery`
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- `writer namespace recovery confirm --directory` clears a copy's SCIM `directory` entry
+  once the identity provider has provisioned the directory again, which no SCIM change
+  tells: it prints the directory object and digest it confirmed, and publishes an empty
+  directory first when no change arrived since the copy, whose SCIM API starts empty.
+  `writer namespace recovery accept-backup-rights` opens the gate with the rights the copy
+  carried, for when their reads will not come: a read that followed the copy keeps what it
+  read, also an empty grant set, and the gate keeps only `rights_as_of`, `copied_at` and
+  `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
+  new code `recovery_not_pending` when there is nothing to confirm or accept
+  ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
 - **Breaking:** the content manifest and a prepared envelope record a digest for
   every file (`files[].digest`, `fragments[].files[].digest`): the SHA-256 root of
   a tree over the file's 4 KiB pages. The writer takes it from the bytes it writes,

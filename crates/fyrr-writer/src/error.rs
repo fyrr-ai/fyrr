@@ -148,6 +148,7 @@ writer_errors! {
     CopySameStorage => ("copy_same_storage", false),
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),
+    RecoveryNotPending => ("recovery_not_pending", false),
     FileInventoryUnavailable => ("file_inventory_unavailable", false),
     FileDigestMismatch => ("file_digest_mismatch", false),
     SidecarTooLarge => ("sidecar_too_large", false),
