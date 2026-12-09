@@ -30,7 +30,7 @@ impl Hooked {
         }
     }
     #[must_use]
-    pub fn get<F>(
+    pub fn on_get<F>(
         mut self,
         hook: impl Fn(Arc<dyn ObjectStore>, Path, GetOptions) -> F + Send + Sync + 'static,
     ) -> Self
@@ -43,7 +43,7 @@ impl Hooked {
         self
     }
     #[must_use]
-    pub fn put<F>(
+    pub fn on_put<F>(
         mut self,
         hook: impl Fn(Arc<dyn ObjectStore>, Path, PutPayload, PutOptions) -> F + Send + Sync + 'static,
     ) -> Self

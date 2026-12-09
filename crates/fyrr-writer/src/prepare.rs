@@ -54,8 +54,6 @@ use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::progress::WriteFragmentProgress;
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_table::format::Fragment;
-#[cfg(test)]
-use object_store::PutOptions;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::sync::Arc;
 
@@ -205,7 +203,7 @@ mod tests {
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
     fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_reader::storage::hooked::Hooked {
-        fyrr_reader::storage::hooked::Hooked::new(inner).get(
+        fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
             move |inner, path, options| async move {
                 let read = inner.get_opts(&path, options).await?;
                 if !path.as_ref().ends_with("cut.lance") {

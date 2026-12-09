@@ -20,7 +20,7 @@ pub(crate) fn held_store(
     let entered = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     let armed = AtomicBool::new(true);
-    let store = fyrr_reader::storage::hooked::Hooked::new(inner).put({
+    let store = fyrr_reader::storage::hooked::Hooked::new(inner).on_put({
         let (entered, resume) = (entered.clone(), resume.clone());
         move |inner, path, payload, options| {
             let held = armed.swap(false, Ordering::SeqCst);

@@ -2538,8 +2538,8 @@ fn gated_bodies(
 ) -> (Arc<dyn ObjectStore>, Arc<Gates>) {
     let gate = Arc::new(Gates::default());
     let (path, gates) = (path.clone(), gate.clone());
-    let store =
-        crate::storage::hooked::Hooked::new(inner.clone()).get(move |inner, location, options| {
+    let store = crate::storage::hooked::Hooked::new(inner.clone()).on_get(
+        move |inner, location, options| {
             let (gate, gated) = (
                 gates.clone(),
                 location == path && !options.head && options.range.is_none(),
@@ -2569,8 +2569,68 @@ fn gated_bodies(
                     extensions: Default::default(),
                 })
             }
-        });
+        },
+    );
     (Arc::new(store), gate)
+}
+
+/// A request that fails leaves the pages of its file, as on main: a fill and
+/// a whole read, after the object is gone at the source or answers with
+/// another size, fail and keep the same page files, no partial and the same
+/// counted bytes. Once the object is back, the complete file replaces them.
+#[tokio::test]
+async fn a_failed_request_keeps_the_pages_it_would_replace() {
+    for whole in [false, true] {
+        let name = if whole { "kept-read" } else { "kept-fill" };
+        let f = PagedFixture::new(name, 1 << 20).await;
+        assert_eq!(f.read(0..100).await.unwrap(), PagedFixture::bytes(0)[..100]);
+        let before = counted_on_disk(&f.directory);
+        let pages = || {
+            (
+                inode(&f.blob.with_extension("sparse")),
+                inode(&f.blob.with_extension("map")),
+            )
+        };
+        let kept = pages();
+        let attempt = async || {
+            if whole {
+                assert!(f.store.get(&f.path).await.is_err(), "{name}");
+            } else {
+                assert!(
+                    f.mirror.prewarm(f.source.clone(), &f.files).await.is_err(),
+                    "{name}"
+                );
+            }
+        };
+        f.source.delete(&f.path).await.unwrap();
+        attempt().await;
+        assert_eq!(pages(), kept, "{name}: the same page files");
+        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
+        assert_eq!(counted_on_disk(&f.directory), before, "{name}");
+        assert_eq!(
+            f.read(0..100).await.unwrap(),
+            PagedFixture::bytes(0)[..100],
+            "{name}: the pages still serve"
+        );
+        f.source.put(&f.path, vec![9; 90_000].into()).await.unwrap();
+        attempt().await;
+        assert_eq!(pages(), kept, "{name}: another size keeps them too");
+        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
+        f.source
+            .put(&f.path, PagedFixture::bytes(0).into())
+            .await
+            .unwrap();
+        if whole {
+            assert_eq!(
+                f.store.get(&f.path).await.unwrap().bytes().await.unwrap(),
+                PagedFixture::bytes(0)
+            );
+        } else {
+            f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+        }
+        assert!(f.exists("blob") && !f.exists("sparse") && !f.exists("partial"));
+        assert_eq!(counted_on_disk(&f.directory), PAGED_SIZE as u64, "{name}");
+    }
 }
 
 /// The complete file replaces pages within the budget at every step: no
@@ -2941,7 +3001,7 @@ fn stalled_bodies(
     short: bool,
 ) -> Arc<dyn ObjectStore> {
     Arc::new(
-        crate::storage::hooked::Hooked::new(inner).get(move |inner, location, options| {
+        crate::storage::hooked::Hooked::new(inner).on_get(move |inner, location, options| {
             let release = release.clone();
             async move {
                 let result = inner.get_opts(&location, options).await?;

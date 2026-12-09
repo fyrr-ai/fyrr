@@ -107,7 +107,7 @@ impl Heads {
     fn slow(&self, seconds: u64) -> Arc<dyn ObjectStore> {
         let reads = self.reads.clone();
         Arc::new(
-            hooked::Hooked::new(self.inner.clone()).get(move |inner, location, options| {
+            hooked::Hooked::new(self.inner.clone()).on_get(move |inner, location, options| {
                 reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     let result = inner.get_opts(&location, options).await;
@@ -1044,7 +1044,7 @@ type Gets = Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
 /// `If-None-Match` unless `ignores`, and records the condition of every GET.
 fn content_tagged(ignores: bool) -> (Arc<dyn ObjectStore>, Gets) {
     let gets = Gets::default();
-    let store = hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new())).get({
+    let store = hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new())).on_get({
         let gets = gets.clone();
         move |inner, location, options| {
             (gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
