@@ -467,6 +467,63 @@ a copy this small, so it is a floor for local storage and says nothing about S3,
 where the object count and the round trip decide; measure a copy of your own
 namespace with the `bytes` and `seconds` it prints.
 
+### Recovering synchronized rights
+
+A copy of a namespace whose rights are synchronized (`permissions = "sync"`
+sources or a directory) holds the rights as the source last read them, as of
+`rights_as_of`, and serves none of them until the reads they came from are made
+again after the copy. A reader removed upstream after the backup therefore reads
+nothing it lost, and the copy serves the current authority, not the backup's.
+
+What the recovery needs, besides the two configuration files:
+
+- `identity.hashing_key`: the same in both files.
+- `identity.encryption_key`: the destination's seals the snapshots the copy
+  carries, the source's opens them. A destination without one fails with
+  `encryption_key_missing`, before anything is written.
+- Each synchronized source's upstream access. Stored credentials are not copied:
+  the copy prints the ones it left in `credentials_not_copied`; store each again
+  with `writer credential` before the copy's first read.
+- The directory: for Keycloak, the pull's client credentials; for a snapshot
+  file, a file built after the copy (see above); for SCIM, the identity
+  provider provisioning the copy again.
+
+The sequence, with the copy's configuration `restored.toml`:
+
+1. `fyrr --config backup.toml writer namespace copy --to-config restored.toml`.
+   Its `recovery` names the reads the gate requires. A copy that stopped leaves
+   no namespace: run the same command again.
+2. `fyrr --config restored.toml writer status` lists each read still pending
+   under `recovery.pending`, with the reason it waits (table below).
+3. Make each read from `restored.toml`:
+   `writer sync SOURCE --kind permissions --kind reconcile` (and
+   `--kind members` where the source reads members), and `writer sync
+   --directory` for a Keycloak or snapshot directory. For SCIM, once the
+   provider has provisioned the copy, run
+   `writer namespace recovery confirm --directory`: it checks where the
+   directory the identity holds came from before it clears the entry.
+4. `writer commit`. Once nothing is pending the gate opens: the head no longer
+   says `recovering`, and `writer status` prints `"recovery": null`.
+5. Check with `reader check`, then point readers and writers at the copy. Its
+   writer builds the next identity generations from its own reads.
+
+| Reason | What it waits for |
+|---|---|
+| `awaiting_read` | The read has not been made since the copy: run it. |
+| `awaiting_confirmation` | A SCIM directory: `writer namespace recovery confirm --directory` once the provider has provisioned it again. |
+| `kind_not_configured` | `restored.toml` has no `members` interval for the source, so the read never runs: add it. |
+| `not_configured`, `not_sync` | `restored.toml` lacks the source or the directory, or fixes the source's permissions: the read never comes. |
+| `provider_unavailable`, `provider_lacks:KIND` | The source's provider is not installed on this host, or does not make that kind of read. |
+| `stale_snapshot`, `snapshot_unverified` | The snapshot file was built before the copy, or cannot be checked; see above. |
+
+While the gate is closed, only the readers that `restored.toml` names literally
+to its stdio subject and API keys are served, less those scoped to a source the
+copy carried. When the upstream system is gone and its reads will not come,
+`writer namespace recovery accept-backup-rights` opens the gate with the rights
+the copy carried instead: a revocation made upstream after `rights_as_of` is then
+not applied until a later read of that source. The gate keeps `rights_as_of`,
+and `writer status` shows it, so the choice stays visible.
+
 ## Retiring and purging sources
 
 ```sh
