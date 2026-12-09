@@ -649,8 +649,8 @@ async fn tasks_of_one_process_queue_for_the_mirror_without_polling_its_flock() {
     let lock = ours.shared.lock.lock().await;
     let host = ours.host_lock().await.unwrap();
     let pin = tokio::spawn({
-        let (theirs, files) = (theirs.clone(), files.clone());
-        async move { theirs.pin(&files[..1]).await.map(|_| ()) }
+        let handle = Arc::new(theirs.expecting(&files[..1]));
+        async move { handle.pin().await.map(|_| ()) }
     });
     let fill = tokio::spawn({
         let (theirs, source, files) = (theirs.clone(), source.clone(), files.clone());
