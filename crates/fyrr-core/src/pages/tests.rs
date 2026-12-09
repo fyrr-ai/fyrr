@@ -261,7 +261,7 @@ fn authenticated(
     let levels = levels_in(bytes.len() as u64, page_bytes, chunk_entries);
     // A file of no page has no level: its top is empty.
     if levels.is_empty() {
-        return nodes.is_empty() && authentic(&[], Parent::Root(digest));
+        return authentic(&[], Parent::Root(digest));
     }
     let entry = |at: u64| -> &Entry { nodes[at as usize..][..ENTRY_BYTES].try_into().unwrap() };
     let pages = bytes
