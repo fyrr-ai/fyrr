@@ -87,9 +87,6 @@ struct Shared {
     /// The nodes of complete files built again, for tests.
     #[cfg(test)]
     rebuilds: AtomicU64,
-    /// Builds of nodes started, whether they hash or not, for tests.
-    #[cfg(test)]
-    builds: AtomicU64,
     /// Fails the next read of a build of nodes as interrupted, for tests.
     #[cfg(test)]
     interrupt_rebuild: Arc<AtomicBool>,
@@ -110,13 +107,6 @@ struct Shared {
     /// for tests.
     #[cfg(test)]
     fail_verified_read: AtomicBool,
-    /// Holds a drop of a corrupt copy once its blob is removed, for tests.
-    #[cfg(test)]
-    drop_hold: crate::serve::TestGate,
-    /// Reads that chose between a copy, pages and a whole download, for
-    /// tests.
-    #[cfg(test)]
-    range_decisions: AtomicU64,
     /// Changes a byte of the nodes of the next download once it is
     /// published, before it is opened, for tests.
     #[cfg(test)]
@@ -124,10 +114,9 @@ struct Shared {
     /// Callers that joined a build of nodes already running, for tests.
     #[cfg(test)]
     joins: AtomicU64,
-    /// Holds the next build of nodes that found no room without evicting,
-    /// before it gives up, for tests.
+    /// Copies hashed whole against a digest, for tests.
     #[cfg(test)]
-    rebuild_room: crate::serve::TestGate,
+    digests: AtomicU64,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -153,15 +142,10 @@ struct Shared {
     claims: Arc<Claims>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
     verified_pages: std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>,
-    /// Complete copies dropped for a bad page or for bytes other than their
-    /// digest, by blob path: read again whole and checked against the
-    /// digest, never in pages or past the mirror, until a checked copy is
-    /// kept.
-    refetch: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// Complete copies kept without nodes, for want of room for them, and
-    /// checked whole against a digest in this process, by blob path: served
-    /// as main serves a checked copy while they stay as they were then.
-    unindexed: std::sync::Mutex<BTreeMap<PathBuf, (CachedFile, String)>>,
+    /// Complete copies without valid nodes hashed whole up to a digest by
+    /// this mirror, by blob path, with the digest: served as they are while
+    /// they stay as they were then.
+    verified: std::sync::Mutex<BTreeMap<PathBuf, (CachedFile, String)>>,
     /// Complete copies checked whole in this process, by blob path, with
     /// their nodes as they were then: a prewarm that finds both unchanged
     /// does not read the copy again.
@@ -302,11 +286,6 @@ struct CachedFile {
     changed: (i64, i64),
 }
 impl CachedFile {
-    /// The same file with the same bytes: a rename changes only the time
-    /// of its last change.
-    fn same_bytes(&self, other: &Self) -> bool {
-        (self.inode, self.size, self.modified) == (other.inode, other.size, other.modified)
-    }
     fn of(meta: &std::fs::Metadata) -> Self {
         Self {
             inode: meta.ino(),
@@ -317,33 +296,45 @@ impl CachedFile {
     }
 }
 
-/// The root a build of nodes hashed, and its nodes file as written, if it
-/// had room to write one.
-type Built = (String, Option<CachedFile>);
-
 /// How a build of a complete file's nodes ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebuilt {
     /// The nodes are there, or the file changed meanwhile: open it again.
     Again,
-    /// The file is gone, or was dropped: take the miss path.
+    /// The file is gone, or its bytes are not the digest's: take the miss
+    /// path.
     Miss,
+    /// No room for the nodes: the copy is checked whole instead.
+    NoRoom,
 }
 
 type RebuildResult = std::result::Result<Rebuilt, Arc<std::io::Error>>;
 /// The end of a build, once it is known.
 type RebuildEnd = tokio::sync::watch::Receiver<Option<RebuildResult>>;
 
-/// Builds of nodes in flight in this process, by blob and digest, with
-/// whether any of their callers may evict. A build owns its work, so a
-/// caller that leaves neither stops it nor starts another; at most two hash
-/// at once.
+/// Builds of nodes in flight in this process, by blob and digest. A build
+/// owns its work, so a caller that leaves neither stops it nor starts
+/// another; at most two hash at once.
 struct Rebuilds {
     permits: Arc<tokio::sync::Semaphore>,
-    running: std::sync::Mutex<BTreeMap<(PathBuf, String), Running>>,
+    running: std::sync::Mutex<BTreeMap<(PathBuf, String), RebuildEnd>>,
 }
-/// A build in flight: its end, and whether any of its callers may evict.
-type Running = (RebuildEnd, Arc<AtomicBool>);
+/// The entry of a build in flight, removed when its task ends.
+struct RebuildEntry {
+    key: (PathBuf, String),
+    end: RebuildEnd,
+}
+impl Drop for RebuildEntry {
+    fn drop(&mut self) {
+        let mut running = crate::sync::lock(&Rebuilds::shared().running);
+        if running
+            .get(&self.key)
+            .is_some_and(|end| end.same_channel(&self.end))
+        {
+            running.remove(&self.key);
+        }
+    }
+}
 impl Rebuilds {
     const LIMIT: usize = 2;
     fn shared() -> &'static Self {
@@ -355,13 +346,50 @@ impl Rebuilds {
     }
 }
 
+type VerificationResult = std::result::Result<bool, Arc<std::io::Error>>;
+
+// Process-wide work ownership survives cancellation of every waiting caller.
+struct Verification {
+    file: CachedFile,
+    digest: String,
+    result: tokio::sync::watch::Receiver<Option<VerificationResult>>,
+}
+/// Whole checks of copies without valid nodes in flight in this process, by
+/// blob path, as main checks a copy against its checksum.
+struct Verifications {
+    permits: Arc<tokio::sync::Semaphore>,
+    files: std::sync::Mutex<BTreeMap<PathBuf, Verification>>,
+}
+impl Verifications {
+    const LIMIT: usize = 2;
+    fn shared() -> &'static Self {
+        static SHARED: std::sync::OnceLock<Verifications> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(Self::LIMIT)),
+            files: std::sync::Mutex::default(),
+        })
+    }
+    fn forget(path: &std::path::Path) {
+        if let Ok(path) = std::path::absolute(path) {
+            let mut files = crate::sync::lock(&Self::shared().files);
+            // A replacement must join an old hash until its blocking task ends.
+            if files
+                .get(&path)
+                .is_some_and(|v| v.result.borrow().is_some())
+            {
+                files.remove(&path);
+            }
+        }
+    }
+}
+
 /// A complete file opened with nodes whose trailer names its length and the
-/// digest it is read against.
+/// digest it is read against, or without them once checked whole.
 #[derive(Debug)]
 struct Opened {
     path: PathBuf,
     blob: std::fs::File,
-    /// None for a copy checked whole and kept without nodes.
+    /// None for a copy without valid nodes, checked whole.
     nodes: Option<std::fs::File>,
     metadata: std::fs::Metadata,
     digest: String,
@@ -721,8 +749,6 @@ impl MirrorStore {
                 #[cfg(test)]
                 rebuilds: AtomicU64::default(),
                 #[cfg(test)]
-                builds: AtomicU64::default(),
-                #[cfg(test)]
                 interrupt_rebuild: Arc::default(),
                 #[cfg(test)]
                 rebuild_hold: crate::serve::TestGate::default(),
@@ -735,15 +761,11 @@ impl MirrorStore {
                 #[cfg(test)]
                 fail_verified_read: AtomicBool::default(),
                 #[cfg(test)]
-                drop_hold: crate::serve::TestGate::default(),
-                #[cfg(test)]
-                range_decisions: AtomicU64::default(),
-                #[cfg(test)]
                 alter_published_nodes: AtomicBool::default(),
                 #[cfg(test)]
                 joins: AtomicU64::default(),
                 #[cfg(test)]
-                rebuild_room: crate::serve::TestGate::default(),
+                digests: AtomicU64::default(),
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
@@ -757,8 +779,7 @@ impl MirrorStore {
                 dataset_cache_key: std::sync::OnceLock::new(),
                 claims,
                 verified_pages: std::sync::Mutex::default(),
-                refetch: std::sync::Mutex::default(),
-                unindexed: std::sync::Mutex::default(),
+                verified: std::sync::Mutex::default(),
                 checked_whole: std::sync::Mutex::default(),
                 requests: tokio::sync::watch::Sender::new(0),
             }),
@@ -1064,8 +1085,7 @@ impl MirrorStore {
         };
         crate::sync::lock(&self.shared.verified_pages).retain(|blob, _| named(blob));
         crate::sync::lock(&self.shared.checked_whole).retain(|blob, _| named(blob));
-        crate::sync::lock(&self.shared.unindexed).retain(|blob, _| named(blob));
-        crate::sync::lock(&self.shared.refetch).retain(named);
+        crate::sync::lock(&self.shared.verified).retain(|blob, _| named(blob));
         let mut expired = std::collections::BTreeSet::new();
         let mut expired_pages = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&self.shared.directory)? {
@@ -1097,6 +1117,7 @@ impl MirrorStore {
                 }
                 std::fs::remove_file(&file)?;
             }
+            Verifications::forget(&file);
             Self::remove_partial(&file.with_extension("nodes"))?;
         }
         for blob in expired_pages {
@@ -1187,7 +1208,10 @@ impl MirrorStore {
     /// A complete file of `path` and its nodes, if their trailer names the
     /// file's length and `digest`, or with no digest stated, any root. That
     /// only filters: every page a read serves is checked up to that root.
-    /// Nothing is built here, so a caller that holds a lock may call it.
+    /// A file without such nodes is opened only as this mirror checked it
+    /// whole, against `digest` if one is stated, and unchanged since.
+    /// Nothing is built or hashed here, so a caller that holds a lock may
+    /// call it.
     async fn open_blob(
         &self,
         path: &std::path::Path,
@@ -1213,52 +1237,45 @@ impl MirrorStore {
         let Some(blob) = open(path)? else {
             return Ok(None);
         };
-        let Some(nodes) = open(&path.with_extension("nodes"))? else {
-            // A copy checked whole without room for its nodes, unchanged.
-            let metadata = blob.metadata()?;
-            let now = CachedFile::of(&metadata);
-            let checked = digest.is_some_and(|digest| {
-                crate::sync::lock(&self.shared.unindexed)
-                    .get(path)
-                    .is_some_and(|(then, named)| *then == now && named == digest)
-            });
-            return Ok(digest.filter(|_| checked).map(|digest| Opened {
+        let metadata = blob.metadata()?;
+        if let Some(nodes) = open(&path.with_extension("nodes"))?
+            && let Some(root) = nodes::trailer_root(&nodes, metadata.len())?
+            && digest.is_none_or(|digest| digest == root)
+        {
+            #[cfg(test)]
+            self.shared.verified_read.wait_once().await;
+            return Ok(Some(Opened {
                 path: path.to_owned(),
                 blob,
-                nodes: None,
+                nodes: Some(nodes),
                 metadata,
-                digest: digest.to_owned(),
+                digest: root,
             }));
-        };
-        let metadata = blob.metadata()?;
-        let Some(root) = nodes::trailer_root(&nodes, metadata.len())? else {
-            return Ok(None);
-        };
-        if digest.is_some_and(|digest| digest != root) {
-            return Ok(None);
         }
-        #[cfg(test)]
-        self.shared.verified_read.wait_once().await;
-        Ok(Some(Opened {
+        // Missing or damaged nodes, or nodes of another digest, are no nodes.
+        let now = CachedFile::of(&metadata);
+        let checked = crate::sync::lock(&self.shared.verified)
+            .get(path)
+            .filter(|(then, named)| *then == now && digest.is_none_or(|digest| digest == named))
+            .map(|(_, named)| named.clone());
+        Ok(checked.map(|digest| Opened {
             path: path.to_owned(),
             blob,
-            nodes: Some(nodes),
+            nodes: None,
             metadata,
-            digest: root,
+            digest,
         }))
     }
 
     /// [`Self::open_blob`], after building the nodes of a complete file of
     /// `size` bytes that has none valid, once: only for a stated digest and
-    /// size, and only by a caller that holds no lock. A build that finds no
-    /// room evicts unpinned files only if `evict`, or any caller it shares
-    /// may. The loop runs at most twice: one build, then one open.
+    /// size, and only by a caller that holds no lock. Without room for the
+    /// nodes, the file is checked whole instead, as main checks a copy.
     async fn open_or_rebuild(
         &self,
         path: &std::path::Path,
         digest: Option<&str>,
         size: Option<u64>,
-        evict: bool,
     ) -> std::io::Result<Option<Opened>> {
         let mut built = false;
         loop {
@@ -1272,8 +1289,14 @@ impl MirrorStore {
                 return Ok(None);
             }
             built = true;
-            if self.rebuild(path, digest, size, evict).await? == Rebuilt::Miss {
-                return Ok(None);
+            match self.rebuild(path, digest, size).await? {
+                Rebuilt::Again => {}
+                Rebuilt::Miss => return Ok(None),
+                Rebuilt::NoRoom => {
+                    if !self.verified_file(path, digest).await? {
+                        return Ok(None);
+                    }
+                }
             }
         }
     }
@@ -1285,46 +1308,34 @@ impl MirrorStore {
         path: &std::path::Path,
         digest: &str,
         size: u64,
-        evict: bool,
     ) -> std::io::Result<Rebuilt> {
         let key = (std::path::absolute(path)?, digest.to_owned());
-        let pool = Rebuilds::shared();
         let mut receiver = {
+            let pool = Rebuilds::shared();
             let mut running = crate::sync::lock(&pool.running);
-            match running.get(&key) {
-                Some((receiver, may_evict)) => {
-                    // Read when the build makes room, which it has not yet
-                    // if this caller still waits for it.
-                    may_evict.fetch_or(evict, Ordering::SeqCst);
-                    #[cfg(test)]
-                    self.shared.joins.fetch_add(1, Ordering::SeqCst);
-                    receiver.clone()
-                }
-                None => {
-                    let (sender, receiver) = tokio::sync::watch::channel(None);
-                    let may_evict = Arc::new(AtomicBool::new(evict));
-                    running.insert(key.clone(), (receiver.clone(), may_evict.clone()));
-                    let (mirror, path, digest) = (self.clone(), path.to_owned(), digest.to_owned());
-                    let mine = receiver.clone();
-                    // This task owns the build: a caller that leaves neither
-                    // stops it nor starts another.
-                    tokio::spawn(async move {
-                        let result = mirror
-                            .build_nodes(&path, &digest, size, &may_evict)
-                            .await
-                            .map_err(Arc::new);
-                        let mut running = crate::sync::lock(&pool.running);
-                        if running
-                            .get(&key)
-                            .is_some_and(|(r, _)| r.same_channel(&mine))
-                        {
-                            running.remove(&key);
-                        }
-                        drop(running);
-                        sender.send_replace(Some(result));
-                    });
-                    receiver
-                }
+            if let Some(receiver) = running.get(&key) {
+                #[cfg(test)]
+                self.shared.joins.fetch_add(1, Ordering::SeqCst);
+                receiver.clone()
+            } else {
+                let (sender, receiver) = tokio::sync::watch::channel(None);
+                running.insert(key.clone(), receiver.clone());
+                let (mirror, path, digest) = (self.clone(), path.to_owned(), digest.to_owned());
+                let mine = receiver.clone();
+                // This task owns the build: a caller that leaves neither
+                // stops it nor starts another.
+                tokio::spawn(async move {
+                    // Gone however the task ends: a task dropped before it
+                    // sends fails its callers and leaves no entry.
+                    let entry = RebuildEntry { key, end: mine };
+                    let result = mirror
+                        .build_nodes(&path, &digest, size)
+                        .await
+                        .map_err(Arc::new);
+                    drop(entry);
+                    sender.send_replace(Some(result));
+                });
+                receiver
             }
         };
         while receiver.borrow().is_none() {
@@ -1343,12 +1354,9 @@ impl MirrorStore {
         path: &std::path::Path,
         digest: &str,
         size: u64,
-        evict: &AtomicBool,
     ) -> std::io::Result<Rebuilt> {
-        #[cfg(test)]
-        self.shared.builds.fetch_add(1, Ordering::SeqCst);
         let stem = self.download_lock(path).await?;
-        let result = self.build_nodes_locked(path, digest, size, evict).await;
+        let result = self.build_nodes_locked(path, digest, size).await;
         stem.finish().await?;
         result
     }
@@ -1358,7 +1366,6 @@ impl MirrorStore {
         path: &std::path::Path,
         digest: &str,
         size: u64,
-        evict: &AtomicBool,
     ) -> std::io::Result<Rebuilt> {
         let failure = |_| std::io::Error::other("storage_unavailable");
         let temporary = path.with_extension("npartial");
@@ -1372,34 +1379,26 @@ impl MirrorStore {
                 return Ok(Rebuilt::Again);
             }
             Self::remove_partial(&temporary)?;
+            // Nodes that do not open against the digest are none: their
+            // room goes to the new ones.
+            Self::remove_partial(&path.with_extension("nodes"))?;
+            crate::sync::lock(&self.shared.checked_whole).remove(path);
             let need = nodes::nodes_len(size);
-            let evicting = evict.load(Ordering::SeqCst);
-            let (locked, room) = self.room(locked, need, evicting).await.map_err(failure)?;
-            // A caller that may evict joined meanwhile: it makes room so.
-            let (_locked, room) = if !room && !evicting && evict.load(Ordering::SeqCst) {
-                self.room(locked, need, true).await.map_err(failure)?
-            } else {
-                (locked, room)
-            };
-            #[cfg(test)]
+            // Nodes take only free room: a copy without them is served as
+            // main serves one, so nothing is evicted for them.
+            let (_locked, room) = self.room(locked, need, false).await.map_err(failure)?;
             if !room {
-                self.shared.rebuild_room.wait_once().await;
+                return Ok(Rebuilt::NoRoom);
             }
-            // Without room for nodes the copy stays: it is checked whole and
-            // served as main serves a checked copy.
-            if !room {
-                (fingerprint, None)
-            } else {
-                let output = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                    .open(&temporary)?;
-                output.set_len(need)?;
-                (fingerprint, Some(output))
-            }
+            let output = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&temporary)?;
+            output.set_len(need)?;
+            (fingerprint, output)
         };
         #[cfg(test)]
         {
@@ -1417,13 +1416,12 @@ impl MirrorStore {
         let interrupt = self.shared.interrupt_rebuild.clone();
         #[cfg(test)]
         self.shared.rebuilds.fetch_add(1, Ordering::SeqCst);
-        let (root, written) = tokio::task::spawn_blocking(move || -> std::io::Result<Built> {
+        let (root, written) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let file = Self::private_file(&source, false)?;
             #[cfg(test)]
             let file = tests::Interrupting { file, interrupt };
-            let mut nodes = output.map(|output| nodes::NodesWriter::new(output, size));
-            let mut table = fyrr_core::pages::Table::new();
+            let mut nodes = nodes::NodesWriter::new(output, size);
             let mut buffer = vec![0; 128 * 1024];
             let mut taken = 0;
             while taken < size {
@@ -1432,19 +1430,10 @@ impl MirrorStore {
                     .min(buffer.len());
                 // An interrupted read is read again at the same offset.
                 file.read_exact_at(&mut buffer[..length], taken)?;
-                match &mut nodes {
-                    Some(nodes) => nodes.update(&buffer[..length])?,
-                    None => table.update(&buffer[..length]),
-                }
+                nodes.update(&buffer[..length])?;
                 taken += length as u64;
             }
-            match nodes {
-                Some(nodes) => {
-                    let (root, written) = nodes.finish()?;
-                    Ok((root, Some(CachedFile::of(&written.metadata()?))))
-                }
-                None => Ok((table.finish(), None)),
-            }
+            nodes.finish()
         })
         .await
         .map_err(std::io::Error::other)??;
@@ -1455,28 +1444,141 @@ impl MirrorStore {
             return Ok(Rebuilt::Again);
         }
         if root != digest {
+            // As a copy that fails main's check: the miss path replaces it.
             Self::remove_partial(&temporary)?;
-            // Marked before it goes: a read that finds it gone finds the mark.
-            crate::sync::lock(&self.shared.refetch).insert(path.to_owned());
-            self.discard_blob(path).map_err(failure)?;
             Self::digest_mismatch(path);
             return Ok(Rebuilt::Miss);
         }
-        let Some(written) = written else {
-            crate::sync::lock(&self.shared.unindexed)
-                .insert(path.to_owned(), (fingerprint, digest.to_owned()));
-            return Ok(Rebuilt::Again);
-        };
         std::fs::rename(&temporary, path.with_extension("nodes"))?;
-        // Every byte of it was just hashed up to the digest; nodes changed
-        // since they were written are checked again.
-        if let Some(nodes) = Self::file_fingerprint(&path.with_extension("nodes"))?
-            && nodes.same_bytes(&written)
-        {
-            crate::sync::lock(&self.shared.checked_whole)
-                .insert(path.to_owned(), (fingerprint, nodes));
-        }
+        // Every byte of it was just hashed up to the digest, as main takes a
+        // download's checksum: nodes or a copy changed since are read again.
+        crate::sync::lock(&self.shared.checked_whole).insert(
+            path.to_owned(),
+            (fingerprint, CachedFile::of(&written.metadata()?)),
+        );
         Ok(Rebuilt::Again)
+    }
+
+    /// Hashes a complete file of `path` up to `digest` once, off the runtime,
+    /// as main checks a copy against its checksum: one hash per file in this
+    /// process, which every caller joins, each mirror keeping the verdict.
+    async fn verified_file(&self, path: &std::path::Path, digest: &str) -> std::io::Result<bool> {
+        loop {
+            let Some(fingerprint) = Self::file_fingerprint(path)? else {
+                return Ok(false);
+            };
+            let known = |verified: &BTreeMap<PathBuf, (CachedFile, String)>| {
+                verified
+                    .get(path)
+                    .is_some_and(|(then, named)| *then == fingerprint && named == digest)
+            };
+            // The common hit never enters the blocking pool.
+            if known(&crate::sync::lock(&self.shared.verified)) {
+                return Ok(true);
+            }
+            let key = std::path::absolute(path)?;
+            let (mut receiver, same_file) = {
+                let pool = Verifications::shared();
+                let mut files = crate::sync::lock(&pool.files);
+                if let Some(v) = files.get(&key)
+                    && (v.result.borrow().is_none()
+                        || (v.file == fingerprint && v.digest == digest))
+                {
+                    (
+                        v.result.clone(),
+                        v.file == fingerprint && v.digest == digest,
+                    )
+                } else {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let (mine, key_of_task) = (receiver.clone(), key.clone());
+                    files.insert(
+                        key,
+                        Verification {
+                            file: fingerprint.clone(),
+                            digest: digest.to_owned(),
+                            result: receiver.clone(),
+                        },
+                    );
+                    let mirror = self.clone();
+                    let path = path.to_owned();
+                    let fingerprint = fingerprint.clone();
+                    let digest = digest.to_owned();
+                    // This task, and then the blocking task, own the work. Dropping
+                    // a caller cannot release the permit or launch another hash.
+                    tokio::spawn(async move {
+                        let Ok(permit) = pool.permits.clone().acquire_owned().await else {
+                            unreachable!("the shared verification pool is never closed");
+                        };
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            mirror.verified_file_blocking(&path, &fingerprint, &digest)
+                        })
+                        .await
+                        .map_err(std::io::Error::other)
+                        .and_then(|r| r)
+                        .map_err(Arc::new);
+                        // An error is no verdict on the file: it is not kept, so
+                        // the next read verifies again, whoever still waits.
+                        if result.is_err() {
+                            let mut files = crate::sync::lock(&pool.files);
+                            if files
+                                .get(&key_of_task)
+                                .is_some_and(|v| v.result.same_channel(&mine))
+                            {
+                                files.remove(&key_of_task);
+                            }
+                        }
+                        sender.send_replace(Some(result));
+                    });
+                    (receiver, true)
+                }
+            };
+            while receiver.borrow().is_none() {
+                receiver.changed().await.map_err(std::io::Error::other)?;
+            }
+            // A caller for a replacement joins the old task, then verifies the
+            // new fingerprint rather than accepting an old result for new bytes.
+            if !same_file || Self::file_fingerprint(path)?.as_ref() != Some(&fingerprint) {
+                continue;
+            }
+            let Some(result) = receiver.borrow().clone() else {
+                unreachable!("the verification task has completed");
+            };
+            if matches!(result, Ok(true)) {
+                crate::sync::lock(&self.shared.verified)
+                    .insert(path.to_owned(), (fingerprint, digest.to_owned()));
+            }
+            return result.map_err(std::io::Error::other);
+        }
+    }
+    fn verified_file_blocking(
+        &self,
+        path: &std::path::Path,
+        fingerprint: &CachedFile,
+        digest: &str,
+    ) -> std::io::Result<bool> {
+        let mut file = Self::private_file(path, false)?;
+        if CachedFile::of(&file.metadata()?) != *fingerprint {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        self.shared.digests.fetch_add(1, Ordering::SeqCst);
+        let mut table = fyrr_core::pages::Table::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            let read = match std::io::Read::read(&mut file, &mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            table.update(&buffer[..read]);
+        }
+        let matches = table.finish() == digest;
+        if !matches {
+            Self::digest_mismatch(path);
+        }
+        Ok(matches && CachedFile::of(&file.metadata()?) == *fingerprint)
     }
 
     /// The answer of a read of a complete file: its bytes stream in runs,
@@ -1604,11 +1706,7 @@ impl MirrorStore {
                 .is_ok_and(|then| now.is_ok_and(|now| now == then.ino()))
         };
         if page && same(&opened.path, &opened.blob) {
-            // Marked before it goes: a read that finds it gone finds the mark.
-            crate::sync::lock(&self.shared.refetch).insert(opened.path.clone());
             let _ = self.discard_blob(&opened.path);
-            #[cfg(test)]
-            self.shared.drop_hold.wait_once().await;
         } else if !page
             && let Some(nodes) = &opened.nodes
             && same(&opened.path.with_extension("nodes"), nodes)
@@ -1759,12 +1857,7 @@ impl MirrorStore {
             }
             // Nothing is held here, so a copy without valid nodes gets them.
             let Some(opened) = self
-                .open_or_rebuild(
-                    &blob,
-                    Some(file.digest.as_str()),
-                    Some(file.size_bytes),
-                    evict,
-                )
+                .open_or_rebuild(&blob, Some(file.digest.as_str()), Some(file.size_bytes))
                 .await
                 .map_err(|_| StorageUnavailable)?
             else {
@@ -1781,7 +1874,7 @@ impl MirrorStore {
     /// or built nodes for was checked then. A page or chunk that fails is
     /// dropped as a read drops it.
     async fn checked_whole(&self, opened: Opened) -> bool {
-        // A copy kept without nodes was checked whole when it was kept.
+        // A copy without nodes was checked whole before it was opened.
         if opened.nodes.is_none() {
             return true;
         }
@@ -1799,17 +1892,17 @@ impl MirrorStore {
                 return false;
             }
         }
-        // Only a copy that stayed as it was while it was read is taken as
-        // checked; one changed meanwhile is read again next time.
+        // A copy changed while it was read is not taken as checked.
         let after = (
             Self::file_fingerprint(&path).ok().flatten(),
             Self::file_fingerprint(&path.with_extension("nodes"))
                 .ok()
                 .flatten(),
         );
-        if after == (Some(now.0.clone()), Some(now.1.clone())) {
-            crate::sync::lock(&self.shared.checked_whole).insert(path, now);
+        if after != (Some(now.0.clone()), Some(now.1.clone())) {
+            return false;
         }
+        crate::sync::lock(&self.shared.checked_whole).insert(path, now);
         true
     }
     fn readonly() -> Error {

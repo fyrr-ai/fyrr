@@ -70,7 +70,8 @@ impl MirrorStore {
     /// Removes a complete copy and its nodes; the caller holds the global locks.
     pub(super) fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
         crate::sync::lock(&self.shared.checked_whole).remove(file);
-        crate::sync::lock(&self.shared.unindexed).remove(file);
+        crate::sync::lock(&self.shared.verified).remove(file);
+        super::Verifications::forget(file);
         Self::remove_partial(&file.with_extension("nodes")).map_err(|_| Self::failure())?;
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
@@ -139,9 +140,9 @@ impl MirrorStore {
             })
     }
     /// `result`, if it is the object of `size` bytes and, unless a head, of
-    /// `range`. A streamed body fails when it ends before or past the range's
-    /// length; a file of the mirror is read with `read_range`, which fails on
-    /// a short file.
+    /// `range`. A streamed body, a mirror copy's included, fails when it
+    /// ends before or past the range's length; a file payload is read with
+    /// `read_range`, which fails on a short file.
     fn exact(
         mut result: GetResult,
         size: u64,
@@ -230,19 +231,15 @@ impl MirrorStore {
         {
             return Ok(Self::head_result(location, &file, size));
         }
-        // A copy dropped as corrupt is read again whole and checked, or not
-        // at all.
-        let refetch = crate::sync::lock(&self.shared.refetch).contains(&file);
         // A fill is answered without a request instead.
-        if !refetch && crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
+        if crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
         // Nothing here holds a lock, so a copy without valid nodes may be
-        // built them again first. The digest names the length, so a copy
-        // opened against it has the stated one.
-        let evict = fill.is_none_or(|fill| fill.evict);
+        // built them again first, or checked whole. The digest names the
+        // length, so a copy opened against it has the stated one.
         if let Some(opened) = self
-            .open_or_rebuild(&file, Some(&digest), self.manifest_size(&file), evict)
+            .open_or_rebuild(&file, Some(&digest), self.manifest_size(&file))
             .await
             .map_err(|_| Self::failure())?
         {
@@ -250,12 +247,10 @@ impl MirrorStore {
             self.record(&counters, Io::Hit, 1);
             return Ok(result);
         }
-        // A build of nodes that found the copy changed dropped it as corrupt.
-        let refetch = refetch || crate::sync::lock(&self.shared.refetch).contains(&file);
         // A sound copy of another length than the publication states, its
-        // nodes naming that length, is stale: it goes, so that a range of
-        // the file is read in pages as main reads it. One without such nodes
-        // is damaged and downloaded again whole below.
+        // nodes or its check naming that length, is stale: it goes, so that
+        // a range of the file is read in pages as main reads it. One not
+        // known sound is downloaded again whole below, as main does.
         if let Some(stated) = self.manifest_size(&file)
             && let Some(stale) = self
                 .open_blob(&file, None)
@@ -271,11 +266,8 @@ impl MirrorStore {
                 self.discard_blob(&file)?;
             }
         }
-        // A complete file of the stated length that failed verification, or
-        // one dropped as corrupt, is downloaded again whole.
-        #[cfg(test)]
-        self.shared.range_decisions.fetch_add(1, Ordering::SeqCst);
-        let unverified = refetch || file.symlink_metadata().is_ok();
+        // A complete file that failed verification is downloaded again whole.
+        let unverified = file.symlink_metadata().is_ok();
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
@@ -326,9 +318,6 @@ impl MirrorStore {
         // pinned manifest does.
         let expected = fill.map(|f| f.size).or(stated);
         let digest = self.expected_digest(&file);
-        // A copy dropped as corrupt is read again whole and checked, or not
-        // at all: never past the mirror.
-        let refetch = crate::sync::lock(&self.shared.refetch).contains(&file);
         let temporary = file.with_extension("partial");
         let temporary_nodes = file.with_extension("npartial");
         let mut locked = self.locked().await.map_err(|_| Self::failure())?;
@@ -388,9 +377,6 @@ impl MirrorStore {
                 if fill.is_some() {
                     return Ok(Self::head_result(location, &file, size));
                 }
-                if refetch {
-                    return Err(Self::failure());
-                }
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
@@ -414,9 +400,6 @@ impl MirrorStore {
         if whole > self.shared.max_bytes {
             if !(self.ranged_class(location) && self.pages_fit(metadata.size)) {
                 Self::remember_oversized(&self.shared.oversized, file);
-            }
-            if refetch {
-                return Err(Self::failure());
             }
             return self.pass_through(location, options, counters).await;
         }
@@ -446,9 +429,6 @@ impl MirrorStore {
                 (locked, room) = self.room(locked, whole.saturating_sub(left), true).await?;
             }
             if !room {
-                if refetch {
-                    return Err(Self::failure());
-                }
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
@@ -489,7 +469,6 @@ impl MirrorStore {
         }
         #[cfg(test)]
         tests::pause("downloaded");
-        let blob_written = CachedFile::of(&output.metadata().map_err(|_| Self::failure())?);
         let lock = self.shared.lock.clone().lock_owned().await;
         let host = self.host_lock().await.map_err(|_| Self::failure())?;
         let mirror = self.clone();
@@ -497,54 +476,60 @@ impl MirrorStore {
         // Off the runtime, as the writes above; the locks go with it, so a
         // caller that gives up meanwhile does not release them before the
         // blob is published.
-        let root = tokio::task::spawn_blocking(
-            move || -> std::io::Result<Option<(String, CachedFile)>> {
-                // Dropped in reverse: the host lock goes first, so a task of this
-                // process that takes the in-process lock next finds it free.
-                let _lock = lock;
-                let _host = host;
-                let (root, nodes) = nodes.finish()?;
-                let nodes_written = CachedFile::of(&nodes.metadata()?);
-                // A copy of other bytes than the publication names is not kept.
-                if digest.as_ref().is_some_and(|digest| *digest != root) {
-                    return Ok(None);
+        let root = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
+            // Dropped in reverse: the host lock goes first, so a task of this
+            // process that takes the in-process lock next finds it free.
+            let _lock = lock;
+            let _host = host;
+            let (root, nodes) = nodes.finish()?;
+            // A copy of other bytes than the publication names is not kept.
+            if digest.as_ref().is_some_and(|digest| *digest != root) {
+                return Ok(None);
+            }
+            // Both files are recoverable: a restart removes an idle partial,
+            // and nodes without their blob.
+            #[cfg(test)]
+            tests::pause("nodes");
+            #[cfg(test)]
+            mirror.shared.write_hold.wait(true);
+            std::fs::rename(&temporary_nodes, blob.with_extension("nodes"))?;
+            #[cfg(test)]
+            tests::pause("renamed_nodes");
+            std::fs::rename(&temporary, &blob)?;
+            // Pages a concurrent read kept meanwhile are superseded too.
+            mirror.remove_pages(&blob)?;
+            // Every byte of it was hashed up to the digest as it arrived,
+            // as main takes its checksum: one changed since is read again.
+            crate::sync::lock(&mirror.shared.checked_whole).insert(
+                blob.clone(),
+                (
+                    CachedFile::of(&output.metadata()?),
+                    CachedFile::of(&nodes.metadata()?),
+                ),
+            );
+            #[cfg(test)]
+            {
+                tests::pause("published");
+                if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
+                    std::fs::remove_file(blob.with_extension("nodes"))?;
                 }
-                // Both files are recoverable: a restart removes an idle partial,
-                // and nodes without their blob.
-                #[cfg(test)]
-                tests::pause("nodes");
-                #[cfg(test)]
-                mirror.shared.write_hold.wait(true);
-                std::fs::rename(&temporary_nodes, blob.with_extension("nodes"))?;
-                #[cfg(test)]
-                tests::pause("renamed_nodes");
-                std::fs::rename(&temporary, &blob)?;
-                // Pages a concurrent read kept meanwhile are superseded too.
-                mirror.remove_pages(&blob)?;
-                #[cfg(test)]
+                if mirror
+                    .shared
+                    .alter_published_nodes
+                    .swap(false, Ordering::SeqCst)
                 {
-                    tests::pause("published");
-                    if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
-                        std::fs::remove_file(blob.with_extension("nodes"))?;
-                    }
-                    if mirror
-                        .shared
-                        .alter_published_nodes
-                        .swap(false, Ordering::SeqCst)
-                    {
-                        let nodes = Self::private_file(&blob.with_extension("nodes"), false)?;
-                        let mut first = [0];
-                        nodes.read_exact_at(&mut first, 0)?;
-                        nodes.write_all_at(&[first[0] ^ 1], 0)?;
-                    }
+                    let nodes = Self::private_file(&blob.with_extension("nodes"), false)?;
+                    let mut first = [0];
+                    nodes.read_exact_at(&mut first, 0)?;
+                    nodes.write_all_at(&[first[0] ^ 1], 0)?;
                 }
-                Ok(Some((root, nodes_written)))
-            },
-        )
+            }
+            Ok(Some(root))
+        })
         .await
         .map_err(|_| Self::failure())?
         .map_err(|_| Self::failure())?;
-        let Some((root, nodes_written)) = root else {
+        let Some(root) = root else {
             Self::digest_mismatch(&file);
             return Err(Self::failure());
         };
@@ -560,15 +545,6 @@ impl MirrorStore {
                 self.shared.published_misses.fetch_add(1, Ordering::SeqCst);
                 Self::failure()
             })?;
-        // Every byte of it was hashed up to the digest as it arrived.
-        crate::sync::lock(&self.shared.refetch).remove(&file);
-        // Only as written: a copy or nodes changed since are checked again.
-        if let Some((blob_now, nodes_now)) = opened.fingerprints()
-            && blob_now.same_bytes(&blob_written)
-            && nodes_now.same_bytes(&nodes_written)
-        {
-            crate::sync::lock(&self.shared.checked_whole).insert(file, (blob_now, nodes_now));
-        }
         self.blob_result(location, options, opened)
     }
 
@@ -935,6 +911,8 @@ impl MirrorStore {
             let nodes = path.with_extension("nodes");
             let nodes_size = nodes.symlink_metadata().map_or(0, |meta| meta.len());
             Self::remove_partial(&nodes).map_err(|_| Self::failure())?;
+            crate::sync::lock(&self.shared.verified).remove(&path);
+            super::Verifications::forget(&path);
             std::fs::remove_file(path).map_err(|_| Self::failure())?;
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
             used = used.saturating_sub(size + nodes_size);
