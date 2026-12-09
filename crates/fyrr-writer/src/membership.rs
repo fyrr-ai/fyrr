@@ -1935,6 +1935,66 @@ mod tests {
         );
     }
 
+    /// A held input is scoped to the head's incarnation and to the key that
+    /// opened it. A process with another key reads it from storage, and so
+    /// does a read under a namespace restored under its name, its objects
+    /// sealed again with another key: each is refused as rotated, as a process
+    /// that never held it refuses it. An unleased read holds nothing.
+    #[tokio::test]
+    async fn a_held_input_is_read_again_under_another_key_or_incarnation() {
+        use object_store::ObjectStoreExt as _;
+        let config = keyed_config("held-scope");
+        let config = &config;
+        crate::secrets::tests::THREAD_KEYS
+            .with_borrow_mut(|keys| keys.insert("FYRR_THREAD_OTHER_KEY".into(), "cd".repeat(32)));
+        let mut other = config.clone();
+        other.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_THREAD_OTHER_KEY".into(),
+        });
+        let (store, root) = namespace_store(config).unwrap();
+        let (store, root) = (store.as_ref(), &root);
+        let batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        ))
+        .unwrap();
+        let object = "members/held.json";
+        let path = Path::from(format!("{root}/{object}"));
+        let digest = digest_json(&batch, Json::Contract);
+        let sealed = Stored::Sealed(crate::secrets::SEAL_MAX);
+        let read = async |config: &Config, holding: Holding<'_>| {
+            read_stored::<ConnectorBatch>(
+                config,
+                store,
+                root,
+                holding,
+                object,
+                &digest,
+                sealed,
+                |_| None,
+                WriterError::MembershipSnapshotInvalid,
+            )
+            .await
+        };
+        let rotated = Some(WriterError::EncryptionKeyRotated);
+        crate::secrets::put(config, store, &path, &batch, crate::secrets::SEAL_MAX)
+            .await
+            .unwrap();
+        assert_eq!(read(config, Holding::Leased("first")).await.unwrap(), batch);
+        assert_eq!(read(&other, Holding::Leased("first")).await.err(), rotated);
+        // Restored under its name, sealed with the other key.
+        store.delete(&path).await.unwrap();
+        crate::secrets::put(&other, store, &path, &batch, crate::secrets::SEAL_MAX)
+            .await
+            .unwrap();
+        assert_eq!(read(config, Holding::Leased("second")).await.err(), rotated);
+        assert_eq!(read(config, Holding::Fresh).await.err(), rotated);
+        // Gone from storage: only the leased read of its incarnation and key
+        // still holds it.
+        store.delete(&path).await.unwrap();
+        assert!(read(&other, Holding::Fresh).await.is_err());
+        assert_eq!(read(config, Holding::Leased("first")).await.unwrap(), batch);
+    }
+
     /// A namespace `name` on local storage whose hashing key is the variable
     /// `key`, with one `permissions = "sync"` source `chat`, and a root
     /// directory to remove.

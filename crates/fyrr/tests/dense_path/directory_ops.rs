@@ -129,6 +129,162 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     assert!(state(&commit).await.identity.generation > before.generation);
 }
 
+/// The stored form of a SCIM resource: its JSON without the `meta` that an
+/// answer carries, whose length does not depend on the order of its keys.
+fn stored_bytes(resource: &Value) -> usize {
+    let mut resource = resource.clone();
+    resource.as_object_mut().unwrap().remove("meta");
+    serde_json::to_vec(&resource).unwrap().len()
+}
+
+/// A user with an e-mail entry whose display is `pad` bytes long.
+fn padded(email: &str, pad: usize) -> Value {
+    let mut user = user(email);
+    let emails = user["emails"].as_array_mut().unwrap();
+    emails.push(json!({"value": "pad@example.test", "display": "x".repeat(pad)}));
+    user
+}
+
+/// Deletes the namespace of `config` with its data, once no source's sync
+/// holds it.
+fn delete_namespace(config: &Path) {
+    let quick = super::namespaces::quick_lease(config);
+    let name = fyrr_core::config::load(config)
+        .unwrap()
+        .config
+        .namespace
+        .name;
+    wait_until(
+        "the namespace is deleted",
+        Duration::from_secs(120),
+        Duration::from_millis(500),
+        || {
+            let deleted = host_command(&quick)
+                .args(["writer", "namespace", "delete", "--delete-data", &name])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&deleted.stderr);
+            match deleted.status.success() {
+                true => Ok(()),
+                false if stderr.contains("error: sync_busy") => Err(stderr.into_owned()),
+                false => panic!("{}", report(&deleted)),
+            }
+        },
+    );
+}
+
+/// A change takes the state that the one before it wrote as a read of it
+/// would: each resource checked against its bound. A user stored just under
+/// 1 MiB is over it with the version that its write adds, and a change after
+/// it is refused, whatever the process wrote last (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_change_after_a_resource_over_its_bound_is_refused_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    let users = "/scim/v2/Users";
+    let probe = padded("probe@example.test", 0);
+    let probe = service.request(Method::POST, users, probe, None, 201).await;
+    let under = 1024 * 1024 - 8;
+    let large = padded("large@example.test", under - stored_bytes(&probe));
+    let large = service.request(Method::POST, users, large, None, 201).await;
+    assert_eq!(stored_bytes(&large), under);
+    let late = user("late@example.test");
+    let refused = service.request(Method::POST, users, late, None, 413).await;
+    assert_eq!(refused["status"], "413");
+}
+
+/// A group without members that a user's deletion leaves with members of
+/// `null` is stored so; the change after it takes the state as a read of it
+/// would, and refuses it as invalid (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_change_after_a_group_left_invalid_is_refused_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    let users = "/scim/v2/Users";
+    let first = service
+        .request(Method::POST, users, user("first@example.test"), None, 201)
+        .await;
+    let other = service
+        .request(Method::POST, users, user("other@example.test"), None, 201)
+        .await;
+    let group = json!({"schemas":[GROUP],"displayName":"empty"});
+    service
+        .request(Method::POST, "/scim/v2/Groups", group, None, 201)
+        .await;
+    service
+        .request(
+            Method::DELETE,
+            &path(&other, true),
+            Value::Null,
+            Some(version(&other)),
+            204,
+        )
+        .await;
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    let refused = service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change,
+            Some(version(&first)),
+            400,
+        )
+        .await;
+    assert_eq!(refused["scimType"], "invalidValue");
+}
+
+/// A point read takes no lease, and reads what the head names from storage:
+/// a namespace deleted after it read the head is not answered from what the
+/// process wrote before (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_read_during_a_namespace_deletion_reads_storage_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    // Configured once, then served through the store's observer, which holds
+    // the service's reads of the directory.
+    drop(Service::start(&commit, &root).await);
+    let hold = super::boundary::Hold::default();
+    let hook = hold.hook(std::sync::Arc::new(|_, _, _| false));
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
+        "local-storage".into(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let fault = super::boundary::proxied(&commit, &endpoint);
+    let service = Service::start(&fault, &root).await;
+    let first = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("first@example.test"),
+            None,
+            201,
+        )
+        .await;
+    // The source workers that the change woke are done.
+    service.quiet().await;
+    let loaded = fyrr_core::config::load(&commit).unwrap().config;
+    let (_, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
+    hold.set(&format!("GET /local/{namespace}/directory/"));
+    let read = tokio::spawn(
+        service
+            .client
+            .get(format!("{}{}", service.endpoint, path(&first, true)))
+            .bearer_auth(SCIM_TOKEN)
+            .send(),
+    );
+    hold.entered().await;
+    delete_namespace(&commit);
+    hold.release();
+    let response = read.await.unwrap().unwrap();
+    assert_eq!(response.status().as_u16(), 503);
+}
+
 /// A SCIM change whose head write storage takes, but answers only after the
 /// change's 30 s deadline, is published, and the client is told so (#1116): a
 /// `503` would tell the provider that nothing changed while the user it made
@@ -1083,8 +1239,9 @@ const PUBLISHED: &[(&str, usize)] = &[
 /// The storage requests of SCIM calls by method and kind of object: a `PATCH`
 /// that adds a member to a group, a changed `PATCH` of a user, the same `PATCH`
 /// again, which changes nothing, and a point read of the user. On main before
-/// #1103 each also read the snapshot, the state and the identity, and a
-/// published change the source's members.
+/// #1103 each change also read the snapshot, the state and the identity, and
+/// a published one the source's members. The point read takes no lease, and
+/// reads the snapshot and the state as main does.
 const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
     ("PATCH Groups/{id} members", PUBLISHED),
     ("PATCH Users/{id}, changed", PUBLISHED),
@@ -1092,7 +1249,14 @@ const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
         "PATCH Users/{id}, unchanged",
         &[("GET head.json", 2), ("PUT head.json", 2)],
     ),
-    ("GET Users/{id}", &[("GET head.json", 1)]),
+    (
+        "GET Users/{id}",
+        &[
+            ("GET directory snapshot", 1),
+            ("GET directory state", 1),
+            ("GET head.json", 1),
+        ],
+    ),
 ];
 
 /// The storage requests of SCIM calls on `backend` (`SCIM_REQUESTS`). Each is
@@ -1191,6 +1355,14 @@ async fn scim_requests_on(backend: Option<Backend>) {
     );
     for ((call, measured), requests) in SCIM_REQUESTS.iter().zip(&calls) {
         super::boundary::as_measured(&format!("SCIM {call}"), requests, measured);
+        // Exact, where fewer reads would be a call that read less than it
+        // must: the head, and what the point read reads.
+        let kinds = super::boundary::by_kind(requests);
+        let exact = |kind: &str| kind == "GET head.json" || call.starts_with("GET ");
+        for (kind, budget) in measured.iter().filter(|(kind, _)| exact(kind)) {
+            let made = kinds.get(*kind).copied().unwrap_or(0);
+            assert_eq!(made, *budget, "SCIM {call} {kind}: {requests:?}");
+        }
     }
     // A stale version, and an unknown resource.
     service
