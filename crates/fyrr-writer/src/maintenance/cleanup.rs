@@ -928,6 +928,19 @@ mod tests {
             "../../../../fixtures/contracts/serving-head/head.json"
         ))
         .unwrap();
+        // The publication it names is stored: the revocation boundary at the
+        // chunk after it reads that publication's log.
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        manifest.namespace = config.namespace.name.clone();
+        let pointer = fixture.content.as_ref().unwrap();
+        assert_eq!(manifest.publication_id, pointer.publication_id);
+        let (store, ns) = namespace_store(&config).unwrap();
+        let location = Path::from(format!("{ns}/{}", pointer.manifest));
+        let bytes = fyrr_core::write_contract(&manifest);
+        store.put(&location, bytes.into()).await.unwrap();
         // Deleted before the call, objects, deletes sent.
         for (before, count, sent) in [(0, 70, 64), (60, 10, 4)] {
             let head = lease.head().await.unwrap();
