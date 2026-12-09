@@ -8,7 +8,7 @@
 
 [[expect]]
 match = '^C waits behind A \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
-why = "the same answer: main's is still to come when the client stops waiting"
+why = "C answers `deadline_exceeded` at its deadline; main's answer is still to come when the client stops waiting"
 
 [fixture]
 documents = 8

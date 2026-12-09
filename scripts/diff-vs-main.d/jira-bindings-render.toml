@@ -48,7 +48,7 @@ projects = [1, 2, 3]
 
 [[expect]]
 match = '^commit the third sync \| state\.status\.directory\.(principals|tokens): (3 -> 2|5 -> 4)$'
-why = "as above, after the listings"
+why = "the account whose address has no local part is no longer linked by a verified corporate address, after the listings too"
 
 [[step]]
 name = "a Jira with three projects, one without an issue"

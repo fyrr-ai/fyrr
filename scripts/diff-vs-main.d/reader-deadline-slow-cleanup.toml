@@ -3,11 +3,11 @@
 # and the third read of the head in the step, the cleanup's, takes 2 s. Main
 # answers once the cleanup gives up, 1 s after the 700 ms deadline, past the
 # 1.3 s the client waits; this change answers at the deadline. The next
-# requests answer as on main. Required: main against main fails.
+# requests answer as on main.
 
 [[expect]]
 match = '^stopped \| (answer: "timed out" -> -|answer\.error: - -> "deadline_exceeded")$'
-why = "the same answer: main's is still to come when the client stops waiting"
+why = "the stopped request answers `deadline_exceeded` at its deadline; main's answer is still to come when the client stops waiting"
 
 [[expect]]
 match = '^warm up \| answer\.metadata\.telemetry\.(s3_requests|s3_bytes|stage_s3_(requests|bytes)\.[a-z_]+): '

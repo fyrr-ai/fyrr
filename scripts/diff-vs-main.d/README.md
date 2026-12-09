@@ -114,6 +114,8 @@ sibling = "diff-second"       # a `sibling` host: the commit host's configuratio
 match = '^writer maintain \| request GET ok envelopes/'
 why = "the branch reads each envelope once"
 required = true               # and needs: the run fails without it (so main against main fails)
+                              # once the change is on main, its required expectations fail
+                              # main against main: delete them after it merges
 
 [[step]]
 name = "writer maintain"
