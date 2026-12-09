@@ -201,6 +201,10 @@ pub(super) fn prepare_version(
             let mut prepared = PreparedReader::open_shared(
                 config,
                 Some((
+                    (
+                        context.control_backend.clone(),
+                        context.control_root.clone(),
+                    ),
                     session,
                     context.mirror.clone(),
                     context.cache.clone(),
