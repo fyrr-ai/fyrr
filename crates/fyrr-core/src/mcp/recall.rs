@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{Filter, valid_deadline};
 
 /// The arguments of the JSON `recall` route; it is no MCP tool.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallInput {
     /// Stored vectors to sample, 1 to 100: each is searched by the index and

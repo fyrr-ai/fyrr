@@ -6,14 +6,15 @@
 use crate::common;
 
 use fyrr_core::config::DIMENSIONS_MAX;
+use fyrr_core::http_api::RecallRequest;
 use fyrr_core::http_api::{Consistency, QueryRequest};
 use fyrr_core::limits::mcp::{
     MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_FILTER_VALUES, MAX_LISTING_WINDOW, MAX_ORDER_KEYS,
 };
 use fyrr_core::mcp::{
-    Comparison, ErrorCode, FetchInput, FetchOutput, Filter, ListFiltersInput, ListFiltersOutput,
-    MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op, SearchInput, SearchOutput,
-    TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
+    AggregateInput, AggregateOutput, Comparison, ErrorCode, FetchInput, FetchOutput, Filter,
+    ListFiltersInput, ListFiltersOutput, MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op,
+    SearchInput, SearchOutput, TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -415,6 +416,16 @@ fn examples_round_trip_and_match_tool_schemas() {
         "tool-error.json",
         &common::read_json("schemas/mcp-tool-error.schema.json"),
     );
+    let aggregate = tool("aggregate");
+    round_trip::<AggregateInput>("aggregate-input.json", &aggregate["inputSchema"]);
+    round_trip::<AggregateOutput>("aggregate-output.json", &aggregate["outputSchema"]);
+    round_trip::<QueryRequest>("query-body.json", &published("query"));
+    round_trip::<RecallRequest>("recall-body.json", &published("recall"));
+    // Each example input is a call the reader serves.
+    for (name, file) in INPUT_EXAMPLES {
+        let text = common::read(&format!("fixtures/mcp/examples/{file}"));
+        assert_eq!(answer(name, text.as_bytes()), Ok(()), "{file}");
+    }
 
     let mut over_limit = common::read_json("fixtures/mcp/examples/search-input.json");
     over_limit["limit"] = json!(MAX_LISTING_WINDOW + 1);
@@ -660,26 +671,33 @@ fn agent_tool_parameter_validation_and_limits() {
     }
 }
 
-/// Whether the tool or JSON route `name` decodes and accepts `arguments`.
-fn accepted(name: &str, arguments: &Value) -> bool {
-    use fyrr_core::mcp::{AggregateInput, RecallInput};
-    fn check<T: DeserializeOwned>(
-        arguments: &Value,
-        validate: impl Fn(&T) -> Result<(), &'static str>,
-    ) -> bool {
-        serde_json::from_value::<T>(arguments.clone()).is_ok_and(|input| validate(&input).is_ok())
+/// What the reader answers to the text of a call of the tool or JSON route
+/// `name`: the text is read once, as the reader reads it, and then checked.
+/// A refusal is a code, which holds no value of the input.
+fn answer(name: &str, text: &[u8]) -> Result<(), &'static str> {
+    use fyrr_core::mcp::decode_bytes;
+    fn read<T: DeserializeOwned + schemars::JsonSchema + 'static>(
+        text: &[u8],
+        check: impl Fn(&T) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        check(&decode_bytes::<T>(text).ok_or("invalid_argument")?)
     }
     match name {
-        "search" => check(arguments, |input: &SearchInput| {
+        "search" => read(text, |input: &SearchInput| {
             QueryRequest::from(input.clone()).validate()
         }),
-        "fetch" => check(arguments, FetchInput::validate),
-        "list_filters" => check(arguments, ListFiltersInput::validate),
-        "aggregate" => check(arguments, AggregateInput::validate),
-        "recall" => check(arguments, RecallInput::validate),
-        "query" => check(arguments, QueryRequest::validate),
+        "fetch" => read(text, FetchInput::validate),
+        "list_filters" => read(text, ListFiltersInput::validate),
+        "aggregate" => read(text, AggregateInput::validate),
+        "query" => read(text, QueryRequest::validate),
+        "recall" => read(text, |request: &RecallRequest| request.recall.validate()),
         other => panic!("{other}: no check of its arguments"),
     }
+}
+
+/// Whether the tool or JSON route `name` decodes and accepts `arguments`.
+fn accepted(name: &str, arguments: &Value) -> bool {
+    answer(name, &serde_json::to_vec(arguments).unwrap()).is_ok()
 }
 
 /// Requests of the tool or JSON route `name` that together hold every bounded
@@ -839,6 +857,17 @@ fn probes(
     Some((inside, outside))
 }
 
+/// The keywords of a bound that a request can be probed at.
+const BOUND_KEYWORDS: [&str; 7] = [
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "x-maxUtf8Bytes",
+];
+
 /// Every bound that `tools/list` and the reader's JSON request bodies publish
 /// is the bound the check enforces: some request at the bound passes, and the
 /// same request one past it fails (#1081). The bounds come from the generated
@@ -848,15 +877,6 @@ fn probes(
 /// must pass too: a bound the check counts in bytes fails here.
 #[test]
 fn every_published_bound_is_enforced() {
-    const KEYWORDS: [&str; 7] = [
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "minItems",
-        "maxItems",
-        "x-maxUtf8Bytes",
-    ];
     let openapi = common::read_json("schemas/openapi.json");
     let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]
         .as_array()
@@ -890,7 +910,9 @@ fn every_published_bound_is_enforced() {
                 "{name}: example {example} is refused"
             );
         }
-        for (path, keyword, bound, node) in common::collect_constraints(root, schema, &KEYWORDS) {
+        for (path, keyword, bound, node) in
+            common::collect_constraints(root, schema, &BOUND_KEYWORDS)
+        {
             let at = format!("{name} {} {keyword} {bound}", common::render(&path));
             let in_characters = keyword == "maxLength" && node.get("x-maxUtf8Bytes").is_none();
             let mut reached = false;
@@ -1056,4 +1078,267 @@ fn arguments_refuse_an_array_where_the_schema_says_object() {
     }
     // A unit variant is a string: its map form is an object, which main served.
     assert!(!fits("search", &json!({"output": {"content": null}})));
+}
+
+/// The example inputs of `fixtures/mcp/examples`, by tool or JSON route.
+const INPUT_EXAMPLES: [(&str, &str); 7] = [
+    ("search", "search-input.json"),
+    ("search", "search-input-filter-only.json"),
+    ("fetch", "fetch-input-window.json"),
+    ("list_filters", "list-filters-input.json"),
+    ("aggregate", "aggregate-input.json"),
+    ("query", "query-body.json"),
+    ("recall", "recall-body.json"),
+];
+
+/// The schema that a call of the tool or JSON route `name` is published with;
+/// its references resolve in itself.
+fn published(name: &str) -> Value {
+    let body = match name {
+        "query" => "QueryRequest",
+        "recall" => "RecallRequest",
+        tool_name => return tool(tool_name)["inputSchema"].clone(),
+    };
+    let api = common::read_json("schemas/openapi.json");
+    json!({"$ref": format!("#/components/schemas/{body}"), "components": api["components"]})
+}
+
+/// Every path into `value`, the root first.
+fn paths(value: &Value) -> Vec<Vec<common::Step>> {
+    use common::Step;
+    let children: Vec<(Step, &Value)> = match value {
+        Value::Object(members) => members
+            .iter()
+            .map(|(key, member)| (Step::Key(key.clone()), member))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (Step::Index(index), item))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut found = vec![Vec::new()];
+    for (step, child) in children {
+        for mut path in paths(child) {
+            path.insert(0, step.clone());
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The node of `value` at `path`.
+fn node<'a>(value: &'a Value, path: &[common::Step]) -> &'a Value {
+    path.iter().fold(value, |node, step| match step {
+        common::Step::Key(key) => &node[key.as_str()],
+        common::Step::Index(index) => &node[*index],
+    })
+}
+
+/// `example` with `value` at `path`, which may be the root.
+fn with_at(example: &Value, path: &[common::Step], value: Value) -> Value {
+    if path.is_empty() {
+        value
+    } else {
+        replaced(example, path, value).expect("a path of the example")
+    }
+}
+
+/// Planted in keys and strings, as the contract pass plants it in a stored
+/// document. The refusal cannot carry it: [`answer`] refuses with a
+/// `&'static str`. It marks the planted text in a failure message.
+const MARKER: &str = "QXZJWKVY";
+
+/// Stands for the text of an object that names a member twice, which no
+/// `Value` holds.
+const PLACE: &str = "\u{1}repeat\u{1}";
+
+/// The JSON type of `value`, as a number.
+fn kind(value: &Value) -> u8 {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+    }
+}
+
+/// The text of a mutation of `example`, whether an object of it names a
+/// member twice, and the kind of the mutation: a key or a string replaced by
+/// one that carries the marker, and some bytes broken, as the contract pass
+/// mutates a stored document; a member given as an array; a member named
+/// twice; a value one past a bound of `bounds`; a value of another type. A
+/// bound that no value can pass is `null`, of no kind.
+fn mutated(
+    rng: &mut fyrr_core::testgen::Rng,
+    example: &Value,
+    bounds: &[(Vec<common::Step>, &'static str, Value, &Value)],
+) -> (Vec<u8>, bool, Option<&'static str>) {
+    let text = |value: &Value| serde_json::to_vec(value).unwrap();
+    let paths = paths(example);
+    let path = rng.pick(&paths).clone();
+    let objects: Vec<&Vec<common::Step>> = paths
+        .iter()
+        .filter(|path| {
+            node(example, path)
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        })
+        .collect();
+    let others = [
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("x"),
+        json!([]),
+        json!({}),
+    ];
+    match rng.below(5) {
+        0 => {
+            let mut document = example.clone();
+            let planted = rng.carrying(MARKER, 5_000);
+            rng.plant(&mut document, &planted);
+            let mut bytes = text(&document);
+            rng.damage(&mut bytes);
+            (bytes, false, Some("planted"))
+        }
+        1 => {
+            let positional = match node(example, &path) {
+                Value::Object(members) => Value::Array(members.values().cloned().collect()),
+                other => json!([other]),
+            };
+            (
+                text(&with_at(example, &path, positional)),
+                false,
+                Some("positional"),
+            )
+        }
+        2 if !objects.is_empty() => {
+            let path = rng.pick(&objects).to_vec();
+            let members = node(example, &path).as_object().unwrap();
+            let (key, value) = members.iter().nth(rng.index(members.len())).unwrap();
+            let again = if rng.chance(0.5) {
+                value.clone()
+            } else {
+                rng.pick(&others).clone()
+            };
+            let mut object = serde_json::to_string(members).unwrap();
+            object.pop();
+            object.push_str(&format!(",{}:{again}}}", Value::String(key.clone())));
+            let placed = serde_json::to_string(&with_at(example, &path, json!(PLACE))).unwrap();
+            let quoted = serde_json::to_string(PLACE).unwrap();
+            (
+                placed.replacen(&quoted, &object, 1).into_bytes(),
+                true,
+                Some("repeated"),
+            )
+        }
+        3 if !bounds.is_empty() => {
+            let (path, keyword, bound, _) = rng.pick(bounds);
+            match probes(example, path, keyword, bound) {
+                Some((_, outside)) => (text(rng.pick(&outside)), false, Some("past a bound")),
+                None => (text(&Value::Null), false, None),
+            }
+        }
+        _ => {
+            let here = node(example, &path);
+            let choices: Vec<&Value> = others.iter().filter(|v| kind(v) != kind(here)).collect();
+            let other = (*rng.pick(&choices)).clone();
+            (
+                text(&with_at(example, &path, other)),
+                false,
+                Some("another type"),
+            )
+        }
+    }
+}
+
+/// Mutations of each example input and of the requests that hold every
+/// bounded argument, as text, so that a member can be named twice. What the
+/// reader accepts is valid against the published schema; a member named twice
+/// is refused; a refusal is the code `invalid_argument` (#1091). It holds no
+/// value of the input by its type: [`answer`] refuses with a `&'static str`.
+/// Each kind of mutation is made. The pass found #1080 (an array read as an object's members)
+/// and #1082 (a repeated member) when it ran before them.
+#[test]
+fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
+    let mut rng = fyrr_core::testgen::Rng::new(1091);
+    let mut found = Vec::new();
+    let mut kinds = std::collections::BTreeMap::<&str, u32>::new();
+    for name in [
+        "search",
+        "fetch",
+        "list_filters",
+        "aggregate",
+        "query",
+        "recall",
+    ] {
+        let schema = published(name);
+        let validator = jsonschema::validator_for(&schema).expect("the schema compiles");
+        let bounds = common::collect_constraints(&schema, &schema, &BOUND_KEYWORDS);
+        let mut examples: Vec<Value> = INPUT_EXAMPLES
+            .iter()
+            .filter(|(of, _)| *of == name)
+            .map(|(_, file)| common::read_json(&format!("fixtures/mcp/examples/{file}")))
+            .collect();
+        examples.extend(bound_examples(name));
+        let (mut served, mut refused) = (0, 0);
+        for example in &examples {
+            for case in 0..300 {
+                let (text, repeats, made) = mutated(&mut rng, example, &bounds);
+                if let Some(made) = made {
+                    *kinds.entry(made).or_default() += 1;
+                }
+                let shown: String = String::from_utf8_lossy(&text).chars().take(400).collect();
+                match answer(name, &text) {
+                    Err(code) => {
+                        assert_eq!(code, "invalid_argument", "{name} case {case}: {shown}");
+                        refused += 1;
+                    }
+                    Ok(()) => {
+                        served += 1;
+                        if repeats {
+                            found.push(format!("{name}: a repeated member is served: {shown}"));
+                            continue;
+                        }
+                        let value: Value =
+                            serde_json::from_slice(&text).expect("served text is JSON");
+                        let errors: Vec<String> = validator
+                            .iter_errors(&value)
+                            .map(|error| format!("{error} at {}", error.instance_path()))
+                            .collect();
+                        if !errors.is_empty() {
+                            found.push(format!(
+                                "{name}: served outside the schema ({errors:?}): {shown}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            served > 0 && refused > 0,
+            "{name}: {served} served, {refused} refused"
+        );
+    }
+    for made in [
+        "planted",
+        "positional",
+        "repeated",
+        "past a bound",
+        "another type",
+    ] {
+        assert!(kinds.get(made).is_some_and(|n| *n > 0), "{made}: {kinds:?}");
+    }
+    assert!(
+        found.is_empty(),
+        "{} found:\n{}",
+        found.len(),
+        found.join("\n")
+    );
 }
