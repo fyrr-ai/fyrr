@@ -272,13 +272,19 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
             assert_eq!(result["structuredContent"]["code"], "invalid_argument");
         }
     }
-    // A member of the JSON-RPC message itself named twice makes no request:
-    // the answer is the JSON-RPC error of an invalid request.
-    let envelope = r#"{"jsonrpc":"2.0","id":9,"id":10,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}}}"#;
-    let response = mcp(envelope.to_owned()).await;
-    assert_eq!(response.status(), 400);
-    let answer = response.json::<Value>().await.unwrap();
-    assert_eq!(answer["error"]["code"], -32600, "{answer}");
+    // A member of the JSON-RPC message itself named twice, known or not,
+    // makes no request: the answer is the JSON-RPC error of an invalid
+    // request. So is a message with a result, whatever its params repeat.
+    for envelope in [
+        r#"{"jsonrpc":"2.0","id":9,"id":10,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}},"x":1,"x":2}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","name":"fetch","arguments":{"query":"fixture query"}},"result":{}}"#,
+    ] {
+        let response = mcp(envelope.to_owned()).await;
+        assert_eq!(response.status(), 400, "{envelope}");
+        let answer = response.json::<Value>().await.unwrap();
+        assert_eq!(answer["error"]["code"], -32600, "{envelope}: {answer}");
+    }
     refusal(
         post(&reader, &tokens[1], &fetch, &json!({"cursor":"untrusted"})).await,
         409,

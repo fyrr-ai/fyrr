@@ -337,11 +337,47 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"_meta":{},"_meta":{}}}"#.to_owned(),
             REFUSED,
         ),
-        // A member of the JSON-RPC message itself named twice makes no call;
-        // rmcp answers it.
+        // A member of the JSON-RPC message itself named twice, known or not,
+        // makes no call; nor does a message with a result or an error, or an
+        // id that is no string or integer, whatever its params repeat.
         (
             "mcp",
             r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}},"x":1,"x":2}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","name":"fetch"},"result":{}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","name":"fetch"},"error":{"code":1,"message":"m"}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":{"$serde_json::private::RawValue":"7"},"method":"tools/call","params":{"name":"search","name":"fetch"}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":7.0,"method":"tools/call","params":{"name":"search","name":"fetch"}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"search","name":"fetch"}}"#.to_owned(),
+            "no call",
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":[7],"method":"tools/call","params":{"name":"search","name":"fetch"}}"#.to_owned(),
             "no call",
         ),
     ];
@@ -400,5 +436,28 @@ fn mcp_call_parses_a_tool_call_body_once() {
         assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
         assert!(message.is_some(), "{body}");
         assert_eq!(matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
+    }
+}
+
+/// A tool call refused for a member its params repeat is handed to rmcp
+/// under its own id, of the same type and value (#1082).
+#[test]
+fn a_refused_call_is_forwarded_under_its_id() {
+    for (id, want) in [
+        (r#""7""#, serde_json::json!("7")),
+        ("7", serde_json::json!(7)),
+        (
+            "-9007199254740993",
+            serde_json::json!(-9_007_199_254_740_993_i64),
+        ),
+        (r#""\u0037""#, serde_json::json!("7")),
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"search","name":"fetch"}}}}"#
+        );
+        let forwarded = mcp_call(body.as_bytes()).2.expect("the call is forwarded");
+        let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+        assert_eq!(forwarded["id"], want, "{body}");
+        assert_eq!(forwarded["method"], "tools/call", "{body}");
     }
 }
