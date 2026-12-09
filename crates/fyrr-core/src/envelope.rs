@@ -355,9 +355,11 @@ impl EmbeddingIdentity {
             .any(|role| {
                 role.prefix
                     .as_ref()
-                    .is_some_and(|prefix| prefix.len() > 4096)
+                    .is_some_and(|prefix| prefix.len() as u64 > PREFIX_MAX_BYTES)
                     || role.input_type.as_ref().is_some_and(|kind| {
-                        kind.is_empty() || kind.len() > 128 || kind.chars().any(char::is_control)
+                        kind.is_empty()
+                            || kind.len() as u64 > INPUT_TYPE_MAX_BYTES
+                            || kind.chars().any(char::is_control)
                     })
             })
         {
@@ -719,6 +721,47 @@ mod tests {
             "docs-content-0000000000000001-00000000-00000000000000000000000000000000",
         ] {
             assert_eq!(chain_position(id), None, "{id}");
+        }
+    }
+
+    /// A recorded role is held to the bounds the configuration states (#1088).
+    #[test]
+    fn a_profile_role_is_bounded_as_configured() {
+        let profile = |document: EmbeddingRole| {
+            let settings = EmbeddingSettings {
+                api_style: EmbeddingApiStyle::OpenaiCompatible,
+                roles: EmbeddingRoles {
+                    document,
+                    query: EmbeddingRole::default(),
+                },
+                send_dimensions: false,
+            };
+            EmbeddingIdentity {
+                model: "model".into(),
+                dimensions: 8,
+                fingerprint: settings.fingerprint("model", 8),
+                settings: Box::new(settings),
+            }
+            .validate_profile()
+        };
+        let prefix = |text| EmbeddingRole {
+            prefix: Some(text),
+            input_type: None,
+        };
+        let input_type = |text| EmbeddingRole {
+            prefix: None,
+            input_type: Some(text),
+        };
+        for (limit, role) in [
+            (
+                PREFIX_MAX_BYTES,
+                &prefix as &dyn Fn(String) -> EmbeddingRole,
+            ),
+            (INPUT_TYPE_MAX_BYTES, &input_type),
+        ] {
+            let text = |bytes: u64| "a".repeat(usize::try_from(bytes).unwrap());
+            assert_eq!(profile(role(text(limit))), Ok(()), "{limit}");
+            assert!(profile(role(text(limit + 1))).is_err(), "{limit}");
         }
     }
 }
