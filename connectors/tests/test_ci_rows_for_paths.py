@@ -58,6 +58,16 @@ loader.exec_module(rows)
         ),
         (["crates/fyrr/tests/dense_path/storage_budget.rs"], STORAGE_READER + WRITER),
         (["crates/fyrr-reader/src/mirror/range.rs"], READ + STORAGE_READER),
+        # A fetch and its cursor: the reader's `local storage` rows and the
+        # identity row, which fetch with a cursor across keys and roles.
+        (
+            ["crates/fyrr-reader/src/tools/fetch.rs"],
+            [*READ, "local: identity", *STORAGE_READER],
+        ),
+        (["crates/fyrr-reader/src/tools.rs"], [*READ, "local: identity", *STORAGE_READER]),
+        (["crates/fyrr-reader/src/tools/page.rs"], [*READ, "local: identity", *STORAGE_READER]),
+        # Other tools code: the reader's rows only.
+        (["crates/fyrr-reader/src/tools/aggregate.rs"], READ),
         (
             ["crates/fyrr-reader/src/serve/preparation.rs"],
             [*READ, "local: identity", *STORAGE_READER],
@@ -167,6 +177,10 @@ loader.exec_module(rows)
         "reader-serve",
         "storage-tests",
         "reader-mirror-module",
+        "reader-fetch",
+        "reader-fetch-types",
+        "reader-fetch-page",
+        "reader-tools-other",
         "reader-preparation",
         "reader-storage",
         "reader-storage-local",
