@@ -127,6 +127,16 @@ a connector section's `vector`).
 A reader keeps the vectors of recent queries, at most 16 MiB of them for each open
 namespace, within its memory budget.
 
+The writer checks `model` against the provider's model catalog
+(`GET embeddings/models`, then `GET models`; where neither exists, one probe
+embedding of a fixed text) when it starts and before its first document
+embedding. A reader does not: a query sends only its embedding request, and the
+reader refuses a response that names another model, holds another number of
+vectors or of dimensions, or holds a vector that is zero or not finite. A
+provider that embeds with another model of the same dimensions and names no
+model in its response, or names the configured one, is not caught by the
+reader.
+
 The writer declares its spend before every call and reserves
 `max_call_microusd` even for an ambiguous timeout. The model, dimensions, prefixes,
 roles and `send_dimensions` are recorded when the namespace is created and bind

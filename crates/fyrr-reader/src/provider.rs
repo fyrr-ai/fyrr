@@ -8,8 +8,8 @@ use std::sync::{
 /// The paid calls a reader process has reserved, whichever namespace makes them:
 /// the spend limits are per process. So are the HTTP clients that make them: the
 /// namespaces of a process share their connections to the embedding provider and
-/// one reranker (#922). Each namespace still checks the model and caches its
-/// queries itself.
+/// one reranker (#922). Each namespace caches its queries itself; no query
+/// checks the model (see `EmbeddingClient::embed`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Spent {
     pub(crate) embedding: Arc<AtomicU64>,

@@ -289,8 +289,28 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
     assert_eq!(body["input"], serde_json::json!(["Q: first", "Q: second"]));
     assert_eq!(body["input_type"], "query");
     assert_eq!(body["dimensions"], 512);
-    assert_eq!(stats.calls, 2);
+    // The first query of the client is one call: no model catalog, no probe.
+    assert_eq!(stats.calls, 1);
     assert_eq!(stats.embedding_calls, 1);
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
+    // The first query of another client is still refused for a model it does
+    // not name or for vectors of other dimensions.
+    for (case, error) in [
+        (7, EmbeddingError::EmbeddingModelMismatch),
+        (3, EmbeddingError::EmbeddingInvalid),
+    ] {
+        server.fake.case.store(case, Ordering::Relaxed);
+        assert_eq!(
+            EmbeddingClient::new(&config, None)
+                .unwrap()
+                .embed(&["first"], Role::Query, &mut ProviderStats::default())
+                .await
+                .unwrap_err(),
+            error,
+            "case {case}"
+        );
+    }
+    server.fake.case.store(0, Ordering::Relaxed);
     // A vector that is zero once rounded to 16 bits is the namespace's to refuse
     // (`validate`), not the client's.
     for case in [1, 2, 3, 4, 5, 7, 9, 11] {
@@ -315,7 +335,7 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
         EmbeddingError::EmbeddingSpendLimitRequired
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), before);
-    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 1);
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
     for (limit_microusd, max_call_microusd) in [(0, 1), (2, 0), (1, 2)] {
         let mut invalid = config.clone();
         invalid.spend = Some(SpendConfig {
@@ -332,6 +352,17 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
         EmbeddingClient::new(&config, None)
             .unwrap()
             .verify_model(&mut stats)
+            .await
+            .unwrap_err(),
+        EmbeddingError::EmbeddingModelMismatch
+    );
+    assert_eq!(server.fake.posts.lock().unwrap().len(), before);
+    // A document embedding checks the model first: the write API verifies
+    // nothing else before its first one.
+    assert_eq!(
+        EmbeddingClient::new(&config, None)
+            .unwrap()
+            .embed(&["document"], Role::Document, &mut stats)
             .await
             .unwrap_err(),
         EmbeddingError::EmbeddingModelMismatch
@@ -363,7 +394,7 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
 async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
     let server = server().await;
     let mut config = config(&server);
-    config.spend.as_mut().unwrap().limit_microusd = 5;
+    config.spend.as_mut().unwrap().limit_microusd = 4;
     let client = EmbeddingClient::new(&config, None).unwrap();
     server.fake.case.store(8, Ordering::Relaxed);
     let mut stats = ProviderStats::default();
@@ -374,9 +405,9 @@ async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
             .unwrap_err(),
         EmbeddingError::EmbeddingProviderUnavailable
     );
-    assert_eq!(stats.calls, 5);
+    assert_eq!(stats.calls, 4);
     assert_eq!(stats.embedding_calls, 4);
-    assert_eq!(stats.reserved_microusd, 5);
+    assert_eq!(stats.reserved_microusd, 4);
     let before = server.fake.posts.lock().unwrap().len();
     assert_eq!(
         client
@@ -634,12 +665,9 @@ async fn check_overlapping_refusal(status: u16, expected: crate::ReaderError) {
 }
 
 /// The namespaces of a process share one HTTP client to the provider, where each
-/// opened its own connections (#922, R4-07). Each still checks the model itself,
-/// as each did: a model the catalog drops while the process runs fails a
-/// namespace that has not checked it yet with main's error, and returns nothing
-/// main would not.
+/// opened its own connections (#922, R4-07). No query reads the model catalog.
 #[tokio::test]
-async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_model() {
+async fn the_namespaces_of_a_process_share_one_http_client() {
     use crate::embedding::QueryEmbeddings;
     let server = server().await;
     let config = config(&server);
@@ -662,7 +690,6 @@ async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_m
         answers.push(query(embeddings, &format!("query {n}")).await);
     }
     assert!(answers.iter().all(|answer| answer.is_ok()));
-    assert_eq!(server.fake.probes.swap(0, Ordering::Relaxed), 3);
     assert_eq!(connections(), 3);
     server.fake.peers.lock().unwrap().clear();
     let spent = crate::provider::Spent::default();
@@ -672,11 +699,6 @@ async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_m
     for (n, embeddings) in shared.iter().enumerate() {
         assert_eq!(query(embeddings, &format!("query {n}")).await, answers[n]);
     }
-    assert_eq!(
-        server.fake.probes.swap(0, Ordering::Relaxed),
-        3,
-        "a check each"
-    );
     assert_eq!(connections(), 1, "one connection");
     // Another timeout builds another HTTP client.
     let mut slower = config.clone();
@@ -684,18 +706,7 @@ async fn the_namespaces_of_a_process_share_one_http_client_and_each_checks_the_m
     let other = spent.query_embeddings(&slower, memory.clone()).unwrap();
     assert!(query(&other, "query 0").await.is_ok());
     assert_eq!(connections(), 2);
-    // The catalog drops the model; the provider still embeds with it.
-    server.fake.case.store(12, Ordering::Relaxed);
-    let main = QueryEmbeddings::charging(&config, memory.clone(), Arc::default()).unwrap();
-    let late = spent.query_embeddings(&config, memory.clone()).unwrap();
-    let refused = query(&main, "query 5").await;
-    assert!(refused.is_err());
-    assert_eq!(query(&late, "query 5").await, refused);
-    // A namespace that checked before keeps embedding, as main's does.
-    assert_eq!(
-        query(&separate[0], "query 6").await.is_ok(),
-        query(&shared[0], "query 6").await.is_ok()
-    );
+    assert_eq!(server.fake.probes.load(Ordering::Relaxed), 0);
 }
 
 /// A query cache is refused, with the reader's code, for a configuration no
@@ -764,7 +775,7 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         embedded(&keyed, 1 << 16, &["query"]).await,
         [Err(ReaderError::EmbeddingCredentialsUnavailable)]
     );
-    // Memory for the query's copies, but not for reading the model catalog.
+    // Memory for the query's copies, but not for its response.
     assert_eq!(
         embedded(&config, 16, &["query"]).await,
         [Err(ReaderError::EmbeddingMemoryBudgetExhausted)]
@@ -812,7 +823,7 @@ async fn a_refusal_of_the_provider_is_final_and_named() {
         (500, EmbeddingProviderUnavailable, 4),
         (503, EmbeddingProviderUnavailable, 4),
     ] {
-        // The model check passes; the embedding answers `status`.
+        // The embedding answers `status`.
         server.fake.status.store(status, Ordering::Relaxed);
         let client = EmbeddingClient::new(&config, None).unwrap();
         let before = posts();

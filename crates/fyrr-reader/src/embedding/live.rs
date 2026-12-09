@@ -277,38 +277,24 @@ impl EmbeddingClient {
         }
         Err(last)
     }
-    /// Verify at writer startup using the document role. Reader embedding calls
-    /// verify after authorization using their requested role.
+    /// Check the configured model against the provider's catalog, or with one
+    /// probe embedding where it has none. The writer does this at startup and
+    /// before its first document embedding; a query never does (see
+    /// [`Self::embed`]).
     pub async fn verify_model(&self, stats: &mut ProviderStats) -> Result<()> {
-        self.verify_model_for(
-            Role::Document,
-            stats,
-            Instant::now() + self.config.timeout.as_duration(),
-        )
-        .await
+        self.verify_model_until(stats, Instant::now() + self.config.timeout.as_duration())
+            .await
     }
-    async fn verify_model_for(
-        &self,
-        role: Role,
-        stats: &mut ProviderStats,
-        deadline: Instant,
-    ) -> Result<()> {
+    async fn verify_model_until(&self, stats: &mut ProviderStats, deadline: Instant) -> Result<()> {
         if self.config.spend.is_none() {
             return Err(EmbeddingSpendLimitRequired);
         }
-        match tokio::time::timeout_at(deadline, self.verify_model_inner(role, stats, deadline))
-            .await
-        {
+        match tokio::time::timeout_at(deadline, self.verify_model_inner(stats, deadline)).await {
             Ok(result) => result,
             Err(_) => Err(EmbeddingTimeout),
         }
     }
-    async fn verify_model_inner(
-        &self,
-        role: Role,
-        stats: &mut ProviderStats,
-        deadline: Instant,
-    ) -> Result<()> {
+    async fn verify_model_inner(&self, stats: &mut ProviderStats, deadline: Instant) -> Result<()> {
         let mut verified = self.verified.lock().await;
         if *verified {
             return Ok(());
@@ -328,8 +314,13 @@ impl EmbeddingClient {
             // embedding; the response's model, dimension and vector are checked.
             // The fixed input contains no document or query text.
             drop(_memory);
-            self.post_embeddings(&["fyrr model verification"], role, stats, deadline)
-                .await?;
+            self.post_embeddings(
+                &["fyrr model verification"],
+                Role::Document,
+                stats,
+                deadline,
+            )
+            .await?;
             *verified = true;
             return Ok(());
         }
@@ -351,6 +342,10 @@ impl EmbeddingClient {
     }
     /// Validate the complete response before returning any vector to a cache.
     /// One absolute timeout includes verification, retries and response decoding.
+    /// A document embedding first verifies the model. A query does not: it runs
+    /// on a reader request, under its deadline, and the checks of its response
+    /// (the model it names, the count, the dimensions and every vector) are
+    /// what it relies on.
     pub async fn embed(
         &self,
         texts: &[&str],
@@ -389,7 +384,9 @@ impl EmbeddingClient {
         if input_bytes > 64 * 1024 * 1024 {
             return Err(EmbeddingBatchInvalid);
         }
-        self.verify_model_for(role, stats, deadline).await?;
+        if role == Role::Document {
+            self.verify_model_until(stats, deadline).await?;
+        }
         self.post_embeddings(texts, role, stats, deadline).await
     }
     async fn post_embeddings(
