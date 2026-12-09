@@ -36,6 +36,7 @@
     },
     "cases": {
       "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_crash_boundaries_recover_verified_bytes": {"tier": "quick", "seconds": 1},
+      "full:fyrr-reader:lib:fyrr_reader/mirror::tests::a_rebuild_in_one_process_survives_a_sweep_in_another": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/mirror::tests::latency::prewarm_fills_files_within_the_concurrency_bound": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::cleanup_batch_prunes_after_it_lets_its_descriptors_go": {"tier": "quick", "seconds": 1},
       "full:fyrr-reader:lib:fyrr_reader/storage::local::tests::lance_commits_on_a_local_root_are_exclusive": {"tier": "quick", "seconds": 1},
@@ -81,6 +82,12 @@
         "tier": "quick",
         "parents": [
           "full:fyrr-reader:lib:fyrr_reader/mirror::tests::mirror_population_crash_boundaries_recover_verified_bytes"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/mirror::tests::rebuild_child_process": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr-reader:lib:fyrr_reader/mirror::tests::a_rebuild_in_one_process_survives_a_sweep_in_another"
         ]
       }
     }

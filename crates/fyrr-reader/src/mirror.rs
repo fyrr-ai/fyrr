@@ -90,6 +90,9 @@ struct Shared {
     /// Builds of nodes started, whether they hash or not, for tests.
     #[cfg(test)]
     builds: AtomicU64,
+    /// Fails the next read of a build of nodes as interrupted, for tests.
+    #[cfg(test)]
+    interrupt_rebuild: Arc<AtomicBool>,
     /// Holds the next build of nodes once its room is reserved, for tests.
     #[cfg(test)]
     rebuild_hold: crate::serve::TestGate,
@@ -663,6 +666,8 @@ impl MirrorStore {
                 rebuilds: Arc::default(),
                 #[cfg(test)]
                 builds: AtomicU64::default(),
+                #[cfg(test)]
+                interrupt_rebuild: Arc::default(),
                 #[cfg(test)]
                 rebuild_hold: crate::serve::TestGate::default(),
                 #[cfg(test)]
@@ -1296,7 +1301,10 @@ impl MirrorStore {
             .map_err(std::io::Error::other)?;
         let source = path.to_owned();
         #[cfg(test)]
-        let rebuilds = self.shared.rebuilds.clone();
+        let (rebuilds, interrupt) = (
+            self.shared.rebuilds.clone(),
+            self.shared.interrupt_rebuild.clone(),
+        );
         let root = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
             let _permit = permit;
             #[cfg(test)]
@@ -1305,7 +1313,14 @@ impl MirrorStore {
             let mut nodes = nodes::NodesWriter::new(output, size);
             let mut buffer = vec![0; 128 * 1024];
             while nodes.len() < size {
-                let read = file.read_at(&mut buffer, nodes.len())?;
+                let read = file.read_at(&mut buffer, nodes.len());
+                #[cfg(test)]
+                let read = if interrupt.swap(false, Ordering::SeqCst) {
+                    Err(std::io::ErrorKind::Interrupted.into())
+                } else {
+                    read
+                };
+                let read = read?;
                 if read == 0 {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
@@ -1390,14 +1405,26 @@ impl MirrorStore {
                 let file = opened.clone();
                 let read = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    nodes::read_verified(&file.blob, &file.nodes, size, &file.digest, start..stop)
+                    let mut cost = nodes::ReadCost::default();
+                    let read = nodes::read_verified(
+                        &file.blob,
+                        &file.nodes,
+                        size,
+                        &file.digest,
+                        start..stop,
+                        &mut cost,
+                    );
+                    (read, cost)
                 })
-                .await;
-                #[cfg(test)]
-                {
-                    let pages = stop.div_ceil(4096) - start / 4096;
-                    mirror.shared.pages_read.fetch_add(pages, Ordering::SeqCst);
-                }
+                .await
+                .map(|(read, _cost)| {
+                    #[cfg(test)]
+                    mirror
+                        .shared
+                        .pages_read
+                        .fetch_add(_cost.pages, Ordering::SeqCst);
+                    read
+                });
                 match read {
                     Ok(Ok(bytes)) => Some((Ok(bytes.into()), Some(stop))),
                     Ok(Err(nodes::Corrupt::Page)) => {

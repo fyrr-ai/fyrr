@@ -3758,11 +3758,12 @@ async fn nodes_removed_after_publication_do_not_block_the_read() {
 }
 
 /// A page of the copy that fails its entry in the middle of a range read
-/// through Lance's reader fails that body; the reader sends the request
-/// again, which, the copy being gone, takes the miss path: the bytes are
-/// right and come from one request.
+/// through Lance's reader fails that body and drops the copy. The reader
+/// sends the request again, which reads the file again whole and checks it
+/// against the digest, never in pages: of a tampered object nothing is
+/// served or kept, and of the right one the bytes come with a verified copy.
 #[tokio::test]
-async fn a_corrupt_local_run_mid_range_is_read_again_through_the_miss_path() {
+async fn a_corrupt_local_run_mid_range_is_read_again_whole_and_verified() {
     use lance_io::traits::Reader;
     let (directory, mirror, blob, bytes) = verifiable("corrupt-run").await;
     let mut corrupt = bytes.clone();
@@ -3772,10 +3773,12 @@ async fn a_corrupt_local_run_mid_range_is_read_again_through_the_miss_path() {
     let (handle, _lease) = pinned(&mirror, &files).await;
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("dataset.lance/data/f.lance");
-    source.put(&path, bytes.clone().into()).await.unwrap();
+    let mut tampered = bytes.clone();
+    tampered[100_000] ^= 1;
+    source.put(&path, tampered.into()).await.unwrap();
     let reader = lance_io::object_reader::CloudObjectReader::new(
-        handle.wrap("s3$bucket", source),
-        path,
+        handle.wrap("s3$bucket", source.clone()),
+        path.clone(),
         4096,
         None,
         3,
@@ -3783,11 +3786,184 @@ async fn a_corrupt_local_run_mid_range_is_read_again_through_the_miss_path() {
     .unwrap();
     // The first run is served from the copy; the second holds the bad page.
     let range = 10_000..140_000;
+    assert!(
+        within(reader.get_range(range.clone())).await.is_err(),
+        "nothing of a tampered object is served"
+    );
+    for extension in ["blob", "nodes", "sparse", "map", "partial", "npartial"] {
+        assert!(!blob.with_extension(extension).exists(), "{extension}");
+    }
+    source.put(&path, bytes.clone().into()).await.unwrap();
     assert_eq!(
         within(reader.get_range(range.clone())).await.unwrap(),
         bytes[range]
     );
-    assert!(!blob.exists() && !blob.with_extension("nodes").exists());
-    assert_eq!(handle.totals().requests, 1, "one request");
+    assert!(verified(&handle, &blob).await && !blob.with_extension("sparse").exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A copy dropped for a corrupt page, without room to be read again whole
+/// once another pinned file took its room, fails closed: no request, and
+/// no byte past the mirror.
+#[tokio::test]
+async fn a_corrupt_copy_without_room_to_be_read_again_whole_fails_closed() {
+    let (directory, _, blob, bytes) = verifiable("refetch-no-room").await;
+    let mut corrupt = bytes.clone();
+    corrupt[70_000] ^= 1;
+    std::fs::write(&blob, &corrupt).unwrap();
+    let mirror = bound_mirror(&directory, kept(bytes.len() as u64));
+    let other = vec![9_u8; bytes.len()];
+    let files = vec![
+        file_ref("data/f.lance", &bytes),
+        file_ref("data/g.lance", &other),
+    ];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    source
+        .put(&Path::from("dataset.lance/data/g.lance"), other.into())
+        .await
+        .unwrap();
+    let store = handle.wrap("s3$bucket", source.clone());
+    let read = || async { store.get(&path).await?.bytes().await };
+    assert!(read().await.is_err(), "the bad page fails the body");
+    assert!(!blob.exists());
+    handle.prewarm(source.clone(), &files[1..]).await.unwrap();
+    let before = handle.totals().requests;
+    assert!(read().await.is_err(), "fails closed");
+    assert_eq!(handle.totals().requests, before, "no request");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An immutable path the handle states no digest for is read past the
+/// mirror: a complete copy of it there is not served, and none is kept.
+#[tokio::test]
+async fn a_path_without_a_stated_digest_is_neither_served_from_nor_kept_in_the_mirror() {
+    let (directory, mirror, blob, bytes) = verifiable("unstated").await;
+    assert!(blob.exists());
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let other = Path::from("dataset.lance/data/g.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    source.put(&other, vec![9_u8; 5_000].into()).await.unwrap();
+    // This handle states nothing.
+    let store = mirror.wrap("s3$bucket", source);
+    for _ in 0..2 {
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            bytes
+        );
+        store.get(&other).await.unwrap().bytes().await.unwrap();
+    }
+    assert_eq!(mirror.totals().requests, 4, "every read past the mirror");
+    assert_eq!(mirror.totals().hits, 0);
+    let kept = directory.join(mirror.blob_name("s3$bucket", other.as_ref()).unwrap());
+    for extension in ["blob", "nodes", "partial", "npartial"] {
+        assert!(!kept.with_extension(extension).exists(), "{extension}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A prewarm that finds a complete copy checks it whole before it counts as
+/// warm: a damaged page under its original nodes is found, and the copy is
+/// downloaded again. A copy checked once in this process is not read again.
+#[tokio::test]
+async fn a_prewarm_hit_checks_the_copy_whole_before_it_counts_as_warm() {
+    let (directory, mirror, blob, bytes) = verifiable("prewarm-hit").await;
+    let mut corrupt = bytes.clone();
+    corrupt[70_000] ^= 1;
+    std::fs::write(&blob, &corrupt).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    handle.prewarm(source.clone(), &files).await.unwrap();
+    assert_eq!(handle.totals().requests, 1, "downloaded again");
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    let pages = handle.shared.pages_read.load(Ordering::SeqCst);
+    handle.prewarm(source, &files).await.unwrap();
+    assert_eq!(handle.shared.pages_read.load(Ordering::SeqCst), pages);
+    assert_eq!(handle.totals().requests, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Pages that hold all of a file but fall short of its complete copy with
+/// nodes are replaced by it in a mirror of exactly that budget: only the
+/// difference is asked for while they still count.
+#[tokio::test]
+async fn pages_short_of_the_complete_file_by_its_nodes_are_replaced_at_an_exact_budget() {
+    let size = 8_usize << 20;
+    let directory = temporary_directory("pages-exact");
+    let mirror = bound_mirror(&directory, kept(size as u64));
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let bytes: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let blob = directory.join(handle.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let store = handle.wrap("s3$bucket", source.clone());
+    store.get_range(&path, 0..100).await.unwrap();
+    let len = |extension| std::fs::metadata(blob.with_extension(extension)).unwrap().len();
+    let paged = len("sparse") + len("map");
+    assert!(paged < kept(size as u64), "{paged}");
+    handle.prewarm(source, &files).await.unwrap();
+    assert!(verified(&handle, &blob).await);
+    assert!(!blob.with_extension("sparse").exists() && !blob.with_extension("map").exists());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A complete copy of another length than the reader's publication states
+/// is stale: it is discarded, and a range of the file is read in pages, one
+/// page, as main reads it.
+#[tokio::test]
+async fn a_range_of_a_file_whose_copy_is_stale_reads_one_page() {
+    let budget = 16 << 20;
+    let f = PagedFixture::at("stale-range", budget, "_indices/u/aux.idx").await;
+    f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
+    assert!(f.exists("blob"));
+    let later = vec![3_u8; 3 << 20];
+    f.source.put(&f.path, later.clone().into()).await.unwrap();
+    let files = vec![file_ref(&f.files[0].path, &later)];
+    let reader = bound_mirror(&f.directory, budget).expecting(&files);
+    let store = reader.wrap("s3$bucket", f.source.clone());
+    assert_eq!(
+        store.get_range(&f.path, 0..10).await.unwrap().as_ref(),
+        &[3_u8; 10]
+    );
+    let totals = reader.totals();
+    assert_eq!(totals.requests, 1);
+    assert_eq!(totals.bytes, 4096, "one page, as main reads it");
+    assert!(!f.exists("blob") && !f.exists("nodes"));
+}
+
+/// A read of the copy interrupted while its nodes are built is tried again
+/// at the same offset: the build ends with valid nodes.
+#[tokio::test]
+async fn an_interrupted_read_does_not_stop_a_rebuild() {
+    let (directory, mirror, blob, bytes) = verifiable("interrupted-build").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    handle
+        .shared
+        .interrupt_rebuild
+        .store(true, Ordering::SeqCst);
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    let path = Path::from("dataset.lance/data/f.lance");
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes
+    );
+    assert!(!handle.shared.interrupt_rebuild.load(Ordering::SeqCst));
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.totals().requests, 0);
+    assert!(verified(&handle, &blob).await);
     std::fs::remove_dir_all(directory).unwrap();
 }

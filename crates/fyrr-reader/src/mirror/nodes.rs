@@ -138,6 +138,14 @@ impl From<std::io::Error> for Corrupt {
     }
 }
 
+/// What one verified read took: pages read from the blob, and the most bytes
+/// of pages and nodes it held at once.
+#[derive(Debug, Default)]
+pub(super) struct ReadCost {
+    pub(super) pages: u64,
+    pub(super) most_held: usize,
+}
+
 /// Bytes `range` of a blob of `size` bytes, every page they lie in checked
 /// against its entry in `nodes`, and every chunk of entries it takes checked
 /// up to `digest`.
@@ -147,6 +155,7 @@ pub(super) fn read_verified(
     size: u64,
     digest: &str,
     range: std::ops::Range<u64>,
+    cost: &mut ReadCost,
 ) -> Result<Vec<u8>, Corrupt> {
     if range.is_empty() {
         return Ok(Vec::new());
@@ -156,6 +165,7 @@ pub(super) fn read_verified(
     let start = first * page;
     let mut bytes = vec![0; usize::try_from(size.min(end * page) - start).map_err(io)?];
     blob.read_exact_at(&mut bytes, start)?;
+    cost.pages += end - first;
     let mut chunks = Chunks {
         nodes,
         size,
@@ -171,9 +181,12 @@ pub(super) fn read_verified(
     }
     let skip = usize::try_from(range.start - start).map_err(io)?;
     let length = usize::try_from(range.end - range.start).map_err(io)?;
+    let held = bytes.len() + chunks.checked.values().map(Vec::len).sum::<usize>();
     if skip == 0 && length == bytes.len() {
+        cost.most_held = cost.most_held.max(held);
         return Ok(bytes);
     }
+    cost.most_held = cost.most_held.max(held + length);
     Ok(bytes[skip..skip + length].to_vec())
 }
 
@@ -279,6 +292,29 @@ mod tests {
                 assert_eq!(nodes, expected, "{len} by {step}");
             }
         }
+    }
+
+    /// A run that starts past its first page yields its bytes out of the
+    /// pages it read, holding no more at once than the run takes from the
+    /// small pool.
+    #[test]
+    fn a_trimmed_run_holds_no_more_than_its_need() {
+        let bytes = sample(100_000);
+        let size = bytes.len() as u64;
+        let (root, nodes, _) = nodes_of(&bytes, bytes.len());
+        let path = std::env::temp_dir().join(format!("fyrr-trimmed-{}", std::process::id()));
+        std::fs::write(path.with_extension("blob"), &bytes).unwrap();
+        std::fs::write(path.with_extension("nodes"), &nodes).unwrap();
+        let blob = std::fs::File::open(path.with_extension("blob")).unwrap();
+        let nodes = std::fs::File::open(path.with_extension("nodes")).unwrap();
+        let mut cost = ReadCost::default();
+        let read = read_verified(&blob, &nodes, size, &root, 1..65_536, &mut cost).unwrap();
+        assert_eq!(read[..], bytes[1..65_536]);
+        assert_eq!(cost.pages, 16);
+        let need = u64::from(super::super::reserve::run_need(size)) * 1024;
+        assert!(cost.most_held as u64 <= need, "{} > {need}", cost.most_held);
+        std::fs::remove_file(path.with_extension("blob")).unwrap();
+        std::fs::remove_file(path.with_extension("nodes")).unwrap();
     }
 
     /// One body chunk of two write batches and three pages and a short page
