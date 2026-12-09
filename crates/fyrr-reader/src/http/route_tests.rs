@@ -321,7 +321,7 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             REFUSED,
         ),
         // rmcp reads a `tools/call` whose params name a member twice as a
-        // request of another method.
+        // request of another method, or as no message.
         (
             "mcp",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","name":"fetch","arguments":{"query":"a"}}}"#.to_owned(),
@@ -331,6 +331,18 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             "mcp",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"arguments":{"query":"b"}}}"#.to_owned(),
             REFUSED,
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"_meta":{},"_meta":{}}}"#.to_owned(),
+            REFUSED,
+        ),
+        // A member of the JSON-RPC message itself named twice makes no call;
+        // rmcp answers it.
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}}}"#.to_owned(),
+            "no call",
         ),
     ];
     let mut table = String::new();
@@ -358,10 +370,11 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
     assert!(wrong.is_empty(), "{table}{wrong:#?}");
 }
 
-/// `mcp_call` parses the bytes of a tool call once; only a body that repeats
-/// a member is parsed again, as rmcp parses it, to be answered (#1082). This
-/// counts the parses before authentication: after it, the boundary forwards
-/// the bytes and rmcp parses them once more.
+/// `mcp_call` parses the bytes of a tool call once (#1082). Only a body that
+/// tree refuses, for a repeated or reserved member or JSON it cannot read, is
+/// parsed again, to be answered. This counts the parses before
+/// authentication: after it, the boundary forwards the bytes and rmcp parses
+/// them once more.
 #[test]
 fn mcp_call_parses_a_tool_call_body_once() {
     let call = |arguments: &str| {
@@ -376,6 +389,11 @@ fn mcp_call_parses_a_tool_call_body_once() {
             true,
         ),
         (call(r#"{"query":"a","limit":1,"limit":2}"#), 2, false),
+        (
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"_meta":{},"_meta":{}}}"#.to_owned(),
+            2,
+            false,
+        ),
     ] {
         let before = PARSES.with(std::cell::Cell::get);
         let (message, parsed, _) = mcp_call(body.as_bytes());

@@ -256,6 +256,12 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
             ),
             true,
         ),
+        (
+            params(
+                r#"{"name":"search","arguments":{"query":"fixture query"},"_meta":{},"_meta":{}}"#,
+            ),
+            true,
+        ),
     ] {
         let response = mcp(message.clone()).await;
         assert_eq!(response.status(), 200, "{message}");
