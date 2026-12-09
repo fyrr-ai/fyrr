@@ -387,23 +387,16 @@ pub(super) fn recovery(to: &Config, held: Held<'_>) -> Result<Option<Recovery>> 
     if required.is_empty() && held.carried.is_empty() {
         return Ok(None);
     }
-    // The oldest read of what it carries, a read made again since in place of
-    // what it replaced, and of what an accepted gate kept, which its inputs
-    // hold with the dates of the reads that replaced some of it; with nothing
-    // carried, the source's own date.
-    let accepted = held
-        .identity
-        .recovery
-        .as_ref()
-        .filter(|recovery| recovery.accepted_at.is_some())
-        .map(|recovery| recovery.rights_as_of);
+    // The oldest read of what it carries and the date of the gate it copies:
+    // a read made again since replaces only what it read, and the rest the
+    // copy holds is as old as that gate's rights; with neither, the source's
+    // own date.
     let rights_as_of = held
         .carried
         .iter()
         .map(|input| input.read_at)
-        .chain(accepted)
+        .chain(held.identity.recovery.as_ref().map(|r| r.rights_as_of))
         .min()
-        .or(gate.map(|gate| gate.rights_as_of))
         .unwrap_or(held.updated_at);
     Ok(Some(Recovery {
         rights_as_of,
@@ -524,9 +517,9 @@ mod tests {
         }
     }
 
-    /// A copy of a closed copy dates its rights by the oldest read it
-    /// carries: a read made again since replaces the oldest, and with it its
-    /// date.
+    /// A copy of a copy dates its rights by the oldest read it carries and
+    /// the date of the gate it copies: a read made again since does not make
+    /// what it did not read any newer.
     #[test]
     fn a_copy_of_a_copy_dates_its_rights_by_what_it_carries() {
         let at = |seconds| Utc.timestamp_opt(seconds, 0).unwrap();
@@ -556,7 +549,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(gate.rights_as_of, at(2_000));
+        assert_eq!(gate.rights_as_of, at(1_000));
         assert!(gate.required.contains("other:members"), "{gate:?}");
 
         // With nothing carried, the gate it copies keeps its date.

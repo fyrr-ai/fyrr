@@ -35,9 +35,12 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
                 crate::directory::publish_read(config, &empty, &lease, None, None).await?;
                 current = identity(config, &lease.head().await?).await?;
             }
-            // Only a SCIM change stores its state with the directory: a pulled
-            // one never holds any, whatever provider it names.
+            // Only a SCIM change names SCIM and stores its state with the
+            // directory: a pulled one never holds any, whatever it names.
             Some(input) => {
+                if input.id != "scim" {
+                    return Err(WriterError::RecoveryNotPending);
+                }
                 let copied_at = current
                     .closed()
                     .ok_or(WriterError::RecoveryNotPending)?

@@ -1490,6 +1490,138 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Confirming the SCIM directory clears only `directory` (#312): a source
+/// whose reads have not followed the copy keeps the gate closed, `writer
+/// status` still names its reads, and a key scoped to it reads nothing of it
+/// until they do.
+#[tokio::test]
+#[ignore = "real HTTP executable and local storage; scripts/ci"]
+async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_storage() {
+    use super::api_key::{Key, key_http};
+    use super::http_reader::Reader;
+    use super::scim::{OP_TOKEN, SCIM_TOKEN};
+    let (config, root) = setup_sized(Backend::Local, 8);
+    let alice = Key::new(
+        "rc-alice-m1x",
+        "FYRR_TEST_CONFIRM_ALICE",
+        45,
+        "usr:usr:alice",
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[sources]]\nid='usr'\ntype='incremental-test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}\
+             \n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\n\
+             verified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\n\
+             sync_interval='5m'\n[writer.serve.admin]\nlisten='{}'\n\
+             operator_token={{env='OP_TOKEN'}}\n",
+            root.join("input.json").display(),
+            alice.table(),
+            free_address(),
+        ),
+    )
+    .unwrap();
+    let succeeds = |config: &Path, args: &[&str]| -> Value {
+        let output = super::hosts::worker_command(config)
+            .args(args)
+            .env(alice.variable, &alice.secret)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+        serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<Value>()
+            .last()
+            .unwrap()
+            .unwrap()
+    };
+    incremental_source::input(
+        &root,
+        json!({"epoch":1,
+            "content":[[incremental_source::doc("a","r1","fixture document 0")]],
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]}]]}),
+    );
+    succeeds(&config, &["writer", "namespace", "create"]);
+    succeeds(
+        &config,
+        &[
+            "writer",
+            "sync",
+            "usr",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+        ],
+    );
+    succeeds(&config, &["writer", "commit"]);
+    let to = elsewhere(&config, "confirmed-pending", None);
+    let done = succeeds(
+        &config,
+        &[
+            "writer",
+            "namespace",
+            "copy",
+            "--to-config",
+            to.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        done["recovery"]["required"],
+        json!(["directory", "usr:permissions", "usr:reconcile"]),
+        "{done}"
+    );
+    succeeds(&to, &["writer", "keys"]);
+    let reads = async || {
+        let mut reader = Reader::start_appended(&to, &root, key_http).await;
+        let fetched = fetched_by(&reader, &alice, "usr", "a").await;
+        reader.stop().await;
+        fetched
+    };
+
+    let confirmed = succeeds(&to, &CONFIRM);
+    assert_eq!(confirmed["recovering"], true, "{confirmed}");
+    assert_eq!(served(&to).0["recovering"], true);
+    let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
+    assert_eq!(gate["cleared"], json!(["directory"]), "{gate}");
+    assert_eq!(
+        gate["pending"],
+        json!([{"entry":"usr:permissions","reason":"awaiting_read"},
+            {"entry":"usr:reconcile","reason":"awaiting_read"}]),
+        "{gate}"
+    );
+    assert_eq!(reads().await, 0);
+
+    // Once the source has read both, the gate opens and the key reads it.
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]}]],
+            "listing":[{"last":true,"complete":true,"roots":["a"]}]}),
+    );
+    succeeds(
+        &to,
+        &[
+            "writer",
+            "sync",
+            "usr",
+            "--kind",
+            "permissions",
+            "--kind",
+            "reconcile",
+        ],
+    );
+    succeeds(&to, &["writer", "commit"]);
+    assert_eq!(served(&to).0.get("recovering"), None);
+    assert_eq!(reads().await, 1);
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A copy whose directory is SCIM (#312, design r2 §G4): the copy starts from
 /// an empty directory, so the SCIM API lists no user of the backup, and no SCIM
 /// change clears the gate's `directory` entry, since none tells that the
@@ -1624,7 +1756,8 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
 
     // A directory pulled from a file made before the copy, under another
     // provider, keeps the entry pending; confirming it as SCIM is refused,
-    // and no user of that file is a principal.
+    // and no user of that file is a principal: whether the file names SCIM
+    // or the provider it was pulled under.
     let loaded = fyrr_core::config::load(&stale).unwrap();
     let gone = super::directory::user(&loaded.config, "gone@example.test");
     let mut file = super::directory::snapshot(&loaded.config, "scim");
@@ -1633,7 +1766,6 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
     file.users.push(gone.clone());
     let pulling = stale.with_file_name("scim-stale-pull.toml");
     let snapshot_file = stale.with_file_name("scim-stale-directory.json");
-    std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
     std::fs::write(
         &pulling,
         std::fs::read_to_string(&stale).unwrap().replace_exactly(
@@ -1646,26 +1778,32 @@ async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on
         ),
     )
     .unwrap();
-    succeeds(&pulling, &["writer", "sync", "--directory"]);
-    assert!(
-        served(&stale).1["inputs"]
+    for provider in ["scim", "snapshot"] {
+        file.provider = provider.to_owned();
+        std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
+        succeeds(&pulling, &["writer", "sync", "--directory"]);
+        let identity = served(&stale).1;
+        let pulled = identity["inputs"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|input| input["kind"] == "directory")
-    );
-    assert_eq!(served(&stale).0["recovering"], true);
-    refused(&writer(&stale, &CONFIRM), "recovery_not_pending");
-    let (head, identity) = served(&stale);
-    assert_eq!(head["recovering"], true, "{head}");
-    assert!(
-        identity["principals"]
-            .as_array()
+            .find(|input| input["kind"] == "directory")
             .unwrap()
-            .iter()
-            .all(|principal| principal["key"] != gone.key.as_str()),
-        "{identity}"
-    );
+            .clone();
+        assert_eq!(pulled["id"], provider, "{identity}");
+        assert_eq!(served(&stale).0["recovering"], true);
+        refused(&writer(&stale, &CONFIRM), "recovery_not_pending");
+        let (head, identity) = served(&stale);
+        assert_eq!(head["recovering"], true, "{head}");
+        assert!(
+            identity["principals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|principal| principal["key"] != gone.key.as_str()),
+            "{identity}"
+        );
+    }
     for path in [&to, &empty, &stale] {
         std::fs::remove_dir_all(storage_of(path)).unwrap();
     }
