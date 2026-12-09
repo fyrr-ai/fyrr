@@ -137,8 +137,9 @@ pulls publish no directory snapshot.
   deadline: once sent, it is awaited. When it fails, the stored head says
   whether the change was published, and the change is answered by that
   outcome. A change whose publication can no longer be told answers
-  `500`: it may be published, so check the resource before repeating
-  the change.
+  `500` and logs `writer_service event=scim_failed status=500
+  code=outcome_unknown`: it may be published, so check the resource before
+  repeating the change.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
   `fyrr writer sync --directory` publishes the file at once. A pull publishes
