@@ -726,14 +726,19 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
 }
 
 /// `writer status` of `config` run as a worker, which discovers the
-/// providers: the recovery gate it reports, or null when there is none.
-fn recovery(config: &Path) -> Value {
+/// providers.
+fn status(config: &Path) -> Value {
     let output = super::hosts::worker_command(config)
         .args(["writer", "status"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", report(&output));
-    serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"].clone()
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The recovery gate `writer status` reports, or null when there is none.
+fn recovery(config: &Path) -> Value {
+    status(config)["recovery"].clone()
 }
 
 /// The objects a copy carried, as its identity names them.
@@ -1213,6 +1218,230 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
     std::fs::remove_dir_all(storage_of(&forced)).unwrap();
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The roots of `incremental` that the stdio subject of `config` finds.
+fn found(config: &Path) -> BTreeSet<String> {
+    let search = success(
+        config,
+        &["reader", "search", "fixture query", "--limit", "20"],
+    );
+    search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["source_id"] == "incremental")
+        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The recovery #312 asks for, end to end. A namespace whose permissions and
+/// members are synchronized holds a document `a` its staff group reads and a
+/// record `b` only its secret group reads; alice is in staff, bob in both. A
+/// destination without an encryption key is refused before anything is
+/// written. The backup is a copy; one that stopped before its head is no
+/// namespace, and the command run again completes it. Then the original
+/// storage is gone, upstream bob leaves the secret group, and the backup is
+/// copied into storage of its own, behind the same gate. Until its reads
+/// follow it, alice, whom its configuration names, reads neither, and bob,
+/// whom only the carried members knew, is no subject of it. Once they have,
+/// each reads by search and by fetch what the current authority grants, not
+/// what the backup held: bob no longer reads `b`, and `writer status` has no
+/// `recovery` key. The copy's writer then builds the next identity generation
+/// from its own reads, and a grant made upstream after the recovery reaches
+/// alice.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_local_storage() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    // Members by email: alice is the stdio subject of the fixture, bob that
+    // of a second configuration of the same storage.
+    let members = |secret: &[&str]| {
+        json!([{"users":[
+                {"id":"alice","email":"fixture@example.test","email_verification":"verified_corporate","active":true},
+                {"id":"bob","email":"bob@example.test","email_verification":"verified_corporate","active":true}],
+            "groups":[{"id":"staff","members":["usr:alice","usr:bob"]},{"id":"secret","members":secret}]}])
+    };
+    let permissions = json!([[{"id":"a","revision":"p1","readers":["grp:staff"]},
+        {"id":"b","revision":"p1","readers":["grp:secret"]}]]);
+    incremental_source::input(
+        &root,
+        json!({"epoch":1,
+            "content":[[incremental_source::doc("a","r1","fixture document 0"),
+                incremental_source::doc("b","r1","fixture document 1")]],
+            "permissions":permissions,
+            "members":members(&["usr:bob"])}),
+    );
+    super::hosts::worker_sync(
+        &worker,
+        &[
+            "incremental",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    success(&commit, &["writer", "commit"]);
+    let bob_of = |config: &Path| {
+        let bob = config.with_file_name(format!(
+            "{}-bob.toml",
+            config.file_stem().unwrap().to_str().unwrap()
+        ));
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            "stdio_user = \"fixture@example.test\"",
+            "stdio_user = \"bob@example.test\"",
+            1,
+        );
+        std::fs::write(&bob, text).unwrap();
+        bob
+    };
+    // What alice and bob fetch of `a` and `b`.
+    let reads = |alice: &Path, bob: &Path| {
+        let count = |config: &Path, root_id: &str| {
+            fetch(config, "incremental", root_id)
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        [
+            [count(alice, "a"), count(alice, "b")],
+            [count(bob, "a"), count(bob, "b")],
+        ]
+    };
+    assert_eq!(reads(&commit, &bob_of(&commit)), [[1, 0], [1, 1]]);
+
+    // A destination without the key that seals the carried snapshots.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let unkeyed = elsewhere(&commit, "unkeyed", None);
+    let source = text.find("\n[[sources]]\nid='incremental'").unwrap();
+    std::fs::write(
+        &unkeyed,
+        text[..source]
+            .replace_exactly(
+                &storage_of(&commit).display().to_string(),
+                &storage_of(&unkeyed).display().to_string(),
+                1,
+            )
+            .replace_exactly(
+                "encryption_key = { env = \"FYRR_TEST_ENCRYPTION_KEY\" }\n",
+                "",
+                1,
+            ),
+    )
+    .unwrap();
+    refused(&copy(&commit, &unkeyed), "encryption_key_missing");
+    assert!(!storage_of(&unkeyed).exists());
+
+    // The gate a copy requires and carries.
+    let gated = |done: &Value| {
+        assert_eq!(
+            done["recovery"]["carried"], 1,
+            "the members snapshot: {done}"
+        );
+        let required = done["recovery"]["required"].as_array().unwrap();
+        for entry in [
+            "incremental:members",
+            "incremental:permissions",
+            "incremental:reconcile",
+        ] {
+            assert!(required.contains(&json!(entry)), "{done}");
+        }
+    };
+    // The backup. A copy that stopped before its head is no namespace: no
+    // reader opens it. Run again, the command completes it.
+    let backup = elsewhere(&commit, "backup", None);
+    copied(&commit, &backup);
+    std::fs::remove_file(storage_of(&backup).join("namespaces/dense-fixture/head.json")).unwrap();
+    for args in [
+        &["reader", "check"][..],
+        &["reader", "search", "fixture query"],
+    ] {
+        refused(&run(&backup, args), "storage_unavailable");
+    }
+    let backed_up = copied(&commit, &backup);
+    gated(&backed_up);
+
+    // The original storage is gone; upstream, bob leaves the secret group
+    // after the backup.
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":permissions,
+            "listing":[{"last":true,"complete":true,"roots":["a","b"]}],
+            "members":members(&[])}),
+    );
+    // The recovery: a copy of the backup, which was itself behind a gate,
+    // into storage of its own. It keeps the backup's `rights_as_of`.
+    let to = elsewhere(&backup, "recovered", None);
+    let done = copied(&backup, &to);
+    gated(&done);
+    assert_eq!(
+        done["recovery"]["rights_as_of"], backed_up["recovery"]["rights_as_of"],
+        "{done}"
+    );
+    let to_bob = bob_of(&to);
+    success(&to, &["writer", "commit"]);
+    assert_eq!(served(&to).0["recovering"], true);
+    // Closed: alice, whom the copy's configuration names, reads neither, and
+    // bob, a subject only the carried members knew, is no subject of it.
+    assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
+    assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
+    refused(
+        &run(&to_bob, &["reader", "search", "fixture query"]),
+        "authorization_unavailable",
+    );
+
+    // The reads follow the copy, from the copy's own configuration.
+    super::hosts::worker_sync(
+        &to,
+        &[
+            "incremental",
+            "--kind",
+            "permissions",
+            "--kind",
+            "reconcile",
+            "--kind",
+            "members",
+        ],
+    );
+    success(&to, &["writer", "commit"]);
+    let (head, identity) = served(&to);
+    assert_eq!(head.get("recovering"), None, "{head}");
+    assert_eq!(identity.get("recovery"), None, "{identity}");
+    // An open gate is no key of `writer status`, not a null one.
+    let open = status(&to);
+    assert_eq!(open.get("recovery"), None, "{open}");
+    // The current authority: bob reads `a`, which staff still grants, and no
+    // longer `b`, by fetch or by search.
+    assert_eq!(reads(&to, &to_bob), [[1, 0], [1, 0]]);
+    assert_eq!(found(&to), BTreeSet::from(["a".to_owned()]));
+    assert_eq!(found(&to_bob), BTreeSet::from(["a".to_owned()]));
+    success(&to, &["reader", "check"]);
+
+    // The copy's writer builds the next identity generation from its own
+    // reads: a grant made upstream since reaches alice.
+    let generation = identity["generation"].as_u64().unwrap();
+    incremental_source::input(&root, json!({"epoch":3, "members":members(&["usr:alice"])}));
+    super::hosts::worker_sync(&to, &["incremental", "--kind", "members"]);
+    success(&to, &["writer", "commit"]);
+    let (_, next) = served(&to);
+    assert!(next["generation"].as_u64().unwrap() > generation, "{next}");
+    assert!(!next["inputs"].as_array().unwrap().is_empty(), "{next}");
+    assert_eq!(next.get("recovery"), None, "{next}");
+    assert_eq!(reads(&to, &to_bob), [[1, 1], [1, 0]]);
+    assert_eq!(found(&to), BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&backup)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
