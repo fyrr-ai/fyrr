@@ -674,6 +674,8 @@ fn replaced(example: &Value, path: &[common::Step], value: Value) -> Option<Valu
 
 /// The value at a bound of `example` at `path`, and the values one past it:
 /// the next integer and the next float. `None` when the example cannot hold it.
+/// Text is ASCII, one byte per character; only the probe past `x-maxUtf8Bytes`
+/// holds a two-byte character.
 fn probes(
     example: &Value,
     path: &[common::Step],
@@ -730,7 +732,10 @@ fn probes(
 /// Every bound that `tools/list` and the reader's JSON request bodies publish
 /// is the bound the check enforces: some request at the bound passes, and the
 /// same request one past it fails (#1081). The bounds come from the generated
-/// schemas, so a bound added to an argument is probed without a change here.
+/// schemas, so a bound added to an argument is probed, or reported as
+/// unreached until an example in `bound_examples` holds it. Lengths are probed
+/// in ASCII only: a `maxLength` the schema counts in characters and the check
+/// in bytes passes here.
 #[test]
 fn every_published_bound_is_enforced() {
     const KEYWORDS: [&str; 7] = [
