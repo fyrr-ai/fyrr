@@ -16,7 +16,8 @@ use std::sync::Arc;
 /// gate opens when nothing else is pending. A directory that received no
 /// change since the copy holds no user: an empty one is published first.
 /// Refused unless the directory is SCIM, the gate waits for it, and the
-/// directory the identity holds is one SCIM wrote since the copy.
+/// directory the identity holds is one SCIM wrote since the copy, or the empty
+/// one a run of this command published before it stopped.
 pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Value> {
     if config.identity.directory.provider != DirectoryProvider::Scim {
         return Err(WriterError::RecoveryNotPending);
@@ -35,19 +36,26 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
                 crate::directory::publish_read(config, &empty, &lease, None, None).await?;
                 current = identity(config, &lease.head().await?).await?;
             }
-            // Only a SCIM change names SCIM and stores its state with the
-            // directory: a pulled one never holds any, whatever it names.
+            // A SCIM change names SCIM and stores its state with the
+            // directory, which a pulled one never holds, whatever it names.
+            // An empty one is what this command publishes when no change came,
+            // so a run stopped before it cleared the entry finishes here: an
+            // empty directory grants nothing.
             Some(input) => {
-                if input.id != "scim" {
-                    return Err(WriterError::RecoveryNotPending);
-                }
                 let copied_at = current
                     .closed()
                     .ok_or(WriterError::RecoveryNotPending)?
                     .copied_at;
                 let stored = crate::directory_pull::stored(config, &current).await?;
-                if input.read_at <= copied_at
-                    || stored.is_none_or(|snapshot| snapshot.state.is_none())
+                let written = |snapshot: &fyrr_core::directory::DirectorySnapshot| {
+                    snapshot.state.is_some()
+                        || (snapshot.users.is_empty()
+                            && snapshot.groups.is_empty()
+                            && snapshot.links.is_empty())
+                };
+                if input.id != "scim"
+                    || input.read_at <= copied_at
+                    || !stored.as_ref().is_some_and(written)
                 {
                     return Err(WriterError::RecoveryNotPending);
                 }

@@ -1493,7 +1493,9 @@ async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_loca
 /// Confirming the SCIM directory clears only `directory` (#312): a source
 /// whose reads have not followed the copy keeps the gate closed, `writer
 /// status` still names its reads, and a key scoped to it reads nothing of it
-/// until they do.
+/// until they do. The identity holds what a confirm that stopped after its
+/// first write leaves, an empty directory naming SCIM published since the
+/// copy: confirming again finishes it.
 #[tokio::test]
 #[ignore = "real HTTP executable and local storage; scripts/ci"]
 async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_storage() {
@@ -1507,16 +1509,14 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
         45,
         "usr:usr:alice",
     );
+    let scim = "\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={env='SCIM_TOKEN'}\nsync_interval='5m'\n";
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
         format!(
             "{text}\n[[sources]]\nid='usr'\ntype='incremental-test'\npermissions='sync'\n\
-             [sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}\
-             \n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\n\
-             verified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\n\
-             sync_interval='5m'\n[writer.serve.admin]\nlisten='{}'\n\
-             operator_token={{env='OP_TOKEN'}}\n",
+             [sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}{scim}\
+             [writer.serve.admin]\nlisten='{}'\noperator_token={{env='OP_TOKEN'}}\n",
             root.join("input.json").display(),
             alice.table(),
             free_address(),
@@ -1581,6 +1581,31 @@ async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_stora
         reader.stop().await;
         fetched
     };
+
+    // A confirm stopped after its first write: an empty directory naming
+    // SCIM, published since the copy, and `directory` still pending.
+    let loaded = fyrr_core::config::load(&to).unwrap();
+    let mut file = super::directory::snapshot(&loaded.config, "scim");
+    file.hashing = super::directory::artifact(&to).await.1.hashing;
+    file.built_at = fyrr_core::clock::now() - chrono::TimeDelta::hours(1);
+    let snapshot_file = to.with_file_name("confirmed-pending-directory.json");
+    std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
+    let pulling = to.with_file_name("confirmed-pending-pull.toml");
+    std::fs::write(
+        &pulling,
+        std::fs::read_to_string(&to).unwrap().replace_exactly(
+            scim,
+            &format!(
+                "\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
+                snapshot_file.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    succeeds(&pulling, &["writer", "sync", "--directory"]);
+    let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
+    assert_eq!(gate["cleared"], json!([]), "{gate}");
 
     let confirmed = succeeds(&to, &CONFIRM);
     assert_eq!(confirmed["recovering"], true, "{confirmed}");
