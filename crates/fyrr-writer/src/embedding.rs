@@ -549,6 +549,7 @@ impl LocalCache {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     pub(super) fn pause(stage: &str) {
         if std::env::var("FYRR_TEST_VECTOR_STAGE").as_deref() == Ok(stage) {
@@ -792,6 +793,87 @@ mod tests {
         first.release();
         assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
         assert!(other.exists(), "the second request listed the cache again");
+    }
+
+    /// A provider that answers each embedding call after `delay`, with the
+    /// number at the end of each text as its vector's values, and counts the
+    /// calls that wait at once.
+    async fn slow_provider(delay: std::time::Duration) -> (String, Arc<[AtomicUsize; 2]>) {
+        use axum::routing::{get, post};
+        let counts: Arc<[AtomicUsize; 2]> = Arc::default();
+        let state = counts.clone();
+        let app = axum::Router::new()
+            .route(
+                "/embeddings/models",
+                get(|| async { axum::Json(serde_json::json!({"data": [{"id": "test/embed"}]})) }),
+            )
+            .route(
+                "/embeddings",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let state = state.clone();
+                    async move {
+                        let now = state[0].fetch_add(1, Ordering::SeqCst) + 1;
+                        state[1].fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        state[0].fetch_sub(1, Ordering::SeqCst);
+                        let data = body["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                            .map(|(index, text)| {
+                                let n: f32 = text
+                                    .as_str()
+                                    .unwrap()
+                                    .rsplit(' ')
+                                    .next()
+                                    .unwrap()
+                                    .parse()
+                                    .unwrap();
+                                serde_json::json!({"index": index, "embedding": vec![n + 1.0; 512]})
+                            })
+                            .collect::<Vec<_>>();
+                        axum::Json(serde_json::json!({"model": "test/embed", "data": data}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (endpoint, counts)
+    }
+
+    /// The batches of a text's chunks are embedded `BATCHES_AT_ONCE` at a time,
+    /// and their vectors come back in the order of the texts; each call
+    /// reserves as before. 1,280 texts in batches of 32 against a provider that
+    /// answers after 50 ms.
+    #[tokio::test]
+    async fn text_batches_are_embedded_four_at_a_time_in_their_order() {
+        let scratch = Scratch::new();
+        let (endpoint, counts) = slow_provider(std::time::Duration::from_millis(50)).await;
+        let config = scratch_config(
+            &scratch,
+            &format!(
+                "endpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\nbatch_size=32\n\
+                 spend={{limit_microusd=1000,max_call_microusd=1}}"
+            ),
+        );
+        let mut embedding = WriterEmbedding::open(&config, "source").await.unwrap();
+        let texts: Vec<String> = (0..1280).map(|n| format!("chunk {n}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        let vectors = embedding.embed(&texts).await.unwrap();
+        let elapsed = started.elapsed();
+        for (n, vector) in vectors.iter().enumerate() {
+            assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
+        }
+        assert_eq!(counts[1].load(Ordering::SeqCst), 4, "calls at once");
+        let stats = &embedding.stats;
+        assert_eq!(
+            (stats.calls, stats.embedding_calls, stats.reserved_microusd),
+            (41, 40, 41),
+            "{elapsed:?}"
+        );
     }
 
     fn scratch_config(scratch: &Scratch, embedding: &str) -> Config {
