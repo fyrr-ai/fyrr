@@ -18,16 +18,16 @@ The artifacts are synthetic, in the writer's pretty-printed contract form:
 
 10,000 users make 6.4 MiB; 100,000 make 66 MiB.
 
-Stages at 100,000 users, fastest of 7, two runs. #1159 is in, so `validate` uses hash sets:
+Stages at 100,000 users, fastest of 7, two runs of one build. #1159 is in, so `validate` uses hash sets:
 
 | stage | ms |
 |---|---|
-| sha256 of the bytes | 30–41 |
-| UTF-8 check of the bytes | 3.3–3.7 |
-| first read (the members, for the version and `CHECK_DOCUMENT`) | 62–78 |
-| typed read | 80–98 |
-| `validate` | 26–35 |
-| index (`IndexedIdentity`) | 29–38 |
+| sha256 of the bytes | 32–37 |
+| UTF-8 check of the bytes | 3.5–3.9 |
+| first read (the members, for the version and `CHECK_DOCUMENT`, from the bytes) | 68 |
+| typed read (from the text the UTF-8 check returned, as `parse_contract` reads it) | 73–74 |
+| `validate` | 27 |
+| index (`IndexedIdentity`) | 32 |
 
 Each stage's time includes dropping what it built, so the stages add up to more than the parse, which drops its reads once.
 
@@ -35,10 +35,10 @@ Each stage's time includes dropping what it built, so the stages add up to more 
 
 | users | first read, then the typed read | one read (#1083) | one read after a UTF-8 check |
 |---|---|---|---|
-| 10,000 | 21.7, 21.8 ms | 10.2–11.9 ms | 9.3, 9.8 ms |
-| 100,000 | 187, 222 ms | 115–128 ms | 112, 116 ms |
+| 10,000 | 21.7, 21.8 ms | 10.2–11.9 ms | 9.3–11.8 ms |
+| 100,000 | 187, 222 ms | 115–128 ms | 112–119 ms |
 
-The UTF-8 check (3.3–3.7 ms at 100,000 users) is within the spread between runs.
+The UTF-8 check (3.3–3.9 ms at 100,000 users) is within the spread between runs.
 
 Before #1159, `validate` took 189–205 ms at 100,000 users, about half of the parse. That number comes from an earlier harness built at `opt-level = 3`.
 
@@ -46,13 +46,19 @@ Not measured here: the GET of the artifact. An identity of 66 MiB is also larger
 
 ## Requests and settings
 
-The `search` arguments are measured as the MCP tool reads them: bytes to a JSON value, the value to `SearchInput`, then `validate`. The HTTP query route is being rewritten in #1082 and is not measured.
+The `search` arguments are measured as the MCP tool reads them:
 
-| case | bytes | to JSON value | to input | validate |
+1. bytes to a JSON value;
+2. the value to the request: `mcp::decode::<SearchInput>` and `QueryRequest::from`, each run on its own copy of the value, made before the clock starts;
+3. `validate`.
+
+The filter-heavy request holds every filter list at its bound (`limits::mcp`) and no query vectors. The HTTP query route reads its body with `decode_bytes` (#1082) and is not measured. Fastest of 101 or 10,001 runs, two runs:
+
+| case | bytes | to JSON value | to the request | validate |
 |---|---|---|---|---|
 | typical | 168 | under 1 µs | under 1 µs | under 1 µs |
-| every list at its bound | 641,082 | 181–227 µs | 82–101 µs | about 1 µs |
+| filter-heavy | 641,082 | 201–221 µs | 112–122 µs | under 1 µs |
 
 `with_settings` of the policy fixture takes 0.2–0.3 µs.
 
-None of these reaches 10 % of a request, so nothing changes for them.
+These are absolute times; no end-to-end request is measured here, and #1083 changes nothing for them.
