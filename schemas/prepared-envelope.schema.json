@@ -512,7 +512,8 @@
         "field": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 128,
+          "x-maxUtf8Bytes": 128
         },
         "op": {
           "$ref": "#/$defs/Op"

@@ -111,21 +111,22 @@ pub fn render(path: &[Step]) -> String {
     text
 }
 
-/// Every (path, keyword, bound) constraint of `node` among `keywords`,
-/// following `$ref` (a recursive one once), `anyOf`/`oneOf`/`allOf`, object
-/// properties and array items.
-pub fn collect_constraints(
-    root: &Value,
-    node: &Value,
+/// Every (path, keyword, bound, schema) constraint of `node` among
+/// `keywords`, following `$ref` (a recursive one once), `anyOf`/`oneOf`/`allOf`,
+/// object properties and array items. `schema` is the subschema that states
+/// the bound.
+pub fn collect_constraints<'a>(
+    root: &'a Value,
+    node: &'a Value,
     keywords: &[&'static str],
-) -> Vec<(Vec<Step>, &'static str, Value)> {
+) -> Vec<(Vec<Step>, &'static str, Value, &'a Value)> {
     fn walk<'a>(
         root: &'a Value,
         node: &'a Value,
         keywords: &[&'static str],
         references: &mut Vec<&'a str>,
         path: &mut Vec<Step>,
-        found: &mut Vec<(Vec<Step>, &'static str, Value)>,
+        found: &mut Vec<(Vec<Step>, &'static str, Value, &'a Value)>,
     ) {
         if let Some(reference) = node.get("$ref").and_then(Value::as_str)
             && !references.contains(&reference)
@@ -139,7 +140,7 @@ pub fn collect_constraints(
         }
         for &keyword in keywords {
             if let Some(bound) = node.get(keyword) {
-                found.push((path.clone(), keyword, bound.clone()));
+                found.push((path.clone(), keyword, bound.clone(), node));
             }
         }
         for combinator in ["anyOf", "oneOf", "allOf"] {

@@ -783,16 +783,9 @@ fn every_published_bound_is_enforced() {
                 "{name}: example {example} is refused"
             );
         }
-        let constraints = common::collect_constraints(root, schema, &KEYWORDS);
-        let in_bytes: Vec<String> = constraints
-            .iter()
-            .filter(|(_, keyword, _)| *keyword == "x-maxUtf8Bytes")
-            .map(|(path, _, _)| common::render(path))
-            .collect();
-        for (path, keyword, bound) in constraints {
+        for (path, keyword, bound, node) in common::collect_constraints(root, schema, &KEYWORDS) {
             let at = format!("{name} {} {keyword} {bound}", common::render(&path));
-            let in_characters =
-                keyword == "maxLength" && !in_bytes.contains(&common::render(&path));
+            let in_characters = keyword == "maxLength" && node.get("x-maxUtf8Bytes").is_none();
             let mut reached = false;
             for example in &examples {
                 let Some((inside, outside)) = probes(example, &path, keyword, &bound) else {
@@ -820,9 +813,27 @@ fn every_published_bound_is_enforced() {
             }
         }
     }
-    assert!(probed >= 250, "only {probed} bounds found");
+    assert!(probed >= 320, "only {probed} bounds found");
     assert!(
         unreached.is_empty(),
         "no request at these bounds passes: {unreached:?}"
     );
+}
+
+/// The prepared envelope carries a filter, whose strings `Filter::parse`
+/// counts in bytes: every `maxLength` of its schema states `x-maxUtf8Bytes`
+/// beside it (#1081).
+#[test]
+fn the_envelope_states_its_string_bounds_in_bytes() {
+    let schema = common::read_json("schemas/prepared-envelope.schema.json");
+    let constraints = common::collect_constraints(&schema, &schema, &["maxLength"]);
+    assert!(!constraints.is_empty(), "no maxLength found");
+    for (path, _, bound, node) in constraints {
+        assert_eq!(
+            node.get("x-maxUtf8Bytes"),
+            Some(&bound),
+            "{}: maxLength {bound} without the same x-maxUtf8Bytes",
+            common::render(&path)
+        );
+    }
 }

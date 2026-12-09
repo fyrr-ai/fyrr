@@ -1084,7 +1084,7 @@ fn every_schema_constraint_is_enforced() {
     );
     let rendered: Vec<String> = constraints
         .iter()
-        .map(|(path, keyword, _)| format!("{} {keyword}", render(path)))
+        .map(|(path, keyword, ..)| format!("{} {keyword}", render(path)))
         .collect();
     for expected in [
         "namespace.name pattern",
@@ -1123,7 +1123,7 @@ fn every_schema_constraint_is_enforced() {
         .expect("identity table")
         .insert("api_keys".into(), toml::Value::Array(vec![key.into()]));
     const BAD: &str = "!bad value!";
-    for (path, keyword, bound) in &constraints {
+    for (path, keyword, bound, _) in &constraints {
         let at = render(path);
         let mut outside = base.clone();
         let violation = match *keyword {

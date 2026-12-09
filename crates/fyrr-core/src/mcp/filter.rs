@@ -25,7 +25,7 @@ pub enum Filter {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
-    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES), extend("x-maxUtf8Bytes" = MAX_NAME_BYTES))]
     pub field: String,
     pub op: Op,
     pub value: Value,

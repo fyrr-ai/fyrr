@@ -22,7 +22,8 @@
 
 [`schemas/openapi.json`](../schemas/openapi.json) describes these routes and the
 [write route](#write-documents) as OpenAPI 3.1; it ships in the release as
-`fyrr-openapi-<version>.json`.
+`fyrr-openapi-<version>.json`. A string bound of a request body is enforced
+in UTF-8 bytes: the `x-maxUtf8Bytes` beside each `maxLength`.
 
 The [API reference](api-reference.md) lists every route with the process that
 serves it, the role it needs, and its body and answer. This page describes the
