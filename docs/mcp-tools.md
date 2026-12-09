@@ -248,7 +248,9 @@ next page starts at `offset` plus the number of hits returned. `offset + limit`
 is at most 1000; a request beyond it, and an `offset` with `query` or
 `queries`, is `invalid_argument`. Nothing is clamped. The reader reads every
 row that matches before it returns the first hit of an ordered listing, so a
-page costs the rows that match, not the page size.
+page reads the rows that match, not the page size. It reads them once and
+holds only the first `offset + limit` documents in the order, not every row
+that matches.
 
 With `reader.max_response_bytes` set, a page over the budget loses hits from
 its end and says so in `truncated`. Advance by the hits returned, not by

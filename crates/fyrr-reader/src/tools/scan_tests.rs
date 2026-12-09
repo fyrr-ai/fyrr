@@ -54,3 +54,96 @@ fn a_document_counts_once_by_its_first_row_wherever_its_rows_are() {
         [("c".into(), "one".into()), ("bc".into(), "two".into())]
     );
 }
+
+/// A batch of `(updated_at, root_id, record_id)` rows of one source.
+fn listed(rows: &[(i64, &str, &str)]) -> RecordBatch {
+    let column = |values: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    RecordBatch::try_from_iter([
+        (
+            "updated_at",
+            Arc::new(arrow_array::Int64Array::from(
+                rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            )) as ArrayRef,
+        ),
+        ("source_id", column(rows.iter().map(|_| "s").collect())),
+        ("root_id", column(rows.iter().map(|row| row.1).collect())),
+        ("record_id", column(rows.iter().map(|row| row.2).collect())),
+        (
+            "_rowid",
+            Arc::new(arrow_array::UInt64Array::from_iter_values(
+                0..rows.len() as u64,
+            )),
+        ),
+    ])
+    .unwrap()
+}
+
+/// The `(root_id, record_id)` of the first `page_end` documents of `batches`,
+/// newest first.
+fn first(batches: &[RecordBatch], page_end: usize) -> Vec<(String, String)> {
+    let order = [
+        ordering("updated_at", false),
+        ordering("source_id", true),
+        ordering("root_id", true),
+        ordering("record_id", true),
+    ];
+    let mut page = FirstDocuments::new(&order, page_end);
+    for batch in batches {
+        page.push(batch).unwrap();
+    }
+    page.kept
+        .into_values()
+        .map(|hit| (hit.root.to_string(), hit.record.to_string()))
+        .collect()
+}
+
+#[test]
+fn a_listing_keeps_the_first_row_of_each_document_across_batches() {
+    // `a` has a better row in the second batch than in the first, `c` in the
+    // third; `e` comes last and is newest, so it pushes `d` and then `c` out
+    // of a short page.
+    let batches = [
+        listed(&[
+            (5, "a", "a2"),
+            (4, "b", "b1"),
+            (3, "c", "c2"),
+            (1, "d", "d1"),
+        ]),
+        listed(&[(1, "d", "d2"), (5, "a", "a1"), (2, "f", "f1")]),
+        listed(&[(6, "e", "e1"), (3, "c", "c1"), (5, "a", "a3")]),
+    ];
+    let page = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(root, record)| (root.to_string(), record.to_string()))
+            .collect()
+    };
+    assert_eq!(
+        first(&batches, 10),
+        page(&[
+            ("e", "e1"),
+            ("a", "a1"),
+            ("b", "b1"),
+            ("c", "c1"),
+            ("f", "f1"),
+            ("d", "d1")
+        ])
+    );
+    assert_eq!(
+        first(&batches, 4),
+        page(&[("e", "e1"), ("a", "a1"), ("b", "b1"), ("c", "c1")])
+    );
+    assert_eq!(first(&batches, 2), page(&[("e", "e1"), ("a", "a1")]));
+    // One batch, its rows in any order.
+    let rows = [
+        (5, "a", "a2"),
+        (4, "b", "b1"),
+        (5, "a", "a1"),
+        (6, "e", "e1"),
+    ];
+    assert_eq!(
+        first(&[listed(&rows)], 2),
+        page(&[("e", "e1"), ("a", "a1")])
+    );
+    assert!(first(&[listed(&[])], 2).is_empty());
+}

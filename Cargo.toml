@@ -29,6 +29,7 @@ fyrr-writer = { path = "crates/fyrr-writer" }
 lance = { version = "=15.0.0", default-features = false, features = ["aws"] }
 # Arrow major must match Lance's (59 for 15.0.0).
 arrow-array = "59"
+arrow-row = "59"
 arrow-select = "59"
 # The Python provider host sends content rows as Arrow IPC streams.
 arrow-ipc = "59"
