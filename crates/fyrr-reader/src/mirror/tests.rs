@@ -2642,8 +2642,8 @@ async fn the_complete_file_replaces_pages_within_the_budget() {
     f.read(0..100).await.unwrap();
     let (gated, gate) = gated_bodies(&f.source, &f.path);
     let fill = {
-        let (mirror, gate, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
-        tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+        let (mirror, store, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
+        tokio::spawn(async move { mirror.prewarm(store, &files).await })
     };
     gate.entered.notified().await;
     assert!(!f.exists("partial") && f.exists("sparse") && f.exists("map"));
@@ -2716,9 +2716,9 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
         ours.evict_unpinned().await.unwrap();
         let (gated, gate) = gated_bodies(&source, &f);
         let fill = {
-            let (mirror, gate) = (ours.clone(), gated.clone());
+            let (mirror, store) = (ours.clone(), gated.clone());
             let files = [file_ref("data/f.lance", PAGED_SIZE)];
-            tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+            tokio::spawn(async move { mirror.prewarm(store, &files).await })
         };
         gate.entered.notified().await;
         // The other one fills a small file meanwhile, so its count lists the
@@ -2765,8 +2765,8 @@ async fn pages_evicted_during_their_replacement_keep_the_budget() {
         .unwrap();
     let (gated, gate) = gated_bodies(&f.source, &f.path);
     let fill = {
-        let (mirror, gate, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
-        tokio::spawn(async move { mirror.prewarm(gate, &files).await })
+        let (mirror, store, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
+        tokio::spawn(async move { mirror.prewarm(store, &files).await })
     };
     gate.entered.notified().await;
     assert_eq!(

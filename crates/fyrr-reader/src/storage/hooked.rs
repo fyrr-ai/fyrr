@@ -1,6 +1,8 @@
 //! The object store of a test that intercepts one call: every method passes
 //! through to the store it wraps, except a `get_opts` or a `put_opts` the test
-//! hooks. A hook gets the wrapped store and the call's arguments.
+//! hooks. A hook gets the wrapped store and the call's arguments. `get_ranges`
+//! is deliberately not forwarded: the trait's default reads each range through
+//! `get_opts`, so the `on_get` hook sees ranged reads too.
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use object_store::path::Path;
