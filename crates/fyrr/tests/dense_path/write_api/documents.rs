@@ -140,12 +140,17 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
             (400, json!({"error": code}))
         );
     }
-    // A row that names a member twice is refused, not written with the last.
+    // A row that names a member twice is refused, not written with the last,
+    // also after a row that cannot be read, where the walk for repeats stops.
     // Settings that cannot be read keep their own code.
     let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
     for (text, code) in [
         (
             r#"{"upserts":[{"id":"x","text":"green coat","text":"red hat"}]}"#.to_owned(),
+            "body_invalid",
+        ),
+        (
+            r#"{"upserts":[{"id":"x","text":"t","price":1e400},{"id":"y","text":"green coat","text":"red hat"}]}"#.to_owned(),
             "body_invalid",
         ),
         (

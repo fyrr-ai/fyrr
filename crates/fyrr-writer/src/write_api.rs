@@ -748,7 +748,7 @@ mod tests {
             ),
             (
                 r#"{"upserts":[{"id":"a","text":"t"}]}"#.to_owned(),
-                r#"{"upserts":[{"id":"a","text":"t","text":"u"}]}"#.to_owned(),
+                r#"{"upserts":[{"id":"a","text":"t","\u0074ext":"u"}]}"#.to_owned(),
             ),
             (
                 r#"{"upserts":[{"id":"a","text":"t","vector":[1,2]}]}"#.to_owned(),

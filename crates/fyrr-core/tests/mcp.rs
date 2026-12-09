@@ -173,6 +173,40 @@ fn a_repeated_member_is_refused_at_any_depth() {
     assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_none());
 }
 
+/// The walk that builds no tree finds a repeat where the tree does, and
+/// nothing in JSON it cannot read through (#1082).
+#[test]
+fn the_walk_for_repeats_finds_what_the_tree_refuses_as_a_repeat() {
+    use fyrr_core::mcp::{NotUnique, repeats_a_member, unique};
+    let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+    let bodies = [
+        r#"{"limit":1}"#.to_owned(),
+        r#"{"limit":1,"limit":1000}"#.to_owned(),
+        r#"{"query":"a","consistency":"cached","consistency":"strong"}"#.to_owned(),
+        r#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":"x"}}"#.to_owned(),
+        r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#.to_owned(),
+        r#"{"query":"a","fields":{"include":["t"],"include":["u"]}}"#.to_owned(),
+        r#"{"documents":[{"source_id":"s","root_id":"r","root_id":"r"}]}"#.to_owned(),
+        r#"{"aggregations":[{"op":"count","op":"count"}]}"#.to_owned(),
+        r#"{"a":{"b":1},"b":{"a":1}}"#.to_owned(),
+        r#"{"a":1,"\u0061":1}"#.to_owned(),
+        r#"{"$serde_json::private::RawValue":"{\"query\":\"a\"}"}"#.to_owned(),
+        r#"{"a":[{"b":1},{"b":2}]}"#.to_owned(),
+        r#"{"a":1e400}"#.to_owned(),
+        format!(r#"{{"a":{deep}}}"#),
+        "{".to_owned(),
+    ];
+    for body in &bodies {
+        assert_eq!(
+            repeats_a_member(body.as_bytes()),
+            unique(body.as_bytes()) == Err(NotUnique::Repeat),
+            "{body}"
+        );
+    }
+    assert!(!repeats_a_member(br#"{"a":1e400}"#));
+    assert!(!repeats_a_member(format!(r#"{{"a":{deep}}}"#).as_bytes()));
+}
+
 #[test]
 fn search_validates_its_return_fields() {
     for (fields, valid) in [
