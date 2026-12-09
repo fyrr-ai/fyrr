@@ -68,7 +68,8 @@ struct Shared {
     verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
     /// The counted files of the directory, shared by every mirror kept there.
     usage: Arc<std::sync::Mutex<watch::Usage>>,
-    dataset_cache_key: std::sync::Mutex<Option<(String, String)>>,
+    /// The native cache prefix and root of the dataset, bound once.
+    dataset_cache_key: std::sync::OnceLock<(String, String)>,
     /// Object sizes stated by the pinned manifests, by blob name.
     manifest_sizes: std::sync::Mutex<BTreeMap<String, u64>>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
@@ -414,14 +415,15 @@ impl MirrorStore {
             return false;
         };
         let versions = fyrr_core::layout::NamespaceLayout::VERSIONS;
-        crate::sync::lock(&self.shared.dataset_cache_key)
-            .as_ref()
+        self.shared
+            .dataset_cache_key
+            .get()
             .and_then(|(_, root)| path.strip_prefix(root.as_str())?.strip_prefix('/'))
             .is_some_and(|relative| relative.starts_with(versions) && !manifests.contains(relative))
     }
     fn version_manifest(&self, path: &str) -> bool {
         let versions = fyrr_core::layout::NamespaceLayout::VERSIONS;
-        match crate::sync::lock(&self.shared.dataset_cache_key).as_ref() {
+        match self.shared.dataset_cache_key.get() {
             Some((_, root)) => path
                 .strip_prefix(root.as_str())
                 .and_then(|relative| relative.strip_prefix('/'))
@@ -551,7 +553,7 @@ impl MirrorStore {
                 reported,
                 verified: std::sync::Mutex::default(),
                 usage,
-                dataset_cache_key: std::sync::Mutex::default(),
+                dataset_cache_key: std::sync::OnceLock::new(),
                 manifest_sizes: std::sync::Mutex::default(),
                 verified_pages: std::sync::Mutex::default(),
                 requests: tokio::sync::watch::Sender::new(0),
@@ -600,8 +602,12 @@ impl MirrorStore {
                 Some(("file-object-store".to_owned(), path.to_string()))
             }),
         };
-        *crate::sync::lock(&self.shared.dataset_cache_key) =
-            Some(key.ok_or(StorageConfigurationInvalid)?);
+        let key = key.ok_or(StorageConfigurationInvalid)?;
+        // A later generation binds the same dataset again; another dataset
+        // would rename every file the mirror holds.
+        if *self.shared.dataset_cache_key.get_or_init(|| key.clone()) != key {
+            return Err(StorageConfigurationInvalid);
+        }
         Ok(())
     }
     // O_NOFOLLOW and descriptor metadata checks apply to every coordination file.
@@ -707,13 +713,15 @@ impl MirrorStore {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
 
         let _host = self.host_lock().await?;
-        let (prefix, root) = crate::sync::lock(&self.shared.dataset_cache_key)
-            .clone()
+        let (prefix, root) = self
+            .shared
+            .dataset_cache_key
+            .get()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
         let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
         let blobs = paths
             .iter()
-            .map(|p| self.blob_name(&prefix, &format!("{root}/{p}")))
+            .map(|p| self.blob_name(prefix, &format!("{root}/{p}")))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
 
@@ -1148,10 +1156,12 @@ impl MirrorStore {
         files: &[fyrr_core::envelope::FileRef],
         warming: bool,
     ) -> Result<(), ReaderError> {
-        let (prefix, root) = crate::sync::lock(&self.shared.dataset_cache_key)
-            .clone()
+        let (prefix, root) = self
+            .shared
+            .dataset_cache_key
+            .get()
             .ok_or(StorageUnavailable)?;
-        let store = self.wrapped(&prefix, store);
+        let store = self.wrapped(prefix, store);
         let mut pending = files.iter().enumerate();
         let mut running = futures::stream::FuturesUnordered::new();
         // Ordered by (capacity failure, manifest index); the smallest wins.
@@ -1166,13 +1176,13 @@ impl MirrorStore {
                 && running.len() < Self::PREWARM_CONCURRENCY
                 && let Some((index, file)) = pending.next()
             {
-                if warming && self.requests() > 0 && !self.holds(&prefix, &root, file) {
+                if warming && self.requests() > 0 && !self.holds(prefix, root, file) {
                     // After every other failure, capacity included: it only
                     // means later.
                     first = Some(((true, usize::MAX), Busy));
                     break;
                 }
-                running.push(self.prewarm_file(&store, &prefix, &root, index, file, warming));
+                running.push(self.prewarm_file(&store, prefix, root, index, file, warming));
             }
             let Some((index, result)) = running.next().await else {
                 break;
@@ -1262,8 +1272,7 @@ impl MirrorStore {
             return false;
         }
         let path = path.as_ref();
-        let key = crate::sync::lock(&self.shared.dataset_cache_key);
-        if let Some((_, root)) = key.as_ref() {
+        if let Some((_, root)) = self.shared.dataset_cache_key.get() {
             return path
                 .strip_prefix(root)
                 .and_then(|relative| relative.strip_prefix('/'))

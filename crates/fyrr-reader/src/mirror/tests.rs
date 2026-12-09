@@ -428,6 +428,26 @@ async fn a_download_writes_off_the_runtime() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A mirror binds its dataset once (#1072): a later generation binds the
+/// same one again, and another dataset is refused without renaming the files
+/// the mirror holds.
+#[test]
+fn a_mirror_binds_its_dataset_once() {
+    let directory = temporary_directory("bound-once");
+    let mirror = MirrorStore::new(directory.clone(), 1000).unwrap();
+    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    assert!(matches!(
+        mirror.bind_dataset("s3://bucket/other.lance"),
+        Err(StorageConfigurationInvalid)
+    ));
+    assert_eq!(
+        mirror.shared.dataset_cache_key.get(),
+        Some(&("s3$bucket".to_owned(), "dataset.lance".to_owned()))
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A caller that gives up while its download is published does not end the
 /// publication early: the locks stay held until the blob is renamed, so a
 /// sweep meanwhile neither removes the partial nor the checksum, and a second
