@@ -366,4 +366,189 @@ mod tests {
             .count();
         assert_eq!(tried.len(), contracts);
     }
+
+    /// `parse_contract` as it read every document before it had a path of one
+    /// read: the members first, for the version and `check_document`, then the
+    /// typed read. The outcome every document must keep.
+    fn reference_parse<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
+        let members: Members<'_> = match serde_json::from_slice(bytes) {
+            Ok(members) => members,
+            Err(error) if error.classify() == serde_json::error::Category::Data => {
+                return Err(
+                    match serde_json::from_slice::<serde::de::IgnoredAny>(bytes) {
+                        Ok(_) => ContractError::NotAnObject { contract: T::NAME },
+                        Err(error) => malformed::<T>(&error),
+                    },
+                );
+            }
+            Err(error) => return Err(malformed::<T>(&error)),
+        };
+        let version = match members.get("schema_version") {
+            None => return Err(ContractError::MissingVersion { contract: T::NAME }),
+            Some(raw) => serde_json::from_str::<String>(raw.get())
+                .ok()
+                .and_then(|text| text.parse::<SchemaVersion>().ok())
+                .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
+        };
+        check_compatible(T::NAME, T::VERSION, version)?;
+        T::check_document(&members).map_err(|message| ContractError::Invalid {
+            contract: T::NAME,
+            message,
+        })?;
+        let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
+        document
+            .validate()
+            .map_err(|message| ContractError::Invalid {
+                contract: T::NAME,
+                message,
+            })?;
+        Ok(document)
+    }
+
+    /// Variants of every golden document of `T`, each read by `parse_contract`
+    /// with the outcome and the error of `reference_parse`; the named ones
+    /// with a refusal of their own also with that refusal. Returns the
+    /// documents tried.
+    fn same_outcome<T: Contract>(rng: &mut crate::testgen::Rng) -> usize {
+        use serde_json::{Value, json};
+        let outcome = |bytes: &[u8]| parse_contract::<T>(bytes).map(|read| write_contract(&read));
+        let before = |bytes: &[u8]| reference_parse::<T>(bytes).map(|read| write_contract(&read));
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let directory = root.join("../../fixtures/contracts").join(T::NAME);
+        let newer = format!("{}.0", T::VERSION.major + 1);
+        let unsupported = ContractError::UnsupportedMajor {
+            contract: T::NAME,
+            found: newer.parse().unwrap_or_else(|_| unreachable!()),
+            supported: T::VERSION.major,
+        };
+        let mut tried = 0;
+        for entry in std::fs::read_dir(&directory).unwrap_or_else(|e| panic!("{directory:?}: {e}"))
+        {
+            let path = entry.unwrap_or_else(|e| panic!("{e}")).path();
+            let golden: Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{e}")))
+                    .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let with = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                let mut document = golden.clone();
+                change(document.as_object_mut().unwrap_or_else(|| unreachable!()));
+                serde_json::to_vec(&document).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let valid = serde_json::to_vec(&golden).unwrap_or_else(|e| panic!("{e}"));
+            let other = golden
+                .as_object()
+                .and_then(|members| members.keys().find(|key| *key != "schema_version"))
+                .cloned()
+                .unwrap_or_else(|| unreachable!("a document has members"));
+            let positional = Value::Array(
+                golden
+                    .as_object()
+                    .unwrap_or_else(|| unreachable!())
+                    .values()
+                    .cloned()
+                    .collect(),
+            );
+            let duplicated = {
+                let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                format!("{{\"schema_version\":\"{newer}\",{}", &text[1..]).into_bytes()
+            };
+            let named = [
+                ("valid", valid.clone(), Some(Ok(()))),
+                (
+                    "missing version",
+                    with(&|m| drop(m.remove("schema_version"))),
+                    Some(Err(ContractError::MissingVersion { contract: T::NAME })),
+                ),
+                (
+                    "malformed version",
+                    with(&|m| drop(m.insert("schema_version".into(), json!("3")))),
+                    Some(Err(ContractError::MalformedVersion { contract: T::NAME })),
+                ),
+                (
+                    "a number for the version",
+                    with(&|m| drop(m.insert("schema_version".into(), json!(3.0)))),
+                    Some(Err(ContractError::MalformedVersion { contract: T::NAME })),
+                ),
+                (
+                    "unsupported major that reads as the type",
+                    with(&|m| drop(m.insert("schema_version".into(), json!(newer)))),
+                    Some(Err(unsupported.clone())),
+                ),
+                (
+                    "unsupported major of another shape",
+                    serde_json::to_vec(&json!({"schema_version": newer, "other": [1]}))
+                        .unwrap_or_else(|e| panic!("{e}")),
+                    Some(Err(unsupported.clone())),
+                ),
+                ("malformed body", valid[..valid.len() - 1].to_vec(), None),
+                (
+                    "a member of the wrong type",
+                    with(&|m| drop(m.insert(other.clone(), json!({"wrong": true})))),
+                    None,
+                ),
+                (
+                    "the members in an array",
+                    serde_json::to_vec(&positional).unwrap_or_else(|e| panic!("{e}")),
+                    Some(Err(ContractError::NotAnObject { contract: T::NAME })),
+                ),
+                ("the version twice", duplicated, None),
+            ];
+            for (case, bytes, expected) in named {
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                if let Some(expected) = expected {
+                    assert_eq!(read.map(drop), expected, "{path:?}: {case}");
+                }
+                tried += 1;
+            }
+            for case in 0..200 {
+                let mut bytes = valid.clone();
+                for _ in 0..rng.between(1, 3) {
+                    let at = rng.index(bytes.len());
+                    match rng.below(4) {
+                        0 => drop(bytes.remove(at)),
+                        1 => bytes[at] = rng.next_u64().to_le_bytes()[0],
+                        2 => bytes.insert(at, *rng.pick(b"\"{}[],:0e-.\\ \x00\xff")),
+                        _ => bytes.truncate(at),
+                    }
+                    if bytes.is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    outcome(&bytes),
+                    before(&bytes),
+                    "{path:?} mutation {case}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                tried += 1;
+            }
+        }
+        tried
+    }
+
+    /// Every contract reads every document as it did when the members were
+    /// always read first: the same document, or the same refusal.
+    #[test]
+    fn every_contract_reads_each_document_as_with_the_members_read_first() {
+        let mut rng = crate::testgen::Rng::new(1083);
+        let tried = [
+            same_outcome::<crate::connector::ConnectorBatch>(&mut rng),
+            same_outcome::<crate::connector::CursorState>(&mut rng),
+            same_outcome::<crate::envelope::PreparedEnvelope>(&mut rng),
+            same_outcome::<crate::envelope::RejectionMarker>(&mut rng),
+            same_outcome::<crate::publication::ContentManifest>(&mut rng),
+            same_outcome::<crate::publication::ServingHead>(&mut rng),
+            same_outcome::<crate::publication::PolicyArtifact>(&mut rng),
+            same_outcome::<crate::publication::HistoryCut>(&mut rng),
+            same_outcome::<crate::identity::IdentityArtifact>(&mut rng),
+            same_outcome::<crate::identity::IndexedIdentity>(&mut rng),
+            same_outcome::<crate::identity::ApiKeysArtifact>(&mut rng),
+            same_outcome::<crate::directory::DirectorySnapshot>(&mut rng),
+            same_outcome::<crate::secret::EncryptedSecret>(&mut rng),
+            same_outcome::<crate::provider::ProviderInfo>(&mut rng),
+        ];
+        assert!(tried.iter().all(|tried| *tried > 0));
+    }
 }
