@@ -754,11 +754,11 @@ async fn purge(
         {
             return Err(WriterError::NamespaceDeleting);
         }
-        for batch in rest.chunks(crate::io::CONCURRENCY) {
+        for batch in rest.chunks(crate::io::DELETE_CHUNK) {
             if !fence_held(config, store, root, &held).await? {
                 return fence_removed(config).await;
             }
-            crate::io::bounded(batch, |path| async move { remove(store, path).await }).await?;
+            crate::io::delete_all(store, batch.iter().cloned()).await?;
         }
         last = rest;
     }

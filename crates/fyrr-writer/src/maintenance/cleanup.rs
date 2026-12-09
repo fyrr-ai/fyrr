@@ -364,24 +364,17 @@ pub(super) async fn delete_each(
     deleted: &mut usize,
 ) -> Result<bool> {
     let served = |head: &ServingHead| head.content.as_ref().map(|p| p.publication_id.clone());
-    let mut objects = std::pin::pin!(objects);
-    while let Some(object) = objects.try_next().await? {
+    let mut chunks = std::pin::pin!(objects.try_chunks(crate::io::DELETE_CHUNK));
+    while let Some(chunk) = chunks.try_next().await.map_err(|error| error.1)? {
         if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
             break;
         }
-        let current = if deleted.is_multiple_of(64) {
-            boundary(config, lease, log_read).await?
-        } else {
-            lease.head().await?
-        };
+        // The revocation boundary, and the head, before each chunk.
+        let current = boundary(config, lease, log_read).await?;
         if served(&current) != served(head) {
             return Ok(false);
         }
-        match store.delete(&object).await {
-            Ok(()) => *deleted += 1,
-            Err(object_store::Error::NotFound { .. }) => {}
-            Err(_) => return Err(WriterError::StorageUnavailable),
-        }
+        *deleted += crate::io::delete_all(store, chunk).await?;
     }
     Ok(true)
 }
@@ -653,8 +646,7 @@ pub(super) async fn cleanup_versions(
         }
         candidates.push(relative);
     }
-    let deletion_store = store.as_ref();
-    for chunk in candidates.chunks(crate::io::CONCURRENCY) {
+    for chunk in candidates.chunks(crate::io::DELETE_CHUNK) {
         let remaining =
             crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
         if remaining == 0
@@ -662,36 +654,16 @@ pub(super) async fn cleanup_versions(
         {
             break;
         }
-        // Keep the 64-delete revocation boundary and the row/time budgets.
-        let current = if removed % 64 == 0 {
-            boundary(config, lease, log_read).await?
-        } else {
-            lease.head().await?
-        };
+        // The revocation boundary, and the version read, before each chunk;
+        // the row and time budgets.
+        let current = boundary(config, lease, log_read).await?;
         if current.content.as_ref().map(|p| p.lance_version) != Some(plan.read_version) {
             break;
         }
-        let dataset_root = &dataset_root;
-        let read_version = plan.read_version;
-        let results = crate::io::bounded(
-            &chunk[..chunk.len().min(remaining)],
-            |relative| async move {
-                let current = lease.head().await?;
-                if current.content.as_ref().map(|p| p.lance_version) != Some(read_version) {
-                    return Ok(false);
-                }
-                deletion_store
-                    .delete(&Path::from(format!("{dataset_root}/{relative}")))
-                    .await?;
-                Ok(true)
-            },
-        )
-        .await?;
-        let changed = results.iter().any(|deleted| !deleted);
-        removed += results.into_iter().filter(|deleted| *deleted).count();
-        if changed {
-            break;
-        }
+        let paths = chunk[..chunk.len().min(remaining)]
+            .iter()
+            .map(|relative| Path::from(format!("{dataset_root}/{relative}")));
+        removed += crate::io::delete_all(store.as_ref(), paths).await?;
     }
     durability.finish().await?;
     // Complete: nothing the plan found remains, protected files aside.
