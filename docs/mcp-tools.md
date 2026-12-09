@@ -301,7 +301,9 @@ to the namespace, the subject, and the pinned content version, and expire
 after 15 minutes. Tampering, another subject or namespace (one deleted and
 created again is another), expiry or a changed content version yields
 `stale_cursor`. Policy and identity changes alone do not invalidate a cursor:
-its page is filtered under the new admission.
+its page is filtered under the new admission. A cursor issued by another
+release of the reader, before an upgrade, also yields `stale_cursor`: fetch
+again without it.
 
 ## `list_filters`
 

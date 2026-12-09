@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A `fetch` cursor has a new form: one issued before the upgrade answers `stale_cursor`
+  once, and the fetch starts again without it. A cursor expires after 15 minutes
+  anyway (#1066).
 - **Breaking:** `writer namespace copy` copies a namespace whose rights are synchronized
   (`permissions = "sync"` sources or a directory); it failed with `copy_inputs_unsupported`,
   which is gone. The copy carries the source's member, grant and directory snapshots,
