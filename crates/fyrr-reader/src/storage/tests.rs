@@ -130,17 +130,30 @@ async fn authorization_checks_share_one_head_read_per_interval() {
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
     // Concurrent checks that find no head share one read.
-    let first = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
-    let first = first.into_iter().next().unwrap().unwrap();
+    let reads = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
+    let reads: Vec<_> = reads.into_iter().map(Result::unwrap).collect();
+    let first = reads[0].clone();
+    // Each of them is handed the one head read, as stored.
+    for read in &reads {
+        assert!(Arc::ptr_eq(read, &first));
+        assert_eq!(**read, heads.head);
+    }
     assert_eq!(heads.reads(), 1);
     let changed = heads.publish(1).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), first);
+    // Every check is handed the one head held, not a copy of it.
+    assert!(Arc::ptr_eq(
+        &cache.read(&store, &heads.root).await.unwrap(),
+        &first
+    ));
     tokio::time::advance(std::time::Duration::from_secs(59)).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), first);
+    assert!(Arc::ptr_eq(
+        &cache.read(&store, &heads.root).await.unwrap(),
+        &first
+    ));
     assert_eq!(heads.reads(), 1);
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        cache.read(&store, &heads.root).await.unwrap(),
+        *cache.read(&store, &heads.root).await.unwrap(),
         changed,
         "the published change is seen after one interval"
     );
@@ -155,7 +168,7 @@ async fn a_zero_interval_reads_the_head_for_every_check() {
     cache.read(&store, &heads.root).await.unwrap();
     cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
     let changed = heads.publish(1).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 3);
 }
 
@@ -169,10 +182,10 @@ async fn a_fresh_head_read_is_what_checks_see_next() {
     // head: requests see it at once, never the older one they held.
     let changed = heads.publish(1).await;
     assert_eq!(
-        cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
+        *cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
         changed
     );
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 2);
 }
 
@@ -191,12 +204,12 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let changed = heads.publish(1).await;
     assert_eq!(
-        cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
+        *cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
         changed
     );
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
-    assert_eq!(older.await.unwrap().unwrap(), heads.head);
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*older.await.unwrap().unwrap(), heads.head);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -243,7 +256,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     // The old read ends: its head is neither returned nor held.
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     assert!(older.await.unwrap().is_err());
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -265,7 +278,7 @@ async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
     let changed = heads.publish(1).await;
     tokio::time::advance(std::time::Duration::from_secs(3600)).await;
     let store = heads.store();
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 2);
 }
 
@@ -297,7 +310,7 @@ async fn a_shared_read_that_outlasts_the_age_limit_is_not_served() {
     assert_eq!(heads.reads(), 1);
     // The next check reads again and sees the revocation.
     let store = heads.store();
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), revoked);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), revoked);
     assert_eq!(heads.reads(), 2);
 }
 

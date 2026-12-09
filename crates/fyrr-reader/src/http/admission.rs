@@ -65,7 +65,7 @@ impl Admission {
     }
     /// The head the version checks hold while it is valid; readiness reads no
     /// storage for it.
-    pub(super) async fn held_head(&self) -> Option<ServingHead> {
+    pub(super) async fn held_head(&self) -> Option<Arc<ServingHead>> {
         self.heads.held(self.store.as_ref(), &self.root).await.ok()
     }
     /// The identity `pointer` names; sets `read` when it read storage for it.
@@ -229,7 +229,7 @@ impl Admission {
                     .ok_or(AuthorizationUnavailable)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((principal.key.clone(), groups, head.identity, read))
+        Ok((principal.key.clone(), groups, head.identity.clone(), read))
     }
 }
 

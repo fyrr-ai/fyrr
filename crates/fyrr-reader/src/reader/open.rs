@@ -118,7 +118,7 @@ impl PreparedReader {
         // read a namespace that replaced it since.
         let head: ServingHead = match head {
             Some(head) => head,
-            None => head_cache.read_fresh(store.as_ref(), &root).await?,
+            None => Arc::unwrap_or_clone(head_cache.read_fresh(store.as_ref(), &root).await?),
         };
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);

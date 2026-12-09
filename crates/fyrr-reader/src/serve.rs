@@ -319,7 +319,7 @@ fn grant(head: &fyrr_core::publication::ServingHead) -> Grant {
 /// request performs its normal binding. The cleanup ends within 1 s, as under
 /// load: a mask that never finished is never served, and the next request
 /// binds again.
-async fn clean_up(reader: &mut PreparedReader) -> Option<fyrr_core::publication::ServingHead> {
+async fn clean_up(reader: &mut PreparedReader) -> Option<Arc<fyrr_core::publication::ServingHead>> {
     let mut read = None;
     let cleanup = async {
         #[cfg(test)]

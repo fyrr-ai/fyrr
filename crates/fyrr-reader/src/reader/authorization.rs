@@ -927,7 +927,7 @@ impl PreparedReader {
     /// as it is read, also when the check then fails or does not end.
     pub(crate) async fn interrupted_reading(
         &mut self,
-        read: &mut Option<ServingHead>,
+        read: &mut Option<Arc<ServingHead>>,
     ) -> Result<bool> {
         self.filter_selection = None;
         let rebuild = self.execution_slot.as_ref().is_none_or(|slot| slot.held());
@@ -940,11 +940,11 @@ impl PreparedReader {
     pub(super) async fn refresh_authorization_inner(
         &mut self,
         rebuild: bool,
-        read: &mut Option<ServingHead>,
+        read: &mut Option<Arc<ServingHead>>,
     ) -> Result<bool> {
         let root = &self.control_root;
         let store = self.control_store.clone();
-        let current: ServingHead = self.head_cache.read(&store, root).await.map_err(|code| {
+        let current = self.head_cache.read(&store, root).await.map_err(|code| {
             if code == crate::storage::StorageError::StorageUnavailable {
                 StorageUnavailable
             } else {
@@ -1021,10 +1021,10 @@ impl PreparedReader {
         if changed {
             self.scope.refuse();
         }
-        self.head.policy = current.policy;
-        self.head.identity = current.identity;
-        self.head.content = current.content;
-        self.head.incarnation = current.incarnation;
+        self.head.policy.clone_from(&current.policy);
+        self.head.identity.clone_from(&current.identity);
+        self.head.content.clone_from(&current.content);
+        self.head.incarnation.clone_from(&current.incarnation);
         if refuse_binding {
             self.scope.refuse();
             return Err(AuthorizationUnavailable);
