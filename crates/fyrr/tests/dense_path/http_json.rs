@@ -235,14 +235,33 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
             .await
             .unwrap()
     };
-    for (arguments, error) in [
-        (r#"{"query":"fixture query","limit":5}"#, false),
-        (r#"{"query":"fixture query","limit":5,"limit":5}"#, true),
+    let params = |params: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{params}}}"#)
+    };
+    for (message, error) in [
+        (call(r#"{"query":"fixture query","limit":5}"#), false),
+        (
+            call(r#"{"query":"fixture query","limit":5,"limit":5}"#),
+            true,
+        ),
+        // A member of the call's params named twice, which rmcp would read as
+        // a request of another method.
+        (
+            params(r#"{"name":"search","name":"fetch","arguments":{"query":"fixture query"}}"#),
+            true,
+        ),
+        (
+            params(
+                r#"{"name":"search","arguments":{"query":"fixture query"},"arguments":{"query":"x"}}"#,
+            ),
+            true,
+        ),
     ] {
-        let response = mcp(call(arguments)).await;
-        assert_eq!(response.status(), 200);
-        let result = response.json::<Value>().await.unwrap()["result"].clone();
-        assert_eq!(result["isError"], error, "{arguments}: {result}");
+        let response = mcp(message.clone()).await;
+        assert_eq!(response.status(), 200, "{message}");
+        let answer = response.json::<Value>().await.unwrap();
+        let result = &answer["result"];
+        assert_eq!(result["isError"], error, "{message}: {answer}");
         if error {
             assert_eq!(result["structuredContent"]["code"], "invalid_argument");
         }

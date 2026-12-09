@@ -320,6 +320,18 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             ),
             REFUSED,
         ),
+        // rmcp reads a `tools/call` whose params name a member twice as a
+        // request of another method.
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","name":"fetch","arguments":{"query":"a"}}}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"arguments":{"query":"b"}}}"#.to_owned(),
+            REFUSED,
+        ),
     ];
     let mut table = String::new();
     let mut wrong = Vec::new();
@@ -332,10 +344,11 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             "recall" => JsonRoute::Recall.call(body.as_bytes(), &mut parts),
             _ => mcp_call(body.as_bytes()).1,
         };
-        let got = match parsed.expect("a call with a body") {
-            Ok(_) if parts.extensions.get::<StrongRead>().is_some() => STRONG,
-            Ok(_) => OK,
-            Err(code) => code.as_str(),
+        let got = match parsed {
+            None => "no call",
+            Some(Ok(_)) if parts.extensions.get::<StrongRead>().is_some() => STRONG,
+            Some(Ok(_)) => OK,
+            Some(Err(code)) => code.as_str(),
         };
         writeln!(table, "| {route} | `{body}` | {got} |").unwrap();
         if got != *want {
@@ -345,10 +358,12 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
     assert!(wrong.is_empty(), "{table}{wrong:#?}");
 }
 
-/// A tool call over MCP is parsed from its body once; only a body that
-/// repeats a member is parsed again, as rmcp parses it, to be answered (#1082).
+/// `mcp_call` parses the bytes of a tool call once; only a body that repeats
+/// a member is parsed again, as rmcp parses it, to be answered (#1082). This
+/// counts the parses before authentication: after it, the boundary forwards
+/// the bytes and rmcp parses them once more.
 #[test]
-fn a_tool_call_is_parsed_once() {
+fn mcp_call_parses_a_tool_call_body_once() {
     let call = |arguments: &str| {
         format!(
             r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
