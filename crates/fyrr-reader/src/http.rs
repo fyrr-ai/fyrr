@@ -329,6 +329,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             parts,
             bytes,
             message,
+            invalid,
             deadline,
         } = match read_call(request, tool).await {
             Ok(call) => call,
@@ -346,6 +347,9 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
                 Ok(admitted) => admitted,
                 Err(response) => return response,
             };
+        if invalid {
+            return invalid_request();
+        }
         request = Request::from_parts(parts, axum::body::Body::from(bytes));
         request.extensions_mut().insert(subject);
         if let Some(named) = named {
@@ -394,6 +398,8 @@ struct Call {
     bytes: axum::body::Bytes,
     /// The MCP message; none for a JSON route.
     message: Option<rmcp::model::ClientJsonRpcMessage>,
+    /// The MCP message names one of its own members twice: no valid request.
+    invalid: bool,
     /// The deadline of its tool call, or the default one, from its arrival.
     deadline: tokio::time::Instant,
 }
@@ -414,11 +420,12 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
                 return Err(error(StatusCode::REQUEST_TIMEOUT, DeadlineExceeded));
             }
         };
-    let (message, parsed, bytes) = if let Some(route) = tool {
-        (None, route.call(&bytes, &mut parts), bytes)
+    let (message, parsed, bytes, invalid) = if let Some(route) = tool {
+        (None, route.call(&bytes, &mut parts), bytes, false)
     } else {
-        let (message, parsed, forwarded) = mcp_call(&bytes);
-        (message, parsed, forwarded.map_or(bytes, Into::into))
+        let read = mcp_call(&bytes);
+        let bytes = read.forward.map_or(bytes, Into::into);
+        (read.message, read.parsed, bytes, read.invalid)
     };
     let ms = parsed
         .as_ref()
@@ -441,6 +448,7 @@ async fn read_call(request: Request, tool: Option<JsonRoute>) -> Result<Call, Re
         parts,
         bytes,
         message,
+        invalid,
         deadline,
     })
 }
@@ -457,19 +465,25 @@ fn full_parse<T>(parsed: T) -> T {
     parsed
 }
 /// What [`mcp_call`] reads of a body.
-type McpCall = (
-    Option<rmcp::model::ClientJsonRpcMessage>,
-    Option<Result<crate::serve::ToolCall, ReaderError>>,
-    Option<Vec<u8>>,
-);
-/// The MCP message of `bytes`, when it calls a tool the call parsed, and the
-/// bytes to forward to rmcp in place of `bytes`, if any. The body is read
-/// once, into the tree that refuses a repeated or reserved member; the
-/// arguments of a call are moved out of it and the message is read from the
-/// rest. Only a body that tree refuses is read again, to be answered: rmcp
-/// keeps the last of repeated members, and a tool call that repeats one
-/// inside its params, at any depth, is refused as JSON routes are.
-fn mcp_call(bytes: &[u8]) -> McpCall {
+struct McpRead {
+    /// The MCP message, which the boundary reads a cancellation from.
+    message: Option<rmcp::model::ClientJsonRpcMessage>,
+    /// The tool call of the message, or its refusal.
+    parsed: Option<Result<crate::serve::ToolCall, ReaderError>>,
+    /// The bytes to forward to rmcp in place of the body, if any.
+    forward: Option<Vec<u8>>,
+    /// The message names one of its own members twice: the reader answers
+    /// it as no valid request.
+    invalid: bool,
+}
+/// The MCP message of a body, the tool call it makes, and what to forward to
+/// rmcp. The body is read once, into the tree that refuses a repeated or
+/// reserved member; the arguments of a call are moved out of it and the
+/// message is read from the rest. Only a body that tree refuses is read
+/// again, to be answered: rmcp keeps the last of repeated members, and a
+/// tool call that repeats one inside its params, at any depth, is refused as
+/// JSON routes are.
+fn mcp_call(bytes: &[u8]) -> McpRead {
     use fyrr_core::mcp::NotUnique;
     use rmcp::model::{
         CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest,
@@ -477,25 +491,45 @@ fn mcp_call(bytes: &[u8]) -> McpCall {
     let mut tree = match full_parse(fyrr_core::mcp::unique(bytes)) {
         Ok(tree) => tree,
         Err(fault) => {
+            let envelope = full_parse(Envelope::read(bytes));
+            // A member of the message itself named twice, known or not.
+            if envelope.as_ref().is_some_and(|envelope| envelope.repeated) {
+                return McpRead {
+                    message: None,
+                    parsed: None,
+                    forward: None,
+                    invalid: true,
+                };
+            }
             // A repeat inside the params of a call, whatever rmcp would make
             // of the params, which may be another method or no message: rmcp
             // is handed the call without its params, and `call_tool` answers
             // it with the refusal put next to it.
-            if let (NotUnique::Repeat, Some(id)) = (fault, full_parse(tool_call_id(bytes))) {
+            let id = envelope.and_then(|envelope| envelope.tool_call_id());
+            if let (NotUnique::Repeat, Some(id)) = (fault, id) {
                 let call = ClientJsonRpcMessage::request(
                     ClientRequest::CallToolRequest(CallToolRequest::new(
                         CallToolRequestParams::new(""),
                     )),
                     id,
                 );
-                let forwarded = serde_json::to_vec(&call).ok();
-                return (Some(call), Some(Err(InvalidArgument)), forwarded);
+                return McpRead {
+                    forward: serde_json::to_vec(&call).ok(),
+                    message: Some(call),
+                    parsed: Some(Err(InvalidArgument)),
+                    invalid: false,
+                };
             }
-            // A repeat in the message's own members, or no JSON: rmcp answers.
+            // Any other message, or no JSON: rmcp answers.
             let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
             let call = matches!(&message, Some(ClientJsonRpcMessage::Request(rpc))
                 if matches!(rpc.request, ClientRequest::CallToolRequest(_)));
-            return (message, call.then_some(Err(InvalidArgument)), None);
+            return McpRead {
+                message,
+                parsed: call.then_some(Err(InvalidArgument)),
+                forward: None,
+                invalid: false,
+            };
         }
     };
     // Arguments that are no object stay, for rmcp to refuse the message.
@@ -514,42 +548,85 @@ fn mcp_call(bytes: &[u8]) -> McpCall {
         },
         _ => None,
     };
-    (message, parsed, None)
+    McpRead {
+        message,
+        parsed,
+        forward: None,
+        invalid: false,
+    }
 }
-/// The id of a `tools/call` request whose JSON-RPC members are each named
-/// once, none of them [`fyrr_core::mcp::RAW_VALUE`]; its params are not read.
-fn tool_call_id(bytes: &[u8]) -> Option<rmcp::model::RequestId> {
-    struct Envelope<'a>(std::collections::BTreeMap<String, &'a serde_json::value::RawValue>);
-    impl<'de> serde::Deserialize<'de> for Envelope<'de> {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct Visitor;
-            impl<'de> serde::de::Visitor<'de> for Visitor {
-                type Value = Envelope<'de>;
-                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                    formatter.write_str("a JSON-RPC message")
-                }
-                fn visit_map<A: serde::de::MapAccess<'de>>(
-                    self,
-                    mut map: A,
-                ) -> Result<Envelope<'de>, A::Error> {
-                    let mut members = std::collections::BTreeMap::new();
-                    while let Some(key) = map.next_key::<String>()? {
-                        if key == fyrr_core::mcp::RAW_VALUE || members.contains_key(&key) {
-                            return Err(serde::de::Error::custom("repeated member"));
-                        }
-                        members.insert(key, map.next_value()?);
-                    }
-                    Ok(Envelope(members))
-                }
-            }
-            deserializer.deserialize_map(Visitor)
+/// The members of a JSON-RPC message as their JSON text; its params are not
+/// read.
+struct Envelope<'a> {
+    members: std::collections::BTreeMap<String, &'a serde_json::value::RawValue>,
+    /// A member is named twice, or as [`fyrr_core::mcp::RAW_VALUE`].
+    repeated: bool,
+}
+impl<'a> Envelope<'a> {
+    /// The members of the JSON object `bytes`.
+    fn read(bytes: &'a [u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
+    }
+    /// The id of a `tools/call` request, which has params and neither a
+    /// result nor an error. The id is a JSON string or integer, read from its
+    /// text as it is: any other is none.
+    fn tool_call_id(&self) -> Option<rmcp::model::RequestId> {
+        use rmcp::model::NumberOrString;
+        let member = |name: &str| self.members.get(name).map(|raw| raw.get());
+        let text = |name: &str| serde_json::from_str::<String>(member(name)?).ok();
+        let request = text("jsonrpc")? == "2.0"
+            && text("method")? == "tools/call"
+            && member("params").is_some()
+            && member("result").is_none()
+            && member("error").is_none();
+        let id = member("id").filter(|_| request)?;
+        if id.starts_with('"') {
+            serde_json::from_str::<String>(id)
+                .ok()
+                .map(|id| NumberOrString::String(id.into()))
+        } else {
+            id.parse().ok().map(NumberOrString::Number)
         }
     }
-    let Envelope(members) = serde_json::from_slice(bytes).ok()?;
-    let text = |name: &str| serde_json::from_str::<String>(members.get(name)?.get()).ok();
-    (text("jsonrpc")? == "2.0" && text("method")? == "tools/call" && members.contains_key("params"))
-        .then(|| serde_json::from_str(members.get("id")?.get()).ok())
-        .flatten()
+}
+impl<'de> serde::Deserialize<'de> for Envelope<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Envelope<'de>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON-RPC message")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Envelope<'de>, A::Error> {
+                let mut envelope = Envelope {
+                    members: std::collections::BTreeMap::new(),
+                    repeated: false,
+                };
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == fyrr_core::mcp::RAW_VALUE || envelope.members.contains_key(&key) {
+                        envelope.repeated = true;
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        envelope.members.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+/// The answer to an MCP message that is no valid request, as rmcp gives it:
+/// 400 and the JSON-RPC error `-32600`.
+fn invalid_request() -> Response {
+    let error = rmcp::model::JsonRpcError::new(
+        None,
+        rmcp::ErrorData::invalid_request("a member of the message is named twice", None),
+    );
+    (StatusCode::BAD_REQUEST, axum::Json(error)).into_response()
 }
 /// The cancellation that `message` is, if it is one.
 fn cancellation_of(

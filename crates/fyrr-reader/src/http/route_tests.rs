@@ -390,7 +390,7 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             "fetch" => JsonRoute::Fetch.call(body.as_bytes(), &mut parts),
             "aggregate" => JsonRoute::Aggregate.call(body.as_bytes(), &mut parts),
             "recall" => JsonRoute::Recall.call(body.as_bytes(), &mut parts),
-            _ => mcp_call(body.as_bytes()).1,
+            _ => mcp_call(body.as_bytes()).parsed,
         };
         let got = match parsed {
             None => "no call",
@@ -432,7 +432,9 @@ fn mcp_call_parses_a_tool_call_body_once() {
         ),
     ] {
         let before = PARSES.with(std::cell::Cell::get);
-        let (message, parsed, _) = mcp_call(body.as_bytes());
+        let McpRead {
+            message, parsed, ..
+        } = mcp_call(body.as_bytes());
         assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
         assert!(message.is_some(), "{body}");
         assert_eq!(matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
@@ -455,7 +457,9 @@ fn a_refused_call_is_forwarded_under_its_id() {
         let body = format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"search","name":"fetch"}}}}"#
         );
-        let forwarded = mcp_call(body.as_bytes()).2.expect("the call is forwarded");
+        let forwarded = mcp_call(body.as_bytes())
+            .forward
+            .expect("the call is forwarded");
         let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
         assert_eq!(forwarded["id"], want, "{body}");
         assert_eq!(forwarded["method"], "tools/call", "{body}");
