@@ -2061,10 +2061,8 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
     longer.push(7);
     f.source.put(&f.path, longer.clone().into()).await.unwrap();
     f.files[0] = file_ref(&f.files[0].path, &longer);
-    f.store = f
-        .mirror
-        .expecting(&f.files)
-        .wrap("s3$bucket", f.source.clone());
+    f.mirror = Arc::new(f.mirror.expecting(&f.files));
+    f.store = f.mirror.wrap("s3$bucket", f.source.clone());
     // One reader opens the stale copy and waits before it takes the locks.
     let gate = f.mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
