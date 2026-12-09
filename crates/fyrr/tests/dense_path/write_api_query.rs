@@ -435,7 +435,7 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         "storage_unavailable",
     );
     // The client sees the closed code; the operator's log names the internal
-    // one: the provider's `502` is `embedding_unavailable`.
+    // one: the provider's `502` is `embedding_provider_unavailable`.
     let logs = std::fs::read_to_string(&log).unwrap();
     assert_eq!(
         logs.matches("telemetry error=renamed internal=").count(),
@@ -444,11 +444,30 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
     );
     assert!(
         logs.contains(
-            "telemetry error=renamed internal=embedding_unavailable \
+            "telemetry error=renamed internal=embedding_provider_unavailable \
              client=storage_unavailable tool=search\n"
         ),
         "{logs}"
     );
+    // The JSON route answers and logs alike.
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let refused = ask(&reader, json!({"query": "alpha", "exact": true})).await;
+    assert_eq!(refused.0, 503, "{}", refused.1);
+    assert_eq!(refused.1["error"], "storage_unavailable");
+    let logs = reader.stderr_text();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_provider_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
+    );
+    reader.stop().await;
 
     // A cached text with no lexical match must still contribute its dense hit
     // when the provider refuses a sibling. Exact queries still fail as a whole.
