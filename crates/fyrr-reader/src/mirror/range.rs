@@ -115,12 +115,10 @@ impl MirrorStore {
                     })
             })
     }
-    /// The size a pinned manifest states for the object behind `blob`.
+    /// The size the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
         let name = blob.file_name()?.to_str()?;
-        crate::sync::lock(&self.shared.manifest_sizes)
-            .get(name)
-            .copied()
+        self.files.as_ref()?.get(name).map(|expected| expected.size)
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
