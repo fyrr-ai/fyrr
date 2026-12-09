@@ -177,15 +177,73 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         )
         .await;
     }
-    let malformed = reader
-        .client
-        .post(format!("{}{query}", reader.base))
-        .bearer_auth(&tokens[0])
-        .body("{")
-        .send()
-        .await
-        .unwrap();
-    refusal(malformed, 400, "invalid_argument").await;
+    // The per-user limit counts each of these: they are spread over two users.
+    let text = async |token: &str, path: &str, body: &str| {
+        reader
+            .client
+            .post(format!("{}{path}", reader.base))
+            .bearer_auth(token)
+            .header("Content-Type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+    };
+    refusal(text(&tokens[1], &query, "{").await, 400, "invalid_argument").await;
+    // A member named twice, at any depth, is refused; each once is served
+    // (#1082).
+    let document = format!("{namespace}-http-1");
+    for (token, path, once, twice) in [
+        (
+            &tokens[1],
+            &query,
+            r#"{"query":"fixture query","limit":5}"#.to_owned(),
+            r#"{"query":"fixture query","limit":5,"limit":5}"#.to_owned(),
+        ),
+        (
+            &tokens[1],
+            &query,
+            r#"{"query":"fixture query","filter":{"field":"source_id","op":"eq","value":"incremental"}}"#.to_owned(),
+            r#"{"query":"fixture query","filter":{"field":"source_id","field":"source_id","op":"eq","value":"incremental"}}"#.to_owned(),
+        ),
+        (
+            &tokens[2],
+            &fetch,
+            format!(r#"{{"source_id":"incremental","root_id":"{document}"}}"#),
+            format!(r#"{{"source_id":"incremental","root_id":"{document}","root_id":"{document}"}}"#),
+        ),
+    ] {
+        assert_eq!(text(token, path, &once).await.status(), 200, "{once}");
+        refusal(text(token, path, &twice).await, 400, "invalid_argument").await;
+    }
+    // So is a tool call over MCP whose message names a member twice.
+    let call = |arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
+        )
+    };
+    for (arguments, error) in [
+        (r#"{"query":"fixture query","limit":5}"#, false),
+        (r#"{"query":"fixture query","limit":5,"limit":5}"#, true),
+    ] {
+        let response = reader
+            .client
+            .post(format!("{}/mcp", reader.base))
+            .bearer_auth(&tokens[2])
+            .header("Accept", "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25")
+            .header("Content-Type", "application/json")
+            .body(call(arguments))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let result = response.json::<Value>().await.unwrap()["result"].clone();
+        assert_eq!(result["isError"], error, "{arguments}: {result}");
+        if error {
+            assert_eq!(result["structuredContent"]["code"], "invalid_argument");
+        }
+    }
     refusal(
         post(&reader, &tokens[1], &fetch, &json!({"cursor":"untrusted"})).await,
         409,

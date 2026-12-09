@@ -119,3 +119,204 @@ fn every_route_has_a_fixed_label() {
         assert_eq!(route_label(&request(method, path)), label, "{path}");
     }
 }
+
+/// What each JSON route and an MCP tool call answer a body with: the call, or
+/// the code it is refused with, and whether it asks for a strong read. A
+/// failure shows the whole table (#1082).
+#[test]
+fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
+    use std::fmt::Write as _;
+    const OK: &str = "ok";
+    const STRONG: &str = "ok strong";
+    const REFUSED: &str = "invalid_argument";
+    let mcp = |arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"search","arguments":{arguments}}}}}"#
+        )
+    };
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("query", r#"{"query":"a"}"#.to_owned(), OK),
+        (
+            "query",
+            r#"{"query":"a","limit":10,"group_documents":false}"#.to_owned(),
+            OK,
+        ),
+        (
+            "query",
+            r#"{"sub_queries":[{"query":"a","limit":1}]}"#.to_owned(),
+            OK,
+        ),
+        ("query", r#"{"query":"a","unknown":1}"#.to_owned(), REFUSED),
+        ("query", r#"{"query":"a","search":{}}"#.to_owned(), REFUSED),
+        ("query", r#"{"query":1}"#.to_owned(), REFUSED),
+        (
+            "query",
+            r#"{"query":"a","limit":null,"fields":null}"#.to_owned(),
+            OK,
+        ),
+        (
+            "query",
+            r#"{"query":"a","consistency":null}"#.to_owned(),
+            OK,
+        ),
+        (
+            "query",
+            r#"{"query":"a","consistency":"cached"}"#.to_owned(),
+            OK,
+        ),
+        (
+            "query",
+            r#"{"query":"a","consistency":"strong"}"#.to_owned(),
+            STRONG,
+        ),
+        (
+            "query",
+            r#"{"query":"a","consistency":"Strong"}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"query":"a","limit":4294967296}"#.to_owned(),
+            REFUSED,
+        ),
+        ("query", r#"{"query":"a","limit":-1}"#.to_owned(), REFUSED),
+        ("query", r#"{"query":"a","limit":1e1}"#.to_owned(), REFUSED),
+        ("query", r#"{"query":"a","limit":10.0}"#.to_owned(), REFUSED),
+        (
+            "query",
+            r#"{"query":"a","query_fuzziness":1.5}"#.to_owned(),
+            REFUSED,
+        ),
+        ("query", "null".to_owned(), REFUSED),
+        ("query", "[]".to_owned(), REFUSED),
+        ("query", r#"[["a"]]"#.to_owned(), REFUSED),
+        ("query", r#""a""#.to_owned(), REFUSED),
+        ("query", "".to_owned(), REFUSED),
+        ("query", "{".to_owned(), REFUSED),
+        (
+            "query",
+            r#"{"query":"a","caps":[["author",1]]}"#.to_owned(),
+            REFUSED,
+        ),
+        ("query", r#"{"query":"a","query":"b"}"#.to_owned(), REFUSED),
+        (
+            "query",
+            r#"{"query":"a","limit":1,"limit":1000}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"query":"a","consistency":"cached","consistency":"strong"}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"query":"a","fields":{"include":["t"],"include":["u"]}}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":1}}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "query",
+            r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#.to_owned(),
+            REFUSED,
+        ),
+        ("fetch", r#"{"source_id":"s","root_id":"r"}"#.to_owned(), OK),
+        (
+            "fetch",
+            r#"{"source_id":"s","root_id":"r","consistency":"strong"}"#.to_owned(),
+            STRONG,
+        ),
+        ("fetch", r#"{"cursor":1}"#.to_owned(), REFUSED),
+        (
+            "fetch",
+            r#"{"source_id":"s","root_id":"r","unknown":1}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "fetch",
+            r#"{"documents":[["s","r",null]]}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "fetch",
+            r#"{"source_id":"s","root_id":"r","root_id":"r"}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "aggregate",
+            r#"{"aggregations":[{"op":"count"}]}"#.to_owned(),
+            OK,
+        ),
+        (
+            "aggregate",
+            r#"{"aggregations":[{"op":"count"}],"consistency":"strong"}"#.to_owned(),
+            STRONG,
+        ),
+        (
+            "aggregate",
+            r#"{"aggregations":[{"op":"count"}],"unknown":1}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "aggregate",
+            r#"{"aggregations":[["count",null]]}"#.to_owned(),
+            REFUSED,
+        ),
+        (
+            "aggregate",
+            r#"{"aggregations":[{"op":"count","op":"count"}]}"#.to_owned(),
+            REFUSED,
+        ),
+        ("recall", r#"{"count":1}"#.to_owned(), OK),
+        (
+            "recall",
+            r#"{"count":1,"consistency":"strong"}"#.to_owned(),
+            STRONG,
+        ),
+        ("recall", r#"{"count":0}"#.to_owned(), REFUSED),
+        ("recall", "[1,null,null]".to_owned(), REFUSED),
+        ("recall", r#"{"count":1,"count":2}"#.to_owned(), REFUSED),
+        ("mcp", mcp(r#"{"query":"a"}"#), OK),
+        (
+            "mcp",
+            mcp(r#"{"query":"a","consistency":"strong"}"#),
+            REFUSED,
+        ),
+        (
+            "mcp",
+            mcp(r#"{"query":"a","limit":1,"limit":1000}"#),
+            REFUSED,
+        ),
+        (
+            "mcp",
+            mcp(r#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":1}}"#),
+            REFUSED,
+        ),
+    ];
+    let mut table = String::new();
+    let mut wrong = Vec::new();
+    for (route, body, want) in &cases {
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        let parsed = match *route {
+            "query" => JsonRoute::Search.call(body.as_bytes(), &mut parts),
+            "fetch" => JsonRoute::Fetch.call(body.as_bytes(), &mut parts),
+            "aggregate" => JsonRoute::Aggregate.call(body.as_bytes(), &mut parts),
+            "recall" => JsonRoute::Recall.call(body.as_bytes(), &mut parts),
+            _ => mcp_call(body.as_bytes()).1,
+        };
+        let got = match parsed.expect("a call with a body") {
+            Ok(_) if parts.extensions.get::<StrongRead>().is_some() => STRONG,
+            Ok(_) => OK,
+            Err(code) => code.as_str(),
+        };
+        writeln!(table, "| {route} | `{body}` | {got} |").unwrap();
+        if got != *want {
+            wrong.push(format!("{route} {body}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{table}{wrong:#?}");
+}
