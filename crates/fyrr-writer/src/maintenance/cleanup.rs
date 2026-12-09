@@ -663,7 +663,7 @@ pub(super) async fn cleanup_versions(
         }
         candidates.push(relative);
     }
-    for chunk in candidates.chunks(crate::io::DELETE_CHUNK) {
+    for chunk in delete_chunks(&mut candidates) {
         let remaining =
             crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
         if remaining == 0
@@ -692,6 +692,18 @@ pub(super) async fn cleanup_versions(
         unverified_protected,
         complete,
     ))
+}
+
+/// The chunks `candidates` are deleted in: the manifests (`_versions/`) last, in
+/// chunks of their own, once every other file is gone. A file whose last
+/// manifest went first could no longer be told from a write in progress
+/// (`delete_unverified: false`): a run stopped there would leave it for good.
+fn delete_chunks(candidates: &mut [String]) -> impl Iterator<Item = &[String]> {
+    let manifest = |relative: &String| relative.starts_with("_versions/");
+    candidates.sort_by_key(manifest);
+    let candidates: &[String] = candidates;
+    let (files, manifests) = candidates.split_at(candidates.partition_point(|c| !manifest(c)));
+    (files.chunks(crate::io::DELETE_CHUNK)).chain(manifests.chunks(crate::io::DELETE_CHUNK))
 }
 
 /// Removes the sidecars ([`crate::sidecars`]) that no retained publication
@@ -885,6 +897,24 @@ mod tests {
         assert!(!listed().await.contains(&other_bytes) && !listed().await.contains(&no_file));
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Of the files a version cleanup deletes, the manifests go last, in chunks
+    /// of their own.
+    #[test]
+    fn manifests_are_deleted_after_every_other_file() {
+        let mut candidates: Vec<String> = (0..70).map(|i| format!("data/{i}.lance")).collect();
+        for (at, version) in [(0, 1), (40, 2), (72, 3)] {
+            candidates.insert(at, format!("_versions/{version}.manifest"));
+        }
+        let chunks: Vec<_> = delete_chunks(&mut candidates).collect();
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            [64, 6, 3]
+        );
+        let manifest = |relative: &String| relative.starts_with("_versions/");
+        assert!(chunks[..2].iter().copied().flatten().all(|c| !manifest(c)));
+        assert!(chunks[2].iter().all(manifest));
     }
 
     /// A deletion reads the head before each chunk, and a chunk ends at every

@@ -18,12 +18,16 @@ type Put = dyn Fn(Arc<dyn ObjectStore>, Path, PutPayload, PutOptions) -> BoxFutu
     + Send
     + Sync;
 type Delete = dyn Fn(Arc<dyn ObjectStore>, Path) -> BoxFuture<'static, Result<Path>> + Send + Sync;
+type DeleteStream = dyn Fn(Arc<dyn ObjectStore>, BoxStream<'static, Result<Path>>) -> BoxStream<'static, Result<Path>>
+    + Send
+    + Sync;
 
 pub struct Hooked {
     inner: Arc<dyn ObjectStore>,
     get: Option<Box<Get>>,
     put: Option<Box<Put>>,
     delete: Option<Arc<Delete>>,
+    delete_stream: Option<Box<DeleteStream>>,
 }
 
 impl Hooked {
@@ -33,6 +37,7 @@ impl Hooked {
             get: None,
             put: None,
             delete: None,
+            delete_stream: None,
         }
     }
     #[must_use]
@@ -74,6 +79,22 @@ impl Hooked {
         self.delete = Some(Arc::new(move |inner, location| {
             Box::pin(hook(inner, location))
         }));
+        self
+    }
+    /// A `delete_stream` goes to `hook` whole, as its requests are: one that
+    /// answers a batch with one error.
+    #[must_use]
+    pub fn on_delete_stream(
+        mut self,
+        hook: impl Fn(
+            Arc<dyn ObjectStore>,
+            BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.delete_stream = Some(Box::new(hook));
         self
     }
 }
@@ -119,6 +140,9 @@ impl ObjectStore for Hooked {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
+        if let Some(hook) = &self.delete_stream {
+            return hook(self.inner.clone(), locations);
+        }
         let Some(hook) = self.delete.clone() else {
             return self.inner.delete_stream(locations);
         };
