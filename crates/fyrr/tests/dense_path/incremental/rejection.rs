@@ -3,6 +3,58 @@
 //! none of its grants.
 use super::*;
 
+/// Points the first file of `payload` at a copy of its bytes, its digests kept:
+/// in Lance's fragment alone (`another-file`), or in both lists under a name
+/// with a `/` (`nested-file`). The nested name is copied twice: where the bound
+/// path puts it, and where Lance joins it to `data/` as one segment.
+async fn point_at_copy(
+    store: &dyn object_store::ObjectStore,
+    ns: &object_store::path::Path,
+    payload: &mut fyrr_core::envelope::ContentPayload,
+    case: &str,
+    copy: &str,
+) {
+    let data = object_store::path::Path::from(format!("{ns}/dataset.lance/data"));
+    let file = &mut payload.fragments[0].files[0].path;
+    let bytes = (store.get(&object_store::path::Path::from(format!(
+        "{ns}/dataset.lance/{file}"
+    ))))
+    .await
+    .unwrap()
+    .bytes()
+    .await
+    .unwrap();
+    let name = match case {
+        "nested-file" => {
+            let name = format!("nested/{copy}");
+            store
+                .put(&data.clone().join(name.as_str()), bytes.clone().into())
+                .await
+                .unwrap();
+            *file = format!("data/{name}");
+            name
+        }
+        _ => copy.to_owned(),
+    };
+    let at = object_store::path::Path::from(format!("{data}/{name}"));
+    store.put(&at, bytes.into()).await.unwrap();
+    payload.fragments[0].lance_fragment["files"][0]["path"] = json!(name);
+}
+
+/// The reason of the rejection marker of `id`.
+async fn rejected_for(
+    store: &dyn object_store::ObjectStore,
+    ns: &object_store::path::Path,
+    id: &str,
+) -> String {
+    let path = ns.clone().join("rejections").join(format!("{id}.json"));
+    let marker: fyrr_core::envelope::RejectionMarker =
+        fyrr_reader::storage::read_contract(store, &path)
+            .await
+            .unwrap();
+    marker.reason
+}
+
 async fn rejected_authorization(kind: SyncKind) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -409,6 +461,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         ("declared-count", "r3"),
         ("duplicate-records", "r4"),
         ("another-file", "r5"),
+        ("nested-file", "r6"),
     ] {
         input(
             &root,
@@ -424,17 +477,8 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         let EnvelopePayload::Content(payload) = &mut envelope.payload else {
             unreachable!()
         };
-        if case == "another-file" {
-            // Its bound files intact, and Lance pointed at a copy of the same bytes.
-            let file = &payload.fragments[0].files[0].path;
-            let at =
-                |file: &str| object_store::path::Path::from(format!("{ns}/dataset.lance/{file}"));
-            let bytes = store.get(&at(file)).await.unwrap().bytes().await.unwrap();
-            store
-                .put(&at("data/copy.lance"), bytes.into())
-                .await
-                .unwrap();
-            payload.fragments[0].lance_fragment["files"][0]["path"] = json!("copy.lance");
+        if case.ends_with("-file") {
+            point_at_copy(store.as_ref(), &ns, payload, case, &format!("{case}.lance")).await;
         } else {
             payload.documents[0].records += 1;
         }
@@ -451,6 +495,10 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
             (false, true),
             "{case}"
         );
+        if case.ends_with("-file") {
+            let reason = rejected_for(store.as_ref(), &ns, &envelope.envelope_id).await;
+            assert_eq!(reason, "changed_rows_invalid", "{case}");
+        }
         assert_eq!(rows(&worker).await.num_rows(), 2);
         input(
             &root,
@@ -464,7 +512,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
 async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
-    for case in ["undeclared-row", "another-file"] {
+    for case in ["undeclared-row", "another-file", "nested-file"] {
         let (worker, commit, root) = fixture_host(768, false);
         initial(&root);
         worker_sync(&worker, &["incremental", "--kind", "content"]);
@@ -493,18 +541,8 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
                 continue;
             };
             assert_eq!(payload.documents.len(), 2);
-            if case == "another-file" {
-                // Its bound files intact, and Lance pointed at a copy of the same bytes.
-                let at = |file: &str| {
-                    object_store::path::Path::from(format!("{ns}/dataset.lance/{file}"))
-                };
-                let file = &payload.fragments[0].files[0].path;
-                let bytes = store.get(&at(file)).await.unwrap().bytes().await.unwrap();
-                store
-                    .put(&at(&format!("data/{copy}")), bytes.into())
-                    .await
-                    .unwrap();
-                payload.fragments[0].lance_fragment["files"][0]["path"] = json!(copy);
+            if case.ends_with("-file") {
+                point_at_copy(store.as_ref(), &ns, payload, case, &copy).await;
             } else {
                 payload.documents.retain(|d| d.root_id == "a");
             }
@@ -520,11 +558,13 @@ async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
             .unwrap()
             .unwrap();
         assert!(!damaged.is_empty());
-        if case == "another-file" {
+        if case.ends_with("-file") {
             // Refused on its own: the other sources publish, it adds no row.
-            assert!(result["publication_id"].is_string(), "{result}");
+            assert!(result["publication_id"].is_string(), "{case}: {result}");
             for id in &damaged {
-                assert_eq!(resolved(&commit, id).await, (false, true), "{id}");
+                assert_eq!(resolved(&commit, id).await, (false, true), "{case}: {id}");
+                let reason = rejected_for(store.as_ref(), &ns, id).await;
+                assert_eq!(reason, "changed_rows_invalid", "{case}: {id}");
             }
             assert_eq!(rows(&commit).await.num_rows(), 0);
         } else {

@@ -61,14 +61,19 @@ pub(crate) async fn verify_files(
     Ok(fragments)
 }
 /// Whether Lance reads `fragment` from exactly `files`, in their order: the data
-/// files the worker wrote under `data/`, and nothing else.
+/// files the worker wrote under `data/`, and nothing else. Each is one name
+/// directly under `data/`: Lance joins a name as one path segment, a bound path
+/// splits it at each `/`, so a nested name would name two objects.
 fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
     fragment.deletion_file.is_none()
         && fragment.overlays.is_empty()
         && fragment.files.len() == files.len()
         && fragment.files.iter().zip(files).all(|(read, bound)| {
             read.base_id.is_none()
+                && !read.path.is_empty()
+                && !read.path.contains('/')
                 && !read.path.contains("..")
+                && read.path != "."
                 && bound.path.strip_prefix("data/") == Some(read.path.as_str())
         })
 }
@@ -204,7 +209,7 @@ mod tests {
             "committed_version": 1,
         });
         type Change = fn(&mut Fragment, &mut Vec<FileRef>);
-        let cases: [(&str, Change); 8] = [
+        let cases: [(&str, Change); 12] = [
             ("another file", |f, _| f.files[1].path = "c.lance".into()),
             ("a file it did not bind", |_, b| drop(b.pop())),
             ("a file it bound and does not read", |f, _| {
@@ -215,6 +220,22 @@ mod tests {
             ("a parent", |f, b| {
                 f.files[0].path = "../a.lance".into();
                 b[0].path = "data/../a.lance".into();
+            }),
+            ("a nested name", |f, b| {
+                f.files[0].path = "nested/a.lance".into();
+                b[0].path = "data/nested/a.lance".into();
+            }),
+            ("a leading slash", |f, b| {
+                f.files[0].path = "/a.lance".into();
+                b[0].path = "data//a.lance".into();
+            }),
+            ("an empty name", |f, b| {
+                f.files[0].path = String::new();
+                b[0].path = "data/".into();
+            }),
+            ("the directory", |f, b| {
+                f.files[0].path = ".".into();
+                b[0].path = "data/.".into();
             }),
             ("a base path", |f, _| f.files[0].base_id = Some(1)),
             ("a deletion file", |f, _| {
