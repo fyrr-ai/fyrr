@@ -12,6 +12,9 @@ autotests = false
 [features]
 # Activated only by dev dependencies; shipping builds reject it.
 test-clock = []
+# The seeded inputs of `testgen`, for tests; unlike `test-clock` it builds in
+# release, as `cargo bench` does.
+testgen = []
 
 [dependencies]
 arrow-schema.workspace = true
@@ -28,6 +31,8 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+# The integration tests use `testgen`.
+fyrr-core = { workspace = true, features = ["testgen"] }
 jsonschema.workspace = true
 
 [lints]

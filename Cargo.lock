@@ -2559,6 +2559,7 @@ dependencies = [
  "arrow-schema",
  "base64 0.23.1",
  "chrono",
+ "fyrr-core",
  "hex",
  "jsonschema",
  "regex",

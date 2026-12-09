@@ -291,41 +291,6 @@ mod tests {
         })
     }
 
-    /// The `n`th string of `value`, an object key or a string value, in the
-    /// order of a walk; the count of strings when there are fewer.
-    fn replace_string(value: &mut serde_json::Value, n: &mut usize, with: &str) -> bool {
-        use serde_json::Value;
-        match value {
-            Value::String(text) => {
-                if *n == 0 {
-                    *text = with.to_owned();
-                    return true;
-                }
-                *n -= 1;
-            }
-            Value::Array(items) => {
-                return items.iter_mut().any(|item| replace_string(item, n, with));
-            }
-            Value::Object(members) => {
-                let keys: Vec<String> = members.keys().cloned().collect();
-                for key in keys {
-                    if *n == 0 {
-                        let member = members.remove(&key).unwrap_or(Value::Null);
-                        members.insert(with.to_owned(), member);
-                        return true;
-                    }
-                    *n -= 1;
-                    let member = members.get_mut(&key).unwrap_or_else(|| unreachable!());
-                    if replace_string(member, n, with) {
-                        return true;
-                    }
-                }
-            }
-            _ => {}
-        }
-        false
-    }
-
     /// Mutations of every golden document of `T`: a key or a string value
     /// replaced by one that carries the marker (with whitespace, controls,
     /// multibyte text, or past every bound), and then some bytes deleted,
@@ -345,32 +310,11 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{e}")))
                     .unwrap_or_else(|e| panic!("{path:?}: {e}"));
             for case in 0..400 {
-                let planted = match rng.below(4) {
-                    0 => MARKER.repeat(1 + rng.size(8_000) / MARKER.len()),
-                    1 => format!("{}{MARKER}{}", rng.text(3), rng.text(3)),
-                    _ => format!("x{MARKER}"),
-                };
+                let planted = rng.carrying(MARKER, 8_000);
                 let mut document = golden.clone();
-                let mut at = rng.index(400);
-                if !replace_string(&mut document, &mut at, &planted) {
-                    let mut last = rng.index(400 - at);
-                    replace_string(&mut document, &mut last, &planted);
-                }
+                rng.plant(&mut document, &planted);
                 let mut bytes = serde_json::to_vec(&document).unwrap_or_else(|e| panic!("{e}"));
-                if rng.chance(0.4) {
-                    for _ in 0..rng.between(1, 3) {
-                        let at = rng.index(bytes.len());
-                        match rng.below(4) {
-                            0 => drop(bytes.remove(at)),
-                            1 => bytes[at] = rng.next_u64().to_le_bytes()[0],
-                            2 => bytes.insert(at, *rng.pick(b"\"{}[],:0e-.\\ \x00\xff")),
-                            _ => bytes.truncate(at),
-                        }
-                        if bytes.is_empty() {
-                            break;
-                        }
-                    }
-                }
+                rng.damage(&mut bytes);
                 let shown = String::from_utf8_lossy(&bytes);
                 match parse_contract::<T>(&bytes) {
                     Err(error) => assert!(
