@@ -328,7 +328,9 @@ impl WriterEmbedding {
 /// error) the next batches go out one at a time; once a batch has failed, or
 /// `keep` refused it, none goes out, and the calls already sent finish and are
 /// kept before the first failure is returned. Each call retries on its own, so
-/// at most `BATCHES_AT_ONCE` × 4 attempts of a text are reserved at once.
+/// at most `BATCHES_AT_ONCE` × 4 attempts of a text are reserved at once. A
+/// client that has checked no model checks it first, once, counted into
+/// `stats[0]`, and its failure sends no batch.
 async fn embed_batches<'a, 'b>(
     client: &EmbeddingClient,
     batches: &[&'a [(String, &'b str)]],
@@ -336,6 +338,15 @@ async fn embed_batches<'a, 'b>(
     mut keep: impl FnMut(&'a [(String, &'b str)], Vec<Vec<f32>>) -> Result<()>,
 ) -> Result<()> {
     let retried = client.retried();
+    // A client that has checked no model (the write API's, which no `start()`
+    // checked) checks it here, once: inside the calls, each would check it
+    // with retries of its own.
+    if let Some(stats) = stats.first_mut() {
+        client
+            .verify_model(stats)
+            .await
+            .map_err(WriterError::from)?;
+    }
     let mut waiting = batches.iter().zip(stats.iter_mut());
     let mut sent = futures::stream::FuturesUnordered::new();
     let mut failed = None;

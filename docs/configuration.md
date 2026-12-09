@@ -141,8 +141,11 @@ The writer declares its spend before every call and reserves
 `max_call_microusd` even for an ambiguous timeout. It sends the batches of one
 text at most 4 at a time, and each call retries on its own (at most three
 retries, each reserving again), so up to 16 attempts of one text are reserved at
-once. After an attempt answered `429` or `5xx`, or failed in transport, the
-text's next batches go out one at a time; after a batch fails none goes out, the
+once. A client that has not checked the model yet (the write API's, at its first
+text) checks it before the first batch, once: up to 12 more attempts (the
+catalog, `GET models` and a probe embedding, each with its retries). After an
+attempt answered `429` or `5xx`, or failed in transport, the text's next
+batches go out one at a time; after a batch fails none goes out, the
 calls already sent finish and their vectors are cached, and the text fails.
 One provider may thus see 4 embedding calls for each text being embedded at
 once: up to 4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for
