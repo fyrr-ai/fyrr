@@ -382,7 +382,8 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
             .await,
         (200, json!({"upserted": 7, "deleted": 0}))
     );
-    let mut client = Mcp::open(&config);
+    let log = root.join("exact.stderr");
+    let mut client = Mcp::open_logged(&config, &log);
     let mut listed = |arguments: Value| -> Vec<String> {
         let mut arguments = arguments;
         arguments["output"] = json!("metadata");
@@ -432,6 +433,21 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
     error(
         client.call("search", json!({"query": "alpha", "exact": true})),
         "storage_unavailable",
+    );
+    // The client sees the closed code; the operator's log names the internal
+    // one: the provider's `502` is `embedding_unavailable`.
+    let logs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
     );
 
     // A cached text with no lexical match must still contribute its dense hit
