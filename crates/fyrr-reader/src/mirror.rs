@@ -151,9 +151,10 @@ struct Shared {
     /// digest, never in pages or past the mirror, until a checked copy is
     /// kept.
     refetch: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
-    /// Complete copies checked whole in this process, by blob path, as they
-    /// were then: a prewarm that finds one unchanged does not read it again.
-    checked_whole: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
+    /// Complete copies checked whole in this process, by blob path, with
+    /// their nodes as they were then: a prewarm that finds both unchanged
+    /// does not read the copy again.
+    checked_whole: std::sync::Mutex<BTreeMap<PathBuf, (CachedFile, CachedFile)>>,
     /// Requests that hold a pin of this mirror now. Warming downloads nothing
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
@@ -343,8 +344,21 @@ struct Opened {
     nodes: std::fs::File,
     metadata: std::fs::Metadata,
     digest: String,
-    /// The chunks of nodes the last run of a stream checked, for its next run.
-    checked: std::sync::Mutex<BTreeMap<u64, Vec<u8>>>,
+    /// The chunks of nodes the last run of a stream checked, for its next
+    /// run, with the pool bytes kept for them meanwhile.
+    checked: std::sync::Mutex<Carried>,
+}
+/// Node chunks a stream carries between runs, and their pool bytes.
+type Carried = (
+    BTreeMap<u64, Vec<u8>>,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+impl Opened {
+    /// The copy and its nodes as they are now.
+    fn fingerprints(&self) -> Option<(CachedFile, CachedFile)> {
+        let nodes = self.nodes.metadata().ok()?;
+        Some((CachedFile::of(&self.metadata), CachedFile::of(&nodes)))
+    }
 }
 
 /// The in-process lock and the host lock of a mirror directory, held
@@ -1326,12 +1340,18 @@ impl MirrorStore {
             }
             Self::remove_partial(&temporary)?;
             let need = nodes::nodes_len(size);
-            let evict = evict.load(Ordering::SeqCst);
-            let (_locked, room) = self.room(locked, need, evict).await.map_err(failure)?;
+            let evicting = evict.load(Ordering::SeqCst);
+            let (locked, room) = self.room(locked, need, evicting).await.map_err(failure)?;
             #[cfg(test)]
-            if !room && !evict {
+            if !room && !evicting {
                 self.shared.rebuild_room.wait_once().await;
             }
+            // A caller that may evict joined meanwhile: it makes room so.
+            let (_locked, room) = if !room && !evicting && evict.load(Ordering::SeqCst) {
+                self.room(locked, need, true).await.map_err(failure)?
+            } else {
+                (locked, room)
+            };
             // No nodes are written without room: the file goes instead.
             if !room {
                 self.discard_blob(path).map_err(failure)?;
@@ -1397,7 +1417,10 @@ impl MirrorStore {
         }
         std::fs::rename(&temporary, path.with_extension("nodes"))?;
         // Every byte of it was just hashed up to the digest.
-        crate::sync::lock(&self.shared.checked_whole).insert(path.to_owned(), fingerprint);
+        if let Some(nodes) = Self::file_fingerprint(&path.with_extension("nodes"))? {
+            crate::sync::lock(&self.shared.checked_whole)
+                .insert(path.to_owned(), (fingerprint, nodes));
+        }
         Ok(Rebuilt::Again)
     }
 
@@ -1455,7 +1478,17 @@ impl MirrorStore {
             async move {
                 let start = next.filter(|start| *start < end)?;
                 let stop = ((start / RUN + 1) * RUN).min(end);
-                let permit = reserve::small_pool(need).await;
+                // The chunks the previous run checked keep their pool bytes;
+                // this run takes the rest of its need.
+                let (checked, carried) = std::mem::take(&mut *crate::sync::lock(&opened.checked));
+                let permit = match carried {
+                    Some(mut carried) => {
+                        let held = u32::try_from(carried.num_permits()).unwrap_or(need);
+                        carried.merge(reserve::small_pool(need.saturating_sub(held)).await);
+                        carried
+                    }
+                    None => reserve::small_pool(need).await,
+                };
                 let file = opened.clone();
                 #[cfg(test)]
                 let carrying = mirror.clone();
@@ -1465,11 +1498,9 @@ impl MirrorStore {
                     .fail_verified_read
                     .swap(false, Ordering::SeqCst);
                 let read = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let mut permit = permit;
                     let mut cost = nodes::ReadCost::default();
-                    // The chunks the previous run checked, kept while one run
-                    // of the stream reads, so the pool's need covers them.
-                    let mut checked = std::mem::take(&mut *crate::sync::lock(&file.checked));
+                    let mut checked = checked;
                     let read = nodes::read_verified(
                         &file.blob,
                         &file.nodes,
@@ -1479,12 +1510,20 @@ impl MirrorStore {
                         &mut checked,
                         &mut cost,
                     );
+                    // The chunks this run used go on to the next with their
+                    // pool bytes; without enough of them, none go.
+                    let bytes: u64 = checked.values().map(|chunk| chunk.len() as u64).sum();
+                    let kept = permit.split(reserve::units(bytes));
+                    if kept.is_none() {
+                        checked.clear();
+                    }
                     #[cfg(test)]
                     {
-                        let carried = checked.values().map(|chunk| chunk.len() as u64).sum();
-                        *crate::sync::lock(&carrying.shared.carried) = (0, carried);
+                        let held = kept.as_ref().map_or(0, |kept| kept.num_permits());
+                        *crate::sync::lock(&carrying.shared.carried) =
+                            (reserve::bytes(held), if kept.is_some() { bytes } else { 0 });
                     }
-                    *crate::sync::lock(&file.checked) = checked;
+                    *crate::sync::lock(&file.checked) = (checked, kept);
                     #[cfg(test)]
                     let read = if failing {
                         Err(nodes::Corrupt::Io)
@@ -1704,7 +1743,9 @@ impl MirrorStore {
     /// or built nodes for was checked then. A page or chunk that fails is
     /// dropped as a read drops it.
     async fn checked_whole(&self, opened: Opened) -> bool {
-        let now = CachedFile::of(&opened.metadata);
+        let Some(now) = opened.fingerprints() else {
+            return false;
+        };
         if crate::sync::lock(&self.shared.checked_whole).get(&opened.path) == Some(&now) {
             return true;
         }

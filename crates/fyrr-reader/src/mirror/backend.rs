@@ -249,6 +249,8 @@ impl MirrorStore {
             self.record(&counters, Io::Hit, 1);
             return Ok(result);
         }
+        // A build of nodes that found the copy changed dropped it as corrupt.
+        let refetch = refetch || crate::sync::lock(&self.shared.refetch).contains(&file);
         // A sound copy of another length than the publication states, its
         // nodes naming that length, is stale: it goes, so that a range of
         // the file is read in pages as main reads it. One without such nodes
@@ -420,10 +422,22 @@ impl MirrorStore {
             let locked = self.locked().await.map_err(|_| Self::failure())?;
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             Self::remove_partial(&temporary_nodes).map_err(|_| Self::failure())?;
-            // The complete file supersedes any pages of the same object; their
-            // room is released before the complete file reserves its own.
-            self.remove_pages(&file).map_err(|_| Self::failure())?;
-            let (locked, room) = self.room(locked, whole, true).await?;
+            // The complete file supersedes any pages of the same object. Their
+            // room counts as free only for a copy that fits once they are
+            // gone; one without room leaves them to serve.
+            let paged: u64 = ["sparse", "map"]
+                .iter()
+                .filter_map(|extension| file.with_extension(extension).symlink_metadata().ok())
+                .map(|meta| meta.len())
+                .sum();
+            let (locked, fits) = self
+                .room(locked, whole.saturating_sub(paged), false)
+                .await?;
+            let (locked, room) = if fits {
+                (locked, true)
+            } else {
+                self.room(locked, whole, true).await?
+            };
             if !room {
                 if refetch {
                     return Err(Self::failure());
@@ -431,6 +445,7 @@ impl MirrorStore {
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
+            self.remove_pages(&file).map_err(|_| Self::failure())?;
             Self::reserve_download(&file, metadata.size)?
         };
         let mut nodes = nodes::NodesWriter::new(nodes, metadata.size);
@@ -526,8 +541,9 @@ impl MirrorStore {
             })?;
         // Every byte of it was hashed up to the digest as it arrived.
         crate::sync::lock(&self.shared.refetch).remove(&file);
-        crate::sync::lock(&self.shared.checked_whole)
-            .insert(file, CachedFile::of(&opened.metadata));
+        if let Some(fingerprints) = opened.fingerprints() {
+            crate::sync::lock(&self.shared.checked_whole).insert(file, fingerprints);
+        }
         self.blob_result(location, options, opened)
     }
 
