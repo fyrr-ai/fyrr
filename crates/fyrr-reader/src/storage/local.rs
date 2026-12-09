@@ -78,6 +78,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const VERSION: &str = "user.fyrr.version";
 
 const STORE: &str = "fyrr local storage";
+/// The deletes of one `delete_stream` in flight at once, each on its own
+/// blocking thread: the writer's `io::CONCURRENCY`, so a stream is no slower
+/// than the futures it replaced.
+const DELETE_CONCURRENCY: usize = 8;
 
 /// The error of opening a root that holds a marker of an earlier release.
 #[derive(Debug)]
@@ -1538,7 +1542,7 @@ impl ObjectStore for LocalStore {
     ) -> BoxStream<'static, Result<Path>> {
         let store = self.clone();
         locations
-            .then(move |location| {
+            .map(move |location| {
                 let store = store.clone();
                 async move {
                     let location = location?;
@@ -1547,6 +1551,7 @@ impl ObjectStore for LocalStore {
                         .await
                 }
             })
+            .buffered(DELETE_CONCURRENCY)
             .boxed()
     }
 

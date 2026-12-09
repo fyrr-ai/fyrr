@@ -1,8 +1,9 @@
 //! The object store of a test that intercepts one call: every method passes
-//! through to the store it wraps, except a `get_opts` or a `put_opts` the test
-//! hooks. A hook gets the wrapped store and the call's arguments. `get_ranges`
+//! through to the store it wraps, except a `get_opts`, a `put_opts` or a
+//! delete the test hooks. A hook gets the wrapped store and the call's arguments. `get_ranges`
 //! is deliberately not forwarded: the trait's default reads each range through
 //! `get_opts`, so the `on_get` hook sees ranged reads too.
+use futures::StreamExt;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use object_store::path::Path;
@@ -16,11 +17,13 @@ type Get = dyn Fn(Arc<dyn ObjectStore>, Path, GetOptions) -> BoxFuture<'static, 
 type Put = dyn Fn(Arc<dyn ObjectStore>, Path, PutPayload, PutOptions) -> BoxFuture<'static, Result<PutResult>>
     + Send
     + Sync;
+type Delete = dyn Fn(Arc<dyn ObjectStore>, Path) -> BoxFuture<'static, Result<Path>> + Send + Sync;
 
 pub struct Hooked {
     inner: Arc<dyn ObjectStore>,
     get: Option<Box<Get>>,
     put: Option<Box<Put>>,
+    delete: Option<Arc<Delete>>,
 }
 
 impl Hooked {
@@ -29,6 +32,7 @@ impl Hooked {
             inner,
             get: None,
             put: None,
+            delete: None,
         }
     }
     #[must_use]
@@ -54,6 +58,21 @@ impl Hooked {
     {
         self.put = Some(Box::new(move |inner, location, payload, options| {
             Box::pin(hook(inner, location, payload, options))
+        }));
+        self
+    }
+    /// Each path of a `delete_stream` goes through `hook`, one at a time and
+    /// in order, in place of the wrapped store's own `delete_stream`.
+    #[must_use]
+    pub fn on_delete<F>(
+        mut self,
+        hook: impl Fn(Arc<dyn ObjectStore>, Path) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<Path>> + Send + 'static,
+    {
+        self.delete = Some(Arc::new(move |inner, location| {
+            Box::pin(hook(inner, location))
         }));
         self
     }
@@ -100,7 +119,16 @@ impl ObjectStore for Hooked {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        self.inner.delete_stream(locations)
+        let Some(hook) = self.delete.clone() else {
+            return self.inner.delete_stream(locations);
+        };
+        let inner = self.inner.clone();
+        locations
+            .then(move |location| {
+                let (hook, inner) = (hook.clone(), inner.clone());
+                async move { hook(inner, location?).await }
+            })
+            .boxed()
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         self.inner.list(prefix)

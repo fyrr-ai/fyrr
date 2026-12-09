@@ -351,7 +351,9 @@ pub(super) async fn superseded_history(
 
 /// Deletes `objects` within the step that began at `start`, and counts them in
 /// `deleted`; false once the head published, since `objects` are superseded by
-/// what the publication of `head` names.
+/// what the publication of `head` names. Before each chunk it reads the head,
+/// and at every 64th delete of `deleted`, which runs across calls, the
+/// revocation boundary: a chunk ends there.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn delete_each(
     config: &Config,
@@ -364,19 +366,34 @@ pub(super) async fn delete_each(
     deleted: &mut usize,
 ) -> Result<bool> {
     let served = |head: &ServingHead| head.content.as_ref().map(|p| p.publication_id.clone());
-    let mut chunks = std::pin::pin!(objects.try_chunks(crate::io::DELETE_CHUNK));
-    while let Some(chunk) = chunks.try_next().await.map_err(|error| error.1)? {
-        if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
-            break;
+    let mut objects = std::pin::pin!(objects);
+    let mut chunk = Vec::new();
+    loop {
+        let next = objects.try_next().await?;
+        let last = next.is_none();
+        let room = crate::io::DELETE_CHUNK - *deleted % crate::io::DELETE_CHUNK;
+        chunk.extend(next);
+        if !last && chunk.len() < room {
+            continue;
         }
-        // The revocation boundary, and the head, before each chunk.
-        let current = boundary(config, lease, log_read).await?;
+        if chunk.is_empty()
+            || start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration()
+        {
+            return Ok(true);
+        }
+        let current = if deleted.is_multiple_of(crate::io::DELETE_CHUNK) {
+            boundary(config, lease, log_read).await?
+        } else {
+            lease.head().await?
+        };
         if served(&current) != served(head) {
             return Ok(false);
         }
-        *deleted += crate::io::delete_all(store, chunk).await?;
+        *deleted += crate::io::delete_all(store, chunk.drain(..)).await?;
+        if last {
+            return Ok(true);
+        }
     }
-    Ok(true)
 }
 
 /// The keys of the `grants/`, `directory/` and `members/` objects that nothing
@@ -866,6 +883,66 @@ mod tests {
         left.sort();
         assert_eq!(listed().await, left);
         assert!(!listed().await.contains(&other_bytes) && !listed().await.contains(&no_file));
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A deletion reads the head before each chunk, and a chunk ends at every
+    /// 64th delete of the count, which runs across calls: once a publication
+    /// lands at a chunk's end, no delete of the next chunk is sent.
+    #[tokio::test]
+    async fn a_deletion_stops_at_the_chunk_after_a_publication() {
+        let (config, root) = crate::lease::tests::created("delete-each-stop").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let fixture: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        // Deleted before the call, objects, deletes sent.
+        for (before, count, sent) in [(0, 70, 64), (60, 10, 4)] {
+            let head = lease.head().await.unwrap();
+            let mut published = head.clone();
+            published.content = match &head.content {
+                Some(_) => None,
+                None => fixture.content.clone(),
+            };
+            let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let objects: Vec<_> = (0..count).map(|i| Path::from(format!("o/{i}"))).collect();
+            for object in &objects {
+                inner.put(object, "x".into()).await.unwrap();
+            }
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete({
+                let (lease, calls) = (lease.clone(), calls.clone());
+                move |inner, location| {
+                    let (lease, published) = (lease.clone(), published.clone());
+                    let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    async move {
+                        if call == sent {
+                            lease.publish(published).await.unwrap();
+                        }
+                        inner.delete(&location).await.map(|()| location)
+                    }
+                }
+            });
+            let mut deleted = before;
+            let objects = futures::stream::iter(objects.into_iter().map(Ok));
+            let (mut log_read, start) = (commit::Read::default(), std::time::Instant::now());
+            let done = delete_each(
+                &config,
+                &lease,
+                &mut log_read,
+                &head,
+                &store,
+                start,
+                objects,
+                &mut deleted,
+            );
+            assert!(!done.await.unwrap(), "{before}");
+            assert_eq!(deleted, before + sent, "{before}");
+            let left: Vec<_> = inner.list(None).try_collect().await.unwrap();
+            assert_eq!(left.len(), count - sent, "{before}");
+        }
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

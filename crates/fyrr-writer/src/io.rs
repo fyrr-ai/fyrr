@@ -3,6 +3,8 @@ use crate::{Result, WriterError};
 use futures::{StreamExt, stream::FuturesUnordered};
 use object_store::{ObjectStore, path::Path};
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(crate) const CONCURRENCY: usize = 8;
 /// The objects a caller deletes between two checks of its lease, fence or head:
@@ -11,27 +13,31 @@ pub(crate) const CONCURRENCY: usize = 8;
 pub(crate) const DELETE_CHUNK: usize = 64;
 
 /// Deletes `paths` through `delete_stream`, and returns how many are gone; one
-/// that is not there is gone too. Like [`bounded`], it joins every delete it
-/// started before it returns the first error.
+/// that is not there is gone too. After the first error it starts no more
+/// deletes, joins the ones in flight, and returns that error.
 pub(crate) async fn delete_all(
     store: &dyn ObjectStore,
     paths: impl IntoIterator<Item = Path>,
 ) -> Result<usize> {
-    let paths: Vec<_> = paths.into_iter().map(Ok).collect();
-    let mut results = store.delete_stream(futures::stream::iter(paths).boxed());
-    let (mut gone, mut failure) = (0, None);
+    let failed = Arc::new(AtomicBool::new(false));
+    let paths: Vec<_> = paths.into_iter().collect();
+    let open = failed.clone();
+    let paths = futures::stream::iter(paths)
+        .take_while(move |_| std::future::ready(!open.load(Ordering::Relaxed)))
+        .map(Ok)
+        .boxed();
+    let mut results = store.delete_stream(paths);
+    let mut gone = 0;
     while let Some(result) = results.next().await {
         match result {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => gone += 1,
-            Err(_) => {
-                failure.get_or_insert(WriterError::StorageUnavailable);
-            }
+            Err(_) => failed.store(true, Ordering::Relaxed),
         }
     }
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(gone),
+    if failed.load(Ordering::Relaxed) {
+        return Err(WriterError::StorageUnavailable);
     }
+    Ok(gone)
 }
 
 pub(crate) async fn bounded<I, F, Fut, T>(items: I, mut operation: F) -> Result<Vec<T>>
@@ -65,5 +71,40 @@ where
     match failure {
         Some(error) => Err(error),
         None => Ok(values),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed delete starts no more: the paths after it stay, and the error
+    /// is returned; one that is not there counts as gone.
+    #[tokio::test]
+    async fn a_failed_delete_starts_no_more() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let paths: Vec<_> = (0..6).map(|i| Path::from(format!("o/{i}"))).collect();
+        for path in &paths[1..] {
+            inner.put(path, "x".into()).await.unwrap();
+        }
+        let store = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete(
+            |inner, location| async move {
+                if location.as_ref() == "o/2" {
+                    return Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "refused".into(),
+                    });
+                }
+                inner.delete(&location).await.map(|()| location)
+            },
+        );
+        assert_eq!(delete_all(&store, paths[..2].to_vec()).await, Ok(2));
+        assert_eq!(
+            delete_all(&store, paths[2..].to_vec()).await,
+            Err(WriterError::StorageUnavailable)
+        );
+        for path in &paths[2..] {
+            assert!(inner.head(path).await.is_ok(), "{path}");
+        }
     }
 }
