@@ -285,6 +285,19 @@ async fn identity_http_json_routes_share_the_mcp_gates_on_storage() {
         let answer = response.json::<Value>().await.unwrap();
         assert_eq!(answer["error"]["code"], -32600, "{envelope}: {answer}");
     }
+    // The reader's own answer to a repeated member of the message names no
+    // id, as JSON-RPC asks: `"id": null`.
+    let response = mcp(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"query":"fixture query"}},"x":1,"x":2}"#.to_owned(),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"jsonrpc": "2.0", "id": null, "error": {
+            "code": -32600, "message": "a member of the message is named twice"
+        }})
+    );
     refusal(
         post(&reader, &tokens[1], &fetch, &json!({"cursor":"untrusted"})).await,
         409,

@@ -465,3 +465,22 @@ fn a_refused_call_is_forwarded_under_its_id() {
         assert_eq!(forwarded["method"], "tools/call", "{body}");
     }
 }
+
+/// A message that names one of its own members twice is answered as no valid
+/// request only after authentication; before it, the boundary reads it as
+/// main did, as rmcp parses it: a cancellation so named takes a control slot
+/// and its limits as any other (#1082).
+#[test]
+fn a_message_that_repeats_its_own_member_is_read_as_before_until_authenticated() {
+    use rmcp::model::ClientJsonRpcMessage;
+    let body = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1},"x":1,"x":2}"#;
+    let read = mcp_call(body.as_bytes());
+    assert!(read.invalid, "{body}");
+    assert!(cancellation_of(&read.message).is_some(), "{body}");
+    let main = serde_json::from_slice::<ClientJsonRpcMessage>(body.as_bytes()).ok();
+    assert_eq!(
+        serde_json::to_value(&read.message).unwrap(),
+        serde_json::to_value(&main).unwrap(),
+        "{body}"
+    );
+}
