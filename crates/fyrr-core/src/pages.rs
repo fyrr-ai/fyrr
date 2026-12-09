@@ -43,16 +43,105 @@ const TRAILER_MAGIC: &[u8; 8] = b"FYRRPGS1";
 /// The entries of each level of the tree of a file of `len` bytes, level 0
 /// first and the top last; none for an empty file.
 pub fn levels(len: u64) -> Vec<u64> {
-    let mut entries = len.div_ceil(PAGE_BYTES as u64);
+    levels_in(len, PAGE_BYTES, CHUNK_ENTRIES)
+}
+
+/// [`levels`] of a tree of another shape.
+fn levels_in(len: u64, page_bytes: usize, chunk_entries: usize) -> Vec<u64> {
+    let mut entries = len.div_ceil(page_bytes as u64);
     let mut levels = Vec::new();
     if entries > 0 {
         levels.push(entries);
     }
-    while entries > CHUNK_ENTRIES as u64 {
-        entries = entries.div_ceil(CHUNK_ENTRIES as u64);
+    while entries > chunk_entries as u64 {
+        entries = entries.div_ceil(chunk_entries as u64);
         levels.push(entries);
     }
     levels
+}
+
+/// Where each level of the tree of a file of `len` bytes starts in its nodes,
+/// the levels laid out as in a sidecar (level 0 first): level `k` starts at
+/// 16 × the entries of the levels below it.
+pub fn level_offsets(len: u64) -> Vec<u64> {
+    offsets(&levels(len))
+}
+
+fn offsets(levels: &[u64]) -> Vec<u64> {
+    levels
+        .iter()
+        .scan(0, |below, &entries| {
+            let start = *below;
+            *below += entries * ENTRY_BYTES as u64;
+            Some(start)
+        })
+        .collect()
+}
+
+/// A chunk of the nodes of a file: the bytes it covers, and what checks it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chunk {
+    /// Its bytes in the nodes, laid out as [`level_offsets`] gives.
+    pub bytes: std::ops::Range<u64>,
+    /// Where its entry in the level above lies in the nodes; `None` for the
+    /// top level, which the digest checks.
+    pub parent: Option<u64>,
+}
+
+/// The chunk of level `level` that holds entry `index` of that level, in the
+/// tree of a file of `len` bytes; `None` past the tree. Every chunk is
+/// [`CHUNK_ENTRIES`] entries but the last of a level, and the top, which is
+/// the whole top level.
+pub fn chunk_of(len: u64, level: usize, index: u64) -> Option<Chunk> {
+    chunk_in(&levels(len), CHUNK_ENTRIES, level, index)
+}
+
+fn chunk_in(levels: &[u64], chunk_entries: usize, level: usize, index: u64) -> Option<Chunk> {
+    let entries = *levels.get(level)?;
+    if index >= entries {
+        return None;
+    }
+    let offsets = offsets(levels);
+    let at = |level: usize, entry: u64| offsets[level] + entry * ENTRY_BYTES as u64;
+    if level + 1 == levels.len() {
+        return Some(Chunk {
+            bytes: at(level, 0)..at(level, entries),
+            parent: None,
+        });
+    }
+    let chunk = index / chunk_entries as u64;
+    let first = chunk * chunk_entries as u64;
+    let end = (first + chunk_entries as u64).min(entries);
+    Some(Chunk {
+        bytes: at(level, first)..at(level, end),
+        parent: Some(at(level + 1, chunk)),
+    })
+}
+
+/// What a page of a file or a chunk of its nodes is checked against.
+#[derive(Debug, Clone, Copy)]
+pub enum Parent<'a> {
+    /// Its entry one level up: the first 16 bytes of its SHA-256.
+    Entry(&'a [u8]),
+    /// The file's digest, for the top level: its whole SHA-256.
+    Root(&'a str),
+}
+
+/// Whether `bytes`, a page of a file or a chunk of its nodes, is the one
+/// `parent` names. A page is checked against its level-0 entry, a chunk
+/// against its entry in the level above, and the top level against the whole
+/// SHA-256 the digest names, not its first 16 bytes. Checking every chunk up
+/// to the top authenticates a page against the digest alone.
+pub fn authentic(bytes: &[u8], parent: Parent<'_>) -> bool {
+    let hash = Sha256::digest(bytes);
+    match parent {
+        Parent::Entry(entry) => entry.len() == ENTRY_BYTES && hash[..ENTRY_BYTES] == *entry,
+        Parent::Root(digest) => {
+            let mut root = [0; 32];
+            root_hex(digest).is_some_and(|hex| hex::decode_to_slice(hex, &mut root).is_ok())
+                && hash[..] == root
+        }
+    }
 }
 
 /// Bytes of the sidecar of a file of `len` bytes.
