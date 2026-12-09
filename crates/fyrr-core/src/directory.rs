@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, is_hashed};
 use crate::{Contract, SchemaVersion};
 
+/// The directory-snapshot contract version written by this build.
+pub(crate) const DIRECTORY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 1);
+
 /// The default bound of the sealed SCIM state, as JSON; `identity.max_state_bytes`
 /// sets it. Every SCIM change writes the whole state again.
 pub(crate) const DEFAULT_MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
@@ -79,7 +82,7 @@ pub struct AccountLink {
 
 impl Contract for DirectorySnapshot {
     const NAME: &'static str = "directory-snapshot";
-    const VERSION: SchemaVersion = SchemaVersion::new(1, 1);
+    const VERSION: SchemaVersion = DIRECTORY_CONTRACT_VERSION;
     fn validate(&self) -> Result<(), String> {
         crate::limits::check_id("namespace", &self.namespace)?;
         crate::limits::check_id("provider", &self.provider)?;

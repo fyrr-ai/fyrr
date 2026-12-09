@@ -59,7 +59,7 @@
         "list",
         "admin"
       ],
-      "description": "What an API key may do over HTTP. `list`, `write` and `admin` name roles\nof routes that do not exist yet; a key holds them so that the routes need\nno new key format."
+      "description": "What an API key may do over HTTP: `read` searches, fetches, aggregates and\nprewarms; `list` lists namespaces and reports, as `admin` may; `write`\nwrites documents through the writer's routes; `admin` runs the writer's\nadmin routes and, with `read`, `recall`."
     }
   },
   "x-fyrr-contract": "api-keys-artifact",

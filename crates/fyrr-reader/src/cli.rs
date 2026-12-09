@@ -26,9 +26,19 @@ pub enum ReaderCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Text per hit.
-        #[arg(long, value_enum, default_value_t = OutputMode::Excerpt)]
+        #[arg(long, default_value = "excerpt", value_parser = output_mode())]
         output: OutputMode,
     },
+}
+
+/// The values of `--output`, by their names in the tool contract: `fyrr-core`
+/// knows no command line.
+const OUTPUT_MODES: [&str; 3] = ["metadata", "excerpt", "content"];
+
+fn output_mode() -> impl clap::builder::TypedValueParser<Value = OutputMode> {
+    use clap::builder::TypedValueParser;
+    clap::builder::PossibleValuesParser::new(OUTPUT_MODES)
+        .map(|mode| serde_json::from_value(mode.into()).expect("a listed output mode"))
 }
 
 /// Runs a reader command.
@@ -143,5 +153,27 @@ pub(crate) fn finish(result: Result<()>) -> ExitCode {
             }
             ExitCode::from(exit::FAILURE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// `--output` lists every output mode of the search tool, by its name there.
+    #[test]
+    fn output_lists_the_modes_of_the_search_tool() {
+        let tools = fyrr_core::mcp::tools_list();
+        let search = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "search")
+            .unwrap();
+        let modes: Vec<&str> = search["inputSchema"]["properties"]["output"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(modes, super::OUTPUT_MODES);
     }
 }
