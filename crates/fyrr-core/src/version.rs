@@ -175,15 +175,18 @@ pub(crate) fn check_compatible(
 ///
 /// An object that reads as `T` at once, of a contract that does not check its
 /// members, is judged by the version it holds, with nothing more read: one
-/// pass over the bytes. Any other document is read as before, its members
-/// first, with no tree of the body, for the version and `check_document`; then
-/// as `T` from its bytes, so a data error has its line and column. Both ways
-/// read every document to the same value or the same refusal; an array, which
-/// `T` would read by position, never takes the first.
+/// pass over the bytes after a check that all of them are UTF-8, which the
+/// typed read does not make of a member it skips. Any other document is read
+/// as before, its members first, with no tree of the body, for the version
+/// and `check_document`; then as `T` from its bytes, so a data error has its
+/// line and column. Both ways read every document to the same value or the
+/// same refusal; an array, which `T` would read by position, never takes the
+/// first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
     if !T::CHECKS_DOCUMENT
         && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
-        && let Ok(document) = serde_json::from_slice::<T>(bytes)
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Ok(document) = serde_json::from_str::<T>(text)
     {
         check_compatible(T::NAME, T::VERSION, document.schema_version())?;
         return validated(document);
