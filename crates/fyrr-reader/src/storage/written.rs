@@ -42,14 +42,13 @@ pub struct Sidecar {
 /// built by the writer. It is shared by every namespace the process writes.
 pub const SIDECAR_BUDGET_BYTES: usize = 64 << 20;
 
-/// [`SIDECAR_BUDGET_BYTES`]; debug builds take `FYRR_TEST_SIDECAR_BUDGET_BYTES`
-/// instead, so that a test can make it small.
+/// [`SIDECAR_BUDGET_BYTES`]; debug builds take
+/// [`Knob::SidecarBudgetBytes`](fyrr_core::knobs::Knob::SidecarBudgetBytes) instead, so that a
+/// test can make it small.
 pub fn budget_bytes() -> usize {
-    let forced = cfg!(debug_assertions)
-        .then(|| std::env::var("FYRR_TEST_SIDECAR_BUDGET_BYTES").ok())
-        .flatten()
-        .and_then(|bytes| bytes.parse().ok());
-    forced.unwrap_or(SIDECAR_BUDGET_BYTES)
+    fyrr_core::knobs::Knob::SidecarBudgetBytes
+        .value()
+        .unwrap_or(SIDECAR_BUDGET_BYTES)
 }
 
 /// The sidecar budget of this process, in bytes. A permit is taken without

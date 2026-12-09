@@ -1551,7 +1551,9 @@ fn point(point: Point<'_>, path: &std::path::Path) -> std::io::Result<()> {
             Point::Existing => sync::existing(path)?,
             Point::Unlinked | Point::Removed => sync::unlinked(path)?,
             Point::Acknowledged(operation) => sync::acknowledged(operation, path)?,
-            Point::Synced(file) if std::env::var_os("FYRR_TEST_SYNC_LOG").is_some() => {
+            Point::Synced(file)
+                if std::env::var_os(fyrr_core::knobs::Knob::SyncLog.variable()).is_some() =>
+            {
                 sync::synced(path, file.metadata()?.is_dir())?;
             }
             _ => {}

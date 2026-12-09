@@ -26,6 +26,7 @@ pub mod directory;
 pub mod envelope;
 pub mod http_api;
 pub mod identity;
+pub mod knobs;
 pub mod limits;
 pub mod mcp;
 pub mod pages;

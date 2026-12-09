@@ -5,6 +5,7 @@ use crate::{Result, WriterError};
 use chrono::Utc;
 use futures::FutureExt;
 use fyrr_core::config::Config;
+use fyrr_core::knobs::Knob;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 
 // Rows × partitions × dimensions that a step encodes per second: a row is compared with every
@@ -58,11 +59,11 @@ pub(super) enum Work<'a> {
 }
 
 /// The seconds `work` takes at the slowest rates measured, the one estimate every step, the
-/// compaction and `due` decide by. With `FYRR_TEST_STEP_ROWS` (debug builds) an encoded, copied or
+/// compaction and `due` decide by. With [`Knob::StepRows`] (debug builds) an encoded, copied or
 /// merged row costs one and the rest nothing, so that a test does not depend on how fast its host
 /// is.
 pub(super) fn step_cost(work: Work) -> f64 {
-    let test = test_env::<u64>("FYRR_TEST_STEP_ROWS").is_some();
+    let test = Knob::StepRows.value::<u64>().is_some();
     match work {
         Work::Encode { rows, models } if test => (rows * models.len().max(1) as u64) as f64,
         Work::Encode { rows, models } => {
@@ -73,7 +74,8 @@ pub(super) fn step_cost(work: Work) -> f64 {
                 / ENCODE_DISTANCES_PER_SECOND
         }
         Work::Copy { rows, .. } if test => rows as f64,
-        Work::Text { rows, bytes } if test => test_env::<f64>("FYRR_TEST_TEXT_ROW_BYTES")
+        Work::Text { rows, bytes } if test => Knob::TextRowBytes
+            .value::<f64>()
             .map_or(rows as f64, |row| bytes as f64 / row),
         Work::Train { .. } | Work::Rewrite { .. } if test => 0.0,
         Work::Rewrite { bytes } => bytes as f64 / REWRITE_BYTES_PER_SECOND,
@@ -94,7 +96,7 @@ pub(super) fn step_cost(work: Work) -> f64 {
 /// What a step's main work may cost: half of `step_max_duration`, in the units of `step_cost`.
 /// The other half covers opening the segments, writing the version and publishing it.
 pub(super) fn step_budget(config: &Config) -> f64 {
-    test_env::<u64>("FYRR_TEST_STEP_ROWS").map_or_else(
+    Knob::StepRows.value::<u64>().map_or_else(
         || {
             config
                 .writer
@@ -123,22 +125,6 @@ pub(super) fn within_step<T>(
 /// The time since `at`; none if `at` is in the future.
 pub(crate) fn age(at: chrono::DateTime<Utc>) -> Option<std::time::Duration> {
     (fyrr_core::clock::now() - at).to_std().ok()
-}
-
-/// Debug builds only: the test variable `name`, so that a test of small namespaces does not
-/// depend on how fast its host is. `FYRR_TEST_STEP_ROWS` fixes the rows a step encodes; with it,
-/// `FYRR_TEST_TEXT_ROW_BYTES` bytes of full-text files cost as much as a row.
-/// `FYRR_TEST_VECTOR_STEPS` ends a run's vector index steps after that many, so that a test can
-/// leave an index between two models. `FYRR_TEST_MODEL_PARTITIONS` is the most partitions a model
-/// grows to, as if training more did not fit a step.
-pub(super) fn test_env<T: std::str::FromStr>(name: &str) -> Option<T> {
-    if cfg!(debug_assertions) {
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.parse().ok())
-    } else {
-        None
-    }
 }
 
 /// The most rows of which `work` (given for one row) fits `budget`, at least 1.
@@ -173,7 +159,7 @@ pub(super) fn largest_model(config: &Config, dimensions: usize) -> usize {
     let fits = rows_within(step_budget(config), one) as f64;
     usize::try_from(rows_within(fits.sqrt(), 1.0))
         .unwrap_or(ceiling)
-        .min(test_env("FYRR_TEST_MODEL_PARTITIONS").unwrap_or(ceiling))
+        .min(Knob::ModelPartitions.value().unwrap_or(ceiling))
         .min(ceiling)
 }
 

@@ -254,8 +254,8 @@ pub(super) fn storage(config: &Path) -> PathBuf {
 }
 
 /// A debug build's writer that refuses to read a file back to take its digest:
-/// a publication that needs one fails `file_inventory_unavailable`.
-pub(super) const NO_READ_BACK: (&str, &str) = ("FYRR_TEST_NO_READ_BACK", "1");
+/// a publication that needs one fails, and its writes are not published.
+pub(super) const NO_READ_BACK: (&str, &str) = (fyrr_core::knobs::Knob::NoReadBack.variable(), "1");
 
 /// Every file the served publication lists has the size and digest of its bytes
 /// in storage ([`fyrr_core::pages`]), on local storage, and each one above the
