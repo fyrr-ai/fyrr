@@ -15,6 +15,9 @@ mod dataset;
 mod durability;
 #[path = "storage/head_cache.rs"]
 mod head_cache;
+#[cfg(any(test, feature = "test-store"))]
+#[path = "storage/hooked.rs"]
+pub mod hooked;
 #[path = "storage/stores.rs"]
 mod stores;
 #[path = "storage/written.rs"]
