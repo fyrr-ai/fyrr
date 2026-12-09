@@ -131,6 +131,14 @@ pulls publish no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  A change has 30 seconds to read what is published and build its state;
+  past them it answers `503` and publishes nothing, which a provider
+  retries. The head write that publishes a change is not under that
+  deadline: once sent, it is awaited. When it fails, the stored head says
+  whether the change was published, and the change is answered by that
+  outcome. A change whose publication can no longer be told answers
+  `500`: it may be published, so check the resource before repeating
+  the change.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
   `fyrr writer sync --directory` publishes the file at once. A pull publishes

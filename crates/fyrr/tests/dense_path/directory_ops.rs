@@ -260,6 +260,57 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     assert!(state(&commit).await.identity.generation > before.generation);
 }
 
+/// A SCIM change whose head write storage takes, but answers only after the
+/// change's 30 s deadline, is published, and the client is told so (#1116): a
+/// `503` would have a provider repeat a create that answers `409` for the user
+/// it made.
+#[tokio::test]
+#[ignore = "writer HTTP and real S3; scripts/ci"]
+async fn identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3()
+ {
+    let (worker, commit, root) = super::incremental_source::fixture_on(Backend::S3);
+    publish_initial(&worker, &commit, &root);
+    // Configured once, then served through a proxy that holds the response of
+    // the head write that publishes the change.
+    drop(Service::start(&commit, &root).await);
+    let before = state(&commit).await.identity.generation;
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["identity"]["generation"] == before + 1)
+    });
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let fault = super::boundary::proxied(&commit, &endpoint);
+    let service = Service::start(&fault, &root).await;
+    let held = std::thread::spawn(move || {
+        gate.entered();
+        std::thread::sleep(Duration::from_secs(35));
+        gate.release();
+        gate
+    });
+    let created = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("held@example.test"),
+            None,
+            201,
+        )
+        .await;
+    drop(held.join().unwrap());
+    assert_eq!(state(&commit).await.identity.generation, before + 1);
+    let listed = service
+        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+        .await;
+    assert_eq!(listed["Resources"][0]["id"], created["id"]);
+}
+
 #[tokio::test]
 #[ignore = "owned Keycloak, writer HTTP/MCP and RustFS; scripts/ci"]
 async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage() {
