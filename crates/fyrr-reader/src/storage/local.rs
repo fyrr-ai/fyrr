@@ -237,6 +237,10 @@ fn is_symlink(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Symlink
 }
 
+fn is_directory(entry: &rustix::fs::Stat) -> bool {
+    rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Directory
+}
+
 fn is_regular(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::RegularFile
 }
@@ -475,7 +479,16 @@ impl LocalStore {
     /// so the result is beneath the root whatever happens to the tree
     /// meanwhile. `create` makes missing directories private.
     fn chain(&self, names: &[String], create: bool) -> std::io::Result<Vec<Directory>> {
-        let mut chain = vec![self.root_directory()?];
+        Self::chain_below(self.root_directory()?, names, create)
+    }
+
+    /// [`chain`](Self::chain) from `root`, a root descriptor already checked.
+    fn chain_below(
+        root: Directory,
+        names: &[String],
+        create: bool,
+    ) -> std::io::Result<Vec<Directory>> {
+        let mut chain = vec![root];
         for name in names {
             let above = chain.last().expect("the chain starts at the root");
             let below = Self::descend(above, name, create)?;
@@ -513,7 +526,9 @@ impl LocalStore {
                     Ok(Some(entry)) if is_symlink(&entry) => {
                         std::io::Error::other("symlink in storage path")
                     }
-                    Ok(Some(_)) => std::io::Error::from(ErrorKind::NotADirectory),
+                    Ok(Some(entry)) if !is_directory(&entry) => {
+                        std::io::Error::from(ErrorKind::NotADirectory)
+                    }
                     _ => error.into(),
                 });
             }
@@ -525,12 +540,20 @@ impl LocalStore {
     }
 
     fn place(&self, location: &Path, create: bool) -> Result<Place> {
+        self.place_below(None, location, create)
+    }
+
+    /// [`place`](Self::place), from `root` when it is a root descriptor already
+    /// checked.
+    fn place_below(&self, root: Option<Directory>, location: &Path, create: bool) -> Result<Place> {
         let mut names = self.names(location)?;
         let name = names.pop().expect("an object has a name");
         let path = self.inner.path_to_filesystem(location)?;
-        let chain = self
-            .chain(&names, create)
-            .map_err(|error| failure(&path, error))?;
+        let chain = match root {
+            Some(root) => Self::chain_below(root, &names, create),
+            None => self.chain(&names, create),
+        }
+        .map_err(|error| failure(&path, error))?;
         Ok(Place {
             chain,
             names,
@@ -799,9 +822,7 @@ impl LocalStore {
                 Err(error) => return Err(error.into()),
             };
             let opened = rustix::fs::fstat(&file)?;
-            if rustix::fs::FileType::from_raw_mode(opened.st_mode)
-                == rustix::fs::FileType::Directory
-            {
+            if is_directory(&opened) {
                 return Err(ErrorKind::IsADirectory.into());
             }
             if !is_regular(&opened) {
@@ -1166,9 +1187,16 @@ impl LocalStore {
     }
 
     /// Deleting a key no object is at succeeds, as on S3: a missing one, and
-    /// one no file can be at ([`no_object`]).
+    /// one no file can be at ([`no_object`]). That is judged only below a root
+    /// that still names the held one: a root that changed fails the delete.
     fn delete_blocking(&self, location: &Path) -> Result<()> {
-        let place = match self.place(location, false) {
+        let root = self.root_directory().map_err(|_| {
+            failure(
+                &self.root_path,
+                std::io::Error::other("storage root changed"),
+            )
+        })?;
+        let place = match self.place_below(Some(root), location, false) {
             Ok(place) => place,
             Err(Error::NotFound { .. }) => return Ok(()),
             Err(Error::Generic { source, .. })
