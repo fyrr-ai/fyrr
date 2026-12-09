@@ -236,6 +236,10 @@
       "shard": 1,
       "seconds": 9.0
     },
+    "full:fyrr:test:integration/dense_path::write_api::identity_the_documented_paths_are_the_served_ones_on_storage": {
+      "shard": 3,
+      "seconds": 10.0
+    },
     "full:fyrr:test:integration/dense_path::write_api::leases::identity_write_api_a_publication_refused_after_a_stop_is_logged_on_storage": {
       "shard": 1,
       "seconds": 4.9

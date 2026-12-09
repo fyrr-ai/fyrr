@@ -94,6 +94,18 @@ fn retry_after(mut response: Response) -> Response {
 /// are not filtered by row permissions.
 const LIST_ROLES: &[ApiKeyRole] = &[ApiKeyRole::Admin, ApiKeyRole::List];
 
+/// The reader's `/v1/` routes, method and path: the ones `schemas/openapi.json`
+/// tags `reader`, which a test checks (#1086).
+pub const V1_ROUTES: [(&str, &str); 7] = [
+    ("POST", "/v1/namespaces/{namespace}/query"),
+    ("POST", "/v1/namespaces/{namespace}/fetch"),
+    ("POST", "/v1/namespaces/{namespace}/aggregate"),
+    ("POST", "/v1/namespaces/{namespace}/recall"),
+    ("POST", "/v1/namespaces/{namespace}/prewarm"),
+    ("GET", "/v1/namespaces/{namespace}"),
+    ("GET", "/v1/namespaces"),
+];
+
 /// A JSON route: what it runs, the roles an API key needs one of for it and how
 /// its body is read. `POST /v1/namespaces/{namespace}/query`, `.../fetch`,
 /// `.../aggregate` and `.../prewarm` need `read`, `.../recall` needs `admin`
@@ -1149,14 +1161,16 @@ pub(crate) async fn serve(
             .route("/.well-known/oauth-protected-resource", get(metadata))
             .route("/.well-known/oauth-protected-resource/mcp", get(metadata));
     }
-    router = router
-        .route("/v1/namespaces/{namespace}/query", post(tool_json))
-        .route("/v1/namespaces/{namespace}/fetch", post(tool_json))
-        .route("/v1/namespaces/{namespace}/aggregate", post(tool_json))
-        .route("/v1/namespaces/{namespace}/recall", post(tool_json))
-        .route("/v1/namespaces/{namespace}/prewarm", post(prewarm))
-        .route("/v1/namespaces/{namespace}", get(tool_json))
-        .route("/v1/namespaces", get(list_namespaces));
+    for (method, path) in V1_ROUTES {
+        let route = match (method, path) {
+            ("GET", "/v1/namespaces") => get(list_namespaces),
+            ("POST", "/v1/namespaces/{namespace}/prewarm") => post(prewarm),
+            ("GET", _) => get(tool_json),
+            ("POST", _) => post(tool_json),
+            _ => unreachable!("{method} {path}: no handler"),
+        };
+        router = router.route(path, route);
+    }
     if h.operator_credential.is_some() {
         router = router.route("/admin/refresh", post(refresh));
     }
