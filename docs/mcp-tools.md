@@ -301,7 +301,9 @@ to the namespace, the subject, and the pinned content version, and expire
 after 15 minutes. Tampering, another subject or namespace (one deleted and
 created again is another), expiry or a changed content version yields
 `stale_cursor`. Policy and identity changes alone do not invalidate a cursor:
-its page is filtered under the new admission.
+its page is filtered under the new admission. A cursor issued by another
+release of the reader, before an upgrade, also yields `stale_cursor`: fetch
+again without it.
 
 ## `list_filters`
 
@@ -357,7 +359,7 @@ A failed tool call returns `isError: true` with a structured error
 | `incompatible_index` | no | The published index does not match this reader. |
 | `deadline_exceeded` | no | The request deadline passed. |
 | `cancelled` | no | The request was cancelled. |
-| `stale_cursor` | no | The cursor is expired, belongs to another subject or its content version changed. |
+| `stale_cursor` | no | The cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. |
