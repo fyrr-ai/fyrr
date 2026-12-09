@@ -295,6 +295,33 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     read_artifact(store, root, pointer, key).await
 }
 
+/// What [`artifact`] would serve for `pointer` without a request: an object
+/// this process read or wrote under that name and digest, still held.
+pub fn held<T: Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+) -> Result<Option<Arc<T>>, StorageError> {
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
+    Ok(held_artifact(&key)?.and_then(|held| held.downcast::<T>().ok()))
+}
+
+/// Holds `value`, which this process has just stored at `pointer` as `bytes`
+/// bytes of that digest, as [`artifact`] holds what it reads: the next read of
+/// that object is served without a request, within the same bounds.
+pub fn hold<T: Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+    bytes: u64,
+    value: Arc<T>,
+) -> Result<(), StorageError> {
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
+    hold_artifact(key, bytes, value)
+}
+
 /// [`artifact`] read from storage whatever this process holds, as a write that
 /// rewrites what it read does: an object damaged since it was held is found.
 pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(

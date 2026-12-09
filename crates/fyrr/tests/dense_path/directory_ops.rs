@@ -1070,45 +1070,29 @@ impl Service {
 }
 
 /// The storage requests of a SCIM change that is published: the snapshot, the
-/// state, the identity and the source's members read once each, and the
-/// snapshot, the state and the identity written.
+/// state and the identity written, and nothing read but the head. The process
+/// holds what it read or wrote before, the source's members among them (#1103).
 const PUBLISHED: &[(&str, usize)] = &[
-    ("GET directory snapshot", 1),
-    ("GET directory state", 1),
     ("GET head.json", 2),
-    ("GET identity", 1),
-    ("GET members", 1),
     ("PUT directory snapshot", 1),
     ("PUT directory state", 1),
     ("PUT head.json", 3),
     ("PUT identity", 1),
 ];
 
-/// The storage requests of SCIM calls by method and kind of object, measured
-/// on main: a `PATCH` that adds a member to a group, a changed `PATCH` of a user,
-/// the same `PATCH` again, which changes nothing, and a point read of the user.
-/// Each stored identity input is read at most once a call.
+/// The storage requests of SCIM calls by method and kind of object: a `PATCH`
+/// that adds a member to a group, a changed `PATCH` of a user, the same `PATCH`
+/// again, which changes nothing, and a point read of the user. On main before
+/// #1103 each also read the snapshot, the state and the identity, and a
+/// published change the source's members.
 const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
     ("PATCH Groups/{id} members", PUBLISHED),
     ("PATCH Users/{id}, changed", PUBLISHED),
     (
         "PATCH Users/{id}, unchanged",
-        &[
-            ("GET directory snapshot", 1),
-            ("GET directory state", 1),
-            ("GET head.json", 2),
-            ("GET identity", 1),
-            ("PUT head.json", 2),
-        ],
+        &[("GET head.json", 2), ("PUT head.json", 2)],
     ),
-    (
-        "GET Users/{id}",
-        &[
-            ("GET directory snapshot", 1),
-            ("GET directory state", 1),
-            ("GET head.json", 1),
-        ],
-    ),
+    ("GET Users/{id}", &[("GET head.json", 1)]),
 ];
 
 /// The storage requests of SCIM calls on `backend` (`SCIM_REQUESTS`). Each is

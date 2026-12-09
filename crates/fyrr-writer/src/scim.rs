@@ -386,6 +386,16 @@ impl ScimState {
             return Ok(Self::default());
         };
         let (store, root) = namespace_store(config)?;
+        // Immutable under its name, and checked against the snapshot's digest
+        // when it was read or written: a held state is not read again.
+        let key = fyrr_core::publication::GenerationPointer {
+            generation: 0,
+            object: pointer.object.clone(),
+            digest: pointer.digest.clone(),
+        };
+        if let Some(held) = fyrr_reader::storage::held::<Self>(config, &root, "", &key)? {
+            return Ok((*held).clone());
+        }
         let state: Self = crate::secrets::read_json(
             config,
             store.as_ref(),
@@ -393,11 +403,9 @@ impl ScimState {
             crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
-        if fyrr_reader::embedding::digest(
-            &serde_json::to_vec(&state)
-                .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))?,
-        ) != pointer.digest
-        {
+        let bytes = serde_json::to_vec(&state)
+            .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))?;
+        if fyrr_reader::embedding::digest(&bytes) != pointer.digest {
             return Err(ScimError::new(503, "temporarilyUnavailable"));
         }
         for value in state.users.values() {
@@ -406,7 +414,31 @@ impl ScimState {
         for value in state.groups.values() {
             validate(value, false)?;
         }
+        state.hold(config, &root, pointer, bytes.len())?;
         Ok(state)
+    }
+    /// Holds this state, stored at `pointer` as `size` bytes, for [`Self::load`].
+    fn hold(
+        &self,
+        config: &Config,
+        root: &Path,
+        pointer: &DirectoryStatePointer,
+        size: usize,
+    ) -> Result<()> {
+        let key = fyrr_core::publication::GenerationPointer {
+            generation: 0,
+            object: pointer.object.clone(),
+            digest: pointer.digest.clone(),
+        };
+        let held = std::sync::Arc::new(self.clone());
+        Ok(fyrr_reader::storage::hold(
+            config,
+            root,
+            "",
+            &key,
+            size as u64,
+            held,
+        )?)
     }
     fn snapshot(&self, config: &Config) -> Result<DirectorySnapshot> {
         let mut snapshot = crate::directory_pull::base(config, "scim");
@@ -640,10 +672,11 @@ async fn build(
     let digest = fyrr_reader::embedding::digest(&bytes);
     let epoch = lease.holder().epoch;
     let object = format!("directory/state-{epoch}-{}.json", &digest[7..]);
-    snapshot.state = Some(DirectoryStatePointer {
+    let pointer = DirectoryStatePointer {
         object: object.clone(),
         digest,
-    });
+    };
+    snapshot.state = Some(pointer.clone());
     // A state or snapshot over its bound would fail every change after
     // it: this one is refused for good, before anything is sealed.
     if bytes.len() as u64 > config.identity.max_state_bytes.as_u64()
@@ -662,6 +695,7 @@ async fn build(
         config.identity.max_state_bytes.as_u64(),
     )
     .await?;
+    state.hold(config, &root, &pointer, bytes.len())?;
     let (_, published) =
         crate::directory::prepare(config, &snapshot, lease, Some(prior), None).await?;
     Ok(Built::Changed(Box::new(Change {

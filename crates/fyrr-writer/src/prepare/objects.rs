@@ -74,18 +74,35 @@ pub(crate) async fn put_generation<T: Contract>(
     generation: u64,
     value: &T,
 ) -> Result<fyrr_core::publication::GenerationPointer> {
+    Ok(put_generation_sized(store, root, kind, generation, value)
+        .await?
+        .0)
+}
+
+/// [`put_generation`], with the number of bytes put.
+pub(crate) async fn put_generation_sized<T: Contract>(
+    store: &dyn ObjectStore,
+    root: &Path,
+    kind: &str,
+    generation: u64,
+    value: &T,
+) -> Result<(fyrr_core::publication::GenerationPointer, u64)> {
     value
         .validate()
         .map_err(|_| WriterError::PublicationInvalid)?;
     // Encoded once: the digest names the bytes that are put.
     let bytes = write_contract(value);
+    let size = bytes.len() as u64;
     let (object, digest) = named(kind, generation, &bytes);
     put_encoded(store, &Path::from(format!("{root}/{object}")), bytes).await?;
-    Ok(fyrr_core::publication::GenerationPointer {
-        generation,
-        object,
-        digest,
-    })
+    Ok((
+        fyrr_core::publication::GenerationPointer {
+            generation,
+            object,
+            digest,
+        },
+        size,
+    ))
 }
 
 pub(crate) async fn bind_files(

@@ -9,7 +9,7 @@ use fyrr_core::envelope::{EnvelopePayload, MembersPayload, PermissionsPayload, P
 use fyrr_core::identity::{
     IdentityArtifact, IdentityInput, IdentityInputKind, Principal, Recovery, SubjectBinding,
 };
-use fyrr_core::limits::{Json, digest_json};
+use fyrr_core::limits::{Json, digest_json_len};
 use fyrr_core::publication::PolicyArtifact;
 use fyrr_reader::storage::{
     Hasher, api_key_deployment_hash, api_key_principal, api_key_subject, hash_principal,
@@ -65,8 +65,12 @@ pub(crate) enum Stored {
 /// SDK, not a writer, chose its version, and it is read as it parses, with the
 /// fields this build does not know dropped. Then its digest must be `digest`,
 /// or it is `invalid`.
+///
+/// An input is immutable under its name, and its digest is checked: this
+/// process holds the ones it read or wrote ([`hold_stored`]) as it holds
+/// artifacts, and reads a held one again without a request.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_stored<T: fyrr_core::Contract>(
+pub(crate) async fn read_stored<T: fyrr_core::Contract + Clone + Send + Sync + 'static>(
     config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
@@ -76,6 +80,10 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
     version: impl Fn(&T) -> Option<fyrr_core::SchemaVersion>,
     invalid: WriterError,
 ) -> Result<T> {
+    let pointer = stored_pointer(object, digest);
+    if let Some(held) = fyrr_reader::storage::held::<T>(config, root, "", &pointer)? {
+        return Ok((*held).clone());
+    }
     let path = Path::from(format!("{root}/{object}"));
     let value: T = match stored {
         Stored::Sealed(max) => crate::secrets::read(config, store, &path, max).await?,
@@ -84,10 +92,42 @@ pub(crate) async fn read_stored<T: fyrr_core::Contract>(
     if let Some(version) = version(&value) {
         rewritten::<T>(version)?;
     }
-    if digest_json(&value, Json::Contract) != digest {
+    let (read, size) = digest_json_len(&value, Json::Contract);
+    if read != digest {
         return Err(invalid);
     }
+    hold_stored(config, root, object, digest, size as u64, value.clone())?;
     Ok(value)
+}
+
+/// Holds `value`, the identity input stored at `object` with `digest` over
+/// `size` bytes of its contract form, for [`read_stored`].
+pub(crate) fn hold_stored<T: Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    object: &str,
+    digest: &str,
+    size: u64,
+    value: T,
+) -> Result<()> {
+    Ok(fyrr_reader::storage::hold(
+        config,
+        root,
+        "",
+        &stored_pointer(object, digest),
+        size,
+        std::sync::Arc::new(value),
+    )?)
+}
+
+/// The key of an identity input in the artifacts this process holds: its
+/// name and digest, which an input never shares with another.
+fn stored_pointer(object: &str, digest: &str) -> fyrr_core::publication::GenerationPointer {
+    fyrr_core::publication::GenerationPointer {
+        generation: 0,
+        object: object.to_owned(),
+        digest: digest.to_owned(),
+    }
 }
 
 /// `epoch` is that of the namespace lease the caller holds, which is in the keys
@@ -208,7 +248,7 @@ pub(crate) async fn build(
         }
     }
     for (id, (grants, newest)) in held {
-        let input = grant_input(store.as_ref(), &root, newest, grants, epoch).await?;
+        let input = grant_input(config, store.as_ref(), &root, newest, grants, epoch).await?;
         let held = inputs.iter_mut().find(|i| i.id == id);
         *held.ok_or(WriterError::PermissionSnapshotInvalid)? = input;
     }
@@ -563,7 +603,7 @@ async fn member_input(
         cursor: envelope.cursor.clone(),
         body: BatchBody::PrincipalSnapshot(snapshot),
     };
-    let hash = digest_json(&batch, Json::Contract);
+    let (hash, size) = digest_json_len(&batch, Json::Contract);
     if let Some(held) = inputs
         .iter()
         .find(|i| i.id == envelope.source_id && i.digest == hash)
@@ -579,6 +619,7 @@ async fn member_input(
         crate::secrets::SEAL_MAX,
     )
     .await?;
+    hold_stored(config, root, &object, &hash, size as u64, batch)?;
     Ok(input(object, hash))
 }
 
@@ -625,6 +666,7 @@ fn merge(grants: &mut Grants, payload: &PermissionsPayload) {
 
 /// The input of `grants`, stored as `envelope` without its documents.
 async fn grant_input(
+    config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     envelope: &PreparedEnvelope,
@@ -638,7 +680,16 @@ async fn grant_input(
     };
     p.documents.clear();
     p.container_grants = grants.into_values().collect();
-    let pointer = crate::prepare::put_generation(store, root, "grants", epoch, &snapshot).await?;
+    let (pointer, size) =
+        crate::prepare::put_generation_sized(store, root, "grants", epoch, &snapshot).await?;
+    hold_stored(
+        config,
+        root,
+        &pointer.object,
+        &pointer.digest,
+        size,
+        snapshot,
+    )?;
     Ok(IdentityInput {
         kind: IdentityInputKind::Source,
         id: format!("permissions:{}", envelope.source_id),
@@ -1165,6 +1216,7 @@ pub(crate) async fn container_grants_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyrr_core::limits::digest_json;
 
     /// The set comparison with every principal that container grants made
     /// before the index: the reference for `Holders`.
@@ -1244,7 +1296,7 @@ mod tests {
             let id = format!("permissions:{}", envelope.source_id);
             let mut grants = prior_grants(config, store, root, &id, inputs).await?;
             merge(&mut grants, payload);
-            grant_input(store, root, envelope, grants, epoch).await
+            grant_input(config, store, root, envelope, grants, epoch).await
         };
         let error = Some(WriterError::NewerReleaseRequired);
         assert_eq!(build(&newer, &[], 1).await.err(), error);

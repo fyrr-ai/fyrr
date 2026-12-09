@@ -19,7 +19,9 @@ use envelope::{build_envelope, link, next_id, put_envelope, record};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
 pub use objects::put_immutable;
-pub(crate) use objects::{bind_files, generation_object, put_generation, streamed_digest};
+pub(crate) use objects::{
+    bind_files, generation_object, put_generation, put_generation_sized, streamed_digest,
+};
 use page::content_page;
 pub(crate) use page::texts_to_embed;
 pub(crate) use permissions::PermissionRepeats;

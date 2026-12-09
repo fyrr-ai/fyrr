@@ -191,7 +191,7 @@ pub(crate) enum Published {
     Unchanged { generation: u64 },
     Changed {
         generation: u64,
-        identity: Box<IdentityArtifact>,
+        identity: std::sync::Arc<IdentityArtifact>,
     },
 }
 impl Published {
@@ -322,6 +322,14 @@ pub(crate) async fn prepare(
         config.identity.max_snapshot_bytes.as_u64(),
     )
     .await?;
+    crate::membership::hold_stored(
+        config,
+        &root,
+        &object,
+        &hash,
+        bytes.len() as u64,
+        snapshot.clone(),
+    )?;
     inputs.retain(|i| i.kind != IdentityInputKind::Directory);
     inputs.push(IdentityInput {
         kind: IdentityInputKind::Directory,
@@ -358,12 +366,22 @@ pub(crate) async fn prepare(
         Some((snapshot, &hash, clears)),
     )
     .await?;
-    head.identity =
-        crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
+    let (pointer, size) =
+        crate::prepare::put_generation_sized(store.as_ref(), &root, "identity", generation, &next)
             .await?;
+    head.identity = pointer;
     head.recovering = next.closed().is_some();
     head.updated_at = fyrr_core::clock::now();
-    let identity = Box::new(next);
+    // The next change of this process reads it from here, not from storage.
+    let identity = std::sync::Arc::new(next);
+    fyrr_reader::storage::hold(
+        config,
+        &root,
+        &head.incarnation,
+        &head.identity,
+        size,
+        identity.clone(),
+    )?;
     Ok((
         Published::Changed {
             generation,
