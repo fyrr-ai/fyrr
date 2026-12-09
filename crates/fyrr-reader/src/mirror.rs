@@ -46,20 +46,20 @@ struct Expected {
 /// What the pins of this process state for each blob name of a directory.
 type Claims = std::sync::Mutex<BTreeMap<String, Expected>>;
 
-/// The claims of `directory`, shared by every mirror of this process kept
-/// there, keyed by the canonical path as the directory lock is.
-fn directory_claims(directory: &std::path::Path) -> std::io::Result<Arc<Claims>> {
+/// The claims of `directory`, a canonical path, shared by every mirror of
+/// this process kept there.
+fn directory_claims(directory: &std::path::Path) -> Arc<Claims> {
     static BY_DIRECTORY: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<Claims>>> =
         std::sync::Mutex::new(BTreeMap::new());
-    let key = std::fs::canonicalize(directory)?;
+    let key = directory.to_path_buf();
     let mut known = crate::sync::lock(&BY_DIRECTORY);
     known.retain(|_, claims| claims.strong_count() > 0);
     if let Some(claims) = known.get(&key).and_then(std::sync::Weak::upgrade) {
-        return Ok(claims);
+        return claims;
     }
     let claims = Arc::default();
     known.insert(key, Arc::downgrade(&claims));
-    Ok(claims)
+    claims
 }
 
 /// The blob names whose refused pin this process has logged.
@@ -529,6 +529,10 @@ impl MirrorStore {
     }
     pub fn new(directory: PathBuf, max_bytes: u64) -> Result<Self, ReaderError> {
         Self::private_directory(&directory).map_err(|_| StorageUnavailable)?;
+        // One path for the lock, the leases and the per-directory registries:
+        // a symlink above the directory retargeted later, or a relative path
+        // after the working directory changes, moves none of them.
+        let directory = std::fs::canonicalize(&directory).map_err(|_| StorageUnavailable)?;
         let guard = Self::private_file(&directory.join("mirror.lock"), true)
             .map_err(|_| StorageUnavailable)?;
         match guard.try_lock() {
@@ -559,7 +563,7 @@ impl MirrorStore {
             Err(std::fs::TryLockError::WouldBlock) => {} // A live download owns its partial.
             Err(_) => return Err(StorageUnavailable),
         }
-        let claims = directory_claims(&directory).map_err(|_| StorageUnavailable)?;
+        let claims = directory_claims(&directory);
         let reported = ReportedBytes::of(&directory);
         let usage = watch::Usage::of(&directory);
         Ok(Self {

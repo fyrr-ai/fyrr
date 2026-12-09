@@ -200,20 +200,23 @@ pub(super) fn pause(stage: &str) {
 }
 
 /// A mirror in `cache` of the crash test's dataset, as a publication that
-/// pins `data/<name>` with the bytes the test writes there.
+/// pins `data/<name>` with the bytes the test writes there. It fails rather
+/// than panics, so that the parent can stop its child first.
 async fn crash_publication(
     cache: &std::path::Path,
     name: &str,
-) -> (Arc<MirrorStore>, Arc<MirrorLease>) {
-    let mirror = MirrorStore::new(cache.to_owned(), 1024).unwrap();
+) -> Result<(Arc<MirrorStore>, Arc<MirrorLease>), String> {
+    let mirror = MirrorStore::new(cache.to_owned(), 1024).map_err(|e| format!("{e:?}"))?;
     mirror
         .bind_dataset("s3://bucket/namespace/dataset.lance")
-        .unwrap();
+        .map_err(|e| format!("{e:?}"))?;
     let bytes: &[u8] = match name {
         "file.lance" => b"immutable file",
         _ => b"other",
     };
-    pinned(&mirror, &[file_ref(&format!("data/{name}"), bytes)]).await
+    let handle = Arc::new(mirror.expecting(&[file_ref(&format!("data/{name}"), bytes)]));
+    let lease = handle.pin().await.map_err(|e| e.to_string())?;
+    Ok((handle, lease))
 }
 
 #[tokio::test]
@@ -221,7 +224,9 @@ async fn crash_publication(
 #[allow(clippy::print_stderr)]
 async fn mirror_population_child_process() {
     let root = PathBuf::from(std::env::var_os("FYRR_TEST_MIRROR_ROOT").unwrap());
-    let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance").await;
+    let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance")
+        .await
+        .unwrap();
     let target = Arc::new(
         object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
     );
@@ -235,7 +240,9 @@ async fn mirror_population_child_process() {
         .unwrap();
     if let Ok(hits) = std::env::var("FYRR_TEST_MIRROR_HITS") {
         let hits: usize = hits.parse().unwrap();
-        let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance").await;
+        let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance")
+            .await
+            .unwrap();
         let target = Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
         );
@@ -297,26 +304,28 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
                 b"other",
             )
             .unwrap();
-            let (mirror, _lease) = crash_publication(&cache, "other.lance").await;
             let target = Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
             );
-            let store = mirror.wrap("s3$bucket", target);
             // The paused child never finishes its download, so any finite
-            // timeout on the whole read, body included, tells waiting behind
-            // it apart from not waiting.
+            // timeout on the open, the pin and the whole read, body included,
+            // tells waiting behind it apart from not waiting.
             let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let (mirror, lease) = crash_publication(&cache, "other.lance").await?;
+                let store = mirror.wrap("s3$bucket", target);
                 let path = Path::from("namespace/dataset.lance/data/other.lance");
-                store.get(&path).await?.bytes().await
+                let read = async { store.get(&path).await?.bytes().await };
+                let bytes = read.await.map_err(|e| e.to_string())?;
+                Ok::<_, String>((mirror, lease, bytes))
             })
             .await;
             // Kill before asserting so a failure cannot leave a paused child.
-            if result.is_err() {
+            let Ok(Ok((mirror, _lease, bytes))) = result else {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("unrelated object blocked behind a paused download");
-            }
-            assert_eq!(result.unwrap().unwrap(), "other");
+                panic!("unrelated object blocked behind a paused download: {result:?}");
+            };
+            assert_eq!(bytes, "other");
             mirror.evict_unpinned().await.unwrap();
             assert!(
                 std::fs::read_dir(&cache).unwrap().any(|entry| entry
@@ -351,7 +360,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         if stage == "proof" {
             assert_eq!(checksums(&cache), [false], "the crash left its checksum");
         }
-        let (mirror, _lease) = crash_publication(&cache, "file.lance").await;
+        let (mirror, _lease) = crash_publication(&cache, "file.lance").await.unwrap();
         assert!(
             checksums(&cache).iter().all(|blob| *blob),
             "{stage}: a checksum without its blob is removed at start"
@@ -3255,4 +3264,45 @@ async fn a_read_after_a_sweep_trimmed_the_claims_stays_verified() {
     assert!(read.await.is_err());
     assert_eq!(blob_bytes(&directory), 0, "refused before it is kept");
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A mirror keeps the directory it was opened in: a symlink above it
+/// retargeted later moves neither its leases nor its claims, and a mirror
+/// opened through the symlink since is the other directory's.
+#[tokio::test]
+async fn a_mirror_keeps_its_directory_when_a_symlink_above_it_is_retargeted() {
+    let root = temporary_directory("retargeted");
+    let (first, second, link) = (root.join("a"), root.join("b"), root.join("current"));
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 100).await;
+    let older = bound_mirror(&link.join("cache"), 1000);
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second, &link).unwrap();
+    let newer = bound_mirror(&link.join("cache"), 1000);
+    let leases = |directory: &std::path::Path| {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .is_some_and(|e| e == "lease")
+            })
+            .count()
+    };
+    let (_, _older_lease) = pinned(&older, &files).await;
+    assert_eq!(leases(&first.join("cache")), 1);
+    assert_eq!(leases(&second.join("cache")), 0);
+    // Another file under the name pins in the other directory, and is
+    // refused in the first, through any path to it.
+    let other = [file_ref(&files[0].path, &[9; 100])];
+    let (_, _newer_lease) = pinned(&newer, &other).await;
+    assert_eq!(leases(&second.join("cache")), 1);
+    let again = bound_mirror(&first.join("cache"), 1000);
+    assert!(Arc::new(again.expecting(&other)).pin().await.is_err());
+    std::fs::remove_dir_all(root).unwrap();
 }
