@@ -169,6 +169,16 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
             .output()
             .unwrap();
         assert!(result.status.success(), "{}", report(&result));
+        // A first publication adds the attribute columns and builds every index,
+        // one line each; it appends to none (#1094).
+        let first = stages(&result.stderr);
+        for stage in ["attribute_columns", "attribute_indexes"]
+            .into_iter()
+            .chain(INDEX_NAMES)
+        {
+            assert!(first.contains(&stage), "{stage}: {first:?}");
+        }
+        assert!(!first.contains(&"index_append"), "{first:?}");
         success(&commit, &["writer", "verify"]);
         let mut client = super::mcp::Mcp::open(&config);
         let result = client.call("fetch", json!({"source_id":"incremental","root_id":"a"}));
@@ -197,24 +207,31 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
                 .output()
                 .unwrap();
             assert!(result.status.success(), "{}", report(&result));
-            // A later publication times every step of its groups, the read-back
-            // and the index append included (#1094).
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            for stage in [
-                "pending",
-                "envelopes",
-                "grants",
-                "data_commit",
-                "verify",
-                "listings",
-                "index_append",
-                "attribute_indexes",
-                "publication",
-                "receipt",
-            ] {
-                assert!(
-                    stderr.contains(&format!("writer_stage stage={stage} elapsed_us=")),
-                    "{stage}: {stderr}"
+            // A later publication times every step of its groups, in order, the
+            // read-back and the index append included, after the idle check and
+            // before the receipt (#1094).
+            let later = stages(&result.stderr);
+            assert_eq!(later.first(), Some(&"idle_check"), "{later:?}");
+            assert_eq!(later.last(), Some(&"receipt"), "{later:?}");
+            let groups: Vec<_> = later[1..later.len() - 1]
+                .split_inclusive(|stage| *stage == "publication")
+                .collect();
+            assert!(!groups.is_empty(), "{later:?}");
+            for group in groups {
+                assert_eq!(
+                    group,
+                    [
+                        "pending",
+                        "envelopes",
+                        "grants",
+                        "data_commit",
+                        "verify",
+                        "listings",
+                        "index_append",
+                        "attribute_indexes",
+                        "publication",
+                    ],
+                    "{later:?}"
                 );
             }
             success(&commit, &["writer", "verify"]);
@@ -832,4 +849,30 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
         (1..=2).contains(&predecessor),
         "{predecessor} GET of {manifest}; operations {methods:?}"
     );
+}
+
+/// The indexes a first publication builds, one `writer_stage` line each.
+const INDEX_NAMES: [&str; 12] = [
+    "vector_idx",
+    "readers_idx",
+    "record_id_idx",
+    "root_id_idx",
+    "source_id_idx",
+    "source_uri_idx",
+    "source_type_idx",
+    "project_idx",
+    "author_idx",
+    "updated_at_idx",
+    "attributes_idx",
+    "fts_idx",
+];
+
+/// The stages of `writer commit --stage-timings`, in the order it wrote them.
+fn stages(stderr: &[u8]) -> Vec<&str> {
+    std::str::from_utf8(stderr)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("writer_stage stage="))
+        .filter_map(|rest| rest.split_once(' ').map(|(name, _)| name))
+        .collect()
 }

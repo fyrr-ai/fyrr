@@ -227,6 +227,8 @@ async fn tick(
     stop: Option<&std::sync::atomic::AtomicBool>,
     pins: Option<&Pins>,
 ) -> Result<(CommitReceipt, Tick)> {
+    // The head, the settings and every waiting envelope read before the lease.
+    let idle_start = std::time::Instant::now();
     let head = crate::lease::LeaseGuard::peek(config).await?;
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
@@ -250,7 +252,9 @@ async fn tick(
     }
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();
-    if group::idle(config, &head, &policy, &mut read, pins).await? {
+    let idle = group::idle(config, &head, &policy, &mut read, pins).await?;
+    stage(stage_timings, "idle_check", idle_start);
+    if idle {
         let (receipt, maintenance) = served_receipt(config, &head).await?;
         let tick = Tick {
             published: false,

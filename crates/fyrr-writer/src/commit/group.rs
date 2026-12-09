@@ -118,6 +118,7 @@ pub(crate) async fn commit_as(
             head.updated_at = fyrr_core::clock::now();
             lease.publish(head.clone()).await?;
         }
+        stage(stage_timings, "data_commit", data_start);
         return Ok(head.content.map_or(0, |p| p.lance_version));
     }
     let sequence = head.content.as_ref().map_or(Ok(1), |p| {
@@ -168,10 +169,12 @@ pub(crate) async fn commit_as(
     };
     stage(stage_timings, "verify", verify_start);
     let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
+        let publication_start = std::time::Instant::now();
         publish_rejections(
             config, lease, head, unchanged, &envelopes, &judged, rejected,
         )
         .await?;
+        stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
     outcome.applied = counted;
