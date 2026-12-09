@@ -67,13 +67,9 @@ pub(super) struct Fill {
 }
 
 impl MirrorStore {
-    /// A complete copy whose length is not the one the pinned manifest states.
-    fn stale_length(&self, file: &std::path::Path, metadata: &std::fs::Metadata) -> bool {
-        self.manifest_size(file)
-            .is_some_and(|size| size != metadata.len())
-    }
     /// Removes a complete copy and its nodes; the caller holds the global locks.
     pub(super) fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
+        crate::sync::lock(&self.shared.checked_whole).remove(file);
         Self::remove_partial(&file.with_extension("nodes")).map_err(|_| Self::failure())?;
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
@@ -220,6 +216,11 @@ impl MirrorStore {
             return self.pass_through(location, options, &counters).await;
         };
         let file = self.shared.directory.join(name);
+        // Nothing authenticates a copy of a path the publication states no
+        // digest for: it is read past the mirror, and none is kept.
+        let Some(digest) = self.expected_digest(&file) else {
+            return self.pass_through(location, options, &counters).await;
+        };
         let size = self
             .manifest_size(&file)
             .filter(|_| paged && self.ranged_class(location));
@@ -228,30 +229,47 @@ impl MirrorStore {
         {
             return Ok(Self::head_result(location, &file, size));
         }
+        // A copy dropped as corrupt is read again whole and checked, or not
+        // at all.
+        let refetch = crate::sync::lock(&self.shared.refetch).contains(&file);
         // A fill is answered without a request instead.
-        if crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
+        if !refetch && crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
             return self.pass_through(location, options, &counters).await;
         }
         // Nothing here holds a lock, so a copy without valid nodes may be
-        // built them again first.
-        let digest = self.expected_digest(&file);
+        // built them again first. The digest names the length, so a copy
+        // opened against it has the stated one.
         let evict = fill.is_none_or(|fill| fill.evict);
-        // The trailer names the digest, which names the length, so a copy
-        // found stale has a manifest that states another length for it: it
-        // is discarded under its download lock below, where no other reader
-        // replaces it meanwhile.
         if let Some(opened) = self
-            .open_or_rebuild(&file, digest.as_deref(), self.manifest_size(&file), evict)
+            .open_or_rebuild(&file, Some(&digest), self.manifest_size(&file), evict)
             .await
             .map_err(|_| Self::failure())?
-            && !self.stale_length(&file, &opened.metadata)
         {
             let result = self.blob_result(location, options, opened)?;
             self.record(&counters, Io::Hit, 1);
             return Ok(result);
         }
-        // A complete file that failed verification is downloaded again whole.
-        let unverified = file.symlink_metadata().is_ok();
+        // A sound copy of another length than the publication states, its
+        // nodes naming that length, is stale: it goes, so that a range of
+        // the file is read in pages as main reads it. One without such nodes
+        // is damaged and downloaded again whole below. Only the copy found
+        // stale goes, not one put in its place.
+        if let Some(stated) = self.manifest_size(&file)
+            && let Some(stale) = self
+                .open_blob(&file, None)
+                .await
+                .map_err(|_| Self::failure())?
+            && stale.metadata.len() != stated
+        {
+            let _locked = self.locked().await.map_err(|_| Self::failure())?;
+            let now = Self::file_fingerprint(&file).map_err(|_| Self::failure())?;
+            if now.is_some_and(|now| now.inode == stale.metadata.ino()) {
+                self.discard_blob(&file)?;
+            }
+        }
+        // A complete file of the stated length that failed verification, or
+        // one dropped as corrupt, is downloaded again whole.
+        let unverified = refetch || file.symlink_metadata().is_ok();
         // A small data file is downloaded whole when the mirror has room for
         // it; otherwise, as a larger one, in pages or past the mirror.
         if let (Some(size), Some(range), false) = (size, &options.range, unverified)
@@ -302,6 +320,9 @@ impl MirrorStore {
         // pinned manifest does.
         let expected = fill.map(|f| f.size).or(stated);
         let digest = self.expected_digest(&file);
+        // A copy dropped as corrupt is read again whole and checked, or not
+        // at all: never past the mirror.
+        let refetch = crate::sync::lock(&self.shared.refetch).contains(&file);
         let temporary = file.with_extension("partial");
         let temporary_nodes = file.with_extension("npartial");
         let mut locked = self.locked().await.map_err(|_| Self::failure())?;
@@ -312,13 +333,9 @@ impl MirrorStore {
             .await
             .map_err(|_| Self::failure())?
         {
-            if !self.stale_length(&file, &opened.metadata) {
-                let result = self.blob_result(location, options, opened)?;
-                self.record(counters, Io::Hit, 1);
-                return Ok(result);
-            }
-            drop(opened);
-            self.discard_blob(&file)?;
+            let result = self.blob_result(location, options, opened)?;
+            self.record(counters, Io::Hit, 1);
+            return Ok(result);
         } else if file.symlink_metadata().is_ok() {
             // A complete copy that failed verification is replaced: its room is
             // released before the download reserves its own. The download flock
@@ -343,11 +360,11 @@ impl MirrorStore {
             Self::remove_partial(&temporary_nodes).map_err(|_| Self::failure())?;
             let evict = fill.is_none_or(|fill| fill.evict);
             let whole = size.saturating_add(nodes::nodes_len(size));
-            let paged = |extension| {
-                std::fs::symlink_metadata(file.with_extension(extension)).map_or(0, |m| m.len())
-            };
-            let paged_room =
-                evict && paged("sparse") > 0 && paged("sparse") + paged("map") >= whole;
+            // Pages of the whole object free its room once they are replaced:
+            // the room taken then, with them gone, is exact.
+            let paged_room = evict
+                && std::fs::symlink_metadata(file.with_extension("sparse"))
+                    .is_ok_and(|sparse| sparse.len() >= size);
             let room = if whole > self.shared.max_bytes {
                 // Kept nowhere: neither whole nor, for a ranged class, in pages.
                 if !(self.ranged_class(location) && self.pages_fit(size)) {
@@ -364,6 +381,9 @@ impl MirrorStore {
             if !room {
                 if fill.is_some() {
                     return Ok(Self::head_result(location, &file, size));
+                }
+                if refetch {
+                    return Err(Self::failure());
                 }
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
@@ -389,6 +409,9 @@ impl MirrorStore {
             if !(self.ranged_class(location) && self.pages_fit(metadata.size)) {
                 Self::remember_oversized(&self.shared.oversized, file);
             }
+            if refetch {
+                return Err(Self::failure());
+            }
             return self.pass_through(location, options, counters).await;
         }
         let (mut output, nodes) = if let Some(reserved) = reserved {
@@ -402,6 +425,9 @@ impl MirrorStore {
             self.remove_pages(&file).map_err(|_| Self::failure())?;
             let (locked, room) = self.room(locked, whole, true).await?;
             if !room {
+                if refetch {
+                    return Err(Self::failure());
+                }
                 drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
@@ -498,6 +524,10 @@ impl MirrorStore {
                 self.shared.published_misses.fetch_add(1, Ordering::SeqCst);
                 Self::failure()
             })?;
+        // Every byte of it was hashed up to the digest as it arrived.
+        crate::sync::lock(&self.shared.refetch).remove(&file);
+        crate::sync::lock(&self.shared.checked_whole)
+            .insert(file, CachedFile::of(&opened.metadata));
         self.blob_result(location, options, opened)
     }
 

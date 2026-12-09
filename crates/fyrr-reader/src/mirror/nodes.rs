@@ -7,8 +7,9 @@
 //! its level-0 entry, and each chunk of entries it uses against its entry one
 //! level up, up to the top, which the handle's digest checks.
 
+use axum::body::Bytes;
 use fyrr_core::pages::{self, ENTRY_BYTES, Entry, PAGE_BYTES, Parent, TRAILER_BYTES};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 
 /// Bytes of the nodes of a file of `size` bytes.
@@ -148,17 +149,19 @@ pub(super) struct ReadCost {
 
 /// Bytes `range` of a blob of `size` bytes, every page they lie in checked
 /// against its entry in `nodes`, and every chunk of entries it takes checked
-/// up to `digest`.
+/// up to `digest`, unless `checked` holds it from the read before. On
+/// return `checked` holds the chunks this read used, for the next.
 pub(super) fn read_verified(
     blob: &std::fs::File,
     nodes: &std::fs::File,
     size: u64,
     digest: &str,
     range: std::ops::Range<u64>,
+    checked: &mut BTreeMap<u64, Vec<u8>>,
     cost: &mut ReadCost,
-) -> Result<Vec<u8>, Corrupt> {
+) -> Result<Bytes, Corrupt> {
     if range.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Bytes::new());
     }
     let page = PAGE_BYTES as u64;
     let (first, end) = (range.start / page, range.end.div_ceil(page));
@@ -171,7 +174,8 @@ pub(super) fn read_verified(
         size,
         digest,
         offsets: pages::level_offsets(size),
-        checked: BTreeMap::new(),
+        checked: std::mem::take(checked),
+        used: BTreeSet::new(),
     };
     for (index, page_bytes) in (first..end).zip(bytes.chunks(PAGE_BYTES)) {
         let entry = chunks.entry(0, index)?;
@@ -181,13 +185,18 @@ pub(super) fn read_verified(
     }
     let skip = usize::try_from(range.start - start).map_err(io)?;
     let length = usize::try_from(range.end - range.start).map_err(io)?;
-    let held = bytes.len() + chunks.checked.values().map(Vec::len).sum::<usize>();
-    if skip == 0 && length == bytes.len() {
-        cost.most_held = cost.most_held.max(held);
-        return Ok(bytes);
-    }
-    cost.most_held = cost.most_held.max(held + length);
-    Ok(bytes[skip..skip + length].to_vec())
+    cost.most_held = cost
+        .most_held
+        .max(bytes.len() + chunks.checked.values().map(Vec::len).sum::<usize>());
+    let Chunks {
+        checked: mut kept,
+        used,
+        ..
+    } = chunks;
+    kept.retain(|start, _| used.contains(start));
+    *checked = kept;
+    // The part of the pages asked for, out of their own allocation.
+    Ok(Bytes::from(bytes).slice(skip..skip + length))
 }
 
 fn io(error: std::num::TryFromIntError) -> std::io::Error {
@@ -201,12 +210,15 @@ struct Chunks<'a> {
     digest: &'a str,
     offsets: Vec<u64>,
     checked: BTreeMap<u64, Vec<u8>>,
+    /// The chunks this read used, checked now or before.
+    used: BTreeSet<u64>,
 }
 
 impl Chunks<'_> {
     /// Entry `index` of level `level`, from a chunk checked up to the digest.
     fn entry(&mut self, level: usize, index: u64) -> Result<Entry, Corrupt> {
         let chunk = pages::chunk_of(self.size, level, index).ok_or(Corrupt::Node)?;
+        self.used.insert(chunk.bytes.start);
         if !self.checked.contains_key(&chunk.bytes.start) {
             let mut bytes =
                 vec![0; usize::try_from(chunk.bytes.end - chunk.bytes.start).map_err(io)?];
@@ -238,7 +250,7 @@ mod tests {
 
     fn sample(len: usize) -> Vec<u8> {
         (0..len)
-            .map(|i| u8::try_from((i * 7 + i / 4096) % 256).unwrap())
+            .map(|i| u8::try_from((i * 7 + i / PAGE_BYTES) % 256).unwrap())
             .collect()
     }
 
@@ -286,7 +298,7 @@ mod tests {
                 nodes.extend(pages::trailer(len as u64, &root).unwrap());
                 nodes
             };
-            for step in [1000, 4096, len] {
+            for step in [1000, PAGE_BYTES, len] {
                 let (root, nodes, _) = nodes_of(&bytes, step);
                 assert_eq!(root, pages::digest(&bytes), "{len} by {step}");
                 assert_eq!(nodes, expected, "{len} by {step}");
@@ -308,7 +320,16 @@ mod tests {
         let blob = std::fs::File::open(path.with_extension("blob")).unwrap();
         let nodes = std::fs::File::open(path.with_extension("nodes")).unwrap();
         let mut cost = ReadCost::default();
-        let read = read_verified(&blob, &nodes, size, &root, 1..65_536, &mut cost).unwrap();
+        let read = read_verified(
+            &blob,
+            &nodes,
+            size,
+            &root,
+            1..65_536,
+            &mut BTreeMap::new(),
+            &mut cost,
+        )
+        .unwrap();
         assert_eq!(read[..], bytes[1..65_536]);
         assert_eq!(cost.pages, 16);
         let need = u64::from(super::super::reserve::run_need(size)) * 1024;

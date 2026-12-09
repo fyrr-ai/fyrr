@@ -52,14 +52,18 @@ async fn interrupted_partial_recovers_without_following_symlinks() {
     let original = source.join("namespace/dataset.lance/data/file.lance");
     std::fs::write(&original, b"immutable file").unwrap();
     let cache = directory.join("mirror");
-    let mirror = MirrorStore::new(cache.clone(), 1024).unwrap();
+    let files = [file_ref("data/file.lance", b"immutable file")];
+    let stated = |mirror: MirrorStore| {
+        mirror
+            .bind_dataset("s3://bucket/namespace/dataset.lance")
+            .unwrap();
+        mirror.expecting(&files)
+    };
+    let mirror = stated(MirrorStore::new(cache.clone(), 1024).unwrap());
     let target = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(source).unwrap());
-    let store = mirror.wrap("namespace", target.clone());
+    let store = mirror.wrap("s3$bucket", target.clone());
     let path = Path::from("namespace/dataset.lance/data/file.lance");
-    let blob = cache.join(format!(
-        "{}.blob",
-        &digest(format!("namespace:{path}").as_bytes())[7..]
-    ));
+    let blob = cache.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     let partial = blob.with_extension("partial");
     std::fs::OpenOptions::new()
         .create_new(true)
@@ -82,9 +86,9 @@ async fn interrupted_partial_recovers_without_following_symlinks() {
     assert!(!partial.exists());
     std::fs::rename(&blob, &partial).unwrap();
     std::fs::write(&partial, b"interrupted rename").unwrap();
-    let restarted = MirrorStore::new(cache.clone(), 1024).unwrap();
+    let restarted = stated(MirrorStore::new(cache.clone(), 1024).unwrap());
     assert!(!partial.exists(), "startup clears incomplete writes");
-    let store = restarted.wrap("namespace", target);
+    let store = restarted.wrap("s3$bucket", target);
     assert_eq!(
         store.get(&path).await.unwrap().bytes().await.unwrap(),
         "immutable file"
@@ -93,6 +97,9 @@ async fn interrupted_partial_recovers_without_following_symlinks() {
         std::fs::metadata(&blob).unwrap().permissions().mode() & 0o777,
         0o600
     );
+    // Startup checks run only on an idle directory: work the reads left on
+    // the runtime ends first.
+    drop(restarted.locked().await.unwrap());
     std::os::unix::fs::symlink(&original, &partial).unwrap();
     assert!(MirrorStore::new(cache.clone(), 1024).is_err());
     std::fs::remove_file(&partial).unwrap();
@@ -115,25 +122,32 @@ async fn version_manifest_entries_are_bound_to_their_publication() {
         .unwrap();
     let original = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("root/namespaces/ns/dataset.lance/_versions/1.manifest");
-    let read = |mirror: &MirrorStore| {
-        let store = mirror.wrap("s3$bucket", original.clone());
+    // A handle of the publication that states `bytes` for the manifest.
+    let read = |mirror: &MirrorStore, bytes: &[u8]| {
+        let store = mirror
+            .expecting(&[file_ref("_versions/1.manifest", bytes)])
+            .wrap("s3$bucket", original.clone());
         let path = path.clone();
         async move { store.get(&path).await.unwrap().bytes().await.unwrap() }
     };
     original.put(&path, "first".into()).await.unwrap();
-    assert_eq!(read(&mirror).await, "first");
+    assert_eq!(read(&mirror, b"first").await, "first");
     assert_eq!(
         std::fs::read_dir(&directory).unwrap().count(),
         1,
         "an unbound version manifest is never cached"
     );
     mirror.publication = Some("first-publication".into());
-    assert_eq!(read(&mirror).await, "first");
+    assert_eq!(read(&mirror, b"first").await, "first");
     // A namespace recreated at the same URI rewrites the same name.
     original.put(&path, "second".into()).await.unwrap();
-    assert_eq!(read(&mirror).await, "first", "the bound entry is a hit");
+    assert_eq!(
+        read(&mirror, b"first").await,
+        "first",
+        "the bound entry is a hit"
+    );
     mirror.publication = Some("second-publication".into());
-    assert_eq!(read(&mirror).await, "second");
+    assert_eq!(read(&mirror, b"second").await, "second");
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -198,6 +212,23 @@ pub(super) fn pause(stage: &str) {
         while !resume.as_ref().is_some_and(|resume| resume.exists()) {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+}
+
+/// A file whose next read fails as interrupted once `interrupt` is set.
+pub(super) struct Interrupting {
+    pub(super) file: std::fs::File,
+    pub(super) interrupt: Arc<AtomicBool>,
+}
+impl FileExt for Interrupting {
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if self.interrupt.swap(false, Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        self.file.read_at(buffer, offset)
+    }
+    fn write_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<usize> {
+        self.file.write_at(buffer, offset)
     }
 }
 
@@ -848,17 +879,18 @@ async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
     .unwrap();
     let cache = root.join("mirror");
     let mirror = MirrorStore::new(cache.clone(), 1024).unwrap();
+    mirror
+        .bind_dataset("s3://bucket/namespace/dataset.lance")
+        .unwrap();
+    let mirror = mirror.expecting(&[file_ref("data/file.lance", b"immutable file")]);
     let target = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(source).unwrap());
-    let store = mirror.wrap("namespace", target);
+    let store = mirror.wrap("s3$bucket", target);
     let path = Path::from("namespace/dataset.lance/data/file.lance");
     assert_eq!(
         store.get(&path).await.unwrap().bytes().await.unwrap(),
         "immutable file"
     );
-    let blob = cache.join(format!(
-        "{}.blob",
-        &digest(format!("namespace:{path}").as_bytes())[7..]
-    ));
+    let blob = cache.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     let gate = mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
     let reading = tokio::spawn({
@@ -1002,10 +1034,14 @@ async fn oversized_objects_use_direct_ranges_after_first_read() {
         fyrr_core::clock::now().timestamp_micros()
     ));
     let mirror = MirrorStore::new(directory.clone(), 2).unwrap();
+    mirror
+        .bind_dataset("s3://bucket/namespace/dataset.lance")
+        .unwrap();
+    let mirror = mirror.expecting(&[file_ref("data/large.lance", b"0123456789")]);
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("namespace/dataset.lance/data/large.lance");
     source.put(&path, "0123456789".into()).await.unwrap();
-    let store = mirror.wrap("namespace", source);
+    let store = mirror.wrap("s3$bucket", source);
     assert_eq!(store.get_range(&path, 2..4).await.unwrap(), "23");
     assert_eq!(
         std::fs::read_dir(&directory)
@@ -1020,8 +1056,9 @@ async fn oversized_objects_use_direct_ranges_after_first_read() {
         0,
         "completed downloads leave no lock files"
     );
+    // The manifest states its size: past the mirror at once, no download.
     let before = mirror.totals();
-    assert_eq!(before.requests, 2);
+    assert_eq!(before.requests, 1);
     assert_eq!(store.get_range(&path, 6..8).await.unwrap(), "67");
     let after = mirror.totals();
     assert_eq!(after.requests - before.requests, 1);
@@ -1043,10 +1080,10 @@ async fn retired_request_drops_schedule_one_sweep() {
     let source = Arc::new(object_store::memory::InMemory::new());
     let path = Path::from("namespace/dataset.lance/data/file.lance");
     source.put(&path, "data".into()).await.unwrap();
-    let store = mirror.wrap("s3$bucket", source);
+    let (handle, lease) = pinned(&mirror, &[file_ref("data/file.lance", b"data")]).await;
+    let store = handle.wrap("s3$bucket", source);
     store.get(&path).await.unwrap().bytes().await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
-    let (_, lease) = pinned(&mirror, &[file_ref("data/file.lance", b"data")]).await;
     let first = lease.request().unwrap();
     let last = lease.request().unwrap();
     lease.retire();
@@ -1188,7 +1225,7 @@ async fn make_room_accounts_files_left_by_an_earlier_process() {
     drop(earlier);
     // A new process with a smaller budget starts on the same directory.
     let mirror = bound_mirror(&directory, 630);
-    let store = mirror.wrap("s3$bucket", source.clone());
+    let store = mirror.expecting(&files).wrap("s3$bucket", source.clone());
     store
         .get(&Path::from("dataset.lance/data/f003.lance"))
         .await
@@ -1200,6 +1237,7 @@ async fn make_room_accounts_files_left_by_an_earlier_process() {
     // A budget the earlier files leave room in needs no scan.
     let roomy = bound_mirror(&directory, 2000);
     roomy
+        .expecting(&files)
         .wrap("s3$bucket", source.clone())
         .get(&Path::from("dataset.lance/data/f004.lance"))
         .await
@@ -1220,7 +1258,7 @@ async fn make_room_sees_files_another_process_added_since_its_last_call() {
     ours.prewarm(source.clone(), &files[..1]).await.unwrap();
     // The other process fills two more files. Our last view held one.
     other.prewarm(source.clone(), &files[1..3]).await.unwrap();
-    let store = ours.wrap("s3$bucket", source.clone());
+    let store = ours.expecting(&files).wrap("s3$bucket", source.clone());
     store
         .get(&Path::from("dataset.lance/data/f003.lance"))
         .await
@@ -1300,7 +1338,7 @@ async fn a_full_mirror_is_scanned_again_only_once_its_scan_could_differ() {
         .unwrap();
     lease.lock().unwrap();
     serde_json::to_writer(&lease, &blobs).unwrap();
-    let store = mirror.wrap("s3$bucket", source.clone());
+    let store = mirror.expecting(&files).wrap("s3$bucket", source.clone());
     let read = async |index: usize| {
         let path = Path::from(format!("dataset.lance/{}", files[index].path));
         let bytes = store.get(&path).await.unwrap().bytes().await.unwrap();
@@ -2092,8 +2130,13 @@ async fn unpinned_pages_are_evicted_to_make_room() {
     // Another object needs the room the unpinned pages hold.
     let other = Path::from("dataset.lance/data/g.lance");
     f.source.put(&other, vec![1; 100_000].into()).await.unwrap();
+    let files = [f.files[0].clone(), file_ref("data/g.lance", &[1; 100_000])];
+    let store = f
+        .mirror
+        .expecting(&files)
+        .wrap("s3$bucket", f.source.clone());
     assert_eq!(
-        f.store
+        store
             .get(&other)
             .await
             .unwrap()
@@ -2253,7 +2296,13 @@ async fn a_paged_file_larger_than_the_budget_evicts_nothing() {
     // An unpinned file the oversized reads must leave in place.
     let other = Path::from("dataset.lance/data/g.lance");
     f.source.put(&other, vec![1; 1_000].into()).await.unwrap();
-    f.store.get(&other).await.unwrap();
+    let files = [f.files[0].clone(), file_ref("data/g.lance", &[1; 1_000])];
+    f.mirror
+        .expecting(&files)
+        .wrap("s3$bucket", f.source.clone())
+        .get(&other)
+        .await
+        .unwrap();
     let kept = f
         .directory
         .join(f.mirror.blob_name("s3$bucket", other.as_ref()).unwrap());
@@ -3910,7 +3959,11 @@ async fn pages_short_of_the_complete_file_by_its_nodes_are_replaced_at_an_exact_
     let blob = directory.join(handle.blob_name("s3$bucket", path.as_ref()).unwrap());
     let store = handle.wrap("s3$bucket", source.clone());
     store.get_range(&path, 0..100).await.unwrap();
-    let len = |extension| std::fs::metadata(blob.with_extension(extension)).unwrap().len();
+    let len = |extension| {
+        std::fs::metadata(blob.with_extension(extension))
+            .unwrap()
+            .len()
+    };
     let paged = len("sparse") + len("map");
     assert!(paged < kept(size as u64), "{paged}");
     handle.prewarm(source, &files).await.unwrap();
@@ -3964,6 +4017,124 @@ async fn an_interrupted_read_does_not_stop_a_rebuild() {
     assert!(!handle.shared.interrupt_rebuild.load(Ordering::SeqCst));
     assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
     assert_eq!(handle.totals().requests, 0);
+    assert!(verified(&handle, &blob).await);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A copy with two levels of nodes serves runs on both sides of the second
+/// chunk of level 0, every chunk checked up to the digest. A damaged chunk
+/// of level 1 ends the body and drops the nodes alone; the next read builds
+/// them again.
+#[tokio::test]
+async fn a_copy_with_two_levels_of_nodes_checks_its_upper_level() {
+    let size = 3_u64 << 20;
+    assert_eq!(fyrr_core::pages::levels(size).len(), 2);
+    let directory = temporary_directory("two-levels");
+    let mirror = bound_mirror(&directory, 16 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let bytes: Vec<u8> = (0..size)
+        .map(|i| u8::try_from((i * 7 + i / 4096) % 251).unwrap())
+        .collect();
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    handle.prewarm(source, &files).await.unwrap();
+    let blob = directory.join(handle.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    // Page 256, at 1 MiB, starts the second chunk of level 0.
+    for range in [1_040_000..1_120_000, 0..size] {
+        let span = usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
+        assert_eq!(store.get_range(&path, range).await.unwrap(), bytes[span]);
+    }
+    let nodes = blob.with_extension("nodes");
+    let mut damaged = std::fs::read(&nodes).unwrap();
+    damaged[usize::try_from(fyrr_core::pages::level_offsets(size)[1]).unwrap()] ^= 1;
+    std::fs::write(&nodes, &damaged).unwrap();
+    assert!(store.get_range(&path, 0..100).await.is_err());
+    assert!(blob.exists() && !nodes.exists(), "only the nodes go");
+    assert_eq!(
+        store.get_range(&path, 2_000_000..2_000_100).await.unwrap(),
+        bytes[2_000_000..2_000_100]
+    );
+    assert_eq!(handle.shared.rebuilds.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.totals().requests, 1, "the prewarm's download");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A read of the copy that fails with an I/O error, not a mismatch, ends
+/// the body and keeps the copy and its nodes: the next read serves them.
+#[tokio::test]
+async fn a_read_error_keeps_the_copy() {
+    let (directory, mirror, blob, bytes) = verifiable("read-error").await;
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
+    let path = Path::from("dataset.lance/data/f.lance");
+    let read = || async { store.get(&path).await?.bytes().await };
+    handle
+        .shared
+        .fail_verified_read
+        .store(true, Ordering::SeqCst);
+    assert!(read().await.is_err());
+    assert!(blob.exists() && blob.with_extension("nodes").exists());
+    assert_eq!(read().await.unwrap(), bytes);
+    assert_eq!(handle.totals().requests, 0);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A build of nodes started by a fill that may not evict, joined by a read
+/// that may, evicts for both: the copy is kept and served, not discarded and
+/// downloaded again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_build_joined_by_an_evicting_read_makes_room_by_eviction() {
+    let (directory, _, blob, bytes) = verifiable("joined-evict").await;
+    std::fs::remove_file(blob.with_extension("nodes")).unwrap();
+    let size = bytes.len() as u64;
+    let other = vec![9_u8; 100_000];
+    // Room for the copy and an unpinned file, not for the copy's nodes too.
+    let mirror = bound_mirror(
+        &directory,
+        size + kept(other.len() as u64) + nodes::nodes_len(size) - 1,
+    );
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let other_path = Path::from("dataset.lance/data/g.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    source.put(&other_path, other.clone().into()).await.unwrap();
+    mirror
+        .prewarm(source.clone(), &[file_ref("data/g.lance", &other)])
+        .await
+        .unwrap();
+    let unpinned = directory.join(mirror.blob_name("s3$bucket", other_path.as_ref()).unwrap());
+    assert!(unpinned.exists());
+    let files = vec![file_ref("data/f.lance", &bytes)];
+    let (handle, _lease) = pinned(&mirror, &files).await;
+    let requests = handle.totals().requests;
+    // The build waits for the stem's download lock, held here, until the
+    // read has joined it.
+    let stem = handle.download_lock(&blob).await.unwrap();
+    let warming = tokio::spawn({
+        let (handle, source, files) = (handle.clone(), source.clone(), files.clone());
+        async move { handle.prewarm_if_room(source, &files).await }
+    });
+    within(async {
+        while handle.shared.builds.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let reading = tokio::spawn({
+        let store = handle.wrap("s3$bucket", source.clone());
+        async move { store.get(&path).await?.bytes().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    stem.finish().await.unwrap();
+    assert_eq!(within(reading).await.unwrap().unwrap(), bytes);
+    within(warming).await.unwrap().unwrap();
+    assert_eq!(handle.totals().requests, requests, "served from the copy");
+    assert_eq!(handle.shared.builds.load(Ordering::SeqCst), 1);
+    assert!(!unpinned.exists(), "evicted");
     assert!(verified(&handle, &blob).await);
     std::fs::remove_dir_all(directory).unwrap();
 }

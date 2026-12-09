@@ -86,7 +86,7 @@ struct Shared {
     walk_hold: Arc<WriteHold>,
     /// The nodes of complete files built again, for tests.
     #[cfg(test)]
-    rebuilds: Arc<AtomicU64>,
+    rebuilds: AtomicU64,
     /// Builds of nodes started, whether they hash or not, for tests.
     #[cfg(test)]
     builds: AtomicU64,
@@ -105,7 +105,11 @@ struct Shared {
     published_misses: AtomicU64,
     /// The pages read from complete files, for tests.
     #[cfg(test)]
-    pages_read: Arc<AtomicU64>,
+    pages_read: AtomicU64,
+    /// Fails the next verified read of a complete file with an I/O error,
+    /// for tests.
+    #[cfg(test)]
+    fail_verified_read: AtomicBool,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -131,6 +135,14 @@ struct Shared {
     claims: Arc<Claims>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
     verified_pages: std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>,
+    /// Complete copies dropped for a bad page or for bytes other than their
+    /// digest, by blob path: read again whole and checked against the
+    /// digest, never in pages or past the mirror, until a checked copy is
+    /// kept.
+    refetch: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// Complete copies checked whole in this process, by blob path, as they
+    /// were then: a prewarm that finds one unchanged does not read it again.
+    checked_whole: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
     /// Requests that hold a pin of this mirror now. Warming downloads nothing
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
@@ -290,13 +302,16 @@ type RebuildResult = std::result::Result<Rebuilt, Arc<std::io::Error>>;
 /// The end of a build, once it is known.
 type RebuildEnd = tokio::sync::watch::Receiver<Option<RebuildResult>>;
 
-/// Builds of nodes in flight in this process, by blob and digest. A build
-/// owns its work, so a caller that leaves neither stops it nor starts
-/// another; at most two hash at once.
+/// Builds of nodes in flight in this process, by blob and digest, with
+/// whether any of their callers may evict. A build owns its work, so a
+/// caller that leaves neither stops it nor starts another; at most two hash
+/// at once.
 struct Rebuilds {
     permits: Arc<tokio::sync::Semaphore>,
-    running: std::sync::Mutex<BTreeMap<(PathBuf, String), RebuildEnd>>,
+    running: std::sync::Mutex<BTreeMap<(PathBuf, String), Running>>,
 }
+/// A build in flight: its end, and whether any of its callers may evict.
+type Running = (RebuildEnd, Arc<AtomicBool>);
 impl Rebuilds {
     const LIMIT: usize = 2;
     fn shared() -> &'static Self {
@@ -317,6 +332,8 @@ struct Opened {
     nodes: std::fs::File,
     metadata: std::fs::Metadata,
     digest: String,
+    /// The chunks of nodes the last run of a stream checked, for its next run.
+    checked: std::sync::Mutex<BTreeMap<u64, Vec<u8>>>,
 }
 
 /// The in-process lock and the host lock of a mirror directory, held
@@ -663,7 +680,7 @@ impl MirrorStore {
                 #[cfg(test)]
                 walk_hold: Arc::default(),
                 #[cfg(test)]
-                rebuilds: Arc::default(),
+                rebuilds: AtomicU64::default(),
                 #[cfg(test)]
                 builds: AtomicU64::default(),
                 #[cfg(test)]
@@ -675,7 +692,9 @@ impl MirrorStore {
                 #[cfg(test)]
                 published_misses: AtomicU64::default(),
                 #[cfg(test)]
-                pages_read: Arc::default(),
+                pages_read: AtomicU64::default(),
+                #[cfg(test)]
+                fail_verified_read: AtomicBool::default(),
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
@@ -689,6 +708,8 @@ impl MirrorStore {
                 dataset_cache_key: std::sync::OnceLock::new(),
                 claims,
                 verified_pages: std::sync::Mutex::default(),
+                refetch: std::sync::Mutex::default(),
+                checked_whole: std::sync::Mutex::default(),
                 requests: tokio::sync::watch::Sender::new(0),
             }),
             counters: Arc::default(),
@@ -987,10 +1008,13 @@ impl MirrorStore {
         if preserve_last_cache && allowed.is_empty() {
             return Ok(());
         }
-        crate::sync::lock(&self.shared.verified_pages).retain(|blob, _| {
+        let named = |blob: &PathBuf| {
             blob.file_name()
                 .is_some_and(|name| allowed.contains(name.to_string_lossy().as_ref()))
-        });
+        };
+        crate::sync::lock(&self.shared.verified_pages).retain(|blob, _| named(blob));
+        crate::sync::lock(&self.shared.checked_whole).retain(|blob, _| named(blob));
+        crate::sync::lock(&self.shared.refetch).retain(named);
         let mut expired = std::collections::BTreeSet::new();
         let mut expired_pages = std::collections::BTreeSet::new();
         for entry in std::fs::read_dir(&self.shared.directory)? {
@@ -1156,13 +1180,15 @@ impl MirrorStore {
             nodes,
             metadata,
             digest: root,
+            checked: std::sync::Mutex::default(),
         }))
     }
 
     /// [`Self::open_blob`], after building the nodes of a complete file of
     /// `size` bytes that has none valid, once: only for a stated digest and
     /// size, and only by a caller that holds no lock. A build that finds no
-    /// room evicts unpinned files only if `evict`.
+    /// room evicts unpinned files only if `evict`, or any caller it shares
+    /// may. The loop runs at most twice: one build, then one open.
     async fn open_or_rebuild(
         &self,
         path: &std::path::Path,
@@ -1202,21 +1228,30 @@ impl MirrorStore {
         let mut receiver = {
             let mut running = crate::sync::lock(&pool.running);
             match running.get(&key) {
-                Some(receiver) => receiver.clone(),
+                Some((receiver, may_evict)) => {
+                    // Read when the build makes room, which it has not yet
+                    // if this caller still waits for it.
+                    may_evict.fetch_or(evict, Ordering::SeqCst);
+                    receiver.clone()
+                }
                 None => {
                     let (sender, receiver) = tokio::sync::watch::channel(None);
-                    running.insert(key.clone(), receiver.clone());
+                    let may_evict = Arc::new(AtomicBool::new(evict));
+                    running.insert(key.clone(), (receiver.clone(), may_evict.clone()));
                     let (mirror, path, digest) = (self.clone(), path.to_owned(), digest.to_owned());
                     let mine = receiver.clone();
                     // This task owns the build: a caller that leaves neither
                     // stops it nor starts another.
                     tokio::spawn(async move {
                         let result = mirror
-                            .build_nodes(&path, &digest, size, evict)
+                            .build_nodes(&path, &digest, size, &may_evict)
                             .await
                             .map_err(Arc::new);
                         let mut running = crate::sync::lock(&pool.running);
-                        if running.get(&key).is_some_and(|r| r.same_channel(&mine)) {
+                        if running
+                            .get(&key)
+                            .is_some_and(|(r, _)| r.same_channel(&mine))
+                        {
                             running.remove(&key);
                         }
                         drop(running);
@@ -1242,7 +1277,7 @@ impl MirrorStore {
         path: &std::path::Path,
         digest: &str,
         size: u64,
-        evict: bool,
+        evict: &AtomicBool,
     ) -> std::io::Result<Rebuilt> {
         #[cfg(test)]
         self.shared.builds.fetch_add(1, Ordering::SeqCst);
@@ -1257,7 +1292,7 @@ impl MirrorStore {
         path: &std::path::Path,
         digest: &str,
         size: u64,
-        evict: bool,
+        evict: &AtomicBool,
     ) -> std::io::Result<Rebuilt> {
         let failure = |_| std::io::Error::other("storage_unavailable");
         let temporary = path.with_extension("npartial");
@@ -1272,6 +1307,7 @@ impl MirrorStore {
             }
             Self::remove_partial(&temporary)?;
             let need = nodes::nodes_len(size);
+            let evict = evict.load(Ordering::SeqCst);
             let (_locked, room) = self.room(locked, need, evict).await.map_err(failure)?;
             // No nodes are written without room: the file goes instead.
             if !room {
@@ -1301,31 +1337,23 @@ impl MirrorStore {
             .map_err(std::io::Error::other)?;
         let source = path.to_owned();
         #[cfg(test)]
-        let (rebuilds, interrupt) = (
-            self.shared.rebuilds.clone(),
-            self.shared.interrupt_rebuild.clone(),
-        );
+        let interrupt = self.shared.interrupt_rebuild.clone();
+        #[cfg(test)]
+        self.shared.rebuilds.fetch_add(1, Ordering::SeqCst);
         let root = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
             let _permit = permit;
-            #[cfg(test)]
-            rebuilds.fetch_add(1, Ordering::SeqCst);
             let file = Self::private_file(&source, false)?;
+            #[cfg(test)]
+            let file = tests::Interrupting { file, interrupt };
             let mut nodes = nodes::NodesWriter::new(output, size);
             let mut buffer = vec![0; 128 * 1024];
             while nodes.len() < size {
-                let read = file.read_at(&mut buffer, nodes.len());
-                #[cfg(test)]
-                let read = if interrupt.swap(false, Ordering::SeqCst) {
-                    Err(std::io::ErrorKind::Interrupted.into())
-                } else {
-                    read
-                };
-                let read = read?;
-                if read == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
-                }
-                let read = read.min(usize::try_from(size - nodes.len()).unwrap_or(usize::MAX));
-                nodes.update(&buffer[..read])?;
+                let length = usize::try_from(size - nodes.len())
+                    .unwrap_or(usize::MAX)
+                    .min(buffer.len());
+                // An interrupted read is read again at the same offset.
+                file.read_exact_at(&mut buffer[..length], nodes.len())?;
+                nodes.update(&buffer[..length])?;
             }
             Ok(nodes.finish()?.0)
         })
@@ -1340,10 +1368,13 @@ impl MirrorStore {
         if root != digest {
             Self::remove_partial(&temporary)?;
             self.discard_blob(path).map_err(failure)?;
+            crate::sync::lock(&self.shared.refetch).insert(path.to_owned());
             Self::digest_mismatch(path);
             return Ok(Rebuilt::Miss);
         }
         std::fs::rename(&temporary, path.with_extension("nodes"))?;
+        // Every byte of it was just hashed up to the digest.
+        crate::sync::lock(&self.shared.checked_whole).insert(path.to_owned(), fingerprint);
         Ok(Rebuilt::Again)
     }
 
@@ -1403,17 +1434,33 @@ impl MirrorStore {
                 let stop = ((start / RUN + 1) * RUN).min(end);
                 let permit = reserve::small_pool(need).await;
                 let file = opened.clone();
+                #[cfg(test)]
+                let failing = mirror
+                    .shared
+                    .fail_verified_read
+                    .swap(false, Ordering::SeqCst);
                 let read = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let mut cost = nodes::ReadCost::default();
+                    // The chunks the previous run checked, kept while one run
+                    // of the stream reads, so the pool's need covers them.
+                    let mut checked = std::mem::take(&mut *crate::sync::lock(&file.checked));
                     let read = nodes::read_verified(
                         &file.blob,
                         &file.nodes,
                         size,
                         &file.digest,
                         start..stop,
+                        &mut checked,
                         &mut cost,
                     );
+                    *crate::sync::lock(&file.checked) = checked;
+                    #[cfg(test)]
+                    let read = if failing {
+                        Err(nodes::Corrupt::Io)
+                    } else {
+                        read
+                    };
                     (read, cost)
                 })
                 .await
@@ -1426,7 +1473,7 @@ impl MirrorStore {
                     read
                 });
                 match read {
-                    Ok(Ok(bytes)) => Some((Ok(bytes.into()), Some(stop))),
+                    Ok(Ok(bytes)) => Some((Ok(bytes), Some(stop))),
                     Ok(Err(nodes::Corrupt::Page)) => {
                         mirror.drop_corrupt(&opened, true).await;
                         Some((Err(Self::failure()), None))
@@ -1455,7 +1502,9 @@ impl MirrorStore {
                 .is_ok_and(|then| now.is_ok_and(|now| now == then.ino()))
         };
         if page && same(&opened.path, &opened.blob) {
-            let _ = self.discard_blob(&opened.path);
+            if self.discard_blob(&opened.path).is_ok() {
+                crate::sync::lock(&self.shared.refetch).insert(opened.path.clone());
+            }
         } else if !page && same(&opened.path.with_extension("nodes"), &opened.nodes) {
             let _ = Self::remove_partial(&opened.path.with_extension("nodes"));
         }
@@ -1505,7 +1554,8 @@ impl MirrorStore {
             .dataset_cache_key
             .get()
             .ok_or(StorageUnavailable)?;
-        let store = self.wrapped(prefix, store);
+        // Its fills read these files as what they state.
+        let store = self.expecting(files).wrapped(prefix, store);
         let mut pending = files.iter().enumerate();
         let mut running = futures::stream::FuturesUnordered::new();
         // Ordered by (capacity failure, manifest index); the smallest wins.
@@ -1586,28 +1636,58 @@ impl MirrorStore {
         evict: bool,
     ) -> Result<(), ReaderError> {
         let path = Path::from(format!("{root}/{}", file.path));
-        let result = store
-            .fill(&path, file.size_bytes, evict)
-            .await
-            .map_err(|_| StorageUnavailable)?;
-        if result.meta.size != file.size_bytes {
-            return Err(StorageUnavailable);
-        }
         let blob = self.shared.directory.join(
             self.blob_name(prefix, path.as_ref())
                 .ok_or(StorageUnavailable)?,
         );
-        // Nothing is held here, so a copy without valid nodes gets them.
-        let digest = self.expected_digest(&blob);
-        if self
-            .open_or_rebuild(&blob, digest.as_deref(), Some(file.size_bytes), evict)
-            .await
-            .map_err(|_| StorageUnavailable)?
-            .is_none()
-        {
-            return Err(MirrorCapacityExhausted);
+        // A copy found damaged is dropped by its check; the second round
+        // reads it again whole.
+        for _ in 0..2 {
+            let result = store
+                .fill(&path, file.size_bytes, evict)
+                .await
+                .map_err(|_| StorageUnavailable)?;
+            if result.meta.size != file.size_bytes {
+                return Err(StorageUnavailable);
+            }
+            // Nothing is held here, so a copy without valid nodes gets them.
+            let Some(opened) = self
+                .open_or_rebuild(
+                    &blob,
+                    Some(file.digest.as_str()),
+                    Some(file.size_bytes),
+                    evict,
+                )
+                .await
+                .map_err(|_| StorageUnavailable)?
+            else {
+                return Err(MirrorCapacityExhausted);
+            };
+            if self.checked_whole(opened).await {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(StorageUnavailable)
+    }
+    /// Whether every page of the copy `opened` passes its check, read once
+    /// per process for each copy as it is: a copy this process downloaded
+    /// or built nodes for was checked then. A page or chunk that fails is
+    /// dropped as a read drops it.
+    async fn checked_whole(&self, opened: Opened) -> bool {
+        let now = CachedFile::of(&opened.metadata);
+        if crate::sync::lock(&self.shared.checked_whole).get(&opened.path) == Some(&now) {
+            return true;
+        }
+        let path = opened.path.clone();
+        let size = opened.metadata.len();
+        let mut runs = self.verified_runs(opened, 0..size);
+        while let Some(run) = runs.next().await {
+            if run.is_err() {
+                return false;
+            }
+        }
+        crate::sync::lock(&self.shared.checked_whole).insert(path, now);
+        true
     }
     fn readonly() -> Error {
         Error::NotSupported {

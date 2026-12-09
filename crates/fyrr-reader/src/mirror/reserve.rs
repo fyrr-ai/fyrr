@@ -1,4 +1,4 @@
-//! Byte pools of the mirror's reads, in 1 KiB units, each need taken whole
+//! The byte pool of the mirror's reads, in 1 KiB units, each need taken whole
 //! by one `acquire_many_owned`, so that no two reads hold parts of their
 //! needs against each other.
 
