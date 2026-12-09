@@ -592,7 +592,9 @@ pub(super) fn checked(
         let readers = row.readers?.unwrap_or_default();
         let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
         if text.len() > crate::chunk::MAX_BYTES {
-            // A row is one record: no chunking.
+            // A row is one record: no chunking. The reader counts every row
+            // of such a namespace as a document
+            // (`PreparedReader::scan_documents`).
             return Err(ApiError::TEXT_TOO_LARGE);
         }
         // The row's own vector, or the provider's embedding of its text.
