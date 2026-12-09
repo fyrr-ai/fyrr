@@ -1,95 +1,6 @@
 use super::*;
-use futures::stream::BoxStream;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
-    PutPayload, PutResult,
-};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
-
-/// The delegated PUT can finish even if its caller drops the response, as with
-/// LocalStore's blocking worker or an S3 request already received by the server.
-#[derive(Debug)]
-struct DelayedStore {
-    inner: Arc<dyn ObjectStore>,
-    armed: AtomicBool,
-    /// Whether the held PUT is written at once and only its answer waits.
-    written_first: bool,
-    entered: Arc<Notify>,
-    resume: Arc<Notify>,
-}
-
-impl std::fmt::Display for DelayedStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("held real-store write")
-    }
-}
-
-#[async_trait::async_trait]
-impl ObjectStore for DelayedStore {
-    async fn put_opts(
-        &self,
-        path: &Path,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> object_store::Result<PutResult> {
-        if !self.armed.swap(false, Ordering::SeqCst) {
-            return self.inner.put_opts(path, payload, options).await;
-        }
-        assert!(matches!(options.mode, PutMode::Update(_)));
-        let (inner, path) = (self.inner.clone(), path.clone());
-        let (entered, resume) = (self.entered.clone(), self.resume.clone());
-        let written_first = self.written_first;
-        tokio::spawn(async move {
-            entered.notify_one();
-            if written_first {
-                let written = inner.put_opts(&path, payload, options).await;
-                resume.notified().await;
-                return written;
-            }
-            resume.notified().await;
-            inner.put_opts(&path, payload, options).await
-        })
-        .await
-        .unwrap()
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        path: &Path,
-        options: PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(path, options).await
-    }
-
-    async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.inner.get_opts(path, options).await
-    }
-
-    fn delete_stream(
-        &self,
-        paths: BoxStream<'static, object_store::Result<Path>>,
-    ) -> BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(paths)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
 
 pub(crate) fn delayed_store(
     inner: Arc<dyn ObjectStore>,
@@ -97,20 +8,44 @@ pub(crate) fn delayed_store(
     held_store(inner, false)
 }
 
+/// A store that holds its first PUT, a conditional one, until `resume` is
+/// notified; with `written_first`, the PUT is written at once and only its
+/// answer waits. The held PUT can finish even if its caller drops the
+/// response, as with LocalStore's blocking worker or an S3 request already
+/// received by the server.
 pub(crate) fn held_store(
     inner: Arc<dyn ObjectStore>,
     written_first: bool,
 ) -> (Arc<dyn ObjectStore>, Arc<Notify>, Arc<Notify>) {
     let entered = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
-    let store = Arc::new(DelayedStore {
-        inner,
-        armed: AtomicBool::new(true),
-        written_first,
-        entered: entered.clone(),
-        resume: resume.clone(),
+    let armed = AtomicBool::new(true);
+    let store = fyrr_reader::storage::hooked::Hooked::new(inner).put({
+        let (entered, resume) = (entered.clone(), resume.clone());
+        move |inner, path, payload, options| {
+            let held = armed.swap(false, Ordering::SeqCst);
+            assert!(!held || matches!(options.mode, PutMode::Update(_)));
+            let (entered, resume) = (entered.clone(), resume.clone());
+            async move {
+                if !held {
+                    return inner.put_opts(&path, payload, options).await;
+                }
+                tokio::spawn(async move {
+                    entered.notify_one();
+                    if written_first {
+                        let written = inner.put_opts(&path, payload, options).await;
+                        resume.notified().await;
+                        return written;
+                    }
+                    resume.notified().await;
+                    inner.put_opts(&path, payload, options).await
+                })
+                .await
+                .unwrap()
+            }
+        }
     });
-    (store, entered, resume)
+    (Arc::new(store), entered, resume)
 }
 
 pub(crate) async fn finish_held_renewal(

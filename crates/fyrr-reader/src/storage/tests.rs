@@ -63,77 +63,9 @@ fn ec2_metadata_opt_out_preserves_other_credential_sources() {
     );
 }
 
-/// Counts the reads of a store whose head a test replaces, and answers each
-/// with the object as it was when the read began, `delay` later.
-#[derive(Debug, Clone)]
-struct CountedReads {
+struct Heads {
     inner: Arc<object_store::memory::InMemory>,
     reads: Arc<std::sync::atomic::AtomicU64>,
-    delay: std::time::Duration,
-}
-impl std::fmt::Display for CountedReads {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("counted reads")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountedReads {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let result = self.inner.get_opts(location, options).await;
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
-        }
-        result
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-struct Heads {
-    store: Arc<CountedReads>,
     root: Path,
     head: fyrr_core::publication::ServingHead,
 }
@@ -145,11 +77,8 @@ impl Heads {
         )
         .unwrap();
         let heads = Self {
-            store: Arc::new(CountedReads {
-                inner: Default::default(),
-                reads: Default::default(),
-                delay: std::time::Duration::ZERO,
-            }),
+            inner: Default::default(),
+            reads: Default::default(),
             root: Path::from("namespace"),
             head,
         };
@@ -160,8 +89,7 @@ impl Heads {
     async fn publish(&self, step: u64) -> fyrr_core::publication::ServingHead {
         let mut head = self.head.clone();
         head.policy.generation += step;
-        self.store
-            .inner
+        self.inner
             .put(
                 &self.root.clone().join("head.json"),
                 fyrr_core::write_contract(&head).into(),
@@ -170,21 +98,29 @@ impl Heads {
             .unwrap();
         head
     }
-    /// The store of these heads, whose reads take `seconds`.
-    fn slow(&self, seconds: u64) -> CountedReads {
-        CountedReads {
-            delay: std::time::Duration::from_secs(seconds),
-            ..self.store.as_ref().clone()
-        }
+    /// The store of these heads, which counts its reads.
+    fn store(&self) -> Arc<dyn ObjectStore> {
+        self.slow(0)
+    }
+    /// The store of these heads, which answers each read with the object as
+    /// it was when the read began, `seconds` later.
+    fn slow(&self, seconds: u64) -> Arc<dyn ObjectStore> {
+        let reads = self.reads.clone();
+        Arc::new(
+            hooked::Hooked::new(self.inner.clone()).get(move |inner, location, options| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let result = inner.get_opts(&location, options).await;
+                    if seconds > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    }
+                    result
+                }
+            }),
+        )
     }
     fn reads(&self) -> u64 {
-        self.store.reads.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Heads {
-    fn store(&self) -> Arc<dyn ObjectStore> {
-        self.store.clone()
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -249,7 +185,7 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     let slow = heads.slow(5);
     let older = tokio::spawn({
         let (cache, root) = (cache.clone(), heads.root.clone());
-        async move { cache.read_fresh(&slow, &root).await }
+        async move { cache.read_fresh(slow.as_ref(), &root).await }
     });
     tokio::task::yield_now().await;
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -271,7 +207,7 @@ async fn a_failed_head_read_is_shared_and_not_kept() {
     cache.read(&store, &heads.root).await.unwrap();
     // A fresh read that fails drops the head held before it.
     let path = heads.root.clone().join("head.json");
-    heads.store.inner.delete(&path).await.unwrap();
+    heads.inner.delete(&path).await.unwrap();
     assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
     assert_eq!(heads.reads(), 2);
     // Waiting checks share one failed read; the next check reads again.
@@ -288,7 +224,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
+    let slow = heads.slow(5);
     // A check shares a slow read that was answered before a publication.
     let older = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -301,7 +237,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let path = heads.root.clone().join("head.json");
-    heads.store.inner.delete(&path).await.unwrap();
+    heads.inner.delete(&path).await.unwrap();
     assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
     let changed = heads.publish(1).await;
     // The old read ends: its head is neither returned nor held.
@@ -314,7 +250,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
 async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
+    let slow = heads.slow(5);
     // The only check waiting for a shared read is cancelled; the read ends.
     let abandoned = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -337,7 +273,7 @@ async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
 async fn a_shared_read_that_outlasts_the_age_limit_is_not_served() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(90));
+    let slow = heads.slow(90);
     // A check starts a read that is answered with the head as it is now, but
     // only after 90 s: longer than a head may be used for.
     let first = tokio::spawn({
@@ -1100,88 +1036,40 @@ fn held_artifacts_are_bounded() {
     assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
 }
 
+/// Each GET of a store: whether it was a HEAD, and its `If-None-Match`.
+type Gets = Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
+
 /// A store whose e-tag is a digest of the bytes, as S3's MD5 e-tag of a plain
 /// upload is: the same bytes written again have the same e-tag. It answers
 /// `If-None-Match` unless `ignores`, and records the condition of every GET.
-#[derive(Debug, Default)]
-struct ContentTagged {
-    inner: object_store::memory::InMemory,
-    ignores: bool,
-    /// Each GET: whether it was a HEAD, and its `If-None-Match`.
-    gets: std::sync::Mutex<Vec<(bool, Option<String>)>>,
-}
-impl std::fmt::Display for ContentTagged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("content-tagged")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for ContentTagged {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        use futures::StreamExt;
-        (self.gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
-        let result = self.inner.get(location).await?;
-        let mut meta = result.meta.clone();
-        let bytes = result.bytes().await?;
-        meta.e_tag = Some(format!("\"{}\"", digest(&bytes)));
-        if !self.ignores {
-            options.check_preconditions(&meta)?;
+fn content_tagged(ignores: bool) -> (Arc<dyn ObjectStore>, Gets) {
+    let gets = Gets::default();
+    let store = hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new())).get({
+        let gets = gets.clone();
+        move |inner, location, options| {
+            (gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
+            async move {
+                use futures::StreamExt;
+                let result = inner.get(&location).await?;
+                let mut meta = result.meta.clone();
+                let bytes = result.bytes().await?;
+                meta.e_tag = Some(format!("\"{}\"", digest(&bytes)));
+                if !ignores {
+                    options.check_preconditions(&meta)?;
+                }
+                Ok(object_store::GetResult {
+                    range: 0..bytes.len() as u64,
+                    payload: object_store::GetResultPayload::Stream(
+                        futures::stream::once(async move { Ok(bytes) }).boxed(),
+                    ),
+                    meta,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
         }
-        Ok(object_store::GetResult {
-            range: 0..bytes.len() as u64,
-            payload: object_store::GetResultPayload::Stream(
-                futures::stream::once(async move { Ok(bytes) }).boxed(),
-            ),
-            meta,
-            attributes: Default::default(),
-            extensions: Default::default(),
-        })
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
+    });
+    (Arc::new(store), gets)
 }
 
 /// A held body is read again in one GET, never a HEAD, conditional on the
@@ -1200,7 +1088,7 @@ async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read()
         head
     };
     let path = Path::from("held/head.json");
-    let write = async |store: &ContentTagged, n: u64| {
+    let write = async |store: &dyn ObjectStore, n: u64| {
         store
             .put(&path, fyrr_core::write_contract(&version(n)).into())
             .await
@@ -1208,54 +1096,52 @@ async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read()
     };
     let generation = |held: &Held<ServingHead>| held.value.identity.generation;
     for ignores in [false, true] {
-        let store = ContentTagged {
-            ignores,
-            ..Default::default()
-        };
-        write(&store, 1).await;
-        let mut held = Held::<ServingHead>::read(&store, &path).await.unwrap();
+        let (store, gets) = content_tagged(ignores);
+        let store = store.as_ref();
+        write(store, 1).await;
+        let mut held = Held::<ServingHead>::read(store, &path).await.unwrap();
         let first = held.e_tag.clone();
         assert!(first.is_some());
         assert_eq!(generation(&held), 1);
         // Unchanged: storage answers 304 and the held body stays, or a store that
         // ignores the condition answers with the same object.
-        held.again(&store, &path).await.unwrap();
+        held.again(store, &path).await.unwrap();
         assert_eq!((generation(&held), &held.e_tag), (1, &first));
         // Replaced: the new body and its e-tag.
-        write(&store, 2).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 2).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!(generation(&held), 2);
         assert_ne!(held.e_tag, first);
         // Replaced, then back to the bytes read: the same e-tag, and the same body.
         let second = held.e_tag.clone();
-        write(&store, 3).await;
-        write(&store, 2).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 3).await;
+        write(store, 2).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!((generation(&held), &held.e_tag), (2, &second));
         // Deleted and created again under the same key with other bytes.
         store.delete(&path).await.unwrap();
-        write(&store, 4).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 4).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!(generation(&held), 4);
         // Deleted: it fails as a plain GET does.
         store.delete(&path).await.unwrap();
         assert_eq!(
-            held.again(&store, &path).await,
+            held.again(store, &path).await,
             Err(StorageError::StorageUnavailable)
         );
         assert_eq!(generation(&held), 4, "a failed read keeps what was held");
         // Without an e-tag, a plain GET.
-        write(&store, 5).await;
+        write(store, 5).await;
         let mut untagged = Held {
             value: version(1),
             e_tag: None,
         };
-        untagged.again(&store, &path).await.unwrap();
+        untagged.again(store, &path).await.unwrap();
         assert_eq!(generation(&untagged), 5);
         assert!(untagged.e_tag.is_some());
         // One request a read, never a HEAD; each conditional on the e-tag of the
         // read before it, the first and the untagged one on none.
-        let gets = store.gets.lock().unwrap().clone();
+        let gets = gets.lock().unwrap().clone();
         let tag = |n: u64| {
             Some(format!(
                 "\"{}\"",

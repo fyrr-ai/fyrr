@@ -204,43 +204,16 @@ mod tests {
     use super::*;
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
-    #[derive(Debug)]
-    struct Cut {
-        inner: Arc<dyn ObjectStore>,
-        fail: bool,
-    }
-    impl std::fmt::Display for Cut {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("cut store")
-        }
-    }
-    #[async_trait::async_trait]
-    impl ObjectStore for Cut {
-        async fn put_opts(
-            &self,
-            path: &Path,
-            payload: object_store::PutPayload,
-            options: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.inner.put_opts(path, payload, options).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            path: &Path,
-            options: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.inner.put_multipart_opts(path, options).await
-        }
-        async fn get_opts(
-            &self,
-            path: &Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
-            let mut read = self.inner.get_opts(path, options).await?;
-            if path.as_ref().ends_with("cut.lance") {
+    fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_reader::storage::hooked::Hooked {
+        fyrr_reader::storage::hooked::Hooked::new(inner).get(
+            move |inner, path, options| async move {
+                let read = inner.get_opts(&path, options).await?;
+                if !path.as_ref().ends_with("cut.lance") {
+                    return Ok(read);
+                }
                 let bytes = read.bytes().await?;
                 let half = bytes.slice(..bytes.len() / 2);
-                let rest = if self.fail {
+                let rest = if fail {
                     Err(object_store::Error::Generic {
                         store: "cut",
                         source: "the read failed part way".into(),
@@ -248,49 +221,14 @@ mod tests {
                 } else {
                     Ok(half.slice(..0))
                 };
-                read = object_store::GetResult {
+                Ok(object_store::GetResult {
                     payload: object_store::GetResultPayload::Stream(Box::pin(
                         futures::stream::iter([Ok(half), rest]),
                     )),
-                    ..read_meta(self.inner.as_ref(), path).await?
-                };
-            }
-            Ok(read)
-        }
-        fn delete_stream(
-            &self,
-            paths: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(paths)
-        }
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.inner.list(prefix)
-        }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-    /// A fresh `GET` of `path`, for its metadata and range.
-    async fn read_meta(
-        store: &dyn ObjectStore,
-        path: &Path,
-    ) -> object_store::Result<object_store::GetResult> {
-        store.get(path).await
+                    ..inner.get(&path).await?
+                })
+            },
+        )
     }
 
     /// The binding of staged files is computed as it was over each whole file:
@@ -389,10 +327,7 @@ mod tests {
         }
         // A read that ends early, or fails part way, binds nothing.
         for fail in [false, true] {
-            let cut = Cut {
-                inner: memory.clone(),
-                fail,
-            };
+            let cut = cut_store(memory.clone(), fail);
             cut.put(
                 &Path::from(format!("{root}/dataset.lance/data/cut.lance")),
                 contents[3].clone().into(),

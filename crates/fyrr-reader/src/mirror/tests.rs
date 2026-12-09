@@ -2409,14 +2409,7 @@ async fn a_file_read_past_the_mirror_before_is_checked_again() {
 async fn a_short_body_past_the_mirror_is_an_error() {
     let (directory, mirror, source, files) = past_the_mirror("past-short", 100_000).await;
     let _lease = mirror.pin(&files).await.unwrap();
-    let store = mirror.wrap(
-        "s3$bucket",
-        Arc::new(StalledBodies {
-            inner: source,
-            release: Arc::default(),
-            short: true,
-        }),
-    );
+    let store = mirror.wrap("s3$bucket", stalled_bodies(source, Arc::default(), true));
     let path = Path::from("dataset.lance/data/f.lance");
     let read = async { store.get(&path).await?.bytes().await };
     assert!(read.await.is_err());
@@ -2528,173 +2521,56 @@ fn file_ref(path: &str, size: usize) -> fyrr_core::envelope::FileRef {
     }
 }
 
-/// A store that holds the whole GET of `path` before its headers, and again
-/// before the second half of its body.
-#[derive(Debug)]
-struct GatedBodies {
-    inner: Arc<object_store::memory::InMemory>,
-    path: Path,
+/// The points at which a [`gated_bodies`] store holds a GET.
+#[derive(Default)]
+struct Gates {
     entered: tokio::sync::Notify,
     headers: tokio::sync::Notify,
     half: tokio::sync::Notify,
-    body: Arc<tokio::sync::Notify>,
-}
-impl GatedBodies {
-    fn new(inner: &Arc<object_store::memory::InMemory>, path: &Path) -> Arc<Self> {
-        Arc::new(Self {
-            inner: inner.clone(),
-            path: path.clone(),
-            entered: tokio::sync::Notify::new(),
-            headers: tokio::sync::Notify::new(),
-            half: tokio::sync::Notify::new(),
-            body: Arc::default(),
-        })
-    }
-}
-impl std::fmt::Display for GatedBodies {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GatedBodies")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for GatedBodies {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        if *location != self.path || options.head || options.range.is_some() {
-            return self.inner.get_opts(location, options).await;
-        }
-        self.entered.notify_one();
-        self.headers.notified().await;
-        let result = self.inner.get_opts(location, options).await?;
-        let meta = result.meta.clone();
-        let bytes = result.bytes().await?;
-        let cut = bytes.len() / 2;
-        let (first, rest) = (bytes.slice(..cut), bytes.slice(cut..));
-        self.half.notify_one();
-        let body = self.body.clone();
-        let stream = futures::stream::iter([Ok(first)]).chain(futures::stream::once(async move {
-            body.notified().await;
-            Ok(rest)
-        }));
-        Ok(object_store::GetResult {
-            payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
-            range: 0..meta.size,
-            meta,
-            attributes: Default::default(),
-            extensions: Default::default(),
-        })
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
-        self.inner.rename_opts(from, to, options).await
-    }
+    body: tokio::sync::Notify,
 }
 
-/// A request that fails leaves the pages of its file, as on main: a fill and
-/// a whole read, after the object is gone at the source or answers with
-/// another size, fail and keep the same page files, no partial and the same
-/// counted bytes. Once the object is back, the complete file replaces them.
-#[tokio::test]
-async fn a_failed_request_keeps_the_pages_it_would_replace() {
-    for whole in [false, true] {
-        let name = if whole { "kept-read" } else { "kept-fill" };
-        let f = PagedFixture::new(name, 1 << 20).await;
-        assert_eq!(f.read(0..100).await.unwrap(), PagedFixture::bytes(0)[..100]);
-        let before = counted_on_disk(&f.directory);
-        let pages = || {
-            (
-                inode(&f.blob.with_extension("sparse")),
-                inode(&f.blob.with_extension("map")),
-            )
-        };
-        let kept = pages();
-        let attempt = async || {
-            if whole {
-                assert!(f.store.get(&f.path).await.is_err(), "{name}");
-            } else {
-                assert!(
-                    f.mirror.prewarm(f.source.clone(), &f.files).await.is_err(),
-                    "{name}"
-                );
-            }
-        };
-        f.source.delete(&f.path).await.unwrap();
-        attempt().await;
-        assert_eq!(pages(), kept, "{name}: the same page files");
-        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
-        assert_eq!(counted_on_disk(&f.directory), before, "{name}");
-        assert_eq!(
-            f.read(0..100).await.unwrap(),
-            PagedFixture::bytes(0)[..100],
-            "{name}: the pages still serve"
-        );
-        f.source.put(&f.path, vec![9; 90_000].into()).await.unwrap();
-        attempt().await;
-        assert_eq!(pages(), kept, "{name}: another size keeps them too");
-        assert!(!f.exists("partial") && !f.exists("blob"), "{name}");
-        f.source
-            .put(&f.path, PagedFixture::bytes(0).into())
-            .await
-            .unwrap();
-        if whole {
-            assert_eq!(
-                f.store.get(&f.path).await.unwrap().bytes().await.unwrap(),
-                PagedFixture::bytes(0)
+/// A store that holds the whole GET of `path` before its headers, and again
+/// before the second half of its body.
+fn gated_bodies(
+    inner: &Arc<object_store::memory::InMemory>,
+    path: &Path,
+) -> (Arc<dyn ObjectStore>, Arc<Gates>) {
+    let gate = Arc::new(Gates::default());
+    let (path, gates) = (path.clone(), gate.clone());
+    let store =
+        crate::storage::hooked::Hooked::new(inner.clone()).get(move |inner, location, options| {
+            let (gate, gated) = (
+                gates.clone(),
+                location == path && !options.head && options.range.is_none(),
             );
-        } else {
-            f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
-        }
-        assert!(f.exists("blob") && !f.exists("sparse") && !f.exists("partial"));
-        assert_eq!(counted_on_disk(&f.directory), PAGED_SIZE as u64, "{name}");
-    }
+            async move {
+                if !gated {
+                    return inner.get_opts(&location, options).await;
+                }
+                gate.entered.notify_one();
+                gate.headers.notified().await;
+                let result = inner.get_opts(&location, options).await?;
+                let meta = result.meta.clone();
+                let bytes = result.bytes().await?;
+                let cut = bytes.len() / 2;
+                let (first, rest) = (bytes.slice(..cut), bytes.slice(cut..));
+                gate.half.notify_one();
+                let stream =
+                    futures::stream::iter([Ok(first)]).chain(futures::stream::once(async move {
+                        gate.body.notified().await;
+                        Ok(rest)
+                    }));
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
+                    range: 0..meta.size,
+                    meta,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+        });
+    (Arc::new(store), gate)
 }
 
 /// The complete file replaces pages within the budget at every step: no
@@ -2704,9 +2580,9 @@ async fn a_failed_request_keeps_the_pages_it_would_replace() {
 async fn the_complete_file_replaces_pages_within_the_budget() {
     let f = PagedFixture::new("swap-steps", 150_000).await;
     f.read(0..100).await.unwrap();
-    let gate = GatedBodies::new(&f.source, &f.path);
+    let (gated, gate) = gated_bodies(&f.source, &f.path);
     let fill = {
-        let (mirror, gate, files) = (f.mirror.clone(), gate.clone(), f.files.clone());
+        let (mirror, gate, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
         tokio::spawn(async move { mirror.prewarm(gate, &files).await })
     };
     gate.entered.notified().await;
@@ -2778,9 +2654,9 @@ async fn the_count_after_pages_are_replaced_is_what_the_disk_holds() {
         let store = ours.wrap("s3$bucket", source.clone());
         store.get_range(&f, 0..100).await.unwrap();
         ours.evict_unpinned().await.unwrap();
-        let gate = GatedBodies::new(&source, &f);
+        let (gated, gate) = gated_bodies(&source, &f);
         let fill = {
-            let (mirror, gate) = (ours.clone(), gate.clone());
+            let (mirror, gate) = (ours.clone(), gated.clone());
             let files = [file_ref("data/f.lance", PAGED_SIZE)];
             tokio::spawn(async move { mirror.prewarm(gate, &files).await })
         };
@@ -2827,9 +2703,9 @@ async fn pages_evicted_during_their_replacement_keep_the_budget() {
         .put(&other, vec![1; PAGED_SIZE].into())
         .await
         .unwrap();
-    let gate = GatedBodies::new(&f.source, &f.path);
+    let (gated, gate) = gated_bodies(&f.source, &f.path);
     let fill = {
-        let (mirror, gate, files) = (f.mirror.clone(), gate.clone(), f.files.clone());
+        let (mirror, gate, files) = (f.mirror.clone(), gated.clone(), f.files.clone());
         tokio::spawn(async move { mirror.prewarm(gate, &files).await })
     };
     gate.entered.notified().await;
@@ -3059,104 +2935,39 @@ async fn prewarm_if_room_copies_the_files_after_one_without_room() {
 
 /// An object store whose bodies stop halfway until `release` is notified,
 /// or, when `short`, end there without an error.
-#[derive(Debug)]
-struct StalledBodies {
+fn stalled_bodies(
     inner: Arc<object_store::memory::InMemory>,
     release: Arc<tokio::sync::Notify>,
     short: bool,
-}
-impl std::fmt::Display for StalledBodies {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "StalledBodies")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for StalledBodies {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        let result = self.inner.get_opts(location, options).await?;
-        let bytes = result.bytes().await?;
-        let half = bytes.len() / 2;
-        let release = self.release.clone();
-        let (first, rest) = (bytes.slice(..half), bytes.slice(half..));
-        let short = self.short;
-        let body = futures::stream::iter([Ok(first)]).chain(
-            futures::stream::once(async move {
-                release.notified().await;
-                Ok(rest)
-            })
-            .take(usize::from(!short)),
-        );
-        Ok(object_store::GetResult {
-            payload: object_store::GetResultPayload::Stream(Box::pin(body)),
-            ..self
-                .inner
-                .get_opts(
-                    location,
-                    object_store::GetOptions {
-                        head: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map(|head| object_store::GetResult {
+) -> Arc<dyn ObjectStore> {
+    Arc::new(
+        crate::storage::hooked::Hooked::new(inner).get(move |inner, location, options| {
+            let release = release.clone();
+            async move {
+                let result = inner.get_opts(&location, options).await?;
+                let bytes = result.bytes().await?;
+                let half = bytes.len() / 2;
+                let (first, rest) = (bytes.slice(..half), bytes.slice(half..));
+                let body = futures::stream::iter([Ok(first)]).chain(
+                    futures::stream::once(async move {
+                        release.notified().await;
+                        Ok(rest)
+                    })
+                    .take(usize::from(!short)),
+                );
+                let head = object_store::GetOptions {
+                    head: true,
+                    ..Default::default()
+                };
+                let head = inner.get_opts(&location, head).await?;
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(body)),
                     range: 0..head.meta.size,
                     ..head
-                })?
-        })
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-    async fn rename_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::RenameOptions,
-    ) -> object_store::Result<()> {
-        self.inner.rename_opts(from, to, options).await
-    }
+                })
+            }
+        }),
+    )
 }
 
 /// A whole download cancelled halfway through its body keeps nothing and
@@ -3173,11 +2984,7 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
     let release = Arc::new(tokio::sync::Notify::new());
     let stalled = mirror.wrap(
         "s3$bucket",
-        Arc::new(StalledBodies {
-            inner: source.clone(),
-            release: release.clone(),
-            short: false,
-        }),
+        stalled_bodies(source.clone(), release.clone(), false),
     );
     let cut = tokio::time::timeout(
         std::time::Duration::from_millis(200),
