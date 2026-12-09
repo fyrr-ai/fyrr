@@ -295,15 +295,81 @@ pub fn decode<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
         .flatten()
 }
 
-/// A JSON body as `T`, as [`decode`] reads arguments. It is parsed from the
-/// bytes, so a repeated member is refused, as the typed parse refuses it.
+/// A JSON body as `T`, as [`decode`] reads arguments, `None` also when an
+/// object of it, at any depth, repeats a member: the body is read once, by
+/// [`parse_unique`].
 pub fn decode_bytes<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
     bytes: &[u8],
 ) -> Option<T> {
-    serde_json::from_slice::<Value>(bytes)
-        .is_ok_and(|value| arrays_fit::<T>(&value))
-        .then(|| serde_json::from_slice(bytes).ok())
-        .flatten()
+    decode(parse_unique(bytes)?)
+}
+
+/// `bytes` as a JSON value, `None` when they are no JSON or an object in them
+/// repeats a member. `serde_json::Value` keeps the last of repeated members.
+pub fn parse_unique(bytes: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Unique>(bytes)
+        .ok()
+        .map(|Unique(value)| value)
+}
+
+/// A JSON value whose objects repeat no member.
+struct Unique(Value);
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Unique;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<Unique, E> {
+                Ok(Unique(Value::Bool(value)))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<Unique, E> {
+                Ok(Unique(Value::from(value)))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<Unique, E> {
+                Ok(Unique(Value::from(value)))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<Unique, E> {
+                Ok(Unique(Value::from(value)))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<Unique, E> {
+                Ok(Unique(Value::from(value)))
+            }
+            fn visit_string<E>(self, value: String) -> Result<Unique, E> {
+                Ok(Unique(Value::String(value)))
+            }
+            fn visit_unit<E>(self) -> Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Unique, A::Error> {
+                let mut items = Vec::new();
+                while let Some(Unique(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Unique(Value::Array(items)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Unique, A::Error> {
+                let mut members = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let Unique(value) = map.next_value()?;
+                    if members.contains_key(&key) {
+                        return Err(serde::de::Error::custom("repeated member"));
+                    }
+                    members.insert(key, value);
+                }
+                Ok(Unique(Value::Object(members)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// Whether `arguments` hold an array only where the schema of `T` lets one

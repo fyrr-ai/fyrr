@@ -781,12 +781,12 @@ impl PreparedReader {
     }
     pub(crate) async fn listing(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         // No row mask: Lance selects the rows from the scalar indexes of the
         // predicate, which alone bounds them.
-        let predicate = self.filtered_predicate(args.filter_tree().as_ref())?;
+        let predicate = self.filtered_predicate(args.search.filter_tree().as_ref())?;
         let mut scan = self.dataset.scan();
         scan.project(&["source_id", "root_id", "record_id"])
             .map_err(|_| IncompatibleIndex)?;
@@ -796,7 +796,7 @@ impl PreparedReader {
         // `order_by` names scalar fields only: the labels, an array attribute
         // and a `bytes` attribute are not orderable here. The document key
         // makes the order total.
-        let mut order = match &args.order_by {
+        let mut order = match &args.search.order_by {
             Some(keys) => keys
                 .iter()
                 .map(|key| {
@@ -819,7 +819,7 @@ impl PreparedReader {
         let mut selected = Vec::new();
         let mut roots = BTreeSet::new();
         let limit = args.effective_limit() as usize;
-        let offset = args.offset.unwrap_or(0) as usize;
+        let offset = args.search.offset.unwrap_or(0) as usize;
         'scan: while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             for row in 0..batch.num_rows() {
                 let source = strings(&batch, "source_id")?.value(row);
@@ -852,12 +852,15 @@ impl PreparedReader {
                     candidate,
                     query: "",
                     query_index: None,
-                    output: if rank < args.text_hits.unwrap_or(args.effective_limit()) as usize {
-                        args.output.unwrap_or(OutputMode::Excerpt)
+                    output: if rank
+                        < args.search.text_hits.unwrap_or(args.effective_limit()) as usize
+                    {
+                        args.search.output.unwrap_or(OutputMode::Excerpt)
                     } else {
                         OutputMode::Metadata
                     },
                     excerpt_chars: args
+                        .search
                         .excerpt_chars
                         .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS),
                 })

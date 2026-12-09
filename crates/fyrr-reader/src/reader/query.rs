@@ -6,7 +6,7 @@ type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
 type DenseQuery = Result<(Vec<Candidate>, Option<Vec<f32>>)>;
 impl PreparedReader {
     /// Runs one search, as `fyrr reader search` and the MCP `search` tool do.
-    pub async fn search(&mut self, args: &SearchInput) -> Result<SearchOutput> {
+    pub async fn search(&mut self, args: &QueryRequest) -> Result<SearchOutput> {
         self.search_input(args, None, None).await
     }
     /// Records the stage keys of the next search for `take_stages`: the
@@ -45,13 +45,13 @@ impl PreparedReader {
     }
     pub(crate) async fn search_input(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         completion: Option<(&mut Option<DenseCompletion>, usize)>,
         deadline: Option<Instant>,
     ) -> Result<SearchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
-        let queries: Vec<&str> = args.queries.as_ref().map_or_else(
-            || vec![args.query.as_deref().unwrap_or("")],
+        let queries: Vec<&str> = args.search.queries.as_ref().map_or_else(
+            || vec![args.search.query.as_deref().unwrap_or("")],
             |queries| queries.iter().map(String::as_str).collect(),
         );
         let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
@@ -63,7 +63,8 @@ impl PreparedReader {
         let deadline = deadline.unwrap_or_else(|| {
             total
                 + std::time::Duration::from_millis(u64::from(
-                    args.deadline_ms
+                    args.search
+                        .deadline_ms
                         .unwrap_or(fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS),
                 ))
         });
@@ -110,9 +111,9 @@ impl PreparedReader {
         result.metadata.telemetry.queue_wait_ms = 0;
         // A listing already comes in the order that selected its page, and sorting
         // it again by the finer metadata time would break paging on ties.
-        if args.order == Some(SearchOrder::UpdatedAt)
+        if args.search.order == Some(SearchOrder::UpdatedAt)
             && !args.is_listing()
-            && args.text_hits.is_none()
+            && args.search.text_hits.is_none()
         {
             result.hits.sort_by(|a, b| {
                 b.updated_at.cmp(&a.updated_at).then(
@@ -129,7 +130,7 @@ impl PreparedReader {
 
     async fn search_admitted(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         queries: &[&str],
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
@@ -147,11 +148,15 @@ impl PreparedReader {
 
         let stage = Instant::now();
         let filter_counters = self.mirror.counters();
-        let present = self.present_vector(args.vector_attribute.as_deref(), args.has_text())?;
-        self.apply_filters(args.filter_tree().as_ref(), present)
+        let present =
+            self.present_vector(args.search.vector_attribute.as_deref(), args.has_text())?;
+        self.apply_filters(args.search.filter_tree().as_ref(), present)
             .await?;
-        self.apply_contains(args.members.contains.as_deref(), args.phrase.as_ref())
-            .await?;
+        self.apply_contains(
+            args.members.contains.as_deref(),
+            args.search.phrase.as_ref(),
+        )
+        .await?;
         let text = self.text_match(args, queries)?;
         let authorization = self.admission_predicate()?;
         let predicate = self.with_request_filter(&authorization);
@@ -164,11 +169,11 @@ impl PreparedReader {
         // the process cache. Refused arms cannot observe shared cache membership.
         self.authorization()?;
         self.check_vector_attribute(
-            args.vector_attribute.as_deref(),
-            args.vector.as_deref(),
-            args.vectors.as_deref(),
+            args.search.vector_attribute.as_deref(),
+            args.search.vector.as_deref(),
+            args.search.vectors.as_deref(),
         )?;
-        if args.exact == Some(true) {
+        if args.search.exact == Some(true) {
             super::dense::exact_scan_bound(self.selected_rows().max_len().unwrap_or(0))?;
         }
         if self.selected_rows().max_len().unwrap_or(0) == 0 {
@@ -177,8 +182,8 @@ impl PreparedReader {
         // Reserve added batch scratch from the same pool as serving generations.
         // Default requests retain their existing claims and executable path.
         self.response_claim =
-            if args.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
-                let attribute = args.vector_attribute.as_deref();
+            if args.search.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
+                let attribute = args.search.vector_attribute.as_deref();
                 Some(self.batch_claim(
                     queries.len(),
                     queries.len() * k,
@@ -188,13 +193,13 @@ impl PreparedReader {
                 None
             };
         let runtime = self.query_embeddings.clone();
-        let mut vectors = match args.dense_key() {
+        let mut vectors = match args.search.dense_key() {
             Some(key) => embedding::QueryWork::supplied(key.into_owned()),
             None => runtime.prepare(queries)?,
         };
         // A missing vector fails the dense lane unless it is fetched below.
-        if args.vector_attribute.is_none()
-            && args.exact != Some(true)
+        if args.search.vector_attribute.is_none()
+            && args.search.exact != Some(true)
             && (self.config.embedding.reader_live || vectors.vectors.iter().all(Result::is_ok))
         {
             self.route(&mut telemetry).await?;
@@ -203,7 +208,7 @@ impl PreparedReader {
             && self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
-        let max_documents = if args.queries.is_some() {
+        let max_documents = if args.search.queries.is_some() {
             self.config.namespace.settings.retrieval.max_documents
         } else {
             k
@@ -329,7 +334,7 @@ impl PreparedReader {
     /// the same admission as a single query's.
     async fn search_sub_queries(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         subs: &[SubQuery],
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
@@ -340,7 +345,12 @@ impl PreparedReader {
         // matches, before any scan. Each filter is compiled once.
         let compile =
             |tree: &_| crate::filter_sql(tree, &self.manifest.settings.namespace.attributes);
-        let request_filter = args.filter_tree().as_ref().map(compile).transpose()?;
+        let request_filter = args
+            .search
+            .filter_tree()
+            .as_ref()
+            .map(compile)
+            .transpose()?;
         let filters = subs
             .iter()
             .map(|sub| {
@@ -590,7 +600,7 @@ impl PreparedReader {
             ranked,
             &queries,
             args,
-            args.output.unwrap_or(OutputMode::Excerpt),
+            args.search.output.unwrap_or(OutputMode::Excerpt),
             args.effective_limit() as usize,
             max_documents,
         );
@@ -606,7 +616,7 @@ impl PreparedReader {
 
     async fn lexical_batch(
         &self,
-        args: &SearchInput,
+        args: &QueryRequest,
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
@@ -614,8 +624,8 @@ impl PreparedReader {
         fallback_telemetry: Telemetry,
     ) -> (Vec<LexicalQuery>, Option<Result<SearchOutput>>) {
         let k = args.effective_limit() as usize;
-        let output = args.output.unwrap_or(OutputMode::Excerpt);
-        let max_documents = if args.queries.is_some() {
+        let output = args.search.output.unwrap_or(OutputMode::Excerpt);
+        let max_documents = if args.search.queries.is_some() {
             self.config.namespace.settings.retrieval.max_documents
         } else {
             k
@@ -682,8 +692,9 @@ impl PreparedReader {
                         selected,
                         vec![Lane::Dense],
                         fallback_telemetry,
-                        args.text_hits
-                            .filter(|_| args.order == Some(SearchOrder::UpdatedAt))
+                        args.search
+                            .text_hits
+                            .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
                             .map(|count| (count, output)),
                         args.members.fields.as_ref(),
                     )
@@ -748,7 +759,7 @@ impl PreparedReader {
     #[allow(clippy::too_many_arguments)]
     async fn dense_batch(
         &self,
-        args: &SearchInput,
+        args: &QueryRequest,
         queries: &[&str],
         embedding_deadline: Instant,
         runtime: &embedding::QueryEmbeddings,
@@ -757,7 +768,7 @@ impl PreparedReader {
         telemetry: &mut Telemetry,
     ) -> Result<(Vec<DenseQuery>, bool)> {
         self.authorization()?;
-        let attribute = args.vector_attribute.as_deref();
+        let attribute = args.search.vector_attribute.as_deref();
         self.vector_dimensions(attribute)?;
         // Only a request with a lexical answer to fall back to gives its slot up.
         let waiting = park
@@ -797,7 +808,7 @@ impl PreparedReader {
         // that refused the text is named: asking again does not help. Otherwise
         // the first failure is, for the operator's log: a timeout is not a
         // missing credential or a spent limit.
-        if failed && args.exact == Some(true) {
+        if failed && args.search.exact == Some(true) {
             let codes = || {
                 vectors
                     .vectors
@@ -822,7 +833,12 @@ impl PreparedReader {
                     Ok((Vec::new(), None))
                 }
                 Ok(vector) => self
-                    .dense_attribute(attribute, &vector, args.exact == Some(true), telemetry)
+                    .dense_attribute(
+                        attribute,
+                        &vector,
+                        args.search.exact == Some(true),
+                        telemetry,
+                    )
                     .await
                     .map(|rows| (rows, Some(vector))),
                 Err(_) => Ok((Vec::new(), None)),
@@ -834,7 +850,7 @@ impl PreparedReader {
 
     async fn compose_queries(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         predicate: &str,
         lexical: Vec<LexicalQuery>,
         dense: Vec<DenseQuery>,
@@ -869,7 +885,7 @@ impl PreparedReader {
                 // The recall reference scans by SQL, which `contains` is not.
                 && self.filter_selection.as_ref().is_none_or(|f| !f.masked)
                 // The recall reference searches the built-in vector.
-                && args.vector_attribute.is_none()
+                && args.search.vector_attribute.is_none()
             {
                 **completion = Some(DenseCompletion::new(vector, &dense, predicate.to_owned()));
             }
@@ -915,7 +931,7 @@ impl PreparedReader {
 
     async fn finish_search_batch(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         queries: &[&str],
         mut ranked_queries: Vec<Vec<Candidate>>,
         embedding_failed: bool,
@@ -923,8 +939,8 @@ impl PreparedReader {
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         let k = args.effective_limit() as usize;
-        let output = args.output.unwrap_or(OutputMode::Excerpt);
-        let max_documents = if args.queries.is_some() {
+        let output = args.search.output.unwrap_or(OutputMode::Excerpt);
+        let max_documents = if args.search.queries.is_some() {
             self.config.namespace.settings.retrieval.max_documents
         } else {
             k
@@ -976,8 +992,9 @@ impl PreparedReader {
             selected,
             degraded,
             telemetry,
-            args.text_hits
-                .filter(|_| args.order == Some(SearchOrder::UpdatedAt))
+            args.search
+                .text_hits
+                .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
                 .map(|count| (count, output)),
             args.members.fields.as_ref(),
         )

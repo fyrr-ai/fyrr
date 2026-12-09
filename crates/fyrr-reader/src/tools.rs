@@ -7,6 +7,7 @@ use crate::telemetry::micros;
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use futures::TryStreamExt;
 use fyrr_core::connector::DocumentMetadata;
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::limits::mcp::{
     FETCH_MAX_CONTENT_BYTES, FETCH_MAX_DOCUMENTS, FETCH_MAX_RECORDS, LIST_FILTERS_MAX_VALUES,
 };

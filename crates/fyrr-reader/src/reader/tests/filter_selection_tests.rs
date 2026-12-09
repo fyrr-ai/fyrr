@@ -620,8 +620,8 @@ async fn the_search_arguments_select_the_rows_of_their_former_sql() {
     ] {
         let mut arguments = arguments;
         arguments["query"] = json!("x");
-        let arguments: SearchInput = serde_json::from_value(arguments).unwrap();
-        let tree = arguments.filter_tree().unwrap();
+        let arguments: QueryRequest = serde_json::from_value(arguments).unwrap();
+        let tree = arguments.search.filter_tree().unwrap();
         let sql = crate::filter_sql(&tree, &attributes()).unwrap();
         let select = |filter: &str| {
             let predicate = format!("({admission_predicate}) AND ({filter})");

@@ -3,6 +3,7 @@ use crate::error::*;
 use crate::search::PreparedReader;
 use crate::telemetry::{emit, micros};
 use futures::{StreamExt, stream::FuturesUnordered};
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::mcp::{
     AggregateInput, FetchInput, ListFiltersInput, RecallInput, SearchInput, ToolError,
 };

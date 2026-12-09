@@ -48,23 +48,35 @@ pub enum Consistency {
 
 /// The body of `POST /v1/namespaces/{namespace}/query`: the arguments of the
 /// `search` tool, `consistency` and ten members that are no tool arguments.
-#[derive(Debug, Clone, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+// The reader searches with it: the `search` tool's arguments are one with no
+// other member. Not a doc comment, which the OpenAPI description would carry.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct QueryRequest {
-    #[schemars(flatten)]
+    #[serde(flatten)]
     pub search: SearchInput,
     /// Defaults to `cached`.
     pub consistency: Option<Consistency>,
-    #[schemars(flatten)]
+    #[serde(flatten)]
     pub members: QueryMembers,
+}
+
+impl From<SearchInput> for QueryRequest {
+    fn from(search: SearchInput) -> Self {
+        Self {
+            search,
+            consistency: None,
+            members: QueryMembers::default(),
+        }
+    }
 }
 
 /// The body of `POST /v1/namespaces/{namespace}/fetch`: the arguments of the
 /// `fetch` tool and `consistency`, which is no tool argument.
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FetchRequest {
-    #[schemars(flatten)]
+    #[serde(flatten)]
     pub fetch: FetchInput,
     /// Defaults to `cached`.
     pub consistency: Option<Consistency>,
@@ -72,10 +84,10 @@ pub struct FetchRequest {
 
 /// The body of `POST /v1/namespaces/{namespace}/aggregate`: the aggregate
 /// arguments and `consistency`.
-#[derive(Debug, Clone, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AggregateRequest {
-    #[schemars(flatten)]
+    #[serde(flatten)]
     pub aggregate: AggregateInput,
     /// Defaults to `cached`.
     pub consistency: Option<Consistency>,
@@ -83,10 +95,10 @@ pub struct AggregateRequest {
 
 /// The body of `POST /v1/namespaces/{namespace}/recall`: the recall arguments
 /// and `consistency`.
-#[derive(Debug, Clone, PartialEq, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RecallRequest {
-    #[schemars(flatten)]
+    #[serde(flatten)]
     pub recall: RecallInput,
     /// Defaults to `cached`.
     pub consistency: Option<Consistency>,

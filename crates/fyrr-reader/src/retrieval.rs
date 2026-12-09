@@ -1,7 +1,8 @@
 //! Complete-union logistic-z scoring, document grouping and value caps.
 use crate::error::*;
 use fyrr_core::config::RetrievalConfig;
-use fyrr_core::mcp::{Fusion, OutputMode, SearchInput};
+use fyrr_core::http_api::QueryRequest;
+use fyrr_core::mcp::{Fusion, OutputMode};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Dense candidates of a query: what a request `limit` may ask for.
@@ -335,7 +336,7 @@ pub(crate) struct SelectedHit<'a> {
 pub(crate) fn select_hits<'q>(
     ranked: Vec<Vec<Candidate>>,
     queries: &[&'q str],
-    args: &SearchInput,
+    args: &QueryRequest,
     output: OutputMode,
     k: usize,
     max_documents: usize,
@@ -344,18 +345,21 @@ pub(crate) fn select_hits<'q>(
     let hit = |query_index: usize, rank: usize, k: usize, candidate: Candidate| SelectedHit {
         candidate,
         query: queries[query_index],
-        query_index: (args.queries.is_some() || args.members.sub_queries.is_some()).then(|| {
-            let Ok(index) = u32::try_from(query_index) else {
-                unreachable!("validated query batch index");
-            };
-            index
-        }),
-        output: if rank < args.text_hits.map_or(k, |count| count as usize) {
+        query_index: (args.search.queries.is_some() || args.members.sub_queries.is_some()).then(
+            || {
+                let Ok(index) = u32::try_from(query_index) else {
+                    unreachable!("validated query batch index");
+                };
+                index
+            },
+        ),
+        output: if rank < args.search.text_hits.map_or(k, |count| count as usize) {
             output
         } else {
             OutputMode::Metadata
         },
         excerpt_chars: args
+            .search
             .excerpt_chars
             .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS),
     };

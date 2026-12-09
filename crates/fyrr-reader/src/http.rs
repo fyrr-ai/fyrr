@@ -185,56 +185,59 @@ impl JsonRoute {
     fn principal(self) -> bool {
         !matches!(self, Self::List | Self::Report)
     }
-    /// The call its body makes, `None` for a route without one. A body that
-    /// asks for `consistency: "strong"` marks `parts` with [`StrongRead`].
+    /// The call its body makes, `None` for a route without one. The body is
+    /// read once into the route's request type; one that repeats a member, at
+    /// any depth, is refused. A body that asks for `consistency: "strong"`
+    /// marks `parts` with [`StrongRead`].
     fn call(
         self,
         bytes: &[u8],
         parts: &mut axum::http::request::Parts,
     ) -> Option<Result<crate::serve::ToolCall, ReaderError>> {
         use crate::serve::ToolCall;
-        let mut arguments = || {
-            serde_json::from_slice(bytes)
-                .map_err(|_| InvalidArgument)
-                .and_then(|mut arguments| {
-                    if strong_read(&mut arguments)? {
-                        parts.extensions.insert(StrongRead);
-                    }
-                    Ok(arguments)
-                })
+        use fyrr_core::http_api::{
+            AggregateRequest, Consistency, FetchRequest, QueryRequest, RecallRequest,
         };
-        Some(match self {
-            Self::List | Self::Prewarm => return None,
-            Self::Report => Ok(ToolCall::Report),
-            Self::Recall => arguments().and_then(ToolCall::recall),
-            Self::Search => arguments().and_then(ToolCall::query),
-            Self::Fetch => arguments().and_then(|arguments| ToolCall::parse("fetch", arguments)),
-            Self::Aggregate => {
-                arguments().and_then(|arguments| ToolCall::parse("aggregate", arguments))
+        let mut read = |consistency: Option<Consistency>| {
+            if consistency == Some(Consistency::Strong) {
+                parts.extensions.insert(StrongRead);
             }
-        })
+        };
+        let call = match self {
+            Self::List | Self::Prewarm => return None,
+            Self::Report => return Some(Ok(ToolCall::Report)),
+            Self::Search => fyrr_core::mcp::decode_bytes::<QueryRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Search(Box::new(request))
+                }),
+            Self::Fetch => fyrr_core::mcp::decode_bytes::<FetchRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Fetch(request.fetch)
+                }),
+            Self::Aggregate => fyrr_core::mcp::decode_bytes::<AggregateRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Aggregate(Box::new(request.aggregate))
+                }),
+            Self::Recall => fyrr_core::mcp::decode_bytes::<RecallRequest>(bytes)
+                .ok_or(InvalidArgument)
+                .map(|request| {
+                    read(request.consistency);
+                    ToolCall::Recall(Box::new(request.recall))
+                }),
+        };
+        Some(call.and_then(ToolCall::validated))
     }
 }
 
 /// Set on a JSON call that asked for `consistency: "strong"`.
 #[derive(Clone)]
 struct StrongRead;
-/// Takes `consistency` off the arguments of a JSON call, where it is no
-/// argument of the tool, and says whether it is `strong`; `cached` is the default,
-/// also for `null`.
-fn strong_read(arguments: &mut serde_json::Value) -> Result<bool, ReaderError> {
-    match arguments
-        .as_object_mut()
-        .and_then(|arguments| arguments.remove("consistency"))
-    {
-        None | Some(serde_json::Value::Null) => Ok(false),
-        Some(level) => match level.as_str() {
-            Some("cached") => Ok(false),
-            Some("strong") => Ok(true),
-            _ => Err(InvalidArgument),
-        },
-    }
-}
 
 /// What a request asks of its caller: the roles its route accepts, one of which
 /// the caller needs, and, for a route that names one, the namespace.
@@ -450,6 +453,13 @@ fn mcp_call(
     let message = serde_json::from_slice::<rmcp::model::ClientJsonRpcMessage>(bytes).ok();
     let parsed = match &message {
         Some(rmcp::model::ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+            // rmcp keeps the last of repeated members; a call that repeats
+            // one, at any depth of its message, is refused as JSON routes are.
+            rmcp::model::ClientRequest::CallToolRequest(_)
+                if fyrr_core::mcp::parse_unique(bytes).is_none() =>
+            {
+                Some(Err(InvalidArgument))
+            }
             rmcp::model::ClientRequest::CallToolRequest(call) => {
                 Some(crate::serve::ToolCall::parse(
                     &call.params.name,

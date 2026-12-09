@@ -735,7 +735,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         .unwrap()
         .config;
     let reader = PreparedReader::open(&config).await.unwrap();
-    let mut args: SearchInput = serde_json::from_value(
+    let mut args: QueryRequest = serde_json::from_value(
         serde_json::json!({"query": "zebra", "limit": 20, "output": "metadata"}),
     )
     .unwrap();

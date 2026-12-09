@@ -134,7 +134,7 @@ fn writer(config: &std::path::Path, args: &[&str]) {
 async fn request(
     service: &crate::serve::McpService,
     subject: &crate::auth::AuthenticatedSubject,
-    args: &SearchInput,
+    args: &QueryRequest,
 ) -> serde_json::Value {
     let reply = cache_test_enqueue(
         service,
@@ -275,7 +275,8 @@ async fn maps_come_with_the_first_dense_search(
     let cache = &reader.admission_cache;
     // The fixture's first document.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let search = |body: serde_json::Value| -> SearchInput { serde_json::from_value(body).unwrap() };
+    let search =
+        |body: serde_json::Value| -> QueryRequest { serde_json::from_value(body).unwrap() };
     let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
     let (mut first, mut second) = (
         reader.worker().await.unwrap(),
@@ -538,7 +539,7 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     let reader = PreparedReader::open(&over_http(config)).await.unwrap();
     let (cache, hooks) = (reader.admission_cache.clone(), reader.test_hooks.clone());
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let dense: SearchInput =
+    let dense: QueryRequest =
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
     let service = crate::serve::start(reader).await.unwrap();
     let call = || ToolCall::Search(Box::new(dense.clone()));
@@ -595,7 +596,7 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
     let hidden = data.with_extension("hidden");
     std::fs::rename(&data, &hidden).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
     args.members.sub_queries = Some(vec![
         serde_json::from_value(
             serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5}),
@@ -631,7 +632,7 @@ async fn sub_query_stages_count_each_request_once(
     let mut worker = reader.worker().await.unwrap();
     worker.bind_subject(subject, true).await.unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
     let sub = serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5});
     args.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 2]);
     let answer = worker.search(&args).await.unwrap();
@@ -706,7 +707,7 @@ async fn no_claim_waits_for_a_dense_search(
 ) {
     let mut config = over_http(config);
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let dense: SearchInput =
+    let dense: QueryRequest =
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
     // Eight sub-queries by vector, or by text without a live embedding.
     let batch = |text: bool| {
@@ -715,7 +716,7 @@ async fn no_claim_waits_for_a_dense_search(
         } else {
             serde_json::json!({"vector": vector, "limit": 1})
         };
-        let mut batch: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut batch: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
         batch.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 8]);
         batch
     };
@@ -924,7 +925,7 @@ struct CachePressure {
 async fn hold_cache_budget(
     service: &crate::serve::McpService,
     subjects: &[crate::auth::AuthenticatedSubject],
-    args: &SearchInput,
+    args: &QueryRequest,
     cache: &Arc<std::sync::Mutex<AuthorizationCache>>,
     exact: &[serde_json::Value],
     exact_filters: &[serde_json::Value],
@@ -1033,7 +1034,7 @@ async fn authorization_cache_budget_on_storage() {
     let mut manifest = reader.manifest.as_ref().clone();
     let old_publication = manifest.publication_id.clone();
     let mut subjects = cache_subjects(&config, &head.identity);
-    let args: SearchInput = serde_json::from_value(serde_json::json!({
+    let args: QueryRequest = serde_json::from_value(serde_json::json!({
         "query":"fixture query", "sources":["allowed", "denied"], "limit":10,
         "exclude":[{"source_id":"allowed", "root_id":"cache-next.txt"}],
     }))

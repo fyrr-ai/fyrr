@@ -602,7 +602,8 @@ impl Scheduler {
             // Keep the sampling counter's wrapping policy.
             let query_index = match &job.request {
                 ToolCall::Search(args) => {
-                    self.selected_samples as usize % args.queries.as_ref().map_or(1, Vec::len)
+                    self.selected_samples as usize
+                        % args.search.queries.as_ref().map_or(1, Vec::len)
                 }
                 _ => 0,
             };
