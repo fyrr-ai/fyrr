@@ -2,7 +2,7 @@
 //! request become one write, which the committer of the process publishes at
 //! once; the answer is sent when the served head holds it or has refused it.
 use crate::commit::Write;
-use crate::embedding::WriterEmbedding;
+use crate::embedding::{SharedEmbedding, WriterEmbedding};
 use crate::prepare::{ContentChange, Staged};
 use crate::{Result, WriterError};
 use arrow_array::ArrayRef;
@@ -94,9 +94,10 @@ pub(crate) struct WriteApi {
     /// A request that may change the namespace's schema, or create it, prepares
     /// alone; the others share it. Each is checked against the schema it finds.
     gate: Arc<RwLock<()>>,
-    /// The turn on the writer's embedding cache of a namespace, which one
-    /// request at a time may use: the one that embeds texts.
-    embedding: Arc<Mutex<()>>,
+    /// The writer's embedding cache of the namespace written last and the
+    /// provider's client, kept for the process: one request at a time uses
+    /// them, the one that embeds texts.
+    embedding: SharedEmbedding,
     /// What the embedding calls of every request of the process reserved,
     /// against `[embedding.spend] limit_microusd`: one limit for the process.
     spent: Arc<std::sync::atomic::AtomicU64>,
@@ -603,8 +604,8 @@ struct Admitted {
     /// The units of its body.
     room: OwnedSemaphorePermit,
     gate: Arc<RwLock<()>>,
-    /// The turn on the embedding cache.
-    cache: Arc<Mutex<()>>,
+    /// The turn on the embedding cache and client.
+    cache: SharedEmbedding,
     spent: Arc<std::sync::atomic::AtomicU64>,
     /// Its place among the requests that arrived.
     turn: order::Turn,

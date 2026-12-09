@@ -443,6 +443,42 @@ async fn identity_write_api_shares_one_spend_limit_in_a_process_on_storage() {
     );
 }
 
+/// The write API keeps the embedding cache and the provider's client of a
+/// `writer serve` process (#1092): the model is checked once, every call goes
+/// over one connection, and the writes that embed reserve their calls and one
+/// check, against a limit of 4 calls: 3 writes are accepted, the 4th refused.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn identity_write_api_keeps_its_embedding_client_and_cache_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let limited = text.replace(
+        "spend = { limit_microusd = 1000000, max_call_microusd = 10 }",
+        "spend = { limit_microusd = 40, max_call_microusd = 10 }",
+    );
+    assert_ne!(limited, text);
+    std::fs::write(&config, limited).unwrap();
+    let texts: Vec<String> = (0..4).map(|n| format!("kept client text {n}")).collect();
+    embed(&root, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    let write = |n: usize| json!({"upserts": [{"id": format!("d{n}"), "text": texts[n]}]});
+    let writer = Writer::start(&config, &root, address).await;
+    for n in 0..3 {
+        assert_eq!(
+            writer.post(WRITE_KEY, "dense-fixture", &write(n)).await,
+            (200, json!({"upserted": 1, "deleted": 0})),
+            "write {n}"
+        );
+    }
+    assert_eq!(
+        writer.post(WRITE_KEY, "dense-fixture", &write(3)).await,
+        (503, json!({"error": "embedding_spend_limit_exceeded"}))
+    );
+    assert_eq!(root.embedding.catalog_calls(), 1);
+    assert_eq!(root.embedding.connections(), 1);
+}
+
 /// A write that adds an attribute embeds its texts before it publishes it, and
 /// its rows take those vectors: no provider call follows the publication, also
 /// when the writer's cache (256 MiB) cannot hold them all (review of #977). It
