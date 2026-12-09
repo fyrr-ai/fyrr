@@ -70,6 +70,7 @@ impl MirrorStore {
     /// Removes a complete copy and its nodes; the caller holds the global locks.
     pub(super) fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
         crate::sync::lock(&self.shared.checked_whole).remove(file);
+        crate::sync::lock(&self.shared.unindexed).remove(file);
         Self::remove_partial(&file.with_extension("nodes")).map_err(|_| Self::failure())?;
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
@@ -254,8 +255,7 @@ impl MirrorStore {
         // A sound copy of another length than the publication states, its
         // nodes naming that length, is stale: it goes, so that a range of
         // the file is read in pages as main reads it. One without such nodes
-        // is damaged and downloaded again whole below. Only the copy found
-        // stale goes, not one put in its place.
+        // is damaged and downloaded again whole below.
         if let Some(stated) = self.manifest_size(&file)
             && let Some(stale) = self
                 .open_blob(&file, None)
@@ -263,9 +263,11 @@ impl MirrorStore {
                 .map_err(|_| Self::failure())?
             && stale.metadata.len() != stated
         {
+            // The copy there now, this one or one put in its place, goes if
+            // it is stale too, as main discards it.
             let _locked = self.locked().await.map_err(|_| Self::failure())?;
             let now = Self::file_fingerprint(&file).map_err(|_| Self::failure())?;
-            if now.is_some_and(|now| now.inode == stale.metadata.ino()) {
+            if now.is_some_and(|now| now.size != stated) {
                 self.discard_blob(&file)?;
             }
         }
@@ -427,19 +429,22 @@ impl MirrorStore {
             // The complete file supersedes any pages of the same object. Their
             // room counts as free only for a copy that fits once they are
             // gone; one without room leaves them to serve.
-            let paged: u64 = ["sparse", "map"]
-                .iter()
-                .filter_map(|extension| file.with_extension(extension).symlink_metadata().ok())
-                .map(|meta| meta.len())
-                .sum();
-            let (locked, fits) = self
-                .room(locked, whole.saturating_sub(paged), false)
-                .await?;
-            let (locked, room) = if fits {
-                (locked, true)
-            } else {
-                self.room(locked, whole, true).await?
+            let paged = |file: &std::path::Path| -> u64 {
+                ["sparse", "map"]
+                    .iter()
+                    .filter_map(|extension| file.with_extension(extension).symlink_metadata().ok())
+                    .map(|meta| meta.len())
+                    .sum()
             };
+            let held = paged(&file);
+            let (mut locked, mut room) =
+                self.room(locked, whole.saturating_sub(held), true).await?;
+            // An eviction that took the pages themselves freed their room
+            // for others: the copy needs it again.
+            let left = paged(&file);
+            if room && left < held {
+                (locked, room) = self.room(locked, whole.saturating_sub(left), true).await?;
+            }
             if !room {
                 if refetch {
                     return Err(Self::failure());
@@ -484,6 +489,7 @@ impl MirrorStore {
         }
         #[cfg(test)]
         tests::pause("downloaded");
+        let blob_written = CachedFile::of(&output.metadata().map_err(|_| Self::failure())?);
         let lock = self.shared.lock.clone().lock_owned().await;
         let host = self.host_lock().await.map_err(|_| Self::failure())?;
         let mirror = self.clone();
@@ -491,51 +497,54 @@ impl MirrorStore {
         // Off the runtime, as the writes above; the locks go with it, so a
         // caller that gives up meanwhile does not release them before the
         // blob is published.
-        let root = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
-            // Dropped in reverse: the host lock goes first, so a task of this
-            // process that takes the in-process lock next finds it free.
-            let _lock = lock;
-            let _host = host;
-            let (root, _) = nodes.finish()?;
-            // A copy of other bytes than the publication names is not kept.
-            if digest.as_ref().is_some_and(|digest| *digest != root) {
-                return Ok(None);
-            }
-            // Both files are recoverable: a restart removes an idle partial,
-            // and nodes without their blob.
-            #[cfg(test)]
-            tests::pause("nodes");
-            #[cfg(test)]
-            mirror.shared.write_hold.wait(true);
-            std::fs::rename(&temporary_nodes, blob.with_extension("nodes"))?;
-            #[cfg(test)]
-            tests::pause("renamed_nodes");
-            std::fs::rename(&temporary, &blob)?;
-            // Pages a concurrent read kept meanwhile are superseded too.
-            mirror.remove_pages(&blob)?;
-            #[cfg(test)]
-            {
-                tests::pause("published");
-                if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
-                    std::fs::remove_file(blob.with_extension("nodes"))?;
+        let root = tokio::task::spawn_blocking(
+            move || -> std::io::Result<Option<(String, CachedFile)>> {
+                // Dropped in reverse: the host lock goes first, so a task of this
+                // process that takes the in-process lock next finds it free.
+                let _lock = lock;
+                let _host = host;
+                let (root, nodes) = nodes.finish()?;
+                let nodes_written = CachedFile::of(&nodes.metadata()?);
+                // A copy of other bytes than the publication names is not kept.
+                if digest.as_ref().is_some_and(|digest| *digest != root) {
+                    return Ok(None);
                 }
-                if mirror
-                    .shared
-                    .alter_published_nodes
-                    .swap(false, Ordering::SeqCst)
+                // Both files are recoverable: a restart removes an idle partial,
+                // and nodes without their blob.
+                #[cfg(test)]
+                tests::pause("nodes");
+                #[cfg(test)]
+                mirror.shared.write_hold.wait(true);
+                std::fs::rename(&temporary_nodes, blob.with_extension("nodes"))?;
+                #[cfg(test)]
+                tests::pause("renamed_nodes");
+                std::fs::rename(&temporary, &blob)?;
+                // Pages a concurrent read kept meanwhile are superseded too.
+                mirror.remove_pages(&blob)?;
+                #[cfg(test)]
                 {
-                    let nodes = Self::private_file(&blob.with_extension("nodes"), false)?;
-                    let mut first = [0];
-                    nodes.read_exact_at(&mut first, 0)?;
-                    nodes.write_all_at(&[first[0] ^ 1], 0)?;
+                    tests::pause("published");
+                    if mirror.shared.unpublish_nodes.swap(false, Ordering::SeqCst) {
+                        std::fs::remove_file(blob.with_extension("nodes"))?;
+                    }
+                    if mirror
+                        .shared
+                        .alter_published_nodes
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        let nodes = Self::private_file(&blob.with_extension("nodes"), false)?;
+                        let mut first = [0];
+                        nodes.read_exact_at(&mut first, 0)?;
+                        nodes.write_all_at(&[first[0] ^ 1], 0)?;
+                    }
                 }
-            }
-            Ok(Some(root))
-        })
+                Ok(Some((root, nodes_written)))
+            },
+        )
         .await
         .map_err(|_| Self::failure())?
         .map_err(|_| Self::failure())?;
-        let Some(root) = root else {
+        let Some((root, nodes_written)) = root else {
             Self::digest_mismatch(&file);
             return Err(Self::failure());
         };
@@ -553,8 +562,12 @@ impl MirrorStore {
             })?;
         // Every byte of it was hashed up to the digest as it arrived.
         crate::sync::lock(&self.shared.refetch).remove(&file);
-        if let Some(fingerprints) = opened.fingerprints() {
-            crate::sync::lock(&self.shared.checked_whole).insert(file, fingerprints);
+        // Only as written: a copy or nodes changed since are checked again.
+        if let Some((blob_now, nodes_now)) = opened.fingerprints()
+            && blob_now.same_bytes(&blob_written)
+            && nodes_now.same_bytes(&nodes_written)
+        {
+            crate::sync::lock(&self.shared.checked_whole).insert(file, (blob_now, nodes_now));
         }
         self.blob_result(location, options, opened)
     }

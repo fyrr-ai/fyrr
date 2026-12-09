@@ -3548,10 +3548,10 @@ fn hold_rebuild(mirror: &MirrorStore) {
 }
 
 /// A complete file without nodes in a mirror that has room for it but not
-/// for them gets none: the build discards it before hashing a byte, and the
-/// read takes the miss path.
+/// for them gets none: the build checks it whole instead, and the copy is
+/// kept and served without a request, as main serves a checked copy.
 #[tokio::test]
-async fn a_rebuild_without_room_for_nodes_takes_the_miss_path() {
+async fn a_copy_without_room_for_its_nodes_is_checked_whole_and_kept() {
     let (directory, _, blob, bytes) = verifiable("rebuild-no-room").await;
     std::fs::remove_file(blob.with_extension("nodes")).unwrap();
     let size = bytes.len() as u64;
@@ -3562,18 +3562,21 @@ async fn a_rebuild_without_room_for_nodes_takes_the_miss_path() {
     let path = Path::from("dataset.lance/data/f.lance");
     source.put(&path, bytes.clone().into()).await.unwrap();
     let store = handle.wrap("s3$bucket", source);
-    assert_eq!(
-        store.get(&path).await.unwrap().bytes().await.unwrap(),
-        bytes
-    );
-    assert_eq!(handle.shared.builds.load(Ordering::SeqCst), 1, "built");
+    for _ in 0..2 {
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(handle.shared.builds.load(Ordering::SeqCst), 1, "built once");
     assert_eq!(
         handle.shared.rebuilds.load(Ordering::SeqCst),
-        0,
-        "nothing hashed"
+        1,
+        "hashed whole"
     );
-    assert_eq!(handle.totals().requests, 1, "read from the object");
-    for extension in ["blob", "nodes", "npartial"] {
+    assert_eq!(handle.totals().requests, 0, "served from the copy");
+    assert!(blob.exists());
+    for extension in ["nodes", "npartial"] {
         assert!(!blob.with_extension(extension).exists(), "{extension}");
     }
     std::fs::remove_dir_all(directory).unwrap();
@@ -4308,24 +4311,6 @@ async fn pages_a_complete_copy_finds_no_room_for_are_kept() {
     let requests = handle.totals().requests;
     assert_eq!(store.get_range(&path, 0..100).await.unwrap(), bytes[..100]);
     assert_eq!(handle.totals().requests, requests, "a page they hold");
-    std::fs::remove_dir_all(directory).unwrap();
-}
-
-/// The node chunks a paused stream carries to its next run stay counted in
-/// the pool: the stream keeps pool bytes for them until that run.
-#[tokio::test]
-async fn a_paused_stream_keeps_pool_bytes_for_the_chunks_it_carries() {
-    let (directory, mirror, _, bytes) = verifiable("carried").await;
-    let files = vec![file_ref("data/f.lance", &bytes)];
-    let (handle, _lease) = pinned(&mirror, &files).await;
-    let store = handle.wrap("s3$bucket", Arc::new(object_store::memory::InMemory::new()));
-    let path = Path::from("dataset.lance/data/f.lance");
-    let mut body = store.get(&path).await.unwrap().into_stream();
-    let first = body.next().await.unwrap().unwrap();
-    assert_eq!(first, bytes[..first.len()]);
-    let (kept, carried) = *crate::sync::lock(&handle.shared.carried);
-    assert!(carried > 0 && kept >= carried, "{kept} < {carried}");
-    drop(body);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

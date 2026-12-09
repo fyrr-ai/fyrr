@@ -920,7 +920,13 @@ impl Scheduler {
         // closed, are not counted, so a namespace that fits alone but not
         // beside them closes one other namespace and then reads from storage
         // until its next generation; count them when that is seen.
-        let files: u64 = reader.manifest.files.iter().map(|f| f.size_bytes).sum();
+        // Each file with its nodes, as the mirror keeps it.
+        let files: u64 = reader
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.size_bytes + fyrr_core::pages::sidecar_len(f.size_bytes))
+            .sum();
         files <= reader.config.reader.mirror_max_bytes
             && room
                 .asks

@@ -18,15 +18,6 @@ pub(super) fn run_need(size: u64) -> u32 {
     u32::try_from(bytes.div_ceil(UNIT)).unwrap_or(u32::MAX)
 }
 
-/// The units that hold `bytes`.
-pub(super) fn units(bytes: u64) -> usize {
-    usize::try_from(bytes.div_ceil(UNIT)).unwrap_or(usize::MAX)
-}
-/// The bytes of `units`.
-#[cfg(test)]
-pub(super) fn bytes(units: usize) -> u64 {
-    units as u64 * UNIT
-}
 /// `need` units of the small pool, held until the permit is dropped.
 pub(super) async fn small_pool(need: u32) -> OwnedSemaphorePermit {
     static POOL: OnceLock<Arc<Semaphore>> = OnceLock::new();

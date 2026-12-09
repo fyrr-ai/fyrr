@@ -9,7 +9,7 @@
 
 use axum::body::Bytes;
 use fyrr_core::pages::{self, ENTRY_BYTES, Entry, PAGE_BYTES, Parent, TRAILER_BYTES};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
 
 /// Bytes of the nodes of a file of `size` bytes.
@@ -52,11 +52,6 @@ impl NodesWriter {
             #[cfg(test)]
             most_held: 0,
         }
-    }
-
-    /// The bytes taken so far.
-    pub(super) fn len(&self) -> u64 {
-        self.table.len()
     }
 
     /// Takes the next `bytes` of the file.
@@ -149,15 +144,13 @@ pub(super) struct ReadCost {
 
 /// Bytes `range` of a blob of `size` bytes, every page they lie in checked
 /// against its entry in `nodes`, and every chunk of entries it takes checked
-/// up to `digest`, unless `checked` holds it from the read before. On
-/// return `checked` holds the chunks this read used, for the next.
+/// up to `digest`.
 pub(super) fn read_verified(
     blob: &std::fs::File,
     nodes: &std::fs::File,
     size: u64,
     digest: &str,
     range: std::ops::Range<u64>,
-    checked: &mut BTreeMap<u64, Vec<u8>>,
     cost: &mut ReadCost,
 ) -> Result<Bytes, Corrupt> {
     if range.is_empty() {
@@ -174,8 +167,7 @@ pub(super) fn read_verified(
         size,
         digest,
         offsets: pages::level_offsets(size),
-        checked: std::mem::take(checked),
-        used: BTreeSet::new(),
+        checked: BTreeMap::new(),
     };
     for (index, page_bytes) in (first..end).zip(bytes.chunks(PAGE_BYTES)) {
         let entry = chunks.entry(0, index)?;
@@ -188,15 +180,21 @@ pub(super) fn read_verified(
     cost.most_held = cost
         .most_held
         .max(bytes.len() + chunks.checked.values().map(Vec::len).sum::<usize>());
-    let Chunks {
-        checked: mut kept,
-        used,
-        ..
-    } = chunks;
-    kept.retain(|start, _| used.contains(start));
-    *checked = kept;
     // The part of the pages asked for, out of their own allocation.
     Ok(Bytes::from(bytes).slice(skip..skip + length))
+}
+
+/// Bytes `range` of a blob checked whole when it was kept without nodes,
+/// read as they are, as main reads a checked copy.
+pub(super) fn read_plain(
+    blob: &std::fs::File,
+    range: std::ops::Range<u64>,
+    cost: &mut ReadCost,
+) -> Result<Bytes, Corrupt> {
+    let mut bytes = vec![0; usize::try_from(range.end - range.start).map_err(io)?];
+    blob.read_exact_at(&mut bytes, range.start)?;
+    cost.most_held = cost.most_held.max(bytes.len());
+    Ok(bytes.into())
 }
 
 fn io(error: std::num::TryFromIntError) -> std::io::Error {
@@ -210,15 +208,12 @@ struct Chunks<'a> {
     digest: &'a str,
     offsets: Vec<u64>,
     checked: BTreeMap<u64, Vec<u8>>,
-    /// The chunks this read used, checked now or before.
-    used: BTreeSet<u64>,
 }
 
 impl Chunks<'_> {
     /// Entry `index` of level `level`, from a chunk checked up to the digest.
     fn entry(&mut self, level: usize, index: u64) -> Result<Entry, Corrupt> {
         let chunk = pages::chunk_of(self.size, level, index).ok_or(Corrupt::Node)?;
-        self.used.insert(chunk.bytes.start);
         if !self.checked.contains_key(&chunk.bytes.start) {
             let mut bytes =
                 vec![0; usize::try_from(chunk.bytes.end - chunk.bytes.start).map_err(io)?];
@@ -320,16 +315,7 @@ mod tests {
         let blob = std::fs::File::open(path.with_extension("blob")).unwrap();
         let nodes = std::fs::File::open(path.with_extension("nodes")).unwrap();
         let mut cost = ReadCost::default();
-        let read = read_verified(
-            &blob,
-            &nodes,
-            size,
-            &root,
-            1..65_536,
-            &mut BTreeMap::new(),
-            &mut cost,
-        )
-        .unwrap();
+        let read = read_verified(&blob, &nodes, size, &root, 1..65_536, &mut cost).unwrap();
         assert_eq!(read[..], bytes[1..65_536]);
         assert_eq!(cost.pages, 16);
         let need = u64::from(super::super::reserve::run_need(size)) * 1024;
