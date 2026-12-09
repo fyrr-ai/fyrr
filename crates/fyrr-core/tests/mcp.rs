@@ -1111,7 +1111,9 @@ fn with_at(example: &Value, path: &[common::Step], value: Value) -> Value {
     }
 }
 
-/// Planted in values.
+/// Planted in keys and strings, as the contract pass plants it in a stored
+/// document. The refusal cannot carry it: [`answer`] refuses with a
+/// `&'static str`. It marks the planted text in a failure message.
 const MARKER: &str = "QXZJWKVY";
 
 /// Stands for the text of an object that names a member twice, which no
@@ -1130,16 +1132,17 @@ fn kind(value: &Value) -> u8 {
     }
 }
 
-/// The text of a mutation of `example`, and whether an object of it names a
-/// member twice: a key or a string replaced by one that carries the marker,
-/// and some bytes broken, as the contract pass mutates a stored document; a
-/// member given as an array; a member named twice; a value one past a bound
-/// of `bounds`; a value of another type.
+/// The text of a mutation of `example`, whether an object of it names a
+/// member twice, and the kind of the mutation: a key or a string replaced by
+/// one that carries the marker, and some bytes broken, as the contract pass
+/// mutates a stored document; a member given as an array; a member named
+/// twice; a value one past a bound of `bounds`; a value of another type. A
+/// bound that no value can pass is `null`, of no kind.
 fn mutated(
     rng: &mut fyrr_core::testgen::Rng,
     example: &Value,
     bounds: &[(Vec<common::Step>, &'static str, Value, &Value)],
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, bool, Option<&'static str>) {
     let text = |value: &Value| serde_json::to_vec(value).unwrap();
     let paths = paths(example);
     let path = rng.pick(&paths).clone();
@@ -1168,14 +1171,18 @@ fn mutated(
             rng.plant(&mut document, &planted);
             let mut bytes = text(&document);
             rng.damage(&mut bytes);
-            (bytes, false)
+            (bytes, false, Some("planted"))
         }
         1 => {
             let positional = match node(example, &path) {
                 Value::Object(members) => Value::Array(members.values().cloned().collect()),
                 other => json!([other]),
             };
-            (text(&with_at(example, &path, positional)), false)
+            (
+                text(&with_at(example, &path, positional)),
+                false,
+                Some("positional"),
+            )
         }
         2 if !objects.is_empty() => {
             let path = rng.pick(&objects).to_vec();
@@ -1191,20 +1198,28 @@ fn mutated(
             object.push_str(&format!(",{}:{again}}}", Value::String(key.clone())));
             let placed = serde_json::to_string(&with_at(example, &path, json!(PLACE))).unwrap();
             let quoted = serde_json::to_string(PLACE).unwrap();
-            (placed.replacen(&quoted, &object, 1).into_bytes(), true)
+            (
+                placed.replacen(&quoted, &object, 1).into_bytes(),
+                true,
+                Some("repeated"),
+            )
         }
         3 if !bounds.is_empty() => {
             let (path, keyword, bound, _) = rng.pick(bounds);
             match probes(example, path, keyword, bound) {
-                Some((_, outside)) => (text(rng.pick(&outside)), false),
-                None => (text(&Value::Null), false),
+                Some((_, outside)) => (text(rng.pick(&outside)), false, Some("past a bound")),
+                None => (text(&Value::Null), false, None),
             }
         }
         _ => {
             let here = node(example, &path);
             let choices: Vec<&Value> = others.iter().filter(|v| kind(v) != kind(here)).collect();
             let other = (*rng.pick(&choices)).clone();
-            (text(&with_at(example, &path, other)), false)
+            (
+                text(&with_at(example, &path, other)),
+                false,
+                Some("another type"),
+            )
         }
     }
 }
@@ -1212,13 +1227,15 @@ fn mutated(
 /// Mutations of each example input and of the requests that hold every
 /// bounded argument, as text, so that a member can be named twice. What the
 /// reader accepts is valid against the published schema; a member named twice
-/// is refused; a refusal is the code `invalid_argument` and no value of the
-/// input (#1091). The pass found #1080 (an array read as an object's members)
+/// is refused; a refusal is the code `invalid_argument` (#1091). It holds no
+/// value of the input by its type: [`answer`] refuses with a `&'static str`.
+/// Each kind of mutation is made. The pass found #1080 (an array read as an object's members)
 /// and #1082 (a repeated member) when it ran before them.
 #[test]
 fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
     let mut rng = fyrr_core::testgen::Rng::new(1091);
     let mut found = Vec::new();
+    let mut kinds = std::collections::BTreeMap::<&str, u32>::new();
     for name in [
         "search",
         "fetch",
@@ -1239,7 +1256,10 @@ fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
         let (mut served, mut refused) = (0, 0);
         for example in &examples {
             for case in 0..300 {
-                let (text, repeats) = mutated(&mut rng, example, &bounds);
+                let (text, repeats, made) = mutated(&mut rng, example, &bounds);
+                if let Some(made) = made {
+                    *kinds.entry(made).or_default() += 1;
+                }
                 let shown: String = String::from_utf8_lossy(&text).chars().take(400).collect();
                 match answer(name, &text) {
                     Err(code) => {
@@ -1271,6 +1291,15 @@ fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
             served > 0 && refused > 0,
             "{name}: {served} served, {refused} refused"
         );
+    }
+    for made in [
+        "planted",
+        "positional",
+        "repeated",
+        "past a bound",
+        "another type",
+    ] {
+        assert!(kinds.get(made).is_some_and(|n| *n > 0), "{made}: {kinds:?}");
     }
     assert!(
         found.is_empty(),
