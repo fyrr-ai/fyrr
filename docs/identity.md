@@ -131,6 +131,16 @@ pulls publish no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  A change has 30 seconds to read what is published and write its state,
+  snapshot and identity; past them it answers `503` and publishes nothing,
+  which a provider retries. The head write that publishes a change is not
+  under that deadline: once sent, it is awaited. When it fails, the release
+  of the lease reads the stored head and writes it back under the version it
+  read, after which the failed write can no longer land: a head with the new
+  identity answers the change as published, one with the identity it read
+  answers `503`. A release that fails answers `500` and logs
+  `writer_service event=scim_failed status=500 code=outcome_unknown`: the
+  change may be published, so check the resource before repeating it.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
   `fyrr writer sync --directory` publishes the file at once. A pull publishes

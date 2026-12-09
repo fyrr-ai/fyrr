@@ -4,6 +4,7 @@ use fyrr_core::{
     Contract,
     config::Config,
     directory::{DirectoryGroup, DirectorySnapshot, DirectoryStatePointer, DirectoryUser},
+    publication::ServingHead,
 };
 use fyrr_reader::storage::{Hasher, namespace_store};
 use object_store::path::Path;
@@ -510,77 +511,164 @@ impl std::fmt::Debug for Mutation {
         f.write_str("Mutation(<redacted>)")
     }
 }
+/// How long a SCIM change may take to read what is published and write what
+/// it publishes, all but the head write. That write is not under it: once
+/// sent it is awaited, as a directory pull's is, since storage may take it
+/// after the response is lost (#1116).
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// A change whose head write was sent and failed, while the release of the
+/// lease could not tell whether storage took it: it may be published or not.
+const OUTCOME_UNKNOWN: ScimError = ScimError {
+    status: 500,
+    kind: "outcomeUnknown",
+    code: Some("outcome_unknown"),
+};
+/// What a mutation publishes, read and written within [`DEADLINE`].
+enum Built {
+    /// Nothing changes: the answer.
+    Unchanged(Value),
+    Changed(Box<Change>),
+}
+/// A change, written but for its head.
+struct Change {
+    /// The head that publishes it; none when the snapshot is the published one.
+    head: Option<ServingHead>,
+    /// The identity of the head it was read from.
+    before: fyrr_core::publication::GenerationPointer,
+    value: Option<Value>,
+}
 pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, Value)> {
-    crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            let head = lease.head().await?;
-            let revision = head
-                .identity
-                .generation
-                .checked_add(1)
-                .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
-            // The identity and the snapshot are read once, here: the publication
-            // takes them as read under this lease.
-            let prior = crate::directory::Prior::read(config, &head).await?;
-            let current = &prior.snapshot;
-            if current.as_ref().is_some_and(|s| s.provider != "scim") {
-                return Err(ScimError::new(409, "invalidValue"));
-            }
-            let mut state = ScimState::load(config, current.as_ref()).await?;
-            let value = match apply_mutation(&mut state, &request, revision)? {
-                MutationResult::Unchanged(body) => return Ok((200, body)),
-                MutationResult::Changed(value) => value,
-            };
-            let mut snapshot = state.snapshot(config)?;
-            if let Some(current) = current {
-                snapshot.links = current.links.clone();
-            }
-            let bytes =
-                serde_json::to_vec(&state).map_err(|_| ScimError::new(400, "invalidSyntax"))?;
-            let digest = fyrr_reader::embedding::digest(&bytes);
-            let epoch = lease.holder().epoch;
-            let object = format!("directory/state-{epoch}-{}.json", &digest[7..]);
-            snapshot.state = Some(DirectoryStatePointer {
-                object: object.clone(),
-                digest,
-            });
-            // A state or snapshot over its bound would fail every change after
-            // it: this one is refused for good, before anything is sealed.
-            if bytes.len() as u64 > config.identity.max_state_bytes.as_u64()
-                || fyrr_core::write_contract(&snapshot).len() as u64
-                    > config.identity.max_snapshot_bytes.as_u64()
-            {
-                return Err(ScimError::new(413, "tooLarge"));
-            }
-            let (store, root) = namespace_store(config)?;
-            // The bytes of the digest are the ones stored.
-            crate::secrets::put_plaintext(
-                config,
-                store.as_ref(),
-                &Path::from(format!("{root}/{object}")),
-                &bytes,
-                config.identity.max_state_bytes.as_u64(),
-            )
-            .await?;
-            crate::directory::publish_read(config, &snapshot, &lease, Some(prior), None).await?;
-            let body = value
-                .as_ref()
-                .map_or(Value::Null, |v| response(v, request.users));
-            Ok((
-                if request.method == "POST" {
-                    201
-                } else if request.method == "DELETE" {
-                    204
-                } else {
-                    200
-                },
-                body,
-            ))
-        })
+    let held = crate::lease::Held::acquire_unscanned(config).await?;
+    let built = tokio::time::timeout(DEADLINE, build(config, &request, held.lease()))
         .await
-        .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")))
-    })
-    .await
+        .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")));
+    let Change {
+        head,
+        before,
+        value,
+    } = match built {
+        Ok(Built::Changed(change)) => *change,
+        Ok(Built::Unchanged(body)) => {
+            held.release().await?;
+            return Ok((200, body));
+        }
+        Err(error) => {
+            let _ = held.release().await;
+            return Err(error);
+        }
+    };
+    // Nothing but the head write between the deadline and the publication:
+    // the answer is built once its outcome is known.
+    let written = match head {
+        Some(head) => held.lease().publish(head).await,
+        None => Ok(()),
+    };
+    match written {
+        // Published: a release that fails after it changes nothing that was.
+        Ok(()) => {
+            let _ = held.release().await;
+        }
+        // The head write was sent, and its response may be lost after
+        // storage took it: the release says. See [`after_lost_write`].
+        Err(WriterError::HeadCasFailed) => {
+            after_lost_write(held.release_head().await, &before)?;
+        }
+        Err(error) => {
+            let _ = held.release().await;
+            return Err(error.into());
+        }
+    }
+    let status = match request.method.as_str() {
+        "POST" => 201,
+        "DELETE" => 204,
+        _ => 200,
+    };
+    Ok((
+        status,
+        value.map_or(Value::Null, |v| response(&v, request.users)),
+    ))
+}
+/// The outcome of a change read from the identity `before` whose head write
+/// failed, from the head that the release of its lease wrote back. The release
+/// reads the stored head while it names this lease and writes it back under
+/// the version it read (on S3 a PUT with `If-Match`). That head is final: the
+/// change's own write carried `If-Match` on the version before it, so once
+/// the release changed that version, the write can no longer land. A head
+/// with another identity than `before` published the change; one with
+/// `before` did not, and the change answers `503`, which a provider retries.
+/// A release that failed, the head gone or naming another lease, says
+/// neither: `500`.
+fn after_lost_write(
+    released: crate::Result<Option<ServingHead>>,
+    before: &fyrr_core::publication::GenerationPointer,
+) -> Result<()> {
+    match released {
+        Ok(Some(head)) if head.identity != *before => Ok(()),
+        Ok(Some(_)) => Err(WriterError::HeadCasFailed.into()),
+        Ok(None) | Err(_) => Err(OUTCOME_UNKNOWN),
+    }
+}
+/// What `request` publishes, read under `lease`.
+async fn build(
+    config: &Config,
+    request: &Mutation,
+    lease: &crate::lease::LeaseGuard,
+) -> Result<Built> {
+    let head = lease.head().await?;
+    let revision = head
+        .identity
+        .generation
+        .checked_add(1)
+        .ok_or(ScimError::new(503, "temporarilyUnavailable"))?;
+    // The identity and the snapshot are read once, here: the publication
+    // takes them as read under this lease.
+    let prior = crate::directory::Prior::read(config, &head).await?;
+    let current = &prior.snapshot;
+    if current.as_ref().is_some_and(|s| s.provider != "scim") {
+        return Err(ScimError::new(409, "invalidValue"));
+    }
+    let mut state = ScimState::load(config, current.as_ref()).await?;
+    let value = match apply_mutation(&mut state, request, revision)? {
+        MutationResult::Unchanged(body) => return Ok(Built::Unchanged(body)),
+        MutationResult::Changed(value) => value,
+    };
+    let mut snapshot = state.snapshot(config)?;
+    if let Some(current) = current {
+        snapshot.links = current.links.clone();
+    }
+    let bytes = serde_json::to_vec(&state).map_err(|_| ScimError::new(400, "invalidSyntax"))?;
+    let digest = fyrr_reader::embedding::digest(&bytes);
+    let epoch = lease.holder().epoch;
+    let object = format!("directory/state-{epoch}-{}.json", &digest[7..]);
+    snapshot.state = Some(DirectoryStatePointer {
+        object: object.clone(),
+        digest,
+    });
+    // A state or snapshot over its bound would fail every change after
+    // it: this one is refused for good, before anything is sealed.
+    if bytes.len() as u64 > config.identity.max_state_bytes.as_u64()
+        || fyrr_core::write_contract(&snapshot).len() as u64
+            > config.identity.max_snapshot_bytes.as_u64()
+    {
+        return Err(ScimError::new(413, "tooLarge"));
+    }
+    let (store, root) = namespace_store(config)?;
+    // The bytes of the digest are the ones stored.
+    crate::secrets::put_plaintext(
+        config,
+        store.as_ref(),
+        &Path::from(format!("{root}/{object}")),
+        &bytes,
+        config.identity.max_state_bytes.as_u64(),
+    )
+    .await?;
+    let (_, published) =
+        crate::directory::prepare(config, &snapshot, lease, Some(prior), None).await?;
+    Ok(Built::Changed(Box::new(Change {
+        head: published,
+        before: head.identity,
+        value,
+    })))
 }
 /// The stored resources of one kind in ID order, as stored: a read formats
 /// with `response` only the ones it returns.
@@ -773,6 +861,30 @@ fn apply_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change whose head write failed is published when the head that the
+    /// release wrote back holds another identity than the one it read, is
+    /// refused with `503` when it holds that one, and is unknown, `500`, when
+    /// the release failed or found no head.
+    #[test]
+    fn a_lost_head_write_is_answered_by_the_head_the_release_wrote() {
+        let head: ServingHead = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        let before = head.identity.clone();
+        let mut published = head.clone();
+        published.identity.generation += 1;
+        let answer = |released| after_lost_write(released, &before).map_err(|e| (e.status, e.code));
+        assert_eq!(answer(Ok(Some(published))), Ok(()));
+        assert_eq!(
+            answer(Ok(Some(head))),
+            Err((503, Some(WriterError::HeadCasFailed.as_str())))
+        );
+        for unknown in [Ok(None), Err(WriterError::LeaseLost)] {
+            assert_eq!(answer(unknown), Err((500, Some("outcome_unknown"))));
+        }
+    }
 
     #[test]
     fn replay_at_live_capacity_preserves_the_resource_and_refuses_new_posts() {

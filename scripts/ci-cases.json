@@ -855,6 +855,7 @@
       "full:fyrr:test:integration/dense_path::incremental::log_reads::incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3": {"tier": "full", "seconds": 29.061},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3": {"tier": "full", "seconds": 47.886},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_real_s3": {"tier": "full", "seconds": 30},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_waiting_envelopes_are_read_conditionally_on_real_s3": {"tier": "full", "seconds": 30.86},
       "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0}
     }
