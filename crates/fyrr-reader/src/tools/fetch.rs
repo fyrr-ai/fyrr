@@ -11,7 +11,7 @@ impl PreparedReader {
     fn cursor_mac_input(&self, payload: &str) -> String {
         format!("fyrr-fetch-2:{}:{payload}", self.manifest.incarnation)
     }
-    pub(super) fn encode_cursor(&self, cursor: &impl Serialize) -> Result<String> {
+    fn encode_cursor(&self, cursor: &FetchCursor) -> Result<String> {
         let payload = serde_json::to_string(cursor).map_err(|_| StorageUnavailable)?;
         let mac = hash_principal(&self.config, "cursor", &self.cursor_mac_input(&payload))?;
         let encoded = format!("{payload}.{}", &mac[7..]);
@@ -92,10 +92,13 @@ impl PreparedReader {
                 position: CursorPosition::default(),
             }
         };
+        if let FetchSelector::Documents { documents, index } = &cursor.selector {
+            let (documents, index) = (documents.clone(), *index);
+            return self
+                .fetch_documents(cursor, documents, index, telemetry)
+                .await;
+        }
         let lookup = match (&cursor.selector, &args.window) {
-            (FetchSelector::Documents { .. }, _) => {
-                return self.fetch_documents(cursor, telemetry).await;
-            }
             (FetchSelector::SourceRoot { root, .. }, Some(window)) => format!(
                 "root_id={} AND record_id={}",
                 sql(root),
@@ -103,7 +106,9 @@ impl PreparedReader {
             ),
             (FetchSelector::Uri(uri), None) => format!("source_uri={}", sql(uri)),
             (FetchSelector::SourceRoot { root, .. }, None) => format!("root_id={}", sql(root)),
-            (FetchSelector::Uri(_), Some(_)) => return Err(StaleCursor),
+            (FetchSelector::Uri(_), Some(_)) | (FetchSelector::Documents { .. }, _) => {
+                return Err(StaleCursor);
+            }
         };
         let lookup = self.fetch_index_mask(&lookup, &mut telemetry).await?;
         let (mut result, next) = self
@@ -127,15 +132,14 @@ impl PreparedReader {
         Ok(result)
     }
 
-    pub(super) async fn fetch_documents(
+    /// The page of `documents` from `index` on, where `cursor` stands.
+    async fn fetch_documents(
         &self,
         mut cursor: FetchCursor,
+        documents: Vec<FetchDocument>,
+        mut index: usize,
         mut telemetry: Telemetry,
     ) -> Result<FetchOutput> {
-        let FetchSelector::Documents { documents, index } = &cursor.selector else {
-            return Err(StaleCursor);
-        };
-        let (documents, mut index) = (documents.clone(), *index);
         let validation = FetchInput {
             documents: Some(documents.clone()),
             uri: None,
