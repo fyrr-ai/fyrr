@@ -1175,8 +1175,6 @@ impl LocalStore {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
         };
-        // Only the test fault points and the sync recorder tell the two apart.
-        #[cfg_attr(not(any(test, feature = "test-store")), allow(unused_variables))]
         let removed = if self.is_native_file(location) {
             // Lance's files are immutable and never replaced through this
             // store, so there is no comparison to protect.
@@ -1456,7 +1454,7 @@ fn sync_file(file: &File, path: &std::path::Path) -> std::io::Result<()> {
 /// what happened (the sync log of `test-store`) or stops the process (the
 /// pauses and holds of this file's tests). A shipping build does nothing.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(any(test, feature = "test-store")), allow(dead_code))]
+#[cfg_attr(not(feature = "test-store"), allow(dead_code))]
 enum Point<'a> {
     /// The staged bytes are written, before their version and sync.
     Staged,
@@ -1469,7 +1467,8 @@ enum Point<'a> {
     },
     /// The object is locked and about to be replaced by the staged file.
     Renaming,
-    /// The published inode still carries its writer's staging lock.
+    /// The published inode still carries its writer's staging lock, which
+    /// locks the object until the writer drops it.
     StageLocked,
     StageUnlocked,
     /// Published, before the parent directory is synced.

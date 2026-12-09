@@ -13,6 +13,7 @@ const CHILD: &str = "storage::local::tests::local_store_child_process";
 /// The pause, hold or sync record of `point`, under the stage names the
 /// process-kill tests set.
 pub(super) fn point(point: Point<'_>, path: &std::path::Path) {
+    // Stage names predate point names: `locked`, `unlinked` are not `Locked`, `Unlinked`.
     match point {
         Point::Staged => pause("staged"),
         Point::Versioned => pause("versioned"),
