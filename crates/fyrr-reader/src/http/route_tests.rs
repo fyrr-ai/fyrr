@@ -415,7 +415,8 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
 
 /// `mcp_call` parses the bytes of a tool call once (#1082). Only a body that
 /// tree refuses, for a repeated or reserved member or JSON it cannot read, is
-/// parsed again, to be answered. This counts the parses before
+/// parsed again: for the members of the message itself, and as main reads
+/// it, for what comes before authentication. This counts the parses before
 /// authentication: after it, the boundary forwards the bytes and rmcp parses
 /// them once more.
 #[test]
@@ -431,10 +432,10 @@ fn mcp_call_parses_a_tool_call_body_once() {
             1,
             true,
         ),
-        (call(r#"{"query":"a","limit":1,"limit":2}"#), 2, false),
+        (call(r#"{"query":"a","limit":1,"limit":2}"#), 3, false),
         (
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"},"_meta":{},"_meta":{}}}"#.to_owned(),
-            2,
+            3,
             false,
         ),
     ] {
@@ -443,9 +444,70 @@ fn mcp_call_parses_a_tool_call_body_once() {
             message, parsed, ..
         } = mcp_call(body.as_bytes());
         assert_eq!(PARSES.with(std::cell::Cell::get) - before, parses, "{body}");
-        assert!(message.is_some(), "{body}");
-        assert_eq!(matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
+        assert_eq!(message.is_some() && matches!(parsed, Some(Ok(_))), served, "{body}: {parsed:?}");
     }
+}
+
+/// Before authentication a body refused for a repeated member is read as on
+/// main: its call asks for main's deadline, whatever rmcp makes of it
+/// (#1082).
+#[tokio::test(start_paused = true)]
+async fn a_refused_body_asks_for_main_s_deadline() {
+    use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
+    // The deadline main reads from a body.
+    let main = |body: &str| {
+        let message = serde_json::from_slice::<ClientJsonRpcMessage>(body.as_bytes()).ok();
+        let parsed = match &message {
+            Some(ClientJsonRpcMessage::Request(rpc)) => match &rpc.request {
+                ClientRequest::CallToolRequest(call) => Some(crate::serve::ToolCall::parse(
+                    &call.params.name,
+                    serde_json::Value::Object(call.params.arguments.clone().unwrap_or_default()),
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        parsed
+            .as_ref()
+            .and_then(|parsed| parsed.as_ref().ok())
+            .map_or(
+                fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS,
+                crate::serve::ToolCall::deadline_ms,
+            )
+    };
+    let call = |params: &str| {
+        format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{params}}}"#)
+    };
+    let bodies = [
+        call(r#"{"name":"search","arguments":{"query":"a","deadline_ms":1}}"#),
+        call(r#"{"name":"search","arguments":{"query":"a","limit":1,"limit":2,"deadline_ms":1}}"#),
+        call(r#"{"name":"search","arguments":{"query":"a","deadline_ms":5000,"deadline_ms":1}}"#),
+        call(r#"{"name":"fetch","name":"search","arguments":{"query":"a","deadline_ms":1}}"#),
+        call(r#"{"name":"search","arguments":{"query":"b"},"arguments":{"query":"a","deadline_ms":1}}"#),
+        call(r#"{"name":"search","arguments":{"query":"a","deadline_ms":1},"_meta":{},"_meta":{}}"#),
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"query":"a","deadline_ms":1}},"x":1,"x":2}"#.to_owned(),
+    ];
+    let mut wrong = Vec::new();
+    for body in &bodies {
+        let arrived = tokio::time::Instant::now();
+        let mut request = axum::http::Request::new(axum::body::Body::from(body.clone()));
+        request.extensions_mut().insert(arrived);
+        let got = match read_call(request, None).await {
+            Ok(call) => (call.deadline - arrived).as_millis(),
+            Err(response) => panic!("{body}: {}", response.status()),
+        };
+        if got != u128::from(main(body)) {
+            wrong.push(format!("{body}: {got} ms, main {} ms", main(body)));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Main reads the call of a repeated argument, and none of a repeated
+    // `name`.
+    assert_eq!(main(&bodies[2]), 1);
+    assert_eq!(
+        main(&bodies[3]),
+        fyrr_core::limits::mcp::DEFAULT_DEADLINE_MS
+    );
 }
 
 /// A tool call refused for a member its params repeat is handed to rmcp
