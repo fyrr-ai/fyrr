@@ -566,20 +566,21 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
         status,
         value.map_or(Value::Null, |v| response(&v, request.users)),
     );
-    match head.map(|head| held.lease().publish(head)) {
-        None => {}
-        Some(write) => match write.await {
-            Ok(()) => {}
-            // The head write was sent, and its response may be lost after
-            // storage took it: the release says. See [`after_lost_write`].
-            Err(WriterError::HeadCasFailed) => {
-                return after_lost_write(held.release_head().await, &before).map(|()| answer);
-            }
-            Err(error) => {
-                let _ = held.release().await;
-                return Err(error.into());
-            }
-        },
+    let written = match head {
+        Some(head) => held.lease().publish(head).await,
+        None => Ok(()),
+    };
+    match written {
+        Ok(()) => {}
+        // The head write was sent, and its response may be lost after
+        // storage took it: the release says. See [`after_lost_write`].
+        Err(WriterError::HeadCasFailed) => {
+            return after_lost_write(held.release_head().await, &before).map(|()| answer);
+        }
+        Err(error) => {
+            let _ = held.release().await;
+            return Err(error.into());
+        }
     }
     // Published: a release that fails after it changes nothing that was.
     let _ = held.release().await;
