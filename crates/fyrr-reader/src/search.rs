@@ -111,6 +111,9 @@ pub struct PreparedReader {
     /// The process configuration they were laid over; every reopen starts from it.
     pub(crate) process_config: Arc<Config>,
     pub(crate) dataset: Arc<Dataset>,
+    /// The generation's dataset without the mirror, whose Lance store every
+    /// worker of the namespace's session shares.
+    pub(crate) unmirrored: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
     pub(crate) head: ServingHead,
     pub(crate) head_cache: crate::storage::HeadCache,

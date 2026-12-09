@@ -277,10 +277,14 @@ async fn maps_come_with_the_first_dense_search(
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let search = |body: serde_json::Value| -> SearchInput { serde_json::from_value(body).unwrap() };
     let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
+    let stores = || reader.dataset.session().store_registry().stats().misses;
+    let built = stores();
     let (mut first, mut second) = (
         reader.worker().await.unwrap(),
         reader.worker().await.unwrap(),
     );
+    // Workers read through the generation's Lance store: none builds one.
+    assert_eq!(stores(), built);
     first.bind_subject(subject, true).await.unwrap();
     let fetched = first
         .fetch(
