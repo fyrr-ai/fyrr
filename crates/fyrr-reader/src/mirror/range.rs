@@ -511,8 +511,7 @@ impl MirrorStore {
         let Some(header) = Self::header(size, generation, tag) else {
             return Ok(None);
         };
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+        let locked = self.locked().await.map_err(|_| Self::failure())?;
         // The complete file, published or being downloaded, supersedes pages.
         // A partial left by a failed download is removed rather than obeyed.
         let partial = blob.with_extension("partial");
@@ -531,7 +530,8 @@ impl MirrorStore {
             return Ok(Some(pages));
         }
         self.remove_pages(blob).map_err(|_| Self::failure())?;
-        if !self.make_room(size + Self::map_len(size))? {
+        let (_locked, room) = self.room(locked, size + Self::map_len(size), true).await?;
+        if !room {
             return Ok(None);
         }
         let create = |path: &std::path::Path, len: u64| -> std::io::Result<std::fs::File> {

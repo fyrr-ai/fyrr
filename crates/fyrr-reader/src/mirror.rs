@@ -48,6 +48,9 @@ struct Shared {
     /// Holds the next write of a download until released, for tests.
     #[cfg(test)]
     write_hold: Arc<WriteHold>,
+    /// Holds the next sweep or eviction walk of the directory, for tests.
+    #[cfg(test)]
+    walk_hold: Arc<WriteHold>,
     /// Makes reading a checksum proof fail, for tests.
     #[cfg(test)]
     checksum_read_fails: Arc<AtomicBool>,
@@ -233,6 +236,14 @@ impl Verifications {
             }
         }
     }
+}
+
+/// The in-process lock and the host lock of a mirror directory, held
+/// together. Fields drop in order: the host lock goes first, so a task of
+/// this process that takes the in-process lock next finds it free.
+struct Locked {
+    _host: std::fs::File,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
 }
 
 // Opened only while holding the global host lock. Waiters never retain an
@@ -539,6 +550,8 @@ impl MirrorStore {
                 #[cfg(test)]
                 write_hold: Arc::default(),
                 #[cfg(test)]
+                walk_hold: Arc::default(),
+                #[cfg(test)]
                 checksum_read_fails: Arc::default(),
                 #[cfg(test)]
                 data_read_interrupted: Arc::default(),
@@ -650,6 +663,33 @@ impl MirrorStore {
     }
     async fn host_lock(&self) -> std::io::Result<std::fs::File> {
         Self::lock_file(&self.shared.directory.join("mirror.lock")).await
+    }
+    /// Both global locks, owned: work handed to the blocking pool takes them
+    /// along, so a caller that gives up meanwhile does not release them
+    /// before that work ends.
+    async fn locked(&self) -> std::io::Result<Locked> {
+        let lock = self.shared.lock.clone().lock_owned().await;
+        let host = self.host_lock().await?;
+        Ok(Locked {
+            _lock: lock,
+            _host: host,
+        })
+    }
+    /// Runs `work`, which reads or changes the directory, on the blocking
+    /// pool under `locked`, and hands the locks back: a directory walk or an
+    /// eviction on a busy disk would hold up every request of the runtime.
+    async fn under<T: Send + 'static>(
+        &self,
+        locked: Locked,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> std::io::Result<(Locked, T)> {
+        let mirror = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let done = work(&mirror);
+            (locked, done)
+        })
+        .await
+        .map_err(std::io::Error::other)
     }
     async fn lock_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         let file = Self::private_file(path, true)?;
@@ -772,8 +812,17 @@ impl MirrorStore {
     async fn sweep(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
         self.shared.sweep_runs.fetch_add(1, Ordering::SeqCst);
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await?;
+        let locked = self.locked().await?;
+        self.under(locked, move |mirror| {
+            mirror.sweep_locked(preserve_last_cache)
+        })
+        .await?
+        .1
+    }
+    /// The body of [`Self::sweep`]; the caller holds the global locks.
+    fn sweep_locked(&self, preserve_last_cache: bool) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.shared.walk_hold.wait(false);
         let allowed = self.live_files()?;
         if preserve_last_cache && allowed.is_empty() {
             return Ok(());
