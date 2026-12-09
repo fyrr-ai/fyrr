@@ -1,0 +1,24 @@
+# #1115: a content envelope whose Lance fragment names another data file than
+# the files it bound, after the first publication. Main hashes the bound file,
+# lets Lance read the named one (gone), and rejects the envelope then
+# (`changed_rows_invalid`). The branch rejects it before it reads either file:
+# the same rejection, 8 fewer GETs.
+
+[[expect]]
+match = '^commit of a fragment naming another file \| request(s by kind)? GET '
+why = "main reads the bound file, the named one (not found) and two index pages before it rejects; the branch rejects on the fragment's metadata"
+required = true
+
+[fixture]
+documents = 8
+
+[[step]]
+name = "one content envelope waits"
+input = { epoch = 1, content = [[{ id = "pending", revision = "r2", texts = ["fixture document 2"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+
+[[step]]
+name = "commit of a fragment naming another file"
+host = "commit"
+run = ["writer", "commit"]
+storage = [{ do = "replace", target = "envelopes/env:incremental/content/1/", set = { "payload.fragments.*.lance_fragment.files.*.path" = "missing.lance" } }]
