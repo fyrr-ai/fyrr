@@ -72,10 +72,11 @@ fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
         })
 }
 /// The name under `data/` of a staged file's `path`, if it is one the committer
-/// takes: one name directly under `data/` that object storage keeps as it is,
-/// without `..`: Lance joins a name as one path segment, a bound path splits it at each `/`, and the publication's
-/// inventory compares listed objects with the name as written.
-fn staged_name(path: &str) -> Option<&str> {
+/// takes and a purge deletes: one name directly under `data/` that object
+/// storage keeps as it is, without `..`. Lance joins a name as one path segment,
+/// a bound path splits it at each `/`, and the publication's inventory compares
+/// listed objects with the name as written.
+pub(crate) fn staged_name(path: &str) -> Option<&str> {
     path.strip_prefix("data/").filter(|name| {
         !name.is_empty() && !name.contains("..") && PathPart::from(*name).as_ref() == *name
     })
@@ -301,28 +302,7 @@ mod tests {
             }];
             assert_eq!(staged_name(&path).is_some(), staged, "{name:?}");
             assert_eq!(reads_only(&fragment, &bound), staged, "{name:?}");
-            assert!(!staged || crate::envelopes::deletable(&path), "{name:?}");
         }
         assert_eq!(staged_name("a.lance"), None);
-    }
-
-    #[test]
-    fn purge_deletes_only_a_file_under_data() {
-        for (path, deletable) in [
-            ("data/a.lance", true),
-            ("data/nested/a.lance", true),
-            ("data/a..b.lance", true),
-            ("data/a%2Fb.lance", true),
-            ("data/", false),
-            ("data//a.lance", false),
-            ("data/./a.lance", false),
-            ("data/../a.lance", false),
-            ("data/x/../../a.lance", false),
-            ("a.lance", false),
-            ("/data/a.lance", false),
-            ("versions/1.manifest", false),
-        ] {
-            assert_eq!(crate::envelopes::deletable(path), deletable, "{path:?}");
-        }
     }
 }

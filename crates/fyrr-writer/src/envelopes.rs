@@ -568,13 +568,15 @@ pub(crate) async fn discard(
     let mut retired = Vec::new();
     for (path, envelope) in purged {
         if let EnvelopePayload::Content(payload) = &envelope.payload {
-            // A refused envelope stays in the log with any name, so a name
-            // never stops the purge; one that could leave data/ is left alone.
+            // A refused envelope stays in the log with any name: a name the
+            // committer does not take never stops the purge and is left in place.
             let files = payload
                 .fragments
                 .iter()
                 .flat_map(|fragment| &fragment.files)
-                .filter(|file| deletable(&file.path) && !named.contains(&file.path))
+                .filter(|file| {
+                    crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
+                })
                 .collect::<Vec<_>>();
             let deletion_store = store.as_ref();
             let root = &root;
@@ -598,13 +600,6 @@ pub(crate) async fn discard(
     .await?;
     durability.finish().await?;
     Ok(())
-}
-
-/// Whether purge may delete a listed file: it stays under `data/`, each segment a
-/// name. Every name commit takes is one.
-pub(crate) fn deletable(path: &str) -> bool {
-    path.strip_prefix("data/")
-        .is_some_and(|rest| (rest.split('/')).all(|segment| !matches!(segment, "" | "." | "..")))
 }
 
 /// What [`cleanup_held`] reads of an envelope, kept as it is read: the rest of its

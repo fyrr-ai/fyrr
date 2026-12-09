@@ -6,9 +6,10 @@ use super::*;
 /// Points the first file of `payload` at a copy of its bytes, its digests kept:
 /// in Lance's fragment alone (`another-file`), or in both lists under a name the
 /// committer does not take: with a `/` (`nested-file`), with a character object
-/// storage encodes (`percent-file`, `tilde-file`), or with `..` (`dots-file`).
-/// The name is copied where the bound path puts it and where Lance joins it to
-/// `data/` as one segment.
+/// storage encodes (`percent-file`, `tilde-file`), with `..` (`dots-file`), or
+/// under a regular file (`parent-file`). The name is copied where the bound path
+/// puts it and where Lance joins it to `data/` as one segment; for `parent-file`
+/// the bound path's parent is the copy itself.
 async fn point_at_copy(
     store: &dyn object_store::ObjectStore,
     ns: &object_store::path::Path,
@@ -31,14 +32,19 @@ async fn point_at_copy(
         "percent-file" => format!("a%2F{copy}"),
         "tilde-file" => format!("a~{copy}"),
         "dots-file" => format!("a..{copy}"),
+        "parent-file" => format!("{copy}/x.lance"),
         _ => copy.to_owned(),
     };
     if case != "another-file" {
         *file = format!("data/{name}");
     }
+    let bound = match case {
+        "parent-file" => copy,
+        _ => name.as_str(),
+    };
     for at in [
         data.clone().join(name.as_str()),
-        object_store::path::Path::from(format!("{data}/{name}")),
+        object_store::path::Path::from(format!("{data}/{bound}")),
     ] {
         store.put(&at, bytes.clone().into()).await.unwrap();
     }
@@ -469,6 +475,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         ("percent-file", "r7"),
         ("tilde-file", "r8"),
         ("dots-file", "r9"),
+        ("parent-file", "r10"),
     ] {
         input(
             &root,
@@ -514,8 +521,9 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         publish(&commit);
     }
-    // Purge reads the refused envelopes too: a name commit refuses never stops it,
-    // and a name that stays under data/ is deleted.
+    // Purge reads the refused envelopes too. A name commit refuses never stops it
+    // and is left in place: `a~tilde-file.lance` is the key a version that reads
+    // the name would read.
     command(&commit, &["writer", "source", "retire", "incremental"]);
     publish(&commit);
     command(
@@ -524,12 +532,19 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     );
     let left = envelopes(&commit).await;
     assert!(left.iter().all(|(_, e)| e.source_id != "incremental"));
-    let nested =
-        object_store::path::Path::from(format!("{ns}/dataset.lance/data/nested/nested-file.lance"));
-    assert!(matches!(
-        store.head(&nested).await,
-        Err(object_store::Error::NotFound { .. })
-    ));
+    for name in [
+        "a~tilde-file.lance",
+        "nested/nested-file.lance",
+        "a%2Fpercent-file.lance",
+        "a..dots-file.lance",
+        "parent-file.lance",
+    ] {
+        let kept = object_store::path::Path::from(format!("{ns}/dataset.lance/data/{name}"));
+        store
+            .head(&kept)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 #[tokio::test]
