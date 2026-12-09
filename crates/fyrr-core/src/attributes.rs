@@ -316,24 +316,16 @@ pub enum AttributeValue {
 /// Why an attribute or a value was refused. The code is the named error; no
 /// message carries a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.code())]
 pub enum AttributeError {
-    #[error("attribute_name_invalid")]
     NameInvalid,
-    #[error("attribute_name_reserved")]
     NameReserved,
-    #[error("attribute_limit_exceeded")]
     TooMany,
-    #[error("attribute_value_too_large")]
     ValueTooLarge,
-    #[error("attribute_type_mismatch")]
     TypeMismatch,
-    #[error("attribute_value_invalid")]
     ValueInvalid,
-    #[error("attribute_index_invalid")]
     IndexInvalid,
-    #[error("vector_attribute_invalid")]
     VectorInvalid,
-    #[error("vector_attribute_metric_invalid")]
     MultiVectorMetric,
 }
 

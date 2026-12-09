@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES};
 use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
 use crate::limits::{Json, MAX_REVISION_BYTES, check_digest, check_id, check_text, digest_json};
 use crate::version::{Contract, SchemaVersion};
@@ -304,10 +305,13 @@ pub struct EmbeddingRoles {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmbeddingRole {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(max = PREFIX_MAX_BYTES), extend("x-maxUtf8Bytes" = PREFIX_MAX_BYTES))]
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 128), extend("x-maxUtf8Bytes" = 128))]
+    #[schemars(
+        length(min = 1, max = INPUT_TYPE_MAX_BYTES),
+        extend("x-maxUtf8Bytes" = INPUT_TYPE_MAX_BYTES)
+    )]
     pub input_type: Option<String>,
 }
 
@@ -604,6 +608,44 @@ pub fn leased_envelope_id(
     )
 }
 
+/// Immutable envelope-log rejection; a later generation consumes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RejectionMarker {
+    pub schema_version: SchemaVersion,
+    pub envelope_id: String,
+    pub source_id: String,
+    pub kind: SyncKind,
+    pub sequence: u64,
+    pub rejection_generation: u32,
+    pub start_cursor: Option<String>,
+    pub reason: String,
+}
+impl Contract for RejectionMarker {
+    const NAME: &'static str = "envelope-rejection";
+    const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
+    fn validate(&self) -> Result<(), String> {
+        check_id("envelope_id", &self.envelope_id)?;
+        check_id("source_id", &self.source_id)?;
+        let position = ChainPosition {
+            source_id: &self.source_id,
+            kind: self.kind,
+            sequence: self.sequence,
+            rejection_generation: self.rejection_generation,
+        };
+        if chain_position(&self.envelope_id) != Some(position) {
+            return Err("envelope_id does not match the rejection position".into());
+        }
+        check_id("reason", &self.reason)
+    }
+}
+/// Value-free diagnostic carried by an immutable envelope, never mutable state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct QuarantineEntry {
+    pub root_digest: String,
+    pub revision_digest: String,
+    pub reason: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,42 +721,4 @@ mod tests {
             assert_eq!(chain_position(id), None, "{id}");
         }
     }
-}
-
-/// Immutable envelope-log rejection; a later generation consumes it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RejectionMarker {
-    pub schema_version: SchemaVersion,
-    pub envelope_id: String,
-    pub source_id: String,
-    pub kind: SyncKind,
-    pub sequence: u64,
-    pub rejection_generation: u32,
-    pub start_cursor: Option<String>,
-    pub reason: String,
-}
-impl Contract for RejectionMarker {
-    const NAME: &'static str = "envelope-rejection";
-    const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
-    fn validate(&self) -> Result<(), String> {
-        check_id("envelope_id", &self.envelope_id)?;
-        check_id("source_id", &self.source_id)?;
-        let position = ChainPosition {
-            source_id: &self.source_id,
-            kind: self.kind,
-            sequence: self.sequence,
-            rejection_generation: self.rejection_generation,
-        };
-        if chain_position(&self.envelope_id) != Some(position) {
-            return Err("envelope_id does not match the rejection position".into());
-        }
-        check_id("reason", &self.reason)
-    }
-}
-/// Value-free diagnostic carried by an immutable envelope, never mutable state.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct QuarantineEntry {
-    pub root_digest: String,
-    pub revision_digest: String,
-    pub reason: String,
 }

@@ -26,9 +26,16 @@ pub enum ReaderCommand {
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Text per hit.
-        #[arg(long, value_enum, default_value_t = OutputMode::Excerpt)]
+        #[arg(long, default_value = "excerpt", value_parser = output_mode())]
         output: OutputMode,
     },
+}
+
+/// The values of `--output`, by their names in the tool contract: `fyrr-core`
+/// knows no command line.
+fn output_mode() -> impl clap::builder::TypedValueParser<Value = OutputMode> {
+    clap::builder::PossibleValuesParser::new(["metadata", "excerpt", "content"])
+        .map(|mode| serde_json::from_value(mode.into()).expect("a listed output mode"))
 }
 
 /// Runs a reader command.

@@ -4,6 +4,9 @@ use crate::{Contract, SchemaVersion};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// The encrypted-secret contract version written by this build.
+pub(crate) const SECRET_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+
 /// The most hexadecimal ciphertext, or stored envelope bytes, that a sealed
 /// plaintext of at most `plaintext_max` bytes takes: two characters a byte, the
 /// tag and the envelope's other fields, with room to spare.
@@ -26,7 +29,7 @@ impl std::fmt::Debug for EncryptedSecret {
 }
 impl Contract for EncryptedSecret {
     const NAME: &'static str = "encrypted-secret";
-    const VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+    const VERSION: SchemaVersion = SECRET_CONTRACT_VERSION;
     fn validate(&self) -> Result<(), String> {
         if self.algorithm != "aes-256-gcm"
             || !lowercase_hex(&self.key_id, 64)
