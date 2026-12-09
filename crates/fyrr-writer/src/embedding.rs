@@ -17,7 +17,7 @@ use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, di
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"FYRRWC01";
 const HEADER_BYTES: usize = 8 + 4 + 71;
-/// The embedding calls of one text batch that run at once, as the reranker's.
+/// The embedding calls of one text that wait at once (see `embed_batches`).
 const BATCHES_AT_ONCE: usize = 4;
 
 fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
@@ -264,18 +264,13 @@ impl WriterEmbedding {
             return answer(&keys, &vectors);
         }
         let client = initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?;
-        // At most `BATCHES_AT_ONCE` calls at a time; their vectors are kept in
-        // the order of the batches.
-        let calls = missing
+        let batches = missing
             .chunks(self.config.batch_size as usize)
-            .map(|batch| embed_batch(client, batch))
             .collect::<Vec<_>>();
-        let mut calls = futures::stream::iter(calls).buffered(BATCHES_AT_ONCE);
-        while let Some((batch, embedded, stats)) = calls.next().await {
-            self.stats.calls += stats.calls;
-            self.stats.embedding_calls += stats.embedding_calls;
-            self.stats.reserved_microusd += stats.reserved_microusd;
-            let embedded = embedded.map_err(WriterError::from)?;
+        // Each call counts into its own slot, which outlives the calls: a
+        // failure reports what the calls sent with it reserved.
+        let mut stats = vec![ProviderStats::default(); batches.len()];
+        let outcome = embed_batches(client, &batches, &mut stats, |batch, embedded| {
             for ((key, _), vector) in batch.iter().zip(embedded) {
                 // Before it is kept: a vector the namespace cannot store would
                 // fail every retry from the cache, after the provider is fixed.
@@ -284,7 +279,15 @@ impl WriterEmbedding {
                 local.write(&key[7..], &vector)?;
                 vectors.insert(key.clone(), vector);
             }
+            Ok(())
+        })
+        .await;
+        for call in &stats {
+            self.stats.calls += call.calls;
+            self.stats.embedding_calls += call.embedding_calls;
+            self.stats.reserved_microusd += call.reserved_microusd;
         }
+        outcome?;
         answer(&keys, &vectors)
     }
 
@@ -319,19 +322,59 @@ impl WriterEmbedding {
     }
 }
 
-/// One call for the texts of `batch`, with what it reserved and sent.
+/// Embeds `batches`, at most `BATCHES_AT_ONCE` calls at a time, and gives
+/// each answer to `keep` as it arrives; call `n` counts into `stats[n]`. Once
+/// the provider has asked for an attempt again (429, 5xx or a transport
+/// error) the next batches go out one at a time; once a batch has failed, or
+/// `keep` refused it, none goes out, and the calls already sent finish and are
+/// kept before the first failure is returned. Each call retries on its own, so
+/// at most `BATCHES_AT_ONCE` × 4 attempts of a text are reserved at once.
+async fn embed_batches<'a, 'b>(
+    client: &EmbeddingClient,
+    batches: &[&'a [(String, &'b str)]],
+    stats: &mut [ProviderStats],
+    mut keep: impl FnMut(&'a [(String, &'b str)], Vec<Vec<f32>>) -> Result<()>,
+) -> Result<()> {
+    let retried = client.retried();
+    let mut waiting = batches.iter().zip(stats.iter_mut());
+    let mut sent = futures::stream::FuturesUnordered::new();
+    let mut failed = None;
+    loop {
+        let at_once = if client.retried() == retried {
+            BATCHES_AT_ONCE
+        } else {
+            1
+        };
+        while failed.is_none()
+            && sent.len() < at_once
+            && let Some((batch, stats)) = waiting.next()
+        {
+            sent.push(embed_batch(client, batch, stats));
+        }
+        let Some((batch, embedded)) = sent.next().await else {
+            break;
+        };
+        if let Err(error) = embedded
+            .map_err(WriterError::from)
+            .and_then(|embedded| keep(batch, embedded))
+        {
+            failed.get_or_insert(error);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// One call for the texts of `batch`, counted into `stats`.
 async fn embed_batch<'a, 'b>(
     client: &EmbeddingClient,
     batch: &'a [(String, &'b str)],
+    stats: &mut ProviderStats,
 ) -> (
     &'a [(String, &'b str)],
     std::result::Result<Vec<Vec<f32>>, fyrr_reader::embedding::EmbeddingError>,
-    ProviderStats,
 ) {
-    let mut stats = ProviderStats::default();
     let input = batch.iter().map(|(_, text)| *text).collect::<Vec<_>>();
-    let embedded = client.embed(&input, Role::Document, &mut stats).await;
-    (batch, embedded, stats)
+    (batch, client.embed(&input, Role::Document, stats).await)
 }
 
 /// The vectors of `keys`, in their order.
