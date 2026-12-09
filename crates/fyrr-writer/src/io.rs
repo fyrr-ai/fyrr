@@ -82,6 +82,7 @@ where
 mod tests {
     use super::*;
     use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
 
     /// A failed delete starts no more: the paths after it stay, and the error
     /// is returned; one that is not there counts as gone.
