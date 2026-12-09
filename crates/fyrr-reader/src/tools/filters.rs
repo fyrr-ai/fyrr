@@ -871,8 +871,10 @@ impl PreparedReader {
     }
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with each batch and the rows in it that are the first row
-    /// of a document, which hold `columns`. A document has several rows; the
-    /// document key is `source_id` and `root_id`. Counts are of documents, and the scan stops at
+    /// of a document, which hold `columns`. A connector document has several
+    /// rows; the document key is `source_id` and `root_id`. A document written
+    /// through the API is one row: there the key is not read and every row is
+    /// a document. Counts are of documents, and the scan stops at
     /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
     /// rows match. The permission predicate alone bounds the scan, so `visit`
     /// never sees a hidden row and the caller's row mask is not built.
@@ -887,10 +889,13 @@ impl PreparedReader {
             let stage = Instant::now();
             let counters = self.mirror.counters();
             let predicate = self.filtered_predicate(filter)?;
-            let projection: BTreeSet<&str> = ["source_id", "root_id"]
-                .into_iter()
-                .chain(columns.iter().copied())
-                .collect();
+            let one_row = self.manifest.settings.namespace.write_api.is_some();
+            let key: &[&str] = if one_row {
+                &[]
+            } else {
+                &["source_id", "root_id"]
+            };
+            let projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
             #[cfg(test)]
             self.test_hooks.filter_scan.wait_once().await;
             let mut scan = self.dataset.scan();
@@ -914,7 +919,12 @@ impl PreparedReader {
                 if cost > self.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
-                new_documents(&batch, &mut seen, &mut rows)?;
+                if one_row {
+                    rows.clear();
+                    rows.extend(0..batch.num_rows());
+                } else {
+                    new_documents(&batch, &mut seen, &mut rows)?;
+                }
                 if !rows.is_empty() {
                     visit(&batch, &rows)?;
                 }
