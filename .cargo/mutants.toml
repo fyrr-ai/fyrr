@@ -8,6 +8,8 @@
 #     --re 'reader/row_masks.rs.* in admit' --timeout-multiplier 3 -- --lib
 # fyrr-writer needs `--features fyrr-reader/test-store` too. For fyrr-core,
 # pass `-- --lib --tests`: its contract tests are integration tests.
+# .github/workflows/mutants-full.yml runs the whole scope as shards on hosted
+# runners.
 examine_globs = [
   # permissions and rights
   "crates/fyrr-core/src/identity.rs",

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs one shard of cargo-mutants over the scope of .cargo/mutants.toml in one
+# package, against that package's own tests, until a deadline, and writes
+# summary.md beside the shard's mutants.out. Advisory, like mutants-in-diff: it
+# exits 0 once its arguments are valid; the outcomes are in the summary.
+#
+# Usage: scripts/mutants-shard PACKAGE SHARD OUT MINUTES
+#   PACKAGE  fyrr-core, fyrr-reader or fyrr-writer
+#   SHARD    k/n, as cargo-mutants' --shard takes it
+#   OUT      the output directory
+#   MINUTES  the deadline for the shard
+set -uo pipefail
+
+if (($# != 4)); then
+  echo "usage: $0 PACKAGE SHARD OUT MINUTES" >&2
+  exit 64
+fi
+package="$1" shard="$2" out="$3" minutes="$4"
+
+# The same test arguments as scripts/mutants-in-diff.
+case "$package" in
+  # Its contract tests are integration tests.
+  fyrr-core) args=(-- --lib --tests) ;;
+  # The reader's test store; a byte-budget test that fails under load,
+  # whatever the mutant.
+  fyrr-reader | fyrr-writer)
+    args=(--features fyrr-reader/test-store -- --lib -- --skip concurrent_fills_never_exceed_the_byte_budget) ;;
+  *)
+    echo "unknown package: $package" >&2
+    exit 64
+    ;;
+esac
+if [[ ! "$shard" =~ ^[0-9]+/[1-9][0-9]*$ ]]; then
+  echo "SHARD must be k/n: $shard" >&2
+  exit 64
+fi
+
+mkdir -p "$out"
+# --in-place and --baseline=skip for the reasons scripts/mutants-in-diff gives.
+# The first mutant compiles the package and its tests from the restored cache,
+# which took over 900 seconds on a 4-core runner for the reader and the writer;
+# later mutants rebuild only the package.
+timeout --signal=INT --kill-after=60 "$((minutes * 60))" \
+  cargo mutants --in-place -p "$package" --shard "$shard" \
+  --baseline=skip --timeout 300 --build-timeout 2700 \
+  --output "$out" "${args[@]}"
+code=$?
+
+dir="$out/mutants.out"
+count() { if [[ -f "$dir/$1" ]]; then grep -c . "$dir/$1"; else echo 0; fi; }
+{
+  status="finished"
+  if ((code == 124 || code == 130)); then status="stopped at the deadline"; fi
+  echo "- \`$package\` shard $shard ($status): $(count caught.txt) caught, $(count missed.txt) missed, $(count timeout.txt) timed out, $(count unviable.txt) unviable"
+} > "$out/summary.md"
+cat "$out/summary.md"
