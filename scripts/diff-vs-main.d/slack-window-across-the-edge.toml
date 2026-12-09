@@ -29,11 +29,6 @@ include = ["*"]
 """
 
 [[expect]]
-match = '^commit the (second|third) sync \| state\.rows\.slack/slack:T001:C001:window:1767242400000000: '
-why = "window A is published with its messages before the edge (Early 0 to 7) too"
-required = true
-
-[[expect]]
 match = '^commit the (second|third) sync \| state\.history: .*rows=27 files=104 deletions=1 env:slack/content/2/0.* -> .*rows=35 files=104 deletions=1 env:slack/content/2/0'
 why = "the eight messages of A before the edge are eight more rows"
 

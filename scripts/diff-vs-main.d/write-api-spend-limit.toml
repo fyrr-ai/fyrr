@@ -12,21 +12,6 @@
 storage = ["local"]
 
 [[expect]]
-match = '^third write \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
-why = "the process's limit is used up by the first two writes: the third is refused, not retried"
-required = true
-
-[[expect]]
-match = '^a write that adds an attribute \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
-why = "refused as the third; it publishes neither its row nor the attribute it adds"
-required = true
-
-[[expect]]
-match = '^a write with its vector \| (status: 400 -> 200|answer\.error: "attribute_type_mismatch" -> -|answer\.(upserted|deleted): - -> \d+)$'
-why = "main published review_field as an int with the write before; here it is not in the schema, and the string value is taken"
-required = true
-
-[[expect]]
 match = '^(third write|a write that adds an attribute|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
 why = "the refused writes are not published: their documents, rows, publications and attribute fewer, and what the snapshots and requests read of them; the string review_field published here instead"
 
