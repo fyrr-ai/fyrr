@@ -2036,13 +2036,15 @@ async fn a_complete_copy_of_another_length_than_the_manifest_is_removed_not_serv
     let f = PagedFixture::at("blob-length", 1 << 20, "_indices/u/aux.idx").await;
     f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
     assert!(f.exists("blob") && f.exists("checksum"));
-    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name.clone(), PAGED_SIZE as u64 + 1);
-    // The object has another length than the manifest now says.
-    assert!(f.read(0..10).await.is_err());
+    // A publication whose manifest states another length than the object's.
+    let longer = file_ref(&f.files[0].path, &[0; PAGED_SIZE + 1]);
+    let other = f
+        .mirror
+        .expecting(&[longer])
+        .wrap("s3$bucket", f.source.clone());
+    assert!(other.get_range(&f.path, 0..10).await.is_err());
     assert!(!f.exists("blob") && !f.exists("checksum"));
-    // With the manifest right again, the read is served from the object.
-    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, PAGED_SIZE as u64);
+    // With the manifest right, the read is served from the object.
     assert_eq!(f.read(0..10).await.unwrap(), PagedFixture::bytes(0)[..10]);
 }
 
@@ -2058,9 +2060,11 @@ async fn a_copy_repaired_while_a_reader_waits_to_discard_it_is_kept() {
     let mut longer = PagedFixture::bytes(3);
     longer.push(7);
     f.source.put(&f.path, longer.clone().into()).await.unwrap();
-    f.files[0].size_bytes = longer.len() as u64;
-    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, longer.len() as u64);
+    f.files[0] = file_ref(&f.files[0].path, &longer);
+    f.store = f
+        .mirror
+        .expecting(&f.files)
+        .wrap("s3$bucket", f.source.clone());
     // One reader opens the stale copy and waits before it takes the locks.
     let gate = f.mirror.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
@@ -2134,9 +2138,11 @@ async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
     let mut longer = PagedFixture::bytes(3);
     longer.push(7);
     f.source.put(&f.path, longer.clone().into()).await.unwrap();
-    f.files[0].size_bytes = longer.len() as u64;
-    let name = f.blob.file_name().unwrap().to_string_lossy().into_owned();
-    crate::sync::lock(&f.mirror.shared.manifest_sizes).insert(name, longer.len() as u64);
+    f.files[0] = file_ref(&f.files[0].path, &longer);
+    f.store = f
+        .mirror
+        .expecting(&f.files)
+        .wrap("s3$bucket", f.source.clone());
     // The reader finds the copy stale and waits for the process lock.
     let held = f.mirror.shared.lock.clone().lock_owned().await;
     let reading = tokio::spawn({
