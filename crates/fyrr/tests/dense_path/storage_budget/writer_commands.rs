@@ -526,10 +526,9 @@ struct Maintained {
 
 /// Puts two sidecars two hours old into the namespace of `config`: one of a
 /// file of 1 MiB or less the served publication lists, and one of a file none
-/// lists. Maintenance deletes both: only larger files have sidecars. That it
-/// keeps the sidecar of a larger file a kept publication lists is
-/// `cleanup::tests::the_orphan_step_reads_no_manifest_the_chain_read`. Their
-/// keys.
+/// lists. Maintenance deletes both: only larger files have sidecars, and the
+/// fixture has none. That it keeps the sidecar of a larger file a kept
+/// publication lists is `cleanup::tests`. Their keys.
 async fn old_sidecars(config: &std::path::Path) -> [String; 2] {
     let loaded = fyrr_core::config::load(config).unwrap().config;
     let (store, namespace) = fyrr_reader::storage::namespace_store(&loaded).unwrap();
@@ -541,8 +540,6 @@ async fn old_sidecars(config: &std::path::Path) -> [String; 2] {
     let manifest = fyrr_reader::storage::read_manifest(store.as_ref(), &namespace, served)
         .await
         .unwrap();
-    // The fixture has no file above 1 MiB: a sidecar of a served file below
-    // it is debris as an orphan is, as only larger files have sidecars.
     let file = &manifest.files[0];
     assert!(file.size_bytes <= fyrr_core::pages::SIDECAR_MIN_BYTES);
     let orphan = fyrr_core::pages::digest(b"no publication lists it");
@@ -631,7 +628,7 @@ async fn maintain_requests(publications: usize) -> [Maintained; 2] {
 /// - The envelope listings do not grow with the history.
 /// - A settled run deletes nothing, and the merge phase opens no index with one
 ///   segment (#882): its version reads stay at what the history costs.
-/// - Sidecars older than an hour, debris of a small file and an orphan, cost no
+/// - Sidecars older than an hour, of a small served file and an orphan, cost no
 ///   further read of a manifest (#105): the orphan step knows the files of what
 ///   the run read.
 #[tokio::test]

@@ -285,13 +285,21 @@ async fn an_object_no_publication_takes_gives_its_room_back() {
     assert_eq!(plain(left), (bytes.len() as u64, digest(&bytes)));
 }
 
-/// A multipart upload takes its sidecar's room part by part: with room for all
-/// of it, the sidecar is the one a single put keeps; once a part finds none, it
-/// keeps the digest alone and gives back what it held.
+/// A multipart upload takes its sidecar's room part by part, and while a part
+/// grows the levels, room for the levels it may move too: with room for that,
+/// the sidecar is the one a single put keeps; once a part finds none, it keeps
+/// the digest alone and gives back what it held.
 #[tokio::test]
 async fn a_multipart_upload_keeps_its_sidecar_only_with_room_for_every_part() {
+    use fyrr_core::pages::{ENTRY_BYTES, levels, sidecar_len};
     let bytes = sample((3 << 20) + 17);
-    let need = usize::try_from(fyrr_core::pages::sidecar_len(bytes.len() as u64)).unwrap();
+    let (mut need, mut moving, mut len) = (0, 0, 0);
+    for part in bytes.chunks(1 << 20) {
+        len += part.len() as u64;
+        need = need.max(sidecar_len(len) + moving);
+        moving = levels(len).iter().sum::<u64>() * ENTRY_BYTES as u64;
+    }
+    let need = usize::try_from(need).unwrap();
     for (room, kept) in [(need, true), (need - 1, false)] {
         let budget = Arc::new(Semaphore::new(room));
         let recorder = Recorder::with_budget(budget.clone());

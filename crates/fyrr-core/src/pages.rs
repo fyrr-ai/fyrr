@@ -239,6 +239,12 @@ impl Table {
         self.kept.iter().flatten().map(Vec::len).sum()
     }
 
+    /// Bytes allocated for the levels kept so far: at least
+    /// [`Table::kept_bytes`].
+    pub fn kept_capacity(&self) -> usize {
+        self.kept.iter().flatten().map(Vec::capacity).sum()
+    }
+
     /// The bytes fed so far.
     pub fn len(&self) -> u64 {
         self.len

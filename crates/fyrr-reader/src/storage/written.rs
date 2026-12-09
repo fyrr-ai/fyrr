@@ -358,14 +358,21 @@ struct Upload {
 impl MultipartUpload for Upload {
     fn put_part(&mut self, data: PutPayload) -> UploadPart {
         let len = self.table.len() + data.content_length() as u64;
+        // Its levels grow part by part to the length the room held counts.
+        // Growing may move them: until the copy ends, the old allocation
+        // exists too, so it holds room for both and then gives the old back.
+        let (target, moving) = (sidecar_len(len), self.table.kept_capacity() as u64);
         if self.table.is_keeping()
-            && !reserve(&self.recorder.budget, &mut self.budget, sidecar_len(len))
+            && !reserve(&self.recorder.budget, &mut self.budget, target + moving)
         {
             self.table.stop_keeping();
             self.budget = None;
         }
-        // Its levels grow part by part to what the room held counts.
         self.table.reserve_kept(&levels(len));
+        if let Some(held) = &mut self.budget {
+            let over = (held.num_permits() as u64).saturating_sub(target);
+            drop(held.split(usize::try_from(over).unwrap_or(0)));
+        }
         for chunk in data.iter() {
             self.table.update(chunk);
         }

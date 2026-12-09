@@ -94,25 +94,30 @@ fn part_bytes() -> usize {
 }
 
 /// The bytes of W that writing or checking the sidecar of a file of `size`
-/// bytes holds at most: what the [`Sink`] buffers, the whole sidecar when it
-/// is one PUT (`whole`, or it fits one part), otherwise one part and what one
-/// feed adds; and the levels above 0 and the trailer as they are computed.
+/// bytes holds at most, an upper bound of every buffer alive at once:
+/// - the [`Sink`]'s buffer: the whole sidecar when it is one PUT (`whole`, or
+///   it fits one part), otherwise one part;
+/// - every level above 0 at its full length ([`Table::keeping_sized`]) and the
+///   trailer;
+/// - level 0 between two takes, and the vector a take hands over: one feed
+///   each.
+///
 /// Checking a sidecar compares what it reads against those computed levels
 /// and holds nothing more ([`from_sidecar`]), so checking a sidecar and
 /// writing it take the same room: one W cannot check, it cannot write either.
+/// The bytes storage hands over as it streams are outside W, as in every read.
 fn need(size: u64, whole: bool) -> u64 {
     let total = sidecar_len(size);
     let level0 = levels(size)
         .first()
         .map_or(0, |entries| entries * ENTRY_BYTES as u64);
     let upper = total - level0;
-    let buffered = if whole || total <= part_bytes() as u64 {
-        total
-    } else {
-        let feed = (FEED_BYTES / PAGE_BYTES * ENTRY_BYTES) as u64;
-        level0.min(part_bytes() as u64 + feed)
+    let buffered = match whole || total <= part_bytes() as u64 {
+        true => total,
+        false => part_bytes() as u64,
     };
-    buffered + upper
+    let feed = (FEED_BYTES / PAGE_BYTES * ENTRY_BYTES) as u64;
+    buffered + upper + 2 * feed
 }
 
 /// `need` in permits of W, when W can ever give them.

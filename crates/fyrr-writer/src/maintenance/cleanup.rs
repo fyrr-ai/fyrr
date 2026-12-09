@@ -9,7 +9,7 @@ use fyrr_core::Contract;
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::directory::DirectorySnapshot;
-use fyrr_core::envelope::EnvelopePayload;
+use fyrr_core::envelope::{EnvelopePayload, FileRef};
 use fyrr_core::identity::{IdentityArtifact, IdentityInputKind};
 use fyrr_core::limits::VERSION_GRACE;
 use fyrr_core::publication::{ContentManifest, HISTORY_CUT_OBJECT, HistoryCut, ServingHead};
@@ -779,7 +779,14 @@ async fn unneeded(
     (store, root, kept): (&dyn ObjectStore, &Path, &[Arc<Kept>]),
     mut orphans: HashMap<Of, Path>,
 ) -> Option<HashMap<Of, Path>> {
-    for file in served.iter().flat_map(|manifest| &manifest.files) {
+    // Only a file above `SIDECAR_MIN_BYTES` has a sidecar: one of a smaller
+    // file is debris, whichever publication lists it.
+    let large = |file: &&FileRef| file.size_bytes > fyrr_core::pages::SIDECAR_MIN_BYTES;
+    for file in served
+        .iter()
+        .flat_map(|manifest| &manifest.files)
+        .filter(large)
+    {
         orphans.remove(&(file.path.clone(), file.digest.clone()));
     }
     let retained: HashSet<&str> = kept.iter().map(|m| m.publication_id.as_str()).collect();
@@ -798,7 +805,7 @@ async fn unneeded(
         let read = fyrr_reader::storage::read_manifest(store, root, &path)
             .await
             .ok()?;
-        for file in &read.files {
+        for file in read.files.iter().filter(large) {
             orphans.remove(&(file.path.clone(), file.digest.clone()));
         }
         chain.insert(&path, read);
@@ -959,5 +966,13 @@ mod tests {
         assert_eq!(left(&mut chain, &newer).await, Some(Vec::new()));
         // Its newest publication no longer kept: an orphan, with no read.
         assert_eq!(left(&mut chain, &none).await, Some(vec![sidecar.clone()]));
+        // A sidecar of a file of 1 MiB or less is debris, even served.
+        let mut small = manifest.clone();
+        small.files[0].size_bytes = 1 << 20;
+        let orphans = HashMap::from([(sidecar.clone(), Path::from("x"))]);
+        let retained = (&store as &dyn ObjectStore, &root, &[] as &[Arc<Kept>]);
+        let left = unneeded(Some(&small), &mut Chain::default(), retained, orphans).await;
+        let left = left.map(|left| left.into_keys().collect::<Vec<_>>());
+        assert_eq!(left, Some(vec![sidecar.clone()]));
     }
 }

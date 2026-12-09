@@ -857,7 +857,7 @@ async fn a_sidecar_larger_than_w_streams_in_parts() {
     let file = &manifest.files[0];
     let (size, digest) = (file.size_bytes, file.digest.as_str());
     let streamed = need(size, false);
-    assert_eq!(streamed, 4096 + 256 + 3 * 16 + 64);
+    assert_eq!(streamed, 4096 + 3 * 16 + 64 + 2 * 256);
     assert!(streamed < sidecar_len(size) / 2);
     let memory: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let parts = on(&config, memory.clone()).await;
@@ -1028,6 +1028,45 @@ async fn a_sidecar_check_takes_the_room_of_its_write() {
         assert_eq!(found, expected);
     }
     *PART.lock().unwrap() = None;
+}
+
+/// `need` is an upper bound of every buffer a job holds at once, measured as
+/// allocated: the sink's buffer once it holds bytes, every level above 0 as
+/// [`from_file`] and [`from_sidecar`] allocate them, the trailer, and level 0
+/// between two takes and a take's vector. Over by a few KiB at most.
+#[tokio::test]
+async fn need_bounds_every_buffer_at_a_jobs_peak() {
+    use fyrr_core::pages::TRAILER_BYTES;
+    let _serial = SERIAL.lock().await;
+    let store = object_store::memory::InMemory::new();
+    let feed = FEED_BYTES / PAGE_BYTES * ENTRY_BYTES;
+    // One part and its upper levels; a sidecar in parts; one PUT; one whole.
+    for (size, whole) in [
+        (1_336_934_400u64, false),
+        (20 << 30, false),
+        (3 << 20, false),
+        (3 << 20, true),
+    ] {
+        let location = Path::from(format!("peak/{size}-{whole}"));
+        let len = sidecar_len(size);
+        let mut sink = Sink::open(&store, &location, len, whole)
+            .await
+            .unwrap()
+            .unwrap();
+        sink.write(&[0]).await.unwrap();
+        let mut sized = levels(size);
+        sized[0] = 0;
+        let built = Table::keeping_sized(&sized).kept_capacity();
+        let checked = Table::keeping_sized(&levels(size)[1..]).kept_capacity();
+        let peak = sink.buffer.capacity() + built.max(checked) + TRAILER_BYTES + 2 * feed;
+        let bound = need(size, whole);
+        assert!(bound >= peak as u64, "{size}: {bound} < {peak}");
+        assert!(
+            bound - peak as u64 <= 4096,
+            "{size}: {bound} far above {peak}"
+        );
+        sink.abort().await;
+    }
 }
 
 /// A sink allocates its buffer of one part or of the whole sidecar, and never
