@@ -867,6 +867,8 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                     telemetry.append(answer["metadata"]["telemetry"])
                     # A lexical answer in place of a hybrid one: the provider
                     # failed or timed out, or the query had no slot back in time.
+                    # Without --provider-delay, live embedding is off and every
+                    # `fts` answer is marked degraded: its count is the queries.
                     if answer["metadata"].get("degraded"):
                         degraded += 1
                     if lane == "dense":
@@ -1407,10 +1409,15 @@ def incomplete(arms, provider):
                     for entry in out.get("first", ())
                     if entry.get("degraded")
                 ]
-            if any(case["errors"] for case in out.get("warm", ())):
-                reasons.append("errors")
-            if provider and any(case["degraded"] for case in out.get("warm", ())):
-                reasons.append("degraded answers")
+            reasons += [
+                "%s errors" % case["lane"] for case in out.get("warm", ()) if case["errors"]
+            ]
+            if provider:
+                reasons += [
+                    "%s degraded answers" % case["lane"]
+                    for case in out.get("warm", ())
+                    if case["degraded"]
+                ]
             if reasons:
                 missing.append(
                     "%s at %d: %s" % (out["subject"], memory, ", ".join(reasons))
@@ -1458,13 +1465,14 @@ def table(report):
                 print("  warm skipped: %s" % out["warm_skipped"], file=sys.stderr)
             for case in out["warm"]:
                 print(
-                    "  %-7s p50 %8s p95 %8s p99 %8s errors %d"
+                    "  %-7s p50 %8s p95 %8s p99 %8s errors %d degraded %d"
                     % (
                         case["lane"],
                         case.get("p50_ms"),
                         case.get("p95_ms"),
                         case.get("p99_ms"),
                         case["errors"],
+                        case["degraded"],
                     ),
                     file=sys.stderr,
                 )
