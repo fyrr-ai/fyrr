@@ -18,6 +18,10 @@ key = { env = "FYRR_TEST_READ_KEY" }
 readers = ["grp:allow", "grp:outer"]
 """
 
+[[expect]]
+match = '\| (request GET ok (identity|members|directory)/\S+|requests by kind GET (identity|members|directory)): (1 -> 0|2 -> 1)$'
+why = "a process holds the identity and the inputs it read or wrote, and reads none of them twice (#1103)"
+
 [[step]]
 name = "first pull"
 host = "commit"
