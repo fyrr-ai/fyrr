@@ -360,10 +360,7 @@ impl PreparedReader {
         Arc<NativeSession>,
         Arc<PreparationReservation>,
     )> {
-        let mirror_pin = mirror
-            .pin(&manifest.files)
-            .await
-            .map_err(|_| StorageUnavailable)?;
+        let mirror_pin = mirror.pin().await.map_err(|_| StorageUnavailable)?;
         let needed = PreparationReservation::cache_bytes(manifest);
         // Read the pinned manifest's row count without constructing index roots
         // or charging a native cache before serving-generation admission.

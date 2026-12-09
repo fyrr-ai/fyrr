@@ -199,17 +199,34 @@ pub(super) fn pause(stage: &str) {
     }
 }
 
+/// A mirror in `cache` of the crash test's dataset, as a publication that
+/// pins `data/<name>` with the bytes the test writes there.
+async fn crash_publication(
+    cache: &std::path::Path,
+    name: &str,
+) -> (Arc<MirrorStore>, Arc<MirrorLease>) {
+    let mirror = MirrorStore::new(cache.to_owned(), 1024).unwrap();
+    mirror
+        .bind_dataset("s3://bucket/namespace/dataset.lance")
+        .unwrap();
+    let bytes: &[u8] = match name {
+        "file.lance" => b"immutable file",
+        _ => b"other",
+    };
+    pinned(&mirror, &[file_ref(&format!("data/{name}"), bytes)]).await
+}
+
 #[tokio::test]
 #[ignore = "child of mirror population crash test"]
 #[allow(clippy::print_stderr)]
 async fn mirror_population_child_process() {
     let root = PathBuf::from(std::env::var_os("FYRR_TEST_MIRROR_ROOT").unwrap());
-    let mirror = MirrorStore::new(root.join("mirror"), 1024).unwrap();
+    let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance").await;
     let target = Arc::new(
         object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
     );
     mirror
-        .wrap("namespace", target)
+        .wrap("s3$bucket", target)
         .get(&Path::from("namespace/dataset.lance/data/file.lance"))
         .await
         .unwrap()
@@ -218,11 +235,11 @@ async fn mirror_population_child_process() {
         .unwrap();
     if let Ok(hits) = std::env::var("FYRR_TEST_MIRROR_HITS") {
         let hits: usize = hits.parse().unwrap();
-        let mirror = MirrorStore::new(root.join("mirror"), 1024).unwrap();
+        let (mirror, _lease) = crash_publication(&root.join("mirror"), "file.lance").await;
         let target = Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
         );
-        let store = mirror.wrap("namespace", target);
+        let store = mirror.wrap("s3$bucket", target);
         let path = Path::from("namespace/dataset.lance/data/file.lance");
         store.get(&path).await.unwrap().bytes().await.unwrap();
         eprintln!("phase=warm-mirror-hits");
@@ -275,16 +292,16 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         }
         if stage == "downloaded" {
             let cache = root.join("mirror");
-            let mirror = MirrorStore::new(cache.clone(), 1024).unwrap();
             std::fs::write(
                 root.join("source/namespace/dataset.lance/data/other.lance"),
                 b"other",
             )
             .unwrap();
+            let (mirror, _lease) = crash_publication(&cache, "other.lance").await;
             let target = Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
             );
-            let store = mirror.wrap("namespace", target);
+            let store = mirror.wrap("s3$bucket", target);
             // The paused child never finishes its download, so any finite
             // timeout on the whole read, body included, tells waiting behind
             // it apart from not waiting.
@@ -334,7 +351,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         if stage == "proof" {
             assert_eq!(checksums(&cache), [false], "the crash left its checksum");
         }
-        let mirror = MirrorStore::new(cache.clone(), 1024).unwrap();
+        let (mirror, _lease) = crash_publication(&cache, "file.lance").await;
         assert!(
             checksums(&cache).iter().all(|blob| *blob),
             "{stage}: a checksum without its blob is removed at start"
@@ -342,7 +359,7 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
         let target = Arc::new(
             object_store::local::LocalFileSystem::new_with_prefix(root.join("source")).unwrap(),
         );
-        let store = mirror.wrap("namespace", target);
+        let store = mirror.wrap("s3$bucket", target);
         assert_eq!(
             store
                 .get(&Path::from("namespace/dataset.lance/data/file.lance"))
@@ -717,10 +734,7 @@ async fn retired_request_drops_schedule_one_sweep() {
     let store = mirror.wrap("s3$bucket", source);
     store.get(&path).await.unwrap().bytes().await.unwrap();
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
-    let lease = mirror
-        .pin(&[file_ref("data/file.lance", b"data")])
-        .await
-        .unwrap();
+    let (_, lease) = pinned(&mirror, &[file_ref("data/file.lance", b"data")]).await;
     let first = lease.request().unwrap();
     let last = lease.request().unwrap();
     lease.retire();
@@ -2210,8 +2224,10 @@ async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged()
     f.source.delete(&f.path).await.unwrap();
     f.source.put(&f.path, first.clone().into()).await.unwrap();
     files[0] = file_ref(&files[0].path, &first);
-    // A process of that publication pins it.
-    let (older, _older) = pinned(&bound_mirror(&f.directory, budget), &files).await;
+    // A reader of that publication. A pin of it here would be refused, the
+    // fixture's pin stating another file under the name; another process
+    // has claims of its own, and reads as this unpinned handle does.
+    let older = bound_mirror(&f.directory, budget).expecting(&files);
     // One reader opens the stale copy and waits before it takes the locks.
     let gate = older.shared.verified_read.clone();
     gate.enabled.store(true, Ordering::SeqCst);
@@ -2223,12 +2239,12 @@ async fn a_replacement_stale_for_the_waiting_reader_keeps_its_range_read_paged()
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
         .await
         .unwrap();
-    // Another process pins a later object of another length and keeps it.
+    // Another process keeps a later object of another length.
     let second = vec![2u8; first.len() + 1];
     f.source.delete(&f.path).await.unwrap();
     f.source.put(&f.path, second.clone().into()).await.unwrap();
     files[0] = file_ref(&files[0].path, &second);
-    let (newer, _newer) = pinned(&bound_mirror(&f.directory, budget), &files).await;
+    let newer = bound_mirror(&f.directory, budget).expecting(&files);
     newer.prewarm(f.source.clone(), &files).await.unwrap();
     // The object of the waiting reader's length is created again.
     f.source.delete(&f.path).await.unwrap();
@@ -2501,7 +2517,7 @@ async fn pinned(
     files: &[fyrr_core::envelope::FileRef],
 ) -> (Arc<MirrorStore>, Arc<MirrorLease>) {
     let handle = Arc::new(mirror.expecting(files));
-    let lease = handle.pin(files).await.unwrap();
+    let lease = handle.pin().await.unwrap();
     (handle, lease)
 }
 
@@ -3146,7 +3162,8 @@ async fn two_live_publications_read_one_file_against_their_own_digest() {
 }
 
 /// A pin that states another file for a name a live pin of this process
-/// holds is refused before its lease exists; the first pin stands.
+/// holds in the directory, through any mirror of it, is refused before its
+/// lease exists; the first pin stands.
 #[tokio::test]
 async fn a_second_digest_for_a_pinned_name_is_refused_and_logged() {
     let directory = temporary_directory("pin-conflict");
@@ -3168,12 +3185,21 @@ async fn a_second_digest_for_a_pinned_name_is_refused_and_logged() {
             .count()
     };
     assert_eq!(leases(&directory), 1);
-    for other in [
-        file_ref(&files[0].path, &[9; 5_000]),
-        file_ref(&files[0].path, &[0; 5_001]),
+    let resized = fyrr_core::envelope::FileRef {
+        size_bytes: 5_001,
+        ..files[0].clone()
+    };
+    // Another mirror of the directory in this process: one store per lineage.
+    let another = bound_mirror(&directory, 1 << 20);
+    for (store, other) in [
+        (&mirror, file_ref(&files[0].path, &[9; 5_000])),
+        (&mirror, file_ref(&files[0].path, &[0; 5_001])),
+        (&mirror, resized.clone()),
+        (&another, file_ref(&files[0].path, &[9; 5_000])),
+        (&another, resized),
     ] {
-        let refused = mirror.expecting(std::slice::from_ref(&other));
-        assert!(Arc::new(refused).pin(&[other]).await.is_err());
+        let refused = Arc::new(store.expecting(std::slice::from_ref(&other)));
+        assert!(refused.pin().await.is_err(), "{other:?}");
         assert_eq!(leases(&directory), 1, "no lease for a refused pin");
     }
     // Logged once for the name, though refused twice.
@@ -3183,6 +3209,24 @@ async fn a_second_digest_for_a_pinned_name_is_refused_and_logged() {
     // The same file again is no conflict.
     let (_again, _again_lease) = pinned(&mirror, &files).await;
     assert_eq!(leases(&directory), 2);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A released pin's claim ends with the sweep that finds no lease of its
+/// name, the sweep that keeps the last cache included: another file under
+/// that name then pins.
+#[tokio::test]
+async fn a_released_claim_ends_with_the_next_sweep() {
+    let directory = temporary_directory("released-claim");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 1, 5_000).await;
+    let (_, lease) = pinned(&mirror, &files).await;
+    lease.release(true);
+    drop(lease);
+    mirror.sweep(true).await.unwrap();
+    let other = [file_ref(&files[0].path, &[9; 5_000])];
+    let (_, _lease) = pinned(&mirror, &other).await;
     std::fs::remove_dir_all(directory).unwrap();
 }
 
