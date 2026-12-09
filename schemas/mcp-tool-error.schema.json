@@ -9,6 +9,13 @@
     },
     "retryable": {
       "type": "boolean"
+    },
+    "member": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "With `invalid_argument`, when it can be named: the member of the arguments that failed, as a path in the tool's input schema such as `exclude[0].root_id`. Never a value of the arguments."
     }
   },
   "required": [

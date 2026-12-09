@@ -10,7 +10,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::mcp::{AggregateInput, FetchInput, Filter, QueryMembers, RecallInput, SearchInput};
+use crate::mcp::{
+    AggregateInput, Body, FetchInput, Filter, QueryMembers, RecallInput, Refused, SearchInput,
+    refusal_of_member, refusal_of_part,
+};
 use crate::publication::NamespaceSettings;
 
 /// Decode a JSON object with named fields, including when serde also accepts
@@ -252,4 +255,40 @@ pub struct DeleteNamespaceResponse {
 pub struct ErrorBody {
     /// A code that [`docs/http-api.md`](../docs/http-api.md) lists.
     pub error: String,
+    /// With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
+
+impl Body for QueryRequest {
+    fn refusal_in_parts(object: &Map<String, Value>) -> Option<Refused> {
+        refusal_of_part::<SearchInput>(object)
+            .or_else(|| refusal_of_part::<QueryMembers>(object))
+            .or_else(|| refusal_of_member::<Option<Consistency>>(object, "consistency"))
+    }
+}
+
+impl Body for FetchRequest {
+    fn refusal_in_parts(object: &Map<String, Value>) -> Option<Refused> {
+        refusal_of_part::<FetchInput>(object)
+            .or_else(|| refusal_of_member::<Option<Consistency>>(object, "consistency"))
+    }
+}
+
+impl Body for AggregateRequest {
+    fn refusal_in_parts(object: &Map<String, Value>) -> Option<Refused> {
+        refusal_of_part::<AggregateInput>(object)
+            .or_else(|| refusal_of_member::<Option<Consistency>>(object, "consistency"))
+    }
+}
+
+impl Body for RecallRequest {
+    fn refusal_in_parts(object: &Map<String, Value>) -> Option<Refused> {
+        refusal_of_part::<RecallInput>(object)
+            .or_else(|| refusal_of_member::<Option<Consistency>>(object, "consistency"))
+    }
+}
+
+impl Body for DeleteNamespaceRequest {}
+
+impl Body for PatchNamespaceRequest {}

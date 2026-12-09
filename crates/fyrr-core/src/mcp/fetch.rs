@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{bounded_text, valid_deadline};
+use super::{Member, Refused, bounded_text, check, check_deadline};
 use crate::limits::mcp::*;
 
 /// `fetch` arguments: exactly one lookup mode: URI, source/root, document list or cursor.
@@ -58,58 +58,98 @@ pub struct FetchWindow {
 }
 
 impl FetchInput {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let pair = self.source_id.is_some() && self.root_id.is_some();
-        let valid = usize::from(self.uri.is_some())
-            + usize::from(pair)
-            + usize::from(self.cursor.is_some())
-            + usize::from(self.documents.is_some())
-            == 1
-            && self.documents.as_ref().is_none_or(|documents| {
-                self.window.is_none()
-                    && (1..=FETCH_MAX_DOCUMENTS as usize).contains(&documents.len())
-                    && documents.iter().all(|d| {
-                        bounded_text(&d.source_id, MAX_ID_BYTES)
-                            && bounded_text(&d.root_id, MAX_ID_BYTES)
-                            && d.window.as_ref().is_none_or(FetchWindow::valid)
-                    })
-                    && documents
-                        .iter()
-                        .map(|d| (&d.source_id, &d.root_id))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len()
-                        == documents.len()
+    pub fn validate(&self) -> Result<(), Refused> {
+        let named = Member::named;
+        check(self.source_id.is_some() == self.root_id.is_some(), || {
+            named(if self.source_id.is_none() {
+                "source_id"
+            } else {
+                "root_id"
             })
-            && self.source_id.is_some() == self.root_id.is_some()
-            && valid_deadline(self.deadline_ms)
-            && self
-                .uri
-                .as_ref()
-                .is_none_or(|v| bounded_text(v.trim(), MAX_URI_BYTES) && v.len() <= MAX_URI_BYTES)
-            && [&self.source_id, &self.root_id]
-                .into_iter()
-                .all(|v| v.as_ref().is_none_or(|s| bounded_text(s, MAX_ID_BYTES)))
-            && self
-                .cursor
-                .as_ref()
-                .is_none_or(|v| bounded_text(v, MAX_CURSOR_BYTES))
-            && self.window.as_ref().is_none_or(|w| pair && w.valid());
-        if valid {
-            Ok(())
-        } else {
-            Err("invalid_argument")
+        })?;
+        let pair = self.source_id.is_some() && self.root_id.is_some();
+        let given: Vec<&'static str> = [
+            ("uri", self.uri.is_some()),
+            ("source_id", pair),
+            ("cursor", self.cursor.is_some()),
+            ("documents", self.documents.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, given)| given.then_some(name))
+        .collect();
+        match given[..] {
+            [] => return Err(Refused::default()),
+            [_] => {}
+            [_, second, ..] => return Err(named(second).into()),
         }
+        if let Some(documents) = &self.documents {
+            check(self.window.is_none(), || named("window"))?;
+            check(
+                (1..=FETCH_MAX_DOCUMENTS as usize).contains(&documents.len()),
+                || named("documents"),
+            )?;
+            let mut seen = std::collections::BTreeSet::new();
+            for (at, document) in documents.iter().enumerate() {
+                let here = || named("documents").at(at);
+                check(bounded_text(&document.source_id, MAX_ID_BYTES), || {
+                    here().then("source_id")
+                })?;
+                check(bounded_text(&document.root_id, MAX_ID_BYTES), || {
+                    here().then("root_id")
+                })?;
+                if let Some(window) = &document.window {
+                    window
+                        .check()
+                        .map_err(|member| member.within(here().then("window")))?;
+                }
+                check(seen.insert((&document.source_id, &document.root_id)), here)?;
+            }
+        }
+        check_deadline(self.deadline_ms)?;
+        if let Some(uri) = &self.uri {
+            check(
+                bounded_text(uri.trim(), MAX_URI_BYTES) && uri.len() <= MAX_URI_BYTES,
+                || named("uri"),
+            )?;
+        }
+        for (name, id) in [("source_id", &self.source_id), ("root_id", &self.root_id)] {
+            check(
+                id.as_ref().is_none_or(|id| bounded_text(id, MAX_ID_BYTES)),
+                || named(name),
+            )?;
+        }
+        check(
+            self.cursor
+                .as_ref()
+                .is_none_or(|cursor| bounded_text(cursor, MAX_CURSOR_BYTES)),
+            || named("cursor"),
+        )?;
+        if let Some(window) = &self.window {
+            check(pair, || named("window"))?;
+            window
+                .check()
+                .map_err(|member| member.within(named("window")))?;
+        }
+        Ok(())
     }
 }
 
 impl FetchWindow {
-    pub(crate) fn valid(&self) -> bool {
-        bounded_text(&self.record_id, MAX_ID_BYTES)
-            && bounded_text(&self.revision, MAX_REVISION_BYTES)
-            && self
-                .context
-                .is_none_or(|c| c <= MAX_WINDOW_CONTEXT_CODEPOINTS)
-            && (self.end.is_some() != self.context.is_some())
-            && self.end.is_none_or(|end| end >= self.start)
+    /// The member of the window that is invalid, if one is.
+    pub(crate) fn check(&self) -> Result<(), Member> {
+        let named = Member::named;
+        let fail = |valid: bool, name: &'static str| if valid { Ok(()) } else { Err(named(name)) };
+        fail(bounded_text(&self.record_id, MAX_ID_BYTES), "record_id")?;
+        fail(bounded_text(&self.revision, MAX_REVISION_BYTES), "revision")?;
+        fail(
+            self.context
+                .is_none_or(|c| c <= MAX_WINDOW_CONTEXT_CODEPOINTS),
+            "context",
+        )?;
+        fail(
+            self.end.is_some() != self.context.is_some(),
+            if self.end.is_some() { "context" } else { "end" },
+        )?;
+        fail(self.end.is_none_or(|end| end >= self.start), "end")
     }
 }

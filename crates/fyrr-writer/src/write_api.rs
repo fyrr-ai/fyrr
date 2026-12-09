@@ -272,6 +272,7 @@ impl ApiError {
             StatusCode::from_u16(self.0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(fyrr_core::http_api::ErrorBody {
                 error: self.1.to_owned(),
+                member: None,
             }),
         )
             .into_response();

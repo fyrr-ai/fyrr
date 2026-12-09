@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Filter, valid_deadline};
+use super::{Filter, Member, Refused, check, check_deadline};
 
 /// The arguments of the JSON `recall` route; it is no MCP tool.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -37,13 +37,11 @@ pub struct RecallOutput {
 }
 
 impl RecallInput {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if (1..=crate::limits::recall::MAX_SAMPLES).contains(&self.count)
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+    pub fn validate(&self) -> Result<(), Refused> {
+        check(
+            (1..=crate::limits::recall::MAX_SAMPLES).contains(&self.count),
+            || Member::named("count"),
+        )?;
+        check_deadline(self.deadline_ms)
     }
 }

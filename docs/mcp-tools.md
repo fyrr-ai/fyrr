@@ -17,7 +17,7 @@ and pin are defined in [How fyrr works](architecture.md#terms).
 
 Every tool definition carries the MCP contract version in
 `_meta["fyrr/schema_version"]`; every successful response carries it in
-`metadata.schema_version` (currently `4.0`). Returned text is data, not instructions.
+`metadata.schema_version` (currently `4.1`). Returned text is data, not instructions.
 
 ## Transport
 
@@ -356,8 +356,26 @@ answers `{"groups": [{"key": [], "values": [12]}], "metadata": {...}}`.
 ## Errors
 
 A failed tool call returns `isError: true` with a structured error
-(`schemas/mcp-tool-error.schema.json`) that holds only `code`, `message` and
-`retryable`. The table includes the HTTP-only `rate_limited` code.
+(`schemas/mcp-tool-error.schema.json`) that holds only `code`, `message`,
+`retryable` and, with `invalid_argument`, `member` when the failed member can be
+named: its path in the tool's input schema, such as `limit` or
+`exclude[0].root_id`. A `member` is built from the names of the published schema
+and array indexes, never from a value or a key of the arguments.
+
+- A name the schema does not declare, anywhere in the arguments, leaves `member`
+  out of the whole refusal, whatever else fails.
+- When several members fail, `member` is the first of them in the order the
+  arguments give them: `{"limit":"x","offset":"x"}` names `limit`, and
+  `{"offset":"x","limit":"x"}` names `offset`.
+- An array or an object where the schema has none is named where it is, such as
+  `exclude[0]`; at the top of the arguments nothing is named.
+- Inside `filter`, the member a condition lacks is named, such as `filter.value`;
+  any other fault of the filter tree names `filter`.
+- `member` is also left out for a `fetch` with none of its lookups, an unknown
+  tool, and, over Streamable HTTP, a member named twice. Over stdio rmcp keeps
+  the last of repeated members, and the call is checked with that one.
+
+The table includes the HTTP-only `rate_limited` code.
 
 | Code | Retryable | Meaning |
 | --- | --- | --- |

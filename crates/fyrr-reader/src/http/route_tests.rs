@@ -403,7 +403,7 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             None => "no call",
             Some(Ok(_)) if parts.extensions.get::<StrongRead>().is_some() => STRONG,
             Some(Ok(_)) => OK,
-            Some(Err(code)) => code.as_str(),
+            Some(Err(_)) => InvalidArgument.as_str(),
         };
         writeln!(table, "| {route} | `{body}` | {got} |").unwrap();
         if got != *want {

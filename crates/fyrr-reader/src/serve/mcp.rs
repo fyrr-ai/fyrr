@@ -1,18 +1,21 @@
 use super::*;
 
-pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
+/// The tool error of `code`, and of the member of the arguments that failed
+/// when `invalid_argument` names one.
+pub(super) fn tool_error(code: ReaderError, member: Option<&Member>) -> CallToolResult {
     let code = code.mcp_code();
     CallToolResult::structured_error(json!(ToolError {
         code,
         message: code.meaning().into(),
         retryable: code.retryable(),
+        member: member.map(|member| member.as_str().to_owned()),
     }))
 }
 /// The MCP tool result of an answer of the scheduler.
 pub(super) fn tool_result(answer: Result<Value>) -> CallToolResult {
     match answer {
         Ok(value) => CallToolResult::structured(value),
-        Err(code) => tool_error(code),
+        Err(code) => tool_error(code, None),
     }
 }
 /// A typed answer as JSON.
@@ -42,24 +45,19 @@ pub(crate) enum ToolCall {
 
 impl ToolCall {
     /// The call of the MCP tool `name`, validated.
-    pub(crate) fn parse(name: &str, args: Value) -> Result<Self> {
+    pub(crate) fn parse(name: &str, args: Value) -> Result<Self, Refused> {
+        use fyrr_core::mcp::decode;
         let call = match name {
-            "search" => Self::Search(Box::new(QueryRequest::from(
-                fyrr_core::mcp::decode::<SearchInput>(args).ok_or(InvalidArgument)?,
-            ))),
-            "fetch" => Self::Fetch(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?),
-            "list_filters" => {
-                Self::ListFilters(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?)
-            }
-            "aggregate" => Self::Aggregate(Box::new(
-                fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?,
-            )),
-            _ => return Err(InvalidArgument),
+            "search" => Self::Search(Box::new(QueryRequest::from(decode::<SearchInput>(args)?))),
+            "fetch" => Self::Fetch(decode(args)?),
+            "list_filters" => Self::ListFilters(decode(args)?),
+            "aggregate" => Self::Aggregate(Box::new(decode(args)?)),
+            _ => return Err(Refused::default()),
         };
         call.validated()
     }
     /// The call, when its arguments are valid.
-    pub(crate) fn validated(self) -> Result<Self> {
+    pub(crate) fn validated(self) -> Result<Self, Refused> {
         match &self {
             Self::Search(args) => args.validate(),
             Self::Fetch(args) => args.validate(),
@@ -67,8 +65,7 @@ impl ToolCall {
             Self::Aggregate(args) => args.validate(),
             Self::Recall(args) => args.validate(),
             Self::Report => Ok(()),
-        }
-        .map_err(|_| InvalidArgument)?;
+        }?;
         Ok(self)
     }
     /// The fixed name of the tool or route, for the operator's log.
@@ -411,16 +408,16 @@ impl ServerHandler for McpService {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let subject = from_http::<crate::auth::AuthenticatedSubject>(&context.extensions);
         if self.http && subject.is_none() {
-            return tool_response(tool_error(AuthorizationUnavailable));
+            return tool_response(tool_error(AuthorizationUnavailable, None));
         }
         let arrived = from_http::<Instant>(&context.extensions)
             .or_else(|| context.extensions.get::<Instant>().copied())
             .unwrap_or_else(Instant::now);
         let parsed = context
             .extensions
-            .get::<Result<ToolCall>>()
+            .get::<Result<ToolCall, Refused>>()
             .cloned()
-            .or_else(|| from_http::<Result<ToolCall>>(&context.extensions));
+            .or_else(|| from_http::<Result<ToolCall, Refused>>(&context.extensions));
         let call = match parsed.unwrap_or_else(|| {
             ToolCall::parse(
                 &request.name,
@@ -428,20 +425,22 @@ impl ServerHandler for McpService {
             )
         }) {
             Ok(call) => call,
-            Err(code) => return tool_response(tool_error(code)),
+            Err(refused) => {
+                return tool_response(tool_error(InvalidArgument, refused.member.as_ref()));
+            }
         };
         let permit = if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
             match &slot.permit {
                 Some(p) => p.clone(),
                 None => {
-                    return tool_response(tool_error(Busy));
+                    return tool_response(tool_error(Busy, None));
                 }
             }
         } else {
             match self.slots.clone().try_acquire_owned() {
                 Ok(p) => Arc::new(p),
                 Err(_) => {
-                    return tool_response(tool_error(Busy));
+                    return tool_response(tool_error(Busy, None));
                 }
             }
         };
@@ -468,7 +467,7 @@ impl ServerHandler for McpService {
                     rmcp::ErrorData::internal_error("authorization_unavailable", None)
                 })?;
                 if registry.contains_key(&key) {
-                    return tool_response(tool_error(InvalidArgument));
+                    return tool_response(tool_error(InvalidArgument, None));
                 }
                 registry.insert(key.clone(), context.ct.clone());
                 let registration = CancellationRegistration {

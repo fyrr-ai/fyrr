@@ -647,6 +647,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
+  `recall` body names the member that failed when it can, in a new optional `member`: a
+  path in the published input schema such as `caps[1].max`, never a value of the request.
+  MCP contract and HTTP API document 4.1 (#1085).
+
 - The writer writes a sidecar for each file above 1 MiB that it publishes,
   `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
   so that a later reader can check a single page. It is written in the background

@@ -114,7 +114,8 @@
     "kind": "rust",
     "batch": true,
     "owns": {
-      "full:fyrr-core:test:integration/mcp::": {"tier": "quick", "seconds": 0.005}
+      "full:fyrr-core:test:integration/mcp::": {"tier": "quick", "seconds": 0.005},
+      "full:fyrr-core:test:integration/refused::": {"tier": "quick", "seconds": 0.1}
     }
   },
   "lance-pin": {

@@ -32,7 +32,7 @@ fn tool(name: &str) -> Value {
 
 #[test]
 fn truncation_is_optional_additive_and_has_bounded_numeric_counts() {
-    assert_eq!(MCP_CONTRACT_VERSION.to_string(), "4.0");
+    assert_eq!(MCP_CONTRACT_VERSION.to_string(), "4.1");
     let schema = tool("search")["outputSchema"].clone();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let legacy = common::read_json("fixtures/mcp/examples/search-output.json");
@@ -130,11 +130,11 @@ fn a_repeated_member_is_refused_at_any_depth() {
         ),
     ] {
         assert!(
-            decode_bytes::<QueryRequest>(once.as_bytes()).is_some(),
+            decode_bytes::<QueryRequest>(once.as_bytes()).is_ok(),
             "{once}"
         );
         assert!(
-            decode_bytes::<QueryRequest>(twice.as_bytes()).is_none(),
+            decode_bytes::<QueryRequest>(twice.as_bytes()).is_err(),
             "{twice}"
         );
         assert!(parse_unique(twice.as_bytes()).is_none(), "{twice}");
@@ -146,23 +146,23 @@ fn a_repeated_member_is_refused_at_any_depth() {
             br#"{"documents":[{"source_id":"s","root_id":"r","root_id":"r"}]}"#,
         ),
     ] {
-        assert!(decode_bytes::<FetchRequest>(once).is_some());
-        assert!(decode_bytes::<FetchRequest>(twice).is_none());
+        assert!(decode_bytes::<FetchRequest>(once).is_ok());
+        assert!(decode_bytes::<FetchRequest>(twice).is_err());
     }
-    assert!(decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count"}]}"#).is_some());
+    assert!(decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count"}]}"#).is_ok());
     assert!(
         decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count","op":"count"}]}"#)
-            .is_none()
+            .is_err()
     );
-    assert!(decode_bytes::<RecallRequest>(br#"{"count":1}"#).is_some());
-    assert!(decode_bytes::<RecallRequest>(br#"{"count":1,"count":1}"#).is_none());
-    assert!(decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true}"#).is_some());
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1}"#).is_ok());
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1,"count":1}"#).is_err());
+    assert!(decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true}"#).is_ok());
     assert!(
-        decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true,"read_only":false}"#).is_none()
+        decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true,"read_only":false}"#).is_err()
     );
-    assert!(decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n"}"#).is_some());
+    assert!(decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n"}"#).is_ok());
     assert!(
-        decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n","namespace":"n"}"#).is_none()
+        decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n","namespace":"n"}"#).is_err()
     );
     // Members of two objects are no repeat; a name and its escape are one.
     assert!(parse_unique(br#"{"a":{"b":1},"b":{"a":1}}"#).is_some());
@@ -171,7 +171,7 @@ fn a_repeated_member_is_refused_at_any_depth() {
     // value, whose repeated members it would keep unseen: it is refused.
     let raw = r#"{"$serde_json::private::RawValue":"{\"query\":\"a\",\"query\":\"b\"}"}"#;
     assert!(parse_unique(raw.as_bytes()).is_none());
-    assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_none());
+    assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_err());
 }
 
 /// The walk that builds no tree finds a repeat where the tree does, and
@@ -675,12 +675,13 @@ fn agent_tool_parameter_validation_and_limits() {
 /// `name`: the text is read once, as the reader reads it, and then checked.
 /// A refusal is a code, which holds no value of the input.
 fn answer(name: &str, text: &[u8]) -> Result<(), &'static str> {
-    use fyrr_core::mcp::decode_bytes;
-    fn read<T: DeserializeOwned + schemars::JsonSchema + 'static>(
+    use fyrr_core::mcp::{Body, Refused, decode_bytes};
+    fn read<T: Body>(
         text: &[u8],
-        check: impl Fn(&T) -> Result<(), &'static str>,
+        check: impl Fn(&T) -> Result<(), Refused>,
     ) -> Result<(), &'static str> {
-        check(&decode_bytes::<T>(text).ok_or("invalid_argument")?)
+        let input = decode_bytes::<T>(text).map_err(|_| "invalid_argument")?;
+        check(&input).map_err(|_| "invalid_argument")
     }
     match name {
         "search" => read(text, |input: &SearchInput| {
@@ -968,7 +969,9 @@ fn the_envelope_states_its_string_bounds_in_bytes() {
 }
 
 /// Values that put an array where `schema` says object: in its place, in each
-/// member, and in each element of a list, `depth` levels down.
+/// member, and in each element of a list, `depth` levels down. The array holds
+/// a `null` for each declared member, so serde would read it as the object
+/// where each member is optional.
 fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
     let schema = match schema["$ref"].as_str() {
         Some(path) => root.pointer(&path[1..]).expect("a defined reference"),
@@ -993,7 +996,10 @@ fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
     };
     let mut found = Vec::new();
     if object(schema) || (!branches.is_empty() && branches.iter().all(|b| object(b))) {
-        found.push(json!([]));
+        let width = schema["properties"]
+            .as_object()
+            .map_or(0, |members| members.len());
+        found.push(Value::Array(vec![Value::Null; width]));
     }
     if depth == 0 {
         return found;
@@ -1019,17 +1025,21 @@ fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
 /// That each route calls it is the reader's and the writer's tests' to show.
 #[test]
 fn arguments_refuse_an_array_where_the_schema_says_object() {
-    use fyrr_core::mcp::{AggregateInput, RecallInput, arrays_fit};
-    let fits = |name: &str, value: &Value| match name {
-        "search" => arrays_fit::<SearchInput>(value),
-        "fetch" => arrays_fit::<FetchInput>(value),
-        "list_filters" => arrays_fit::<ListFiltersInput>(value),
-        "aggregate" => arrays_fit::<AggregateInput>(value),
-        "recall" => arrays_fit::<RecallInput>(value),
-        "query" => arrays_fit::<fyrr_core::http_api::QueryRequest>(value),
-        "patch" => arrays_fit::<fyrr_core::http_api::PatchNamespaceRequest>(value),
-        "delete" => arrays_fit::<fyrr_core::http_api::DeleteNamespaceRequest>(value),
-        other => panic!("{other}: no check of its arguments"),
+    use fyrr_core::http_api::{DeleteNamespaceRequest, PatchNamespaceRequest};
+    use fyrr_core::mcp::{AggregateInput, RecallInput, decode};
+    let fits = |name: &str, value: &Value| {
+        let value = value.clone();
+        match name {
+            "search" => decode::<SearchInput>(value).is_ok(),
+            "fetch" => decode::<FetchInput>(value).is_ok(),
+            "list_filters" => decode::<ListFiltersInput>(value).is_ok(),
+            "aggregate" => decode::<AggregateInput>(value).is_ok(),
+            "recall" => decode::<RecallInput>(value).is_ok(),
+            "query" => decode::<QueryRequest>(value).is_ok(),
+            "patch" => decode::<PatchNamespaceRequest>(value).is_ok(),
+            "delete" => decode::<DeleteNamespaceRequest>(value).is_ok(),
+            other => panic!("{other}: no check of its arguments"),
+        }
     };
     let openapi = common::read_json("schemas/openapi.json");
     let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]

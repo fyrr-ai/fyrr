@@ -789,7 +789,18 @@ other errors are those of [`query`](#errors).
 ## Errors
 
 The ten tool error codes of [MCP tools](mcp-tools.md#errors) map to these
-statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` and nothing else.
+statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` and nothing else,
+except that a `400 invalid_argument` to a JSON body of `query`, `fetch`, `aggregate` or
+`recall` carries `member` when the failed member can be named, as the
+[MCP tool error](mcp-tools.md#errors) does: its path in the route's request schema, such as
+`{"error":"invalid_argument","member":"caps[1].max"}`. It is never a value of the body.
+When several members fail, the first of them in the body is named:
+`{"limit":"x","offset":"x"}` names `limit`, and `{"offset":"x","limit":"x"}` names `offset`.
+When a `boosts` term does not decode, only the term, such as `boosts[0]`, its unknown
+`function`, as `boosts[0].function`, or a member its `function` lacks, such as
+`boosts[0].origin`, is named. A term that decodes but holds a value
+out of range names that member, such as `boosts[0].weight` or `boosts[0].midpoint`, and a
+wrong number of terms names `boosts`. A body that is not JSON names nothing.
 
 | Code | Status | When |
 | --- | --- | --- |

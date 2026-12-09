@@ -520,23 +520,43 @@ async fn identity_write_api_aggregates_the_documents_a_caller_reads_on_storage()
         assert_eq!(response.status(), status, "{body}");
     }
 
-    // Arguments the schema does not take.
-    for body in [
-        json!({"aggregations": []}),
-        json!({"aggregations": vec![count.clone(); 17]}),
-        json!({"aggregations": [{"op": "sum"}]}),
-        json!({"aggregations": [op("sum", "tag")]}),
-        json!({"aggregations": [op("avg", "seen")]}),
-        json!({"aggregations": [op("max", "nope")]}),
-        json!({"aggregations": [count], "group_by": []}),
-        json!({"aggregations": [count], "group_by": ["attributes"]}),
-        json!({"aggregations": [count], "group_by": ["nope"]}),
-        json!({"aggregations": [count], "group_by": ["tag", "stock", "price", "seen", "root_id"]}),
-        json!({"aggregations": [count], "unknown": true}),
+    // Arguments the schema does not take. A refusal of the arguments names
+    // the member that failed; one of the namespace's attributes names none.
+    let refused = |member: Option<&str>| match member {
+        Some(member) => json!({"error": "invalid_argument", "member": member}),
+        None => json!({"error": "invalid_argument"}),
+    };
+    for (body, member) in [
+        (json!({"aggregations": []}), Some("aggregations")),
+        (
+            json!({"aggregations": vec![count.clone(); 17]}),
+            Some("aggregations"),
+        ),
+        (
+            json!({"aggregations": [{"op": "sum"}]}),
+            Some("aggregations[0].field"),
+        ),
+        (json!({"aggregations": [op("sum", "tag")]}), None),
+        (json!({"aggregations": [op("avg", "seen")]}), None),
+        (json!({"aggregations": [op("max", "nope")]}), None),
+        (
+            json!({"aggregations": [count], "group_by": []}),
+            Some("group_by"),
+        ),
+        (
+            json!({"aggregations": [count], "group_by": ["attributes"]}),
+            None,
+        ),
+        (json!({"aggregations": [count], "group_by": ["nope"]}), None),
+        (
+            json!({"aggregations": [count], "group_by": ["tag", "stock", "price", "seen", "root_id"]}),
+            Some("group_by"),
+        ),
+        (json!({"aggregations": [count], "unknown": true}), None),
     ] {
         assert_eq!(
             ask(&reader, body.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, refused(member)),
             "{body}"
         );
     }
@@ -662,19 +682,22 @@ async fn identity_write_api_reports_recall_to_an_admin_key_on_storage() {
     );
 
     // Arguments the schema does not take.
-    for body in [
-        json!({}),
-        json!({"count": 0}),
-        json!({"count": 101}),
-        json!({"count": 1, "deadline_ms": 0}),
-        json!({"count": 1, "unknown": true}),
-        json!({"count": 1, "filter": {"field": "nope", "op": "eq", "value": 1}}),
+    for (body, member) in [
+        (json!({}), Some("count")),
+        (json!({"count": 0}), Some("count")),
+        (json!({"count": 101}), Some("count")),
+        (json!({"count": 1, "deadline_ms": 0}), Some("deadline_ms")),
+        (json!({"count": 1, "unknown": true}), None),
+        (
+            json!({"count": 1, "filter": {"field": "nope", "op": "eq", "value": 1}}),
+            None,
+        ),
     ] {
-        assert_eq!(
-            ask(RECALL_KEY, body.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
-            "{body}"
-        );
+        let answer = match member {
+            Some(member) => json!({"error": "invalid_argument", "member": member}),
+            None => json!({"error": "invalid_argument"}),
+        };
+        assert_eq!(ask(RECALL_KEY, body.clone()).await, (400, answer), "{body}");
     }
     // A member named twice, at any depth, is refused; each once is served
     // (#1082).
@@ -1387,19 +1410,22 @@ async fn identity_write_api_returns_the_attributes_vectors_and_scores_a_query_as
 
     // An included name the namespace does not declare is invalid; so is a
     // malformed `fields`, and the fetch route has no such member.
-    for fields in [
-        json!({"include": ["nope"]}),
-        json!({"include": []}),
-        json!({"include": ["price"], "exclude": []}),
-        json!({"scores": "yes"}),
-        json!({"other": true}),
-        json!("all"),
+    for (fields, member) in [
+        (json!({"include": ["nope"]}), None),
+        (json!({"include": []}), Some("fields.include")),
+        (
+            json!({"include": ["price"], "exclude": []}),
+            Some("fields.exclude"),
+        ),
+        (json!({"scores": "yes"}), Some("fields.scores")),
+        (json!({"other": true}), None),
+        (json!("all"), Some("fields")),
     ] {
-        assert_eq!(
-            ask(search(fields.clone())).await,
-            (400, json!({"error": "invalid_argument"})),
-            "{fields}"
-        );
+        let answer = match member {
+            Some(member) => json!({"error": "invalid_argument", "member": member}),
+            None => json!({"error": "invalid_argument"}),
+        };
+        assert_eq!(ask(search(fields.clone())).await, (400, answer), "{fields}");
     }
     // Also when no row matches, so nothing is hydrated.
     let mut nothing = search(json!({"include": ["nope"]}));

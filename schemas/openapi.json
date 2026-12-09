@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fyrr HTTP API",
-    "version": "4.0",
+    "version": "4.1",
     "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
   },
   "tags": [
@@ -3423,6 +3423,13 @@
           "error": {
             "type": "string",
             "description": "A code that [`docs/http-api.md`](../docs/http-api.md) lists."
+          },
+          "member": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body."
           }
         },
         "required": [

@@ -198,7 +198,7 @@ async fn delete_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = fyrr_core::mcp::decode_bytes::<fyrr_core::http_api::DeleteNamespaceRequest>(&bytes)
-        .ok_or(ApiError::BODY_INVALID)?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
         return Err(ApiError::NOT_FOUND);
     }
@@ -227,7 +227,7 @@ async fn patch_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = fyrr_core::mcp::decode_bytes::<fyrr_core::http_api::PatchNamespaceRequest>(&bytes)
-        .ok_or(ApiError::BODY_INVALID)?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
         return Err(ApiError::NOT_FOUND);
     }

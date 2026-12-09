@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Filter, ResponseMetadata, bounded_text, valid_deadline};
+use super::{Filter, Member, Refused, ResponseMetadata, bounded_text, check, check_deadline};
 use crate::limits::mcp::*;
 
 /// `aggregate` arguments, of the MCP tool and the JSON route alike.
@@ -59,29 +59,28 @@ pub struct AggregateGroup {
 }
 
 impl AggregateInput {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let group_by = self.group_by.as_deref().unwrap_or_default();
-        if (1..=MAX_AGGREGATIONS).contains(&self.aggregations.len())
-            && group_by.len() <= MAX_GROUP_BY_FIELDS
-            && self
-                .group_by
-                .as_ref()
-                .is_none_or(|fields| !fields.is_empty())
-            && group_by
-                .iter()
-                .all(|field| bounded_text(field, MAX_NAME_BYTES))
-            && self.aggregations.iter().all(|aggregation| {
-                aggregation
-                    .field
-                    .as_ref()
-                    .is_some_and(|field| bounded_text(field, MAX_NAME_BYTES))
-                    || (aggregation.field.is_none() && aggregation.op == AggregateOp::Count)
-            })
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
+    pub fn validate(&self) -> Result<(), Refused> {
+        check(
+            (1..=MAX_AGGREGATIONS).contains(&self.aggregations.len()),
+            || Member::named("aggregations"),
+        )?;
+        if let Some(group_by) = &self.group_by {
+            check((1..=MAX_GROUP_BY_FIELDS).contains(&group_by.len()), || {
+                Member::named("group_by")
+            })?;
+            for (at, field) in group_by.iter().enumerate() {
+                check(bounded_text(field, MAX_NAME_BYTES), || {
+                    Member::named("group_by").at(at)
+                })?;
+            }
         }
+        for (at, aggregation) in self.aggregations.iter().enumerate() {
+            let valid = match &aggregation.field {
+                Some(field) => bounded_text(field, MAX_NAME_BYTES),
+                None => aggregation.op == AggregateOp::Count,
+            };
+            check(valid, || Member::named("aggregations").at(at).then("field"))?;
+        }
+        check_deadline(self.deadline_ms)
     }
 }

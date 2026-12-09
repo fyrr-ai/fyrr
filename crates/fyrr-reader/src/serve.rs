@@ -5,7 +5,8 @@ use crate::telemetry::{emit, micros};
 use futures::{StreamExt, stream::FuturesUnordered};
 use fyrr_core::http_api::QueryRequest;
 use fyrr_core::mcp::{
-    AggregateInput, FetchInput, ListFiltersInput, RecallInput, SearchInput, ToolError,
+    AggregateInput, FetchInput, ListFiltersInput, Member, RecallInput, Refused, SearchInput,
+    ToolError,
 };
 use lance_io::object_store::WrappingObjectStore;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
