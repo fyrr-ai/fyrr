@@ -10,10 +10,26 @@ use std::time::Duration;
 
 const CHILD: &str = "storage::local::tests::local_store_child_process";
 
+/// The pause, hold or sync record of `point`, under the stage names the
+/// process-kill tests set.
+pub(super) fn point(point: Point<'_>, path: &std::path::Path) {
+    match point {
+        Point::Staged => pause("staged"),
+        Point::Versioned => pause("versioned"),
+        Point::Renaming => pause("locked"),
+        Point::Published => pause("published"),
+        Point::Removed => pause("removed"),
+        Point::Batched => pause("unlinked"),
+        Point::Opened => hold("opened"),
+        Point::Synced(_) => synced(path),
+        _ => {}
+    }
+}
+
 /// Test-only fault point: with `FYRR_TEST_LOCAL_PAUSE_<STAGE>` set, a write
 /// announces the stage by creating the named file and then never returns, so
 /// its process can be killed exactly there.
-pub(super) fn pause(stage: &str) {
+fn pause(stage: &str) {
     let variable = format!("FYRR_TEST_LOCAL_PAUSE_{}", stage.to_uppercase());
     if let Some(marker) = std::env::var_os(variable) {
         std::fs::write(marker, b"").expect("announce the paused stage");
@@ -31,7 +47,7 @@ thread_local! {
 /// The same, of every thread: for a call that syncs on a blocking thread.
 static SYNCED_ANYWHERE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-pub(super) fn synced(path: &std::path::Path) {
+fn synced(path: &std::path::Path) {
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_owned()));
     SYNCED_ANYWHERE.lock().unwrap().push(path.to_owned());
 }
@@ -75,7 +91,7 @@ pub(super) fn directory_hook(directory: &std::path::Path) {
 /// Test-only gate: with `FYRR_TEST_LOCAL_HOLD_<STAGE>` set, a write announces
 /// the stage once by creating the named file and continues when the file
 /// with the added extension `go` appears.
-pub(super) fn hold(stage: &str) {
+fn hold(stage: &str) {
     let variable = format!("FYRR_TEST_LOCAL_HOLD_{}", stage.to_uppercase());
     let Some(marker) = std::env::var_os(variable).map(PathBuf::from) else {
         return;
