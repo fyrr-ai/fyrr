@@ -898,6 +898,8 @@ mod tests {
         throttled: std::sync::atomic::AtomicBool,
         /// Whether the first embedding request has been answered.
         first_answered: std::sync::atomic::AtomicBool,
+        /// The least text number of the first embedding request's batch.
+        first_batch: std::sync::Mutex<Option<usize>>,
         /// Attempts so far of each batch, by its least text number.
         attempts: std::sync::Mutex<BTreeMap<usize, usize>>,
         /// For each batch whose first attempt came after a 429: the other
@@ -914,6 +916,9 @@ mod tests {
         Waiting(usize, u16),
         /// With this status once the first embedding request is answered.
         AfterFirst(u16),
+        /// With this status once the first embedding request's batch is
+        /// asked again.
+        AfterRetry(u16),
     }
 
     /// A provider whose model catalog answers its N-th request with
@@ -971,6 +976,9 @@ mod tests {
                             *attempt += 1;
                             *attempt - 1
                         };
+                        if arrival == 0 {
+                            *seen.first_batch.lock().unwrap() = Some(least);
+                        }
                         if attempt == 0 && seen.throttled.load(Ordering::SeqCst) {
                             seen.after_throttle.lock().unwrap().push(others);
                         }
@@ -993,6 +1001,21 @@ mod tests {
                                     + std::time::Duration::from_secs(10);
                                 while !seen.first_answered.load(Ordering::SeqCst) {
                                     assert!(std::time::Instant::now() < until, "first answered");
+                                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                                }
+                                status
+                            }
+                            Answer::AfterRetry(status) => {
+                                let until = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(10);
+                                let retried = || {
+                                    let first = *seen.first_batch.lock().unwrap();
+                                    first.is_some_and(|first| {
+                                        seen.attempts.lock().unwrap().get(&first) >= Some(&2)
+                                    })
+                                };
+                                while !retried() {
+                                    assert!(std::time::Instant::now() < until, "first retried");
                                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                                 }
                                 status
@@ -1131,7 +1154,9 @@ mod tests {
     /// When a batch fails, no other goes out and the batches already sent
     /// finish: what they reserved is reported with the failure, and their
     /// vectors, paid for, are cached.
-    #[tokio::test]
+    // On one thread the client takes the refused first answer, which reaches
+    // it before the others are answered, before theirs.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_failed_batch_reports_and_keeps_the_batches_sent_with_it() {
         let scratch = Scratch::new();
         // The first request, whichever batch it is, is refused once the four
@@ -1178,13 +1203,15 @@ mod tests {
     async fn a_throttled_text_sends_its_next_batches_one_at_a_time() {
         let scratch = Scratch::new();
         // The first request, whichever batch it is, is answered 429 once the
-        // four sent at once wait; its batch's retry and all others succeed,
-        // after it.
+        // four sent at once wait; the other three once its batch is asked
+        // again, when the client has taken the 429. Later requests wait 20 ms,
+        // so that a batch sent beside another is seen beside it.
         let (endpoint, seen) = provider(
             |_| 200,
             |arrival, _| match arrival {
                 0 => Answer::Waiting(4, 429),
-                _ => Answer::AfterFirst(200),
+                1..=3 => Answer::AfterRetry(200),
+                _ => Answer::After(std::time::Duration::from_millis(20), 200),
             },
         )
         .await;

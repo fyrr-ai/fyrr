@@ -148,9 +148,10 @@ attempt answered `429` or `5xx`, or failed in transport, the text's next
 batches go out one at a time; after a batch fails none goes out, the
 calls already sent finish and their vectors are cached, and the text fails. A
 provider that is down thus costs a text up to 16 reserved attempts before it
-fails, 4 times what one call at a time would reserve. One provider may thus see 4 embedding calls for each text being embedded at
-once: up to 4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for
-the write API of `writer serve`. The model, dimensions, prefixes,
+fails, 4 times what one call at a time would reserve. Each text being embedded
+at once may send one provider up to 4 embedding calls at a time: up to
+4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for the write API
+of `writer serve`. The model, dimensions, prefixes,
 roles and `send_dimensions` are recorded when the namespace is created and bind
 it for its life: a process whose file differs serves the namespace with its own
 profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades)).
