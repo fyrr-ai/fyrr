@@ -133,6 +133,11 @@ export const navigation = [
         "Query latency, recall and cold-start cost at 3 million rows."
       ],
       [
+        "investigations/contract-load.md",
+        "Contract load investigation",
+        "What loading an identity artifact and parsing a search request cost in fyrr-core."
+      ],
+      [
         "reader-writer.md",
         "Reader and writer",
         "Two crews, two sets of limits."
