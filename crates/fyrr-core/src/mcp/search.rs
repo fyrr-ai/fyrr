@@ -54,7 +54,7 @@ pub struct SearchInput {
     pub limit: Option<u32>,
     /// Documents a listing skips: only without query or queries, and offset plus limit is at most 1000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(max = MAX_LISTING_WINDOW))]
+    #[schemars(range(max = MAX_LISTING_WINDOW - 1))]
     pub offset: Option<u32>,
     /// Text per hit; default excerpt.
     pub output: Option<OutputMode>,

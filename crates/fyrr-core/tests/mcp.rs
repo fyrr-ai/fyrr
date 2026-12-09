@@ -209,7 +209,7 @@ fn schemas_state_the_effective_limits() {
     assert_eq!(properties["query"]["x-maxUtf8Bytes"], json!(4096));
     assert_eq!(properties["limit"]["minimum"], json!(1));
     assert_eq!(properties["limit"]["maximum"], json!(1000));
-    assert_eq!(properties["offset"]["maximum"], json!(1000));
+    assert_eq!(properties["offset"]["maximum"], json!(999));
     assert_eq!(properties["exclude"]["maxItems"], json!(100));
     assert_eq!(properties["deadline_ms"]["maximum"], json!(300_000));
     for filter in ["sources", "source_types", "projects", "authors"] {

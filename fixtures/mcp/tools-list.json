@@ -96,7 +96,7 @@
               "integer",
               "null"
             ],
-            "maximum": 1000,
+            "maximum": 999,
             "minimum": 0
           },
           "output": {

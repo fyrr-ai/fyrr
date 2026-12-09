@@ -587,7 +587,7 @@
             "format": "uint32",
             "minimum": 0,
             "description": "Documents a listing skips: only without query or queries, and offset plus limit is at most 1000.",
-            "maximum": 1000
+            "maximum": 999
           },
           "output": {
             "anyOf": [
