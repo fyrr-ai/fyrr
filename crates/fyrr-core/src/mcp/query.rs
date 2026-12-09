@@ -10,7 +10,7 @@ use crate::units::ConfigDuration;
 
 /// The members of the JSON `query` request that are no `search` tool arguments,
 /// declared once: `QueryRequest` flattens them next to `SearchInput`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct QueryMembers {
     /// What a hit returns besides its document fields.
     pub fields: Option<ReturnFields>,

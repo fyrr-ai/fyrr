@@ -8,7 +8,7 @@ use super::{Filter, ResponseMetadata, bounded_text, valid_deadline};
 use crate::limits::mcp::*;
 
 /// `aggregate` arguments, of the MCP tool and the JSON route alike.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AggregateInput {
     /// The aggregates to compute, in the order of every group's `values`.
@@ -25,7 +25,7 @@ pub struct AggregateInput {
 }
 
 /// One aggregate: `count` takes an optional field, the others need one.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Aggregation {
     pub op: AggregateOp,
@@ -33,7 +33,7 @@ pub struct Aggregation {
     pub field: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AggregateOp {
     Count,
@@ -44,7 +44,7 @@ pub enum AggregateOp {
 }
 
 /// The `aggregate` result: groups in key order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AggregateOutput {
     pub groups: Vec<AggregateGroup>,
     pub metadata: ResponseMetadata,
@@ -52,7 +52,7 @@ pub struct AggregateOutput {
 
 /// One group: its values of the `group_by` fields and its aggregates, both in
 /// request order. A `null` aggregate is one over no value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AggregateGroup {
     pub key: Vec<Value>,
     pub values: Vec<Value>,

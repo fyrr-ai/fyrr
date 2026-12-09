@@ -50,7 +50,7 @@ pub enum Consistency {
 /// `search` tool, `consistency` and ten members that are no tool arguments.
 // The reader searches with it: the `search` tool's arguments are one with no
 // other member. Not a doc comment, which the OpenAPI description would carry.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRequest {
     #[serde(flatten)]
@@ -95,7 +95,7 @@ pub struct AggregateRequest {
 
 /// The body of `POST /v1/namespaces/{namespace}/recall`: the recall arguments
 /// and `consistency`.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallRequest {
     #[serde(flatten)]

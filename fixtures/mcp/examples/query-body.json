@@ -1,0 +1,67 @@
+{
+  "query": "release checklist",
+  "limit": 10,
+  "output": "excerpt",
+  "order": "relevance",
+  "sources": null,
+  "source_types": null,
+  "projects": [
+    "ENG"
+  ],
+  "authors": null,
+  "updated_after": null,
+  "updated_before": null,
+  "attributes": null,
+  "exclude": null,
+  "filter": {
+    "field": "jira.status",
+    "op": "eq",
+    "value": "Done"
+  },
+  "deadline_ms": 5000,
+  "consistency": "strong",
+  "fields": {
+    "include": [
+      "jira.status"
+    ],
+    "exclude": null,
+    "scores": true,
+    "highlights": false
+  },
+  "fusion": null,
+  "rerank": {
+    "enabled": true,
+    "attribute": "jira.summary",
+    "query": null
+  },
+  "sub_queries": null,
+  "query_match": "all",
+  "query_fuzziness": null,
+  "query_attributes": [
+    {
+      "attribute": "searchable_text",
+      "weight": 2.0
+    }
+  ],
+  "contains": [
+    {
+      "attribute": "jira.summary",
+      "all": "release"
+    }
+  ],
+  "boosts": [
+    {
+      "function": "attribute",
+      "attribute": "jira.story_points",
+      "weight": 0.5,
+      "midpoint": 3.0
+    }
+  ],
+  "group_documents": false,
+  "caps": [
+    {
+      "attribute": "author",
+      "max": 2
+    }
+  ]
+}
