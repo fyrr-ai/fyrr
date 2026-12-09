@@ -75,6 +75,15 @@ means a fresh process and an empty reader mirror.
   scripts/bench-scale --reuse DIR --maintain --maintain-step 1h
   scripts/bench-scale --reuse DIR --authorization
 
+`--clients N` sends the warm queries of each lane from N clients at once, each
+query on its own connection, so their latencies include waiting for the
+reader's capacity. `--provider-delay MS` serves the query embeddings from a
+provider in this script that answers after MS ms, with `embedding.reader_live`
+on: the `fts` lane then embeds its text and runs as a hybrid query, the way a
+text query does with a provider.
+
+  scripts/bench-scale --reuse DIR --memory 8589934592 --clients 16 --provider-delay 300
+
 `--keep` leaves the namespace under `--dir` (about 6 GB at 3,000,000 rows) and
 prints its directory on stderr first. Delete it when done. The script writes a
 `.bench-scale` marker into every directory it creates and deletes only inside
@@ -85,7 +94,9 @@ numpy.
 """
 
 import argparse
+import concurrent.futures
 import http.client
+import http.server
 import json
 import os
 import secrets
@@ -96,6 +107,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -361,6 +373,49 @@ def subject_keys():
             yield name, key, "FYRR_BENCH_KEY_" + key.upper().replace("-", "_")
 
 
+class Provider(http.server.ThreadingHTTPServer):
+    """An embedding provider that answers every call after `delay` seconds with
+    a vector seeded by the text."""
+
+    daemon_threads = True
+
+    def __init__(self, delay, dimensions):
+        super().__init__(("127.0.0.1", 0), ProviderHandler)
+        self.delay, self.dimensions = delay, dimensions
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self):
+        return "http://127.0.0.1:%d/v1" % self.server_address[1]
+
+
+class ProviderHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply({"data": [{"id": "caller-supplied"}]})
+
+    def do_POST(self):
+        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(self.server.delay)
+        data = []
+        for n, text in enumerate(call["input"]):
+            seed = int.from_bytes(text.encode()[:8].ljust(8, b"\0"), "little")
+            vector = np.random.default_rng(seed).standard_normal(self.server.dimensions)
+            embedding = [round(float(v), 6) for v in vector]
+            data.append({"index": n, "embedding": embedding})
+        self.reply({"model": call["model"], "data": data})
+
+
 def write_config(
     work,
     writer_address,
@@ -369,6 +424,7 @@ def write_config(
     memory_max_bytes,
     keys,
     step_max_duration,
+    provider,
 ):
     config = work / "fyrr.toml"
     maintenance = (
@@ -384,11 +440,15 @@ def write_config(
         for name, key, env in subject_keys()
         if env in keys["env"]
     )
+    live = ""
+    if provider:
+        live = "reader_live = true\n"
+        live += "spend = { limit_microusd = 1000000000, max_call_microusd = 1 }\n"
     config.write_text(
         '[namespace]\nname = "%s"\n[namespace.attributes]\nparity = "string"\n'
         '[storage]\nuri = "file://%s"\n'
-        '[embedding]\nendpoint = "http://127.0.0.1:9/v1"\nmodel = "caller-supplied"\n'
-        "dimensions = %d\n"
+        '[embedding]\nendpoint = "%s"\nmodel = "caller-supplied"\n'
+        "dimensions = %d\n%s"
         '[identity]\nhashing_key = { env = "FYRR_BENCH_HASHING_KEY" }\n'
         'encryption_key = { env = "FYRR_BENCH_ENCRYPTION_KEY" }\n'
         "[namespace.write_api]\nopen = false\n"
@@ -404,7 +464,9 @@ def write_config(
         % (
             NAMESPACE,
             work / "storage",
+            provider.endpoint if provider else "http://127.0.0.1:9/v1",
             keys["dimensions"],
+            live,
             subjects,
             admin,
             maintenance,
@@ -430,6 +492,9 @@ class Run:
         self.reader_address = free_address()
         self.metrics_address = free_address()
         self.children = []  # every process started and not yet reaped
+        self.provider = None
+        if args.provider_delay is not None:
+            self.provider = Provider(args.provider_delay / 1000, secrets_["dimensions"])
 
     def base(self, memory_max_bytes):
         config = write_config(
@@ -440,6 +505,7 @@ class Run:
             memory_max_bytes,
             self.secrets,
             self.args.maintain_step,
+            self.provider,
         )
         return [self.binary, "--config", str(config)]
 
@@ -774,8 +840,13 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
             for lane in LANES if warmed else ():
                 times, telemetry, failed = [], [], 0
                 before = storage_counters(run.metrics_address)
-                for n in range(1, args.queries + 1):
-                    answer, took, error = search(lane, n)
+                with concurrent.futures.ThreadPoolExecutor(args.clients) as clients:
+                    sent = [
+                        clients.submit(search, lane, n)
+                        for n in range(1, args.queries + 1)
+                    ]
+                for n, done in enumerate(sent, 1):
+                    answer, took, error = done.result()
                     if error:
                         failed += 1
                         errors.append(
@@ -786,11 +857,11 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                     telemetry.append(answer["metadata"]["telemetry"])
                     if lane == "dense":
                         answers[(subject, n)] = ids(answer)
-                # One request runs at a time, so the change of the reader's
-                # counters is these queries' own: a mirror hit is one read
+                # Only this lane's queries run meanwhile, so the change of the
+                # reader's counters is theirs: a mirror hit is one read
                 # (`get_opts`) served from the mirror (#1072).
                 after = storage_counters(run.metrics_address)
-                case = {"lane": lane, "errors": failed}
+                case = {"lane": lane, "clients": args.clients, "errors": failed}
                 case["storage_requests_and_bytes"] = {
                     k: after[k] - before[k] for k in after
                 }
@@ -1283,7 +1354,11 @@ def exact_top(stored, unit, every):
 
 
 def table(report):
-    print("\nwarm latency (ms), %d queries each" % report["queries"], file=sys.stderr)
+    print(
+        "\nwarm latency (ms), %d queries each, %d at once, provider delay %s ms"
+        % (report["queries"], report["clients"], report["provider_delay_ms"]),
+        file=sys.stderr,
+    )
     for arm_ in report["arms"]:
         print("memory_max_bytes %d" % arm_["memory_max_bytes"], file=sys.stderr)
         for out in arm_["subjects"]:
@@ -1362,6 +1437,14 @@ def main():
         help="with --reuse: run `writer maintain` again, once, before the queries",
     )
     parser.add_argument("--reuse", help="a kept namespace: skip the load")
+    parser.add_argument(
+        "--clients", type=int, default=1, help="warm queries sent at once"
+    )
+    parser.add_argument(
+        "--provider-delay",
+        type=int,
+        help="serve query embeddings after this many ms, with embedding.reader_live",
+    )
     parser.add_argument(
         "--authorization",
         action="store_true",
@@ -1459,6 +1542,8 @@ def main():
             "rows": args.rows,
             "dimensions": args.dimensions,
             "queries": args.queries,
+            "clients": args.clients,
+            "provider_delay_ms": args.provider_delay,
             "version": version,
             "commit": commit,
             "machine": {
