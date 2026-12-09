@@ -427,6 +427,10 @@ impl Contract for PreparedEnvelope {
     const NAME: &'static str = "prepared-envelope";
     const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("source_id", &self.source_id)?;
@@ -627,6 +631,10 @@ pub struct RejectionMarker {
 impl Contract for RejectionMarker {
     const NAME: &'static str = "envelope-rejection";
     const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         check_id("envelope_id", &self.envelope_id)?;
         check_id("source_id", &self.source_id)?;

@@ -95,6 +95,10 @@ impl JsonSchema for SchemaVersion {
 /// The top-level members of a contract document, each as it is written.
 pub(crate) type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
 
+/// A check on the members of a contract document; the message must not
+/// contain document values.
+pub(crate) type DocumentCheck = fn(&Members<'_>) -> Result<(), String>;
+
 /// A versioned contract document with a top-level `schema_version` field.
 pub trait Contract: Serialize + DeserializeOwned {
     /// Stable contract name, used in errors and golden-fixture paths.
@@ -104,9 +108,12 @@ pub trait Contract: Serialize + DeserializeOwned {
 
     /// Checks on the members of the document before it is read as `Self`: what
     /// the typed form cannot tell, such as a field that is absent and defaulted.
-    fn check_document(_members: &Members<'_>) -> Result<(), String> {
-        Ok(())
-    }
+    /// A contract without them is read in one pass when the document reads as
+    /// `Self`.
+    const CHECK_DOCUMENT: Option<DocumentCheck> = None;
+
+    /// The `schema_version` of the document read.
+    fn schema_version(&self) -> SchemaVersion;
 
     /// Semantic checks beyond the JSON shape. Messages must not contain
     /// document values (identities, tokens, text).
@@ -163,12 +170,27 @@ pub(crate) fn check_compatible(
     }
 }
 
-/// Parses a contract document, refusing an unknown major version before the
-/// body is interpreted (fail closed), then validates it.
+/// Parses a contract document, refusing an unknown major version (fail
+/// closed), then validates it.
 ///
-/// The members are read as written, with no tree of the body: the document is
-/// then read as `T` from its bytes, so a data error has its line and column.
+/// An object that reads as `T` at once, of a contract that does not check its
+/// members, is judged by the version it holds, with nothing more read: one
+/// pass over the bytes after a check that all of them are UTF-8, which the
+/// typed read does not make of a member it skips. Any other document is read
+/// as before, its members first, with no tree of the body, for the version
+/// and [`Contract::CHECK_DOCUMENT`]; then as `T` from its bytes, so a data error has its
+/// line and column. Both ways read every document to the same value or the
+/// same refusal; an array, which `T` would read by position, never takes the
+/// first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
+    if T::CHECK_DOCUMENT.is_none()
+        && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && let Ok(text) = std::str::from_utf8(bytes)
+        && let Ok(document) = serde_json::from_str::<T>(text)
+    {
+        check_compatible(T::NAME, T::VERSION, document.schema_version())?;
+        return validated(document);
+    }
     let members: Members<'_> = match serde_json::from_slice(bytes) {
         Ok(members) => members,
         // JSON of another kind is no object; anything that is no JSON is
@@ -191,11 +213,17 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
             .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
     };
     check_compatible(T::NAME, T::VERSION, version)?;
-    T::check_document(&members).map_err(|message| ContractError::Invalid {
-        contract: T::NAME,
-        message,
-    })?;
+    if let Some(check) = T::CHECK_DOCUMENT {
+        check(&members).map_err(|message| ContractError::Invalid {
+            contract: T::NAME,
+            message,
+        })?;
+    }
     let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
+    validated(document)
+}
+
+fn validated<T: Contract>(document: T) -> Result<T, ContractError> {
     document
         .validate()
         .map_err(|message| ContractError::Invalid {
@@ -365,5 +393,266 @@ mod tests {
             .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
             .count();
         assert_eq!(tried.len(), contracts);
+    }
+
+    /// `parse_contract` as it read every document before it had a path of one
+    /// read: the members first, for the version and `CHECK_DOCUMENT`, then the
+    /// typed read. The outcome every document must keep.
+    fn reference_parse<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
+        let members: Members<'_> = match serde_json::from_slice(bytes) {
+            Ok(members) => members,
+            Err(error) if error.classify() == serde_json::error::Category::Data => {
+                return Err(
+                    match serde_json::from_slice::<serde::de::IgnoredAny>(bytes) {
+                        Ok(_) => ContractError::NotAnObject { contract: T::NAME },
+                        Err(error) => malformed::<T>(&error),
+                    },
+                );
+            }
+            Err(error) => return Err(malformed::<T>(&error)),
+        };
+        let version = match members.get("schema_version") {
+            None => return Err(ContractError::MissingVersion { contract: T::NAME }),
+            Some(raw) => serde_json::from_str::<String>(raw.get())
+                .ok()
+                .and_then(|text| text.parse::<SchemaVersion>().ok())
+                .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
+        };
+        check_compatible(T::NAME, T::VERSION, version)?;
+        if let Some(check) = T::CHECK_DOCUMENT {
+            check(&members).map_err(|message| ContractError::Invalid {
+                contract: T::NAME,
+                message,
+            })?;
+        }
+        let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
+        document
+            .validate()
+            .map_err(|message| ContractError::Invalid {
+                contract: T::NAME,
+                message,
+            })?;
+        Ok(document)
+    }
+
+    /// Variants of every golden document of `T`, each read by `parse_contract`
+    /// with the outcome and the error of `reference_parse`; the named ones
+    /// with a refusal of their own also with that refusal. Returns the
+    /// documents tried.
+    fn same_outcome<T: Contract>(rng: &mut crate::testgen::Rng) -> usize {
+        use serde_json::{Value, json};
+        let outcome = |bytes: &[u8]| parse_contract::<T>(bytes).map(|read| write_contract(&read));
+        let before = |bytes: &[u8]| reference_parse::<T>(bytes).map(|read| write_contract(&read));
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let directory = root.join("../../fixtures/contracts").join(T::NAME);
+        let newer = format!("{}.0", T::VERSION.major + 1);
+        let unsupported = ContractError::UnsupportedMajor {
+            contract: T::NAME,
+            found: newer.parse().unwrap_or_else(|_| unreachable!()),
+            supported: T::VERSION.major,
+        };
+        let mut tried = 0;
+        for entry in std::fs::read_dir(&directory).unwrap_or_else(|e| panic!("{directory:?}: {e}"))
+        {
+            let path = entry.unwrap_or_else(|e| panic!("{e}")).path();
+            let golden: Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{e}")))
+                    .unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let with = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+                let mut document = golden.clone();
+                change(document.as_object_mut().unwrap_or_else(|| unreachable!()));
+                serde_json::to_vec(&document).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let valid = serde_json::to_vec(&golden).unwrap_or_else(|e| panic!("{e}"));
+            let other = golden
+                .as_object()
+                .and_then(|members| members.keys().find(|key| *key != "schema_version"))
+                .cloned()
+                .unwrap_or_else(|| unreachable!("a document has members"));
+            let positional = Value::Array(
+                golden
+                    .as_object()
+                    .unwrap_or_else(|| unreachable!())
+                    .values()
+                    .cloned()
+                    .collect(),
+            );
+            let duplicated = {
+                let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                format!("{{\"schema_version\":\"{newer}\",{}", &text[1..]).into_bytes()
+            };
+            let named = [
+                ("valid", valid.clone(), Some(Ok(()))),
+                (
+                    "missing version",
+                    with(&|m| drop(m.remove("schema_version"))),
+                    Some(Err(ContractError::MissingVersion { contract: T::NAME })),
+                ),
+                (
+                    "malformed version",
+                    with(&|m| drop(m.insert("schema_version".into(), json!("3")))),
+                    Some(Err(ContractError::MalformedVersion { contract: T::NAME })),
+                ),
+                (
+                    "a number for the version",
+                    with(&|m| drop(m.insert("schema_version".into(), json!(3.0)))),
+                    Some(Err(ContractError::MalformedVersion { contract: T::NAME })),
+                ),
+                (
+                    "unsupported major that reads as the type",
+                    with(&|m| drop(m.insert("schema_version".into(), json!(newer)))),
+                    Some(Err(unsupported.clone())),
+                ),
+                (
+                    "unsupported major of another shape",
+                    serde_json::to_vec(&json!({"schema_version": newer, "other": [1]}))
+                        .unwrap_or_else(|e| panic!("{e}")),
+                    Some(Err(unsupported.clone())),
+                ),
+                ("malformed body", valid[..valid.len() - 1].to_vec(), None),
+                (
+                    "a member of the wrong type",
+                    with(&|m| drop(m.insert(other.clone(), json!({"wrong": true})))),
+                    None,
+                ),
+                (
+                    "the members in an array",
+                    serde_json::to_vec(&positional).unwrap_or_else(|e| panic!("{e}")),
+                    Some(Err(ContractError::NotAnObject { contract: T::NAME })),
+                ),
+                ("the version twice", duplicated, None),
+            ];
+            for (case, bytes, expected) in named {
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                if let Some(expected) = expected {
+                    assert_eq!(read.map(drop), expected, "{path:?}: {case}");
+                }
+                tried += 1;
+            }
+            if T::CHECK_DOCUMENT.is_some() {
+                // A member the typed read would default, which the check
+                // refuses.
+                let bytes = with(&|m| {
+                    if let Some(settings) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                        settings.remove("retrieval");
+                    }
+                });
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: no settings.retrieval");
+                assert_eq!(
+                    read.map(drop),
+                    Err(ContractError::Invalid {
+                        contract: T::NAME,
+                        message: "settings.retrieval is missing".into(),
+                    }),
+                    "{path:?}: no settings.retrieval"
+                );
+                tried += 1;
+            }
+            // A byte that is no UTF-8 where it is skipped, where it is read and
+            // in a name: each document is refused, as it was.
+            let marker = "utf8-marker";
+            let poisoned = |bytes: Vec<u8>| {
+                let at = bytes
+                    .windows(marker.len())
+                    .position(|window| window == marker.as_bytes())
+                    .unwrap_or_else(|| unreachable!("the marker is written"));
+                [&bytes[..at], &b"a\xffb"[..], &bytes[at + marker.len()..]].concat()
+            };
+            let known = golden
+                .as_object()
+                .and_then(|members| {
+                    members
+                        .iter()
+                        .find(|(key, value)| *key != "schema_version" && value.is_string())
+                })
+                .map_or("schema_version".to_owned(), |(key, _)| key.clone());
+            let invalid = [
+                (
+                    "a byte that is no UTF-8 in an unknown member's value",
+                    poisoned(with(&|m| drop(m.insert("unknown".into(), json!(marker))))),
+                ),
+                (
+                    "a byte that is no UTF-8 in a known string",
+                    poisoned(with(&|m| drop(m.insert(known.clone(), json!(marker))))),
+                ),
+                (
+                    "a byte that is no UTF-8 in a name",
+                    poisoned(with(&|m| drop(m.insert(marker.into(), json!(1))))),
+                ),
+            ];
+            for (case, bytes) in invalid {
+                let read = outcome(&bytes);
+                assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                assert!(read.is_err(), "{path:?}: {case}");
+                tried += 1;
+            }
+            let unknown = with(&|m| drop(m.insert("unknown".into(), json!("ünknown text"))));
+            for case in 0..200 {
+                let mut bytes = if rng.chance(0.5) {
+                    valid.clone()
+                } else {
+                    unknown.clone()
+                };
+                for _ in 0..rng.between(1, 3) {
+                    let at = rng.index(bytes.len());
+                    match rng.below(5) {
+                        0 => drop(bytes.remove(at)),
+                        1 => bytes[at] = rng.next_u64().to_le_bytes()[0],
+                        2 => bytes.insert(at, *rng.pick(b"\"{}[],:0e-.\\ \x00\xff")),
+                        3 => bytes[at] = 0x80 | rng.next_u64().to_le_bytes()[0],
+                        _ => bytes.truncate(at),
+                    }
+                    if bytes.is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    outcome(&bytes),
+                    before(&bytes),
+                    "{path:?} mutation {case}: {}",
+                    String::from_utf8_lossy(&bytes)
+                );
+                tried += 1;
+            }
+        }
+        tried
+    }
+
+    /// Every contract reads every document as it did when the members were
+    /// always read first: the same document, or the same refusal.
+    #[test]
+    fn every_contract_reads_each_document_as_with_the_members_read_first() {
+        let mut rng = crate::testgen::Rng::new(1083);
+        let tried = [
+            same_outcome::<crate::connector::ConnectorBatch>(&mut rng),
+            same_outcome::<crate::connector::CursorState>(&mut rng),
+            same_outcome::<crate::envelope::PreparedEnvelope>(&mut rng),
+            same_outcome::<crate::envelope::RejectionMarker>(&mut rng),
+            same_outcome::<crate::publication::ContentManifest>(&mut rng),
+            same_outcome::<crate::publication::ServingHead>(&mut rng),
+            same_outcome::<crate::publication::PolicyArtifact>(&mut rng),
+            same_outcome::<crate::publication::HistoryCut>(&mut rng),
+            same_outcome::<crate::identity::IdentityArtifact>(&mut rng),
+            same_outcome::<crate::identity::IndexedIdentity>(&mut rng),
+            same_outcome::<crate::identity::ApiKeysArtifact>(&mut rng),
+            same_outcome::<crate::directory::DirectorySnapshot>(&mut rng),
+            same_outcome::<crate::secret::EncryptedSecret>(&mut rng),
+            same_outcome::<crate::provider::ProviderInfo>(&mut rng),
+        ];
+        assert!(tried.iter().all(|tried| *tried > 0));
+        // Every contract with golden documents, and `IndexedIdentity`, which
+        // reads those of `IdentityArtifact`.
+        let root = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
+        );
+        let contracts = std::fs::read_dir(root.join("../../fixtures/contracts"))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
+            .count();
+        assert_eq!(tried.len(), contracts + 1);
     }
 }

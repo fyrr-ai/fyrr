@@ -368,6 +368,10 @@ impl Contract for ConnectorBatch {
     const NAME: &'static str = "connector-batch";
     const VERSION: SchemaVersion = CONNECTOR_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("source_id", &self.source_id)?;
         if let Some(start) = &self.cursor.start {
@@ -532,6 +536,10 @@ impl DocumentMetadata {
 impl Contract for CursorState {
     const NAME: &'static str = "connector-cursor";
     const VERSION: SchemaVersion = CURSOR_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
 
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;

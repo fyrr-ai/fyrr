@@ -45,3 +45,7 @@ path = "tests/integration.rs"
 [[bench]]
 name = "manifest_settings"
 harness = false
+
+[[bench]]
+name = "contract_load"
+harness = false

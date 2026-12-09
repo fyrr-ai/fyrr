@@ -30,6 +30,10 @@ impl std::fmt::Debug for EncryptedSecret {
 impl Contract for EncryptedSecret {
     const NAME: &'static str = "encrypted-secret";
     const VERSION: SchemaVersion = SECRET_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         if self.algorithm != "aes-256-gcm"
             || !lowercase_hex(&self.key_id, 64)

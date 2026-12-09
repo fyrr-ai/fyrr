@@ -99,6 +99,10 @@ impl Contract for ProviderInfo {
     const NAME: &'static str = "connector-provider";
     const VERSION: SchemaVersion = PROVIDER_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     /// Messages name fields, never values.
     fn validate(&self) -> Result<(), String> {
         if !crate::config::PROVIDER.is_match(&self.name) {
