@@ -892,8 +892,12 @@ mod tests {
         /// Embedding requests waiting at once now, and at most.
         waiting: AtomicUsize,
         most: AtomicUsize,
+        /// Catalog requests so far.
+        catalogs: AtomicUsize,
         /// Whether the provider has answered an embedding request with 429.
         throttled: std::sync::atomic::AtomicBool,
+        /// Whether the first embedding request has been answered.
+        first_answered: std::sync::atomic::AtomicBool,
         /// Attempts so far of each batch, by its least text number.
         attempts: std::sync::Mutex<BTreeMap<usize, usize>>,
         /// For each batch whose first attempt came after a 429: the other
@@ -908,14 +912,16 @@ mod tests {
         After(std::time::Duration, u16),
         /// With this status once this many requests wait, itself included.
         Waiting(usize, u16),
+        /// With this status once the first embedding request is answered.
+        AfterFirst(u16),
     }
 
-    /// A provider whose model catalog answers `catalog`, and which answers its
-    /// N-th embedding request, the attempt A of its batch, as `plan(N, A)`
-    /// says, with the number at the end of each text as its vector's values
-    /// when that status is 200.
+    /// A provider whose model catalog answers its N-th request with
+    /// `catalog(N)`, and which answers its N-th embedding request, the attempt
+    /// A of its batch, as `plan(N, A)` says, with the number at the end of
+    /// each text as its vector's values when that status is 200.
     async fn provider(
-        catalog: u16,
+        catalog: impl Fn(usize) -> u16 + Clone + Send + Sync + 'static,
         plan: impl Fn(usize, usize) -> Answer + Clone + Send + Sync + 'static,
     ) -> (String, Arc<Seen>) {
         use axum::response::IntoResponse;
@@ -928,6 +934,7 @@ mod tests {
                 "/embeddings/models",
                 get(move || {
                     listed.requests.fetch_add(1, Ordering::SeqCst);
+                    let catalog = catalog(listed.catalogs.fetch_add(1, Ordering::SeqCst));
                     async move {
                         if catalog != 200 {
                             return axum::http::StatusCode::from_u16(catalog)
@@ -981,7 +988,19 @@ mod tests {
                                 }
                                 status
                             }
+                            Answer::AfterFirst(status) => {
+                                let until = std::time::Instant::now()
+                                    + std::time::Duration::from_secs(10);
+                                while !seen.first_answered.load(Ordering::SeqCst) {
+                                    assert!(std::time::Instant::now() < until, "first answered");
+                                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                                }
+                                status
+                            }
                         };
+                        if arrival == 0 {
+                            seen.first_answered.store(true, Ordering::SeqCst);
+                        }
                         if status == 429 {
                             seen.throttled.store(true, Ordering::SeqCst);
                         }
@@ -1033,9 +1052,10 @@ mod tests {
     #[tokio::test]
     async fn text_batches_are_embedded_four_at_a_time() {
         let scratch = Scratch::new();
-        let (endpoint, seen) = provider(200, |_, _| {
-            Answer::After(std::time::Duration::from_millis(50), 200)
-        })
+        let (endpoint, seen) = provider(
+            |_| 200,
+            |_, _| Answer::After(std::time::Duration::from_millis(50), 200),
+        )
         .await;
         let mut embedding = embedding_against(&scratch, &endpoint).await;
         let texts = chunks(0..1280);
@@ -1061,9 +1081,10 @@ mod tests {
     #[tokio::test]
     async fn a_failed_model_check_is_made_once_before_the_batches() {
         let scratch = Scratch::new();
-        let (endpoint, seen) = provider(429, |_, _| {
-            Answer::After(std::time::Duration::from_millis(50), 200)
-        })
+        let (endpoint, seen) = provider(
+            |_| 429,
+            |_, _| Answer::After(std::time::Duration::from_millis(50), 200),
+        )
         .await;
         let mut embedding = embedding_against(&scratch, &endpoint).await;
         let texts = chunks(0..128);
@@ -1082,6 +1103,31 @@ mod tests {
         );
     }
 
+    /// A model check that the provider asked to make again (429) counts as a
+    /// throttle of the text: its batches then go out one at a time.
+    #[tokio::test]
+    async fn a_throttled_model_check_sends_the_batches_one_at_a_time() {
+        let scratch = Scratch::new();
+        let (endpoint, seen) = provider(
+            |n| if n == 0 { 429 } else { 200 },
+            |_, _| Answer::After(std::time::Duration::from_millis(20), 200),
+        )
+        .await;
+        let mut embedding = embedding_against(&scratch, &endpoint).await;
+        let texts = chunks(0..128);
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let vectors = embedding.embed(&texts).await.unwrap();
+        for (n, vector) in vectors.iter().enumerate() {
+            assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
+        }
+        assert_eq!(
+            seen.catalogs.load(Ordering::SeqCst),
+            2,
+            "the check and its retry"
+        );
+        assert_eq!(seen.most.load(Ordering::SeqCst), 1, "calls at once");
+    }
+
     /// When a batch fails, no other goes out and the batches already sent
     /// finish: what they reserved is reported with the failure, and their
     /// vectors, paid for, are cached.
@@ -1089,11 +1135,14 @@ mod tests {
     async fn a_failed_batch_reports_and_keeps_the_batches_sent_with_it() {
         let scratch = Scratch::new();
         // The first request, whichever batch it is, is refused once the four
-        // sent at once wait.
-        let (endpoint, seen) = provider(200, |arrival, _| match arrival {
-            0 => Answer::Waiting(4, 400),
-            _ => Answer::After(std::time::Duration::from_millis(100), 200),
-        })
+        // sent at once wait; the others are answered after it.
+        let (endpoint, seen) = provider(
+            |_| 200,
+            |arrival, _| match arrival {
+                0 => Answer::Waiting(4, 400),
+                _ => Answer::AfterFirst(200),
+            },
+        )
         .await;
         let mut embedding = embedding_against(&scratch, &endpoint).await;
         let texts = chunks(0..256);
@@ -1129,11 +1178,15 @@ mod tests {
     async fn a_throttled_text_sends_its_next_batches_one_at_a_time() {
         let scratch = Scratch::new();
         // The first request, whichever batch it is, is answered 429 once the
-        // four sent at once wait; its batch's retry and all others succeed.
-        let (endpoint, seen) = provider(200, |arrival, _| match arrival {
-            0 => Answer::Waiting(4, 429),
-            _ => Answer::After(std::time::Duration::from_millis(50), 200),
-        })
+        // four sent at once wait; its batch's retry and all others succeed,
+        // after it.
+        let (endpoint, seen) = provider(
+            |_| 200,
+            |arrival, _| match arrival {
+                0 => Answer::Waiting(4, 429),
+                _ => Answer::AfterFirst(200),
+            },
+        )
         .await;
         let mut embedding = embedding_against(&scratch, &endpoint).await;
         let texts = chunks(0..320);

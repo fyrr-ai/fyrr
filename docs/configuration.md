@@ -146,8 +146,9 @@ text) checks it before the first batch, once: up to 12 more attempts (the
 catalog, `GET models` and a probe embedding, each with its retries). After an
 attempt answered `429` or `5xx`, or failed in transport, the text's next
 batches go out one at a time; after a batch fails none goes out, the
-calls already sent finish and their vectors are cached, and the text fails.
-One provider may thus see 4 embedding calls for each text being embedded at
+calls already sent finish and their vectors are cached, and the text fails. A
+provider that is down thus costs a text up to 16 reserved attempts before it
+fails, 4 times what one call at a time would reserve. One provider may thus see 4 embedding calls for each text being embedded at
 once: up to 4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for
 the write API of `writer serve`. The model, dimensions, prefixes,
 roles and `send_dimensions` are recorded when the namespace is created and bind
