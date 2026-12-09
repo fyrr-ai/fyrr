@@ -309,13 +309,34 @@ pub fn decode_bytes<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
 /// Also `None` for a member named [`RAW_VALUE`], which a `Value` read later
 /// would replace by the JSON of its text, repeated members included.
 pub fn parse_unique(bytes: &[u8]) -> Option<Value> {
+    unique(bytes).ok()
+}
+
+/// Why [`unique`] refuses bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotUnique {
+    /// An object repeats a member or names [`RAW_VALUE`].
+    Repeat,
+    /// The bytes are no JSON that serde_json reads as a value.
+    NotJson,
+}
+
+/// [`parse_unique`], and why it refuses bytes.
+pub fn unique(bytes: &[u8]) -> Result<Value, NotUnique> {
     serde_json::from_slice::<Unique>(bytes)
-        .ok()
         .map(|Unique(value)| value)
+        // Only `Unique` raises a data error: every other error is the JSON's.
+        .map_err(|error| {
+            if error.is_data() {
+                NotUnique::Repeat
+            } else {
+                NotUnique::NotJson
+            }
+        })
 }
 
 /// The member name by which `serde_json::Value` reads a string as JSON text.
-const RAW_VALUE: &str = "$serde_json::private::RawValue";
+pub const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
 /// A JSON value whose objects repeat no member and name no [`RAW_VALUE`].
 struct Unique(Value);

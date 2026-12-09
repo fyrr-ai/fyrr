@@ -464,33 +464,39 @@ type McpCall = (
 );
 /// The MCP message of `bytes`, when it calls a tool the call parsed, and the
 /// bytes to forward to rmcp in place of `bytes`, if any. The body is read
-/// once, into the tree that refuses a repeated member; the arguments of a
-/// call are moved out of it and the message is read from the rest. Only a
-/// body that repeats a member is read again, as rmcp reads it, to be
-/// answered: rmcp keeps the last of repeated members, and a tool call that
-/// repeats one, at any depth, is refused as JSON routes are.
+/// once, into the tree that refuses a repeated or reserved member; the
+/// arguments of a call are moved out of it and the message is read from the
+/// rest. Only a body that tree refuses is read again, to be answered: rmcp
+/// keeps the last of repeated members, and a tool call that repeats one
+/// inside its params, at any depth, is refused as JSON routes are.
 fn mcp_call(bytes: &[u8]) -> McpCall {
+    use fyrr_core::mcp::NotUnique;
     use rmcp::model::{
         CallToolRequest, CallToolRequestParams, ClientJsonRpcMessage, ClientRequest,
     };
-    let Some(mut tree) = full_parse(fyrr_core::mcp::parse_unique(bytes)) else {
-        let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
-        let id = match &message {
-            Some(ClientJsonRpcMessage::Request(rpc)) if rpc.request.method() == "tools/call" => {
-                rpc.id.clone()
+    let mut tree = match full_parse(fyrr_core::mcp::unique(bytes)) {
+        Ok(tree) => tree,
+        Err(fault) => {
+            // A repeat inside the params of a call, whatever rmcp would make
+            // of the params, which may be another method or no message: rmcp
+            // is handed the call without its params, and `call_tool` answers
+            // it with the refusal put next to it.
+            if let (NotUnique::Repeat, Some(id)) = (fault, full_parse(tool_call_id(bytes))) {
+                let call = ClientJsonRpcMessage::request(
+                    ClientRequest::CallToolRequest(CallToolRequest::new(
+                        CallToolRequestParams::new(""),
+                    )),
+                    id,
+                );
+                let forwarded = serde_json::to_vec(&call).ok();
+                return (Some(call), Some(Err(InvalidArgument)), forwarded);
             }
-            _ => return (message, None, None),
-        };
-        // A call whose params name a member twice is no `CallToolRequest` to
-        // rmcp, which would answer it as a request of an unknown method. rmcp
-        // is handed the call without its params instead, and `call_tool`
-        // answers it with the refusal put next to it.
-        let call = ClientJsonRpcMessage::request(
-            ClientRequest::CallToolRequest(CallToolRequest::new(CallToolRequestParams::new(""))),
-            id,
-        );
-        let forwarded = serde_json::to_vec(&call).ok();
-        return (Some(call), Some(Err(InvalidArgument)), forwarded);
+            // A repeat in the message's own members, or no JSON: rmcp answers.
+            let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
+            let call = matches!(&message, Some(ClientJsonRpcMessage::Request(rpc))
+                if matches!(rpc.request, ClientRequest::CallToolRequest(_)));
+            return (message, call.then_some(Err(InvalidArgument)), None);
+        }
     };
     // Arguments that are no object stay, for rmcp to refuse the message.
     let arguments = tree
@@ -509,6 +515,41 @@ fn mcp_call(bytes: &[u8]) -> McpCall {
         _ => None,
     };
     (message, parsed, None)
+}
+/// The id of a `tools/call` request whose JSON-RPC members are each named
+/// once, none of them [`fyrr_core::mcp::RAW_VALUE`]; its params are not read.
+fn tool_call_id(bytes: &[u8]) -> Option<rmcp::model::RequestId> {
+    struct Envelope<'a>(std::collections::BTreeMap<String, &'a serde_json::value::RawValue>);
+    impl<'de> serde::Deserialize<'de> for Envelope<'de> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Envelope<'de>;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a JSON-RPC message")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Envelope<'de>, A::Error> {
+                    let mut members = std::collections::BTreeMap::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == fyrr_core::mcp::RAW_VALUE || members.contains_key(&key) {
+                            return Err(serde::de::Error::custom("repeated member"));
+                        }
+                        members.insert(key, map.next_value()?);
+                    }
+                    Ok(Envelope(members))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+    let Envelope(members) = serde_json::from_slice(bytes).ok()?;
+    let text = |name: &str| serde_json::from_str::<String>(members.get(name)?.get()).ok();
+    (text("jsonrpc")? == "2.0" && text("method")? == "tools/call" && members.contains_key("params"))
+        .then(|| serde_json::from_str(members.get("id")?.get()).ok())
+        .flatten()
 }
 /// The cancellation that `message` is, if it is one.
 fn cancellation_of(
