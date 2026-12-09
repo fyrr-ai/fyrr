@@ -90,11 +90,14 @@ async fn held(root: &FixtureRoot, text: &str) {
 }
 
 /// Every path and method that `schemas/openapi.json` gives the reader or the
-/// writer is served by it, and a `/v1/` path outside the document is not: a
-/// route added to a server and not to the document, or the reverse, fails here
-/// (#1086). A served route answers anything but 404 and 405. The reader is
-/// asked with a key that may read, list and measure recall, the writer with
-/// one that may neither write nor freeze or delete the namespace.
+/// writer is served by it (#1086). A served route answers anything but 404 and
+/// 405. The reader's `/v1/` routes are built from `fyrr_reader::V1_ROUTES`,
+/// which must equal the reader's `/v1/` operations in the document: a reader
+/// route added to one and not the other fails here. The writer parses its
+/// paths in code, so for it only the documented-to-served direction is
+/// checked, and two `/v1/` paths outside the document answer 404 on both. The
+/// reader is asked with a key that may read, list and measure recall, the
+/// writer with one that may neither write nor freeze or delete the namespace.
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
@@ -143,11 +146,15 @@ async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
     )
     .unwrap();
     let mut served = 0;
+    let mut reader_routes = Vec::new();
     for (path, operations) in document["paths"].as_object().unwrap() {
         let concrete = path.replace("{namespace}", "dense-fixture");
         for (method, operation) in operations.as_object().unwrap() {
             for tag in operation["tags"].as_array().unwrap() {
                 let tag = tag.as_str().unwrap();
+                if tag == "reader" && path.starts_with("/v1/") {
+                    reader_routes.push((method.to_uppercase(), path.clone()));
+                }
                 let (key, base) = server(tag, path);
                 let status = ask(key, &base, method, &concrete).await;
                 assert!(
@@ -159,6 +166,13 @@ async fn identity_the_documented_paths_are_the_served_ones_on_storage() {
         }
     }
     assert_eq!(served, 12, "the reader's and the writer's routes");
+    let mut table: Vec<(String, String)> = fyrr_reader::V1_ROUTES
+        .iter()
+        .map(|(method, path)| ((*method).to_owned(), (*path).to_owned()))
+        .collect();
+    table.sort();
+    reader_routes.sort();
+    assert_eq!(table, reader_routes, "the reader's /v1/ routes");
     for (key, base) in [(RECALL_KEY, &reader.base), (READ_KEY, &writer.base)] {
         for (method, path) in [
             ("get", "/v1/unknown"),
