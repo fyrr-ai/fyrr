@@ -134,7 +134,8 @@ embedding. A reader does not: a query sends only its embedding request, and the
 reader refuses a response that names another model, holds another number of
 vectors or of dimensions, or holds a vector that is zero or not finite. A
 provider that embeds with another model of the same dimensions and names no
-model in its response is not caught by the reader.
+model in its response, or names the configured one, is not caught by the
+reader.
 
 The writer declares its spend before every call and reserves
 `max_call_microusd` even for an ambiguous timeout. The model, dimensions, prefixes,

@@ -357,6 +357,17 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
         EmbeddingError::EmbeddingModelMismatch
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), before);
+    // A document embedding checks the model first: the write API verifies
+    // nothing else before its first one.
+    assert_eq!(
+        EmbeddingClient::new(&config, None)
+            .unwrap()
+            .embed(&["document"], Role::Document, &mut stats)
+            .await
+            .unwrap_err(),
+        EmbeddingError::EmbeddingModelMismatch
+    );
+    assert_eq!(server.fake.posts.lock().unwrap().len(), before);
     server.fake.case.store(0, Ordering::Relaxed);
     client
         .embed(&["document"], Role::Document, &mut stats)

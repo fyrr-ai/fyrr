@@ -1,6 +1,6 @@
 # One HTTP reader serves two namespaces of one embedding configuration (#922):
 # they share one HTTP client to the embedding provider, where each namespace
-# built its own. Each still checks the model and caches its queries itself, so
+# built its own. Each caches its queries itself, so
 # every answer, its telemetry, error code and storage request must stay main's,
 # and so must the moment a query whose embedding call is held is answered at its
 # deadline.
