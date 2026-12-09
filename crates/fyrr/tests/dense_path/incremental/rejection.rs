@@ -405,7 +405,11 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
-    for (case, revision) in [("declared-count", "r3"), ("duplicate-records", "r4")] {
+    for (case, revision) in [
+        ("declared-count", "r3"),
+        ("duplicate-records", "r4"),
+        ("another-file", "r5"),
+    ] {
         input(
             &root,
             json!({"epoch":case,"content":[[doc("a",revision,"fixture document 2")]]}),
@@ -420,7 +424,20 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         let EnvelopePayload::Content(payload) = &mut envelope.payload else {
             unreachable!()
         };
-        payload.documents[0].records += 1;
+        if case == "another-file" {
+            // Its bound files intact, and Lance pointed at a copy of the same bytes.
+            let file = &payload.fragments[0].files[0].path;
+            let at =
+                |file: &str| object_store::path::Path::from(format!("{ns}/dataset.lance/{file}"));
+            let bytes = store.get(&at(file)).await.unwrap().bytes().await.unwrap();
+            store
+                .put(&at("data/copy.lance"), bytes.into())
+                .await
+                .unwrap();
+            payload.fragments[0].lance_fragment["files"][0]["path"] = json!("copy.lance");
+        } else {
+            payload.documents[0].records += 1;
+        }
         if case == "duplicate-records" {
             payload.fragments.push(payload.fragments[0].clone());
         }
@@ -446,48 +463,77 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
 
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_delta_genesis_undeclared_row_rejected_on_storage() {
-    let (worker, commit, root) = fixture_host(768, false);
-    initial(&root);
-    worker_sync(&worker, &["incremental", "--kind", "content"]);
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
-    let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|object| object.location);
-    for path in paths {
-        let mut envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &path)
+async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
+    for case in ["undeclared-row", "another-file"] {
+        let (worker, commit, root) = fixture_host(768, false);
+        initial(&root);
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|object| object.location);
+        let mut damaged = Vec::new();
+        for path in paths {
+            let mut envelope: PreparedEnvelope =
+                fyrr_reader::storage::read_contract(store.as_ref(), &path)
+                    .await
+                    .unwrap();
+            if envelope.source_id != "incremental" {
+                continue;
+            }
+            let copy = format!("copy-{}.lance", envelope.sequence);
+            let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+                continue;
+            };
+            assert_eq!(payload.documents.len(), 2);
+            if case == "another-file" {
+                // Its bound files intact, and Lance pointed at a copy of the same bytes.
+                let at = |file: &str| {
+                    object_store::path::Path::from(format!("{ns}/dataset.lance/{file}"))
+                };
+                let file = &payload.fragments[0].files[0].path;
+                let bytes = store.get(&at(file)).await.unwrap().bytes().await.unwrap();
+                store
+                    .put(&at(&format!("data/{copy}")), bytes.into())
+                    .await
+                    .unwrap();
+                payload.fragments[0].lance_fragment["files"][0]["path"] = json!(copy);
+            } else {
+                payload.documents.retain(|d| d.root_id == "a");
+            }
+            store
+                .put(&path, write_contract(&envelope).into())
                 .await
                 .unwrap();
-        if envelope.source_id != "incremental" {
-            continue;
+            damaged.push(envelope.envelope_id);
         }
-        let EnvelopePayload::Content(payload) = &mut envelope.payload else {
-            continue;
-        };
-        assert_eq!(payload.documents.len(), 2);
-        payload.documents.retain(|d| d.root_id == "a");
-        store
-            .put(&path, write_contract(&envelope).into())
+        let result = publish(&commit);
+        let after = fyrr_reader::storage::optional_head(&loaded.config)
             .await
+            .unwrap()
             .unwrap();
+        assert!(!damaged.is_empty());
+        if case == "another-file" {
+            // Refused on its own: the other sources publish, it adds no row.
+            assert!(result["publication_id"].is_string(), "{result}");
+            for id in &damaged {
+                assert_eq!(resolved(&commit, id).await, (false, true), "{id}");
+            }
+            assert_eq!(rows(&commit).await.num_rows(), 0);
+        } else {
+            // A failed bulk rejects every envelope of the first publication.
+            assert!(result["publication_id"].is_null(), "{result}");
+            assert_eq!(head.content, after.content, "no staged row becomes visible");
+            assert!(!after.rejected_envelope_ids.is_empty());
+        }
     }
-    let _ = ns;
-    let result = publish(&commit);
-    assert!(result["publication_id"].is_null());
-    let after = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(head.content, after.content, "no staged row becomes visible");
-    assert!(!after.rejected_envelope_ids.is_empty());
 }
 
 /// An empty read that replaces a rejection keeps the connector cursor.

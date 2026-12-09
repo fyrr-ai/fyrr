@@ -4,10 +4,12 @@ use crate::{Result, WriterError};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{
-    ContentPayload, DocumentIntent, EnvelopePayload, PreparedEnvelope, TABLE_SCHEMA_VERSION,
+    ContentPayload, DocumentIntent, EnvelopePayload, FileRef, PreparedEnvelope,
+    TABLE_SCHEMA_VERSION,
 };
 use fyrr_reader::storage::namespace_store;
 use lance::Dataset;
+use lance::table::format::Fragment;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What it means that the rows of `envelope` cannot be read now. That refuses no write
@@ -20,19 +22,22 @@ fn unread(envelope: &PreparedEnvelope, retry: bool) -> WriterError {
         false => WriterError::ChangedRowsInvalid,
     }
 }
+/// The Lance fragments of `payload`, after checking that its files are those it
+/// bound and that Lance reads only them: no other data file, no base path, no
+/// deletion file and no overlay. The fragments are judged on their parsed
+/// metadata; only the files are read.
 pub(crate) async fn verify_files(
     config: &Config,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
     retry: bool,
-) -> Result<()> {
+) -> Result<Vec<Fragment>> {
     let (store, root) = namespace_store(config)?;
+    let mut fragments = Vec::with_capacity(payload.fragments.len());
     for fragment in &payload.fragments {
-        if fragment
-            .files
-            .iter()
-            .any(|file| !file.path.starts_with("data/") || file.path.contains(".."))
-        {
+        let lance: Fragment = serde_json::from_value(fragment.lance_fragment.clone())
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        if !reads_only(&lance, &fragment.files) {
             return Err(WriterError::ChangedRowsInvalid);
         }
         let paths: Vec<_> = fragment
@@ -51,8 +56,21 @@ pub(crate) async fn verify_files(
         if files != fragment.files || fragment.digest != binding {
             return Err(WriterError::ChangedRowsInvalid);
         }
+        fragments.push(lance);
     }
-    Ok(())
+    Ok(fragments)
+}
+/// Whether Lance reads `fragment` from exactly `files`, in their order: the data
+/// files the worker wrote under `data/`, and nothing else.
+fn reads_only(fragment: &Fragment, files: &[FileRef]) -> bool {
+    fragment.deletion_file.is_none()
+        && fragment.overlays.is_empty()
+        && fragment.files.len() == files.len()
+        && fragment.files.iter().zip(files).all(|(read, bound)| {
+            read.base_id.is_none()
+                && !read.path.contains("..")
+                && bound.path.strip_prefix("data/") == Some(read.path.as_str())
+        })
 }
 /// Whether this build commits `payload`: fragments of its table major and,
 /// once the table exists, a table that holds connector maps in their rows.
@@ -73,15 +91,7 @@ async fn fragment_rows(
     payload: &ContentPayload,
     retry: bool,
 ) -> Result<RecordBatch> {
-    verify_files(config, envelope, payload, retry).await?;
-    let fragments = payload
-        .fragments
-        .iter()
-        .map(|f| {
-            serde_json::from_value(f.lance_fragment.clone())
-                .map_err(|_| WriterError::ChangedRowsInvalid)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let fragments = verify_files(config, envelope, payload, retry).await?;
     if fragments.is_empty() {
         return Ok(RecordBatch::new_empty(crate::prepare::schema(
             config.embedding.dimensions,
@@ -164,4 +174,70 @@ pub(crate) fn valid_vector(batch: &RecordBatch, row: usize, dimensions: u32) -> 
                 && values.iter().any(|v| *v != 0.0)
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance::table::format::{DataFile, DeletionFile, DeletionFileType};
+
+    /// Lance reads a staged fragment from the files its envelope bound, and from
+    /// nothing else.
+    #[test]
+    fn a_fragment_reads_only_the_files_it_bound() {
+        let mut written = Fragment::new(0);
+        for path in ["a.lance", "b.lance"] {
+            (written.files).push(DataFile::new_legacy_from_fields(path, vec![0], None));
+        }
+        let files: Vec<_> = ["data/a.lance", "data/b.lance"]
+            .map(|path| FileRef {
+                path: path.into(),
+                size_bytes: 1,
+                digest: String::new(),
+            })
+            .into();
+        assert!(reads_only(&written, &files));
+        // An overlay as Lance serializes one, with empty coverage.
+        let overlay = serde_json::json!({
+            "data_file": serde_json::to_value(&written).unwrap()["files"][0],
+            "coverage": {"Shared": [58, 48, 0, 0, 0, 0, 0, 0]},
+            "committed_version": 1,
+        });
+        type Change = fn(&mut Fragment, &mut Vec<FileRef>);
+        let cases: [(&str, Change); 8] = [
+            ("another file", |f, _| f.files[1].path = "c.lance".into()),
+            ("a file it did not bind", |_, b| drop(b.pop())),
+            ("a file it bound and does not read", |f, _| {
+                drop(f.files.pop())
+            }),
+            ("another order", |f, _| f.files.reverse()),
+            ("outside data/", |_, b| b[0].path = "a.lance".into()),
+            ("a parent", |f, b| {
+                f.files[0].path = "../a.lance".into();
+                b[0].path = "data/../a.lance".into();
+            }),
+            ("a base path", |f, _| f.files[0].base_id = Some(1)),
+            ("a deletion file", |f, _| {
+                f.deletion_file = Some(DeletionFile {
+                    read_version: 1,
+                    id: 1,
+                    file_type: DeletionFileType::Array,
+                    num_deleted_rows: Some(1),
+                    base_id: None,
+                    path: None,
+                    inline: None,
+                });
+            }),
+        ];
+        for (case, change) in cases {
+            let (mut fragment, mut files) = (written.clone(), files.clone());
+            change(&mut fragment, &mut files);
+            assert!(!reads_only(&fragment, &files), "{case}");
+        }
+        let mut overlaid = serde_json::to_value(&written).unwrap();
+        overlaid["overlays"] = serde_json::json!([overlay]);
+        let overlaid: Fragment = serde_json::from_value(overlaid).unwrap();
+        assert!(!overlaid.overlays.is_empty());
+        assert!(!reads_only(&overlaid, &files), "an overlay");
+    }
 }

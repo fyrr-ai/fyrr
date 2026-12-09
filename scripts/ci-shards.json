@@ -1186,7 +1186,7 @@
       "shard": 4,
       "seconds": 12.6
     },
-    "full:fyrr:test:integration/dense_path::incremental::rejection::incremental_delta_genesis_undeclared_row_rejected_on_storage": {
+    "full:fyrr:test:integration/dense_path::incremental::rejection::incremental_delta_genesis_damaged_envelope_rejected_on_storage": {
       "shard": 2,
       "seconds": 8.0
     },

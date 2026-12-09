@@ -250,7 +250,9 @@ pub struct PreparedFragment {
     pub rows: u64,
     /// Data files, relative to the namespace dataset root.
     pub files: Vec<FileRef>,
-    /// Lance's own fragment description, opaque to fyrr.
+    /// Lance's own fragment description. The committer refuses one that reads
+    /// any file but `files`, in their order, or has a base path, a deletion file
+    /// or an overlay.
     pub lance_fragment: serde_json::Value,
     /// SHA-256 of the files' digests, in order.
     pub digest: String,
