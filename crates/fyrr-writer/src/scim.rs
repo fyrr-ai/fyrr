@@ -526,13 +526,15 @@ const OUTCOME_UNKNOWN: ScimError = ScimError {
 enum Built {
     /// Nothing changes: the answer.
     Unchanged(Value),
-    Changed {
-        snapshot: DirectorySnapshot,
-        prior: crate::directory::Prior,
-        /// The identity of the head it was read from.
-        before: fyrr_core::publication::GenerationPointer,
-        value: Option<Value>,
-    },
+    Changed(Box<Change>),
+}
+/// A change to publish.
+struct Change {
+    snapshot: DirectorySnapshot,
+    prior: crate::directory::Prior,
+    /// The identity of the head it was read from.
+    before: fyrr_core::publication::GenerationPointer,
+    value: Option<Value>,
 }
 pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, Value)> {
     // The answer of a published change: a release of the lease that fails after
@@ -543,14 +545,14 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
         let built = tokio::time::timeout(DEADLINE, build(config, &request, &lease))
             .await
             .unwrap_or_else(|_| Err(ScimError::new(503, "temporarilyUnavailable")))?;
-        let (snapshot, prior, before, value) = match built {
+        let Change {
+            snapshot,
+            prior,
+            before,
+            value,
+        } = match built {
             Built::Unchanged(body) => return Ok((200, body)),
-            Built::Changed {
-                snapshot,
-                prior,
-                before,
-                value,
-            } => (snapshot, prior, before, value),
+            Built::Changed(change) => *change,
         };
         match crate::directory::publish_read(config, &snapshot, &lease, Some(prior), None).await {
             Ok(_) => {}
@@ -659,12 +661,12 @@ async fn build(
         config.identity.max_state_bytes.as_u64(),
     )
     .await?;
-    Ok(Built::Changed {
+    Ok(Built::Changed(Box::new(Change {
         snapshot,
         prior,
         before: head.identity,
         value,
-    })
+    })))
 }
 /// The stored resources of one kind in ID order, as stored: a read formats
 /// with `response` only the ones it returns.
