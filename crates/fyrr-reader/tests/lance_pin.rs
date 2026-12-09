@@ -2814,11 +2814,14 @@ impl lance_index::prefilter::FilterLoader for Admitted {
     }
 }
 
-/// An IVF_RQ index scores the probes of one query on as many CPU tasks as its
-/// `query_parallelism` asks for, and returns the rows and distances it returns
-/// on one task, with and without a row mask (#1055). Lance splits a search only
-/// above a size per task that it reads once per process: a child of this test
-/// lowers it, so that a small index splits.
+/// An IVF_RQ index of 1-bit codes scores the probes of one query on as many CPU
+/// tasks as its `query_parallelism` asks for, and returns the rows and distances
+/// it returns on one task, with and without a row mask (#1055). This holds for
+/// 1 bit only: with more bits Lance prunes a row by a bound against the k-th
+/// distance of each task's own heap, so tasks return other rows, and the reader
+/// scores those on one task. Lance splits a search only above a size per task
+/// that it reads once per process: a child of this test lowers it, so that a
+/// small index splits.
 #[tokio::test]
 async fn an_ivf_rq_search_scored_on_several_tasks_returns_the_rows_of_one_task() {
     use arrow_array::{FixedSizeListArray, types::Float32Type};
