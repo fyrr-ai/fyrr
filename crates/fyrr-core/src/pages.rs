@@ -122,7 +122,7 @@ fn chunk_in(levels: &[u64], chunk_entries: usize, level: usize, index: u64) -> O
 #[derive(Debug, Clone, Copy)]
 pub enum Parent<'a> {
     /// Its entry one level up: the first 16 bytes of its SHA-256.
-    Entry(&'a [u8]),
+    Entry(&'a Entry),
     /// The file's digest, for the top level: its whole SHA-256.
     Root(&'a str),
 }
@@ -135,7 +135,7 @@ pub enum Parent<'a> {
 pub fn authentic(bytes: &[u8], parent: Parent<'_>) -> bool {
     let hash = Sha256::digest(bytes);
     match parent {
-        Parent::Entry(entry) => entry.len() == ENTRY_BYTES && hash[..ENTRY_BYTES] == *entry,
+        Parent::Entry(entry) => hash[..ENTRY_BYTES] == entry[..],
         Parent::Root(digest) => {
             let mut root = [0; 32];
             root_hex(digest).is_some_and(|hex| hex::decode_to_slice(hex, &mut root).is_ok())
