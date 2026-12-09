@@ -837,3 +837,107 @@ fn the_envelope_states_its_string_bounds_in_bytes() {
         );
     }
 }
+
+/// Values that put an array where `schema` says object: in its place, in each
+/// member, and in each element of a list, `depth` levels down.
+fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
+    let schema = match schema["$ref"].as_str() {
+        Some(path) => root.pointer(&path[1..]).expect("a defined reference"),
+        None => schema,
+    };
+    let branches: Vec<&Value> = ["anyOf", "oneOf"]
+        .iter()
+        .filter_map(|key| schema[key].as_array())
+        .flatten()
+        .collect();
+    let types = |schema: &Value| match &schema["type"] {
+        Value::String(name) => vec![name.clone()],
+        Value::Array(names) => names
+            .iter()
+            .map(|n| n.as_str().unwrap().to_owned())
+            .collect(),
+        _ => vec![],
+    };
+    let object = |schema: &Value| {
+        let types = types(schema);
+        types.contains(&"object".to_owned()) && !types.contains(&"array".to_owned())
+    };
+    let mut found = Vec::new();
+    if object(schema) || (!branches.is_empty() && branches.iter().all(|b| object(b))) {
+        found.push(json!([]));
+    }
+    if depth == 0 {
+        return found;
+    }
+    for branch in branches {
+        found.extend(positional(branch, root, depth - 1));
+    }
+    for (name, member) in schema["properties"].as_object().into_iter().flatten() {
+        for value in positional(member, root, depth - 1) {
+            found.push(json!({ name: value }));
+        }
+    }
+    if !schema["items"].is_null() {
+        for value in positional(&schema["items"], root, depth - 1) {
+            found.push(json!([value]));
+        }
+    }
+    found
+}
+
+/// Every tool refuses an array where its schema says object, at the top and in
+/// any member, as the JSON routes do (#1080). A tool without a check of its
+/// arguments fails here.
+#[test]
+fn arguments_refuse_an_array_where_the_schema_says_object() {
+    use fyrr_core::mcp::{AggregateInput, RecallInput, arrays_fit};
+    let fits = |name: &str, value: &Value| match name {
+        "search" => arrays_fit::<SearchInput>(value),
+        "fetch" => arrays_fit::<FetchInput>(value),
+        "list_filters" => arrays_fit::<ListFiltersInput>(value),
+        "aggregate" => arrays_fit::<AggregateInput>(value),
+        "recall" => arrays_fit::<RecallInput>(value),
+        "query" => arrays_fit::<fyrr_core::http_api::QueryRequest>(value),
+        other => panic!("{other}: no check of its arguments"),
+    };
+    let openapi = common::read_json("schemas/openapi.json");
+    let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            let schema = tool["inputSchema"].clone();
+            (
+                tool["name"].as_str().unwrap().to_owned(),
+                schema.clone(),
+                schema,
+            )
+        })
+        .collect();
+    for (name, body) in [("recall", "RecallRequest"), ("query", "QueryRequest")] {
+        let schema = openapi["components"]["schemas"][body].clone();
+        inputs.push((name.to_owned(), schema, openapi.clone()));
+    }
+    for (name, schema, root) in inputs {
+        let found = positional(&schema, &root, 6);
+        assert!(!found.is_empty(), "{name}");
+        for value in found {
+            assert!(!fits(&name, &value), "{name}: {value}");
+        }
+    }
+    // The object form of the same members fits.
+    for (name, value) in [
+        (
+            "search",
+            json!({"attributes": [{"key": "k", "values": ["v"]}]}),
+        ),
+        ("aggregate", json!({"aggregations": [{"op": "count"}]})),
+        (
+            "query",
+            json!({"caps": [{"attribute": "author", "max": 1}],
+                         "filter": {"and": [{"field": "f", "op": "in", "value": [1]}]}}),
+        ),
+    ] {
+        assert!(fits(name, &value), "{name}: {value}");
+    }
+}

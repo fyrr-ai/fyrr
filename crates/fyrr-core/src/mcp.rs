@@ -285,6 +285,71 @@ fn tool_schema<T: JsonSchema>(serialize: bool) -> Value {
     value
 }
 
+/// `arguments` as `T`, `None` when they do not decode or hold an array where
+/// the schema of `T` says object.
+pub fn decode<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
+    arguments: Value,
+) -> Option<T> {
+    arrays_fit::<T>(&arguments).then(|| serde_json::from_value(arguments).ok())?
+}
+
+/// Whether `arguments` hold an array only where the schema of `T` lets one
+/// be. serde reads a JSON array as the positional form of a struct, which no
+/// schema of a request allows; the arguments of every tool and the body of
+/// every JSON route are checked here before they are decoded.
+pub fn arrays_fit<T: JsonSchema + 'static>(arguments: &Value) -> bool {
+    type Schemas = std::collections::HashMap<std::any::TypeId, &'static Value>;
+    static SCHEMAS: std::sync::LazyLock<std::sync::Mutex<Schemas>> =
+        std::sync::LazyLock::new(Default::default);
+    let schema = *(SCHEMAS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner))
+    .entry(std::any::TypeId::of::<T>())
+    .or_insert_with(|| Box::leak(Box::new(tool_schema::<T>(false))));
+    fits(arguments, schema, schema)
+}
+
+/// [`arrays_fit`] of `value` at `schema`, whose `$ref`s point into `root`.
+fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
+    let Some(schema) = schema.as_object() else {
+        return true;
+    };
+    let reference = schema.get("$ref").and_then(Value::as_str);
+    let target = reference.and_then(|path| root.pointer(path.strip_prefix('#')?));
+    let branches = |key: &str| schema.get(key).and_then(Value::as_array);
+    if target.is_some_and(|target| !fits(value, target, root))
+        || branches("allOf").is_some_and(|all| !all.iter().all(|s| fits(value, s, root)))
+        || ["anyOf", "oneOf"]
+            .into_iter()
+            .any(|key| branches(key).is_some_and(|any| !any.iter().any(|s| fits(value, s, root))))
+    {
+        return false;
+    }
+    match value {
+        Value::Array(items) => {
+            let array = match schema.get("type") {
+                Some(Value::String(name)) => name == "array",
+                Some(Value::Array(names)) => names.iter().any(|name| name == "array"),
+                _ => true,
+            };
+            array
+                && items.iter().enumerate().all(|(at, item)| {
+                    let prefix = schema.get("prefixItems").and_then(|items| items.get(at));
+                    prefix
+                        .or(schema.get("items"))
+                        .is_none_or(|s| fits(item, s, root))
+                })
+        }
+        Value::Object(members) => members.iter().all(|(name, member)| {
+            let property = schema.get("properties").and_then(|p| p.get(name));
+            property
+                .or(schema.get("additionalProperties"))
+                .is_none_or(|s| fits(member, s, root))
+        }),
+        _ => true,
+    }
+}
+
 /// A recursive type is both inlined where it is used and kept in `$defs`;
 /// points the inlined copy at the definition instead, to keep `tools/list` small.
 fn reference_definitions(root: &mut Value) {

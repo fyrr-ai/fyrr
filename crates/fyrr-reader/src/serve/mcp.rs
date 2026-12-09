@@ -1,5 +1,4 @@
 use super::*;
-use fyrr_core::http_api::Object;
 
 pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
     let code = code.mcp_code();
@@ -43,17 +42,15 @@ impl ToolCall {
     pub(crate) fn parse(name: &str, args: Value) -> Result<Self> {
         let call = match name {
             "search" => Self::Search(Box::new(
-                serde_json::from_value(args).map_err(|_| InvalidArgument)?,
+                fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?,
             )),
-            "fetch" => Self::Fetch(serde_json::from_value(args).map_err(|_| InvalidArgument)?),
+            "fetch" => Self::Fetch(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?),
             "list_filters" => {
-                Self::ListFilters(serde_json::from_value(args).map_err(|_| InvalidArgument)?)
+                Self::ListFilters(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?)
             }
-            "aggregate" => {
-                let Object(aggregate) =
-                    serde_json::from_value(args).map_err(|_| InvalidArgument)?;
-                Self::Aggregate(Box::new(aggregate))
-            }
+            "aggregate" => Self::Aggregate(Box::new(
+                fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?,
+            )),
             _ => return Err(InvalidArgument),
         };
         match &call {
@@ -68,7 +65,11 @@ impl ToolCall {
     }
     /// The call of the JSON `query` route: the `search` arguments and the
     /// members that are no tool arguments, validated together.
-    pub(crate) fn query(args: Value, members: fyrr_core::mcp::QueryMembers) -> Result<Self> {
+    pub(crate) fn query(args: Value) -> Result<Self> {
+        if !fyrr_core::mcp::arrays_fit::<fyrr_core::http_api::QueryRequest>(&args) {
+            return Err(InvalidArgument);
+        }
+        let (members, args) = fyrr_core::mcp::QueryMembers::split(args).ok_or(InvalidArgument)?;
         let mut search: SearchInput = serde_json::from_value(args).map_err(|_| InvalidArgument)?;
         search.members = members;
         search.validate().map_err(|_| InvalidArgument)?;
@@ -76,7 +77,7 @@ impl ToolCall {
     }
     /// The call of the JSON `recall` route.
     pub(crate) fn recall(args: Value) -> Result<Self> {
-        let args: RecallInput = serde_json::from_value(args).map_err(|_| InvalidArgument)?;
+        let args: RecallInput = fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?;
         args.validate().map_err(|_| InvalidArgument)?;
         Ok(Self::Recall(Box::new(args)))
     }
