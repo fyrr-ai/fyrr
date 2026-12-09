@@ -327,14 +327,16 @@ fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
     {
         return false;
     }
+    // A branch of another type, such as `null` beside an object, admits no
+    // array and no object.
+    let admits = |kind: &str| match schema.get("type") {
+        Some(Value::String(name)) => name == kind,
+        Some(Value::Array(names)) => names.iter().any(|name| name == kind),
+        _ => true,
+    };
     match value {
         Value::Array(items) => {
-            let array = match schema.get("type") {
-                Some(Value::String(name)) => name == "array",
-                Some(Value::Array(names)) => names.iter().any(|name| name == "array"),
-                _ => true,
-            };
-            array
+            admits("array")
                 && items.iter().enumerate().all(|(at, item)| {
                     let prefix = schema.get("prefixItems").and_then(|items| items.get(at));
                     prefix
@@ -342,12 +344,15 @@ fn fits(value: &Value, schema: &Value, root: &Value) -> bool {
                         .is_none_or(|s| fits(item, s, root))
                 })
         }
-        Value::Object(members) => members.iter().all(|(name, member)| {
-            let property = schema.get("properties").and_then(|p| p.get(name));
-            property
-                .or(schema.get("additionalProperties"))
-                .is_none_or(|s| fits(member, s, root))
-        }),
+        Value::Object(members) => {
+            admits("object")
+                && members.iter().all(|(name, member)| {
+                    let property = schema.get("properties").and_then(|p| p.get(name));
+                    property
+                        .or(schema.get("additionalProperties"))
+                        .is_none_or(|s| fits(member, s, root))
+                })
+        }
         _ => true,
     }
 }
