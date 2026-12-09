@@ -578,12 +578,13 @@ fn accepted(name: &str, arguments: &Value) -> bool {
 /// Requests of the tool or JSON route `name` that together hold every bounded
 /// argument, in each mode that takes it.
 fn bound_examples(name: &str) -> Vec<Value> {
+    let filter = json!({"field": "f", "op": "eq", "value": "x"});
     let search = [
         json!({"query": "q", "vector_attribute": "v", "text_hits": 1, "excerpt_chars": 1,
                "limit": 1, "sources": ["s"], "source_types": ["t"], "projects": ["p"],
                "authors": ["a"], "attributes": [{"key": "k", "values": ["v"]}],
                "exclude": [{"source_id": "s", "root_id": "r"}],
-               "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1}),
+               "phrase": {"text": "p", "slop": 0}, "deadline_ms": 1, "filter": filter}),
         json!({"queries": ["a", "b"]}),
         json!({"vectors": [[0.5]], "vector_attribute": "v"}),
         json!({"order_by": [{"field": "f", "direction": "asc"}], "limit": 1, "offset": 0}),
@@ -610,7 +611,8 @@ fn bound_examples(name: &str) -> Vec<Value> {
                    "boosts": [{"function": "recency", "attribute": "a", "weight": 1,
                                "midpoint": "1s", "origin": "2026-09-01T00:00:00Z"}]}),
             json!({"queries": ["a", "b"], "fusion": {"method": "rrf", "rank_constant": 1}}),
-            json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1}]}),
+            json!({"sub_queries": [{"query": "q", "vector_attribute": "v", "limit": 1,
+                                    "filter": filter}]}),
             json!({"sub_queries": [{"vectors": [[0.5]], "vector_attribute": "v", "limit": 1}]}),
         ]
         .into_iter()
@@ -626,8 +628,9 @@ fn bound_examples(name: &str) -> Vec<Value> {
             json!({"cursor": "c"}),
         ],
         "list_filters" => vec![json!({})],
-        "aggregate" => vec![json!({"aggregations": [{"op": "count", "field": "f"}], "group_by": ["g"]})],
-        "recall" => vec![json!({"count": 1})],
+        "aggregate" => vec![json!({"aggregations": [{"op": "count", "field": "f"}],
+                                   "group_by": ["g"], "filter": filter})],
+        "recall" => vec![json!({"count": 1, "filter": filter})],
         other => panic!("{other}: no examples"),
     }
 }
