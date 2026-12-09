@@ -126,8 +126,8 @@ const PENDING_CONTENT_REQUESTS: [(&str, usize); 12] = [
 
 /// A due content kind of a source whose content waits in `PENDING` envelopes
 /// stays within what was measured: the envelopes are read where the review
-/// derived "up to 4 × P" reads. They are read several at a time, as the
-/// committer reads them, and never more than 8 at once.
+/// derived "up to 4 × P" reads, each exactly twice. They are read several at
+/// a time, as the committer reads them, and never more than 8 at once.
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_budget() {
@@ -168,12 +168,14 @@ async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_
     let times = Arc::new(Mutex::new(
         std::collections::BTreeMap::<String, usize>::new(),
     ));
-    let (inner, counted) = (seen.hook(), reads.clone());
+    let (inner, counted, timed) = (seen.hook(), reads.clone(), times.clone());
     let hook: super::boundary::BoundaryHook = Arc::new(move |request, body, after| {
         let line = request.lines().next().unwrap_or_default();
-        if line.starts_with("GET ") && line.contains("/envelopes/") {
+        // An envelope's GET, not the listing of them.
+        if line.starts_with("GET ") && line.contains("/envelopes/") && !line.contains("list-type=")
+        {
             let read = {
-                let mut times = times.lock().unwrap();
+                let mut times = timed.lock().unwrap();
                 let read = times.entry(line.to_owned()).or_default();
                 if !after {
                     *read += 1;
@@ -202,6 +204,11 @@ async fn a_content_kind_with_pending_envelopes_stays_within_its_storage_request_
         &seen.all(0),
         &PENDING_CONTENT_REQUESTS,
     );
+    // Each pending envelope is asked of storage twice: by the listing and by
+    // the summary, which asks again rather than taking the listing's body.
+    let times = times.lock().unwrap();
+    assert_eq!(times.len(), PENDING, "{times:?}");
+    assert!(times.values().all(|read| *read == 2), "{times:?}");
     for (pass, reads) in ["listing", "summary"].iter().zip(reads.iter()) {
         let most = reads[1].load(std::sync::atomic::Ordering::SeqCst);
         assert!(

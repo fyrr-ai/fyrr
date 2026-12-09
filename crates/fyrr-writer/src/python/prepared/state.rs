@@ -197,9 +197,12 @@ type OwnContent = (Path, String, Option<String>, u64, u64);
 /// showed it, and the body with the e-tag of the GET that read it.
 pub(super) type Kept = (String, fyrr_reader::storage::Held<PreparedEnvelope>);
 
-/// A listed envelope's body: kept in the command's index, or read now.
+/// A listed envelope's body: kept in the command's index, read now, or the
+/// failure to look it up.
 enum Body {
     Kept(Kept),
+    /// The command's index could not be asked for it.
+    Failed(WriterError),
     Read(
         std::result::Result<
             fyrr_reader::storage::Held<PreparedEnvelope>,
@@ -331,22 +334,24 @@ impl Preparation<'_> {
         while !rest.is_empty() {
             let (run, after) = rest.split_at(crate::commit::read_run(rest));
             rest = after;
-            let mut kept = Vec::with_capacity(run.len());
-            for object in run {
-                kept.push(index.get::<Kept>(
+            // A failure to look one up is returned where it stands in the
+            // listing, after the envelopes before it.
+            let kept = run.iter().map(|object| {
+                index.get::<Kept>(
                     crate::scratch::index::Evidence::Preparation,
                     object.location.as_ref(),
-                )?);
-            }
+                )
+            });
             let bodies = self
                 .rt
                 .block_on(futures::future::join_all(run.iter().zip(kept).map(
                     |(object, kept)| async move {
                         match kept {
-                            Some(kept) => Body::Kept(kept),
-                            None => Body::Read(
+                            Ok(Some(kept)) => Body::Kept(kept),
+                            Ok(None) => Body::Read(
                                 fyrr_reader::storage::Held::read(store, &object.location).await,
                             ),
+                            Err(error) => Body::Failed(error),
                         }
                     },
                 )));
@@ -354,6 +359,7 @@ impl Preparation<'_> {
                 let stamp = stamp(object)?;
                 let path = object.location.clone();
                 let envelope = match body {
+                    Body::Failed(error) => return Err(error),
                     Body::Kept((old, held)) => {
                         if old != stamp {
                             return Err(WriterError::RestoreHistoryIdentityChanged);

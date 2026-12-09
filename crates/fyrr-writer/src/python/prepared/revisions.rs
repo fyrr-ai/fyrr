@@ -695,6 +695,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The summary asks storage for its envelopes in runs as the committer
+    /// reads them: up to 8 at once, but one whose size is not known (a link
+    /// read by ID, counted as `MAX_ENVELOPE_BYTES`) alone.
+    #[tokio::test]
+    async fn a_summary_asks_an_envelope_of_unknown_size_alone() {
+        let (config, _root) = crate::lease::tests::local_config("summary-runs");
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let template: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../../../fixtures/contracts/prepared-envelope/content.json"
+        ))
+        .unwrap();
+        let mut paths = Vec::new();
+        let mut seed = Vec::new();
+        for sequence in 1..=3 {
+            let mut envelope = template.clone();
+            envelope.namespace.clone_from(&config.namespace.name);
+            envelope.sequence = sequence;
+            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+                &envelope.namespace,
+                &envelope.source_id,
+                envelope.kind,
+                envelope.sequence,
+                envelope.rejection_generation,
+                envelope.cursor.start.as_deref(),
+                0,
+            );
+            envelope.validate().unwrap();
+            let path = namespace
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", envelope.envelope_id));
+            seed.push((path.clone(), fyrr_core::write_contract(&envelope)));
+            paths.push(path);
+        }
+        fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        // The reads waiting at once now, and at most; each waits 20 ms.
+        let counts: Arc<[std::sync::atomic::AtomicUsize; 2]> = Arc::default();
+        let counted = counts.clone();
+        let hooked: Arc<dyn ObjectStore> = Arc::new(
+            fyrr_reader::storage::hooked::Hooked::new(store).on_get(move |inner, path, options| {
+                let counted = counted.clone();
+                async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let now = counted[0].fetch_add(1, SeqCst) + 1;
+                    counted[1].fetch_max(now, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let got = inner.get_opts(&path, options).await;
+                    counted[0].fetch_sub(1, SeqCst);
+                    got
+                }
+            }),
+        );
+        let most = |sizes: [u64; 3]| {
+            let pending = PendingRevisions::new(
+                Arc::new(paths.iter().cloned().zip(sizes).collect()),
+                template.source_id.clone(),
+                hooked.clone(),
+                Arc::new(Index::command(&config).unwrap()),
+                Arc::default(),
+                config.clone(),
+            );
+            let counts = counts.clone();
+            async move {
+                counts[1].store(0, std::sync::atomic::Ordering::SeqCst);
+                pending.pending_rows().await.unwrap();
+                counts[1].load(std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+        assert_eq!(most([1, 1, 1]).await, 3, "known sizes are read together");
+        let unknown = fyrr_core::limits::MAX_ENVELOPE_BYTES;
+        assert_eq!(most([1, unknown, 1]).await, 1, "one of unknown size alone");
+    }
+
     #[tokio::test]
     async fn pending_revision_overflow_keeps_exact_unsigned_overlays_without_rescans() {
         let (config, root) = crate::lease::tests::local_config("revision-overflow");
