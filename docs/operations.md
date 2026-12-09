@@ -482,17 +482,20 @@ What the recovery needs, besides the two configuration files:
 - `identity.hashing_key`: the same in both files.
 - `identity.encryption_key`, when the copy carries sealed snapshots (the
   members a source read, or a directory): the source's opens them and the
-  destination's seals them again. Grants alone need no key. A configuration
-  with a `permissions = "sync"` source, or a snapshot or Keycloak directory, is
-  refused without a key when it is loaded; any other destination fails with
-  `encryption_key_missing`, before anything is written.
+  destination's seals them again. Grants alone need no key. Without a key,
+  a destination configuration with a `permissions = "sync"` source, a snapshot
+  or Keycloak directory, or `[writer.serve.admin]` is refused when it is
+  loaded, with a configuration error naming `identity.encryption_key`. One
+  that loads without a key fails the copy with `encryption_key_missing` when
+  the copy carries sealed snapshots. Either way nothing is written.
 - Each synchronized source's upstream access. No copy holds stored credentials:
   `credentials_not_copied` counts the ones a copy left, and a copy of a backup
   prints `0`, because the backup had none. Store every credential that
   `[writer.credentials]` of `restored.toml` maps, whatever the count, with
   `writer credential --name NAME --from-env VARIABLE`, before the first read.
 - The directory: for Keycloak, the pull's client credentials; for a snapshot
-  file, a file built after the copy (see above); for SCIM, the identity
+  file, a file built more than `identity.directory.max_clock_skew` after the
+  copy (see above); for SCIM, the identity
   provider provisioning the copy again.
 
 The sequence, with the backup's configuration `backup.toml` and the copy's
@@ -525,7 +528,7 @@ The sequence, with the backup's configuration `backup.toml` and the copy's
 | `kind_not_configured` | `restored.toml` has no `members` interval for the source, so the read never runs: add it. |
 | `not_configured`, `not_sync` | `restored.toml` lacks the source or the directory, or fixes the source's permissions: the read never comes. |
 | `provider_unavailable`, `provider_lacks:KIND` | The source's provider is not installed on this host, or does not make that kind of read. |
-| `stale_snapshot` | The snapshot file's `built_at` is not later than `built_after`, also for a file made after the copy; build it again and pull it. |
+| `stale_snapshot` | The snapshot file's `built_at` is not later than `built_after`: the latest of the copy, its `rights_as_of` and the directory it carried, plus `identity.directory.max_clock_skew`. A file built after the copy but within that skew is stale too; build it again after `built_after` and pull it. |
 | `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
 
 While the gate is closed, only the readers that `restored.toml` names literally

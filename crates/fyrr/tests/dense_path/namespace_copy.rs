@@ -1365,8 +1365,7 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
         &["reader", "check"][..],
         &["reader", "search", "fixture query"],
     ] {
-        let stopped = run(&backup, args);
-        assert!(!stopped.status.success(), "{args:?}: {}", report(&stopped));
+        refused(&run(&backup, args), "storage_unavailable");
     }
     let backed_up = copied(&commit, &backup);
     gated(&backed_up);
