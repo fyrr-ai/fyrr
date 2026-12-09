@@ -1237,10 +1237,11 @@ fn found(config: &Path) -> BTreeSet<String> {
 /// destination without an encryption key is refused before anything is
 /// written; a copy that stopped before its head is no namespace, and the
 /// command run again completes it. Then the original storage is gone, and
-/// upstream bob leaves the secret group. The copy serves neither subject until
-/// its reads follow it; once they have, each reads by search and by fetch what
-/// the current authority grants, not what the backup held: bob no longer
-/// reads `b`. The copy's writer then builds the next identity generation from
+/// upstream bob leaves the secret group. Until the copy's reads follow it,
+/// alice, whom its configuration names, reads neither, and bob, whom only the
+/// carried members knew, is no subject of it. Once they have, each reads by
+/// search and by fetch what the current authority grants, not what the backup
+/// held: bob no longer reads `b`. The copy's writer then builds the next identity generation from
 /// its own reads, and a grant made upstream after the recovery reaches alice.
 #[tokio::test]
 #[ignore = "real executable and local storage; scripts/ci"]
@@ -1366,7 +1367,14 @@ async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_lo
     );
     success(&to, &["writer", "commit"]);
     assert_eq!(served(&to).0["recovering"], true);
-    assert_eq!(reads(&to, &to_bob), [[0, 0], [0, 0]], "closed");
+    // Closed: alice, whom the copy's configuration names, reads neither, and
+    // bob, a subject only the carried members knew, is no subject of it.
+    assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
+    assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
+    refused(
+        &run(&to_bob, &["reader", "search", "fixture query"]),
+        "authorization_unavailable",
+    );
 
     // The reads follow the copy, from the copy's own configuration.
     super::hosts::worker_sync(
