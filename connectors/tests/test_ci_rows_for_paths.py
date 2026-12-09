@@ -27,7 +27,9 @@ EVERY = [
     "local: maintenance",
     "local: incremental",
     "external: keycloak",
+    "local: publication-lifecycle",
 ]
+LIFECYCLE = ["local: publication-lifecycle"]
 SCRIPT = ROOT / "scripts/ci-rows-for-paths"
 loader = importlib.machinery.SourceFileLoader("ci_rows_for_paths", str(SCRIPT))
 rows = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_rows_for_paths", loader))
@@ -94,7 +96,10 @@ loader.exec_module(rows)
         (["crates/fyrr-writer/src/serve.rs"], ["local storage: reader requests", *WRITER]),
         # Group commit runs on every `writer commit`, which every reader row
         # runs (`commit_one`, `native::ContentWork::open`).
-        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER),
+        # It and the commit's indexes time the stages `publication_lifecycle`
+        # checks.
+        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER + LIFECYCLE),
+        (["crates/fyrr-writer/src/commit/indexes.rs"], LIFECYCLE),
         (["crates/fyrr-writer/src/commit/group/native.rs"], STORAGE_READER + WRITER),
         # Syncing a source: every reader row syncs one too (`reader requests`
         # in `publish_kept` of `storage_budget`).
@@ -108,7 +113,7 @@ loader.exec_module(rows)
         # `writer commit`, its lease and namespace create and delete: every
         # reader row runs them; `reader version checks` replaces a namespace
         # under a running reader (`mirror_identity`).
-        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER + LIFECYCLE),
         (["crates/fyrr-writer/src/lease.rs"], STORAGE_READER + WRITER),
         (["crates/fyrr-writer/src/commit/namespace.rs"], STORAGE_READER + WRITER),
         (
@@ -189,6 +194,7 @@ loader.exec_module(rows)
         "writer-copy",
         "writer-service",
         "writer-group-commit",
+        "writer-commit-indexes",
         "writer-native-commit",
         "writer-prepare",
         "writer-prepare-page",

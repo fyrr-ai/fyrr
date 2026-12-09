@@ -227,6 +227,8 @@ async fn tick(
     stop: Option<&std::sync::atomic::AtomicBool>,
     pins: Option<&Pins>,
 ) -> Result<(CommitReceipt, Tick)> {
+    // The head, the settings and every waiting envelope read before the lease.
+    let idle_start = std::time::Instant::now();
     let head = crate::lease::LeaseGuard::peek(config).await?;
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
@@ -250,8 +252,13 @@ async fn tick(
     }
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();
-    if group::idle(config, &head, &policy, &mut read, pins).await? {
-        let (receipt, maintenance) = served_receipt(config, &head).await?;
+    let idle = group::idle(config, &head, &policy, &mut read, pins).await?;
+    stage(stage_timings, "idle_check", idle_start);
+    if idle {
+        let receipt_start = std::time::Instant::now();
+        let receipt = served_receipt(config, &head).await;
+        stage(stage_timings, "receipt", receipt_start);
+        let (receipt, maintenance) = receipt?;
         let tick = Tick {
             published: false,
             maintenance,
@@ -366,6 +373,8 @@ async fn drain(
 ) -> Result<(CommitReceipt, Due)> {
     let known = |head: &ServingHead| (head.policy == pointer).then_some(&policy);
     let mut next = None;
+    // The reads around each group: what it commits, and whether another follows.
+    let mut reads_start = std::time::Instant::now();
     loop {
         let current = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
@@ -380,9 +389,11 @@ async fn drain(
             commit_group(config, envelopes, &head, &current).await?
         };
         let empty = group.is_empty();
+        stage(stage_timings, "pending", reads_start);
         if !stopped {
             commit_one(config, stage_timings, lease, group, &mut Default::default()).await?;
         }
+        reads_start = std::time::Instant::now();
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
             || empty
@@ -393,7 +404,9 @@ async fn drain(
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
-            return served_receipt(config, &lease.head().await?).await;
+            let receipt = served_receipt(config, &lease.head().await?).await;
+            stage(stage_timings, "receipt", reads_start);
+            return receipt;
         }
     }
 }

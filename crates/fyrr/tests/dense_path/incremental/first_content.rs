@@ -458,7 +458,30 @@ async fn incremental_empty_content_keeps_no_rejection_back_before_first_content_
     for kind in [SyncKind::Reconcile, SyncKind::Content] {
         let aged = waiting.iter().find(|e| e.kind == kind).unwrap();
         expire(&commit, aged).await;
-        publish(&commit);
+        // Its group publishes the rejection alone: no data, no index (#1094).
+        let result = host_command(&commit)
+            .args(["writer", "commit", "--stage-timings"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{kind:?}");
+        let stages: Vec<_> = (String::from_utf8_lossy(&result.stderr).lines())
+            .filter_map(|line| line.strip_prefix("writer_stage stage="))
+            .filter_map(|rest| rest.split_once(' ').map(|(name, _)| name.to_owned()))
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                "idle_check",
+                "pending",
+                "envelopes",
+                "grants",
+                "data_commit",
+                "verify",
+                "publication",
+                "receipt"
+            ],
+            "{kind:?}"
+        );
         assert_eq!(
             resolved(&commit, &aged.envelope_id).await,
             (false, true),
