@@ -2,8 +2,8 @@
 //! on an object store, so each phase of a reader's life has a budget here: a
 //! change that adds requests fails this test until the budget is raised on
 //! purpose.
-use super::boundary::writes_storage;
 use super::boundary::{BoundaryHook, proxy_at_boundary};
+use super::boundary::{as_measured, by_kind, keep, unrenewed, writes_storage};
 use super::mirror::{EXTRA, KEPT, served, sync_texts};
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -172,24 +172,13 @@ fn keyed(rights: &str) -> (PathBuf, FixtureRoot, String, String, String) {
 }
 
 /// Asserts one phase against its budget, printing what it requested.
-#[allow(clippy::print_stderr)]
 fn within(phase: &str, (heads, others): (usize, Vec<String>), budget: usize, heads_allowed: usize) {
     let report = format!(
         "budget {phase}: {} requests (budget {budget}), {heads} head reads (allowed {heads_allowed})\n{}\n",
         others.len(),
         others.join("\n")
     );
-    eprint!("{report}");
-    // CI keeps the report of a passing run too.
-    if let Some(directory) = std::env::var_os("FYRR_CI_LOG_DIR") {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(Path::new(&directory).join("storage-budget.txt"))
-            .and_then(|mut file| file.write_all(report.as_bytes()))
-            .unwrap();
-    }
+    keep(&report);
     assert!(
         others.len() <= budget,
         "{phase} made {} storage requests, budget {budget}",
@@ -232,16 +221,4 @@ async fn readyz(reader: &super::http_reader::Reader) -> u16 {
         .unwrap()
         .status()
         .as_u16()
-}
-
-/// Requests by method and the first part of the object key: `GET policy`,
-/// `GET head.json`.
-fn by_kind(requests: &[String]) -> std::collections::BTreeMap<String, usize> {
-    let mut kinds = std::collections::BTreeMap::new();
-    for request in requests {
-        let (method, path) = request.split_once(' ').unwrap();
-        let kind = path.split('/').next().unwrap();
-        *kinds.entry(format!("{method} {kind}")).or_insert(0) += 1;
-    }
-    kinds
 }

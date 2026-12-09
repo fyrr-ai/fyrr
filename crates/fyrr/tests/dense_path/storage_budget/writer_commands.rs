@@ -12,11 +12,29 @@ const NOT_DUE_REQUESTS: [(&str, usize); 4] = [
     ("GET publications", 1),
 ];
 
-/// A sync of a source with nothing due reads the head and the policy once, not
-/// once per helper of each kind.
+/// Requests of `fyrr writer sync SRC --kind content` of the same source, whose
+/// provider sends what is published: one due content kind with no pending
+/// envelope, measured on main.
+const DUE_CONTENT_REQUESTS: [(&str, usize); 10] = [
+    ("GET .namespace-delete.json", 2),
+    ("GET cursors", 1),
+    ("GET dataset.lance", 13),
+    ("GET head.json", 5),
+    ("GET policy", 1),
+    ("GET publications", 2),
+    ("HEAD dataset.lance", 3),
+    ("LIST envelopes", 1),
+    ("PUT cursors", 4),
+    ("PUT envelopes", 1),
+];
+
+/// A sync of a source with nothing due, which is what a writer service's idle
+/// wake of the source runs, reads the head and the policy once, not once per
+/// helper of each kind. One due content kind with no pending envelope stays
+/// within what was measured.
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
-async fn a_sync_with_nothing_due_reads_the_policy_once() {
+async fn a_sync_worker_stays_within_its_storage_request_budget() {
     use super::hosts::worker_command;
     use super::incremental_source::{fixture, publish_initial};
     let (worker, commit, root) = fixture();
@@ -28,7 +46,7 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
         .unwrap();
     assert!(first.status.success(), "{}", report(&first));
     let seen = Seen::default();
-    let text = std::fs::read_to_string(&worker).unwrap();
+    let text = unrenewed(&worker);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
     let output = worker_command(&observed)
         .args(["writer", "sync", "incremental", "--due"])
@@ -67,7 +85,96 @@ async fn a_sync_with_nothing_due_reads_the_policy_once() {
             .collect::<Vec<_>>(),
         "{report}"
     );
+    let mark = seen.len();
+    let output = worker_command(&observed)
+        .args(["writer", "sync", "incremental", "--kind", "content"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", super::report(&output));
+    as_measured(
+        "one due content kind, no pending envelope",
+        &seen.all(mark),
+        &DUE_CONTENT_REQUESTS,
+    );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Requests of `writer sync --directory` with the snapshot provider by method
+/// and kind, measured on main: a pull that publishes a changed directory, the
+/// `writer commit` after that publication, with nothing pending, and the same
+/// pull again, which changes nothing.
+const DIRECTORY_REQUESTS: [(&str, &[(&str, usize)]); 3] = [
+    (
+        "a changed directory pull",
+        &[
+            ("GET head.json", 3),
+            ("GET identity", 1),
+            ("GET members", 1),
+            ("GET policy", 1),
+            ("PUT directory", 1),
+            ("PUT head.json", 3),
+            ("PUT identity", 1),
+        ],
+    ),
+    (
+        "the commit after a directory publication",
+        &[
+            ("GET dataset.lance", 1),
+            ("GET directory", 1),
+            ("GET head.json", 1),
+            ("GET identity", 1),
+            ("GET members", 1),
+            ("GET policy", 1),
+            ("GET publications", 1),
+            ("HEAD dataset.lance", 3),
+            ("LIST envelopes", 1),
+        ],
+    ),
+    (
+        "an unchanged directory pull",
+        &[
+            ("GET directory", 1),
+            ("GET head.json", 3),
+            ("GET identity", 1),
+            ("GET policy", 1),
+            ("PUT head.json", 2),
+        ],
+    ),
+];
+
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_directory_pull_and_the_commit_after_it_stay_within_their_budget() {
+    use super::incremental_source::{fixture, publish_initial};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let loaded = fyrr_core::config::load(&commit).unwrap();
+    let mut directory = super::directory::snapshot(&loaded.config, "snapshot");
+    directory.hashing = super::directory::artifact(&commit).await.1.hashing;
+    directory.users.push(super::directory::user(
+        &loaded.config,
+        "fixture@example.test",
+    ));
+    let seen = Seen::default();
+    let text = unrenewed(&commit);
+    let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    let observed = super::directory::snapshot_config(&observed, &directory);
+    let mut steps = Vec::new();
+    for args in [
+        &["writer", "sync", "--directory"][..],
+        &["writer", "commit"],
+        &["writer", "sync", "--directory"],
+    ] {
+        let mark = seen.len();
+        steps.push((success(&observed, args), seen.all(mark)));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(steps[0].0["changed"], true, "{}", steps[0].0);
+    assert_eq!(steps[2].0["changed"], false, "{}", steps[2].0);
+    for ((what, measured), (_, requests)) in DIRECTORY_REQUESTS.iter().zip(&steps) {
+        as_measured(what, requests, measured);
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

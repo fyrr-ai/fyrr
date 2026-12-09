@@ -1069,69 +1069,60 @@ impl Service {
     }
 }
 
-/// Asserts the storage requests of one SCIM call against their budget by
-/// method, and keeps the report for CI.
-#[allow(clippy::print_stderr)]
-fn scim_budget(call: &str, requests: &[String], budget: &[(&str, usize)]) {
-    let count = |method: &str| {
-        requests
-            .iter()
-            .filter(|r| r.split(' ').next() == Some(method))
-            .count()
-    };
-    let report = format!(
-        "budget SCIM {call}: {}\n{}\n",
-        budget
-            .iter()
-            .map(|(method, allowed)| format!("{} {method} (budget {allowed})", count(method)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        requests.join("\n")
-    );
-    eprint!("{report}");
-    if let Some(directory) = std::env::var_os("FYRR_CI_LOG_DIR") {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(Path::new(&directory).join("storage-budget.txt"))
-            .and_then(|mut file| file.write_all(report.as_bytes()))
-            .unwrap();
-    }
-    for (method, allowed) in budget {
-        assert!(count(method) <= *allowed, "{report}");
-    }
-    // Each stored identity input is read at most once a call.
-    for kind in ["identity", "directory snapshot", "directory state"] {
-        let reads = requests
-            .iter()
-            .filter(|r| **r == format!("GET {kind}"))
-            .count();
-        assert!(reads <= 1, "{kind} read {reads} times\n{report}");
-    }
-    let methods: Vec<&str> = budget.iter().map(|(method, _)| *method).collect();
-    assert!(
-        requests
-            .iter()
-            .all(|r| methods.contains(&r.split(' ').next().unwrap())),
-        "{report}"
-    );
-}
+/// The storage requests of a SCIM change that is published: the snapshot, the
+/// state, the identity and the source's members read once each, and the
+/// snapshot, the state and the identity written.
+const PUBLISHED: &[(&str, usize)] = &[
+    ("GET directory snapshot", 1),
+    ("GET directory state", 1),
+    ("GET head.json", 2),
+    ("GET identity", 1),
+    ("GET members", 1),
+    ("PUT directory snapshot", 1),
+    ("PUT directory state", 1),
+    ("PUT head.json", 3),
+    ("PUT identity", 1),
+];
 
-/// The storage requests of SCIM calls on `backend`: a changed `PATCH`, the same
-/// `PATCH` again, which changes nothing, and a point read of the user. Each is
+/// The storage requests of SCIM calls by method and kind of object, measured
+/// on main: a `PATCH` that adds a member to a group, a changed `PATCH` of a user,
+/// the same `PATCH` again, which changes nothing, and a point read of the user.
+/// Each stored identity input is read at most once a call.
+const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
+    ("PATCH Groups/{id} members", PUBLISHED),
+    ("PATCH Users/{id}, changed", PUBLISHED),
+    (
+        "PATCH Users/{id}, unchanged",
+        &[
+            ("GET directory snapshot", 1),
+            ("GET directory state", 1),
+            ("GET head.json", 2),
+            ("GET identity", 1),
+            ("PUT head.json", 2),
+        ],
+    ),
+    (
+        "GET Users/{id}",
+        &[
+            ("GET directory snapshot", 1),
+            ("GET directory state", 1),
+            ("GET head.json", 1),
+        ],
+    ),
+];
+
+/// The storage requests of SCIM calls on `backend` (`SCIM_REQUESTS`). Each is
 /// counted from a quiet log to its answer: a published change wakes the source
-/// workers, whose requests the same log records. `main`
-/// (db916e65) made 8 `GET` and 6 `PUT`, 5 and 2, and 3 `GET`: the changed
-/// `PATCH` read the directory snapshot three times, twice the one it had read,
-/// then the one it had just written. A failed call logs its closed code and the
-/// kind of resource, nothing that names a user; a refused token logs nothing.
+/// workers, whose requests the same log records. A failed call logs its closed
+/// code and the kind of resource, nothing that names a user; a refused token
+/// logs nothing.
 async fn scim_requests_on(backend: Option<Backend>) {
     let (worker, commit, root) = match backend {
         Some(backend) => super::incremental_source::fixture_on(backend),
         None => fixture(),
     };
     publish_initial(&worker, &commit, &root);
+    std::fs::write(&commit, super::boundary::unrenewed(&commit)).unwrap();
     let service = Service::start(&commit, &root).await;
     let first = service
         .request(
@@ -1142,7 +1133,7 @@ async fn scim_requests_on(backend: Option<Backend>) {
             201,
         )
         .await;
-    service
+    let second = service
         .request(
             Method::POST,
             "/scim/v2/Users",
@@ -1151,6 +1142,28 @@ async fn scim_requests_on(backend: Option<Backend>) {
             201,
         )
         .await;
+    let group = json!({"schemas":[GROUP],"displayName":"team","members":[{"value":first["id"],"type":"User"}]});
+    let group = service
+        .request(Method::POST, "/scim/v2/Groups", group, None, 201)
+        .await;
+    let mut calls = Vec::new();
+    let member =
+        json!([{"op":"add","path":"members","value":[{"value":second["id"],"type":"User"}]}]);
+    let mark = service.quiet().await;
+    service
+        .request(
+            Method::PATCH,
+            &path(&group, false),
+            patch(member),
+            Some(version(&group)),
+            200,
+        )
+        .await;
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
     let mark = service.quiet().await;
     let changed = service
@@ -1162,10 +1175,11 @@ async fn scim_requests_on(backend: Option<Backend>) {
             200,
         )
         .await;
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("PATCH, changed", &requests, &[("GET", 6), ("PUT", 6)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let mark = service.quiet().await;
     service
         .request(
@@ -1176,19 +1190,24 @@ async fn scim_requests_on(backend: Option<Backend>) {
             200,
         )
         .await;
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("PATCH, unchanged", &requests, &[("GET", 5), ("PUT", 2)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let mark = service.quiet().await;
     let read = service
         .request(Method::GET, &path(&first, true), Value::Null, None, 200)
         .await;
     assert_eq!(read["displayName"], "First");
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("GET Users/{id}", &requests, &[("GET", 3)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
+    for ((call, measured), requests) in SCIM_REQUESTS.iter().zip(&calls) {
+        super::boundary::as_measured(&format!("SCIM {call}"), requests, measured);
+    }
     // A stale version, and an unknown resource.
     service
         .request(
