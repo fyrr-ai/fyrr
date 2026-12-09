@@ -336,7 +336,28 @@ async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
     assert_eq!(documents(&worker).await, ["a", "b"], "a partial listing");
     listing(&root, 2, parts(&["b"], &["a"]));
     read_ok(&worker);
-    publish(&commit);
+    // The commit reads each envelope once: a part still pending is taken from
+    // what it read, not read again (#1097).
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let seen = read.clone();
+    let (_, output) = counted_with(&commit, commit_at, move |name, line| {
+        if name == "GET envelopes" {
+            seen.lock()
+                .unwrap()
+                .push(line.split(' ').nth(1).unwrap().to_owned());
+        }
+    });
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let mut read = read.lock().unwrap().clone();
+    let all = read.len();
+    read.sort();
+    read.dedup();
+    assert_eq!(read.len(), all, "an envelope read twice");
+    assert!(all > 1, "{read:?}");
     assert_eq!(documents(&worker).await, ["a", "b"]);
     settled(&commit, json!([]));
     // A part that is published before the last one is read is still a part.
