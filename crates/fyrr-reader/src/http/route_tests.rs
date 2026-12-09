@@ -338,17 +338,18 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
             REFUSED,
         ),
         // A member of the JSON-RPC message itself named twice, known or not,
-        // makes no call; nor does a message with a result or an error, or an
-        // id that is no string or integer, whatever its params repeat.
+        // makes the message invalid; a message with a result or an error, or
+        // an id that is no string or integer, makes no call, whatever its
+        // params repeat.
         (
             "mcp",
             r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}}}"#.to_owned(),
-            "no call",
+            "invalid",
         ),
         (
             "mcp",
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a"}},"x":1,"x":2}"#.to_owned(),
-            "no call",
+            "invalid",
         ),
         (
             "mcp",
@@ -385,14 +386,20 @@ fn the_body_of_a_call_is_read_once_and_a_repeated_member_is_refused() {
     let mut wrong = Vec::new();
     for (route, body, want) in &cases {
         let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        let mut invalid = false;
         let parsed = match *route {
             "query" => JsonRoute::Search.call(body.as_bytes(), &mut parts),
             "fetch" => JsonRoute::Fetch.call(body.as_bytes(), &mut parts),
             "aggregate" => JsonRoute::Aggregate.call(body.as_bytes(), &mut parts),
             "recall" => JsonRoute::Recall.call(body.as_bytes(), &mut parts),
-            _ => mcp_call(body.as_bytes()).parsed,
+            _ => {
+                let read = mcp_call(body.as_bytes());
+                invalid = read.invalid;
+                read.parsed
+            }
         };
         let got = match parsed {
+            _ if invalid => "invalid",
             None => "no call",
             Some(Ok(_)) if parts.extensions.get::<StrongRead>().is_some() => STRONG,
             Some(Ok(_)) => OK,
@@ -483,4 +490,14 @@ fn a_message_that_repeats_its_own_member_is_read_as_before_until_authenticated()
         serde_json::to_value(&main).unwrap(),
         "{body}"
     );
+    // The deadline a call asks for is read before authentication as on main.
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search","arguments":{"query":"a","deadline_ms":1}},"x":1,"x":2}"#;
+    let read = mcp_call(body.as_bytes());
+    assert!(read.invalid, "{body}");
+    let deadline = read
+        .parsed
+        .as_ref()
+        .and_then(|parsed| parsed.as_ref().ok())
+        .map(crate::serve::ToolCall::deadline_ms);
+    assert_eq!(deadline, Some(1), "{body}");
 }

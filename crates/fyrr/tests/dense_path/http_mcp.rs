@@ -329,6 +329,28 @@ async fn identity_http_deadline_cancellation_busy_inflight_refusal_and_active_dr
         !cancelled.is_finished(),
         "string and numeric request IDs are distinct"
     );
+    // A cancellation that names a member twice is no valid request: it is
+    // refused after authentication and cancels nothing.
+    let repeated = reader
+        .client
+        .post(format!("{}/mcp", reader.base))
+        .bearer_auth(&token)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("Content-Type", "application/json")
+        .body(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2},"x":1,"x":2}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeated.status(), 400);
+    assert_eq!(
+        repeated.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+        -32600
+    );
+    assert!(
+        !cancelled.is_finished(),
+        "a cancellation that names a member twice cancels nothing"
+    );
     let notification = reader
         .client
         .post(format!("{}/mcp", reader.base))
