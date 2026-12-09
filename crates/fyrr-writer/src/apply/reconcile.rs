@@ -38,7 +38,7 @@ pub(crate) async fn reconcile(
     let mut present: BTreeSet<_> = listing.root_ids.iter().cloned().collect();
     let mut previous = envelope.previous.clone();
     for part in (0..listing.part).rev() {
-        let Some(id) = previous else {
+        let Some(id) = previous.take() else {
             return Ok(None);
         };
         let stored;
