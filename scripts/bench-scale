@@ -35,7 +35,9 @@ tokens name: `all` every row, `p10` 10% of them, `p1` 1%. It then times:
              reader, for the lanes dense (`vector`), full-text (`query`) and
              hybrid (both). Warm means a warmed reader: the queries start once
              `/readyz` reports `warm_ready`, whose state is recorded again
-             after them;
+             after them. Per lane also the reader's storage counters around
+             its queries, and its mirror hits per query: the object reads a
+             warm query makes, each one `get_opts` served from the mirror;
   isolated   `isolated_admission`, a diagnosis and not an admission time: on
              one cold reader the first query of one subject loads the files,
              then the first query of each other subject is compared with
@@ -771,6 +773,7 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                 }
             for lane in LANES if warmed else ():
                 times, telemetry, failed = [], [], 0
+                before = storage_counters(run.metrics_address)
                 for n in range(1, args.queries + 1):
                     answer, took, error = search(lane, n)
                     if error:
@@ -783,10 +786,22 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                     telemetry.append(answer["metadata"]["telemetry"])
                     if lane == "dense":
                         answers[(subject, n)] = ids(answer)
+                # One request runs at a time, so the change of the reader's
+                # counters is these queries' own: a mirror hit is one read
+                # (`get_opts`) served from the mirror (#1072).
+                after = storage_counters(run.metrics_address)
                 case = {"lane": lane, "errors": failed}
+                case["storage_requests_and_bytes"] = {
+                    k: after[k] - before[k] for k in after
+                }
                 if times:
                     case.update(summary(times))
                     case["telemetry_median"] = telemetry_medians(telemetry)
+                    case["mirror_hits_per_query"] = round(
+                        case["storage_requests_and_bytes"]["mirror_hits_total"]
+                        / (len(times) + failed),
+                        1,
+                    )
                 out["warm"].append(case)
                 print(
                     "warm %s %s %s" % (subject, lane, case.get("p50_ms")),
