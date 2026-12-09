@@ -514,6 +514,22 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         publish(&commit);
     }
+    // Purge reads the refused envelopes too: a name commit refuses never stops it,
+    // and a name that stays under data/ is deleted.
+    command(&commit, &["writer", "source", "retire", "incremental"]);
+    publish(&commit);
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    let left = envelopes(&commit).await;
+    assert!(left.iter().all(|(_, e)| e.source_id != "incremental"));
+    let nested =
+        object_store::path::Path::from(format!("{ns}/dataset.lance/data/nested/nested-file.lance"));
+    assert!(matches!(
+        store.head(&nested).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
 }
 
 #[tokio::test]
