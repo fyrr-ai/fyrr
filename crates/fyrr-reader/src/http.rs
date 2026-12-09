@@ -492,10 +492,12 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
         Ok(tree) => tree,
         Err(fault) => {
             let envelope = full_parse(Envelope::read(bytes));
-            // A member of the message itself named twice, known or not.
+            // A member of the message itself named twice, known or not, is
+            // answered after authentication; until then the message is read
+            // as rmcp parses it, so a cancellation still takes its slot.
             if envelope.as_ref().is_some_and(|envelope| envelope.repeated) {
                 return McpRead {
-                    message: None,
+                    message: full_parse(serde_json::from_slice(bytes).ok()),
                     parsed: None,
                     forward: None,
                     invalid: true,
@@ -619,14 +621,13 @@ impl<'de> serde::Deserialize<'de> for Envelope<'de> {
         deserializer.deserialize_map(Visitor)
     }
 }
-/// The answer to an MCP message that is no valid request, as rmcp gives it:
-/// 400 and the JSON-RPC error `-32600`.
+/// The answer to an MCP message that is no valid request: 400 and the
+/// JSON-RPC error `-32600`, with the `"id": null` of a request whose id
+/// cannot be read.
 fn invalid_request() -> Response {
-    let error = rmcp::model::JsonRpcError::new(
-        None,
-        rmcp::ErrorData::invalid_request("a member of the message is named twice", None),
-    );
-    (StatusCode::BAD_REQUEST, axum::Json(error)).into_response()
+    let error = rmcp::ErrorData::invalid_request("a member of the message is named twice", None);
+    let body = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": error});
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 /// The cancellation that `message` is, if it is one.
 fn cancellation_of(
