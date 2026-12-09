@@ -80,6 +80,17 @@ impl ToolCall {
         args.validate().map_err(|_| InvalidArgument)?;
         Ok(Self::Recall(Box::new(args)))
     }
+    /// The fixed name of the tool or route, for the operator's log.
+    pub(crate) const fn name(&self) -> &'static str {
+        match self {
+            Self::Search(_) => "search",
+            Self::Fetch(_) => "fetch",
+            Self::ListFilters(_) => "list_filters",
+            Self::Aggregate(_) => "aggregate",
+            Self::Recall(_) => "recall",
+            Self::Report => "report",
+        }
+    }
     pub(crate) fn deadline_ms(&self) -> u32 {
         match self {
             Self::Search(args) => args.deadline_ms,
@@ -476,8 +487,9 @@ impl ServerHandler for McpService {
                 };
                 (context.ct.clone(), Some(registration))
             };
-        tool_response(tool_result(
-            self.run(
+        let tool = call.name();
+        let answer = self
+            .run(
                 call,
                 subject,
                 arrived,
@@ -487,8 +499,11 @@ impl ServerHandler for McpService {
                 false,
                 crate::response_budget::Sent::Mcp,
             )
-            .await,
-        ))
+            .await;
+        if let Err(code) = answer {
+            code.log_if_renamed(tool);
+        }
+        tool_response(tool_result(answer))
     }
 }
 /// A value the HTTP transport stored on the request parts; stdio has none.

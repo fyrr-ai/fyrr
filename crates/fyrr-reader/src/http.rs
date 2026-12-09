@@ -825,13 +825,17 @@ async fn tool_json(request: Request) -> Response {
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
     let strong = extensions.get::<StrongRead>().is_some();
+    let tool = call.name();
     let code = match served
         .service
         .call_json(call, subject, arrived, claims, strong)
         .await
     {
         Ok(value) => return axum::Json(value).into_response(),
-        Err(code) => code.mcp_code(),
+        Err(code) => {
+            code.log_if_renamed(tool);
+            code.mcp_code()
+        }
     };
     let status = match code {
         ErrorCode::InvalidArgument | ErrorCode::ScanLimitExceeded => StatusCode::BAD_REQUEST,
