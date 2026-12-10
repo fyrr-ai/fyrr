@@ -33,14 +33,12 @@ pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;
 pub(crate) use reconcile::{part_of, reconcile};
+pub(crate) use row_state::{DocumentState, PermissionState, keys_filter, rows_filter};
 pub(crate) use row_state::{
-    DocumentState, PermissionState, container_token, keys_filter, rows_filter,
+    OWN_READERS, effective_readers, has_readers, marker_row, own_readers, with_patch, with_state,
+    with_typed,
 };
-pub(crate) use row_state::{
-    OWN_READERS, SourceTokens, effective_readers, has_readers, marker_row, own_readers, with_patch,
-    with_state, with_typed,
-};
-pub use row_state::{permission_readers, reader_token, state, state_source, strings, tokens};
+pub use row_state::{SourceTokens, state, state_source, strings, tokens};
 pub(crate) use staged::{check_table, staged_name, valid_vector, verified_staged, verify_files};
 #[cfg(test)]
 pub(crate) use steps::STEP_ROWS;
