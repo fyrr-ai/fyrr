@@ -1086,6 +1086,25 @@ fn unreadable_settings_report_why() {
             message: "settings cannot be read: number out of range".into(),
         }
     );
+    // A JSON object using serde_json's internal RawValue marker inside settings
+    // is refused without echoing the marker's value.
+    let sentinel = "987654321012345";
+    let marker = text.replacen(
+        "\"dimensions\": 1024",
+        &format!("\"dimensions\": {{\"$serde_json::private::RawValue\": {sentinel}}}"),
+        1,
+    );
+    let error = parse_contract::<PolicyArtifact>(marker.as_bytes()).expect_err("RawValue marker");
+    assert!(!error.to_string().contains(sentinel), "{error}");
+    // Even if settings itself is a RawValue marker with an invalid numeric
+    // value, check_complete refuses it without echoing the number.
+    let top_marker = format!(
+        "{{\"schema_version\":\"{}\",\"namespace\":\"acme\",\"generation\":1,\"settings\":{{\"$serde_json::private::RawValue\":{sentinel}}},\"fixed_grants\":{{}}}}",
+        PolicyArtifact::VERSION
+    );
+    let error =
+        parse_contract::<PolicyArtifact>(top_marker.as_bytes()).expect_err("top RawValue marker");
+    assert!(!error.to_string().contains(sentinel), "{error}");
 }
 
 /// A field of the wrong type is reported at its line and column in the
@@ -1102,6 +1121,21 @@ fn a_data_error_reports_its_position() {
             contract: ServingHead::NAME,
             line: 6,
             column: 20,
+            category: "unexpected field type or value",
+        }
+    );
+    // A type error inside stored settings also reports its absolute position in
+    // the document rather than a position relative to the settings object.
+    let policy = common::read("fixtures/contracts/policy-artifact/valid.json");
+    let wrong_dimensions = policy.replacen("\"dimensions\": 1024,", "\"dimensions\": \"1024\",", 1);
+    let error =
+        parse_contract::<PolicyArtifact>(wrong_dimensions.as_bytes()).expect_err("dimensions type");
+    assert_eq!(
+        error,
+        ContractError::Malformed {
+            contract: PolicyArtifact::NAME,
+            line: 8,
+            column: 26,
             category: "unexpected field type or value",
         }
     );

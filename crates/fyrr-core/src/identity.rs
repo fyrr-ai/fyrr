@@ -401,6 +401,7 @@ impl<'de> Deserialize<'de> for IndexedIdentity {
 impl Contract for IndexedIdentity {
     const NAME: &'static str = IdentityArtifact::NAME;
     const VERSION: SchemaVersion = IdentityArtifact::VERSION;
+    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> = IdentityArtifact::CHECK_DOCUMENT;
 
     fn schema_version(&self) -> SchemaVersion {
         self.artifact.schema_version
