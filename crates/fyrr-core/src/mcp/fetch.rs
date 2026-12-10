@@ -68,19 +68,17 @@ impl FetchInput {
             })
         })?;
         let pair = self.source_id.is_some() && self.root_id.is_some();
-        let given: Vec<&'static str> = [
+        let mut given = [
             ("uri", self.uri.is_some()),
             ("source_id", pair),
             ("cursor", self.cursor.is_some()),
             ("documents", self.documents.is_some()),
         ]
         .into_iter()
-        .filter_map(|(name, given)| given.then_some(name))
-        .collect();
-        match given[..] {
-            [] => return Err(Refused::default()),
-            [_] => {}
-            [_, second, ..] => return Err(named(second).into()),
+        .filter_map(|(name, given)| given.then_some(name));
+        given.next().ok_or_else(Refused::default)?;
+        if let Some(second) = given.next() {
+            return Err(named(second).into());
         }
         if let Some(documents) = &self.documents {
             check(self.window.is_none(), || named("window"))?;
@@ -88,7 +86,6 @@ impl FetchInput {
                 (1..=FETCH_MAX_DOCUMENTS as usize).contains(&documents.len()),
                 || named("documents"),
             )?;
-            let mut seen = std::collections::BTreeSet::new();
             for (at, document) in documents.iter().enumerate() {
                 let here = || named("documents").at(at);
                 check(bounded_text(&document.source_id, MAX_ID_BYTES), || {
@@ -102,7 +99,13 @@ impl FetchInput {
                         .check()
                         .map_err(|member| member.within(here().then("window")))?;
                 }
-                check(seen.insert((&document.source_id, &document.root_id)), here)?;
+                check(
+                    !documents[..at].iter().any(|previous| {
+                        previous.source_id == document.source_id
+                            && previous.root_id == document.root_id
+                    }),
+                    here,
+                )?;
             }
         }
         check_deadline(self.deadline_ms)?;

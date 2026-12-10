@@ -1,6 +1,9 @@
 //! The Arrow table of prepared rows: vector columns, the schema and attribute columns.
 
-use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::builder::{
+    BooleanBuilder, FixedSizeBinaryBuilder, Float64Builder, Int64Builder, ListBuilder,
+    StringBuilder, TimestampMicrosecondBuilder, UInt64Builder,
+};
 use arrow_array::types::{Float16Type, Float32Type};
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array,
@@ -8,7 +11,12 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
+use fyrr_core::attributes::{
+    AttributeArray as A, AttributeError, AttributeSchema, AttributeType as T, AttributeValue as V,
+    ElementType, check_name, check_value,
+};
 use fyrr_core::config::DenseElement;
+use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// The `vector` column of `rows`, in the namespace's element type.
@@ -165,56 +173,55 @@ pub(crate) fn string_lists<'a>(
 /// Typed attribute columns, built row by row from the values of a request, in
 /// the order of `order`.
 pub(crate) struct AttributeColumns {
-    order: Vec<String>,
-    schema: fyrr_core::attributes::AttributeSchema,
-    columns: Vec<Vec<fyrr_core::attributes::AttributeValue>>,
+    columns: Vec<AttributeColumn>,
 }
+
+struct AttributeColumn {
+    name: String,
+    kind: T,
+    name_check: Result<(), AttributeError>,
+    values: Vec<V>,
+}
+
 impl AttributeColumns {
-    pub(crate) fn new(schema: &fyrr_core::attributes::AttributeSchema, order: Vec<String>) -> Self {
-        Self {
-            columns: vec![Vec::new(); order.len()],
-            order,
-            schema: schema.clone(),
-        }
+    pub(crate) fn new(schema: &AttributeSchema, order: Vec<String>) -> Self {
+        let columns = order
+            .into_iter()
+            .map(|name| AttributeColumn {
+                kind: schema[&name],
+                name_check: check_name(&name),
+                name,
+                values: Vec::new(),
+            })
+            .collect();
+        Self { columns }
     }
 
     /// One row: each attribute of the schema takes its value from `values`, or
     /// is null. A value that does not fit its attribute is an error and the
     /// columns are not to be used.
-    pub(crate) fn push(
-        &mut self,
-        values: &serde_json::Map<String, serde_json::Value>,
-    ) -> std::result::Result<(), fyrr_core::attributes::AttributeError> {
-        for (name, column) in self.order.iter().zip(&mut self.columns) {
-            column.push(fyrr_core::attributes::resolve(
-                &mut self.schema,
-                name,
-                values.get(name).unwrap_or(&serde_json::Value::Null),
-            )?);
+    pub(crate) fn push(&mut self, values: &Map<String, Value>) -> Result<(), AttributeError> {
+        for column in &mut self.columns {
+            column.name_check?;
+            column.values.push(match values.get(&column.name) {
+                None | Some(Value::Null) => V::Null,
+                Some(value) => check_value(column.kind, value)?,
+            });
         }
         Ok(())
     }
 
     pub(crate) fn finish(self) -> Vec<(String, ArrayRef)> {
-        let schema = self.schema;
-        self.order
+        self.columns
             .into_iter()
-            .zip(self.columns)
-            .map(|(name, values)| {
-                let column = attribute_array(schema[&name], values);
-                (name, column)
-            })
+            .map(|column| (column.name, attribute_array(column.kind, column.values)))
             .collect()
     }
 }
 
 /// The column of an attribute of type `kind`: each of `values` is of that type,
 /// or null.
-pub(super) fn attribute_array(
-    kind: fyrr_core::attributes::AttributeType,
-    values: Vec<fyrr_core::attributes::AttributeValue>,
-) -> ArrayRef {
-    use fyrr_core::attributes::{AttributeType as T, AttributeValue as V};
+fn attribute_array(kind: T, values: Vec<V>) -> ArrayRef {
     match kind {
         T::String => Arc::new(StringArray::from_iter(values.iter().map(|v| match v {
             V::String(text) => Some(text.as_str()),
@@ -258,28 +265,68 @@ pub(super) fn attribute_array(
             _ => None,
         }))),
         T::Array(element) => {
-            let lengths: Vec<usize> = values
-                .iter()
-                .map(|v| match v {
-                    V::Array(items) => items.len(),
-                    _ => 0,
-                })
-                .collect();
+            let lengths = values.iter().map(|v| match v {
+                V::Array(items) => items.len(),
+                _ => 0,
+            });
             let present = NullBuffer::from_iter(values.iter().map(|v| matches!(v, V::Array(_))));
-            // The elements move out of the values: they are not copied.
-            let items: Vec<V> = values
-                .into_iter()
-                .flat_map(|v| match v {
-                    V::Array(items) => items,
-                    _ => Vec::new(),
-                })
-                .collect();
+            let offsets = OffsetBuffer::from_lengths(lengths);
+            let count = offsets.last().copied().unwrap_or_default() as usize;
             Arc::new(ListArray::new(
                 Arc::new(Field::new("item", element.scalar().arrow_type(), false)),
-                OffsetBuffer::from_lengths(lengths),
-                attribute_array(element.scalar(), items),
+                offsets,
+                attribute_list_items(element, &values, count),
                 Some(present),
             ))
         }
+    }
+}
+
+fn attribute_list_items(element: ElementType, values: &[V], count: usize) -> ArrayRef {
+    macro_rules! build {
+        ($variant:ident, $builder:expr, |$out:ident, $items:ident| $append:expr) => {{
+            let mut $out = $builder;
+            for value in values {
+                if let V::Array(A::$variant($items)) = value {
+                    $append;
+                }
+            }
+            Arc::new($out.finish())
+        }};
+    }
+    match element {
+        ElementType::String => build!(
+            String,
+            StringBuilder::with_capacity(count, 0),
+            |out, items| {
+                for item in items {
+                    out.append_value(item);
+                }
+            }
+        ),
+        ElementType::Int => build!(Int, Int64Builder::with_capacity(count), |out, items| out
+            .append_slice(items)),
+        ElementType::Uint => build!(Uint, UInt64Builder::with_capacity(count), |out, items| out
+            .append_slice(items)),
+        ElementType::Float => build!(Float, Float64Builder::with_capacity(count), |out, items| {
+            out.append_slice(items);
+        }),
+        ElementType::Bool => build!(Bool, BooleanBuilder::with_capacity(count), |out, items| out
+            .append_slice(items)),
+        ElementType::Datetime => build!(
+            Datetime,
+            TimestampMicrosecondBuilder::with_capacity(count).with_timezone("UTC"),
+            |out, items| out.append_slice(items)
+        ),
+        ElementType::Uuid => build!(
+            Uuid,
+            FixedSizeBinaryBuilder::with_capacity(count, 16),
+            |out, items| {
+                for item in items {
+                    out.append_value(item)
+                        .unwrap_or_else(|_| unreachable!("UUIDs are 16 bytes"));
+                }
+            }
+        ),
     }
 }

@@ -618,7 +618,7 @@ fn every_language_the_settings_offer_has_a_stemmer_and_stop_words_and_is_documen
     let docs = std::fs::read_to_string(repo().join("docs/tuning.md")).unwrap();
     for language in Language::ALL {
         let params = InvertedIndexParams::default()
-            .language(&language.lance_name())
+            .language(language.lance_name())
             .unwrap()
             .stem(true)
             .remove_stop_words(true);

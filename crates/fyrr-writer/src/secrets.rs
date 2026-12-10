@@ -338,11 +338,7 @@ pub(crate) fn worker_credentials(
         .ok_or(WriterError::SourceUnavailable)?;
     let mut found = Vec::new();
     for table in [&source.settings, &source.scope] {
-        fyrr_core::config::env_references(
-            "",
-            &serde_json::Value::Object(table.clone()),
-            &mut found,
-        );
+        fyrr_core::config::env_references("", table, &mut found);
     }
     let referenced: std::collections::BTreeSet<_> =
         found.into_iter().map(|(_, name)| name).collect();

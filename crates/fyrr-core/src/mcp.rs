@@ -74,10 +74,11 @@ impl Serialize for McpTime {
 
 impl<'de> Deserialize<'de> for McpTime {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        DateTime::parse_from_rfc3339(&text)
-            .map(|time| Self(time.with_timezone(&Utc)))
-            .map_err(|_| serde::de::Error::custom("expected an RFC 3339 date-time"))
+        crate::deserialize_text(deserializer, |text| {
+            DateTime::parse_from_rfc3339(text)
+                .map(|time| Self(time.with_timezone(&Utc)))
+                .map_err(|_| "expected an RFC 3339 date-time")
+        })
     }
 }
 
@@ -725,6 +726,10 @@ mod tests {
         assert_eq!(
             time("2026-09-30T09:41:12.000000700Z").to_string(),
             "2026-09-30T09:41:12Z"
+        );
+        assert_eq!(
+            serde_json::from_str::<McpTime>(r#""2026-09-30\u005409:41:12Z""#).unwrap(),
+            time("2026-09-30T09:41:12Z")
         );
         assert!(serde_json::from_value::<McpTime>(json!("2026-09-30 09:41")).is_err());
     }

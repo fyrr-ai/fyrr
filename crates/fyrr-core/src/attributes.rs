@@ -277,14 +277,18 @@ pub fn indexes_present(
     analyzer: impl Fn(&str) -> Option<Analyzer>,
 ) -> AttributeIndexes {
     let mut present = AttributeIndexes::new();
-    for (name, _, option, index) in possible_indexes(attributes) {
-        let entry = present.entry(name.to_owned()).or_default();
-        entry.set(option, has(&index));
-        if option == IndexOption::FullText && entry.full_text {
-            entry.analyzer = analyzer(name);
+    for (name, kind) in attributes {
+        let mut entry = AttributeIndex::default();
+        for option in IndexOption::ALL.into_iter().filter(|o| kind.supports(*o)) {
+            entry.set(option, has(&attribute_index_name(name, option)));
+            if option == IndexOption::FullText && entry.full_text {
+                entry.analyzer = analyzer(name);
+            }
+        }
+        if entry != AttributeIndex::default() {
+            present.insert(name.clone(), entry);
         }
     }
-    present.retain(|_, options| *options != AttributeIndex::default());
     present
 }
 
@@ -318,8 +322,37 @@ pub enum AttributeValue {
     Uint(u64),
     Uuid([u8; 16]),
     Bytes(Vec<u8>),
-    /// The elements of an array, each a scalar.
-    Array(Vec<AttributeValue>),
+    Array(AttributeArray),
+}
+
+/// A checked array of non-null elements of one scalar type.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AttributeArray {
+    String(Vec<String>),
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    Bool(Vec<bool>),
+    /// UTC microseconds.
+    Datetime(Vec<i64>),
+    Uint(Vec<u64>),
+    Uuid(Vec<[u8; 16]>),
+}
+
+impl AttributeArray {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::String(items) => items.len(),
+            Self::Int(items) | Self::Datetime(items) => items.len(),
+            Self::Float(items) => items.len(),
+            Self::Bool(items) => items.len(),
+            Self::Uint(items) => items.len(),
+            Self::Uuid(items) => items.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Declares [`AttributeError`] with its codes and [`AttributeError::ALL`] from one
@@ -362,7 +395,7 @@ attribute_errors! {
 /// A name is a lowercase letter followed by lowercase letters, digits and `_`,
 /// at most [`MAX_NAME_BYTES`]: a Lance column name that needs
 /// no quoting. A built-in column name or a leading `_` is reserved.
-pub(crate) fn check_name(name: &str) -> Result<(), AttributeError> {
+pub fn check_name(name: &str) -> Result<(), AttributeError> {
     if name.starts_with('_') || BUILT_IN_COLUMNS.contains(&name) {
         return Err(AttributeError::NameReserved);
     }
@@ -511,15 +544,20 @@ pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
 
 /// A UUID as 8-4-4-4-12 lowercase hexadecimal digits.
 pub fn format_uuid(bytes: [u8; 16]) -> String {
-    let hex = hex::encode(bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
+    let mut text = [b'-'; 36];
+    for (input, output) in [
+        (0..4, 0..8),
+        (4..6, 9..13),
+        (6..8, 14..18),
+        (8..10, 19..23),
+        (10..16, 24..36),
+    ] {
+        hex::encode_to_slice(&bytes[input], &mut text[output])
+            .unwrap_or_else(|_| unreachable!("UUID group widths are fixed"));
+    }
+    str::from_utf8(&text)
+        .unwrap_or_else(|_| unreachable!("hexadecimal digits and hyphens are ASCII"))
+        .to_owned()
 }
 
 /// The type of the elements an undeclared attribute takes from its first value.
@@ -548,53 +586,74 @@ fn inferred(value: &serde_json::Value) -> Result<Option<AttributeType>, Attribut
     }
 }
 
-/// One scalar value of the type `kind`.
-fn scalar(
+fn bounded_text(value: &serde_json::Value) -> Result<&str, AttributeError> {
+    let text = value.as_str().ok_or(AttributeError::TypeMismatch)?;
+    if text.len() > MAX_VALUE_BYTES {
+        return Err(AttributeError::ValueTooLarge);
+    }
+    Ok(text)
+}
+
+/// Checks a value against the type of an already known attribute.
+pub fn check_value(
     kind: AttributeType,
     value: &serde_json::Value,
 ) -> Result<AttributeValue, AttributeError> {
     use serde_json::Value;
-    let bounded = |text: &str| {
-        if text.len() > MAX_VALUE_BYTES {
-            Err(AttributeError::ValueTooLarge)
-        } else {
-            Ok(())
-        }
+    let mismatch = AttributeError::TypeMismatch;
+    let invalid = AttributeError::ValueInvalid;
+    let string = |v: &Value| bounded_text(v).map(str::to_owned);
+    let int = |v: &Value| {
+        v.as_number()
+            .filter(|n| !n.is_f64())
+            .ok_or(mismatch)?
+            .as_i64()
+            .ok_or(invalid)
     };
+    let uint = |v: &Value| {
+        v.as_number()
+            .filter(|n| !n.is_f64())
+            .ok_or(mismatch)?
+            .as_u64()
+            .ok_or(invalid)
+    };
+    let float = |v: &Value| v.as_number().ok_or(mismatch)?.as_f64().ok_or(invalid);
+    let boolean = |v: &Value| v.as_bool().ok_or(mismatch);
+    let datetime = |v: &Value| {
+        DateTime::parse_from_rfc3339(bounded_text(v)?)
+            .map(|time| time.timestamp_micros())
+            .map_err(|_| invalid)
+    };
+    let uuid = |v: &Value| parse_uuid(v.as_str().ok_or(mismatch)?).ok_or(invalid);
     Ok(match (kind, value) {
-        (AttributeType::String, Value::String(text)) => {
-            bounded(text)?;
-            AttributeValue::String(text.clone())
+        (_, Value::Null) => AttributeValue::Null,
+        (AttributeType::String, _) => AttributeValue::String(string(value)?),
+        (AttributeType::Int, _) => AttributeValue::Int(int(value)?),
+        (AttributeType::Uint, _) => AttributeValue::Uint(uint(value)?),
+        (AttributeType::Float, _) => AttributeValue::Float(float(value)?),
+        (AttributeType::Bool, _) => AttributeValue::Bool(boolean(value)?),
+        (AttributeType::Datetime, _) => AttributeValue::Datetime(datetime(value)?),
+        (AttributeType::Uuid, _) => AttributeValue::Uuid(uuid(value)?),
+        (AttributeType::Bytes, _) => {
+            AttributeValue::Bytes(STANDARD.decode(bounded_text(value)?).map_err(|_| invalid)?)
         }
-        (AttributeType::Int, Value::Number(number)) if !number.is_f64() => {
-            // An integer above `i64::MAX` is a number of this type that does not fit.
-            AttributeValue::Int(number.as_i64().ok_or(AttributeError::ValueInvalid)?)
+        (AttributeType::Array(element), Value::Array(items)) => {
+            macro_rules! typed_array {
+                ($variant:ident, $parse:ident) => {
+                    AttributeArray::$variant(items.iter().map($parse).collect::<Result<_, _>>()?)
+                };
+            }
+            AttributeValue::Array(match element {
+                ElementType::String => typed_array!(String, string),
+                ElementType::Int => typed_array!(Int, int),
+                ElementType::Uint => typed_array!(Uint, uint),
+                ElementType::Float => typed_array!(Float, float),
+                ElementType::Bool => typed_array!(Bool, boolean),
+                ElementType::Datetime => typed_array!(Datetime, datetime),
+                ElementType::Uuid => typed_array!(Uuid, uuid),
+            })
         }
-        (AttributeType::Uint, Value::Number(number)) if !number.is_f64() => {
-            AttributeValue::Uint(number.as_u64().ok_or(AttributeError::ValueInvalid)?)
-        }
-        (AttributeType::Float, Value::Number(number)) => {
-            AttributeValue::Float(number.as_f64().ok_or(AttributeError::ValueInvalid)?)
-        }
-        (AttributeType::Bool, Value::Bool(flag)) => AttributeValue::Bool(*flag),
-        (AttributeType::Datetime, Value::String(text)) => {
-            bounded(text)?;
-            let time =
-                DateTime::parse_from_rfc3339(text).map_err(|_| AttributeError::ValueInvalid)?;
-            AttributeValue::Datetime(time.timestamp_micros())
-        }
-        (AttributeType::Uuid, Value::String(text)) => {
-            AttributeValue::Uuid(parse_uuid(text).ok_or(AttributeError::ValueInvalid)?)
-        }
-        (AttributeType::Bytes, Value::String(text)) => {
-            bounded(text)?;
-            AttributeValue::Bytes(
-                STANDARD
-                    .decode(text)
-                    .map_err(|_| AttributeError::ValueInvalid)?,
-            )
-        }
-        _ => return Err(AttributeError::TypeMismatch),
+        (AttributeType::Array(_), _) => return Err(mismatch),
     })
 }
 
@@ -609,7 +668,6 @@ pub fn resolve(
     name: &str,
     value: &serde_json::Value,
 ) -> Result<AttributeValue, AttributeError> {
-    use serde_json::Value;
     check_name(name)?;
     if value.is_null() {
         return Ok(AttributeValue::Null);
@@ -621,15 +679,7 @@ pub fn resolve(
     if declared.is_none() && schema.len() >= MAX_ATTRIBUTES {
         return Err(AttributeError::TooMany);
     }
-    let typed = match (kind, value) {
-        (AttributeType::Array(element), Value::Array(items)) => AttributeValue::Array(
-            items
-                .iter()
-                .map(|item| scalar(element.scalar(), item))
-                .collect::<Result<_, _>>()?,
-        ),
-        _ => scalar(kind, value)?,
-    };
+    let typed = check_value(kind, value)?;
     // A declared attribute is in `schema` already: its name is not copied.
     if declared.is_none() {
         schema.insert(name.to_owned(), kind);
@@ -743,24 +793,46 @@ mod tests {
     #[test]
     fn an_undeclared_array_takes_its_type_from_its_first_element() {
         let mut schema = AttributeSchema::new();
-        for (name, value, element) in [
-            ("a", json!(["x", "y"]), ElementType::String),
-            ("b", json!([1, 2]), ElementType::Int),
-            ("c", json!([1.5]), ElementType::Float),
-            ("d", json!([true, false]), ElementType::Bool),
+        for (name, value, element, items) in [
+            (
+                "a",
+                json!(["x", "y"]),
+                ElementType::String,
+                AttributeArray::String(vec!["x".into(), "y".into()]),
+            ),
+            (
+                "b",
+                json!([1, 2]),
+                ElementType::Int,
+                AttributeArray::Int(vec![1, 2]),
+            ),
+            (
+                "c",
+                json!([1.5]),
+                ElementType::Float,
+                AttributeArray::Float(vec![1.5]),
+            ),
+            (
+                "d",
+                json!([true, false]),
+                ElementType::Bool,
+                AttributeArray::Bool(vec![true, false]),
+            ),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 resolve(&mut schema, name, &value),
-                Ok(AttributeValue::Array(items)) if items.len() == value.as_array().unwrap().len()
-            ));
+                Ok(AttributeValue::Array(items))
+            );
             assert_eq!(schema[name], AttributeType::Array(element));
         }
         // The first element decides: a later one of another type does not fit.
-        assert_eq!(
-            resolve(&mut schema, "e", &json!([1, "x"])),
-            Err(AttributeError::TypeMismatch)
-        );
-        assert!(!schema.contains_key("e"));
+        for value in [json!([1, "x"]), json!([1, null]), json!([1, [2]])] {
+            assert_eq!(
+                resolve(&mut schema, "e", &value),
+                Err(AttributeError::TypeMismatch)
+            );
+            assert!(!schema.contains_key("e"));
+        }
         // An empty array tells nothing of its elements.
         assert_eq!(
             resolve(&mut schema, "f", &json!([])),
@@ -802,6 +874,7 @@ mod tests {
             ]),
             "each group lands in its own bytes"
         );
+        assert_eq!(format_uuid(parse_uuid(uuid).unwrap()), uuid);
         // Every hyphen is checked: a hex digit in its place keeps 36 bytes and valid groups.
         for at in [8, 13, 18, 23] {
             let mut text = uuid.as_bytes().to_vec();
@@ -819,17 +892,18 @@ mod tests {
         );
         assert_eq!(
             resolve(&mut schema, "ids", &json!([uuid, uuid])),
-            Ok(AttributeValue::Array(vec![
-                AttributeValue::Uuid(
-                    parse_uuid(uuid).unwrap()
-                );
+            Ok(AttributeValue::Array(AttributeArray::Uuid(vec![
+                parse_uuid(
+                    uuid
+                )
+                .unwrap();
                 2
-            ]))
+            ])))
         );
         // A declared array takes an empty array, stored as one.
         assert_eq!(
             resolve(&mut schema, "tags", &json!([])),
-            Ok(AttributeValue::Array(vec![]))
+            Ok(AttributeValue::Array(AttributeArray::String(vec![])))
         );
         for (name, value, error) in [
             ("big", json!(-1), AttributeError::ValueInvalid),
@@ -1325,25 +1399,26 @@ mod tests {
 
     /// Whether a value resolved for an attribute of `kind` is of that type.
     fn of_type(kind: AttributeType, value: &AttributeValue) -> bool {
-        use AttributeValue as V;
-        match (kind, value) {
-            (_, V::Null) => true,
-            (AttributeType::Array(element), V::Array(items)) => {
-                items
-                    .iter()
-                    .all(|item| !matches!(item, V::Null | V::Array(_)))
-                    && items.iter().all(|item| of_type(element.scalar(), item))
-            }
-            (AttributeType::String, V::String(_))
-            | (AttributeType::Int, V::Int(_))
-            | (AttributeType::Float, V::Float(_))
-            | (AttributeType::Bool, V::Bool(_))
-            | (AttributeType::Datetime, V::Datetime(_))
-            | (AttributeType::Uint, V::Uint(_))
-            | (AttributeType::Uuid, V::Uuid(_))
-            | (AttributeType::Bytes, V::Bytes(_)) => true,
-            _ => false,
-        }
+        use {AttributeArray as A, AttributeType as T, AttributeValue as V, ElementType as E};
+        matches!(
+            (kind, value),
+            (_, V::Null)
+                | (T::Array(E::String), V::Array(A::String(_)))
+                | (T::Array(E::Int), V::Array(A::Int(_)))
+                | (T::Array(E::Float), V::Array(A::Float(_)))
+                | (T::Array(E::Bool), V::Array(A::Bool(_)))
+                | (T::Array(E::Datetime), V::Array(A::Datetime(_)))
+                | (T::Array(E::Uint), V::Array(A::Uint(_)))
+                | (T::Array(E::Uuid), V::Array(A::Uuid(_)))
+                | (T::String, V::String(_))
+                | (T::Int, V::Int(_))
+                | (T::Float, V::Float(_))
+                | (T::Bool, V::Bool(_))
+                | (T::Datetime, V::Datetime(_))
+                | (T::Uint, V::Uint(_))
+                | (T::Uuid, V::Uuid(_))
+                | (T::Bytes, V::Bytes(_))
+        )
     }
 
     /// Over generated schemas, names and values: a refused value leaves the

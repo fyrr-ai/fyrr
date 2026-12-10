@@ -1740,6 +1740,14 @@ fn config_unit_roundtrip_cases() {
     for bad in ["", "MiB", "1.5MiB", "1MB", "1 MiB", "-1"] {
         assert!(bad.parse::<ByteSize>().is_err(), "{bad}");
     }
+    assert_eq!(
+        serde_json::from_str::<ConfigDuration>(r#""30\u0073""#).unwrap(),
+        ConfigDuration::from_secs(30)
+    );
+    assert_eq!(
+        serde_json::from_str::<ByteSize>(r#""64\u004biB""#).unwrap(),
+        ByteSize::kib(64)
+    );
 }
 
 /// A snapshot file's builder's clock is taken to run ahead by at most a day.
