@@ -337,13 +337,7 @@ impl Table {
             .unwrap_or_default()
     }
 
-    /// Bytes of the levels kept so far.
-    pub fn kept_bytes(&self) -> usize {
-        self.kept.iter().flatten().map(Vec::len).sum()
-    }
-
-    /// Bytes allocated for the levels kept so far: at least
-    /// [`Table::kept_bytes`].
+    /// Bytes allocated for the levels kept so far.
     pub fn kept_capacity(&self) -> usize {
         self.kept.iter().flatten().map(Vec::capacity).sum()
     }

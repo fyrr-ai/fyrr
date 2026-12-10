@@ -1,5 +1,4 @@
 //! Helpers shared by the fyrr-core integration tests.
-#![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
@@ -66,7 +65,6 @@ pub fn assert_valid(schema_path: &str, instance: &Value, what: &str) {
 /// Calls `$check::<T>()` once for every stored contract type and yields the
 /// results in an array: the one inventory of the schema, golden-fixture and
 /// version checks. A fixture directory and a schema are named after `T::NAME`.
-#[allow(unused_macros)]
 macro_rules! for_each_contract {
     ($check:ident) => {
         [
@@ -86,7 +84,6 @@ macro_rules! for_each_contract {
         ]
     };
 }
-#[allow(unused_imports)]
 pub(crate) use for_each_contract;
 
 /// One step of a path into a document a schema describes.
