@@ -171,11 +171,9 @@ fn rows(range: std::ops::Range<usize>) -> RecordBatch {
 
 /// Three indexed fragments, then (when `tail`) one fragment the indexes do
 /// not cover, then deletions in indexed and unindexed fragments.
-async fn fixture(name: &str, tail: bool) -> (Dataset, std::path::PathBuf) {
+async fn fixture(name: &str, tail: bool) -> (crate::test_support::TempDir, Dataset) {
     use lance::index::DatasetIndexExt;
-    let root = crate::repo()
-        .join("target/lance-pin")
-        .join(format!("filter-selection-{name}-{}", std::process::id()));
+    let root = crate::test_support::TempDir::lance_pin(&format!("filter-selection-{name}"));
     let params = |mode| WriteParams {
         mode,
         max_rows_per_file: 40,
@@ -245,7 +243,7 @@ async fn fixture(name: &str, tail: bool) -> (Dataset, std::path::PathBuf) {
         .delete("author = 'a4' AND project = 'p1'")
         .await
         .unwrap();
-    (dataset, root)
+    (root, dataset)
 }
 
 /// The admission predicate of each subject, in the shapes `predicate` and
@@ -444,7 +442,7 @@ async fn oracle(dataset: &Dataset, predicate: &str, eligible: &RowAddrMask) -> R
 #[tokio::test]
 async fn selection_equals_the_masked_scan_for_every_subject_and_filter() {
     for tail in [false, true] {
-        let (dataset, root) = fixture(if tail { "tail" } else { "indexed" }, tail).await;
+        let (_root, dataset) = fixture(if tail { "tail" } else { "indexed" }, tail).await;
         let mut nonempty = 0;
         for (subject, admission_predicate, hidden) in subjects() {
             let eligible = admission(&dataset, &admission_predicate, &hidden).await;
@@ -483,7 +481,6 @@ async fn selection_equals_the_masked_scan_for_every_subject_and_filter() {
             tail,
             "rows of the unindexed fragment are selected"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -492,7 +489,7 @@ async fn selection_equals_the_masked_scan_for_every_subject_and_filter() {
 #[tokio::test]
 async fn a_row_id_admission_scan_selects_the_rows_of_the_source_scan() {
     for tail in [false, true] {
-        let (dataset, root) = fixture(if tail { "ids-tail" } else { "ids" }, tail).await;
+        let (_root, dataset) = fixture(if tail { "ids-tail" } else { "ids" }, tail).await;
         for (subject, predicate, _) in subjects() {
             let mut scan = dataset.scan();
             scan.project::<&str>(&[]).unwrap();
@@ -510,13 +507,12 @@ async fn a_row_id_admission_scan_selects_the_rows_of_the_source_scan() {
                 "tail={tail} subject={subject}"
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
 #[tokio::test]
 async fn selection_reads_the_scalar_indexes_and_not_the_admitted_rows() {
-    let (dataset, root) = fixture("plan", false).await;
+    let (_root, dataset) = fixture("plan", false).await;
     let (_, admission_predicate, hidden) = subjects().remove(0);
     let eligible = admission(&dataset, &admission_predicate, &hidden).await;
     assert!(eligible.max_len().unwrap_or(0) > 100, "a broad admission");
@@ -552,12 +548,11 @@ async fn selection_reads_the_scalar_indexes_and_not_the_admitted_rows() {
             && !analysis.contains("bytes_read=0,"),
         "the masked scan reads the filter columns of every admitted row: {analysis}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn selection_refuses_a_row_outside_the_admission() {
-    let (dataset, root) = fixture("closed", true).await;
+    let (_root, dataset) = fixture("closed", true).await;
     let (_, admission_predicate, hidden) = subjects().remove(0);
     let eligible = admission(&dataset, &admission_predicate, &hidden).await;
     let predicate = format!("({admission_predicate}) AND (source_id IN ('s0'))");
@@ -581,14 +576,13 @@ async fn selection_refuses_a_row_outside_the_admission() {
             .unwrap_err(),
         AuthorizationUnavailable
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The eight search arguments compile to the tree, and the tree to the rows
 /// their former SQL selected.
 #[tokio::test]
 async fn the_search_arguments_select_the_rows_of_their_former_sql() {
-    let (dataset, root) = fixture("arguments", true).await;
+    let (_root, dataset) = fixture("arguments", true).await;
     let (_, admission_predicate, hidden) = subjects().remove(0);
     let eligible = admission(&dataset, &admission_predicate, &hidden).await;
     let at = |hours: i64| {
@@ -640,7 +634,6 @@ async fn the_search_arguments_select_the_rows_of_their_former_sql() {
         assert!(!selected.is_empty(), "{name}");
         assert_eq!(selected, select(&old.1).await, "{name}: {sql}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The rows (by their number in `rows`) that a filter selects.
@@ -661,7 +654,7 @@ async fn selected_numbers(dataset: &Dataset, filter: &str) -> BTreeSet<usize> {
 /// pattern character for syntax.
 #[tokio::test]
 async fn a_text_test_selects_the_rows_whose_text_it_names() {
-    let (dataset, root) = fixture("text", true).await;
+    let (_root, dataset) = fixture("text", true).await;
     let live = |row: &usize| !(row % 5 == 4 && row % 4 == 1);
     let all: Vec<usize> = (0..INDEXED_ROWS + TAIL_ROWS).filter(live).collect();
     let on = |op: &str, value: &str| json!({"field":"note","op":op,"value":value});
@@ -782,7 +775,6 @@ async fn a_text_test_selects_the_rows_whose_text_it_names() {
             "{name}: {sql}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What a text test compiles to, what it refuses, and the bounds of an
@@ -912,7 +904,7 @@ fn a_text_test_compiles_to_one_call_and_refuses_what_it_cannot_bound() {
 /// and `not` of a comparison do not turn it into a match.
 #[tokio::test]
 async fn a_missing_attribute_matches_only_a_null_test() {
-    let (dataset, root) = fixture("nulls", true).await;
+    let (_root, dataset) = fixture("nulls", true).await;
     let live = |row: &usize| !(row % 5 == 4 && row % 4 == 1);
     let all: Vec<usize> = (0..INDEXED_ROWS + TAIL_ROWS).filter(live).collect();
     let on_rank =
@@ -999,7 +991,6 @@ async fn a_missing_attribute_matches_only_a_null_test() {
             "{name}: {sql}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1074,7 +1065,7 @@ fn a_value_of_the_wrong_type_or_field_is_invalid_argument() {
 /// plan without a refine step reads no row. An `or` needs every side indexed.
 #[tokio::test]
 async fn an_or_is_answered_from_indexes_only_when_every_side_is_indexed() {
-    let (dataset, root) = fixture("plan-or", false).await;
+    let (_root, dataset) = fixture("plan-or", false).await;
     let (_, admission_predicate, _) = subjects().remove(0);
     let on = |field: &str, op: &str, value: serde_json::Value| json!({"field":field,"op":op,"value":value});
     for (name, tree, from_indexes) in [
@@ -1116,7 +1107,6 @@ async fn an_or_is_answered_from_indexes_only_when_every_side_is_indexed() {
             "{name}: {plan}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A filter whose SQL Lance refuses when it plans the scan answers
@@ -1125,7 +1115,7 @@ async fn an_or_is_answered_from_indexes_only_when_every_side_is_indexed() {
 /// times of years Lance cannot plan (#399 N129), so the SQL is written here.
 #[tokio::test]
 async fn a_predicate_lance_refuses_is_an_incompatible_index() {
-    let (dataset, root) = fixture("refused", true).await;
+    let (_root, dataset) = fixture("refused", true).await;
     let admitted = admission(&dataset, "true", &[]).await;
     for time in [
         "-0001-12-31 23:00:00.000000",
@@ -1137,7 +1127,6 @@ async fn a_predicate_lance_refuses_is_an_incompatible_index() {
             assert_eq!(refused.err(), Some(IncompatibleIndex), "{sql}");
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A time must have a four-digit year in UTC and no leap second for Lance to
@@ -1162,7 +1151,7 @@ async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
             assert_eq!(sql(field, value), Err(InvalidArgument), "{field} {value}");
         }
     }
-    let (dataset, root) = fixture("years", true).await;
+    let (_root, dataset) = fixture("years", true).await;
     let admitted = admission(&dataset, "true", &[]).await;
     for (value, all) in [
         ("0000-01-01T00:00:00Z", true),
@@ -1174,7 +1163,6 @@ async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
         let selected = PreparedReader::filter_rows(&dataset, &sql, &admitted).await;
         assert_eq!(!rows_of(&selected.unwrap()).is_empty(), all, "{sql}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A text test done on the strings themselves.
