@@ -2182,6 +2182,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         stage_trace: None,
         config: config.clone(),
         process_config: config.clone(),
+        unmirrored: Arc::clone(&dataset),
         dataset,
         manifest,
         head,
