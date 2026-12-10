@@ -472,11 +472,12 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         ("declared-count", "r3"),
         ("duplicate-records", "r4"),
         ("another-file", "r5"),
-        ("nested-file", "r6"),
-        ("percent-file", "r7"),
-        ("tilde-file", "r8"),
-        ("dots-file", "r9"),
-        ("parent-file", "r10"),
+        ("not-a-fragment", "r6"),
+        ("nested-file", "r7"),
+        ("percent-file", "r8"),
+        ("tilde-file", "r9"),
+        ("dots-file", "r10"),
+        ("parent-file", "r11"),
     ] {
         input(
             &root,
@@ -492,7 +493,9 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         let EnvelopePayload::Content(payload) = &mut envelope.payload else {
             unreachable!()
         };
-        if case.ends_with("-file") {
+        if case == "not-a-fragment" {
+            payload.fragments[0].lance_fragment = json!({"not": "a fragment"});
+        } else if case.ends_with("-file") {
             point_at_copy(store.as_ref(), &ns, payload, case, &format!("{case}.lance")).await;
         } else {
             payload.documents[0].records += 1;
@@ -510,9 +513,11 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
             (false, true),
             "{case}"
         );
-        if case.ends_with("-file") {
+        if case.ends_with("-file") || case == "not-a-fragment" {
             let reason = rejected_for(store.as_ref(), &ns, &envelope.envelope_id).await;
             assert_eq!(reason, "changed_rows_invalid", "{case}");
+        }
+        if case.ends_with("-file") {
             refused = Some((path, envelope));
         }
         assert_eq!(rows(&worker).await.num_rows(), 2);

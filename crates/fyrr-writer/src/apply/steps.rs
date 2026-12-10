@@ -4,13 +4,11 @@ use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator};
 use fyrr_core::config::Config;
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
+use lance::table::format::Fragment;
 
 /// Writes `rows` in [`Steps`]: the caller stages them as one change of the
 /// dataset, so what it rewrites is never refused for its size.
-pub(crate) async fn write_rows(
-    config: &Config,
-    rows: Vec<RecordBatch>,
-) -> Result<Vec<serde_json::Value>> {
+pub(crate) async fn write_rows(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<Fragment>> {
     let mut steps = Steps::default();
     for row in rows {
         steps.push(config, row).await?;
@@ -19,10 +17,7 @@ pub(crate) async fn write_rows(
 }
 
 /// Writes `rows` as data files, unbounded: the caller bounds what it holds.
-async fn write_fragments(
-    config: &Config,
-    rows: Vec<RecordBatch>,
-) -> Result<Vec<serde_json::Value>> {
+async fn write_fragments(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<Fragment>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -65,10 +60,7 @@ async fn write_fragments(
                 .map_err(|_| WriterError::FragmentWriteFailed)?,
         );
     }
-    fragments
-        .into_iter()
-        .map(|f| serde_json::to_value(f).map_err(|_| WriterError::PreparedFragmentInvalid))
-        .collect()
+    Ok(fragments)
 }
 
 pub(crate) const ROW_OVERHEAD_BYTES: u64 = 16384;
@@ -168,7 +160,7 @@ pub(crate) struct Steps {
     /// The bytes of each column of strings held, and their bound.
     pub(super) columns: Vec<u64>,
     pub(super) column: u64,
-    pub(super) fragments: Vec<serde_json::Value>,
+    pub(super) fragments: Vec<Fragment>,
 }
 
 impl Default for Steps {
@@ -232,7 +224,7 @@ impl Steps {
     }
 
     /// Writes the step held and gives the fragments of every step.
-    pub(crate) async fn finish(mut self, config: &Config) -> Result<Vec<serde_json::Value>> {
+    pub(crate) async fn finish(mut self, config: &Config) -> Result<Vec<Fragment>> {
         self.fragments
             .extend(write_fragments(config, self.rows).await?);
         Ok(self.fragments)
