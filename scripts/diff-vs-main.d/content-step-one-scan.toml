@@ -1,0 +1,56 @@
+# #1096: the envelopes of one change of the dataset read the stored state once.
+# One content read of eight one-document envelopes, one commit group: a
+# replacement, a delete, a change already served, a change whose expected prior
+# revision does not hold, and four new documents. What is published, refused
+# and served must stay main's; the commit reads the stored rows once, not once
+# for each envelope.
+
+[[expect]]
+match = '^commit the eight \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
+
+[fixture]
+documents = 2
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a to d"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+    { id = "c", revision = "r1", texts = ["fixture document 0 c"] },
+    { id = "d", revision = "r1", texts = ["fixture document 1 d"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+    { id = "c", revision = "p1", readers = ["grp:group"] },
+    { id = "d", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a to d"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "eight one-document envelopes"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 a r2"] }],
+  [{ id = "b", delete = true }],
+  [{ id = "c", revision = "r1", texts = ["fixture document 0 c"] }],
+  [{ id = "d", revision = "r2", expected_prior_revision = "never", texts = ["fixture document 1 d r2"] }],
+  [{ id = "e", revision = "r1", texts = ["fixture document 0 e"] }],
+  [{ id = "f", revision = "r1", texts = ["fixture document 1 f"] }],
+  [{ id = "g", revision = "r1", texts = ["fixture document 0 g"] }],
+  [{ id = "h", revision = "r1", texts = ["fixture document 1 h"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the eight"
+host = "commit"
+run = ["writer", "commit"]

@@ -118,6 +118,11 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),
+    # What a commit step reads of the stored state: counted by
+    # `storage_budget::writer_commands`, and judged per envelope by
+    # `incremental::rights`, whose step loop is `native.rs`.
+    ("crates/fyrr-writer/src/apply/content_apply.rs", ("local storage: writer",)),
+    ("crates/fyrr-writer/src/commit/group/native.rs", INCREMENTAL),
     # Pulling a directory from Keycloak: only the Keycloak fixture's cases
     # (`directory_ops`) read what it keeps of a user.
     ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),

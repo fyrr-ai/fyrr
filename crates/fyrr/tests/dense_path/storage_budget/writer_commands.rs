@@ -298,6 +298,52 @@ async fn a_directory_pull_and_the_commit_after_it_stay_within_their_budget() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A commit step reads the stored state of its envelopes once (#1096): eight
+/// one-document envelopes that replace published documents read the data files
+/// published before them as often as one such envelope does: 5 reads each.
+/// Main read them again for each envelope, 5 reads for one and 19 for eight.
+#[tokio::test]
+#[ignore = "real worker and local storage; scripts/ci"]
+async fn a_commit_step_reads_the_stored_state_once_on_storage() {
+    use super::hosts::worker_sync;
+    use super::incremental_source::{doc, fixture, input, publish};
+    use super::write_service::objects;
+    let (worker, commit, root) = fixture();
+    let text = |n: usize| format!("fixture document {n}");
+    let all: Vec<_> = (0..16)
+        .map(|n| doc(&format!("d{n}"), "r1", &text(n)))
+        .collect();
+    input(&root, json!({"epoch": 1, "content": [all]}));
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    let seen = Seen::default();
+    let (observed, stop, _observer) =
+        behind(root.join("observed.toml"), &unrenewed(&commit), seen.hook());
+    let mut reads = Vec::new();
+    for (epoch, replaced) in [(2, 0..1), (3, 1..9)] {
+        let published: std::collections::BTreeSet<_> = objects(&commit, "dataset.lance/data")
+            .into_iter()
+            .map(|name| format!("GET dataset.lance/data/{name}"))
+            .collect();
+        let envelopes: Vec<_> = replaced
+            .map(|n| json!([doc(&format!("d{n}"), "r2", &text(n + 100))]))
+            .collect();
+        input(&root, json!({"epoch": epoch, "content": envelopes}));
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        let mark = seen.len();
+        success(&observed, &["writer", "commit"]);
+        let requests = seen.all(mark);
+        reads.push(requests.iter().filter(|r| published.contains(*r)).count());
+    }
+    stop.store(true, Ordering::SeqCst);
+    let [one, eight] = reads[..] else {
+        unreachable!()
+    };
+    assert!(one > 0, "reads of published data files: {reads:?}");
+    assert_eq!(eight, one, "reads of published data files: {reads:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Publications a namespace has when a sync worker is first measured, and
 /// when it is measured again after its history has grown.
 const HISTORY: [usize; 2] = [4, 12];

@@ -123,26 +123,33 @@ impl<'a> ContentWork<'a> {
                 // writes before it: it is a change of its own, and so is each run
                 // of the others between such writes.
                 let api = config.namespace.settings.write_api.is_some();
+                // A step reads the stored state once for each run of a page of
+                // roots (#1096), and each envelope writes its own rows, as before.
                 for step in api_steps(&group, api) {
                     let mut roots = BTreeMap::<&str, Vec<String>>::new();
                     let mut fragments = Vec::new();
-                    for envelope in step {
+                    for run in crate::apply::StepState::runs(step) {
                         lease.head().await?;
-                        let (changed, rows, narrowed) = crate::apply::content(
-                            config,
-                            ds,
-                            envelope,
-                            sequence,
-                            rejected,
-                            &mut self.written,
-                        )
-                        .await?;
-                        self.acl_changed |= narrowed;
-                        roots
-                            .entry(&envelope.source_id)
-                            .or_default()
-                            .extend(changed);
-                        fragments.extend(rows);
+                        let mut state = crate::apply::StepState::read(config, ds, run).await?;
+                        for envelope in run {
+                            lease.head().await?;
+                            let (changed, rows, narrowed) = crate::apply::content(
+                                config,
+                                ds,
+                                envelope,
+                                &mut state,
+                                sequence,
+                                rejected,
+                                &mut self.written,
+                            )
+                            .await?;
+                            self.acl_changed |= narrowed;
+                            roots
+                                .entry(&envelope.source_id)
+                                .or_default()
+                                .extend(changed);
+                            fragments.extend(rows);
+                        }
                     }
                     roots.retain(|_, roots| !roots.is_empty());
                     let keys = roots
