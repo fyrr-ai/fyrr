@@ -335,7 +335,7 @@ impl Namespaces {
         let Some(heads) = crate::storage::HeadCache::first(&config).await? else {
             return Ok(None);
         };
-        let identities = known.map_or_else(Arc::default, |known| known.identities.clone());
+        let identities = known.map_or_else(Default::default, |known| known.identities.clone());
         let (store, root) = crate::storage::unopened_store(&config)?;
         let found = Arc::new(Opening {
             admission: admission::Admission::new(

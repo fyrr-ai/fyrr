@@ -18,12 +18,8 @@ impl PreparedReader {
         let read_only = if current.policy == self.head.policy {
             self.policy.read_only
         } else {
-            let mut cached = self.policy_cache.lock().await;
-            if cached
-                .as_ref()
-                .is_none_or(|(pointer, _)| pointer != &current.policy)
-            {
-                let policy = artifact(
+            self.policy_cache
+                .get_or_load(
                     &self.config,
                     self.control_store.as_ref(),
                     &self.control_root,
@@ -31,10 +27,8 @@ impl PreparedReader {
                     &current.policy,
                 )
                 .await
-                .map_err(|_| StorageUnavailable)?;
-                *cached = Some((current.policy.clone(), policy));
-            }
-            cached.as_ref().is_some_and(|(_, policy)| policy.read_only)
+                .map_err(|_| StorageUnavailable)?
+                .read_only
         };
         let manifest = &self.manifest;
         let stats = &manifest.stats;

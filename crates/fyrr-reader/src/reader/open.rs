@@ -115,8 +115,8 @@ impl PreparedReader {
                 )?),
                 Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
                 None,
-                Arc::default(),
-                Arc::default(),
+                Default::default(),
+                Default::default(),
                 crate::storage::HeadCache::new(config),
                 None,
             )
@@ -299,51 +299,23 @@ impl PreparedReader {
         ),
     ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)> {
         let manifest_path = object_store::path::Path::from(format!("{root}/{}", pointer.manifest));
+        let map_artifact_error = |error| match error {
+            crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
+            _ => AuthorizationUnavailable,
+        };
         let (manifest, policy, identity) = tokio::join!(
             read_contract::<ContentManifest>(store, &manifest_path),
             async {
-                let mut cached = policy_cache.lock().await;
-                if cached
-                    .as_ref()
-                    .is_none_or(|(pointer, _)| pointer != &head.policy)
-                {
-                    let policy = artifact::<PolicyArtifact>(
-                        config,
-                        store,
-                        root,
-                        &head.incarnation,
-                        &head.policy,
-                    )
+                policy_cache
+                    .get_or_load(config, store, root, &head.incarnation, &head.policy)
                     .await
-                    .map_err(|error| match error {
-                        crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
-                        _ => AuthorizationUnavailable,
-                    })?;
-                    *cached = Some((head.policy.clone(), policy));
-                }
-                Ok::<_, ReaderError>(cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone())
+                    .map_err(map_artifact_error)
             },
             async {
-                let mut cached = identity_cache.lock().await;
-                if cached
-                    .as_ref()
-                    .is_none_or(|(pointer, _)| pointer != &head.identity)
-                {
-                    let identity = artifact::<IndexedIdentity>(
-                        config,
-                        store,
-                        root,
-                        &head.incarnation,
-                        &head.identity,
-                    )
+                identity_cache
+                    .get_or_load(config, store, root, &head.incarnation, &head.identity)
                     .await
-                    .map_err(|error| match error {
-                        crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
-                        _ => AuthorizationUnavailable,
-                    })?;
-                    *cached = Some((head.identity.clone(), identity));
-                }
-                Ok::<_, ReaderError>(cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone())
+                    .map_err(map_artifact_error)
             },
         );
         let manifest = manifest?;

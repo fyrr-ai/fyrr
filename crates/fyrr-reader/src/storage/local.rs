@@ -383,9 +383,10 @@ impl LocalStore {
         for (path, directory) in directories.iter() {
             sync_file(directory, path).map_err(|error| failure(path, error))?;
         }
-        // Every descriptor goes before any chain opens again.
+        // Every descriptor goes before any chain opens again. Iterate in reverse
+        // BTreeMap order so deeper directories are pruned before their parents.
         let paths: Vec<PathBuf> = std::mem::take(directories).into_keys().collect();
-        for path in paths {
+        for path in paths.into_iter().rev() {
             let Ok(relative) = path.strip_prefix(&self.root_path) else {
                 continue;
             };

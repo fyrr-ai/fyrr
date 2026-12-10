@@ -3,7 +3,7 @@
 
 use super::StorageError;
 use super::control::{parse_stored, read_contract, unopened_head};
-use super::stores::namespace_location;
+use super::stores::{namespace_location, namespace_location_arc};
 #[cfg(feature = "test-store")]
 use super::test_store;
 use fyrr_core::Contract;
@@ -11,10 +11,68 @@ use fyrr_core::config::Config;
 use fyrr_core::limits::digest;
 use fyrr_core::publication::GenerationPointer;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock};
+
+type CachedArtifact<T> = Option<(GenerationPointer, Arc<T>)>;
 
 /// One digest-verified immutable artifact shared by a serving generation.
-pub(crate) type ArtifactCache<T> = Arc<tokio::sync::Mutex<Option<(GenerationPointer, Arc<T>)>>>;
+///
+/// The lock is held only for an in-memory pointer check or slot replacement,
+/// never across storage I/O, so readiness probes never stall behind a download.
+#[derive(Debug)]
+pub(crate) struct ArtifactCache<T>(Arc<std::sync::RwLock<CachedArtifact<T>>>);
+
+impl<T> Clone for ArtifactCache<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Default for ArtifactCache<T> {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::RwLock::new(None)))
+    }
+}
+
+impl<T> ArtifactCache<T> {
+    /// The artifact `pointer` names if this cache already holds it.
+    pub(crate) fn held(&self, pointer: &GenerationPointer) -> Option<Arc<T>> {
+        let guard = self.0.read().expect("artifact cache lock poisoned");
+        match guard.as_ref() {
+            Some((bound, value)) if bound == pointer => Some(Arc::clone(value)),
+            _ => None,
+        }
+    }
+
+    /// Replaces the cached artifact with `(pointer, value)`.
+    pub(crate) fn store(&self, pointer: GenerationPointer, value: Arc<T>) {
+        let mut guard = self.0.write().expect("artifact cache lock poisoned");
+        *guard = Some((pointer, value));
+    }
+
+    /// Returns the held artifact for `pointer`, or loads it via [`artifact`]
+    /// (coalescing concurrent loads) and caches it here without holding a lock
+    /// across storage I/O.
+    pub(crate) async fn get_or_load(
+        &self,
+        config: &Config,
+        store: &dyn ObjectStore,
+        root: &Path,
+        incarnation: &str,
+        pointer: &GenerationPointer,
+    ) -> Result<Arc<T>, StorageError>
+    where
+        T: Contract + Send + Sync + 'static,
+    {
+        if let Some(value) = self.held(pointer) {
+            return Ok(value);
+        }
+        let value = artifact(config, store, root, incarnation, pointer).await?;
+        self.store(pointer.clone(), Arc::clone(&value));
+        Ok(value)
+    }
+}
 
 /// The serving head as one reader last read it, shared by the authorization
 /// checks of all its requests.
@@ -275,10 +333,11 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
 /// The artifact `pointer` names, read and checked against its digest once: a
 /// pointer names one immutable object, so this process keeps the newest
 /// `ARTIFACT_GENERATIONS` of each kind of each namespace incarnation it read,
-/// and serves those again without a request. An artifact of another
-/// location, incarnation, object or digest is read anew. `store` and `root`
-/// are those of `config`, as [`namespace_store`] opens them, or a wrapper of
-/// them.
+/// and serves those again without a request. Concurrent misses for the same
+/// artifact share one storage read and parse; errors are never cached. An
+/// artifact of another location, incarnation, object or digest is read anew.
+/// `store` and `root` are those of `config`, as [`namespace_store`] opens them,
+/// or a wrapper of them.
 pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     config: &Config,
     store: &dyn object_store::ObjectStore,
@@ -286,13 +345,74 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, incarnation, pointer);
-    if let Some(held) = held_artifact(&key)?
-        && let Ok(held) = held.downcast::<T>()
-    {
-        return Ok(held);
+    artifact_for(config, store, root, incarnation, pointer, &mut false).await
+}
+
+/// [`artifact`], setting `read` when this caller started a read of storage.
+pub(crate) async fn artifact_for<T: fyrr_core::Contract + Send + Sync + 'static>(
+    config: &Config,
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    incarnation: &str,
+    pointer: &GenerationPointer,
+    read: &mut bool,
+) -> Result<Arc<T>, StorageError> {
+    let location = namespace_location_arc(config)?;
+    let lookup = ArtifactLookup::of::<T>(&location, root, incarnation, pointer);
+    loop {
+        let flight = {
+            let mut registry = ARTIFACTS
+                .lock()
+                .map_err(|_| StorageError::StorageUnavailable)?;
+            if let Some(held) = registry.held.get(&lookup)
+                && let Ok(held) = held.downcast::<T>()
+            {
+                return Ok(held);
+            }
+            let key = lookup.to_key();
+            if let Some(existing) = registry.in_flight.get(&key) {
+                FlightRole::Wait(existing.tx.subscribe())
+            } else {
+                let id = registry.next_id;
+                registry.next_id = registry.next_id.wrapping_add(1);
+                let (tx, _rx) = tokio::sync::watch::channel(Flight::Loading);
+                registry
+                    .in_flight
+                    .insert(key.clone(), FlightEntry { id, tx: tx.clone() });
+                FlightRole::Lead(FlightGuard {
+                    key,
+                    id,
+                    tx: Some(tx),
+                })
+            }
+        };
+        match flight {
+            FlightRole::Lead(guard) => {
+                *read = true;
+                return read_artifact_guarded(store, root, pointer, guard).await;
+            }
+            FlightRole::Wait(mut rx) => {
+                let outcome = loop {
+                    {
+                        let state = rx.borrow_and_update();
+                        match &*state {
+                            Flight::Loading => {}
+                            Flight::Done(result) => break Some(result.clone()),
+                            Flight::Cancelled => break None,
+                        }
+                    }
+                    if rx.changed().await.is_err() {
+                        break None;
+                    }
+                };
+                if let Some(result) = outcome {
+                    return result?
+                        .downcast::<T>()
+                        .map_err(|_| StorageError::AuthorizationUnavailable);
+                }
+            }
+        }
     }
-    read_artifact(store, root, pointer, key).await
 }
 
 /// [`artifact`] read from storage whatever this process holds, as a write that
@@ -308,13 +428,12 @@ pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
     read_artifact(store, root, pointer, key).await
 }
 
-async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
+async fn fetch_artifact_bytes(
     store: &dyn object_store::ObjectStore,
     root: &Path,
     pointer: &GenerationPointer,
-    key: ArtifactKey,
-) -> Result<Arc<T>, StorageError> {
-    let bytes = store
+) -> Result<axum::body::Bytes, StorageError> {
+    store
         .get(&object_store::path::Path::from(format!(
             "{root}/{}",
             pointer.object
@@ -323,20 +442,23 @@ async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
         .map_err(|_| StorageError::StorageUnavailable)?
         .bytes()
         .await
-        .map_err(|_| StorageError::StorageUnavailable)?;
+        .map_err(|_| StorageError::StorageUnavailable)
+}
+
+async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    pointer: &GenerationPointer,
+    key: ArtifactKey,
+) -> Result<Arc<T>, StorageError> {
+    let bytes = fetch_artifact_bytes(store, root, pointer).await?;
     let expected = pointer.digest.clone();
     // A directory's identity takes a second or more to hash and parse: off the
     // runtime, whose other requests it would hold up meanwhile. It is held
     // there too, as main holds it once read: a caller that gives up meanwhile
     // leaves it held for the next one.
     tokio::task::spawn_blocking(move || {
-        if digest(&bytes) != expected {
-            return Err(StorageError::AuthorizationUnavailable);
-        }
-        let parsed: Arc<T> = Arc::new(parse_stored(
-            &bytes,
-            StorageError::AuthorizationUnavailable,
-        )?);
+        let parsed = parse_verified::<T>(&bytes, &expected)?;
         hold_artifact(key, bytes.len() as u64, parsed.clone())?;
         Ok(parsed)
     })
@@ -344,7 +466,51 @@ async fn read_artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     .map_err(|_| StorageError::AuthorizationUnavailable)?
 }
 
-#[derive(PartialEq)]
+async fn read_artifact_guarded<T: fyrr_core::Contract + Send + Sync + 'static>(
+    store: &dyn object_store::ObjectStore,
+    root: &Path,
+    pointer: &GenerationPointer,
+    guard: FlightGuard,
+) -> Result<Arc<T>, StorageError> {
+    let bytes = match fetch_artifact_bytes(store, root, pointer).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            guard.finish(Err(error), None);
+            return Err(error);
+        }
+    };
+    let expected = pointer.digest.clone();
+    // Moving `guard` into `spawn_blocking` ensures that a caller giving up
+    // during parse still finishes holding the artifact and waking waiters.
+    tokio::task::spawn_blocking(move || match parse_verified::<T>(&bytes, &expected) {
+        Ok(parsed) => {
+            let erased: Arc<dyn std::any::Any + Send + Sync> = parsed.clone();
+            guard.finish(Ok(erased), Some(bytes.len() as u64));
+            Ok(parsed)
+        }
+        Err(error) => {
+            guard.finish(Err(error), None);
+            Err(error)
+        }
+    })
+    .await
+    .map_err(|_| StorageError::AuthorizationUnavailable)?
+}
+
+fn parse_verified<T: fyrr_core::Contract + Send + Sync + 'static>(
+    bytes: &[u8],
+    expected_digest: &str,
+) -> Result<Arc<T>, StorageError> {
+    if digest(bytes) != expected_digest {
+        return Err(StorageError::AuthorizationUnavailable);
+    }
+    Ok(Arc::new(parse_stored(
+        bytes,
+        StorageError::AuthorizationUnavailable,
+    )?))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ArtifactKey {
     pub(super) kind: std::any::TypeId,
     /// [`namespace_location`].
@@ -370,11 +536,216 @@ impl ArtifactKey {
             digest: pointer.digest.clone(),
         }
     }
+
+    fn matches(&self, lookup: &ArtifactLookup<'_>) -> bool {
+        self.kind == lookup.kind
+            && self.location == lookup.location
+            && self.root == lookup.root
+            && self.incarnation == lookup.incarnation
+            && self.object == lookup.object
+            && self.digest == lookup.digest
+    }
 }
+
+struct ArtifactLookup<'a> {
+    kind: std::any::TypeId,
+    location: &'a str,
+    root: &'a str,
+    incarnation: &'a str,
+    object: &'a str,
+    digest: &'a str,
+}
+
+impl<'a> ArtifactLookup<'a> {
+    fn of<T: 'static>(
+        location: &'a str,
+        root: &'a Path,
+        incarnation: &'a str,
+        pointer: &'a GenerationPointer,
+    ) -> Self {
+        Self {
+            kind: std::any::TypeId::of::<T>(),
+            location,
+            root: root.as_ref(),
+            incarnation,
+            object: pointer.object.as_str(),
+            digest: pointer.digest.as_str(),
+        }
+    }
+
+    fn to_key(&self) -> ArtifactKey {
+        ArtifactKey {
+            kind: self.kind,
+            location: self.location.to_owned(),
+            root: self.root.to_owned(),
+            incarnation: self.incarnation.to_owned(),
+            object: self.object.to_owned(),
+            digest: self.digest.to_owned(),
+        }
+    }
+}
+
 /// An artifact read, with the size of its stored bytes.
 type HeldArtifact = (ArtifactKey, u64, Arc<dyn std::any::Any + Send + Sync>);
-/// Artifacts read, least recently used first.
-static ARTIFACTS: std::sync::Mutex<Vec<HeldArtifact>> = std::sync::Mutex::new(Vec::new());
+
+/// Artifacts held by this process, least recently used at the front, with a
+/// running byte total for O(1) global eviction.
+#[derive(Default)]
+pub(super) struct HeldArtifacts {
+    entries: VecDeque<HeldArtifact>,
+    total_bytes: u64,
+}
+
+impl HeldArtifacts {
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> std::collections::vec_deque::Iter<'_, HeldArtifact> {
+        self.entries.iter()
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    fn get(&mut self, lookup: &ArtifactLookup<'_>) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        let at = self
+            .entries
+            .iter()
+            .position(|(of, ..)| of.matches(lookup))?;
+        let entry = self.entries.remove(at)?;
+        let found = Arc::clone(&entry.2);
+        self.entries.push_back(entry);
+        Some(found)
+    }
+
+    fn insert(
+        &mut self,
+        key: ArtifactKey,
+        bytes: u64,
+        value: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        if let Some(at) = self.entries.iter().position(|(of, ..)| *of == key)
+            && let Some((_, removed_bytes, _)) = self.entries.remove(at)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        }
+        if bytes > ARTIFACT_BYTES_KEPT {
+            return;
+        }
+        let same = |of: &ArtifactKey| {
+            of.kind == key.kind && of.location == key.location && of.root == key.root
+        };
+        let same_count = self.entries.iter().filter(|(of, ..)| same(of)).count();
+        let mut drop_same = same_count.saturating_sub(ARTIFACT_GENERATIONS - 1);
+        if drop_same > 0 {
+            let mut removed_bytes = 0u64;
+            self.entries.retain(|(of, size, _)| {
+                if drop_same > 0 && same(of) {
+                    drop_same -= 1;
+                    removed_bytes += *size;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= ARTIFACTS_MAX
+                || self.total_bytes + bytes > ARTIFACT_BYTES_MAX)
+        {
+            if let Some((_, removed_bytes, _)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            }
+        }
+        self.total_bytes += bytes;
+        self.entries.push_back((key, bytes, value));
+    }
+}
+
+#[derive(Clone)]
+enum Flight {
+    Loading,
+    Done(Result<Arc<dyn std::any::Any + Send + Sync>, StorageError>),
+    Cancelled,
+}
+
+struct FlightEntry {
+    id: u64,
+    tx: tokio::sync::watch::Sender<Flight>,
+}
+
+enum FlightRole {
+    Lead(FlightGuard),
+    Wait(tokio::sync::watch::Receiver<Flight>),
+}
+
+struct FlightGuard {
+    key: ArtifactKey,
+    id: u64,
+    tx: Option<tokio::sync::watch::Sender<Flight>>,
+}
+
+impl FlightGuard {
+    fn finish(
+        mut self,
+        result: Result<Arc<dyn std::any::Any + Send + Sync>, StorageError>,
+        bytes: Option<u64>,
+    ) {
+        if let Ok(mut registry) = ARTIFACTS.lock() {
+            if let (Ok(value), Some(bytes)) = (&result, bytes) {
+                #[cfg(feature = "test-store")]
+                let cache_off = test_store::artifact_cache_off();
+                #[cfg(not(feature = "test-store"))]
+                let cache_off = false;
+                if !cache_off {
+                    registry
+                        .held
+                        .insert(self.key.clone(), bytes, Arc::clone(value));
+                }
+            }
+            registry.remove_flight(&self.key, self.id);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Flight::Done(result));
+        }
+    }
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut registry) = ARTIFACTS.lock() {
+                registry.remove_flight(&self.key, self.id);
+            }
+            let _ = tx.send(Flight::Cancelled);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArtifactRegistry {
+    held: HeldArtifacts,
+    in_flight: HashMap<ArtifactKey, FlightEntry>,
+    next_id: u64,
+}
+
+impl ArtifactRegistry {
+    fn remove_flight(&mut self, key: &ArtifactKey, id: u64) {
+        if self.in_flight.get(key).is_some_and(|entry| entry.id == id) {
+            self.in_flight.remove(key);
+        }
+    }
+}
+
+/// Artifacts held and reads currently in flight, guarded by one mutex so
+/// publishing to `held` and retiring `in_flight` happen atomically.
+static ARTIFACTS: LazyLock<std::sync::Mutex<ArtifactRegistry>> = LazyLock::new(Default::default);
 /// Generations kept of one kind of one namespace: the served one and the one
 /// before it.
 const ARTIFACT_GENERATIONS: usize = 2;
@@ -386,21 +757,6 @@ pub(super) const ARTIFACT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 /// A larger artifact is read each time and never kept.
 pub(super) const ARTIFACT_BYTES_KEPT: u64 = ARTIFACT_BYTES_MAX / 2;
 
-fn held_artifact(
-    key: &ArtifactKey,
-) -> Result<Option<Arc<dyn std::any::Any + Send + Sync>>, StorageError> {
-    let mut held = ARTIFACTS
-        .lock()
-        .map_err(|_| StorageError::StorageUnavailable)?;
-    let Some(at) = held.iter().position(|(of, ..)| of == key) else {
-        return Ok(None);
-    };
-    let entry = held.remove(at);
-    let found = entry.2.clone();
-    held.push(entry);
-    Ok(Some(found))
-}
-
 fn hold_artifact(
     key: ArtifactKey,
     bytes: u64,
@@ -410,10 +766,10 @@ fn hold_artifact(
     if test_store::artifact_cache_off() {
         return Ok(());
     }
-    let mut held = ARTIFACTS
+    let mut registry = ARTIFACTS
         .lock()
         .map_err(|_| StorageError::StorageUnavailable)?;
-    hold_in(&mut held, key, bytes, value);
+    hold_in(&mut registry.held, key, bytes, value);
     Ok(())
 }
 
@@ -421,30 +777,10 @@ fn hold_artifact(
 /// namespace, `ARTIFACTS_MAX` and `ARTIFACT_BYTES_MAX`, least recently used out
 /// first; one over `ARTIFACT_BYTES_KEPT` is not held.
 pub(super) fn hold_in(
-    held: &mut Vec<HeldArtifact>,
+    held: &mut HeldArtifacts,
     key: ArtifactKey,
     bytes: u64,
     value: Arc<dyn std::any::Any + Send + Sync>,
 ) {
-    held.retain(|(of, ..)| *of != key);
-    if bytes > ARTIFACT_BYTES_KEPT {
-        return;
-    }
-    let same = |of: &ArtifactKey| {
-        of.kind == key.kind && of.location == key.location && of.root == key.root
-    };
-    while held.iter().filter(|(of, ..)| same(of)).count() >= ARTIFACT_GENERATIONS {
-        let oldest = held
-            .iter()
-            .position(|(of, ..)| same(of))
-            .unwrap_or_else(|| unreachable!("counted above"));
-        held.remove(oldest);
-    }
-    while !held.is_empty()
-        && (held.len() >= ARTIFACTS_MAX
-            || held.iter().map(|(_, size, _)| size).sum::<u64>() + bytes > ARTIFACT_BYTES_MAX)
-    {
-        held.remove(0);
-    }
-    held.push((key, bytes, value));
+    held.insert(key, bytes, value);
 }

@@ -43,16 +43,13 @@ impl Admission {
         Ok(())
     }
     /// The identity `pointer` names if this process holds it, for readiness:
-    /// never a read of storage.
+    /// never a read of storage, and never stalled behind an in-flight download.
     pub(super) async fn held_identity(
         &self,
         config: &Config,
         pointer: &GenerationPointer,
     ) -> Option<Arc<IndexedIdentity>> {
-        let identity = match self.cached_identity.lock().await.as_ref() {
-            Some((bound, identity)) if bound == pointer => identity.clone(),
-            _ => return None,
-        };
+        let identity = self.cached_identity.held(pointer)?;
         (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
             .then_some(identity)
     }
@@ -76,31 +73,29 @@ impl Admission {
         pointer: &GenerationPointer,
         read: &mut bool,
     ) -> Result<Arc<IndexedIdentity>, ReaderError> {
-        let mut cached = self.cached_identity.lock().await;
-        if let Some((bound, identity)) = cached.as_ref()
-            && bound == pointer
-        {
+        if let Some(identity) = self.cached_identity.held(pointer) {
             if identity.namespace != config.namespace.name
                 || identity.generation != pointer.generation
             {
                 return Err(AuthorizationUnavailable);
             }
-            return Ok(identity.clone());
+            return Ok(identity);
         }
-        *read = true;
-        let identity: Arc<IndexedIdentity> = crate::storage::artifact(
+        let identity: Arc<IndexedIdentity> = crate::storage::artifact_for(
             config,
             self.store.as_ref(),
             &self.root,
             incarnation,
             pointer,
+            read,
         )
         .await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
         {
             return Err(AuthorizationUnavailable);
         }
-        *cached = Some((pointer.clone(), identity.clone()));
+        self.cached_identity
+            .store(pointer.clone(), identity.clone());
         Ok(identity)
     }
     /// Whether `subject` may use a route that needs one of `roles` in the
@@ -287,7 +282,7 @@ mod tests {
             let admission = Admission::new(
                 mirror.wrap("control", remote.clone()),
                 Path::from("namespace"),
-                Arc::default(),
+                Default::default(),
                 crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
                 crate::storage::HeadCache::with_file(
                     std::time::Duration::from_secs(60),
@@ -384,7 +379,7 @@ mod tests {
         test.admission = Admission::new(
             Arc::new(slow),
             Path::from("namespace"),
-            Arc::default(),
+            Default::default(),
             crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             test.admission.api_keys.clone(),
         );
@@ -667,6 +662,91 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    /// Readiness (`held_identity`) returns immediately without waiting for an
+    /// in-flight identity download and stays fail-closed when the held pointer
+    /// does not match the new head.
+    #[tokio::test]
+    async fn held_identity_does_not_block_on_in_flight_download() {
+        use futures::FutureExt;
+        let mut test = Fixture::new().await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+            let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
+            move |inner, location, options| {
+                let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
+                async move {
+                    if gated.load(std::sync::atomic::Ordering::SeqCst)
+                        && location.as_ref().contains("/identity/")
+                    {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        test.admission = Admission::new(
+            Arc::new(hooked),
+            Path::from("namespace"),
+            Default::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
+            test.admission.api_keys.clone(),
+        );
+
+        let gen1 = test.head.identity.clone();
+        test.admission
+            .identity(&test.config, &test.head.incarnation, &gen1, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            test.admission
+                .held_identity(&test.config, &gen1)
+                .await
+                .is_some()
+        );
+
+        test.identity.generation += 1;
+        test.publish_identity().await;
+        let gen2 = test.head.identity.clone();
+        gated.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut read = false;
+        let (loaded, ()) = tokio::join!(
+            test.admission
+                .identity(&test.config, &test.head.incarnation, &gen2, &mut read),
+            async {
+                entered.notified().await;
+                // Must resolve on the first poll (no lock held across the download),
+                // returning None (fail-closed) for gen2 while still holding gen1.
+                assert!(
+                    test.admission
+                        .held_identity(&test.config, &gen2)
+                        .now_or_never()
+                        .expect("held_identity must not block behind in-flight download")
+                        .is_none()
+                );
+                assert!(
+                    test.admission
+                        .held_identity(&test.config, &gen1)
+                        .now_or_never()
+                        .expect("held_identity must not block behind in-flight download")
+                        .is_some()
+                );
+                release.notify_waiters();
+            }
+        );
+        loaded.unwrap();
+        assert!(
+            test.admission
+                .held_identity(&test.config, &gen2)
+                .now_or_never()
+                .unwrap()
+                .is_some()
         );
     }
 }

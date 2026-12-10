@@ -1050,12 +1050,13 @@ fn held_artifacts_are_bounded() {
         digest: "d".into(),
     };
     let value = || Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>;
-    let mut held = Vec::new();
+    let mut held = HeldArtifacts::default();
     for object in ["one", "two", "three"] {
         hold_in(&mut held, entry("ns", object), 1, value());
     }
     let objects: Vec<_> = held.iter().map(|(key, ..)| key.object.as_str()).collect();
     assert_eq!(objects, ["two", "three"]);
+    assert_eq!(held.total_bytes(), 2);
     hold_in(
         &mut held,
         entry("large", "x"),
@@ -1076,6 +1077,7 @@ fn held_artifacts_are_bounded() {
         );
     }
     let bytes: u64 = held.iter().map(|(_, size, _)| size).sum();
+    assert_eq!(held.total_bytes(), bytes);
     assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
 }
 
@@ -1277,6 +1279,143 @@ async fn a_read_given_up_after_its_get_is_held() {
     artifact::<PolicyArtifact>(config, &store, &root, "given-up", &pointer)
         .await
         .expect("held by the read given up");
+}
+
+/// Concurrent misses for the same artifact share one storage GET; cancelling
+/// the leader lets a waiter take over, and errors are never cached.
+#[tokio::test]
+async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let config = &located("s3://single-flight", None);
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let root = Path::from("namespaces/single-flight");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = |suffix: &str| GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-{suffix}.json", policy.generation),
+        digest: digest(&bytes),
+    };
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store: Arc<dyn ObjectStore> = Arc::new(hooked::Hooked::new(inner.clone()).on_get({
+        let (gets, entered, release) = (gets.clone(), entered.clone(), release.clone());
+        move |backing, location, options| {
+            gets.fetch_add(1, Ordering::SeqCst);
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                backing.get_opts(&location, options).await
+            }
+        }
+    }));
+
+    // 1. Concurrent misses coalesce into one storage GET and share the Arc.
+    let shared = pointer("coalesced");
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", shared.object)),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let mut read_a = false;
+    let mut read_b = false;
+    let (first, second) = tokio::join!(
+        artifact_for::<PolicyArtifact>(config, store.as_ref(), &root, "sf", &shared, &mut read_a),
+        async {
+            entered.notified().await;
+            let waiter = tokio::spawn({
+                let (config, store, root, shared) =
+                    (config.clone(), store.clone(), root.clone(), shared.clone());
+                async move {
+                    let mut read = false;
+                    let value = artifact_for::<PolicyArtifact>(
+                        &config,
+                        store.as_ref(),
+                        &root,
+                        "sf",
+                        &shared,
+                        &mut read,
+                    )
+                    .await;
+                    (value, read)
+                }
+            });
+            // Let the waiter register in `in_flight` before releasing the GET.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            release.notify_waiters();
+            let (value, read) = waiter.await.unwrap();
+            read_b = read;
+            value
+        }
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert_eq!([read_a, read_b], [true, false]);
+
+    // 2. Cancelling the leader during GET wakes a waiter to take over.
+    let takeover = pointer("takeover");
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", takeover.object)),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let leader = tokio::spawn({
+        let (config, store, root, takeover) = (
+            config.clone(),
+            store.clone(),
+            root.clone(),
+            takeover.clone(),
+        );
+        async move { artifact::<PolicyArtifact>(&config, store.as_ref(), &root, "sf", &takeover).await }
+    });
+    entered.notified().await;
+    let waiter = tokio::spawn({
+        let (config, store, root, takeover) = (
+            config.clone(),
+            store.clone(),
+            root.clone(),
+            takeover.clone(),
+        );
+        async move { artifact::<PolicyArtifact>(&config, store.as_ref(), &root, "sf", &takeover).await }
+    });
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    leader.abort();
+    let _ = leader.await;
+    entered.notified().await;
+    release.notify_waiters();
+    assert!(waiter.await.unwrap().is_ok());
+
+    // 3. Errors are never cached: a subsequent call succeeds once stored.
+    let missing = pointer("missing");
+    let err = artifact::<PolicyArtifact>(config, inner.as_ref(), &root, "sf", &missing).await;
+    assert_eq!(err.unwrap_err(), StorageError::StorageUnavailable);
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", missing.object)),
+            bytes.into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        artifact::<PolicyArtifact>(config, inner.as_ref(), &root, "sf", &missing)
+            .await
+            .is_ok()
+    );
 }
 
 /// A deletion file is named as Lance names it, by its own path when it has

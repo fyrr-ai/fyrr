@@ -1831,8 +1831,17 @@ async fn cleanup_batch_holds_few_directories_and_removes_the_emptied_ones() {
         std::fs::create_dir_all(dataset.join(segment)).unwrap();
         std::fs::write(dataset.join(segment).join("part.idx"), b"retired").unwrap();
     }
+    // Also place a file directly in `_indices` so parent and child directories
+    // are both recorded in the same flush and pruned bottom-up.
+    std::fs::write(dataset.join("_indices/parent.idx"), b"retired").unwrap();
     let descriptors = || std::fs::read_dir("/proc/self/fd").unwrap().count();
     let before = descriptors();
+    store
+        .delete_blocking(&at(
+            &store,
+            "namespaces/ns/dataset.lance/_indices/parent.idx",
+        ))
+        .unwrap();
     for segment in &segments {
         let file = at(
             &store,
