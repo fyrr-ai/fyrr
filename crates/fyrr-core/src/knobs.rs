@@ -1,7 +1,10 @@
 //! The environment variables through which a test steers fyrr's executables. Each is listed
 //! here once. Release builds read none of them: [`Knob::value`] and [`Knob::set`] answer only in
-//! debug builds, and the two of `ClockFile` and `SyncLog` are read only by builds with the
-//! features `test-clock` and `test-store`.
+//! debug builds, and `SyncLog` is read only by builds with the feature `test-store`.
+//!
+//! `FYRR_TEST_CLOCK_FILE` is not listed: the release guard (`scripts/lib.sh`, `scripts/release`)
+//! rejects a binary that contains its name, and only the `test-clock` build of
+//! [`crate::clock`] reads it.
 
 /// A variable a test sets in the environment of an executable it starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,8 +28,6 @@ pub enum Knob {
     SidecarRetryMs,
     /// The bytes of sidecars a process holds at once.
     SidecarBudgetBytes,
-    /// The file of a fixture's test clock (`test-clock`).
-    ClockFile,
     /// The log of fsyncs and publication boundaries (`test-store`).
     SyncLog,
 }
@@ -44,7 +45,6 @@ impl Knob {
             Self::NoReadBack => "FYRR_TEST_NO_READ_BACK",
             Self::SidecarRetryMs => "FYRR_TEST_SIDECAR_RETRY_MS",
             Self::SidecarBudgetBytes => "FYRR_TEST_SIDECAR_BUDGET_BYTES",
-            Self::ClockFile => "FYRR_TEST_CLOCK_FILE",
             Self::SyncLog => "FYRR_TEST_SYNC_LOG",
         }
     }

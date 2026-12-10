@@ -77,7 +77,7 @@ mod test_clock {
 
     #[cfg(feature = "test-clock")]
     pub(super) fn offset() -> i64 {
-        let Some(path) = std::env::var_os(crate::knobs::Knob::ClockFile.variable()) else {
+        let Some(path) = std::env::var_os("FYRR_TEST_CLOCK_FILE") else {
             return 0;
         };
         read(Path::new(&path), &OFFSET)
@@ -104,7 +104,7 @@ mod test_clock {
     /// Advance this fixture's wall time. Sleeps and operation timeouts stay real.
     #[cfg(feature = "test-clock")]
     pub fn advance(duration: Duration) -> io::Result<()> {
-        let path = std::env::var_os(crate::knobs::Knob::ClockFile.variable())
+        let path = std::env::var_os("FYRR_TEST_CLOCK_FILE")
             .ok_or_else(|| io::Error::other("test clock requires scripts/ci"))?;
         advance_file(Path::new(&path), &OFFSET, duration)
     }
@@ -112,7 +112,7 @@ mod test_clock {
     /// The file beside this fixture's clock that `what` names for the loop `name`.
     #[cfg(feature = "test-clock")]
     fn park_file(what: &str, name: &str) -> Option<std::path::PathBuf> {
-        let clock = std::env::var_os(crate::knobs::Knob::ClockFile.variable())?;
+        let clock = std::env::var_os("FYRR_TEST_CLOCK_FILE")?;
         let mut path = clock;
         path.push(format!(".{what}-{name}"));
         Some(path.into())
