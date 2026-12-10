@@ -107,6 +107,7 @@ async fn server() -> Server {
                 let value = match case {
                     4 => 0.,
                     5 => f32::MAX,
+                    14 => 1e-8,
                     _ => (index + 1) as f32 * 0.125,
                 };
                 serde_json::json!({"index":if case == 1 {0} else {index},
@@ -566,7 +567,7 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
     let config = config(&server);
     let cache =
         crate::embedding::QueryEmbeddings::new(&config, Arc::new(Semaphore::new(1 << 16))).unwrap();
-    let run = async |texts: &[&str], timeout| {
+    let run = async |texts: &[&str], timeout, element| {
         let mut work = cache.prepare(texts).unwrap();
         cache
             .complete(
@@ -574,18 +575,22 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
                 texts,
                 true,
                 std::time::Instant::now() + timeout,
-                DenseElement::F32,
+                element,
             )
             .await;
         work.vectors
     };
-    let short = run(&["shared", "sibling"], Duration::from_millis(250));
+    let short = run(
+        &["shared", "sibling"],
+        Duration::from_millis(250),
+        DenseElement::F32,
+    );
     tokio::pin!(short);
     tokio::select! {
         () = server.fake.entered.notified() => {}
         _ = &mut short => panic!("provider must be in flight"),
     }
-    let long = run(&["shared"], Duration::from_secs(5));
+    let long = run(&["shared"], Duration::from_secs(5), DenseElement::F32);
     tokio::pin!(long);
     tokio::select! {
         result = &mut short => assert_eq!(result, vec![Err(ReaderError::EmbeddingTimeout); 2]),
@@ -593,8 +598,23 @@ async fn overlapping_query_embeddings_share_the_provider_and_keep_each_deadline(
     }
     server.fake.release.add_permits(2);
     assert!(long.await[0].is_ok());
-    assert!(run(&["shared"], Duration::from_secs(1)).await[0].is_ok());
+    assert!(run(&["shared"], Duration::from_secs(1), DenseElement::F32).await[0].is_ok());
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+
+    server.fake.case.store(14, Ordering::Relaxed);
+    let texts = &["rounds to zero", "rounds to zero"];
+    assert_eq!(
+        run(texts, Duration::from_secs(5), DenseElement::F16).await,
+        vec![Err(ReaderError::EmbeddingInvalid); texts.len()]
+    );
+    assert!(
+        cache
+            .prepare(texts)
+            .unwrap()
+            .vectors
+            .iter()
+            .all(std::result::Result::is_err)
+    );
 }
 
 #[tokio::test]

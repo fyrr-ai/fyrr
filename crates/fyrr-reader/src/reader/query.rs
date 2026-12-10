@@ -460,9 +460,15 @@ impl PreparedReader {
             self.filter_selection = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
                 Some(key) => Ok(key.into_owned()),
-                None => embedded.next().map_or(Err(EmbeddingUnavailable), |vector| {
-                    std::mem::replace(vector, Err(EmbeddingUnavailable))
-                }),
+                None => embedded
+                    .next()
+                    .map_or(Err(EmbeddingUnavailable), |vector| {
+                        std::mem::replace(vector, Err(EmbeddingUnavailable))
+                    })
+                    .and_then(|vector| {
+                        self.validate_query(sub.vector_attribute.as_deref(), &vector)?;
+                        Ok(vector)
+                    }),
             };
             embedding_failed |= vector.is_err();
             let predicate = self.request_predicate()?;
@@ -787,6 +793,14 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_element,
             )
             .await;
+        // A prepared vector may come from a reader with another element type.
+        for vector in &mut vectors.vectors {
+            if let Ok(key) = vector
+                && let Err(code) = self.validate_query(attribute, key)
+            {
+                *vector = Err(code);
+            }
+        }
         let mut failed = vectors.vectors.iter().any(Result::is_err);
         if waiting && let Some(slot) = &self.execution_slot {
             if failed {
@@ -828,10 +842,6 @@ impl PreparedReader {
         let mut results = Vec::with_capacity(queries.len());
         for vector in vectors.vectors.drain(..) {
             let result = match vector {
-                // A vector from the process cache, made for another element type.
-                Ok(vector) if self.validate_query(attribute, &vector).is_err() => {
-                    Ok((Vec::new(), None))
-                }
                 Ok(vector) => self
                     .dense_attribute(
                         attribute,

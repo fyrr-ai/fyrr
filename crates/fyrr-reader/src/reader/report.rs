@@ -58,8 +58,8 @@ impl PreparedReader {
             rows: stats.rows,
             logical_bytes: stats.logical_bytes,
             first_published_at: stats.first_published_at,
-            // `verify_indices` refuses a version that an index does not cover
-            // in full, so a served version has nothing unindexed.
+            // `verify_indices` requires full scalar and FTS index coverage.
+            // `Admission::unindexed` tracks vector index coverage of admitted rows.
             unindexed: Unindexed {
                 rows: 0,
                 logical_bytes: 0,

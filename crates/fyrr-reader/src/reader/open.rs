@@ -29,11 +29,7 @@ impl PreparedReader {
         authorization_bytes: usize,
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let mut reader = Self::open_shared(config, None, budget, mirror).await?;
-        // Nothing has used the cache yet: an HTTP reader builds no admission at open.
-        reader.admission_cache = Arc::new(std::sync::Mutex::new(
-            AuthorizationCache::with_max_bytes(authorization_bytes),
-        ));
+        let reader = Self::open_shared(config, None, budget, authorization_bytes, mirror).await?;
         reader.report_cache_degradation(false);
         Ok(reader)
     }
@@ -55,6 +51,7 @@ impl PreparedReader {
         config: &Config,
         shared: Option<SharedReaderResources>,
         preparation_budget: MemoryPool,
+        authorization_bytes: usize,
         mirror_directory: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let options = config
@@ -113,7 +110,9 @@ impl PreparedReader {
                     },
                     config.reader.mirror_max_bytes,
                 )?),
-                Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
+                Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
+                    authorization_bytes,
+                ))),
                 None,
                 Arc::default(),
                 Arc::default(),
