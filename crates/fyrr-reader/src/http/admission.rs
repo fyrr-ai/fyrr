@@ -865,5 +865,30 @@ mod tests {
                 .is_some(),
             "late request carrying stale incarnation head must not overwrite current incarnation"
         );
+        // Even after a failed refresh clears `HeadState.held`, the latest known
+        // incarnation still blocks an older incarnation from overwriting `inc2`.
+        test.remote
+            .delete(&Path::from("namespace/head.json"))
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .heads
+                .read_fresh(fresh_admission.store.as_ref(), &fresh_admission.root)
+                .await
+                .is_err()
+        );
+        fresh_admission
+            .identity(&test.config, &inc1, &gen2, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "failed head refresh must not let a stale incarnation overwrite current incarnation"
+        );
     }
 }

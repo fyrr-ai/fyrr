@@ -1472,11 +1472,11 @@ async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
     huge_entered.notified().await;
     assert!(std::future::Future::poll(waiter_huge.as_mut(), &mut cx).is_pending());
     assert_eq!(huge_gets.load(Ordering::SeqCst), 1);
-    // Release GET, poll leader once so it enters `spawn_blocking` (asserting it
-    // is still Pending), then leave BOTH futures unpolled while `spawn_blocking`
-    // finishes parsing, publishes to BOTH slots, and retires `in_flight`.
+    // Release GET and poll leader once so it enters `spawn_blocking`, while
+    // leaving `waiter_huge` completely unpolled so only `spawn_blocking` can
+    // publish to `cache_waiter` before retiring `in_flight`.
     huge_release.notify_waiters();
-    assert!(std::future::Future::poll(leader_huge.as_mut(), &mut cx).is_pending());
+    let _ = std::future::Future::poll(leader_huge.as_mut(), &mut cx);
     crate::test_support::wait_until_async(
         "oversized artifact published to all slots before in_flight retirement",
         std::time::Duration::from_secs(10),

@@ -247,6 +247,10 @@ pub(crate) struct HeadCache<T = fyrr_core::publication::ServingHead> {
 #[derive(Debug)]
 struct HeadState<T> {
     held: Option<HeldHead<T>>,
+    /// The incarnation of the latest successful serving-head read, preserved
+    /// even if a later failed read clears `held` so stale incarnations cannot
+    /// overwrite `ArtifactCache` during transient storage errors.
+    latest_incarnation: Option<String>,
     /// When the latest finished read started, whether it succeeded or not:
     /// a read that started earlier is never held or handed out after it.
     latest: Option<tokio::time::Instant>,
@@ -258,6 +262,7 @@ impl<T> Default for HeadState<T> {
     fn default() -> Self {
         Self {
             held: None,
+            latest_incarnation: None,
             latest: None,
             reading: None,
         }
@@ -277,13 +282,11 @@ impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
         Self::for_file(config, "head.json")
     }
-    /// The incarnation of the latest serving head held in this cache, without
-    /// reading storage or checking expiry.
+    /// The incarnation of the latest successful serving-head read observed by
+    /// this cache, preserved even across failed refreshes so stale incarnations
+    /// cannot overwrite `ArtifactCache`.
     pub(crate) fn latest_incarnation(&self) -> Option<String> {
-        crate::sync::lock(&self.state)
-            .held
-            .as_ref()
-            .map(|held| held.head.incarnation.clone())
+        crate::sync::lock(&self.state).latest_incarnation.clone()
     }
     /// The cache of a namespace that is not open, with its head, from one read;
     /// `None` when there is no head or no content.
@@ -296,11 +299,15 @@ impl HeadCache {
             return Ok(None);
         };
         let cache = Self::new(config);
-        crate::sync::lock(&cache.state).held = Some(HeldHead {
-            started,
-            started_at,
-            head: Arc::new(head),
-        });
+        {
+            let mut state = crate::sync::lock(&cache.state);
+            state.latest_incarnation = Some(head.incarnation.clone());
+            state.held = Some(HeldHead {
+                started,
+                started_at,
+                head: Arc::new(head),
+            });
+        }
         Ok(Some(cache))
     }
     /// Whether the held head names a later publication than `sequence`.
@@ -465,6 +472,12 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         let mut state = crate::sync::lock(&self.state);
         if state.latest.is_none_or(|latest| latest <= started) {
             state.latest = Some(started);
+            if let Ok(head) = &outcome
+                && let Some(serving) = (head.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<fyrr_core::publication::ServingHead>()
+            {
+                state.latest_incarnation = Some(serving.incarnation.clone());
+            }
             state.held = outcome.as_ref().ok().map(|head| HeldHead {
                 started,
                 started_at,
@@ -884,6 +897,7 @@ impl FlightGuard {
     ) -> Result<(), StorageError> {
         let mut publish_result = result;
         let mut replaced_values = Vec::new();
+        let mut unused_publishers = Vec::new();
         if let Some(key) = self.key.take() {
             match ARTIFACTS.lock() {
                 Ok(mut registry) => {
@@ -901,6 +915,8 @@ impl FlightGuard {
                         if !cache_off {
                             registry.held.insert(key, bytes, Arc::clone(value));
                         }
+                    } else {
+                        unused_publishers = publishers;
                     }
                 }
                 Err(_) => {
@@ -910,7 +926,7 @@ impl FlightGuard {
                 }
             }
         }
-        drop(replaced_values);
+        drop((replaced_values, unused_publishers));
         let outcome = publish_result.as_ref().map(|_| ()).map_err(|error| *error);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Flight::Done(publish_result));
@@ -922,11 +938,13 @@ impl FlightGuard {
 impl Drop for FlightGuard {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            if let Some(key) = self.key.take()
-                && let Ok(mut registry) = ARTIFACTS.lock()
-            {
-                let _ = registry.remove_flight(&key, self.id);
-            }
+            let unused_publishers = self.key.take().and_then(|key| {
+                ARTIFACTS
+                    .lock()
+                    .ok()
+                    .map(|mut r| r.remove_flight(&key, self.id))
+            });
+            drop(unused_publishers);
             let _ = tx.send(Flight::Cancelled);
         }
     }
