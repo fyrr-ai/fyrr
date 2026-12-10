@@ -418,7 +418,13 @@ async fn warming_keeps_a_failed_check() {
 #[tokio::test]
 async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
-    let slot = || ExecutionSlot::new(pool.clone(), pool.clone().try_acquire_owned().unwrap());
+    let slot = || {
+        ExecutionSlot::new(
+            pool.clone(),
+            Arc::default(),
+            pool.clone().try_acquire_owned().unwrap(),
+        )
+    };
     let early = slot();
     assert!(!early.provider_answered(), "nothing answered yet");
     early.begin_provider_wait();

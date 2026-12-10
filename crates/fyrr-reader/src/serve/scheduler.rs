@@ -201,6 +201,8 @@ struct Scheduler {
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
     native_slots: Arc<tokio::sync::Semaphore>,
+    /// A request gave its native permit up (for a provider wait or on drop).
+    released: Arc<tokio::sync::Notify>,
     idle: VecDeque<PreparedReader>,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
@@ -258,8 +260,20 @@ impl Scheduler {
             .min(Duration::from_secs(30));
         let started = Instant::now();
         let next_check = started + first_check.map_or(interval, |d| d.min(interval));
+        #[cfg(test)]
+        let held_tick = context
+            .test_hooks
+            .held_tick
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let held_tick = false;
         let warm_loss = (!template.preparation_reservation.warm()).then_some("memory_budget");
-        let mut tick = tokio::time::interval(TICK);
+        let mut tick = if held_tick {
+            let period = Duration::from_secs(3600);
+            tokio::time::interval_at(Instant::now() + period, period)
+        } else {
+            tokio::time::interval(TICK)
+        };
         // A process that did not run passes once, not once per missed tick.
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
@@ -303,6 +317,7 @@ impl Scheduler {
             reload_reply: None,
             reload_force: false,
             native_slots,
+            released: Arc::default(),
             idle,
             template: Some(template),
             input,
@@ -438,6 +453,7 @@ impl Scheduler {
             self.asleep = (!busy).then_some(timer);
             tokio::select! {
                 _ = self.tick.tick(), if busy => {},
+                () = self.released.notified() => {},
                 () = tokio::time::sleep_until(timer.unwrap_or(now)),
                     if timer.is_some() => {},
                 () = async {
@@ -662,7 +678,11 @@ impl Scheduler {
             let Some(mut reader) = self.idle.pop_front() else {
                 unreachable!("dispatch requires an idle worker");
             };
-            reader.execution_slot = Some(ExecutionSlot::new(self.native_slots.clone(), permit));
+            reader.execution_slot = Some(ExecutionSlot::new(
+                self.native_slots.clone(),
+                self.released.clone(),
+                permit,
+            ));
             let mut timing = RequestTiming {
                 arrived: job.timing.arrived,
                 deadline: job.timing.deadline,

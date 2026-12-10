@@ -309,14 +309,18 @@ impl PreparedReader {
         if documents.len() > 1 && (2..=FETCH_MAX_RECORDS as usize).contains(&keys.num_rows()) {
             let sources = strings(&keys, "source_id")?;
             let roots = strings(&keys, "root_id")?;
+            let records = strings(&keys, "record_id")?;
             let metadata = strings(&keys, "metadata_json")?;
-            // Only hydrate a whole list up front if every row belongs to a
-            // requested document and every byte fits on this page.
+            // Only hydrate a whole list up front if every row is a requested
+            // record (all of a document, or the one its window names) and
+            // every byte of those records fits on this page.
             let bytes = (0..keys.num_rows()).try_fold(0usize, |total, row| {
                 let requested = documents.iter().any(|d| {
                     d.source_id == sources.value(row)
                         && d.root_id == roots.value(row)
-                        && d.window.is_none()
+                        && d.window
+                            .as_ref()
+                            .is_none_or(|w| w.record_id == records.value(row))
                 });
                 requested.then_some(())?;
                 total.checked_add(super::page::text_size(metadata.value(row))?)

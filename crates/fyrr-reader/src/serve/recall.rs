@@ -148,11 +148,10 @@ mod tests {
     #[tokio::test]
     async fn sample_runs_off_scheduler_loop_and_cancels_responsively() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let started = std::time::Instant::now();
         let cpu_sample = spawn_sample(async move {
             let _ = entered_tx.send(());
             // Simulate a synchronous flat-KNN CPU step that never yields.
-            std::thread::sleep(Duration::from_millis(200));
+            std::thread::sleep(Duration::from_millis(600));
             42usize
         });
 
@@ -161,12 +160,13 @@ mod tests {
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
             .await
             .unwrap();
+        let started = std::time::Instant::now();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
         tx.send("foreground").await.unwrap();
         assert_eq!(rx.recv().await.unwrap(), "foreground");
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(100),
+            elapsed < Duration::from_millis(400),
             "scheduler loop stalled for {elapsed:?} during recall CPU step"
         );
         assert_eq!(cpu_sample.await.unwrap(), 42);

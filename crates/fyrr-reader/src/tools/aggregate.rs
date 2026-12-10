@@ -9,6 +9,8 @@ use fyrr_core::attributes::{AttributeSchema, AttributeType, format_uuid};
 use fyrr_core::limits::mcp::MAX_AGGREGATE_GROUPS;
 use serde_json::{Number, Value};
 use std::cmp::Ordering;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// An `f64` in the IEEE total order, so that a float group key and a float
 /// minimum have one.
@@ -28,6 +30,12 @@ impl PartialOrd for Float {
 impl Ord for Float {
     fn cmp(&self, other: &Self) -> Ordering {
         self.0.total_cmp(&other.0)
+    }
+}
+/// Two floats are equal in the total order exactly when their bits are.
+impl Hash for Float {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
     }
 }
 
@@ -82,16 +90,22 @@ impl<'a> Column<'a> {
             AttributeType::Float => Self::Float(column(batch, name, error)?),
             AttributeType::Bool => Self::Bool(column(batch, name, error)?),
             AttributeType::Datetime => Self::Time(column(batch, name, error)?),
-            AttributeType::Uuid => Self::Uuid(column(batch, name, error)?),
+            AttributeType::Uuid => {
+                let array: &FixedSizeBinaryArray = column(batch, name, error)?;
+                if array.value_length() != 16 {
+                    return Err(error);
+                }
+                Self::Uuid(array)
+            }
             AttributeType::Bytes | AttributeType::Array(_) => return Err(InvalidArgument),
         })
     }
 
     /// The value of `row`, or `None` when it is null.
-    fn get(&self, row: usize) -> Result<Option<Scalar<'a>>> {
+    fn get(&self, row: usize) -> Option<Scalar<'a>> {
         let value =
             |array: &dyn Array, value: &dyn Fn() -> Scalar<'a>| (!array.is_null(row)).then(value);
-        Ok(match self {
+        match self {
             Self::Int(array) => value(*array, &|| Scalar::Int(array.value(row))),
             Self::Uint(array) => value(*array, &|| Scalar::Uint(array.value(row))),
             // `-0.0` is `0.0`: one group, one minimum.
@@ -99,20 +113,19 @@ impl<'a> Column<'a> {
             Self::Bool(array) => value(*array, &|| Scalar::Bool(array.value(row))),
             Self::Text(array) => value(*array, &|| Scalar::Text(array.value(row))),
             Self::Time(array) => value(*array, &|| Scalar::Time(array.value(row))),
-            Self::Uuid(array) if array.is_null(row) => None,
-            Self::Uuid(array) => Some(Scalar::Uuid(
-                array
-                    .value(row)
-                    .try_into()
-                    .map_err(|_| PublicationRowsInvalid)?,
-            )),
-        })
+            // `of` has checked the width.
+            Self::Uuid(array) => value(*array, &|| {
+                let mut uuid = [0; 16];
+                uuid.copy_from_slice(array.value(row));
+                Scalar::Uuid(uuid)
+            }),
+        }
     }
 }
 
 /// A value of a row, its text borrowed from the batch: a [`Cell`] is made of
 /// it only for a new group key or a new minimum or maximum.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 enum Scalar<'a> {
     Int(i64),
     Uint(u64),
@@ -228,7 +241,7 @@ impl Measure {
                 acc.count += u64::from(!array.is_null(row));
                 return Ok(());
             }
-            Input::Value(column) => column.get(row)?,
+            Input::Value(column) => column.get(row),
         };
         let Some(value) = value else {
             return Ok(());
@@ -238,10 +251,34 @@ impl Measure {
             (_, Scalar::Int(value)) if self.sums() => acc.int += i128::from(value),
             (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
             (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
-            // A running mean: the sum of two large finite values overflows, their mean does not.
+            // A running mean: the sum of two large finite values overflows,
+            // their mean does not. Two-sum on `value - mean` plus the FMA
+            // division remainder keeps constant streams, subnormals, scaled
+            // zero-sum triples, and large cancelling pairs exact; only a
+            // difference past the float range falls back to the weighted form.
             (AggregateOp::Avg, Scalar::Float(value)) => {
-                let n = acc.count as f64;
-                acc.float = acc.float - acc.float / n + value.0 / n;
+                if acc.count == 1 {
+                    acc.float = value.0;
+                } else {
+                    let n = acc.count as f64;
+                    let delta = value.0 - acc.float;
+                    if delta.is_finite() {
+                        let b = delta - value.0;
+                        let err = (value.0 - (delta - b)) - (acc.float + b);
+                        let q = delta / n;
+                        let rem = (-q).mul_add(n, delta) + err;
+                        if rem.is_finite() {
+                            acc.float += q;
+                            if rem != 0.0 {
+                                acc.float += rem / n;
+                            }
+                        } else {
+                            acc.float = acc.float - acc.float / n + value.0 / n;
+                        }
+                    } else {
+                        acc.float = acc.float - acc.float / n + value.0 / n;
+                    }
+                }
             }
             (AggregateOp::Min, value)
                 if acc.best.as_ref().is_none_or(|best| value.cmp(best).is_lt()) =>
@@ -254,6 +291,28 @@ impl Measure {
                 acc.best = Some(value.owned());
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Adds the documents of `rows`, which are all of their batch when `whole`.
+    fn add_rows(
+        &self,
+        acc: &mut Acc,
+        input: &Input<'_>,
+        rows: &[usize],
+        whole: bool,
+    ) -> Result<()> {
+        match input {
+            Input::Documents => acc.count += rows.len() as u64,
+            Input::Present(array) if whole => {
+                acc.count += (array.len() - array.null_count()) as u64;
+            }
+            _ => {
+                for row in rows {
+                    self.add(acc, input, *row)?;
+                }
+            }
         }
         Ok(())
     }
@@ -298,6 +357,130 @@ struct Acc {
     best: Option<Cell>,
 }
 
+/// Open-addressing slots for the group keys: at most half full.
+const SLOTS: usize = (2 * MAX_AGGREGATE_GROUPS).next_power_of_two();
+
+/// The groups of a request and what each measure has seen of them.
+struct Groups<'m> {
+    by: &'m [(String, AttributeType)],
+    measures: &'m [Measure],
+    /// Keys and their accumulators, in the order the groups were first seen.
+    groups: Vec<(Vec<Cell>, Vec<Acc>)>,
+    /// The hash of each group's key.
+    hashes: Vec<u64>,
+    /// The index of a group plus one, at the first free slot from its hash on;
+    /// 0 is a free slot.
+    slots: Vec<u16>,
+    /// Per-request random seed for open-addressing probe positions.
+    hasher: RandomState,
+}
+
+impl<'m> Groups<'m> {
+    fn new(by: &'m [(String, AttributeType)], measures: &'m [Measure]) -> Self {
+        let mut groups = Vec::new();
+        let mut slots = Vec::new();
+        if by.is_empty() {
+            // Without `group_by` the answer is one group, even over no document.
+            groups.push((vec![], vec![Acc::default(); measures.len()]));
+        } else {
+            slots = vec![0; SLOTS];
+        }
+        Self {
+            by,
+            measures,
+            groups,
+            hashes: Vec::new(),
+            slots,
+            hasher: RandomState::new(),
+        }
+    }
+
+    /// Adds the documents of `rows` of `batch`. A document with no value in a
+    /// `group_by` field is in no group.
+    fn add(&mut self, batch: &RecordBatch, rows: &[usize]) -> Result<()> {
+        let keys = self
+            .by
+            .iter()
+            .map(|(name, kind)| Column::of(batch, name, *kind))
+            .collect::<Result<Vec<_>>>()?;
+        let inputs = self
+            .measures
+            .iter()
+            .map(|measure| measure.input(batch))
+            .collect::<Result<Vec<_>>>()?;
+        if keys.is_empty() {
+            let whole = rows.len() == batch.num_rows();
+            for ((measure, acc), input) in
+                self.measures.iter().zip(&mut self.groups[0].1).zip(&inputs)
+            {
+                measure.add_rows(acc, input, rows, whole)?;
+            }
+            return Ok(());
+        }
+        let mut key = Vec::with_capacity(keys.len());
+        'rows: for row in rows {
+            key.clear();
+            for column in &keys {
+                match column.get(*row) {
+                    Some(value) => key.push(value),
+                    None => continue 'rows,
+                }
+            }
+            let group = self.group(&key)?;
+            for ((measure, acc), input) in self
+                .measures
+                .iter()
+                .zip(&mut self.groups[group].1)
+                .zip(&inputs)
+            {
+                measure.add(acc, input, *row)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The index of the group of `key`; a new group when none has it yet.
+    /// More than `MAX_AGGREGATE_GROUPS` groups is `invalid_argument`.
+    fn group(&mut self, key: &[Scalar<'_>]) -> Result<usize> {
+        let hash = self.hasher.hash_one(key);
+        let mut slot = usize::try_from(hash % SLOTS as u64).unwrap_or_default();
+        while let Some(group) = usize::from(self.slots[slot]).checked_sub(1) {
+            if self.hashes[group] == hash && compare(&self.groups[group].0, key).is_eq() {
+                return Ok(group);
+            }
+            slot = (slot + 1) % SLOTS;
+        }
+        let group = self.groups.len();
+        if group >= MAX_AGGREGATE_GROUPS {
+            return Err(InvalidArgument);
+        }
+        self.slots[slot] = u16::try_from(group + 1).map_err(|_| InvalidArgument)?;
+        self.hashes.push(hash);
+        self.groups.push((
+            key.iter().map(|value| value.owned()).collect(),
+            vec![Acc::default(); self.measures.len()],
+        ));
+        Ok(group)
+    }
+
+    /// The groups in key order.
+    fn finish(mut self) -> Vec<AggregateGroup> {
+        self.groups.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.groups
+            .into_iter()
+            .map(|(key, accs)| AggregateGroup {
+                key: key.iter().map(Cell::json).collect(),
+                values: self
+                    .measures
+                    .iter()
+                    .zip(&accs)
+                    .map(|(measure, acc)| measure.finish(acc))
+                    .collect(),
+            })
+            .collect()
+    }
+}
+
 impl PreparedReader {
     /// The aggregates of the documents the caller may read and `filter`
     /// selects, per group of `group_by` values, in key order. A document with
@@ -327,63 +510,14 @@ impl PreparedReader {
                     .map(|(name, _)| name.as_str()),
             )
             .collect();
-        // The groups in key order.
-        let mut groups: Vec<(Vec<Cell>, Vec<Acc>)> = Vec::new();
-        if group_by.is_empty() {
-            // Without `group_by` the answer is one group, even over no document.
-            groups.push((vec![], vec![Acc::default(); measures.len()]));
-        }
+        let mut groups = Groups::new(&group_by, &measures);
         let metadata = self
             .scan_documents(args.filter.as_ref(), &columns, |batch, rows| {
-                let keys = group_by
-                    .iter()
-                    .map(|(name, kind)| Column::of(batch, name, *kind))
-                    .collect::<Result<Vec<_>>>()?;
-                let inputs = measures
-                    .iter()
-                    .map(|measure| measure.input(batch))
-                    .collect::<Result<Vec<_>>>()?;
-                let mut key = Vec::with_capacity(keys.len());
-                'rows: for row in rows {
-                    key.clear();
-                    for column in &keys {
-                        match column.get(*row)? {
-                            Some(value) => key.push(value),
-                            None => continue 'rows,
-                        }
-                    }
-                    let group = match groups.binary_search_by(|(group, _)| compare(group, &key)) {
-                        Ok(group) => group,
-                        Err(_) if groups.len() >= MAX_AGGREGATE_GROUPS => {
-                            return Err(InvalidArgument);
-                        }
-                        Err(group) => {
-                            let cells = key.iter().map(|value| value.owned()).collect();
-                            groups.insert(group, (cells, vec![Acc::default(); measures.len()]));
-                            group
-                        }
-                    };
-                    for ((measure, acc), input) in
-                        measures.iter().zip(&mut groups[group].1).zip(&inputs)
-                    {
-                        measure.add(acc, input, *row)?;
-                    }
-                }
-                Ok(())
+                groups.add(batch, rows)
             })
             .await?;
         Ok(AggregateOutput {
-            groups: groups
-                .into_iter()
-                .map(|(key, accs)| AggregateGroup {
-                    key: key.iter().map(Cell::json).collect(),
-                    values: measures
-                        .iter()
-                        .zip(&accs)
-                        .map(|(measure, acc)| measure.finish(acc))
-                        .collect(),
-                })
-                .collect(),
+            groups: groups.finish(),
             metadata,
         })
     }
@@ -425,6 +559,34 @@ mod tests {
         let batch = batch(&[1e308, 1e308, 1e308], &[0, 0, 0]);
         let average = run(AggregateOp::Avg, "f", AttributeType::Float, &batch);
         assert_eq!(average.as_f64(), Some(1e308));
+        // A difference past the float range: the mean is still finite.
+        let average = |floats: &[f64]| {
+            let batch = self::batch(floats, &vec![0; floats.len()]);
+            run(AggregateOp::Avg, "f", AttributeType::Float, &batch).as_f64()
+        };
+        let mean = average(&[1e308, -1e308, 1e308]).unwrap();
+        assert!((mean - 1e308 / 3.0).abs() <= 1e293, "{mean}");
+        // Large cancelling opposite-sign pairs, scaled zero-sum triples, and
+        // cancelling subnormals stay exact without ULP drift or underflow.
+        assert_eq!(
+            average(&[10_000_000_000_000_000.0, -9_999_999_999_999_998.0]),
+            Some(1.0)
+        );
+        assert_eq!(
+            average(&[-10_000_000_000_000_000.0, 9_999_999_999_999_998.0]),
+            Some(-1.0)
+        );
+        assert_eq!(average(&[1.0, 1.0, -2.0]), Some(0.0));
+        let triple = 1.0 + 5.0 * f64::EPSILON;
+        assert_eq!(average(&[triple, triple, -2.0 * triple]), Some(0.0));
+        let scale = 2.0_f64.powi(1000);
+        assert_eq!(average(&[scale, scale, -2.0 * scale]), Some(0.0));
+        let min_sub = f64::from_bits(1);
+        assert_eq!(average(&[min_sub, -min_sub]), Some(0.0));
+        // The mean of a constant is that constant, to the bit.
+        for value in [10.0, 0.3, -0.3, 1e-305, -1e-305] {
+            assert_eq!(average(&[value; 10]), Some(value));
+        }
         // The sum does overflow, and JSON holds no infinity.
         assert_eq!(
             run(AggregateOp::Sum, "f", AttributeType::Float, &batch),
@@ -521,7 +683,7 @@ mod tests {
         ];
         let key = |row: usize, of: &[usize]| -> Vec<Scalar<'_>> {
             of.iter()
-                .map(|column| columns[*column].get(row).unwrap().unwrap())
+                .map(|column| columns[*column].get(row).unwrap())
                 .collect()
         };
         let keys: Vec<Vec<usize>> = (0..columns.len())
@@ -543,12 +705,57 @@ mod tests {
         }
     }
 
+    /// Groups come in key order whatever order their rows come in; a count
+    /// of the whole batch is the count of its rows.
+    #[test]
+    fn groups_come_in_key_order_and_counts_take_every_selected_row() {
+        let ints: Vec<i64> = (0..MAX_AGGREGATE_GROUPS as i64).rev().collect();
+        let floats: Vec<Option<f64>> = (0..ints.len())
+            .map(|row| (row % 3 != 0).then_some(1.0))
+            .collect();
+        let batch = RecordBatch::try_from_iter([
+            ("f", Arc::new(Float64Array::from(floats)) as ArrayRef),
+            ("i", Arc::new(Int64Array::from(ints)) as ArrayRef),
+        ])
+        .unwrap();
+        // Documents, and documents that hold `f`.
+        let measures = [None, Some(("f".to_owned(), AttributeType::Float))].map(|column| Measure {
+            op: AggregateOp::Count,
+            column,
+        });
+        let by = [("i".to_owned(), AttributeType::Int)];
+        let rows: Vec<usize> = (0..batch.num_rows()).collect();
+        // Every row its own group, twice over, in descending key order.
+        let mut groups = Groups::new(&by, &measures);
+        groups.add(&batch, &rows).unwrap();
+        groups.add(&batch, &rows).unwrap();
+        let output = groups.finish();
+        let keys: Vec<i64> = output.iter().map(|g| g.key[0].as_i64().unwrap()).collect();
+        assert_eq!(keys, (0..MAX_AGGREGATE_GROUPS as i64).collect::<Vec<_>>());
+        assert!(output.iter().all(|g| g.values[0] == json!(2)));
+        // One group more is refused.
+        let mut groups = Groups::new(&by, &measures);
+        groups.add(&batch, &rows).unwrap();
+        let extra = self::batch(&[1.0], &[-1]);
+        assert!(matches!(groups.add(&extra, &[0]), Err(InvalidArgument)));
+        // Without `group_by`: all rows, and some of them.
+        for rows in [rows.clone(), vec![1, 3, 6]] {
+            let mut groups = Groups::new(&[], &measures);
+            groups.add(&batch, &rows).unwrap();
+            let present = rows.iter().filter(|row| *row % 3 != 0).count();
+            assert_eq!(
+                groups.finish()[0].values,
+                [json!(rows.len()), json!(present)]
+            );
+        }
+    }
+
     #[test]
     fn negative_zero_is_zero_in_a_key_and_a_minimum() {
         let batch = batch(&[-0.0, 0.0], &[0, 0]);
         let column = Column::of(&batch, "f", AttributeType::Float).unwrap();
         let keys: Vec<_> = (0..2)
-            .map(|row| column.get(row).unwrap().map(Scalar::owned))
+            .map(|row| column.get(row).map(Scalar::owned))
             .collect();
         assert_eq!(keys[0], keys[1]);
         assert_eq!(
