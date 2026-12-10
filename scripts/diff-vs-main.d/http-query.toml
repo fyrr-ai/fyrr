@@ -80,6 +80,16 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "fuzzy query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "documnt", query_fuzziness = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "repeated fuzzy query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "documnt", query_fuzziness = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false

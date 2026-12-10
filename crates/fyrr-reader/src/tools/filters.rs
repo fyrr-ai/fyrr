@@ -537,14 +537,16 @@ impl PreparedReader {
         let contains = contains.unwrap_or_default();
         // Validate every condition before any short-circuit so invalid
         // arguments are still refused when no row is selected.
+        let mut validated = Vec::with_capacity(contains.len());
         for condition in contains {
             self.check_full_text(&condition.attribute)?;
-            condition.text().ok_or(InvalidArgument)?;
+            let (text, all) = condition.text().ok_or(InvalidArgument)?;
+            validated.push((condition, text, all));
         }
         if phrase.is_some() && !self.manifest.settings.namespace.fts_positions {
             return Err(InvalidArgument);
         }
-        if contains.is_empty() && phrase.is_none() {
+        if validated.is_empty() && phrase.is_none() {
             return Ok(());
         }
         let mut selected = if self.selected_rows().max_len() == Some(0) {
@@ -552,11 +554,11 @@ impl PreparedReader {
         } else {
             self.selected_rows().clone()
         };
-        for condition in contains {
+        for (condition, text, all) in validated {
             if selected.max_len() == Some(0) {
                 break;
             }
-            let scan = self.contains_query(condition).await?;
+            let scan = self.contains_query(condition, text, all).await?;
             selected =
                 Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
                     .await?;
@@ -645,7 +647,7 @@ impl PreparedReader {
         column: &str,
     ) -> Result<(Vec<(u64, u64)>, u64)> {
         let cached =
-            crate::search::open_fts_index(dataset, indexes, name, column, IncompatibleIndex)
+            crate::search::open_fts_stats(dataset, indexes, name, column, IncompatibleIndex)
                 .await?;
         Ok((cached.stats, cached.unindexed))
     }
@@ -703,12 +705,9 @@ impl PreparedReader {
             .ok_or(InvalidArgument)
     }
     /// The phrase query on the index of `searchable_text`, which needs the
-    /// positions the namespace may not store.
+    /// positions the namespace may not store (`apply_contains` validates this).
     async fn phrase_query(&self, phrase: &Phrase) -> Result<ContainsScan> {
         let settings = &self.manifest.settings.namespace;
-        if !settings.fts_positions {
-            return Err(InvalidArgument);
-        }
         let query = FtsQuery::Phrase(
             PhraseQuery::new(phrase.text.clone())
                 .with_column(Some("searchable_text".into()))
@@ -726,11 +725,14 @@ impl PreparedReader {
         )
         .await
     }
-    /// The full-text query of one condition: a match query on the attribute's
-    /// index, joined by AND or OR.
-    async fn contains_query(&self, condition: &Contains) -> Result<ContainsScan> {
-        self.check_full_text(&condition.attribute)?;
-        let (text, all) = condition.text().ok_or(InvalidArgument)?;
+    /// The full-text query of one validated condition: a match query on the
+    /// attribute's index, joined by AND or OR.
+    async fn contains_query(
+        &self,
+        condition: &Contains,
+        text: &str,
+        all: bool,
+    ) -> Result<ContainsScan> {
         let query = FtsQuery::Match(
             MatchQuery::new(text.into())
                 .with_column(Some(condition.attribute.clone()))

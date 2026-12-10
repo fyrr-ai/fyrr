@@ -181,11 +181,12 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
         ("narrow", Some((0..ROWS).filter(|i| i % 20 == 3).collect())),
         ("unmasked", None),
     ];
+    let indexes = dataset.load_indices().await.unwrap();
     let exact = TextMatch::default();
     // The index stems "needle" to "needl". "u42x7" has more words within two edits
     // than one term expands to.
     let fuzzy = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(2), vec![default_tokenizer()])),
+        fuzzy: Some((Fuzziness::Edits(2), vec![default_tokenizer()], indexes)),
         ..TextMatch::default()
     };
     let mut out = String::new();
@@ -334,8 +335,11 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
     let indexes = dataset.load_indices().await.unwrap();
     let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
-        fts: Some((indexes.clone(), fts_cache.clone())),
+        fuzzy: Some((
+            Fuzziness::Edits(1),
+            vec![default_tokenizer()],
+            indexes.clone(),
+        )),
         ..TextMatch::default()
     };
     let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
@@ -555,10 +559,8 @@ async fn fuzzy_roots(
     term: &str,
 ) -> Vec<String> {
     let indexes = dataset.load_indices().await.unwrap();
-    let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
-        fts: Some((indexes.clone(), fts_cache.clone())),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()], indexes)),
         ..TextMatch::default()
     };
     let rights = grant.map(|(rows, checks)| FuzzyRights {
@@ -746,10 +748,8 @@ async fn fuzzy_hits(
 ) -> (Vec<(String, u64)>, usize) {
     use super::lexical::FUZZY_HOLDS;
     let indexes = dataset.load_indices().await.unwrap();
-    let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
-        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
-        fts: Some((indexes.clone(), fts_cache.clone())),
+        fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()], indexes)),
         ..TextMatch::default()
     };
     let rights = grant.map(|rows| FuzzyRights {
@@ -976,9 +976,31 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         1,
         "counted again after the cache dropped the version"
     );
+    // Fuzzy search opens via Lance's session index cache and rebinds to each
+    // worker's mirror: worker B's fuzzy I/O never credits worker A's counters,
+    // and FtsIndexCache pins no InvertedIndex handles outside Lance's cache.
+    assert_eq!(reader.fts_indexes.opens(), 0);
+    let mut worker_a = reader.worker().await.unwrap();
+    let mut worker_b = reader.worker().await.unwrap();
+    worker_a
+        .bind_subject(&subject("FYRR_TEST_FUZZY_PARTIAL"), true)
+        .await
+        .unwrap();
+    worker_b
+        .bind_subject(&subject("FYRR_TEST_FUZZY_PARTIAL"), true)
+        .await
+        .unwrap();
+    worker_a.search(&args).await.unwrap();
+    worker_a.mirror.start_request(false);
+    worker_b.mirror.start_request(false);
+    worker_b.search(&args).await.unwrap();
+    assert!(
+        worker_b.mirror.counters().requests + worker_b.mirror.counters().hits > 0,
+        "worker B should record its own fuzzy search reads"
+    );
     assert_eq!(
-        reader.fts_indexes.opens(),
-        1,
-        "generation opened FTS segments once across all workers and fuzzy queries"
+        worker_a.mirror.counters(),
+        Default::default(),
+        "worker B's fuzzy reads must never credit worker A's mirror counters"
     );
 }

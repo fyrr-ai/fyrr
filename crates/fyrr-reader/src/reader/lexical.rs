@@ -35,20 +35,22 @@ pub(super) const FUZZY_MAX_WINDOW: usize = 1024;
 /// they are spent, a full window is kept as it is.
 pub(super) const FUZZY_CHECKS: usize = 8;
 
-/// Opened segments and scan statistics of one full-text index in a generation.
-#[derive(Debug)]
-pub(crate) struct CachedFtsIndex {
-    pub(crate) segments: Vec<Arc<InvertedIndex>>,
+/// Scan statistics of one full-text index in a generation. Holds only small
+/// per-segment counts, never `InvertedIndex` handles or dictionaries, so
+/// Lance's bounded `Session::index_cache` governs dictionary memory and every
+/// worker rebinds its own `MirrorStore` counters through `open_scalar_index`.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFtsStats {
     pub(crate) stats: Vec<(u64, u64)>,
     pub(crate) unindexed: u64,
 }
 
-/// Generation-bound cache of opened full-text indexes, keyed by index name.
-/// Shared across a generation's workers and dropped with them; per-index
+/// Generation-bound cache of full-text index scan statistics, keyed by index
+/// name. Shared across a generation's workers and dropped with them; per-index
 /// `OnceCell` coalesces concurrent opens and never caches errors.
 #[derive(Debug, Default)]
 pub(crate) struct FtsIndexCache {
-    entries: std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<CachedFtsIndex>>>>>,
+    entries: std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<CachedFtsStats>>>>>,
     #[cfg(test)]
     opens: std::sync::atomic::AtomicUsize,
 }
@@ -61,7 +63,7 @@ impl FtsIndexCache {
         name: &str,
         column: &str,
         open_error: ReaderError,
-    ) -> Result<Arc<CachedFtsIndex>> {
+    ) -> Result<Arc<CachedFtsStats>> {
         let cell = {
             let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             entries
@@ -74,7 +76,7 @@ impl FtsIndexCache {
                 #[cfg(test)]
                 self.opens
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                open_fts_index(dataset, indexes, name, column, open_error)
+                open_fts_stats(dataset, indexes, name, column, open_error)
                     .await
                     .map(Arc::new)
             })
@@ -88,23 +90,57 @@ impl FtsIndexCache {
     }
 }
 
-/// Opens every segment of the full-text index `name` on `column` and collects
-/// its `(partition_count, num_docs)` stats and uncovered physical row count.
-pub(crate) async fn open_fts_index(
+/// Opens every segment of the full-text index `name` on `column` from
+/// `indexes` via `lance::index::scalar::open_scalar_index` so Lance reuses its
+/// bounded session index cache while rebinding each segment to `dataset`'s
+/// worker store without calling `dataset.load_indices()`.
+async fn open_fts_segments(
     dataset: &Dataset,
     indexes: &[lance_table::format::IndexMetadata],
     name: &str,
     column: &str,
     open_error: ReaderError,
-) -> Result<CachedFtsIndex> {
+) -> Result<Vec<Arc<InvertedIndex>>> {
+    let mut segments = Vec::new();
+    for segment in indexes.iter().filter(|i| i.name == name) {
+        let index = lance::index::scalar::open_scalar_index(
+            dataset,
+            column,
+            segment,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .map_err(|_| open_error)?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or(IncompatibleIndex)?;
+        segments.push(Arc::new(inverted.clone()));
+    }
+    Ok(segments)
+}
+
+/// Collects `(partition_count, num_docs)` stats and uncovered physical row
+/// count for the full-text index `name` on `column`, dropping the opened
+/// handles immediately so dictionaries remain governed by Lance's session cache.
+pub(crate) async fn open_fts_stats(
+    dataset: &Dataset,
+    indexes: &[lance_table::format::IndexMetadata],
+    name: &str,
+    column: &str,
+    open_error: ReaderError,
+) -> Result<CachedFtsStats> {
     let meta: Vec<_> = indexes.iter().filter(|i| i.name == name).collect();
-    let mut segments = Vec::with_capacity(meta.len());
     let mut stats = Vec::with_capacity(meta.len());
     for segment in &meta {
-        let index = dataset
-            .open_generic_index(column, &segment.uuid, &NoOpMetricsCollector)
-            .await
-            .map_err(|_| open_error)?;
+        let index = lance::index::scalar::open_scalar_index(
+            dataset,
+            column,
+            segment,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .map_err(|_| open_error)?;
         let inverted = index
             .as_any()
             .downcast_ref::<InvertedIndex>()
@@ -115,7 +151,6 @@ pub(crate) async fn open_fts_index(
             .and_then(|statistics| statistics["num_docs"].as_u64())
             .ok_or(IncompatibleIndex)?;
         stats.push((inverted.partition_count() as u64, documents));
-        segments.push(Arc::new(inverted.clone()));
     }
     let covered = |fragment: u64| {
         u32::try_from(fragment).is_ok_and(|id| {
@@ -134,11 +169,7 @@ pub(crate) async fn open_fts_index(
         .filter(|fragment| !covered(fragment.id))
         .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
         .fold(0u64, u64::saturating_add);
-    Ok(CachedFtsIndex {
-        segments,
-        stats,
-        unindexed,
-    })
+    Ok(CachedFtsStats { stats, unindexed })
 }
 
 /// The rights a caller's full windows of near words are checked against: the
@@ -163,17 +194,20 @@ impl FuzzyRights<'_> {
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
 /// edits it allows. No attribute named: `searchable_text`.
+type FuzzyExpansion = (
+    Fuzziness,
+    Vec<Arc<dyn LanceTokenizer>>,
+    Arc<Vec<lance_table::format::IndexMetadata>>,
+);
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TextMatch {
     pub(crate) all_terms: bool,
     pub(crate) attributes: Vec<(String, f32)>,
-    /// The edits, and the tokenizer of the index of each attribute, in their order.
-    pub(crate) fuzzy: Option<(Fuzziness, Vec<Arc<dyn LanceTokenizer>>)>,
-    /// Generation-bound index metadata and cached FTS segment handles.
-    pub(crate) fts: Option<(
-        Arc<Vec<lance_table::format::IndexMetadata>>,
-        Arc<FtsIndexCache>,
-    )>,
+    /// The edits, the tokenizer of each attribute's index in order, and the
+    /// generation's cached index metadata so fuzzy expansion skips
+    /// `dataset.load_indices()`.
+    pub(crate) fuzzy: Option<FuzzyExpansion>,
 }
 
 impl TextMatch {
@@ -209,31 +243,14 @@ impl TextMatch {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
-            if let Some((fuzziness, tokenizers)) = &self.fuzzy {
+            if let Some((fuzziness, tokenizers, indexes)) = &self.fuzzy {
                 let name = Self::index(attribute);
-                let cached = match &self.fts {
-                    Some((indexes, cache)) => {
-                        cache
-                            .get_or_open(dataset, indexes, &name, attribute, StorageUnavailable)
-                            .await?
-                    }
-                    #[cfg(test)]
-                    None => {
-                        let indexes = dataset
-                            .load_indices()
-                            .await
-                            .map_err(|_| StorageUnavailable)?;
-                        Arc::new(
-                            open_fts_index(dataset, &indexes, &name, attribute, StorageUnavailable)
-                                .await?,
-                        )
-                    }
-                    #[cfg(not(test))]
-                    None => return Err(ConfigurationInvalid),
-                };
+                let segments =
+                    open_fts_segments(dataset, indexes, &name, attribute, StorageUnavailable)
+                        .await?;
                 for word in near_words_in(
                     dataset,
-                    &cached.segments,
+                    &segments,
                     rights,
                     attribute,
                     *fuzziness,
@@ -361,7 +378,7 @@ pub(super) async fn near_words(
         .load_indices()
         .await
         .map_err(|_| StorageUnavailable)?;
-    let cached = open_fts_index(
+    let segments = open_fts_segments(
         dataset,
         &indexes,
         &TextMatch::index(attribute),
@@ -370,13 +387,7 @@ pub(super) async fn near_words(
     )
     .await?;
     near_words_in(
-        dataset,
-        &cached.segments,
-        rights,
-        attribute,
-        fuzziness,
-        tokenizer,
-        text,
+        dataset, &segments, rights, attribute, fuzziness, tokenizer, text,
     )
     .await
 }
@@ -537,7 +548,6 @@ impl PreparedReader {
             all_terms: args.members.query_match == Some(TermMatch::All),
             attributes,
             fuzzy: None,
-            fts: Some((self.indexes.clone(), self.fts_indexes.clone())),
         };
         // `0` is refused where another value is, as `query_match: "any"` is.
         if let Some(fuzziness) = args.members.query_fuzziness {
@@ -547,10 +557,14 @@ impl PreparedReader {
                     .iter()
                     .map(|analyzer| self.tokenizers.get(analyzer));
                 let tokenizers = tokenizers.collect::<lance_core::Result<_>>();
-                text.fuzzy = Some((fuzziness, tokenizers.map_err(|_| ConfigurationInvalid)?));
+                text.fuzzy = Some((
+                    fuzziness,
+                    tokenizers.map_err(|_| ConfigurationInvalid)?,
+                    self.indexes.clone(),
+                ));
             }
         }
-        if let Some((fuzziness, tokenizers)) = &text.fuzzy {
+        if let Some((fuzziness, tokenizers, _)) = &text.fuzzy {
             for query in queries {
                 let mut edited = 0;
                 for tokenizer in tokenizers {

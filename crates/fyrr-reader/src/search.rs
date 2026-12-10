@@ -142,8 +142,8 @@ pub struct PreparedReader {
     /// cell for a newer version does not make another query of this one count
     /// again.
     pub(crate) content_rows: ContentRows,
-    /// Generation-bound full-text index segments and scan statistics, shared by
-    /// this publication's workers and dropped with them.
+    /// Publication-scoped full-text scan statistics, shared by this
+    /// publication's workers and dropped with them.
     pub(crate) fts_indexes: Arc<FtsIndexCache>,
     /// The tokenizers of the publication's analyzers, shared by its workers.
     pub(crate) tokenizers: Arc<crate::excerpt::Tokenizers>,
@@ -232,7 +232,7 @@ pub(crate) use hydrate::ConnectorColumns;
 #[path = "reader/lexical.rs"]
 mod lexical;
 #[cfg(test)]
-pub(crate) use lexical::open_fts_index;
+pub(crate) use lexical::open_fts_stats;
 use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, TextMatch};
 #[path = "reader/open.rs"]
 mod open;
