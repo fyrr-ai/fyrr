@@ -46,6 +46,8 @@ pub struct EmbeddingClient {
     http: reqwest::Client,
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
+    /// Attempts asked again: answered 429 or 5xx, or failed in transport.
+    retried: AtomicU64,
     pool: Option<Arc<Semaphore>>,
 }
 
@@ -130,6 +132,7 @@ impl EmbeddingClient {
             http,
             verified: false.into(),
             reserved: Arc::default(),
+            retried: AtomicU64::new(0),
             pool,
         })
     }
@@ -138,6 +141,11 @@ impl EmbeddingClient {
     pub fn charging(mut self, spent: Arc<AtomicU64>) -> Self {
         self.reserved = spent;
         self
+    }
+    /// The attempts of this client that the provider answered with 429 or
+    /// 5xx, or that failed in transport: those it asks again.
+    pub fn retried(&self) -> u64 {
+        self.retried.load(Ordering::Relaxed)
     }
     /// What every client sharing this one's spend has reserved.
     pub(crate) fn reserved_microusd(&self) -> u64 {
@@ -249,11 +257,13 @@ impl EmbeddingClient {
             }
             let retry_after = match self.request(path, body, maximum, stats, deadline).await {
                 Ok((status, _, retry_after)) if status == 429 || status >= 500 => {
+                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = EmbeddingProviderUnavailable;
                     retry_after
                 }
                 Ok((status, bytes, _)) => return Ok((status, bytes)),
                 Err(code @ (EmbeddingProviderUnavailable | EmbeddingTimeout)) => {
+                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = code;
                     None
                 }
