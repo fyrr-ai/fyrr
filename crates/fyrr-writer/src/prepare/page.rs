@@ -83,7 +83,7 @@ pub(super) async fn stage(
 ) -> Result<ContentPayload> {
     let (store, root) = namespace_store(config)?;
     for change in &changes {
-        let ContentChange::Write(change, _) = change else {
+        let ContentChange::Write(Judged { change, .. }, _) = change else {
             continue;
         };
         if source.provider == "local-files"
@@ -98,10 +98,9 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    // Each change is judged once, as it is written: the texts it sends to embed
-    // and the rows it writes follow the same verdict.
-    let verdicts = verdicts(config, source, &changes);
-    let embedding_texts = section_texts(&changes, &verdicts);
+    // Each change was judged once, when it was made: the texts it sends to embed
+    // and the rows it writes follow that verdict.
+    let embedding_texts = section_texts(&changes);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
     let filled;
     let attributes = if config
@@ -129,8 +128,8 @@ pub(super) async fn stage(
         staged,
     };
     let mut rows = PageRows::default();
-    for (change, verdict) in changes.into_iter().zip(verdicts) {
-        rows.append(&page, change, verdict, &mut embedded)?;
+    for change in changes {
+        rows.append(&page, change, &mut embedded)?;
     }
     let fragments = rows.columns.fragments(&page).await?;
     Ok(ContentPayload {
@@ -188,29 +187,15 @@ struct RowColumns {
     /// The typed columns of a connector's rows; an API request brings its own.
     typed: Option<AttributeColumns>,
 }
-/// Why each change is quarantined, if it is: what [`stage`] judges it by.
-fn verdicts(
-    config: &Config,
-    source: &fyrr_core::config::SourceConfig,
-    changes: &[ContentChange],
-) -> Vec<Option<&'static str>> {
-    changes
-        .iter()
-        .map(|change| match change {
-            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
-            ContentChange::Present(_) | ContentChange::Where(_) => None,
-        })
-        .collect()
-}
-
 /// The texts of the sections without a vector of the upserts that are not
 /// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
-fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) -> Vec<&'a str> {
+fn section_texts(changes: &[ContentChange]) -> Vec<&str> {
     changes
         .iter()
-        .zip(verdicts)
-        .filter_map(|(change, verdict)| match change {
-            ContentChange::Write(change, _) if verdict.is_none() => Some(change),
+        .filter_map(|change| match change {
+            ContentChange::Write(Judged { change, verdict }, _) if verdict.is_none() => {
+                Some(change)
+            }
             ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
         .filter(|change| change.op == ChangeOp::Upsert)
@@ -225,11 +210,10 @@ fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) ->
 /// source. For a caller that embeds them before, as [`stage`] would.
 pub(crate) fn texts_to_embed<'a>(
     config: &Config,
-    source: &fyrr_core::config::SourceConfig,
     changes: &'a [ContentChange],
     attributes: &'a [(String, ArrayRef)],
 ) -> Result<Vec<Vec<&'a str>>> {
-    let mut calls = vec![section_texts(changes, &verdicts(config, source, changes))];
+    let mut calls = vec![section_texts(changes)];
     for unfilled in unfilled(config, attributes)? {
         let strings = attributes[unfilled.from].1.as_any();
         let strings = strings.downcast_ref::<StringArray>();
@@ -365,11 +349,12 @@ impl PageRows {
         &mut self,
         page: &Page<'_>,
         change: ContentChange,
-        verdict: Option<&'static str>,
         embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
-        let (change, condition) = match change {
-            ContentChange::Write(change, condition) => (*change, condition),
+        let (change, verdict, condition) = match change {
+            ContentChange::Write(Judged { change, verdict }, condition) => {
+                (*change, verdict, condition)
+            }
             ContentChange::Present(document) => {
                 self.documents.push(document);
                 return Ok(());
@@ -838,7 +823,10 @@ mod tests {
         .unwrap();
         let mut cache =
             WriterEmbedding::open_shared(&config, "files", Arc::default(), Arc::default()).unwrap();
-        let changes = vec![ContentChange::Write(Box::new(change), None)];
+        let changes = vec![ContentChange::Write(
+            Judged::new(&config, &config.sources[0], change),
+            None,
+        )];
         let refused = stage(
             &config,
             &config.sources[0],
