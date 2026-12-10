@@ -23,6 +23,7 @@
 //! follows from the length. The key names the root, so a sidecar never stands
 //! for other bytes at the same path.
 
+use crate::limits::lowercase_hex;
 use sha2::{Digest, Sha256};
 
 /// Bytes of a page.
@@ -43,39 +44,37 @@ const TRAILER_MAGIC: &[u8; 8] = b"FYRRPGS1";
 /// The entries of each level of the tree of a file of `len` bytes, level 0
 /// first and the top last; none for an empty file.
 pub fn levels(len: u64) -> Vec<u64> {
-    levels_in(len, PAGE_BYTES, CHUNK_ENTRIES)
+    levels_in(len, PAGE_BYTES, CHUNK_ENTRIES).collect()
 }
 
 /// [`levels`] of a tree of another shape.
-fn levels_in(len: u64, page_bytes: usize, chunk_entries: usize) -> Vec<u64> {
-    let mut entries = len.div_ceil(page_bytes as u64);
-    let mut levels = Vec::new();
-    if entries > 0 {
-        levels.push(entries);
-    }
-    while entries > chunk_entries as u64 {
-        entries = entries.div_ceil(chunk_entries as u64);
-        levels.push(entries);
-    }
-    levels
+fn levels_in(len: u64, page_bytes: usize, chunk_entries: usize) -> impl Iterator<Item = u64> {
+    let entries = len.div_ceil(page_bytes as u64);
+    let chunk_entries = chunk_entries as u64;
+    std::iter::successors((entries > 0).then_some(entries), move |&entries| {
+        (entries > chunk_entries).then(|| entries.div_ceil(chunk_entries))
+    })
 }
 
 /// Where each level of the tree of a file of `len` bytes starts in its nodes,
 /// the levels laid out as in a sidecar (level 0 first): level `k` starts at
 /// 16 × the entries of the levels below it.
 pub fn level_offsets(len: u64) -> Vec<u64> {
-    offsets(&levels(len))
+    if len == 0 {
+        return Vec::new();
+    }
+    // At most seven levels: 4096 × 256⁶ bytes fill six.
+    let mut starts = Vec::with_capacity(7);
+    starts.extend(offsets(levels_in(len, PAGE_BYTES, CHUNK_ENTRIES)));
+    starts
 }
 
-fn offsets(levels: &[u64]) -> Vec<u64> {
-    levels
-        .iter()
-        .scan(0, |below, &entries| {
-            let start = *below;
-            *below += entries * ENTRY_BYTES as u64;
-            Some(start)
-        })
-        .collect()
+fn offsets(levels: impl Iterator<Item = u64>) -> impl Iterator<Item = u64> {
+    levels.scan(0, |below, entries| {
+        let start = *below;
+        *below += entries * ENTRY_BYTES as u64;
+        Some(start)
+    })
 }
 
 /// A chunk of the nodes of a file: the bytes it covers, and what checks it.
@@ -93,19 +92,29 @@ pub struct Chunk {
 /// [`CHUNK_ENTRIES`] entries but the last of a level, and the top, which is
 /// the whole top level.
 pub fn chunk_of(len: u64, level: usize, index: u64) -> Option<Chunk> {
-    chunk_in(&levels(len), CHUNK_ENTRIES, level, index)
+    chunk_in(
+        levels_in(len, PAGE_BYTES, CHUNK_ENTRIES),
+        CHUNK_ENTRIES,
+        level,
+        index,
+    )
 }
 
-fn chunk_in(levels: &[u64], chunk_entries: usize, level: usize, index: u64) -> Option<Chunk> {
-    let entries = *levels.get(level)?;
+fn chunk_in(
+    mut levels: impl Iterator<Item = u64>,
+    chunk_entries: usize,
+    level: usize,
+    index: u64,
+) -> Option<Chunk> {
+    let below = levels.by_ref().take(level).sum::<u64>();
+    let entries = levels.next()?;
     if index >= entries {
         return None;
     }
-    let offsets = offsets(levels);
-    let at = |level: usize, entry: u64| offsets[level] + entry * ENTRY_BYTES as u64;
-    if level + 1 == levels.len() {
+    let at = |entry| (below + entry) * ENTRY_BYTES as u64;
+    if levels.next().is_none() {
         return Some(Chunk {
-            bytes: at(level, 0)..at(level, entries),
+            bytes: at(0)..at(entries),
             parent: None,
         });
     }
@@ -113,8 +122,8 @@ fn chunk_in(levels: &[u64], chunk_entries: usize, level: usize, index: u64) -> O
     let first = chunk * chunk_entries as u64;
     let end = (first + chunk_entries as u64).min(entries);
     Some(Chunk {
-        bytes: at(level, first)..at(level, end),
-        parent: Some(at(level + 1, chunk)),
+        bytes: at(first)..at(end),
+        parent: Some(at(entries + chunk)),
     })
 }
 
@@ -146,17 +155,14 @@ pub fn authentic(bytes: &[u8], parent: Parent<'_>) -> bool {
 
 /// Bytes of the sidecar of a file of `len` bytes.
 pub fn sidecar_len(len: u64) -> u64 {
-    levels(len).iter().sum::<u64>() * ENTRY_BYTES as u64 + TRAILER_BYTES as u64
+    levels_in(len, PAGE_BYTES, CHUNK_ENTRIES).sum::<u64>() * ENTRY_BYTES as u64
+        + TRAILER_BYTES as u64
 }
 
 /// The hex of a digest as this module writes it: 64 lowercase hex digits.
 fn root_hex(digest: &str) -> Option<&str> {
     let hex = digest.strip_prefix("sha256:")?;
-    (hex.len() == 64
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(hex)
+    lowercase_hex(hex, 64).then_some(hex)
 }
 
 /// The key of the sidecar of the file at `path` (relative to the dataset)
@@ -169,8 +175,7 @@ pub fn sidecar_key(path: &str, digest: &str) -> Option<String> {
 /// is the sidecar of: exactly `pages/<path>.<64 lowercase hex>`, nothing else.
 pub fn sidecar_of(key: &str) -> Option<(&str, String)> {
     let (path, hex) = key.strip_prefix("pages/")?.rsplit_once('.')?;
-    let digest = format!("sha256:{hex}");
-    (!path.is_empty() && root_hex(&digest).is_some()).then_some((path, digest))
+    (!path.is_empty() && lowercase_hex(hex, 64)).then(|| (path, format!("sha256:{hex}")))
 }
 
 /// The trailer of the sidecar of a file of `len` bytes with `digest`.
@@ -193,19 +198,27 @@ pub fn sidecar_holds(sidecar: &[u8], len: u64, digest: &str) -> bool {
         return false;
     }
     let (tree, trailer) = sidecar.split_at(sidecar.len() - TRAILER_BYTES);
-    // Below the sidecar's length, which is a `usize`.
-    let level0 = usize::try_from(levels(len)[0]).unwrap_or(usize::MAX) * ENTRY_BYTES;
+    if trailer != expected {
+        return false;
+    }
+    let Ok(level0) = usize::try_from(len.div_ceil(PAGE_BYTES as u64) * ENTRY_BYTES as u64) else {
+        return false;
+    };
     let (level0, upper) = tree.split_at(level0);
     // Level 0 read as a file has level 1 as its level 0, and the same top.
     let mut table = Table::keeping();
     table.update(level0);
     let (root, levels) = table.finish_levels();
-    trailer == expected && root == digest && levels.concat() == upper
+    root == digest
+        && levels
+            .iter()
+            .try_fold(upper, |rest, level| rest.strip_prefix(level.as_slice()))
+            .is_some_and(<[u8]>::is_empty)
 }
 
-fn entry(hash: Sha256) -> Entry {
+fn entry(hash: &mut Sha256) -> Entry {
     let mut entry = [0; ENTRY_BYTES];
-    entry.copy_from_slice(&hash.finalize()[..ENTRY_BYTES]);
+    entry.copy_from_slice(&hash.finalize_reset()[..ENTRY_BYTES]);
     entry
 }
 
@@ -345,17 +358,26 @@ impl Table {
 
     pub fn update(&mut self, mut bytes: &[u8]) {
         self.len += bytes.len() as u64;
-        while !bytes.is_empty() {
+        if self.in_page != 0 {
             let take = (self.page_bytes - self.in_page).min(bytes.len());
             self.page.update(&bytes[..take]);
             self.in_page += take;
-            bytes = &bytes[take..];
-            if self.in_page == self.page_bytes {
-                let page = entry(std::mem::take(&mut self.page));
-                self.in_page = 0;
-                self.push(0, page);
+            if self.in_page < self.page_bytes {
+                return;
             }
+            let page = entry(&mut self.page);
+            self.push(0, page);
+            bytes = &bytes[take..];
         }
+        let pages = bytes.chunks_exact(self.page_bytes);
+        let tail = pages.remainder();
+        for bytes in pages {
+            self.page.update(bytes);
+            let page = entry(&mut self.page);
+            self.push(0, page);
+        }
+        self.page.update(tail);
+        self.in_page = tail.len();
     }
 
     /// Adds `entry` to level `level`. A full chunk goes up only when the next
@@ -365,7 +387,7 @@ impl Table {
             self.levels.push(Level::default());
         }
         if self.levels[level].in_chunk == self.chunk_entries {
-            let full = entry(std::mem::take(&mut self.levels[level].chunk));
+            let full = entry(&mut self.levels[level].chunk);
             self.levels[level].in_chunk = 0;
             self.push(level + 1, full);
         }
@@ -411,7 +433,7 @@ impl Table {
 
     fn root(&mut self) -> String {
         if self.in_page > 0 {
-            let page = entry(std::mem::take(&mut self.page));
+            let page = entry(&mut self.page);
             self.push(0, page);
         }
         let mut level = 0;
@@ -421,10 +443,9 @@ impl Table {
                 return format!("sha256:{}", hex::encode(Sha256::digest(b"")));
             };
             if current.total <= self.chunk_entries as u64 {
-                let top = std::mem::take(&mut current.chunk);
-                return format!("sha256:{}", hex::encode(top.finalize()));
+                return format!("sha256:{}", hex::encode(current.chunk.finalize_reset()));
             }
-            let last = entry(std::mem::take(&mut current.chunk));
+            let last = entry(&mut current.chunk);
             current.in_chunk = 0;
             self.push(level + 1, last);
             level += 1;
