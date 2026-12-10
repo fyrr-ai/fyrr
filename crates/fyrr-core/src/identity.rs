@@ -402,6 +402,7 @@ impl Contract for IndexedIdentity {
     const NAME: &'static str = IdentityArtifact::NAME;
     const VERSION: SchemaVersion = IdentityArtifact::VERSION;
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> = IdentityArtifact::CHECK_DOCUMENT;
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = IdentityArtifact::CHECK_DOCUMENT_IN_DESERIALIZE;
 
     fn schema_version(&self) -> SchemaVersion {
         self.artifact.schema_version

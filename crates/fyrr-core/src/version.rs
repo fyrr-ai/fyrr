@@ -106,11 +106,15 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// The version this build writes. Its major is the only major it reads.
     const VERSION: SchemaVersion;
 
-    /// Checks on the members of the document before it is read as `Self`: what
-    /// the typed form cannot tell, such as a field that is absent and defaulted.
-    /// A contract without them is read in one pass when the document reads as
-    /// `Self`.
+    /// Error-path check on the top-level members of a document that failed the
+    /// single-pass read, preserving refusal diagnostics and check order when
+    /// `Deserialize` enforces completeness on the fast path.
     const CHECK_DOCUMENT: Option<DocumentCheck> = None;
+
+    /// Whether `Deserialize` enforces [`Self::CHECK_DOCUMENT`] while
+    /// [`on_fast_path`] is true. Contracts that set `CHECK_DOCUMENT` stay on
+    /// the members-first path unless they opt in explicitly here.
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = false;
 
     /// The `schema_version` of the document read.
     fn schema_version(&self) -> SchemaVersion;
@@ -119,6 +123,32 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// document values (identities, tokens, text).
     fn validate(&self) -> Result<(), String> {
         Ok(())
+    }
+}
+
+thread_local! {
+    static ON_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current thread is inside [`parse_contract`]'s single-pass fast
+/// path. Contract field deserializers use this to enforce completeness only on
+/// the fast path, leaving the error fallback path and direct
+/// `serde_json::from_*` calls unchanged.
+pub(crate) fn on_fast_path() -> bool {
+    ON_FAST_PATH.get()
+}
+
+struct FastPathGuard(bool);
+
+impl FastPathGuard {
+    fn enter() -> Self {
+        Self(ON_FAST_PATH.replace(true))
+    }
+}
+
+impl Drop for FastPathGuard {
+    fn drop(&mut self) {
+        ON_FAST_PATH.set(self.0);
     }
 }
 
@@ -173,20 +203,22 @@ pub(crate) fn check_compatible(
 /// Parses a contract document, refusing an unknown major version (fail
 /// closed), then validates it.
 ///
-/// An object that reads as `T` at once, of a contract that does not check its
-/// members, is judged by the version it holds, with nothing more read: one
-/// pass over the bytes after a check that all of them are UTF-8, which the
-/// typed read does not make of a member it skips. Any other document is read
-/// as before, its members first, with no tree of the body, for the version
-/// and [`Contract::CHECK_DOCUMENT`]; then as `T` from its bytes, so a data error has its
-/// line and column. Both ways read every document to the same value or the
-/// same refusal; an array, which `T` would read by position, never takes the
-/// first.
+/// An object that reads as `T` at once is judged by the version it holds, with
+/// nothing more read: one pass over the bytes after a check that all of them
+/// are UTF-8, which the typed read does not make of a member it skips. Any
+/// other document is read as before, its members first, with no tree of the
+/// body, for the version and [`Contract::CHECK_DOCUMENT`]; then as `T` from
+/// its bytes, so a data error has its line and column. Both ways read every
+/// document to the same value or the same refusal; an array, which `T` would
+/// read by position, never takes the first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-    if T::CHECK_DOCUMENT.is_none()
+    if (T::CHECK_DOCUMENT.is_none() || T::CHECK_DOCUMENT_IN_DESERIALIZE)
         && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
         && let Ok(text) = std::str::from_utf8(bytes)
-        && let Ok(document) = serde_json::from_str::<T>(text)
+        && let Ok(document) = {
+            let _guard = FastPathGuard::enter();
+            serde_json::from_str::<T>(text)
+        }
     {
         check_compatible(T::NAME, T::VERSION, document.schema_version())?;
         return validated(document);
@@ -426,13 +458,7 @@ mod tests {
             })?;
         }
         let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
-        document
-            .validate()
-            .map_err(|message| ContractError::Invalid {
-                contract: T::NAME,
-                message,
-            })?;
-        Ok(document)
+        validated(document)
     }
 
     /// Variants of every golden document of `T`, each read by `parse_contract`
@@ -533,24 +559,231 @@ mod tests {
                 tried += 1;
             }
             if T::CHECK_DOCUMENT.is_some() {
-                // A member the typed read would default, which the check
-                // refuses.
-                let bytes = with(&|m| {
-                    if let Some(settings) = m.get_mut("settings").and_then(Value::as_object_mut) {
-                        settings.remove("retrieval");
+                // Defaulted settings and nested members are refused when
+                // absent; missing settings, check precedence and unsupported
+                // major versions keep the reference parser's outcome.
+                let duplicated_retrieval = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"retrieval\":{",
+                        "\"retrieval\":{\"dense_weight\":0.5},\"retrieval\":{",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let duplicated_retrieval_incomplete_last = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    let marker = "\"retrieval\":{";
+                    let at = text
+                        .find(marker)
+                        .unwrap_or_else(|| unreachable!("fixture has retrieval"));
+                    let rest = &text[at + marker.len()..];
+                    let end = rest
+                        .find('}')
+                        .unwrap_or_else(|| unreachable!("retrieval closes"));
+                    let split = at + marker.len() + end + 1;
+                    format!(
+                        "{},\"retrieval\":{{\"dense_weight\":0.5}}{}",
+                        &text[..split],
+                        &text[split..]
+                    )
+                    .into_bytes()
+                };
+                let duplicated_settings = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen("\"settings\":", "\"settings\":{},\"settings\":", 1)
+                        .into_bytes()
+                };
+                let duplicated_settings_missing_default = {
+                    let mut first = golden["settings"].clone();
+                    first
+                        .as_object_mut()
+                        .unwrap_or_else(|| unreachable!("settings is an object"))
+                        .remove("fts_positions");
+                    let first_json =
+                        serde_json::to_string(&first).unwrap_or_else(|e| panic!("{e}"));
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"settings\":",
+                        &format!("\"settings\":{first_json},\"settings\":"),
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_number = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":1e999",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_depth = {
+                    let deep = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        &format!("\"dimensions\":1024,\"future\":{deep}"),
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_surrogate = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":\"\\ud800\"",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_raw_marker = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":{\"$serde_json::private::RawValue\":5}",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let settings_cases = [
+                    (
+                        "missing settings",
+                        with(&|m| drop(m.remove("settings"))),
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings are missing".into(),
+                        })),
+                    ),
+                    (
+                        "wrong field type before incomplete settings",
+                        with(&|m| {
+                            let target = if m.contains_key("generation") {
+                                "generation"
+                            } else {
+                                "sequence"
+                            };
+                            m.insert(target.into(), json!("not-a-u64"));
+                            if let Some(s) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                                s.remove("retrieval");
+                            }
+                        }),
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.retrieval is missing".into(),
+                        })),
+                    ),
+                    (
+                        "no settings.retrieval",
+                        with(&|m| {
+                            if let Some(s) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                                s.remove("retrieval");
+                            }
+                        }),
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.retrieval is missing".into(),
+                        })),
+                    ),
+                    (
+                        "no settings.retrieval.dense_weight",
+                        with(&|m| {
+                            if let Some(g) = m
+                                .get_mut("settings")
+                                .and_then(|s| s.get_mut("retrieval"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                g.remove("dense_weight");
+                            }
+                        }),
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.retrieval.dense_weight is missing".into(),
+                        })),
+                    ),
+                    (
+                        "no settings.analyzer.max_token_length",
+                        with(&|m| {
+                            if let Some(g) = m
+                                .get_mut("settings")
+                                .and_then(|s| s.get_mut("analyzer"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                g.remove("max_token_length");
+                            }
+                        }),
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.analyzer.max_token_length is missing".into(),
+                        })),
+                    ),
+                    (
+                        "unsupported major with incomplete settings",
+                        with(&|m| {
+                            m.insert("schema_version".into(), json!(newer));
+                            if let Some(s) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                                s.remove("retrieval");
+                            }
+                        }),
+                        Some(Err(unsupported.clone())),
+                    ),
+                    (
+                        "unknown out-of-range number in settings.embedding",
+                        unreadable_unknown_number,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: number out of range".into(),
+                        })),
+                    ),
+                    (
+                        "unknown deep nesting in settings.embedding",
+                        unreadable_unknown_depth,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: recursion limit exceeded".into(),
+                        })),
+                    ),
+                    (
+                        "unknown lone surrogate in settings.embedding",
+                        unreadable_unknown_surrogate,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: syntax".into(),
+                        })),
+                    ),
+                    (
+                        "unknown RawValue marker in settings.embedding",
+                        unreadable_unknown_raw_marker,
+                        None,
+                    ),
+                    (
+                        "duplicated retrieval (complete last)",
+                        duplicated_retrieval,
+                        None,
+                    ),
+                    (
+                        "duplicated retrieval (incomplete last)",
+                        duplicated_retrieval_incomplete_last,
+                        None,
+                    ),
+                    ("duplicated settings", duplicated_settings, None),
+                    (
+                        "duplicated settings (missing default in first copy)",
+                        duplicated_settings_missing_default,
+                        None,
+                    ),
+                ];
+                for (case, bytes, expected) in settings_cases {
+                    let read = outcome(&bytes);
+                    assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                    if let Some(expected) = expected {
+                        assert_eq!(read.map(drop), expected, "{path:?}: {case}");
+                    } else {
+                        assert!(read.is_err(), "{path:?}: {case}");
                     }
-                });
-                let read = outcome(&bytes);
-                assert_eq!(read, before(&bytes), "{path:?}: no settings.retrieval");
-                assert_eq!(
-                    read.map(drop),
-                    Err(ContractError::Invalid {
-                        contract: T::NAME,
-                        message: "settings.retrieval is missing".into(),
-                    }),
-                    "{path:?}: no settings.retrieval"
-                );
-                tried += 1;
+                    tried += 1;
+                }
             }
             // A byte that is no UTF-8 where it is skipped, where it is read and
             // in a name: each document is refused, as it was.
@@ -654,5 +887,35 @@ mod tests {
             .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
             .count();
         assert_eq!(tried.len(), contracts + 1);
+        // A contract whose `CHECK_DOCUMENT` is not enforced during
+        // `Deserialize` must bypass the fast path and still run its check.
+        #[derive(Serialize, Deserialize)]
+        struct MembersOnlyContract {
+            schema_version: SchemaVersion,
+            #[serde(default)]
+            required_in_wire: bool,
+        }
+        impl Contract for MembersOnlyContract {
+            const NAME: &'static str = "members-only-test";
+            const VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+            const CHECK_DOCUMENT: Option<DocumentCheck> = Some(|members| {
+                if members.contains_key("required_in_wire") {
+                    Ok(())
+                } else {
+                    Err("required_in_wire is missing".into())
+                }
+            });
+            fn schema_version(&self) -> SchemaVersion {
+                self.schema_version
+            }
+        }
+        let omitted = br#"{"schema_version":"1.0"}"#;
+        assert_eq!(
+            parse_contract::<MembersOnlyContract>(omitted).map(drop),
+            Err(ContractError::Invalid {
+                contract: MembersOnlyContract::NAME,
+                message: "required_in_wire is missing".into(),
+            })
+        );
     }
 }

@@ -146,49 +146,57 @@ impl NamespaceSettings {
         names_only(request, &SCHEMA, &SCHEMA)
     }
 
-    /// Refuses a stored document that leaves a setting out, which this build
-    /// would fill with its own default, and a `retrieval` or `analyzer` that
-    /// leaves out one of its members.
-    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
-        // The settings alone are read as a tree, to see which keys they write.
-        let settings: Option<serde_json::Value> = members
-            .get("settings")
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()
-            .map_err(|error| {
-                // The reason alone: its position is within the settings.
-                let reason = error.to_string();
-                let reason = reason.split(" at line ").next().unwrap_or_default();
-                format!("settings cannot be read: {reason}")
-            })?;
-        let stored = settings.as_ref().and_then(|s| s.as_object());
+    /// Deserializes stored settings. On [`crate::version::parse_contract`]'s
+    /// single-pass fast path, checks completeness and value readability without
+    /// re-parsing the outer document; on the error fallback path and in direct
+    /// deserialization, delegates straight to `NamespaceSettings::deserialize`
+    /// so error positions and duplicate-field handling match `main`.
+    fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        if !crate::version::on_fast_path() {
+            return Self::deserialize(deserializer);
+        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        Self::check_complete_raw(raw.get()).map_err(serde::de::Error::custom)?;
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+    }
+
+    fn check_complete_raw(raw: &str) -> Result<(), String> {
+        let settings: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|error| format!("settings cannot be read: {}", unreadable_reason(&error)))?;
+        let Some(stored) = settings.as_object() else {
+            return Err("settings are missing".into());
+        };
         let defaults = PersistedSettings::defaults();
         let missing =
             |stored: &serde_json::Map<String, serde_json::Value>,
-             defaults: &serde_json::Map<String, serde_json::Value>| {
-                defaults
-                    .keys()
-                    .find(|key| !stored.contains_key(*key))
-                    .cloned()
+             defaults: &'static serde_json::Map<String, serde_json::Value>| {
+                defaults.keys().find(|key| !stored.contains_key(*key))
             };
-        let Some(stored) = stored else {
-            return Err("settings are missing".into());
-        };
         if let Some(key) = missing(stored, defaults) {
             return Err(format!("settings.{key} is missing"));
         }
         for key in COMPLETE_MEMBERS {
             let group = stored
                 .get(key)
-                .and_then(|value| value.as_object())
+                .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| format!("settings.{key} must be an object"))?;
-            if let Some(defaults) = defaults[key].as_object()
-                && let Some(member) = missing(group, defaults)
-            {
+            if let Some(member) = defaults[key].as_object().and_then(|d| missing(group, d)) {
                 return Err(format!("settings.{key}.{member} is missing"));
             }
         }
         Ok(())
+    }
+
+    /// Error-path completeness check over the top-level members of a document
+    /// that failed the single-pass read, preserving refusal diagnostics and
+    /// check precedence.
+    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
+        let Some(raw) = members.get("settings") else {
+            return Err("settings are missing".into());
+        };
+        Self::check_complete_raw(raw.get())
     }
 
     /// The bounds a configuration file is held to, so that no stored settings
@@ -213,6 +221,7 @@ pub struct PolicyArtifact {
     pub generation: u64,
     /// Fixed for the life of the namespace but its attributes and their
     /// indexes, which only grow and change by a schema request.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     /// Source-wide fixed grants: the hashed reader tokens of every source with
     /// `permissions = "fixed"`. Rows of other sources carry their own readers.
@@ -247,6 +256,7 @@ impl Contract for PolicyArtifact {
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -304,6 +314,7 @@ pub struct ContentManifest {
     /// The namespace's settings as this version was built with them. The reader
     /// refuses a version that differs from the policy's, apart from
     /// `attribute_indexes`, which here holds the indexes that are built.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     pub chunk_profile: ChunkProfileIdentity,
     pub indexes: Vec<IndexIdentity>,
@@ -535,6 +546,7 @@ impl Contract for ContentManifest {
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -612,5 +624,23 @@ impl Contract for ServingHead {
         check_digest("identity.digest", &self.identity.digest)?;
         check_id("incarnation", &self.incarnation)?;
         Ok(())
+    }
+}
+
+/// Closed set of safe refusal reasons for unreadable `settings` JSON so no
+/// document value can ever be interpolated into `ContractError::Invalid`.
+fn unreadable_reason(error: &serde_json::Error) -> &'static str {
+    let message = error.to_string();
+    if message.starts_with("number out of range") {
+        "number out of range"
+    } else if message.starts_with("recursion limit exceeded") {
+        "recursion limit exceeded"
+    } else {
+        match error.classify() {
+            serde_json::error::Category::Io => "io",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "eof",
+        }
     }
 }
