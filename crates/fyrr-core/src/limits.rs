@@ -204,6 +204,19 @@ pub fn check_id(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_ID_BYTES)
 }
 
+/// An object key or file path relative to a root: a bounded single line of
+/// non-empty segments, none of them `.` or `..`, so it names nothing outside the root.
+pub(crate) fn check_object_key(field: &str, value: &str) -> Result<(), String> {
+    check_id(field, value)?;
+    if value
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(format!("{field} is not a relative path"));
+    }
+    Ok(())
+}
+
 /// Checks bounded single-line text: non-empty, trimmed, no control characters.
 pub(crate) fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
     if value.is_empty() {

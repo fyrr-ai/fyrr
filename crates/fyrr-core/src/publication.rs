@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{PersistedSettings, RerankSettings};
 use crate::connector::{LastEnvelope, SyncKind};
 use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_position};
-use crate::limits::{check_digest, check_id};
+use crate::limits::{check_digest, check_id, check_object_key};
 use crate::version::{Contract, SchemaVersion};
 
 /// The version of the serving head and the history cut.
@@ -80,12 +80,15 @@ fn names_only(
     let Value::Object(schema) = schema else {
         return true;
     };
-    if let Some(Value::String(reference)) = schema.get("$ref") {
-        return reference
+    // The target and the keywords beside the reference both bind the request.
+    if let Some(Value::String(reference)) = schema.get("$ref")
+        && !reference
             .strip_prefix('#')
             .filter(|pointer| pointer.starts_with('/'))
             .and_then(|pointer| root.pointer(pointer))
-            .is_some_and(|target| names_only(request, target, root));
+            .is_some_and(|target| names_only(request, target, root))
+    {
+        return false;
     }
     for union in ["anyOf", "oneOf"] {
         if let Some(Value::Array(branches)) = schema.get(union) {
@@ -128,6 +131,14 @@ fn names_only(
             // An enum or a constant is no object.
             (None, None) => !schema.contains_key("enum") && !schema.contains_key("const"),
         },
+        Value::Array(elements) => {
+            declared.is_none()
+                && schema.get("items").is_none_or(|items| {
+                    elements
+                        .iter()
+                        .all(|element| names_only(element, items, root))
+                })
+        }
         // A struct does not stand in for an array: serde would read one.
         _ => declared.is_none(),
     }
@@ -556,8 +567,14 @@ impl Contract for ContentManifest {
         check_id("namespace", &self.namespace)?;
         check_id("publication_id", &self.publication_id)?;
         check_id("incarnation", &self.incarnation)?;
+        if self.sequence == 0 {
+            return Err("sequence must be positive".into());
+        }
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
+        check_digest("identity.digest", &self.identity.digest)?;
+        check_digest("policy.digest", &self.policy.digest)?;
         for file in &self.files {
+            check_object_key("files[].path", &file.path)?;
             check_digest("files[].digest", &file.digest)?;
         }
         self.settings.validate()?;
@@ -623,6 +640,27 @@ impl Contract for ServingHead {
         check_digest("policy.digest", &self.policy.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;
         check_id("incarnation", &self.incarnation)?;
+        if let Some(content) = &self.content {
+            check_id("content.publication_id", &content.publication_id)?;
+            check_object_key("content.manifest", &content.manifest)?;
+            if content.sequence == 0 {
+                return Err("content.sequence must be positive".into());
+            }
+        }
+        if let Some(lease) = &self.lease {
+            check_id("lease.holder", &lease.holder)?;
+            if lease.epoch == 0 {
+                return Err("lease.epoch must be positive".into());
+            }
+        }
+        check_unique("rejected_envelope_ids", &self.rejected_envelope_ids)?;
+        if self
+            .rejected_envelope_ids
+            .iter()
+            .any(|id| chain_position(id).is_none())
+        {
+            return Err("rejected_envelope_ids: an ID has no position".into());
+        }
         Ok(())
     }
 }
@@ -641,6 +679,39 @@ fn unreadable_reason(error: &serde_json::Error) -> &'static str {
             serde_json::error::Category::Syntax => "syntax",
             serde_json::error::Category::Data => "data",
             serde_json::error::Category::Eof => "eof",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A request names only what the schema declares, inside arrays and beside a `$ref`.
+    #[test]
+    fn names_only_reads_array_items_and_the_keywords_beside_a_reference() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "list": {"type": "array", "items": {"$ref": "#/$defs/item"}},
+                "pinned": {"$ref": "#/$defs/item", "type": "object", "properties": {"k": {"type": "string"}}},
+            },
+            "$defs": {"item": {"type": "object", "properties": {"k": {"type": "string"}, "é": {"type": "string"}}}},
+        });
+        for (request, expected) in [
+            (json!({"list": [{"k": "x"}, {"é": "y"}]}), true),
+            (json!({"list": [{"k": "x"}, {"unknown": "y"}]}), false),
+            (json!({"list": [[]]}), false),
+            (json!({"pinned": {"k": "x"}}), true),
+            // Declared by the target, not by the keywords beside the reference.
+            (json!({"pinned": {"é": "x"}}), false),
+        ] {
+            assert_eq!(
+                names_only(&request, &schema, &schema),
+                expected,
+                "{request}"
+            );
         }
     }
 }

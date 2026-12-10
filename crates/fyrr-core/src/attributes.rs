@@ -322,36 +322,41 @@ pub enum AttributeValue {
     Array(Vec<AttributeValue>),
 }
 
-/// Why an attribute or a value was refused. The code is the named error; no
-/// message carries a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.code())]
-pub enum AttributeError {
-    NameInvalid,
-    NameReserved,
-    TooMany,
-    ValueTooLarge,
-    TypeMismatch,
-    ValueInvalid,
-    IndexInvalid,
-    VectorInvalid,
-    MultiVectorMetric,
+/// Declares [`AttributeError`] with its codes and [`AttributeError::ALL`] from one
+/// list, so a variant cannot be left out of `ALL`.
+macro_rules! attribute_errors {
+    ($($variant:ident => $code:literal,)*) => {
+        /// Why an attribute or a value was refused. The code is the named error; no
+        /// message carries a value.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+        #[error("{}", self.code())]
+        pub enum AttributeError {
+            $($variant,)*
+        }
+
+        impl AttributeError {
+            /// Every variant.
+            pub const ALL: &[Self] = &[$(Self::$variant,)*];
+
+            pub fn code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code,)*
+                }
+            }
+        }
+    };
 }
 
-impl AttributeError {
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::NameInvalid => "attribute_name_invalid",
-            Self::NameReserved => "attribute_name_reserved",
-            Self::TooMany => "attribute_limit_exceeded",
-            Self::ValueTooLarge => "attribute_value_too_large",
-            Self::TypeMismatch => "attribute_type_mismatch",
-            Self::ValueInvalid => "attribute_value_invalid",
-            Self::IndexInvalid => "attribute_index_invalid",
-            Self::VectorInvalid => "vector_attribute_invalid",
-            Self::MultiVectorMetric => "vector_attribute_metric_invalid",
-        }
-    }
+attribute_errors! {
+    NameInvalid => "attribute_name_invalid",
+    NameReserved => "attribute_name_reserved",
+    TooMany => "attribute_limit_exceeded",
+    ValueTooLarge => "attribute_value_too_large",
+    TypeMismatch => "attribute_type_mismatch",
+    ValueInvalid => "attribute_value_invalid",
+    IndexInvalid => "attribute_index_invalid",
+    VectorInvalid => "vector_attribute_invalid",
+    MultiVectorMetric => "vector_attribute_metric_invalid",
 }
 
 /// A name is a lowercase letter followed by lowercase letters, digits and `_`,
@@ -1170,15 +1175,7 @@ mod tests {
 
     #[test]
     fn every_error_has_a_distinct_code() {
-        let errors = [
-            AttributeError::NameInvalid,
-            AttributeError::NameReserved,
-            AttributeError::TooMany,
-            AttributeError::ValueTooLarge,
-            AttributeError::TypeMismatch,
-            AttributeError::ValueInvalid,
-            AttributeError::IndexInvalid,
-        ];
+        let errors = AttributeError::ALL;
         let codes: std::collections::BTreeSet<_> = errors.iter().map(|e| e.code()).collect();
         assert_eq!(codes.len(), errors.len());
         assert!(errors.iter().all(|e| e.to_string() == e.code()));

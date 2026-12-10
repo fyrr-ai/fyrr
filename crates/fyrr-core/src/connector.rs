@@ -248,6 +248,16 @@ pub struct DocumentPermission {
     pub containers: Vec<String>,
 }
 
+impl DocumentPermission {
+    /// The bounds of everything but `readers`, which a batch and a prepared
+    /// envelope write in their own forms.
+    pub(crate) fn check_identity(&self) -> Result<(), String> {
+        check_id("root_id", &self.root_id)?;
+        check_revision("permission_revision", &self.permission_revision)?;
+        check_ids("containers", &self.containers, MAX_CONTAINERS)
+    }
+}
+
 /// Readers granted on a container, resolved like a source grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContainerGrant {
@@ -256,6 +266,15 @@ pub struct ContainerGrant {
     pub container_kind: String,
     pub permission_revision: String,
     pub readers: Vec<String>,
+}
+
+impl ContainerGrant {
+    /// The bounds of everything but `readers`.
+    pub(crate) fn check_identity(&self) -> Result<(), String> {
+        check_id("container_id", &self.container_id)?;
+        check_id("container_kind", &self.container_kind)?;
+        check_revision("permission_revision", &self.permission_revision)
+    }
 }
 
 /// One part of a full principal snapshot of the source.
@@ -399,18 +418,12 @@ impl Contract for ConnectorBatch {
             } => {
                 for (index, document) in documents.iter().enumerate() {
                     let at = |error| format!("documents[{index}]: {error}");
-                    check_id("root_id", &document.root_id).map_err(at)?;
-                    check_revision("permission_revision", &document.permission_revision)
-                        .map_err(at)?;
+                    document.check_identity().map_err(at)?;
                     check_readers("readers", &document.readers).map_err(at)?;
-                    check_ids("containers", &document.containers).map_err(at)?;
                 }
                 for (index, grant) in container_grants.iter().enumerate() {
                     let at = |error| format!("container_grants[{index}]: {error}");
-                    check_id("container_id", &grant.container_id).map_err(at)?;
-                    check_id("container_kind", &grant.container_kind).map_err(at)?;
-                    check_revision("permission_revision", &grant.permission_revision)
-                        .map_err(at)?;
+                    grant.check_identity().map_err(at)?;
                     check_readers("readers", &grant.readers).map_err(at)?;
                 }
                 SyncKind::Permissions
@@ -436,7 +449,7 @@ impl Contract for ConnectorBatch {
                 if listing.complete && !listing.last {
                     return Err("listing: only the final part can be complete".into());
                 }
-                check_ids("root_ids", &listing.root_ids)?;
+                check_ids("root_ids", &listing.root_ids, MAX_ROOT_IDS)?;
                 SyncKind::Reconcile
             }
         };
@@ -464,7 +477,7 @@ impl DocumentChange {
             }
         }
         check_readers("readers", &self.readers)?;
-        check_ids("containers", &self.containers)?;
+        check_ids("containers", &self.containers, MAX_CONTAINERS)?;
         match self.op {
             ChangeOp::Delete => {
                 if self.metadata.is_some()
@@ -562,8 +575,13 @@ fn check_revision(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_REVISION_BYTES)
 }
 
-fn check_ids(field: &str, values: &[String]) -> Result<(), String> {
-    check_count(field, values.len(), MAX_READERS)?;
+/// Containers a document sits in.
+const MAX_CONTAINERS: usize = 16_384;
+/// Root ids in one part of a reconcile listing.
+const MAX_ROOT_IDS: usize = 16_384;
+
+fn check_ids(field: &str, values: &[String], max: usize) -> Result<(), String> {
+    check_count(field, values.len(), max)?;
     values
         .iter()
         .try_for_each(|value| check_text(field, value, MAX_ID_BYTES))
