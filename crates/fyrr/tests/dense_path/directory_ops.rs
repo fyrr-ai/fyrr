@@ -285,6 +285,157 @@ async fn identity_directory_scim_read_during_a_namespace_deletion_reads_storage_
     assert_eq!(response.status().as_u16(), 503);
 }
 
+/// A point read takes no lease: it reads the identity that a change of this
+/// process wrote from storage, as it reads any other, while a change under the
+/// lease takes it as its holder wrote it (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_read_takes_a_written_identity_from_storage_on_storage() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    drop(Service::start(&commit, &root).await);
+    // Storage refuses each read of an identity generation after `served`.
+    let served = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+    let refused = served.clone();
+    let hook: super::boundary::BoundaryHook =
+        std::sync::Arc::new(move |request: &str, _: &[u8], after: bool| {
+            !after
+                && request.starts_with("GET ")
+                && request
+                    .split_once("/identity/")
+                    .and_then(|(_, name)| name.split_once('-'))
+                    .and_then(|(generation, _)| generation.parse::<u64>().ok())
+                    .is_some_and(|generation| generation > refused.load(Ordering::SeqCst))
+        });
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
+        "local-storage".into(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let fault = super::boundary::proxied(&commit, &endpoint);
+    let service = Service::start(&fault, &root).await;
+    service.quiet().await;
+    let before = state(&commit).await.identity.generation;
+    served.store(before, Ordering::SeqCst);
+    let first = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("first@example.test"),
+            None,
+            201,
+        )
+        .await;
+    assert!(state(&commit).await.identity.generation > before);
+    let read = service
+        .client
+        .get(format!("{}{}", service.endpoint, path(&first, true)))
+        .bearer_auth(SCIM_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status().as_u16(), 503);
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change,
+            Some(version(&first)),
+            200,
+        )
+        .await;
+}
+
+/// A namespace deleted and restored from a copy under another encryption
+/// key, whose operator accepts the rights the copy carried, serves the users
+/// its directory holds under that key; the process that wrote them under the
+/// key before reads them as stored, and refuses them (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_restored_under_another_key_reads_its_inputs_on_storage() {
+    const RESTORED: &str = "FYRR_TEST_RESTORED_ENCRYPTION_KEY";
+    let key = "cd".repeat(32);
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    let first = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("first@example.test"),
+            None,
+            201,
+        )
+        .await;
+    service.quiet().await;
+    let writer = |config: &Path, args: &[&str]| {
+        let output = super::hosts::worker_command(config)
+            .args(args)
+            .env(RESTORED, &key)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+    };
+    let copy = |from: &Path, to: &Path| {
+        let to = to.to_str().unwrap();
+        writer(from, &["writer", "namespace", "copy", "--to-config", to]);
+    };
+    let backup = super::namespaces::elsewhere(&commit, "backup", None);
+    copy(&commit, &backup);
+    delete_namespace(&commit);
+    let restored = commit.with_file_name("restored.toml");
+    std::fs::write(
+        &restored,
+        std::fs::read_to_string(&commit).unwrap().replace_exactly(
+            "encryption_key = { env = \"FYRR_TEST_ENCRYPTION_KEY\" }",
+            &format!("encryption_key = {{ env = \"{RESTORED}\" }}"),
+            1,
+        ),
+    )
+    .unwrap();
+    copy(&backup, &restored);
+    writer(
+        &restored,
+        &["writer", "namespace", "recovery", "accept-backup-rights"],
+    );
+    let read = service
+        .client
+        .get(format!("{}{}", service.endpoint, path(&first, true)))
+        .bearer_auth(SCIM_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status().as_u16(), 503);
+    drop(service);
+    let address = service_address(&restored);
+    let service = Service::spawn_with(&restored, &root, &address, &[(RESTORED, &key)]).await;
+    let read = service
+        .request(Method::GET, &path(&first, true), Value::Null, None, 200)
+        .await;
+    assert_eq!(read["userName"], "first@example.test");
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change,
+            Some(version(&read)),
+            200,
+        )
+        .await;
+}
+
+/// The admin address that [`Service::start`] configured in `config`.
+fn service_address(config: &Path) -> String {
+    let text = std::fs::read_to_string(config).unwrap();
+    let (_, rest) = text.split_once("[writer.serve.admin]\nlisten='").unwrap();
+    rest.split('\'').next().unwrap().to_owned()
+}
+
 /// A SCIM change whose head write storage takes, but answers only after the
 /// change's 30 s deadline, is published, and the client is told so (#1116): a
 /// `503` would tell the provider that nothing changed while the user it made
@@ -1241,7 +1392,7 @@ const PUBLISHED: &[(&str, usize)] = &[
 /// again, which changes nothing, and a point read of the user. On main before
 /// #1103 each change also read the snapshot, the state and the identity, and
 /// a published one the source's members. The point read takes no lease, and
-/// reads the snapshot and the state as main does.
+/// reads the identity, the snapshot and the state as main does.
 const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
     ("PATCH Groups/{id} members", PUBLISHED),
     ("PATCH Users/{id}, changed", PUBLISHED),
@@ -1255,6 +1406,7 @@ const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
             ("GET directory snapshot", 1),
             ("GET directory state", 1),
             ("GET head.json", 1),
+            ("GET identity", 1),
         ],
     ),
 ];
