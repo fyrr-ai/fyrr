@@ -162,3 +162,37 @@ def test_build_helpers_default_mbx_cache_links_off(override, expected):
         check=True,
     )
     assert py.stdout == expected
+
+
+def test_shard_rows_partitions_every_row_once_and_balances_load():
+    expanded = {
+        "a": {"cases": {"c1": {"tier": "quick", "seconds": 100.0}}},
+        "b": {"cases": {"c2": {"tier": "quick", "seconds": 90.0}}},
+        "c": {"cases": {"c3": {"tier": "quick", "seconds": 80.0}}},
+        "d": {"cases": {"c4": {"tier": "quick", "seconds": 30.0}}},
+        "e": {"cases": {"c5": {"tier": "quick", "seconds": 20.0}}},
+    }
+    rows = ["a", "b", "c", "d", "e"]
+    parts = [ci_cases.shard_rows(expanded, rows, idx, 3) for idx in (1, 2, 3)]
+    flat = [row for part in parts for row in part]
+    assert sorted(flat) == rows
+    assert len(flat) == len(set(flat))
+    loads = [
+        sum(d["seconds"] for r in part for d in expanded[r]["cases"].values()) for part in parts
+    ]
+    assert max(loads) - min(loads) <= 20.0
+    with pytest.raises(ValueError, match="shard"):
+        ci_cases.shard_rows(expanded, rows, 4, 3)
+
+
+def test_doctor_prebuilt_accepts_flag_without_rustup():
+    root = Path(__file__).parents[2]
+    result = subprocess.run(
+        ["bash", "scripts/doctor", "--local", "--prebuilt"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Rust toolchain" not in result.stdout
+    assert "doctor: OK" in result.stdout

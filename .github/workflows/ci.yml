@@ -123,53 +123,37 @@ jobs:
             if [[ -s "$RUNNER_TEMP/rows" ]]; then sed 's/^/- /' "$RUNNER_TEMP/rows"; else echo "No row selected."; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  ci:
-    name: scripts/ci
+  # Build all test executables and binaries once per pull request, merge_group,
+  # or push to main. `quick-tests` and `rows` both execute this single archive
+  # with FYRR_CI_PREBUILT=1 instead of compiling the workspace twice. On push to
+  # main, the merge queue already verified the exact commit, so this job only
+  # refreshes the dependency-only mbx cache and the quickstart binary cache.
+  build:
+    name: build test executables
     needs: select
-    # `select` runs on pull requests and the merge queue only; elsewhere this job
-    # runs as the triggers decide.
-    if: ${{ !cancelled() && ((github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.select.outputs.quick == 'true') }}
+    if: >-
+      ${{ always() && !cancelled() && (
+        (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+        (needs.select.result == 'success' && (
+          needs.select.outputs.quick == 'true' ||
+          (needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]')
+        ))
+      ) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
 
-      - name: Check whether the change only touches the quickstart or the guides
-        id: scope
-        if: (github.event_name == 'pull_request' && github.base_ref == 'main') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if [[ "$(git rev-parse --verify HEAD^1)" == "$BASE_SHA" ]] &&
-             git diff --quiet "$BASE_SHA" HEAD -- . ':(exclude,glob)examples/quickstart/**' \
-               ':(exclude,glob)examples/guides/**' ':(exclude,glob)docs/guides/**'; then
-            echo "base=$BASE_SHA" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Restore the verified base binary
-        id: quickstart-binary
-        if: steps.scope.outputs.base != ''
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          key: fyrr-quickstart-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.scope.outputs.base }}
-          path: target/ci-build/full/fyrr
-
-      # External-service rows run real fixtures next to test processes; swap
-      # keeps smaller runners from aborting on memory.
       - name: Add swap
-        if: steps.quickstart-binary.outputs.cache-hit != 'true'
         run: |
           sudo fallocate -l 12G /fyrr-swapfile
           sudo chmod 600 /fyrr-swapfile
           sudo mkswap /fyrr-swapfile >/dev/null
           sudo swapon /fyrr-swapfile
-          free -g
 
       - name: Install the pinned Rust toolchain
-        if: steps.quickstart-binary.outputs.cache-hit != 'true'
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
@@ -179,62 +163,49 @@ jobs:
 
       - name: Read the mbx pin (mise.toml)
         id: mbx
-        if: steps.quickstart-binary.outputs.cache-hit != 'true'
         run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
 
       - name: Shared Cargo compilation cache
-        if: steps.quickstart-binary.outputs.cache-hit != 'true'
         uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
         with:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
           save-on-workflow-dispatch: 'true'
 
-      - name: scripts/ci
-        env:
-          FYRR_CI_REVISION: ${{ github.sha }}
-          CI_FULL: ${{ inputs.full || startsWith(github.ref, 'refs/tags/v') }}
-          CI_PRIVATE: ${{ github.event.repository.private }}
-          CI_QUICKSTART_BINARY: ${{ steps.quickstart-binary.outputs.cache-hit }}
-          SELECTED_ROWS: ${{ needs.select.outputs.rows }}
+      - name: Build the test executables
+        # `bash` adds `-o pipefail`: a failing tar fails the step.
         shell: bash
         run: |
-          args=()
-          # Tags and release.yml run the full tier; everything else runs the quick tier.
-          if [[ "$CI_FULL" != true ]]; then
-            args+=(--quick)
-            # A row (or shard) that `rows` runs whole in this run, its quick
-            # cases included, needs no second run here; `full-tier rows for
-            # changed paths` fails unless that leg passed.
-            if [[ -n "$SELECTED_ROWS" ]]; then
-              while IFS= read -r row; do
-                args+=("--skip-step=$row")
-              done < <(jq -r '.[]' <<<"$SELECTED_ROWS")
-            fi
+          # doctor --local prepares the uv-managed Python without pulling Docker images.
+          scripts/doctor --local
+          scripts/ci-cases build
+          if [[ "${{ github.event_name }}" == pull_request || "${{ github.event_name }}" == merge_group ]]; then
+            # Runs here because scripts/check-reader-only inspects both `cargo tree`
+            # and the freshly built binaries; prebuilt test runners install no Rust.
+            FYRR_CI_PREBUILT=1 scripts/check-reader-only
+            { echo target/ci-build/manifest.json
+              jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
+            } > "$RUNNER_TEMP/files"
+            tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/rows-build.tar.zst"
+            du -h "$RUNNER_TEMP/rows-build.tar.zst"
           fi
-          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
-          if [[ "$CI_QUICKSTART_BINARY" == true ]]; then
-            uv sync --locked --no-dev --project connectors
-            python_lib="$(connectors/.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
-            export LD_LIBRARY_PATH="$python_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            export FYRR_CI_PREBUILT=1
-            args+=("--step=quickstart example (local storage)" "--step=guides (local storage)")
-          fi
-          mkdir -p target/ci-measurements
-          /usr/bin/time -v -o target/ci-measurements/ci.time scripts/ci "${args[@]}"
-          # `shell: bash` gives this pipe `-o pipefail`.
-          du -sh target | tee target/ci-measurements/size.txt
-          if [[ "$CI_QUICKSTART_BINARY" != true ]]; then
-            mbx stats > target/ci-measurements/cache.txt
-          fi
+
+      - name: Upload the test executables
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}/rows-build.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
 
       # A fresh checkout gives every workspace source a new mtime, so workspace
       # crates and test executables always rebuild. Drop them before the mbx
-      # action saves target/; they are about 70% of its size. Dependencies are
-      # kept. A unit belongs to the workspace when its dep-info lists a source
-      # under crates/.
+      # action saves target/; dependencies are kept.
       - name: Drop workspace build products from the target cache
-        if: ${{ !cancelled() && steps.quickstart-binary.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}
         run: |
           du -sh target/debug
           for depinfo in target/debug/deps/*.d; do
@@ -244,38 +215,21 @@ jobs:
           done
           du -sh target/debug
 
-      # Only successful main CI publishes a binary. A miss runs the usual suite.
       - name: Cache the verified binary for future quickstart changes
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: fyrr-quickstart-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: target/ci-build/full/fyrr
 
-      - name: Show the summary
-        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
-        run: cat target/ci-logs/*/summary.txt
-
-      - name: Upload the logs
-        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log', 'target/ci-measurements/*') != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ci-logs-${{ github.sha }}
-          path: |
-            target/ci-logs/
-            target/ci-measurements/
-          if-no-files-found: error
-          retention-days: 7
-
-  # The test executables every leg of `rows` runs, built once: each leg would
-  # otherwise restore the 4 GB target cache and compile the workspace itself,
-  # and 19 legs restoring at once slow every restore down. The archive holds
-  # what `scripts/ci-cases build` lists in target/ci-build/manifest.json; tar
-  # keeps the modes. Runners share the checkout path the manifest records.
-  build:
-    name: build full-tier rows
+  # Compiler lints, cargo-deny, Helm chart and Python connector SDK checks run
+  # beside `build`, off the critical path of the quick Rust test shards.
+  quick-checks:
+    name: lint, clippy and python
     needs: select
-    if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+          needs.select.outputs.quick == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -308,40 +262,260 @@ jobs:
           version: ${{ steps.mbx.outputs.version }}
           backend: github
 
-      - name: Build the test executables
-        # `bash` adds `-o pipefail`: a failing tar fails the step.
+      - name: scripts/ci (lint, clippy and python)
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          CI_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          # doctor prepares the uv-managed Python the build links against.
-          scripts/doctor
-          scripts/ci-cases build
-          { echo target/ci-build/manifest.json
-            jq -r '.tests[].path, .binaries[]' target/ci-build/manifest.json
-          } > "$RUNNER_TEMP/files"
-          tar -cf - -T "$RUNNER_TEMP/files" | zstd -T0 -3 -q -o "$RUNNER_TEMP/rows-build.tar.zst"
-          du -h "$RUNNER_TEMP/rows-build.tar.zst"
+          args=(
+            --quick
+            --step=doctor
+            --step=rustfmt
+            "--step=clippy (full workspace)"
+            "--step=clippy (reader-only build)"
+            "--step=reader-only binary (normal features)"
+            "--step=licenses and advisories"
+            "--step=Helm chart"
+            "--step=python connector SDK"
+            "--step=example provider (test kit)"
+          )
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          scripts/ci "${args[@]}"
 
-      - name: Upload the test executables
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rows-build
-          path: ${{ runner.temp }}/rows-build.tar.zst
+          name: ci-quick-checks-logs-${{ github.sha }}
+          path: target/ci-logs/
           if-no-files-found: error
-          compression-level: 0
-          overwrite: true
-          retention-days: 1
+          retention-days: 7
+
+  # Split the quick Rust case pool across 3 prebuilt runners; shard 1 also runs
+  # the prebuilt binary checks (ownership, reference docs, link check, client,
+  # wheels, quickstart and guides).
+  quick-tests:
+    name: quick tests (${{ matrix.shard }}/3)
+    needs: [select, build]
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+          needs.select.outputs.quick == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      # mbx only schedules the cases here (`mbx reserve`); nothing compiles.
+      - name: Install mbx
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: local
+
+      - name: Download the test executables
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rows-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack the test executables
+        shell: bash
+        run: |
+          zstd -d -q -c "$RUNNER_TEMP/rows-build.tar.zst" | tar -xf -
+          rm "$RUNNER_TEMP/rows-build.tar.zst"
+
+      - name: scripts/ci (quick shard ${{ matrix.shard }}/3)
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          FYRR_CI_PREBUILT: "1"
+          CI_PRIVATE: ${{ github.event.repository.private }}
+          SELECTED_ROWS: ${{ needs.select.outputs.rows }}
+          SHARD: ${{ matrix.shard }}
+        shell: bash
+        run: |
+          args=(--quick --prebuilt "--case-shard=${SHARD}/3")
+          # A row (or shard) that `rows` runs whole in this run, its quick
+          # cases included, needs no second run here; `full-tier rows for
+          # changed paths` fails unless that leg passed.
+          if [[ -n "$SELECTED_ROWS" ]]; then
+            while IFS= read -r row; do
+              args+=("--skip-step=$row")
+            done < <(jq -r '.[]' <<<"$SELECTED_ROWS")
+          fi
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          scripts/ci "${args[@]}"
+
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-quick-shard-${{ matrix.shard }}-logs-${{ github.sha }}
+          path: target/ci-logs/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Required check `scripts/ci`. On pull requests and the merge queue, this gate
+  # verifies `build`, `quick-checks` and `quick-tests`; on push to main, it
+  # verifies `build` (cache refresh); on workflow_call (release.yml), tags and
+  # workflow_dispatch, it runs the full standalone `scripts/ci`.
+  ci:
+    name: scripts/ci
+    needs: [select, build, quick-checks, quick-tests]
+    if: >-
+      ${{ always() && !cancelled() && (
+        ((github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+          (needs.select.result != 'success' || needs.select.outputs.quick == 'true')) ||
+        (github.event_name != 'pull_request' && github.event_name != 'merge_group')
+      ) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Verify parallel quick CI jobs
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          SELECT_RESULT: ${{ needs.select.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          CHECKS_RESULT: ${{ needs.quick-checks.result }}
+          TESTS_RESULT: ${{ needs.quick-tests.result }}
+        run: |
+          echo "select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT"
+          if [[ "$SELECT_RESULT" != success || "$BUILD_RESULT" != success || "$CHECKS_RESULT" != success || "$TESTS_RESULT" != success ]]; then
+            echo "::error::scripts/ci failed (select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT)"
+            exit 1
+          fi
+
+      - name: Verify main cache refresh
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "build=$BUILD_RESULT"
+          if [[ "$BUILD_RESULT" != success ]]; then
+            echo "::error::main cache build failed (build=$BUILD_RESULT)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # External-service rows run real fixtures next to test processes; swap
+      # keeps smaller runners from aborting on memory.
+      - name: Add swap
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          sudo fallocate -l 12G /fyrr-swapfile
+          sudo chmod 600 /fyrr-swapfile
+          sudo mkswap /fyrr-swapfile >/dev/null
+          sudo swapon /fyrr-swapfile
+          free -g
+
+      - name: Install the pinned Rust toolchain
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustup default "$channel"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+
+      - name: Read the mbx pin (mise.toml)
+        id: mbx
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        run: echo "version=$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Shared Cargo compilation cache
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: jdx/mr-boxington-action@00e19edad7cad5629639829cac4076ef979148eb # v1
+        with:
+          version: ${{ steps.mbx.outputs.version }}
+          backend: github
+          save-on-workflow-dispatch: 'true'
+
+      - name: scripts/ci
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          FYRR_CI_REVISION: ${{ github.sha }}
+          CI_FULL: ${{ inputs.full || startsWith(github.ref, 'refs/tags/v') }}
+          CI_PRIVATE: ${{ github.event.repository.private }}
+        shell: bash
+        run: |
+          args=()
+          if [[ "$CI_FULL" != true ]]; then args+=(--quick); fi
+          if [[ "$CI_PRIVATE" == true ]]; then args+=(--debug-only); fi
+          mkdir -p target/ci-measurements
+          /usr/bin/time -v -o target/ci-measurements/ci.time scripts/ci "${args[@]}"
+          du -sh target | tee target/ci-measurements/size.txt
+          mbx stats > target/ci-measurements/cache.txt
+
+      - name: Drop workspace build products from the target cache
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        run: |
+          du -sh target/debug
+          for depinfo in target/debug/deps/*.d; do
+            grep -q "^crates/.*:\$" "$depinfo" || continue
+            unit="$(basename "$depinfo" .d)"
+            rm -f "target/debug/deps/$unit" "target/debug/deps/$unit".* "target/debug/deps/lib$unit".*
+          done
+          du -sh target/debug
+
+      - name: Show the summary
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/summary.txt') != '' }}
+        run: cat target/ci-logs/*/summary.txt
+
+      - name: Upload the logs
+        if: ${{ !cancelled() && hashFiles('target/ci-logs/*/ci.log', 'target/ci-measurements/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-logs-${{ github.sha }}
+          path: |
+            target/ci-logs/
+            target/ci-measurements/
+          if-no-files-found: error
+          retention-days: 7
 
   # The full-tier rows the `select` job named, each on its own runner beside the
-  # `ci` job: a row whole, or one shard of a row that scripts/ci-shards.json
-  # splits. The slowest leg, not their sum, sets the wall time. It
-  # starts only when the selection is not empty; in this workflow, a newer
-  # revision of the pull request cancels it with the rest. Each row's wall time
-  # is a notice on the checks. Branch protection requires `rows-result`, which
-  # reports them under one fixed name.
+  # `quick-tests` jobs: a row whole, or one shard of a row that
+  # scripts/ci-shards.json splits. The slowest leg, not their sum, sets the wall
+  # time. Branch protection requires `rows-result`, which reports them under one
+  # fixed name.
   rows:
     name: full-tier row
     needs: [select, build]
-    if: needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]'
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
+          needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -364,13 +538,6 @@ jobs:
           sudo chmod 600 /fyrr-swapfile
           sudo mkswap /fyrr-swapfile >/dev/null
           sudo swapon /fyrr-swapfile
-
-      # As in the `ci` job: scripts/doctor checks rustfmt and clippy.
-      - name: Install the pinned Rust toolchain
-        run: |
-          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
-          rustup default "$channel"
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
