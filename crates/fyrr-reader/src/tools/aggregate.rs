@@ -252,10 +252,10 @@ impl Measure {
             (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
             (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
             // A running mean: the sum of two large finite values overflows,
-            // their mean does not. Two-sum on `value - mean` keeps constant
-            // streams, subnormals, and large cancelling pairs exact while
-            // staying on one division in the common case; only a difference
-            // past the float range falls back to the weighted form.
+            // their mean does not. Two-sum on `value - mean` plus the FMA
+            // division remainder keeps constant streams, subnormals, scaled
+            // zero-sum triples, and large cancelling pairs exact; only a
+            // difference past the float range falls back to the weighted form.
             (AggregateOp::Avg, Scalar::Float(value)) => {
                 if acc.count == 1 {
                     acc.float = value.0;
@@ -265,10 +265,12 @@ impl Measure {
                     if delta.is_finite() {
                         let b = delta - value.0;
                         let err = (value.0 - (delta - b)) - (acc.float + b);
-                        if err.is_finite() {
-                            acc.float += delta / n;
-                            if err != 0.0 {
-                                acc.float += err / n;
+                        let q = delta / n;
+                        let rem = (-q).mul_add(n, delta) + err;
+                        if rem.is_finite() {
+                            acc.float += q;
+                            if rem != 0.0 {
+                                acc.float += rem / n;
                             }
                         } else {
                             acc.float = acc.float - acc.float / n + value.0 / n;
@@ -575,6 +577,8 @@ mod tests {
             Some(-1.0)
         );
         assert_eq!(average(&[1.0, 1.0, -2.0]), Some(0.0));
+        let triple = 1.0 + 5.0 * f64::EPSILON;
+        assert_eq!(average(&[triple, triple, -2.0 * triple]), Some(0.0));
         let scale = 2.0_f64.powi(1000);
         assert_eq!(average(&[scale, scale, -2.0 * scale]), Some(0.0));
         let min_sub = f64::from_bits(1);
