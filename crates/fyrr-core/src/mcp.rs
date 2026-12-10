@@ -429,12 +429,29 @@ impl<'de> Deserialize<'de> for Distinct {
                 self,
                 mut map: A,
             ) -> Result<Distinct, A::Error> {
-                let mut keys = std::collections::HashSet::new();
-                while let Some(Key(key)) = map.next_key()? {
+                let mut small = [const { std::borrow::Cow::Borrowed("") }; 16];
+                for index in 0..small.len() {
+                    let Some(Key(key)) = map.next_key()? else {
+                        return Ok(Distinct);
+                    };
+                    if key == RAW_VALUE || small[..index].contains(&key) {
+                        return Err(serde::de::Error::custom("repeated member"));
+                    }
+                    small[index] = key;
+                    map.next_value::<Distinct>()?;
+                }
+
+                let mut next = map.next_key()?;
+                if next.is_none() {
+                    return Ok(Distinct);
+                }
+                let mut keys = std::collections::HashSet::from(small);
+                while let Some(Key(key)) = next {
                     if key == RAW_VALUE || !keys.insert(key) {
                         return Err(serde::de::Error::custom("repeated member"));
                     }
                     map.next_value::<Distinct>()?;
+                    next = map.next_key()?;
                 }
                 Ok(Distinct)
             }
@@ -511,11 +528,14 @@ impl<'de> Deserialize<'de> for Unique {
             ) -> Result<Unique, A::Error> {
                 let mut members = serde_json::Map::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if key == RAW_VALUE || members.contains_key(&key) {
+                    if key != RAW_VALUE
+                        && let serde_json::map::Entry::Vacant(entry) = members.entry(key)
+                    {
+                        let Unique(value) = map.next_value()?;
+                        entry.insert(value);
+                    } else {
                         return Err(serde::de::Error::custom("repeated member"));
                     }
-                    let Unique(value) = map.next_value()?;
-                    members.insert(key, value);
                 }
                 Ok(Unique(Value::Object(members)))
             }
