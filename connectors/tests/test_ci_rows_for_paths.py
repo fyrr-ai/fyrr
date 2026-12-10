@@ -107,7 +107,18 @@ loader.exec_module(rows)
         # checks.
         (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER + LIFECYCLE),
         (["crates/fyrr-writer/src/commit/indexes.rs"], LIFECYCLE),
-        (["crates/fyrr-writer/src/commit/group/native.rs"], STORAGE_READER + WRITER),
+        # The step loop of a commit: `incremental::rights` judges each envelope
+        # of a step.
+        (
+            ["crates/fyrr-writer/src/commit/group/native.rs"],
+            [*STORAGE_READER, *WRITER, "local: incremental"],
+        ),
+        # What a commit step reads of the stored state, which
+        # `storage_budget::writer_commands` counts.
+        (
+            ["crates/fyrr-writer/src/apply/content_apply.rs"],
+            ["local storage: writer", "local: incremental"],
+        ),
         # Syncing a source: every reader row syncs one too (`reader requests`
         # in `publish_kept` of `storage_budget`).
         (["crates/fyrr-writer/src/prepare.rs"], STORAGE_READER + WRITER),
@@ -206,6 +217,7 @@ loader.exec_module(rows)
         "writer-group-commit",
         "writer-commit-indexes",
         "writer-native-commit",
+        "writer-content-apply",
         "writer-prepare",
         "writer-prepare-page",
         "writer-prepared",

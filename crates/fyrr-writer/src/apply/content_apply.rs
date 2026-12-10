@@ -1,15 +1,159 @@
+use super::steps::STEP_BYTES;
+use super::verify::{PAGE_MIN_ROOTS, PAGE_ROOTS, PAGE_ROWS};
 use super::*;
 use std::collections::HashSet;
 
-/// Stage one bounded envelope against the actual currently published/locally rebased pin.
-/// Old fragments are not copied; native delete vectors and new fragments share one Update.
-/// A refusal of the envelope adds its ID to `rejected`; the documents it replaces
-/// and those its filters may write in place of a change are added to `written`.
-/// Returns the roots it changes, their new rows and whether it narrows who reads them.
+/// The stored state of the documents that a run of the envelopes of a step
+/// name, read once for the run: the dataset does not change until the step is
+/// staged, and no two envelopes of a step name one document. By source: the
+/// state of each document, and the readers of each stored row of the documents
+/// the run writes again. An envelope alone in its run or in its source, or with
+/// filters, reads its own, and so does each envelope of a source whose read
+/// failed or held more than a run holds, after its own checks, as one read
+/// alone.
+#[derive(Debug, Default)]
+pub(crate) struct StepState(BTreeMap<String, (BTreeMap<String, DocumentState>, RecordReaders)>);
+
+impl StepState {
+    /// The runs of `step` whose state one read holds: no more roots than one
+    /// page of a scan reads ([`PAGE_ROOTS`]) and no more stored rows than
+    /// [`PAGE_ROWS`] (#1096), or one envelope that is over them alone, which
+    /// reads as it would without the run. A run ends only between envelopes.
+    /// The rows are those the envelopes declare; what the stored rows hold is
+    /// bounded as they are read ([`StepState::read`]).
+    pub(crate) fn runs<'a, 'b>(
+        step: &'b [&'a PreparedEnvelope],
+    ) -> impl Iterator<Item = &'b [&'a PreparedEnvelope]> {
+        let size = |envelope: &PreparedEnvelope| match &envelope.payload {
+            EnvelopePayload::Content(payload) => payload
+                .documents
+                .iter()
+                .fold((0, 0), |(roots, rows): (usize, u64), d| {
+                    (roots + 1, rows + stored_rows(d))
+                }),
+            _ => (0, 0),
+        };
+        let (mut start, mut roots, mut rows) = (0, 0, 0);
+        let mut runs = Vec::new();
+        for (at, envelope) in step.iter().enumerate() {
+            let (more, more_rows) = size(envelope);
+            if at > start && (roots + more > PAGE_ROOTS || rows + more_rows > PAGE_ROWS) {
+                runs.push(&step[start..at]);
+                (start, roots, rows) = (at, 0, 0);
+            }
+            (roots, rows) = (roots + more, rows + more_rows);
+        }
+        if start < step.len() {
+            runs.push(&step[start..]);
+        }
+        runs.into_iter()
+    }
+
+    /// The state of what `run` names, by source. An envelope the commit refuses
+    /// for its profile is left out, and one with filters, or alone in its run
+    /// or in its source, reads its own: a source is read once for two
+    /// envelopes or more, in at most two scans a page, so never more often
+    /// than its envelopes would alone. The readers of stored rows are read only
+    /// for the documents written again, and a source whose stored rows hold
+    /// more readers than the run has left, [`PAGE_ROWS`] rows and
+    /// [`STEP_BYTES`] of tokens, is left to its envelopes.
+    pub(crate) async fn read(
+        config: &Config,
+        dataset: &Dataset,
+        run: &[&PreparedEnvelope],
+    ) -> Result<Self> {
+        if run.len() < 2 {
+            return Ok(Self::default());
+        }
+        let mut named: BTreeMap<&str, (usize, Vec<String>, BTreeSet<&str>)> = BTreeMap::new();
+        for envelope in run {
+            let EnvelopePayload::Content(payload) = &envelope.payload else {
+                continue;
+            };
+            if payload.filter_writes.is_some() || !same_profile(config, payload) {
+                continue;
+            }
+            let (envelopes, roots, rewritten) = named.entry(&envelope.source_id).or_default();
+            *envelopes += 1;
+            roots.extend(payload.documents.iter().map(|d| d.root_id.clone()));
+            rewritten.append(&mut written_again(&payload.documents));
+        }
+        let mut state = Self::default();
+        let mut left = (PAGE_ROWS, STEP_BYTES);
+        let shared = named
+            .into_iter()
+            .filter(|(_, (envelopes, ..))| *envelopes > 1);
+        for (source, (_, roots, rewritten)) in shared {
+            let (again, others): (Vec<String>, Vec<String>) = roots
+                .into_iter()
+                .partition(|root| rewritten.contains(root.as_str()));
+            let mut held = left;
+            let read = async {
+                let none = BTreeSet::new();
+                let mut read = state_within(dataset, source, &others, &none, &mut held).await?;
+                let (states, readers) =
+                    state_within(dataset, source, &again, &rewritten, &mut held).await?;
+                read.0.extend(states);
+                read.1.extend(readers);
+                Ok::<_, WriterError>(read)
+            };
+            // A scan that fails, what a stored document holds or more readers
+            // than the run has left fail the read: each envelope then reads
+            // alone, once its own checks passed, so that a failure is that of
+            // an envelope the commit applies, as without the run.
+            if let Ok(read) = read.await {
+                state.0.insert(source.to_owned(), read);
+                left = held;
+            }
+        }
+        Ok(state)
+    }
+}
+
+/// The stored rows a run holds the readers of for `document`, by what it says:
+/// a replacement writes its records again, a delete holds none, and a patch
+/// holds what is stored, as many as a page of `verify_publication` counts.
+fn stored_rows(document: &EnvelopeDocument) -> u64 {
+    match document.intent {
+        DocumentIntent::Replace => u64::from(document.records),
+        DocumentIntent::Delete => 0,
+        DocumentIntent::Patch => PAGE_ROWS / PAGE_MIN_ROOTS as u64,
+    }
+}
+
+/// Whether `payload` was prepared with the namespace's embedding and chunk
+/// profile; the commit refuses one that was not.
+fn same_profile(config: &Config, payload: &ContentPayload) -> bool {
+    payload.embedding == fyrr_reader::embedding::identity(&config.embedding)
+        && payload.chunk_profile == crate::prepare::chunk_identity()
+}
+
+/// The documents of a change whose rows it writes again, which are compared
+/// with what they held: a delete narrows anyway, and a replacement without
+/// records writes nothing.
+fn written_again(documents: &[EnvelopeDocument]) -> BTreeSet<&str> {
+    documents
+        .iter()
+        .filter(|d| {
+            d.intent != DocumentIntent::Delete
+                && (d.intent != DocumentIntent::Replace || d.records > 0)
+        })
+        .map(|d| d.root_id.as_str())
+        .collect()
+}
+
+/// Stage one bounded envelope of a step against the actual currently
+/// published/locally rebased pin, whose stored state `step` holds. Old fragments
+/// are not copied; native delete vectors and new fragments share one Update.
+/// A refusal of the envelope adds its ID to `rejected` and gives no rows; the
+/// documents it replaces and those its filters may write in place of a change
+/// are added to `written`. Returns the roots it changes, the fragments of their
+/// new rows and whether it narrows who reads them.
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
     written: &mut Written,
@@ -18,9 +162,7 @@ pub(crate) async fn content(
         return Err(WriterError::EnvelopeInvalid);
     };
     super::check_table(payload, Some(dataset))?;
-    if payload.embedding != fyrr_reader::embedding::identity(&config.embedding)
-        || payload.chunk_profile != crate::prepare::chunk_identity()
-    {
+    if !same_profile(config, payload) {
         reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
         return Ok((Vec::new(), Vec::new(), false));
     }
@@ -69,19 +211,18 @@ pub(crate) async fn content(
             .or_default()
             .push(row);
     }
-    // Only the rows a change writes again are compared with what they held: a
-    // delete narrows anyway, and a replacement without records writes nothing.
-    let rewritten: BTreeSet<&str> = documents
-        .iter()
-        .filter(|d| {
-            d.intent != DocumentIntent::Delete
-                && (d.intent != DocumentIntent::Replace || d.records > 0)
-        })
-        .map(|d| d.root_id.as_str())
-        .collect();
-    let (previous, mut readers) =
-        content_state(dataset, &envelope.source_id, &roots, &rewritten).await?;
-    let met = conditions_met(config, dataset, &envelope.source_id, &documents, &previous).await?;
+    let mut own;
+    let read = step.0.get_mut(&envelope.source_id);
+    let (previous, readers) = match read.filter(|_| payload.filter_writes.is_none()) {
+        Some((previous, readers)) => (&*previous, readers),
+        None => {
+            let rewritten = written_again(&documents);
+            own = content_state(dataset, &envelope.source_id, &roots, &rewritten).await?;
+            let (previous, readers) = &mut own;
+            (&*previous, readers)
+        }
+    };
+    let met = conditions_met(config, dataset, &envelope.source_id, &documents, previous).await?;
     let fixed_readers = config
         .sources
         .iter()
@@ -298,7 +439,7 @@ pub(crate) async fn content(
                 document,
                 &mut next,
                 row,
-                &mut readers,
+                readers,
             )?;
             acl_changed |= narrowed;
             if api {
@@ -318,9 +459,12 @@ pub(crate) async fn content(
             &config.namespace.settings.vectors,
         )?);
     }
-    acl_changed |= readers
-        .iter()
-        .any(|((root, _), readers)| !readers.is_empty() && changed.contains(root));
+    // A stored row of a changed document that no new row took is dropped.
+    acl_changed |= changed.iter().any(|root| {
+        (readers.range((root.clone(), String::new())..))
+            .take_while(|((of, _), _)| of == root)
+            .any(|(_, readers)| !readers.is_empty())
+    });
     written.rows.append(&mut replaced);
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
@@ -717,6 +861,20 @@ pub(crate) async fn content_state(
     roots: &[String],
     readers_of: &BTreeSet<&str>,
 ) -> Result<(BTreeMap<String, DocumentState>, RecordReaders)> {
+    let mut unbounded = (u64::MAX, u64::MAX);
+    state_within(dataset, source, roots, readers_of, &mut unbounded).await
+}
+
+/// [`content_state`], holding the readers of no more stored rows than `left`
+/// has, and no more bytes of their tokens: what it holds is taken from `left`,
+/// and a read that would go over fails.
+pub(super) async fn state_within(
+    dataset: &Dataset,
+    source: &str,
+    roots: &[String],
+    readers_of: &BTreeSet<&str>,
+    left: &mut (u64, u64),
+) -> Result<(BTreeMap<String, DocumentState>, RecordReaders)> {
     let mut previous = BTreeMap::new();
     let mut previous_readers = BTreeMap::new();
     let columns: &[&str] = if readers_of.is_empty() {
@@ -750,12 +908,18 @@ pub(crate) async fn content_state(
                     return Err(WriterError::DocumentStateInvalid);
                 }
                 if readers_of.contains(root) {
+                    let tokens = tokens(&batch, row)?;
+                    let bytes = tokens.iter().map(|token| token.len() as u64).sum();
+                    *left = match (left.0.checked_sub(1), left.1.checked_sub(bytes)) {
+                        (Some(rows), Some(bytes)) => (rows, bytes),
+                        _ => return Err(WriterError::ChangedRowScanFailed),
+                    };
                     previous_readers.insert(
                         (
                             root.to_owned(),
                             strings(&batch, "record_id")?.value(row).to_owned(),
                         ),
-                        tokens(&batch, row)?,
+                        tokens,
                     );
                 }
                 previous.insert(root.to_owned(), value);
@@ -837,6 +1001,44 @@ mod tests {
     use arrow_array::{RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    /// A step is cut into runs between envelopes, at a page of roots or of
+    /// rows, whatever few roots hold the rows, and an envelope over a page
+    /// alone is a run of its own.
+    #[test]
+    fn a_run_holds_a_page_of_roots_or_rows() {
+        let (config, _) = crate::lease::tests::local_config("step-runs");
+        let envelope = |roots: usize, intent, records| {
+            let mut envelope = crate::commit::direct::tests::envelope(&config);
+            let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+                unreachable!()
+            };
+            let document = payload.documents.pop().unwrap();
+            payload.documents = (0..roots)
+                .map(|root| EnvelopeDocument {
+                    root_id: format!("r{root}"),
+                    intent,
+                    records,
+                    ..document.clone()
+                })
+                .collect();
+            envelope
+        };
+        let sizes = |step: &[PreparedEnvelope]| {
+            let step: Vec<_> = step.iter().collect();
+            StepState::runs(&step).map(<[_]>::len).collect::<Vec<_>>()
+        };
+        // Roots: 4,000 deletes each, 10,000 to a page.
+        let deletes = || envelope(4_000, DocumentIntent::Delete, 0);
+        assert_eq!(sizes(&[deletes(), deletes(), deletes()]), [2, 1]);
+        // Rows: ten replacements of 2,000 records each, 50,000 to a page.
+        let large = || envelope(10, DocumentIntent::Replace, 2_000);
+        assert_eq!(sizes(&[large(), large(), large()]), [2, 1]);
+        // One envelope over a page alone.
+        let small = || envelope(1, DocumentIntent::Replace, 1);
+        let over = envelope(30, DocumentIntent::Replace, 2_000);
+        assert_eq!(sizes(&[small(), over, small(), small()]), [1, 1, 2]);
+    }
 
     /// The conditions of more changes than one scan tests, one root named twice
     /// with two conditions, and a root that is not there: each change has the

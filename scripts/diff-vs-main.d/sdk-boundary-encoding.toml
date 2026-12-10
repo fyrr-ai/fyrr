@@ -72,3 +72,7 @@ snapshot = false
 name = "commit the second reads"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^commit the second reads \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"

@@ -28,7 +28,7 @@ pub(crate) struct Applied {
     pub deleted: u64,
 }
 
-pub(crate) use content_apply::{content, content_state};
+pub(crate) use content_apply::{StepState, content, content_state};
 pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;
@@ -533,6 +533,28 @@ mod tests {
             readers[&("root".to_owned(), last.clone())],
             [format!("tok:{last}")]
         );
+        // Within what a run has left: the readers of every row and the bytes
+        // of their tokens, or the read fails.
+        let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
+        let rows = states.len() as u64;
+        let bytes: u64 = readers.values().flatten().map(|t| t.len() as u64).sum();
+        let within = async |mut left: (u64, u64)| {
+            let (roots, of) = (["root".into()], ["root"].into());
+            let read = content_apply::state_within(&dataset, "one", &roots, &of, &mut left).await;
+            read.map(|(_, readers)| (readers.len(), left))
+        };
+        assert_eq!(within((rows, bytes)).await, Ok((states.len(), (0, 0))));
+        assert_eq!(
+            within((rows + 1, bytes + 2)).await,
+            Ok((states.len(), (1, 2)))
+        );
+        for left in [(rows - 1, u64::MAX), (u64::MAX, bytes - 1)] {
+            assert_eq!(
+                within(left).await,
+                Err(WriterError::ChangedRowScanFailed),
+                "{left:?}"
+            );
+        }
         let other = DocumentState {
             publication_sequence: 1,
             ..Default::default()

@@ -1266,6 +1266,10 @@
       "shard": 2,
       "seconds": 10.6
     },
+    "full:fyrr:test:integration/dense_path::incremental::rights::incremental_one_envelope_of_a_step_narrows_only_its_own_document_on_storage": {
+      "shard": 3,
+      "seconds": 15.0
+    },
     "full:fyrr:test:integration/dense_path::incremental::rights::incremental_permissions_of_many_roots_read_their_rows_in_pages_on_storage": {
       "shard": 2,
       "seconds": 12.7
