@@ -13,6 +13,9 @@ pub(super) async fn content_page(
     advances_cursor: bool,
     permission_stream: bool,
 ) -> Result<u64> {
+    // The envelope is numbered before its rows are written: a cursor at its last
+    // sequence writes no data file that no envelope could name.
+    next_id(config, state, SyncKind::Content, &source.id)?;
     lease.state().await?;
     let payload = stage(
         config,
@@ -820,6 +823,74 @@ mod tests {
         )
         .await;
         assert_eq!(refused.err(), Some(WriterError::LocalFilesReadersInvalid));
+        std::fs::remove_dir_all(storage).ok();
+    }
+
+    /// A content page of a cursor at its last sequence is refused before it writes
+    /// a data file: no envelope could name the file, and a purge would leave it.
+    #[tokio::test]
+    async fn a_content_page_after_the_last_sequence_writes_no_data_file() {
+        let (config, storage) = crate::lease::tests::created("page-sequence-limit").await;
+        let source: fyrr_core::config::SourceConfig =
+            serde_json::from_value(serde_json::json!({"id": "docs", "type": "docs"})).unwrap();
+        let lease = crate::sync_lease::CursorLease::acquire(&config, "docs", SyncKind::Content)
+            .await
+            .unwrap();
+        let mut state = lease.state().await.unwrap();
+        state.sequence = u64::MAX;
+        let dimensions = config.embedding.dimensions as usize;
+        let change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert", "root_id": "doc", "source_revision": "r1",
+            "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
+            "readers": ["grp:a"],
+            "sections": [{"text": "text", "vector": vec![0.5_f32; dimensions]}],
+        }))
+        .unwrap();
+        let batch = ConnectorBatch {
+            schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+            source_id: "docs".into(),
+            kind: SyncKind::Content,
+            cursor: fyrr_core::connector::CursorStep {
+                start: None,
+                end: "c1".into(),
+            },
+            body: fyrr_core::connector::BatchBody::DocumentChanges {
+                changes: Vec::new(),
+            },
+        };
+        let mut cache =
+            WriterEmbedding::open_shared(&config, "docs", Arc::default(), Arc::default()).unwrap();
+        let data_files = || {
+            let mut files = 0;
+            let mut dirs = vec![storage.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                    } else if path.extension().is_some_and(|e| e == "lance") {
+                        files += 1;
+                    }
+                }
+            }
+            files
+        };
+        let before = data_files();
+        let refused = content_page(
+            &config,
+            &source,
+            &batch,
+            vec![ContentChange::Write(Box::new(change), None)],
+            &mut state,
+            &lease,
+            None,
+            &mut cache,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(refused.err(), Some(WriterError::CursorSequenceOverflow));
+        assert_eq!(data_files(), before, "no data file is written");
         std::fs::remove_dir_all(storage).ok();
     }
 

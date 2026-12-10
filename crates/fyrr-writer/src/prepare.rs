@@ -16,9 +16,7 @@ use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_chang
 pub use bounds::{ContentChange, Judged, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
 pub(crate) use envelope::non_content;
-use envelope::{build_envelope, put_envelope};
-#[cfg(test)]
-use envelope::next_id;
+use envelope::{build_envelope, next_id, put_envelope};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
 pub use objects::put_immutable;

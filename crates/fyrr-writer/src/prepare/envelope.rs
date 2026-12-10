@@ -1,4 +1,4 @@
-//! Envelopes other than content: their IDs, links and durable writes.
+//! Envelopes: their IDs, links and durable writes.
 
 use super::put_immutable;
 use crate::{Result, WriterError};
