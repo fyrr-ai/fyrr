@@ -111,6 +111,11 @@ pub trait Contract: Serialize + DeserializeOwned {
     /// `Deserialize` enforces completeness on the fast path.
     const CHECK_DOCUMENT: Option<DocumentCheck> = None;
 
+    /// Whether `Deserialize` enforces [`Self::CHECK_DOCUMENT`] while
+    /// [`on_fast_path`] is true. Contracts that set `CHECK_DOCUMENT` stay on
+    /// the members-first path unless they opt in explicitly here.
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = false;
+
     /// The `schema_version` of the document read.
     fn schema_version(&self) -> SchemaVersion;
 
@@ -207,7 +212,8 @@ pub(crate) fn check_compatible(
 /// document to the same value or the same refusal; an array, which `T` would
 /// read by position, never takes the first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+    if (T::CHECK_DOCUMENT.is_none() || T::CHECK_DOCUMENT_IN_DESERIALIZE)
+        && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
         && let Ok(text) = std::str::from_utf8(bytes)
         && let Ok(document) = {
             let _guard = FastPathGuard::enter();
@@ -881,5 +887,35 @@ mod tests {
             .filter(|entry| entry.as_ref().is_ok_and(|e| e.file_name() != "compat"))
             .count();
         assert_eq!(tried.len(), contracts + 1);
+        // A contract whose `CHECK_DOCUMENT` is not enforced during
+        // `Deserialize` must bypass the fast path and still run its check.
+        #[derive(Serialize, Deserialize)]
+        struct MembersOnlyContract {
+            schema_version: SchemaVersion,
+            #[serde(default)]
+            required_in_wire: bool,
+        }
+        impl Contract for MembersOnlyContract {
+            const NAME: &'static str = "members-only-test";
+            const VERSION: SchemaVersion = SchemaVersion::new(1, 0);
+            const CHECK_DOCUMENT: Option<DocumentCheck> = Some(|members| {
+                if members.contains_key("required_in_wire") {
+                    Ok(())
+                } else {
+                    Err("required_in_wire is missing".into())
+                }
+            });
+            fn schema_version(&self) -> SchemaVersion {
+                self.schema_version
+            }
+        }
+        let omitted = br#"{"schema_version":"1.0"}"#;
+        assert_eq!(
+            parse_contract::<MembersOnlyContract>(omitted).map(drop),
+            Err(ContractError::Invalid {
+                contract: MembersOnlyContract::NAME,
+                message: "required_in_wire is missing".into(),
+            })
+        );
     }
 }

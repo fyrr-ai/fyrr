@@ -256,6 +256,7 @@ impl Contract for PolicyArtifact {
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -545,6 +546,7 @@ impl Contract for ContentManifest {
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
     const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
         Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
