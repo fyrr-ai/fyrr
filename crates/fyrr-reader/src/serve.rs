@@ -16,8 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-type VersionPreparation =
-    tokio::task::JoinHandle<Result<Option<(PreparedReader, VecDeque<PreparedReader>)>>>;
+type VersionPreparation = tokio::task::JoinHandle<Result<Option<PreparedReader>>>;
 
 #[derive(Debug)]
 struct ExecutionState {
@@ -281,6 +280,13 @@ pub(crate) struct TestHooks {
     /// that only what wakes it dispatches a pending request.
     pub(crate) held_tick: std::sync::atomic::AtomicBool,
     pub(crate) request_finished: tokio::sync::Notify,
+    /// Holds a finished request's reader in its task, after its native slot
+    /// and transport permit are given back, before the scheduler has it.
+    pub(crate) request_return: TestGate,
+    /// The most request copies of the template seen alive at a dispatch.
+    pub(crate) copies_max: std::sync::atomic::AtomicUsize,
+    /// A dispatch found a request pending and no copy of the template free.
+    pub(crate) copy_waited: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
     pub(crate) sample_plan: std::sync::atomic::AtomicBool,
     pub(crate) completion: TestGate,
@@ -308,7 +314,6 @@ pub(crate) struct AdmissionProbe {
 #[derive(Debug)]
 struct AdmissionObservation {
     before_cleanup: bool,
-    worker: usize,
     head: fyrr_core::publication::ServingHead,
     selected: bool,
 }
@@ -318,7 +323,6 @@ impl TestHooks {
         if let Some(probe) = crate::sync::lock(&self.admission_probe).as_mut() {
             probe.observations.push(AdmissionObservation {
                 before_cleanup,
-                worker: Arc::as_ptr(&reader.mirror) as usize,
                 head: reader.head.clone(),
                 selected: reader.admission.eligible.selected(probe.row),
             });

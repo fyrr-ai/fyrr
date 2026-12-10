@@ -2191,6 +2191,7 @@ async fn synthetic_reader(
         filter_selection: None,
         response_claim: None,
         execution_slot: None,
+        copy_claim: None,
     }
 }
 
