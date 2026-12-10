@@ -1,5 +1,11 @@
 //! Process-owned query vectors. Entries and live request copies are charged;
 //! cache-only copies use the native generation's existing request scratch.
+//!
+//! Concurrent requests for the same uncached text share one in-flight provider
+//! batch (with isolated retry if another caller's input poisons the shared
+//! batch): this does not lower single-request latency, but it keeps provider
+//! spend, token quota and rate limits bounded under concurrent duplicate queries
+//! (~75% fewer provider inputs in `docs/investigations/reader-query-and-fetch.md`).
 use super::{EmbeddingClient, ProviderStats, Role, identity};
 use crate::error::*;
 use crate::metrics;

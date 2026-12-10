@@ -577,27 +577,16 @@ pub(crate) async fn discard(
                 .filter(|file| {
                     crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
                 })
-                .collect::<Vec<_>>();
-            let deletion_store = store.as_ref();
-            let root = &root;
-            crate::io::bounded(files, |file| async move {
-                lease.head().await?;
-                let fragment = Path::from(format!("{root}/dataset.lance/{}", file.path));
-                crate::commit::remove(deletion_store, &fragment).await
-            })
-            .await?;
+                .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                .collect();
+            crate::io::delete_held(lease, store.as_ref(), files).await?;
             // The envelope is the retry index for these retired fragments.
             // Persist their disappearance before removing that index entry.
             durability.finish().await?;
         }
         retired.push(path);
     }
-    let deletion_store = store.as_ref();
-    crate::io::bounded(retired, |path| async move {
-        lease.head().await?;
-        crate::commit::remove(deletion_store, &path).await
-    })
-    .await?;
+    crate::io::delete_held(lease, store.as_ref(), retired).await?;
     durability.finish().await?;
     Ok(())
 }
@@ -725,9 +714,11 @@ pub(crate) async fn cleanup_held(
         }
         retired.push(held.path);
     }
+    // Old envelopes go a `DeleteObjects` request at a time: a lease lost during
+    // one request can still see that request's objects deleted.
     let mut deleted = 0;
     for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
-        lease.head().await?;
+        lease.check().await?;
         deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
     }
     durability.finish().await?;
