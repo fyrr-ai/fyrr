@@ -2,14 +2,12 @@
 
 use crate::{Result, WriterError};
 
-use super::{encode_uncovered, lineage, publish};
+use super::{append_indexes, lineage, publish};
 use crate::{apply, commit, lease::LeaseGuard};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::publication::ServingHead;
 use lance::Dataset;
-use lance::index::DatasetIndexExt;
-use lance_index::optimize::OptimizeOptions;
 use std::collections::BTreeSet;
 
 /// Document roots that one purge step rewrites at most; a step that runs out of time
@@ -54,15 +52,7 @@ pub(super) async fn purge_denied(
         commit::apply_staged(config, dataset, lease, &mut work, vec![filter], output).await?;
         // Purged roots may hold every row that a vector index answers for, as a write's
         // deletes may: that is encoded first, as a write does, or the append trains anew.
-        encode_uncovered(config, lease, dataset, &mut work).await?;
-        let before = dataset.version().version;
-        crate::commit::native_step(
-            lease,
-            dataset.optimize_indices(&OptimizeOptions::append()),
-            WriterError::IndexBuildFailed,
-        )
-        .await?;
-        commit::record_transaction(dataset, &mut work, before).await?;
+        append_indexes(config, lease, dataset, &mut work).await?;
         publish(
             config,
             lease,

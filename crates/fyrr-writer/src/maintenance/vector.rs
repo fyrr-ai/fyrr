@@ -15,8 +15,10 @@ use lance::index::DatasetIndexExt;
 use lance::index::DatasetIndexInternalExt;
 use lance::index::optimize::{
     IndexSegmentResult, OptimizeIndexMerge, OptimizeIndexTask, commit_optimize_indices,
+    plan_optimize_indices,
 };
 use lance::index::vector::{StageParams, ivf::build_ivf_model};
+use lance::table::format::IndexMetadata;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -352,12 +354,100 @@ pub(super) async fn vector_step(
     Ok((kind, rows))
 }
 
+/// Brings every index up to the rows of `dataset` after a write, a compaction or a purge changed
+/// them, in one version: encodes the fragments of an index that no segment answers for
+/// (`encode_uncovered`), then appends to each index a segment over its unindexed fragments.
+///
+/// This is Lance's append (`optimize_indices` with `OptimizeOptions::append()`) planned and
+/// committed the same way, with two differences. Its task for a vector index opens every segment
+/// of the index, to compare their type and metric, though it encodes against the newest live one
+/// only; here the task opens that one alone, and the segments that answer for no fragment go with
+/// the new segment, as they do in Lance's append. The type and the metric of a namespace's vector
+/// indexes are bound for its life, so its segments cannot differ in them.
+pub(crate) async fn append_indexes(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &mut Dataset,
+    work: &mut CommitLineage,
+) -> Result<()> {
+    encode_uncovered(config, lease, dataset, work).await?;
+    let before = dataset.version().version;
+    // Boxed, as are the builds in it: Lance's own append is a boxed trait method, and these
+    // futures overflow a worker's stack in place.
+    let append = Box::pin(append(dataset, |name| {
+        vector_column(config, name).is_some()
+    }));
+    commit::native_step(lease, append, WriterError::IndexBuildFailed).await?;
+    commit::record_transaction(dataset, work, before).await
+}
+
+/// The append of `append_indexes`; `vector` tells a vector index by its name.
+async fn append(dataset: &mut Dataset, vector: impl Fn(&str) -> bool) -> lance::Result<()> {
+    let options = OptimizeOptions::append();
+    let plan = plan_optimize_indices(dataset, &options).await?;
+    let fragments = fragment_rows(dataset);
+    let read: &Dataset = dataset;
+    // One task after another, as in Lance's `optimize_indices`.
+    let mut built = Vec::with_capacity(plan.tasks.len());
+    for task in plan.tasks {
+        let (task, dormant) = encoded_alone(vector(&task.reference.name), task, &fragments);
+        if let Some(mut result) = Box::pin(task.execute(read)).await? {
+            result
+                .replaces
+                .extend(dormant.iter().map(|segment| segment.uuid));
+            built.push(result);
+        }
+    }
+    let mut merged = Vec::with_capacity(plan.merges.len());
+    for merge in &plan.merges {
+        merged.extend(Box::pin(merge.execute(read, &built)).await?);
+    }
+    commit_optimize_indices(dataset, merged, &options).await
+}
+
+/// A vector index's task with no segment to open but its reference, the newest segment that
+/// answers for a fragment, and the segments that answer for none, which the new segment replaces.
+/// Any other task is left as planned: a scalar index's, and a vector index's that Lance trains
+/// rather than appends to (a segment of only its definition, or no segment that answers for a
+/// fragment).
+fn encoded_alone(
+    vector: bool,
+    mut task: OptimizeIndexTask,
+    fragments: &BTreeMap<u32, u64>,
+) -> (OptimizeIndexTask, Vec<IndexMetadata>) {
+    if !vector || task.old_segments.iter().any(definition_only) {
+        return (task, Vec::new());
+    }
+    // As Lance's `partition_dormant_vector_segments` on a table with no fragment reuse history.
+    let (live, dormant): (Vec<_>, Vec<_>) = task.old_segments.iter().partition(|segment| {
+        segment.fragment_bitmap.as_ref().is_none_or(|bitmap| {
+            bitmap.is_empty() || bitmap.iter().any(|id| fragments.contains_key(&id))
+        })
+    });
+    let Some(reference) = live.last() else {
+        return (task, Vec::new());
+    };
+    task.reference = (*reference).clone();
+    let dormant = dormant.into_iter().cloned().collect();
+    task.old_segments = Vec::new();
+    (task, dormant)
+}
+
+/// As Lance's `is_definition_only_segment`: no files, and a bitmap of no fragment.
+fn definition_only(segment: &IndexMetadata) -> bool {
+    segment.files.as_ref().is_none_or(Vec::is_empty)
+        && segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.is_empty())
+}
+
 /// Encodes every fragment of a vector index whose segments answer for none against the model of
 /// the newest of them, one version each. A compaction that rewrites, or a write that removes,
 /// every fragment an index answers for leaves it so (Lance's Update keeps one such segment).
 /// Lance's append would train a new model instead, sized by the rows of the table: for a column
 /// that few rows hold, more partitions than it has vectors, which fails every later attempt.
-pub(crate) async fn encode_uncovered(
+async fn encode_uncovered(
     config: &Config,
     lease: &LeaseGuard,
     dataset: &mut Dataset,
@@ -405,4 +495,222 @@ pub(crate) async fn encode_uncovered(
         commit::record_transaction(dataset, work, before).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment of `vector_idx` built at `version`, answering for `fragments`.
+    fn segment(version: u64, fragments: &[u32]) -> IndexMetadata {
+        IndexMetadata {
+            uuid: Default::default(),
+            fields: vec![0],
+            covering_fields: Vec::new(),
+            name: "vector_idx".to_owned(),
+            dataset_version: version,
+            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: Some(Vec::new()),
+            clustering_id: None,
+            metadata: Default::default(),
+        }
+    }
+
+    /// The task Lance plans for an index of `segments`: every one of them to open, and the newest
+    /// as its reference.
+    fn planned(segments: Vec<IndexMetadata>) -> OptimizeIndexTask {
+        OptimizeIndexTask {
+            plan_id: Default::default(),
+            read_version: 9,
+            group: 0,
+            fragments: vec![4],
+            reference: segments.last().unwrap().clone(),
+            old_segments: segments,
+            num_indices_to_merge: Some(0),
+            enable_partition_rebalancing: false,
+            retrain: false,
+        }
+    }
+
+    /// A compaction that rewrites the one fragment of the newest vector segment, as a
+    /// maintenance step does (no remap), leaves that segment answering for none. The append
+    /// encodes the rewritten fragment against the older segment and replaces the dead one, in
+    /// one version, as Lance's own append does.
+    #[tokio::test]
+    async fn an_append_after_a_rewrite_replaces_the_segment_that_answers_for_none() {
+        use arrow_array::RecordBatchIterator;
+        use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance::dataset::optimize::{CompactionOptions, plan_compaction};
+        use lance::dataset::transaction::{Operation, RewriteGroup};
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!(
+            "fyrr-append-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_micros()
+        ));
+        let uri = root.to_str().unwrap().to_owned();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int32, false),
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 8), false),
+        ]));
+        // A fragment of 64 rows, numbered from `first`.
+        let rows = |first: i32| {
+            let numbers = Int32Array::from_iter_values(first..first + 64);
+            let values = (0..64 * 8).map(|i| ((first * 8 + i) as f32).sin());
+            let vectors = FixedSizeListArray::try_new(
+                item.clone(),
+                8,
+                Arc::new(Float32Array::from_iter_values(values)),
+                None,
+            )
+            .unwrap();
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers), Arc::new(vectors)]);
+            RecordBatchIterator::new([batch], schema.clone())
+        };
+        let mut dataset = Dataset::write(rows(0), uri.as_str(), None).await.unwrap();
+        let params = commit::vector_index_params(64, 1, 32, Default::default());
+        let name = Some("vector_idx".to_owned());
+        dataset
+            .create_index(&["vector"], IndexType::Vector, name, &params, true)
+            .await
+            .unwrap();
+        dataset.append(rows(64), None).await.unwrap();
+        append(&mut dataset, |_| true).await.unwrap();
+        let segments = |dataset: Dataset| async move {
+            let indices = dataset.load_indices().await.unwrap();
+            let fragments = fragment_rows(&dataset);
+            index_segments(&indices, "vector_idx", &fragments)
+        };
+        let before = segments(dataset.clone()).await;
+        assert_eq!(before.len(), 2);
+        // One row gone from the second fragment, so that the compaction rewrites it alone.
+        dataset.delete("n = 64").await.unwrap();
+        let options = CompactionOptions {
+            materialize_deletions: true,
+            materialize_deletions_threshold: 0.0,
+            defer_index_remap: true,
+            excluded_fragment_ids: vec![0],
+            ..Default::default()
+        };
+        let mut groups = Vec::new();
+        for task in plan_compaction(&dataset, &options)
+            .await
+            .unwrap()
+            .compaction_tasks()
+        {
+            let rewritten = task.execute(&dataset).await.unwrap();
+            groups.push(RewriteGroup {
+                old_fragments: rewritten.original_fragments,
+                new_fragments: rewritten.new_fragments,
+            });
+        }
+        assert_eq!(groups.len(), 1);
+        let operation = Operation::Rewrite {
+            groups,
+            rewritten_indices: Vec::new(),
+            frag_reuse_index: None,
+        };
+        let read = Some(dataset.version().version);
+        let session = dataset.session();
+        dataset = Dataset::commit(uri.as_str(), operation, read, None, None, session, false)
+            .await
+            .unwrap();
+        let rewritten = segments(dataset.clone()).await;
+        assert!(rewritten[1].1.is_empty(), "{rewritten:?}");
+        let version = dataset.version().version;
+        append(&mut dataset, |_| true).await.unwrap();
+        assert_eq!(dataset.version().version, version + 1);
+        let after = segments(dataset.clone()).await;
+        let uuids: Vec<_> = after.iter().map(|(segment, _)| segment.uuid).collect();
+        assert_eq!(uuids.len(), 2, "{after:?}");
+        assert_eq!(uuids[0], before[0].0.uuid);
+        assert!(!uuids.contains(&before[1].0.uuid));
+        assert!(
+            after.iter().all(|(_, covered)| !covered.is_empty()),
+            "{after:?}"
+        );
+        // Every row left answers through the index alone, the deleted one not.
+        let query = Float32Array::from_iter_values((0..8).map(|i| (i as f32).cos()));
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 256)
+            .unwrap()
+            .minimum_nprobes(16)
+            .fast_search();
+        scan.project(&["n"]).unwrap();
+        let found = scan.try_into_batch().await.unwrap();
+        let numbers = found.column_by_name("n").unwrap();
+        let numbers = numbers.as_any().downcast_ref::<Int32Array>().unwrap();
+        let mut numbers = numbers.values().to_vec();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..128).filter(|&n| n != 64).collect::<Vec<_>>());
+        // An append with nothing left to add commits no version and keeps the segments.
+        append(&mut dataset, |_| true).await.unwrap();
+        assert_eq!(dataset.version().version, version + 1);
+        let again = segments(dataset.clone()).await;
+        let kept: Vec<_> = again.iter().map(|(segment, _)| segment.uuid).collect();
+        assert_eq!(kept, uuids);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn versions(segments: &[IndexMetadata]) -> Vec<u64> {
+        segments
+            .iter()
+            .map(|segment| segment.dataset_version)
+            .collect()
+    }
+
+    /// The newest segment answers for no fragment that is left: the task encodes against the
+    /// newest one that does, opens no other, and its result replaces the ones that answer for
+    /// none, as Lance's append does. A segment with files and a bitmap of no fragment is live, as
+    /// in Lance's `partition_dormant_vector_segments`.
+    #[test]
+    fn a_vector_task_encodes_against_the_newest_live_segment_and_replaces_the_dead_ones() {
+        let fragments = BTreeMap::from([(0, 1), (1, 1), (4, 1)]);
+        let empty = IndexMetadata {
+            files: Some(vec![lance::table::format::IndexFile {
+                path: "auxiliary.idx".to_owned(),
+                size_bytes: 1,
+                file_metadata_size_bytes: None,
+            }]),
+            ..segment(5, &[])
+        };
+        let segments = vec![
+            segment(1, &[0]),
+            segment(2, &[2]),
+            segment(3, &[1]),
+            empty,
+            segment(6, &[3]),
+        ];
+        let (task, dormant) = encoded_alone(true, planned(segments), &fragments);
+        assert_eq!(task.reference.dataset_version, 5);
+        assert!(task.old_segments.is_empty());
+        assert_eq!(versions(&dormant), [2, 6]);
+    }
+
+    /// A scalar index's task, one with a segment of only its definition (Lance trains it), and
+    /// one whose segments all answer for none (Lance rebuilds it) are left as planned.
+    #[test]
+    fn other_tasks_are_left_as_planned() {
+        let fragments = BTreeMap::from([(0, 1), (4, 1)]);
+        let live = || vec![segment(1, &[0]), segment(2, &[3])];
+        let mut defined = live();
+        defined.push(IndexMetadata {
+            files: None,
+            ..segment(3, &[])
+        });
+        let dead = vec![segment(1, &[2]), segment(2, &[3])];
+        for (vector, segments) in [(false, live()), (true, defined), (true, dead)] {
+            let task = planned(segments);
+            let (alone, dormant) = encoded_alone(vector, task.clone(), &fragments);
+            assert_eq!(alone, task);
+            assert!(dormant.is_empty());
+        }
+    }
 }
