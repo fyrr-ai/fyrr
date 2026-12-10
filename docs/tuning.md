@@ -570,12 +570,12 @@ data files and concurrency `C`, the cold-generation allowance is
 `reader_live` is 0 or 1. At 20,000 rows in one file, each prepared reader adds
 61,024 bytes; the default `C = 8` needs 0.52 MiB of row state, or 0.99 MiB with
 live embeddings, plus the 32 MiB base. At 1,000,000 physical rows in one file,
-each prepared reader adds 3,001,024 bytes (2.86 MiB). Eight workers plus the
-template require 27,009,216 bytes (25.76 MiB) of row state; with live
-embeddings, sixteen workers plus the template require 51,017,408 bytes
-(48.65 MiB), in addition to the 32 MiB base. A namespace of many small data
-files costs more: 131,072 one-row files need 1.13 GiB for eight workers and
-the template.
+each prepared reader adds 3,001,024 bytes (2.86 MiB). Eight requests in
+flight plus the template require 27,009,216 bytes (25.76 MiB) of row state;
+with live embeddings, sixteen requests plus the template require 51,017,408
+bytes (48.65 MiB), in addition to the 32 MiB base. A namespace of many small
+data files costs more: 131,072 one-row files need 1.13 GiB for eight requests
+and the template.
 
 Native Lance sessions, vector roots, identity/policy artifacts and query-vector
 caches are shared within the serving generation. Their memory is additional,

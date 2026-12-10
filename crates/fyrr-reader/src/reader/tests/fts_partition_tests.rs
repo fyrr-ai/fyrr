@@ -909,7 +909,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     // no content rows, and their first fuzzy queries at once count them once.
     let mut workers = Vec::new();
     for _ in 0..2 {
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         worker
             .bind_subject(&subject("FYRR_TEST_FUZZY_FULL"), true)
             .await
@@ -938,7 +938,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         ("FYRR_TEST_FUZZY_FULL", true),
         ("FYRR_TEST_FUZZY_PARTIAL", false),
     ] {
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         worker.bind_subject(&subject(key), true).await.unwrap();
         FUZZY_HOLDS.with(|count| count.set(0));
         let output = worker.search(&args).await.unwrap();
@@ -962,7 +962,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         .lock()
         .unwrap()
         .retain_content(reader.manifest.lance_version + 1);
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker
         .bind_subject(&subject("FYRR_TEST_FUZZY_FULL"), true)
         .await
@@ -980,8 +980,8 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     // worker's mirror: worker B's fuzzy I/O never credits worker A's counters,
     // and FtsIndexCache pins no InvertedIndex handles outside Lance's cache.
     assert_eq!(reader.fts_indexes.opens(), 0);
-    let mut worker_a = reader.worker().await.unwrap();
-    let mut worker_b = reader.worker().await.unwrap();
+    let mut worker_a = reader.request();
+    let mut worker_b = reader.request();
     worker_a
         .bind_subject(&subject("FYRR_TEST_FUZZY_PARTIAL"), true)
         .await

@@ -1404,6 +1404,22 @@ async fn tools_queued_request_is_answered_at_its_deadline_on_storage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local storage and a finished request held in its task"]
+async fn tools_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage() {
+    scheduler_test(
+        "serve::tests::a_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local storage and a warming held before its reservation"]
+async fn tools_warming_copy_counts_until_its_reservation_is_taken_on_storage() {
+    scheduler_test("serve::tests::a_warming_copy_counts_until_its_reservation_is_taken_on_storage")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "local storage and a namespace whose open has not ended"]
 async fn tools_open_under_way_is_not_an_open_namespace_on_storage() {
     scheduler_test("http::scheduler_tests::an_open_under_way_is_not_an_open_namespace_on_storage")

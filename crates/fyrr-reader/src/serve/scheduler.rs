@@ -40,10 +40,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let template = reader;
     // Each refresh lays the namespace's settings over the process configuration again.
     let config = template.process_config.as_ref().clone();
-    let mut idle = VecDeque::new();
-    for _ in 0..worker_count {
-        idle.push_back(template.worker().await?);
-    }
     let (sender, input) = mpsc::channel::<Job>(cap * 2);
     let publication = Arc::new(tokio::sync::RwLock::new(template.readiness_state()));
     let served = publication.clone();
@@ -81,7 +77,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 prewarm_asked,
                 room,
                 native_slots,
-                idle,
                 template,
                 input,
                 control,
@@ -203,12 +198,17 @@ struct Scheduler {
     native_slots: Arc<tokio::sync::Semaphore>,
     /// A request gave its native permit up (for a provider wait or on drop).
     released: Arc<tokio::sync::Notify>,
-    idle: VecDeque<PreparedReader>,
+    /// The request copies of the template that may be alive at once, the
+    /// `worker_count` the generation's memory reservation counts besides the
+    /// template. A copy holds its permit until it is dropped, also while its
+    /// finished result waits in `running` and while it serves a recall sample.
+    copies: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    copies_total: usize,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
-    worker_count: usize,
     cap: usize,
     #[cfg(test)]
     sample_events: tokio::sync::broadcast::Sender<Value>,
@@ -244,7 +244,6 @@ impl Scheduler {
         prewarm_asked: mpsc::Receiver<Instant>,
         room: Option<Room>,
         native_slots: Arc<tokio::sync::Semaphore>,
-        idle: VecDeque<PreparedReader>,
         template: PreparedReader,
         input: mpsc::Receiver<Job>,
         control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
@@ -318,12 +317,13 @@ impl Scheduler {
             reload_force: false,
             native_slots,
             released: Arc::default(),
-            idle,
+            copies: Arc::new(tokio::sync::Semaphore::new(worker_count)),
+            #[cfg(test)]
+            copies_total: worker_count,
             template: Some(template),
             input,
             control,
             served,
-            worker_count,
             cap,
             #[cfg(test)]
             sample_events,
@@ -383,7 +383,6 @@ impl Scheduler {
                 && self.preparation.is_none()
             {
                 if self.template.take().is_some() {
-                    self.idle.clear();
                     let removed = crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
                     drop(removed);
                     self.next_check = now;
@@ -404,11 +403,12 @@ impl Scheduler {
             // mirror (see `prewarm`), including one that outlives its query.
             if self.should_warm(now)
                 && let Some(reader) = &self.template
+                && let Ok(copy) = self.copies.clone().try_acquire_owned()
             {
                 self.warm_cancel = CancellationToken::new();
                 self.warming = Some((
                     reader.generation_id.clone(),
-                    prepare_warm(reader, self.warm_cancel.clone()),
+                    prepare_warm(reader, copy, self.warm_cancel.clone()),
                 ));
             }
             if self.eof
@@ -440,9 +440,6 @@ impl Scheduler {
                 }
             }
             self.pending = retained;
-            for reader in &mut self.idle {
-                reader.release_unreserved_roots();
-            }
             self.dispatch(now);
             if self.eof && self.pending.is_empty() && self.running.is_empty() && sampling.is_empty()
             {
@@ -654,12 +651,17 @@ impl Scheduler {
         // The oldest request that no longer waits for a check: one with
         // little time must not expire behind one that can wait longer.
         while !self.handover
-            && !self.idle.is_empty()
+            && let Some(template) = &self.template
             && let Some(next) = self
                 .pending
                 .iter()
                 .position(|job| !self.awaits_check(job, now))
         {
+            let Ok(copy) = self.copies.clone().try_acquire_owned() else {
+                #[cfg(test)]
+                self.context.test_hooks.copy_waited.notify_one();
+                break;
+            };
             let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {
                 break;
             };
@@ -676,8 +678,15 @@ impl Scheduler {
                 _ => 0,
             };
             job.recall_query_index = query_index;
-            let Some(mut reader) = self.idle.pop_front() else {
-                unreachable!("dispatch requires an idle worker");
+            let mut reader = template.request();
+            reader.copy_claim = Some(Arc::new(copy));
+            #[cfg(test)]
+            let hooks = {
+                // Every copy alive holds one of the permits, this one's too.
+                let live = self.copies_total - self.copies.available_permits();
+                (self.context.test_hooks.copies_max)
+                    .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
+                self.context.test_hooks.clone()
             };
             reader.execution_slot = Some(ExecutionSlot::new(
                 self.native_slots.clone(),
@@ -731,7 +740,10 @@ impl Scheduler {
                         }
                     }
                     timing.authorization_build_us = reader.admission_build_us;
-                    execute(reader, job, timing).await
+                    let finished = execute(reader, job, timing).await;
+                    #[cfg(test)]
+                    hooks.request_return.wait_once().await;
+                    finished
                 })
             }));
         }
@@ -811,12 +823,11 @@ impl Scheduler {
             self.woke = None;
         }
         match prepared {
-            Ok(Ok(Some((new, workers)))) => {
+            Ok(Ok(Some(new))) => {
                 // Serving readiness retains the last active state
                 // across a drain; abandoned preparations never log it.
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm_cancel.cancel();
-                self.idle = workers;
                 let reader = self.template.insert(new);
                 let removed = crate::sync::lock(&self.context.cache)
                     .retain_content(reader.manifest.lance_version);
@@ -903,15 +914,16 @@ impl Scheduler {
         let mut asked = false;
         if !cut_off {
             match warmed {
-                Ok(Ok(Some((new, workers))))
+                Ok(Ok(Some(mut new)))
                     if self.template.as_ref().is_some_and(|r| {
                         Arc::ptr_eq(&r.generation_id, &source_id)
                             && r.manifest.sequence == new.manifest.sequence
                     }) =>
                 {
                     new.report_cache_degradation(self.served.read().await.cache_degraded);
-                    self.idle = workers;
+                    let old_copy = new.copy_claim.take();
                     let reader = self.template.insert(new);
+                    drop(old_copy);
                     self.context.adopt(reader);
                     // Warming never sets or clears a failed check.
                     let mut served = self.served.write().await;
@@ -1004,7 +1016,7 @@ impl Scheduler {
                 .is_ok()
     }
     fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
-        let (mut reader, dense) = result;
+        let (reader, dense) = result;
         self.last_request = Instant::now();
         if let Some((completion, expires)) = dense {
             self.successful_dense += 1;
@@ -1050,9 +1062,8 @@ impl Scheduler {
                 }
             }
         }
-        reader.release_unreserved_roots();
-        if self.can_idle_worker(&reader) {
-            self.idle.push_back(reader);
+        if let Some(template) = &mut self.template {
+            template.learn(reader);
         }
         #[cfg(test)]
         self.context.test_hooks.request_finished.notify_one();
@@ -1060,7 +1071,7 @@ impl Scheduler {
         None
     }
     fn on_sample(&mut self, sample: SampleResult) {
-        let (mut reader, result, expires) = sample;
+        let (reader, result, expires) = sample;
 
         // Foreground arrival or activation may race a ready reference.
         // Only the scheduler records measurements, after these checks.
@@ -1088,18 +1099,9 @@ impl Scheduler {
             self.completed_samples += 1;
         }
         self.report_sample(result);
-        reader.release_unreserved_roots();
-        if self.can_idle_worker(&reader) {
-            self.idle.push_back(reader);
+        if let Some(template) = &mut self.template {
+            template.learn(reader);
         }
-    }
-    fn can_idle_worker(&self, reader: &PreparedReader) -> bool {
-        !self.handover
-            && self.idle.len() < self.worker_count
-            && self
-                .template
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.generation_id, &reader.generation_id))
     }
     /// Notes that a request arrived, which ends the dormancy.
     fn wake(&mut self) {
@@ -1350,7 +1352,6 @@ mod accounting_tests {
             prewarm_asked,
             None,
             Arc::new(tokio::sync::Semaphore::new(cap)),
-            VecDeque::new(),
             reader,
             input,
             control,
@@ -1402,7 +1403,7 @@ mod accounting_tests {
     async fn failed_preparation_preserves_live_authorization_cache_and_activation_evicts_old() {
         let fixture = LocalPublication::create("deferred-retain").await;
         let reader = fixture.open_reader().await;
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         let subject = fixture.subject();
         worker.bind_subject(&subject, true).await.unwrap();
         let cached = worker.admission.clone();
@@ -1440,9 +1441,7 @@ mod accounting_tests {
         let mut manifest = (*next.manifest).clone();
         manifest.lance_version += 1;
         next.manifest = Arc::new(manifest);
-        scheduler
-            .on_prepared(Ok(Ok(Some((next, VecDeque::new())))))
-            .await;
+        scheduler.on_prepared(Ok(Ok(Some(next)))).await;
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
             !Arc::ptr_eq(&worker.admission, &cached),
@@ -1549,5 +1548,38 @@ mod accounting_tests {
         let (mut cold_scheduler, _tx2) = scheduler_for(cold_reader);
         cold_scheduler.next_warm = now - Duration::from_secs(1);
         assert!(cold_scheduler.should_warm(now) && cold_scheduler.warm_due(now));
+    }
+
+    #[tokio::test]
+    async fn prepare_warm_keeps_copy_claim_until_activation() {
+        let fixture = LocalPublication::create("warm-copy-claim").await;
+        let reader = fixture.open_reader().await;
+        assert!(reader.preparation_reservation.warm());
+        let (mut scheduler, _tx) = scheduler_for(reader);
+        let total = scheduler.copies_total;
+        let source_id = scheduler.template.as_ref().unwrap().generation_id.clone();
+        let copy = scheduler.copies.clone().try_acquire_owned().unwrap();
+        let handle = prepare_warm(
+            scheduler.template.as_ref().unwrap(),
+            copy,
+            CancellationToken::new(),
+        );
+        scheduler.warming = Some((source_id, handle));
+        let warmed = (&mut scheduler.warming.as_mut().unwrap().1).await;
+        assert!(
+            matches!(warmed, Ok(Ok(Some(_)))),
+            "expected successful warm completion"
+        );
+        assert_eq!(
+            scheduler.copies.available_permits(),
+            total - 1,
+            "warming copy must keep its permit past upgrade() until on_warmed swaps template"
+        );
+        scheduler.on_warmed(warmed).await;
+        assert_eq!(
+            scheduler.copies.available_permits(),
+            total,
+            "on_warmed must release the warming copy permit after replacing template"
+        );
     }
 }
