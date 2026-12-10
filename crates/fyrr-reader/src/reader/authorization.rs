@@ -233,6 +233,7 @@ impl PreparedReader {
                 Ok::<_, ReaderError>(VectorRoots {
                     segments: roots,
                     table: tokio::sync::OnceCell::new(),
+                    degraded_permit: std::sync::OnceLock::new(),
                 })
             })
             .await?;
@@ -244,8 +245,11 @@ impl PreparedReader {
             self.partition_table_bytes()?
         };
         let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
-        let warm = self.preparation_reservation.settle(bytes, table)?;
+        let (warm, excess) = self.preparation_reservation.settle(bytes, table)?;
         if !warm {
+            if let Some(permit) = excess {
+                let _ = roots.degraded_permit.set(permit);
+            }
             self.vector_roots = Arc::default();
             self.generation_state = GenerationState::Cold;
         }

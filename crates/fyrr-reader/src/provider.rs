@@ -88,10 +88,11 @@ impl RuntimeHttp {
 }
 
 /// The paid calls a reader process has reserved, whichever namespace makes them:
-/// the spend limits are per process. So are the HTTP clients that make them: the
-/// namespaces of a process share their connections to the embedding provider and
-/// one reranker (#922). Each namespace caches its queries itself; no query
-/// checks the model (see `EmbeddingClient::embed`).
+/// the spend limits and reranker handle are per process, while outbound HTTP
+/// connection pools are scoped per Tokio runtime (`RuntimeHttp`) so shutting
+/// down one namespace's scheduler runtime cannot break another runtime's pooled
+/// keep-alive connections (#922, #1197). Each namespace caches its queries
+/// itself; no query checks the model (see `EmbeddingClient::embed`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Spent {
     pub(crate) embedding: Arc<AtomicU64>,

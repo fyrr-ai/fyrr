@@ -10,6 +10,7 @@ pub(super) struct Served {
     pub(super) config: Arc<Config>,
     pub(super) admission: Arc<admission::Admission>,
     pub(super) service: crate::serve::McpService,
+    pub(super) room_reply: Option<Arc<crate::serve::RoomReply>>,
 }
 impl Served {
     fn is_live(&self) -> bool {
@@ -230,7 +231,7 @@ impl Namespaces {
         config
     }
     pub(super) fn cell(&self, name: &str, create: bool) -> Result<Option<OpenCell<Served>>> {
-        let (cell, evicted, changed) = {
+        let (cell, evicted) = {
             let mut open = crate::sync::lock(&self.open);
             let before = open_count(&open);
             let (cell, evicted) = place(
@@ -241,31 +242,39 @@ impl Namespaces {
                 Served::is_live,
             );
             let after = open_count(&open);
-            (cell, evicted, (after != before).then_some(after))
+            if after != before {
+                report_open_count(after);
+            }
+            (cell, evicted)
         };
         drop(evicted);
-        if let Some(count) = changed {
-            report_open_count(count);
-        }
         cell
     }
     /// Closes the least recently used namespace that serves nothing, except
-    /// `except`, logged with `reason`. Whether there was one.
+    /// `except`, logged with `reason`. Whether any namespace was evicted or
+    /// closed.
     fn close_idle(&self, except: Option<&str>, reason: &str) -> bool {
-        let (closed, evicted, changed) = {
+        let (closed, evicted) = {
             let mut open = crate::sync::lock(&self.open);
             let before = open_count(&open);
             let evicted = evict_closed(&mut open, &Served::is_live);
-            let closed = close_idle(&mut open, except, Served::is_live);
+            // If dead entries were evicted, let their teardown free resources
+            // before evicting a healthy LRU namespace.
+            let closed = if evicted.is_empty() {
+                close_idle(&mut open, except, Served::is_live)
+            } else {
+                None
+            };
             let after = open_count(&open);
-            (closed, evicted, (after != before).then_some(after))
+            if after != before {
+                report_open_count(after);
+            }
+            (closed, evicted)
         };
+        let evicted_any = !evicted.is_empty();
         drop(evicted);
-        if let Some(count) = changed {
-            report_open_count(count);
-        }
         let Some((name, cell)) = closed else {
-            return false;
+            return evicted_any;
         };
         drop(cell);
         crate::telemetry::emit(format_args!(
@@ -277,10 +286,21 @@ impl Namespaces {
     /// least recently used namespace but it that serves nothing and, once a
     /// namespace has ended, lets the requester warm again. A requester that
     /// has been closed since it asked gets nothing.
-    pub(super) async fn make_room(&self, requester: &str, reply: &crate::serve::RoomReply) {
-        let open = requester == self.configured.config.namespace.name
+    pub(super) async fn make_room(&self, requester: &str, reply: &Arc<crate::serve::RoomReply>) {
+        let matches_requester = |served: &Served| {
+            served.is_live()
+                && served
+                    .room_reply
+                    .as_ref()
+                    .is_some_and(|own| Arc::ptr_eq(own, reply))
+        };
+        let open = (requester == self.configured.config.namespace.name
+            && matches_requester(&self.configured))
             || crate::sync::lock(&self.open).iter().any(|(name, cell)| {
-                name == requester && cell.get().is_none_or(|served| served.is_live())
+                name == requester
+                    && cell
+                        .get()
+                        .is_some_and(|served| matches_requester(served.as_ref()))
             });
         if !open {
             return;
@@ -374,10 +394,11 @@ impl Namespaces {
                     };
                     let config = reader.config.clone();
                     let admission = Served::admission_of(&reader, this.api_keys.clone());
+                    let reply: Arc<crate::serve::RoomReply> = Arc::default();
                     let room = crate::serve::Room {
                         name: name.clone(),
                         asks: this.asks.clone(),
-                        reply: Arc::default(),
+                        reply: reply.clone(),
                     };
                     let service =
                         crate::serve::start_guarded(reader, slot, true, Some(room)).await?;
@@ -385,14 +406,15 @@ impl Namespaces {
                         config,
                         admission,
                         service,
+                        room_reply: Some(reply),
                     }))
                 })
                 .await
                 .cloned();
             // Here, not in the caller, which may have stopped waiting.
             if opened.is_ok() {
-                let count = open_count(&crate::sync::lock(&namespaces.open));
-                report_open_count(count);
+                let open = crate::sync::lock(&namespaces.open);
+                report_open_count(open_count(&open));
             }
             opened
         })

@@ -385,7 +385,7 @@ impl PreparationReservation {
         self.warm.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Whether the reservation's warm estimate is still trusted for warming.
-    pub(crate) fn estimate_valid(&self) -> bool {
+    fn estimate_valid(&self) -> bool {
         self.estimate_valid
             .load(std::sync::atomic::Ordering::Acquire)
     }
@@ -470,11 +470,19 @@ impl PreparationReservation {
     /// 6 for small data files) less headroom than on main for as long as the
     /// generation serves: less for the other namespaces of an HTTP reader and
     /// for the next generation of a handover.
+    /// On Cold degradation (`Ok((false, Some(excess)))`), the excess warm
+    /// permit is returned rather than dropped immediately so the caller can
+    /// bind its lifetime to the shared `VectorRoots` until every worker drops
+    /// them.
     // Bounded numeric accounting at the loss site.
-    pub(crate) fn settle(&self, roots: u64, table: u64) -> Result<bool> {
+    pub(crate) fn settle(
+        &self,
+        roots: u64,
+        table: u64,
+    ) -> Result<(bool, Option<tokio::sync::OwnedSemaphorePermit>)> {
         let mut permit = self.permit.lock().map_err(|_| StorageUnavailable)?;
         if self.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return Ok(self.warm());
+            return Ok((self.warm(), None));
         }
         let required = self.cold_bytes.saturating_add(roots).div_ceil(PAGE_BYTES);
         let claimed = permit.num_permits();
@@ -499,8 +507,8 @@ impl PreparationReservation {
                 .saturating_sub(base)
                 .min(claimed as u64);
             let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
-            drop(permit.split(claimed - retained));
-            return Ok(false);
+            let excess = permit.split(claimed - retained);
+            return Ok((false, excess));
         }
         // Retain additional scratch growth allowance, capped by the original
         // envelope. This never borrows extra permits after allocating roots.
@@ -527,7 +535,7 @@ impl PreparationReservation {
         };
         let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
         drop(permit.split(claimed - retained));
-        Ok(true)
+        Ok((true, None))
     }
     // Fixed telemetry loss reason and numeric dimensions only.
     fn degraded(reserved_bytes: u64, budget_bytes: u64) {

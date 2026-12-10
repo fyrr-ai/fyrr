@@ -182,6 +182,9 @@ pub(crate) struct VectorRoots {
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
+    /// Excess warm permit held while degraded unreserved roots are still alive
+    /// on sibling workers; released automatically when the last owner drops them.
+    pub(crate) degraded_permit: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
 }
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;

@@ -116,16 +116,45 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     assert!(reservation.warm());
     assert!(reservation.estimate_valid());
     assert!(reservation.bytes() > cold_pages as u64 * PAGE_BYTES);
+    let warm_pages = usize::try_from(reservation.bytes() / PAGE_BYTES).unwrap();
     let held = reservation.clone();
-    assert!(!reservation.settle(reservation.bytes() + 1, 0).unwrap());
+    let shared_roots = Arc::new(tokio::sync::OnceCell::new());
+    shared_roots
+        .set(crate::search::VectorRoots {
+            segments: Vec::new(),
+            table: tokio::sync::OnceCell::new(),
+            degraded_permit: std::sync::OnceLock::new(),
+        })
+        .unwrap();
+    let sibling_owner = Arc::clone(&shared_roots);
+    let (warm, excess) = reservation.settle(reservation.bytes() + 1, 0).unwrap();
+    assert!(!warm);
     assert!(!held.warm(), "all workers observe cold degradation");
     assert!(!held.estimate_valid());
+    let excess = excess.expect("degraded settle returns excess warm permit");
+    shared_roots
+        .get()
+        .unwrap()
+        .degraded_permit
+        .set(excess)
+        .unwrap();
+    drop(shared_roots);
     assert_eq!(
         held.bytes(),
         cold_pages as u64 * PAGE_BYTES,
-        "degraded settle releases excess warm permits down to cold_bytes"
+        "reservation itself drops to cold_bytes"
     );
-    assert_eq!(pool.available_permits(), total - cold_pages);
+    assert_eq!(
+        pool.available_permits(),
+        total - warm_pages,
+        "excess warm permits stay held while a sibling worker still owns the roots"
+    );
+    drop(sibling_owner);
+    assert_eq!(
+        pool.available_permits(),
+        total - cold_pages,
+        "excess warm permits return once the last root owner drops"
+    );
     assert!(
         held.upgrade(pool.clone()).is_err(),
         "a known bad estimate cannot allocate the same roots on a later warming retry"
@@ -143,9 +172,15 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     tight.add_permits(additional);
     let upgraded = cold.upgrade(tight.clone()).unwrap();
     assert_eq!(tight.available_permits(), 0);
-    assert!(!upgraded.settle(upgraded.bytes() + 1, 0).unwrap());
-    assert!(!upgraded.warm() && !upgraded.estimate_valid());
+    let (warm, excess) = upgraded.settle(upgraded.bytes() + 1, 0).unwrap();
+    assert!(!warm && !upgraded.warm() && !upgraded.estimate_valid());
     assert_eq!(upgraded.bytes(), cold_pages as u64 * PAGE_BYTES);
+    assert_eq!(
+        tight.available_permits(),
+        0,
+        "excess permits stay held until the caller drops them with the roots"
+    );
+    drop(excess);
     assert_eq!(tight.available_permits(), additional);
 }
 
@@ -188,7 +223,7 @@ fn settling_returns_the_claim_beyond_the_roots() {
     assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
     let cold = PreparationReservation::cold_bytes(&config, &manifest, rows);
     let roots = 1024 * 1024;
-    assert!(reservation.settle(roots, 0).unwrap());
+    assert!(reservation.settle(roots, 0).unwrap().0);
     assert!(reservation.warm() && !reservation.unsettled());
     let kept = pages(cold + roots + scratch);
     assert!(kept < pages(warm));
@@ -205,7 +240,7 @@ fn settling_returns_the_claim_beyond_the_roots() {
         let reservation =
             PreparationReservation::acquire(&config, &manifest, rows, pool.clone()).unwrap();
         assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
-        assert!(reservation.settle(roots, table).unwrap());
+        assert!(reservation.settle(roots, table).unwrap().0);
         (reservation.table_room(), reservation.bytes() / PAGE_BYTES)
     };
     // Fragments of 2,000 and 8,000 rows and one past a container, 2 segments.
@@ -237,10 +272,10 @@ fn only_the_first_settlement_decides() {
     .unwrap();
     let pool = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool).unwrap();
-    assert!(reservation.settle(0, 0).unwrap());
+    assert!(reservation.settle(0, 0).unwrap().0);
     let settled = reservation.bytes();
     // Alone, this size degrades (see the test above).
-    assert!(reservation.settle(settled + 1, 0).unwrap());
+    assert!(reservation.settle(settled + 1, 0).unwrap().0);
     assert!(reservation.warm());
     assert_eq!(
         reservation.bytes(),
