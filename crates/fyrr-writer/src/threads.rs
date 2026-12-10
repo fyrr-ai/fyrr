@@ -63,10 +63,18 @@ pub(crate) fn apply(writer: &fyrr_core::config::WriterConfig) -> bool {
     let Some(threads) = writer.threads else {
         return true;
     };
+    let target = pools(threads).env;
+    // Already satisfied (e.g. inherited by a worker subprocess): no mutation needed.
+    if target
+        .iter()
+        .all(|(name, value)| std::env::var(name).ok().as_deref() == Some(value.as_str()))
+    {
+        return true;
+    }
     if !single_threaded() {
         return false;
     }
-    for (name, value) in pools(threads).env {
+    for (name, value) in target {
         // SAFETY: `single_threaded()` just confirmed this process has exactly
         // one OS thread (`/proc/self/task` has one entry), so no other thread
         // can read or write the process environment concurrently.

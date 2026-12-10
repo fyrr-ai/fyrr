@@ -10,24 +10,27 @@ pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
 
 pub(crate) mod index;
 
+const STALE_FOREIGN_SCRATCH_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// Identifies this host boot and PID namespace so `reap_dead_commands` never
 /// deletes active scratch directories belonging to another PID namespace or
-/// host sharing `TMPDIR`.
-fn process_scope() -> Result<String> {
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| ERROR)?;
-    let pid_ns = std::fs::read_link("/proc/self/ns/pid").map_err(|_| ERROR)?;
+/// host sharing `TMPDIR`. Returns `None` when `/proc` metadata is restricted.
+pub(crate) fn process_scope() -> Option<String> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let pid_ns = std::fs::read_link("/proc/self/ns/pid").ok()?;
     let input = format!("{}:{}", boot_id.trim(), pid_ns.to_string_lossy());
-    Ok(fyrr_core::limits::digest(input.as_bytes())[7..23].to_owned())
+    Some(fyrr_core::limits::digest(input.as_bytes())[7..23].to_owned())
 }
 
 /// A sync worker holds no namespace lease and never removes another index.
 pub(crate) fn command_directory(config: &Config) -> Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = base(config)?;
-    let scope = process_scope()?;
-    reap_dead_commands(&base, &scope)?;
+    let scope = process_scope();
+    reap_dead_commands(&base, scope.as_deref())?;
+    let label = scope.as_deref().unwrap_or("unscoped");
     let scratch = base.join(format!(
-        "command-{scope}-{}-{}-{}",
+        "command-{label}-{}-{}-{}",
         std::process::id(),
         fyrr_core::clock::now().timestamp_nanos_opt().ok_or(ERROR)?,
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -36,7 +39,8 @@ pub(crate) fn command_directory(config: &Config) -> Result<PathBuf> {
     Ok(scratch)
 }
 
-fn reap_dead_commands(base: &Path, current_scope: &str) -> Result<()> {
+fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
+    let now = std::time::SystemTime::from(fyrr_core::clock::now());
     for entry in std::fs::read_dir(base).map_err(|_| ERROR)? {
         let entry = entry.map_err(|_| ERROR)?;
         let name = entry.file_name();
@@ -46,7 +50,6 @@ fn reap_dead_commands(base: &Path, current_scope: &str) -> Result<()> {
         let parts: Vec<_> = name.split('-').collect();
         if parts.len() != 5
             || parts[0] != "command"
-            || parts[1] != current_scope
             || parts[3].parse::<i64>().is_err()
             || parts[4].parse::<u64>().is_err()
         {
@@ -58,17 +61,32 @@ fn reap_dead_commands(base: &Path, current_scope: &str) -> Result<()> {
         if pid == 0 {
             continue;
         }
-        // PID reuse conservatively retains a directory until that process exits.
-        match std::fs::symlink_metadata(format!("/proc/{pid}")) {
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => continue,
-        }
         let meta = match entry.path().symlink_metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return Err(ERROR),
         };
+        let same_scope = current_scope.is_some_and(|scope| parts[1] == scope);
+        if same_scope {
+            // PID reuse conservatively retains a directory until that process exits.
+            match std::fs::symlink_metadata(format!("/proc/{pid}")) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => continue,
+            }
+        } else {
+            // Foreign boot or PID namespace: reap only after 24 h so crashed
+            // dirs across container restarts do not leak forever while live
+            // peers sharing TMPDIR stay untouched.
+            let stale = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= STALE_FOREIGN_SCRATCH_AGE);
+            if !stale {
+                continue;
+            }
+        }
         if meta.is_dir()
             && meta.uid() == rustix::process::geteuid().as_raw()
             && meta.mode() & 0o077 == 0

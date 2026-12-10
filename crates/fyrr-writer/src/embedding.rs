@@ -560,30 +560,38 @@ struct LocalCache {
     present: Option<HashSet<PathBuf>>,
     bytes: u64,
 }
-fn temp_file_is_stale(name: &str, metadata: &fs::Metadata) -> bool {
-    let owner_dead = name
-        .strip_prefix('.')
-        .and_then(|rest| rest.split_once('-'))
-        .and_then(|(pid, _)| pid.parse::<u32>().ok())
-        .filter(|pid| *pid > 0)
-        .is_some_and(|pid| {
-            matches!(
-                fs::symlink_metadata(format!("/proc/{pid}")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            )
-        });
+fn temp_file_is_stale(name: &str, metadata: &fs::Metadata, current_scope: Option<&str>) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let parts: Vec<_> = rest.splitn(3, '-').collect();
+    if parts.len() == 3
+        && let Some(scope) = current_scope
+        && parts[0] == scope
+        && let Ok(pid) = parts[1].parse::<u32>()
+        && pid > 0
+    {
+        // Same host boot and PID namespace: reap only when the owning PID is
+        // confirmed gone so a live peer's temp file is never deleted.
+        return matches!(
+            fs::symlink_metadata(format!("/proc/{pid}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    }
+    // Foreign scope, unscoped, or legacy `.pid-key` name: never trust local
+    // `/proc/<pid>` across PID namespaces; reap only after `STALE_TEMP_AGE`.
     let now = std::time::SystemTime::from(fyrr_core::clock::now());
-    let old = metadata
+    metadata
         .modified()
         .ok()
         .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age >= STALE_TEMP_AGE);
-    owner_dead || old
+        .is_some_and(|age| age >= STALE_TEMP_AGE)
 }
 
 impl LocalCache {
     fn open(root: PathBuf) -> Result<Self> {
         let mut files = Vec::new();
+        let current_scope = crate::scratch::process_scope();
         for entry in fs::read_dir(&root).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)? {
             let entry = entry.map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             // Not followed, as `fs::symlink_metadata`, and looked up in the
@@ -600,7 +608,7 @@ impl LocalCache {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') {
-                if temp_file_is_stale(&name, &metadata) {
+                if temp_file_is_stale(&name, &metadata, current_scope.as_deref()) {
                     match fs::remove_file(entry.path()) {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -675,7 +683,11 @@ impl LocalCache {
         let hash = checksum(key, dimensions, &bytes);
         let size = (HEADER_BYTES as u64 + bytes.len() as u64).div_ceil(4096) * 4096 + 4096;
         self.trim(size)?;
-        let temporary = self.root.join(format!(".{}-{}", std::process::id(), key));
+        let scope = crate::scratch::process_scope();
+        let label = scope.as_deref().unwrap_or("unscoped");
+        let temporary = self
+            .root
+            .join(format!(".{label}-{}-{}", std::process::id(), key));
         let path = self.root.join(key);
         let result: Result<()> = (|| {
             let mut file = OpenOptions::new()
@@ -964,8 +976,9 @@ mod tests {
         )
         .await;
         assert!(waited.is_err(), "two requests used the cache at once");
-        // A temporary file of another process: a listing removes it.
-        let other = root.join(format!(".{}-{}", u32::MAX, "c".repeat(64)));
+        // A temporary file of a dead same-scope process: a listing removes it.
+        let scope_label = crate::scratch::process_scope().unwrap_or_else(|| "unscoped".into());
+        let other = root.join(format!(".{scope_label}-{}-{}", u32::MAX, "c".repeat(64)));
         fs::write(&other, b"").unwrap();
         first.release();
         assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
@@ -1365,31 +1378,60 @@ mod tests {
     #[test]
     fn local_cache_open_preserves_live_temp_files_and_reaps_dead_or_stale_ones() {
         let scratch = Scratch::new();
+        let scope = crate::scratch::process_scope().unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id();
         child.wait().unwrap();
-        let live = scratch
-            .0
-            .join(format!(".{}-{}", std::process::id(), "a".repeat(64)));
-        let dead = scratch.0.join(format!(".{dead_pid}-{}", "b".repeat(64)));
-        let stale = scratch
-            .0
-            .join(format!(".{}-{}", std::process::id(), "c".repeat(64)));
-        fs::write(&live, b"in-flight").unwrap();
-        fs::write(&dead, b"crashed").unwrap();
         let old_time = std::time::SystemTime::from(fyrr_core::clock::now())
             - (STALE_TEMP_AGE + std::time::Duration::from_secs(60));
-        fs::File::create(&stale)
+        // Live same-scope writer: preserved even if older than STALE_TEMP_AGE.
+        let live = scratch.0.join(format!(
+            ".{scope}-{}-{}",
+            std::process::id(),
+            "a".repeat(64)
+        ));
+        // Dead same-scope writer: reaped immediately.
+        let dead = scratch
+            .0
+            .join(format!(".{scope}-{dead_pid}-{}", "b".repeat(64)));
+        // Fresh foreign-scope writer whose PID happens not to exist locally: preserved.
+        let foreign_fresh = scratch
+            .0
+            .join(format!(".0000000000000000-{dead_pid}-{}", "c".repeat(64)));
+        // Stale foreign-scope writer older than STALE_TEMP_AGE: reaped.
+        let foreign_stale = scratch
+            .0
+            .join(format!(".0000000000000000-{dead_pid}-{}", "d".repeat(64)));
+        fs::write(&live, b"in-flight").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::write(&dead, b"crashed").unwrap();
+        fs::write(&foreign_fresh, b"peer-container").unwrap();
+        fs::File::create(&foreign_stale)
             .unwrap()
             .set_modified(old_time)
             .unwrap();
         let _cache = LocalCache::open(scratch.0.clone()).unwrap();
         assert!(
             live.exists(),
-            "in-flight temp file of a live process was deleted"
+            "in-flight temp file of a live same-scope process was deleted"
         );
-        assert!(!dead.exists(), "temp file of a dead process was not reaped");
-        assert!(!stale.exists(), "stale temp file was not reaped");
+        assert!(
+            foreign_fresh.exists(),
+            "fresh foreign-scope temp file was deleted using local /proc"
+        );
+        assert!(
+            !dead.exists(),
+            "temp file of a dead same-scope process was not reaped"
+        );
+        assert!(
+            !foreign_stale.exists(),
+            "stale foreign-scope temp file was not reaped"
+        );
     }
 
     /// A text to embed without an endpoint, a key whose variable is not set

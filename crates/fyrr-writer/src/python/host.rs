@@ -537,8 +537,25 @@ impl Host {
     /// Waits until `grace` has passed for the host to exit: its status, or
     /// `None` when it is still running.
     fn wait(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        self.wait_collecting(grace, None, None)
+    }
+
+    fn wait_collecting(
+        &mut self,
+        grace: Duration,
+        host_start: Option<u64>,
+        mut descendants: Option<&mut std::collections::BTreeMap<u32, u64>>,
+    ) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + grace;
         loop {
+            if let Some(collected) = descendants.as_deref_mut() {
+                crate::worker::extend_descendants_verified(
+                    collected,
+                    self.child.id(),
+                    host_start,
+                    Some(deadline),
+                );
+            }
             match self.child.try_wait() {
                 Ok(Some(status)) => return Some(status),
                 Ok(None) if Instant::now() < deadline => {
@@ -555,19 +572,30 @@ impl Drop for Host {
         // End-of-file ends a healthy host after it ran the provider's cleanup,
         // which gets one deadline; a broken conversation or a host still
         // running at the deadline is killed. Any descendants spawned by the
-        // host are also terminated so they cannot outlive a kind. The
-        // supervisor's process-group kill covers a worker that dies first.
-        let mut descendants = crate::worker::descendants_of(self.child.id());
+        // host (including during cleanup) are also terminated so they cannot
+        // outlive a kind. The supervisor's process-group kill covers a worker
+        // that dies first.
+        let host_pid = self.child.id();
+        let host_start = crate::worker::proc_starttime(host_pid);
+        let mut descendants = crate::worker::descendants_of(host_pid, host_start);
         let _ = self.stream.shutdown(Shutdown::Write);
         let grace = if self.broken {
             Duration::ZERO
         } else {
             CLEANUP_TIMEOUT
         };
-        if self.wait(grace).is_none() {
-            crate::worker::extend_descendants(&mut descendants, self.child.id());
+        if self
+            .wait_collecting(grace, host_start, Some(&mut descendants))
+            .is_none()
+        {
+            crate::worker::extend_descendants_verified(
+                &mut descendants,
+                host_pid,
+                host_start,
+                None,
+            );
             let _ = self.child.kill();
-            let _ = self.wait(KILL_WAIT);
+            let _ = self.wait_collecting(KILL_WAIT, host_start, Some(&mut descendants));
         }
         crate::worker::kill_verified_descendants(&mut descendants);
     }

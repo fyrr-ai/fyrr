@@ -475,7 +475,10 @@ fn with_config(
         Err(code) => return code,
     };
     // No runtime, Lance call or worker thread exists yet.
-    let _ = crate::threads::apply(&loaded.config.writer);
+    if !crate::threads::apply(&loaded.config.writer) {
+        report_error(&WriterError::ConfigurationInvalid);
+        return ExitCode::from(exit::CONFIG);
+    }
     run_with_loaded(loaded, existing, body)
 }
 
@@ -607,7 +610,10 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
             };
             // Apply thread bounds while the worker is still single-threaded,
             // before `follow_supervisor` starts the signal-watcher thread.
-            let _ = crate::threads::apply(&loaded.config.writer);
+            if !crate::threads::apply(&loaded.config.writer) {
+                report_error(&WriterError::ConfigurationInvalid);
+                return ExitCode::from(exit::CONFIG);
+            }
             if crate::worker::follow_supervisor().is_err() {
                 return ExitCode::from(exit::FAILURE);
             }

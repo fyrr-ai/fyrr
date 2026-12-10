@@ -63,11 +63,9 @@ fn key(config: &Config) -> Result<(aead::LessSafeKey, String)> {
         .ok_or(WriterError::EncryptionKeyMissing)?
         .resolve(&environment())
         .map_err(|_| WriterError::EncryptionKeyMissing)?;
-    let bytes =
-        SecretBytes(hex::decode(secret.expose()).map_err(|_| WriterError::EncryptionKeyInvalid)?);
-    if bytes.len() != 32 {
-        return Err(WriterError::EncryptionKeyInvalid);
-    }
+    let mut bytes = SecretBytes([0u8; 32]);
+    hex::decode_to_slice(secret.expose().as_bytes(), &mut bytes.0)
+        .map_err(|_| WriterError::EncryptionKeyInvalid)?;
     let id = fyrr_core::limits::digest(&bytes)[7..].to_owned();
     let key = aead::UnboundKey::new(&aead::AES_256_GCM, &bytes)
         .map_err(|_| WriterError::EncryptionKeyInvalid)?;

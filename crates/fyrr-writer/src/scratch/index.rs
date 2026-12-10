@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// SQLite's documented `SQLITE_MAX_PAGE_COUNT` (`(1 << 30) - 1`), safely
-/// positive in SQLite's signed `int` `OP_MaxPgcnt` / `sqlite3PagerPagecount`.
+/// Conservative writer page-count cap (`(1 << 30) - 1`, ~4 TiB at 4 KiB pages),
+/// well within SQLite's default `SQLITE_MAX_PAGE_COUNT` (`4_294_967_294`).
 const MAX_PAGE_COUNT: u32 = 1_073_741_823;
 
 #[derive(Clone, Copy)]
