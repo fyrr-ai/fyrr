@@ -219,6 +219,7 @@ mod authorization;
 mod dense;
 #[path = "reader/hydrate.rs"]
 mod hydrate;
+pub(crate) use hydrate::ConnectorColumns;
 #[path = "reader/lexical.rs"]
 mod lexical;
 use lexical::{FUZZY_CHECKS, FuzzyRights, TextMatch};

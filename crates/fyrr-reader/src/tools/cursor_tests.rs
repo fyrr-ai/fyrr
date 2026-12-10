@@ -240,3 +240,74 @@ fn cursor_documents_round_trip_and_read_only_their_one_encoding() {
         }
     }
 }
+
+/// A continuation selects the rows after its record in the order of
+/// `locator_scan`, which orders records of one `record_order` by their ID; a
+/// record cut short is read again.
+#[tokio::test]
+async fn a_cursor_boundary_selects_the_rows_after_it_in_locator_order() {
+    use arrow_array::{RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+    type Row = (&'static str, &'static str, &'static str, u64);
+    let rows: [Row; 7] = [
+        ("s", "q", "w", 0),
+        ("s", "r", "a", 1),
+        ("s", "r", "b", 1),
+        ("s", "r", "c", 1),
+        ("s", "r", "d", 0x1_0000_0000),
+        ("s", "t", "y", 0),
+        ("t", "a", "z", 0),
+    ];
+    let text = |field: fn(&Row) -> &'static str| {
+        Arc::new(StringArray::from_iter_values(rows.iter().map(field))) as arrow_array::ArrayRef
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("source_id", text(|row| row.0)),
+        ("root_id", text(|row| row.1)),
+        ("record_id", text(|row| row.2)),
+        (
+            "record_order",
+            Arc::new(UInt64Array::from_iter_values(rows.iter().map(|row| row.3))),
+        ),
+    ])
+    .unwrap();
+    let schema = Arc::new(Schema::new(
+        ["source_id", "root_id", "record_id"]
+            .map(|name| Field::new(name, DataType::Utf8, false))
+            .into_iter()
+            .chain([Field::new("record_order", DataType::UInt64, false)])
+            .collect::<Vec<_>>(),
+    ));
+    let dataset = lance::Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://cursor-boundary",
+        None,
+    )
+    .await
+    .unwrap();
+    let after = async |record: &str, offset| {
+        let position = CursorPosition {
+            after: ("s".into(), "r".into(), record.into()),
+            offset,
+        };
+        let mut scan = dataset.scan();
+        scan.project(&["record_id"]).unwrap();
+        scan.filter(&format!(
+            "true{}",
+            super::page::cursor_boundary(&position, 1)
+        ))
+        .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        // The rows are listed in locator order.
+        let mut ids: Vec<_> = strings(&batch, "record_id")
+            .unwrap()
+            .iter()
+            .flatten()
+            .collect();
+        ids.sort_by_key(|id| rows.iter().position(|row| row.2 == *id));
+        ids.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(after("b", 0).await, ["c", "d", "y", "z"]);
+    assert_eq!(after("b", 3).await, ["b", "c", "d", "y", "z"]);
+}
