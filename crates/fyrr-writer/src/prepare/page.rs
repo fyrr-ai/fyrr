@@ -13,14 +13,6 @@ pub(super) async fn content_page(
     advances_cursor: bool,
     permission_stream: bool,
 ) -> Result<u64> {
-    let (store, root) = namespace_store(config)?;
-    let sequence = state
-        .sequence
-        .checked_add(1)
-        .ok_or(WriterError::CursorSequenceOverflow)?;
-    let id = next_id(config, state, SyncKind::Content, &source.id)?;
-    let (lease_generation, previous) = link(state);
-    let envelope_path = root.clone().join("envelopes").join(format!("{id}.json"));
     lease.state().await?;
     let payload = stage(
         config,
@@ -43,28 +35,17 @@ pub(super) async fn content_page(
             .collect(),
     )
     .await?;
-    let envelope = PreparedEnvelope {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
-        envelope_id: id,
-        namespace: config.namespace.name.clone(),
-        source_id: source.id.clone(),
-        kind: SyncKind::Content,
-        sequence,
-        rejection_generation: state.rejection_generation,
-        cursor: batch.cursor.clone(),
+    let envelope = build_envelope(
+        config,
+        &source.id,
+        SyncKind::Content,
+        batch.cursor.clone(),
+        EnvelopePayload::Content(payload),
         advances_cursor,
+        state,
         base_head,
-        created_at: fyrr_core::clock::now(),
-        lease_generation,
-        previous,
-        payload: EnvelopePayload::Content(payload),
-    };
-    lease.state().await?;
-    lease.persist_observed().await?;
-    crate::commit::ensure_writable(config, SyncKind::Content).await?;
-    put_immutable(store.as_ref(), &envelope_path, &envelope).await?;
-    record(state, &envelope);
-    lease.write(state.clone()).await?;
+    )?;
+    put_envelope(config, envelope, true, state, lease).await?;
     Ok(quarantined_count)
 }
 

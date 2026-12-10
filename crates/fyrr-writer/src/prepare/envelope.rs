@@ -71,9 +71,8 @@ pub(crate) async fn non_content(
     put_envelope(config, envelope, confirmed, state, lease).await
 }
 
-/// The envelope that is not content that `state` puts next: it follows the one
-/// before it in the chain, and carries the generation of the lease it is
-/// written under.
+/// The envelope that `state` puts next: it follows the one before it in the
+/// chain, and carries the generation of the lease it is written under.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_envelope(
     config: &Config,
@@ -110,7 +109,7 @@ pub(super) fn build_envelope(
 
 /// The lease generation and the predecessor of the envelope that `state` puts
 /// next.
-pub(super) fn link(state: &CursorState) -> (u64, Option<String>) {
+fn link(state: &CursorState) -> (u64, Option<String>) {
     (
         state.lease.as_ref().map_or(0, |lease| lease.epoch),
         state.last.as_ref().map(|last| last.id.clone()),
@@ -141,7 +140,7 @@ pub(super) fn next_id(
 
 /// Records in `state` that `envelope` is put: it is the newest link that the
 /// cursor write confirms.
-pub(super) fn record(state: &mut CursorState, envelope: &PreparedEnvelope) {
+fn record(state: &mut CursorState, envelope: &PreparedEnvelope) {
     state.sequence = envelope.sequence;
     if envelope.advances_cursor {
         state.cursor = Some(envelope.cursor.end.clone());
