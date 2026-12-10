@@ -167,25 +167,28 @@ fn a_search_names_a_budget_it_cannot_meet_and_rows_that_fail_their_revision_on_l
     synced(&config);
     success(&config, &["writer", "commit"]);
     // One letter of a stored text changed in place: the text no longer has the
-    // revision its row names.
+    // revision its row names. Update the manifest's file digest so the mirror's
+    // whole-file page-tree verification (#105) accepts the file and row-level
+    // revision verification reports `publication_rows_invalid`.
+    let namespace = storage_of(&config).join("namespaces/dense-fixture");
+    let head: fyrr_core::publication::ServingHead =
+        fyrr_core::parse_contract(&std::fs::read(namespace.join("head.json")).unwrap()).unwrap();
+    let manifest_path = namespace.join(&head.content.as_ref().unwrap().manifest);
+    let mut manifest: fyrr_core::publication::ContentManifest =
+        fyrr_core::parse_contract(&std::fs::read(&manifest_path).unwrap()).unwrap();
     let (needle, mut changed) = (b"fixture document 4", 0);
-    let mut directories = vec![storage_of(&config)];
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                directories.push(path);
-                continue;
-            }
-            let mut bytes = std::fs::read(&path).unwrap();
-            if let Some(at) = bytes.windows(needle.len()).position(|w| w == needle) {
-                bytes[at + needle.len() - 1] = b'Z';
-                std::fs::write(&path, bytes).unwrap();
-                changed += 1;
-            }
+    for file in &mut manifest.files {
+        let path = namespace.join("dataset.lance").join(&file.path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        if let Some(at) = bytes.windows(needle.len()).position(|w| w == needle) {
+            bytes[at + needle.len() - 1] = b'Z';
+            file.digest = fyrr_core::pages::digest(&bytes);
+            std::fs::write(&path, bytes).unwrap();
+            changed += 1;
         }
     }
     assert!(changed > 0);
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     refuses(
         &config,
         &["reader", "search", "fixture query"],
