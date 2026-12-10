@@ -16,7 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::PathBuf;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// One handle on a mirror: the Lance wrapper factory, a per-publication
@@ -86,6 +86,10 @@ struct MirrorTestHooks {
     digests: Arc<AtomicU64>,
     /// Times the host lock was found held and polled again, for tests.
     host_polls: Arc<AtomicU64>,
+    /// Times a per-blob download flock was found held and polled again, for tests.
+    download_polls: Arc<AtomicU64>,
+    /// Number of `pread` calls on `.sparse` files in `read_span`, for tests.
+    sparse_reads: Arc<AtomicU64>,
 }
 
 /// The state every handle on one mirror shares.
@@ -116,10 +120,13 @@ struct Shared {
     claims: Arc<Claims>,
     /// Pages of `data/` and `_indices/` files verified in this process, by blob path.
     verified_pages: std::sync::Mutex<BTreeMap<PathBuf, range::VerifiedPages>>,
+    /// In-flight remote page fetches, by blob path, so concurrent cold misses coalesce.
+    page_fetches: std::sync::Mutex<BTreeMap<PathBuf, Vec<range::InFlightRun>>>,
+    next_page_fetch_id: AtomicU64,
     /// Requests that hold a pin of this mirror now. Warming downloads nothing
     /// while one runs, so that its copies do not take the bandwidth and the
     /// disk the request reads from.
-    requests: tokio::sync::watch::Sender<usize>,
+    requests: AtomicUsize,
 }
 
 /// Holds the next write of a download, or with `publication` its next
@@ -191,6 +198,23 @@ fn directory_lock(directory: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     static BY_DIRECTORY: std::sync::Mutex<Locks> = std::sync::Mutex::new(BTreeMap::new());
     let key = directory.to_path_buf();
     let mut known = crate::sync::lock(&BY_DIRECTORY);
+    known.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = known.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::default();
+    known.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+/// The in-process lock of one blob's download path, shared by every mirror of
+/// this process: tasks of one process downloading the same blob serialize here
+/// without polling the `.download` flock or global directory lock.
+fn blob_download_lock(path: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    type Locks = BTreeMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
+    static BY_BLOB: std::sync::Mutex<Locks> = std::sync::Mutex::new(BTreeMap::new());
+    let key = path.to_path_buf();
+    let mut known = crate::sync::lock(&BY_BLOB);
     known.retain(|_, lock| lock.strong_count() > 0);
     if let Some(lock) = known.get(&key).and_then(std::sync::Weak::upgrade) {
         return lock;
@@ -282,18 +306,6 @@ impl Verifications {
             files: std::sync::Mutex::default(),
         })
     }
-    fn forget(path: &std::path::Path) {
-        if let Ok(path) = std::path::absolute(path) {
-            let mut files = crate::sync::lock(&Self::shared().files);
-            // A replacement must join an old hash until its blocking task ends.
-            if files
-                .get(&path)
-                .is_some_and(|v| v.result.borrow().is_some())
-            {
-                files.remove(&path);
-            }
-        }
-    }
 }
 
 /// The in-process lock and the host lock of a mirror directory, held
@@ -310,6 +322,7 @@ struct DownloadLock {
     mirror: MirrorStore,
     path: PathBuf,
     file: Option<std::fs::File>,
+    in_process: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 impl DownloadLock {
     async fn finish(mut self) -> std::io::Result<()> {
@@ -318,6 +331,9 @@ impl DownloadLock {
         MirrorStore::remove_partial(&self.path.with_extension("partial"))?;
         MirrorStore::remove_partial(&self.path)?;
         drop(self.file.take());
+        drop(_host);
+        drop(_lock);
+        drop(self.in_process.take());
         Ok(())
     }
 }
@@ -326,17 +342,23 @@ impl Drop for DownloadLock {
         let Some(file) = self.file.take() else {
             return;
         };
+        let in_process = self.in_process.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let mirror = self.mirror.clone();
             let path = self.path.clone();
             // Cancellation retains exclusion until cleanup owns the global lock.
             runtime.spawn(async move {
-                let _file = file;
+                let _in_process = in_process;
+                let mut file = Some(file);
                 let _lock = mirror.shared.lock.lock().await;
                 if let Ok(_host) = mirror.host_lock().await {
                     let _ = MirrorStore::remove_partial(&path.with_extension("partial"));
                     let _ = MirrorStore::remove_partial(&path);
+                    drop(file.take());
                 }
+                drop(file);
+                drop(_lock);
+                drop(_in_process);
             });
         }
         // Without a live runtime, startup or sweep removes the idle lock.
@@ -363,7 +385,11 @@ pub(crate) struct MirrorRequest {
 }
 impl Drop for MirrorRequest {
     fn drop(&mut self) {
-        self.lease.mirror.shared.requests.send_modify(|n| *n -= 1);
+        self.lease
+            .mirror
+            .shared
+            .requests
+            .fetch_sub(1, Ordering::AcqRel);
         let final_pin = {
             // Serialize refcount inspection and close with release() and other
             // request drops, so concurrent final drops cannot miss one another.
@@ -402,7 +428,7 @@ impl MirrorLease {
             .map_err(|_| StorageUnavailable)?
             .clone()
             .ok_or(StorageUnavailable)?;
-        self.mirror.shared.requests.send_modify(|n| *n += 1);
+        self.mirror.shared.requests.fetch_add(1, Ordering::AcqRel);
         Ok(MirrorRequest {
             holder: Some(holder),
             lease: self.clone(),
@@ -429,10 +455,21 @@ impl MirrorLease {
             return;
         }
         self.expiry.cancel();
-        crate::sync::lock(&self.holder).take();
-        // Preserve the current publication's warm cache across a standalone CLI
-        // exit. A version switch still has another live pin; expiry always evicts.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let final_pin = {
+            let mut holder = crate::sync::lock(&self.holder);
+            holder
+                .take()
+                .is_some_and(|file| Arc::strong_count(&file) == 1)
+        };
+        // Only sweep once the lease's final kernel flock holder drops: while
+        // `MirrorRequest` clones remain, the lease stays locked and its final
+        // request drop will schedule the sweep. Preserve the current
+        // publication's warm cache across a standalone CLI exit. A version
+        // switch still has another live pin; expiry always evicts.
+        if final_pin
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            && !self.sweep_requested.swap(true, Ordering::SeqCst)
+        {
             let mirror = self.mirror.clone();
             runtime.spawn(async move {
                 let _ = mirror.sweep(!expired).await;
@@ -629,7 +666,9 @@ impl MirrorStore {
                 dataset_cache_key: std::sync::OnceLock::new(),
                 claims,
                 verified_pages: std::sync::Mutex::default(),
-                requests: tokio::sync::watch::Sender::new(0),
+                page_fetches: std::sync::Mutex::default(),
+                next_page_fetch_id: AtomicU64::new(0),
+                requests: AtomicUsize::new(0),
             }),
             counters: Arc::default(),
             target: None,
@@ -727,6 +766,7 @@ impl MirrorStore {
     }
     async fn download_lock(&self, blob: &std::path::Path) -> std::io::Result<DownloadLock> {
         let path = blob.with_extension("download");
+        let in_process = blob_download_lock(&path).lock_owned().await;
         loop {
             {
                 let _lock = self.shared.lock.lock().await;
@@ -738,9 +778,16 @@ impl MirrorStore {
                             mirror: self.clone(),
                             path,
                             file: Some(file),
+                            in_process: Some(in_process),
                         });
                     }
-                    Err(std::fs::TryLockError::WouldBlock) => {}
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        #[cfg(test)]
+                        self.shared
+                            .test
+                            .download_polls
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
                     Err(std::fs::TryLockError::Error(error)) => return Err(error),
                 }
             }
@@ -836,26 +883,35 @@ impl MirrorStore {
     /// Pins the files of this handle's publication.
     pub(crate) async fn pin(self: &Arc<Self>) -> std::io::Result<Arc<MirrorLease>> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
+        struct PinCancelGuard {
+            mirror: Arc<MirrorStore>,
+            cancelled: Arc<AtomicBool>,
+            pinned: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for PinCancelGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.cancelled.store(true, Ordering::SeqCst);
+                if self.pinned.load(Ordering::SeqCst) {
+                    let mirror = self.mirror.clone();
+                    tokio::spawn(async move {
+                        let _ = mirror.sweep(true).await;
+                    });
+                }
+            }
+        }
 
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await?;
         let files = self
             .files
             .clone()
             .ok_or_else(|| std::io::Error::other("storage_unavailable"))?;
         let blobs: Vec<_> = files.keys().cloned().collect();
-        // Names are unique per write, so two pins that state different files
-        // for one name contradict each other: the second is refused.
-        let mut claims = crate::sync::lock(&self.shared.claims);
-        if let Some(name) = files
-            .iter()
-            .find(|(name, expected)| claims.get(*name).is_some_and(|c| c != *expected))
-            .map(|(name, _)| name)
-        {
-            Self::pin_conflict(name);
-            return Err(std::io::Error::other("storage_unavailable"));
-        }
-
+        // Serialize before taking the global locks so the lease file is written
+        // in one buffered call off the async runtime.
+        let encoded = serde_json::to_vec(&blobs)?;
         let name = digest(
             format!(
                 "{}:{}:{}",
@@ -868,26 +924,72 @@ impl MirrorStore {
             .as_bytes(),
         );
         let lease_path = self.shared.directory.join(format!("{}.lease", &name[7..]));
-        let mut holder = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&lease_path)?;
-        if !Self::owned_private_file(&holder.metadata()?) {
-            return Err(std::io::Error::other("storage_unavailable"));
-        }
-        holder.lock()?;
-        // Read only while this process holds its lock; after a crash the lock
-        // is gone and the lease with it, so it needs no sync.
-        serde_json::to_writer(&mut holder, &blobs)?;
-        claims.extend(
-            files
-                .iter()
-                .map(|(name, expected)| (name.clone(), expected.clone())),
-        );
-        drop(claims);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pinned = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = PinCancelGuard {
+            mirror: self.clone(),
+            cancelled: cancelled.clone(),
+            pinned: pinned.clone(),
+            armed: true,
+        };
+        let locked = self.locked().await?;
+        let (_locked, holder) = self
+            .under(locked, move |mirror| -> std::io::Result<std::fs::File> {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pin cancelled",
+                    ));
+                }
+                // Names are unique per write, so two pins that state different files
+                // for one name contradict each other: the second is refused.
+                let mut claims = crate::sync::lock(&mirror.shared.claims);
+                if let Some(name) = files
+                    .iter()
+                    .find(|(name, expected)| claims.get(*name).is_some_and(|c| c != *expected))
+                    .map(|(name, _)| name)
+                {
+                    Self::pin_conflict(name);
+                    return Err(std::io::Error::other("storage_unavailable"));
+                }
+                let mut holder = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                    .open(&lease_path)?;
+                if !Self::owned_private_file(&holder.metadata()?) {
+                    return Err(std::io::Error::other("storage_unavailable"));
+                }
+                holder.lock()?;
+                // Read only while this process holds its lock; after a crash the lock
+                // is gone and the lease with it, so it needs no sync.
+                holder.write_all(&encoded)?;
+                claims.extend(
+                    files
+                        .iter()
+                        .map(|(name, expected)| (name.clone(), expected.clone())),
+                );
+                pinned.store(true, Ordering::SeqCst);
+                if cancelled.load(Ordering::SeqCst) {
+                    drop(claims);
+                    drop(holder);
+                    let _ = std::fs::remove_file(&lease_path);
+                    let mirror = mirror.clone();
+                    tokio::spawn(async move {
+                        let _ = mirror.sweep(true).await;
+                    });
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pin cancelled",
+                    ));
+                }
+                Ok(holder)
+            })
+            .await?;
+        let holder = holder?;
+        cancel_guard.armed = false;
         Ok(Arc::new(MirrorLease {
             mirror: self.clone(),
             holder: std::sync::Mutex::new(Some(Arc::new(holder))),
@@ -964,7 +1066,6 @@ impl MirrorStore {
             }
             Self::remove_partial(&file.with_extension("checksum"))?;
             crate::sync::lock(&self.shared.verified).remove(&file);
-            Verifications::forget(&file);
         }
         for blob in expired_pages {
             self.remove_pages(&blob)?;
@@ -1201,15 +1302,18 @@ impl MirrorStore {
             let (mut receiver, same_fingerprint) = {
                 let pool = Verifications::shared();
                 let mut files = crate::sync::lock(&pool.files);
-                if let Some(v) = files.get(&key)
-                    && (v.result.borrow().is_none()
-                        || (v.file == fingerprint && v.checksum == checksum))
-                {
-                    (
-                        v.result.clone(),
-                        v.file == fingerprint && v.checksum == checksum,
-                    )
+                let existing = files.get(&key).and_then(|v| {
+                    let same = v.file == fingerprint && v.checksum == checksum;
+                    if same || v.result.borrow().is_none() {
+                        Some((v.result.clone(), same))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(existing) = existing {
+                    existing
                 } else {
+                    files.remove(&key);
                     let (sender, receiver) = tokio::sync::watch::channel(None);
                     let (mine, key_of_task) = (receiver.clone(), key.clone());
                     files.insert(
@@ -1238,9 +1342,11 @@ impl MirrorStore {
                         .map_err(std::io::Error::other)
                         .and_then(|r| r)
                         .map_err(Arc::new);
-                        // An error is no verdict on the file: it is not kept, so
-                        // the next read verifies again, whoever still waits.
-                        if result.is_err() {
+                        // Remove `Ok(true)` (cached in `self.shared.verified`) and
+                        // `Err` (transient) before waking waiters. Keep `Ok(false)`
+                        // for the same corrupt `(fingerprint, checksum)` so `populate`
+                        // does not re-hash SHA-256 under the global lock.
+                        if !matches!(result, Ok(false)) {
                             let mut files = crate::sync::lock(&pool.files);
                             if files
                                 .get(&key_of_task)
@@ -1347,7 +1453,7 @@ impl MirrorStore {
     }
     /// Requests that hold a pin of this mirror now.
     pub(crate) fn requests(&self) -> usize {
-        *self.shared.requests.borrow()
+        self.shared.requests.load(Ordering::Acquire)
     }
     /// Whether a complete copy of `file` is here: filling it verifies the
     /// copy and downloads nothing.

@@ -52,13 +52,53 @@ static WATCHES: Mutex<Watches> = Mutex::new(Watches {
 /// More changed names than this between two counts are listed instead.
 const CHANGED_MAX: usize = 1 << 16;
 
+impl Watches {
+    fn remove_dead(&mut self, watch: i32) {
+        self.by_directory
+            .retain(|_, usage| usage.strong_count() > 0);
+        if self
+            .by_watch
+            .get(&watch)
+            .is_some_and(|usage| usage.strong_count() == 0)
+        {
+            self.by_watch.remove(&watch);
+            if let Some(inotify) = self.inotify.as_ref() {
+                let _ = inotify::remove_watch(inotify, watch);
+            }
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.by_directory
+            .retain(|_, usage| usage.strong_count() > 0);
+        let dead: Vec<i32> = self
+            .by_watch
+            .iter()
+            .filter_map(|(&watch, usage)| (usage.strong_count() == 0).then_some(watch))
+            .collect();
+        for watch in dead {
+            self.by_watch.remove(&watch);
+            if let Some(inotify) = self.inotify.as_ref() {
+                let _ = inotify::remove_watch(inotify, watch);
+            }
+        }
+    }
+}
+
+impl Drop for Usage {
+    fn drop(&mut self) {
+        let Some(watch) = self.watch.take() else {
+            return;
+        };
+        crate::sync::lock(&WATCHES).remove_dead(watch);
+    }
+}
+
 impl Usage {
     /// The usage of `directory`, shared by every mirror kept there.
     pub(super) fn of(directory: &std::path::Path) -> Arc<Mutex<Self>> {
         let mut watches = crate::sync::lock(&WATCHES);
-        watches
-            .by_directory
-            .retain(|_, usage| usage.strong_count() > 0);
+        watches.prune_dead();
         if let Some(usage) = watches.by_directory.get(directory).and_then(Weak::upgrade) {
             return usage;
         }
@@ -75,7 +115,11 @@ impl Usage {
     /// before is reported by now, as the kernel queues a report before the
     /// call that made the change returns.
     pub(super) fn refresh(directory: &std::path::Path, usage: &Arc<Mutex<Self>>) {
+        // Keep upgraded `Usage` handles alive until after `WATCHES` drops so
+        // `Usage::drop` never runs while `WATCHES` is locked.
+        let mut keep_alive: Vec<Arc<Mutex<Self>>> = Vec::new();
         let mut watches = crate::sync::lock(&WATCHES);
+        watches.prune_dead();
         let Watches {
             inotify,
             started,
@@ -122,13 +166,13 @@ impl Usage {
                 Err(rustix::io::Errno::AGAIN) => break,
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => {
-                    Self::lose_all(by_watch);
+                    Self::lose_all(by_watch, &mut keep_alive);
                     break;
                 }
             };
             let flags = event.events();
             if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-                Self::lose_all(by_watch);
+                Self::lose_all(by_watch, &mut keep_alive);
                 continue;
             }
             let watch = event.wd();
@@ -139,6 +183,9 @@ impl Usage {
                 }
                 continue;
             };
+            if !keep_alive.iter().any(|u| Arc::ptr_eq(u, &changed)) {
+                keep_alive.push(Arc::clone(&changed));
+            }
             let mut changed = crate::sync::lock(&changed);
             if flags.intersects(
                 ReadFlags::DELETE_SELF
@@ -179,9 +226,15 @@ impl Usage {
         self.full = None;
     }
 
-    fn lose_all(by_watch: &BTreeMap<i32, Weak<Mutex<Self>>>) {
+    fn lose_all(
+        by_watch: &BTreeMap<i32, Weak<Mutex<Self>>>,
+        keep_alive: &mut Vec<Arc<Mutex<Self>>>,
+    ) {
         for usage in by_watch.values().filter_map(Weak::upgrade) {
             crate::sync::lock(&usage).lose();
+            if !keep_alive.iter().any(|u| Arc::ptr_eq(u, &usage)) {
+                keep_alive.push(usage);
+            }
         }
     }
 
@@ -229,4 +282,26 @@ impl Usage {
         }
         Some(*used)
     }
+}
+
+#[cfg(test)]
+pub(super) fn watch_descriptor(usage: &Arc<Mutex<Usage>>) -> Option<i32> {
+    crate::sync::lock(usage).watch
+}
+
+#[cfg(test)]
+pub(super) fn watch_is_tracked(watch: i32) -> bool {
+    crate::sync::lock(&WATCHES).by_watch.contains_key(&watch)
+}
+
+#[cfg(test)]
+pub(super) fn watch_is_removed_from_kernel(watch: i32) -> bool {
+    let watches = crate::sync::lock(&WATCHES);
+    let Some(inotify) = watches.inotify.as_ref() else {
+        return true;
+    };
+    matches!(
+        inotify::remove_watch(inotify, watch),
+        Err(rustix::io::Errno::INVAL)
+    )
 }
