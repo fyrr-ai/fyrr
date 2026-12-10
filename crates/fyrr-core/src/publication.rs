@@ -146,49 +146,57 @@ impl NamespaceSettings {
         names_only(request, &SCHEMA, &SCHEMA)
     }
 
-    /// Deserializes stored settings in one pass, refusing a document that
-    /// leaves a setting out (which this build would fill with its own default)
-    /// or omits a `retrieval` or `analyzer` member.
+    /// Deserializes stored settings. On [`crate::version::parse_contract`]'s
+    /// single-pass fast path, checks completeness and value readability without
+    /// re-parsing the outer document; on the error fallback path and in direct
+    /// deserialization, delegates straight to `NamespaceSettings::deserialize`
+    /// so error positions and duplicate-field handling match `main`.
     fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Self, D::Error> {
-        stored_settings::deserialize_stored(deserializer)
+        if !crate::version::on_fast_path() {
+            return Self::deserialize(deserializer);
+        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        Self::check_complete_raw(raw.get()).map_err(serde::de::Error::custom)?;
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
     }
 
-    /// Error-path completeness check over the top-level members of a document
-    /// that failed the single-pass read, preserving exact refusal diagnostics
-    /// and check precedence.
-    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
-        let settings: Option<serde_json::Value> = members
-            .get("settings")
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()
-            .map_err(|error| {
-                format!(
-                    "settings cannot be read: {}",
-                    stored_settings::unreadable_reason(&error)
-                )
-            })?;
-        let Some(stored) = settings.as_ref().and_then(serde_json::Value::as_object) else {
+    fn check_complete_raw(raw: &str) -> Result<(), String> {
+        let settings: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|error| format!("settings cannot be read: {}", unreadable_reason(&error)))?;
+        let Some(stored) = settings.as_object() else {
             return Err("settings are missing".into());
         };
-        let required = stored_settings::required();
-        if let Some(key) = required.top.iter().find(|&&key| !stored.contains_key(key)) {
+        let defaults = PersistedSettings::defaults();
+        let missing =
+            |stored: &serde_json::Map<String, serde_json::Value>,
+             defaults: &'static serde_json::Map<String, serde_json::Value>| {
+                defaults.keys().find(|key| !stored.contains_key(*key))
+            };
+        if let Some(key) = missing(stored, defaults) {
             return Err(format!("settings.{key} is missing"));
         }
-        for (index, key) in COMPLETE_MEMBERS.iter().enumerate() {
+        for key in COMPLETE_MEMBERS {
             let group = stored
-                .get(*key)
+                .get(key)
                 .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| format!("settings.{key} must be an object"))?;
-            if let Some(member) = required.groups[index]
-                .iter()
-                .find(|&&member| !group.contains_key(member))
-            {
+            if let Some(member) = defaults[key].as_object().and_then(|d| missing(group, d)) {
                 return Err(format!("settings.{key}.{member} is missing"));
             }
         }
         Ok(())
+    }
+
+    /// Error-path completeness check over the top-level members of a document
+    /// that failed the single-pass read, preserving refusal diagnostics and
+    /// check precedence.
+    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
+        let Some(raw) = members.get("settings") else {
+            return Err("settings are missing".into());
+        };
+        Self::check_complete_raw(raw.get())
     }
 
     /// The bounds a configuration file is held to, so that no stored settings
@@ -617,412 +625,20 @@ impl Contract for ServingHead {
     }
 }
 
-/// Single-pass completeness tracking for stored [`NamespaceSettings`].
-///
-/// Wraps the incoming `Deserializer` directly (without buffering into a
-/// `RawValue` or `serde_json::Value` tree) so valid documents parse in one
-/// pass and type errors inside `settings` retain their exact position in the
-/// document.
-mod stored_settings {
-    use std::fmt;
-    use std::sync::LazyLock;
-
-    use serde::Deserialize;
-    use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, Visitor};
-
-    use super::{COMPLETE_MEMBERS, NamespaceSettings, PersistedSettings};
-
-    pub(super) struct RequiredSettings {
-        pub(super) top: Vec<&'static str>,
-        top_mask: u64,
-        pub(super) groups: [Vec<&'static str>; COMPLETE_MEMBERS.len()],
-        group_masks: [u64; COMPLETE_MEMBERS.len()],
-    }
-
-    pub(super) fn required() -> &'static RequiredSettings {
-        static REQUIRED: LazyLock<RequiredSettings> = LazyLock::new(|| {
-            let defaults = PersistedSettings::defaults();
-            let to_keys = |map: &'static serde_json::Map<String, serde_json::Value>| {
-                let keys: Vec<&'static str> = map.keys().map(String::as_str).collect();
-                assert!(keys.len() <= 64, "settings key count exceeds 64-bit mask");
-                let count = u32::try_from(keys.len()).unwrap_or(64);
-                let mask = u64::checked_shl(1, count).map_or(u64::MAX, |bits| bits - 1);
-                (keys, mask)
-            };
-            let (top, top_mask) = to_keys(defaults);
-            let mut groups: [Vec<&'static str>; COMPLETE_MEMBERS.len()] = Default::default();
-            let mut group_masks = [0u64; COMPLETE_MEMBERS.len()];
-            for (index, key) in COMPLETE_MEMBERS.iter().enumerate() {
-                let map = defaults[*key]
-                    .as_object()
-                    .unwrap_or_else(|| unreachable!("PersistedSettings.{key} is an object"));
-                (groups[index], group_masks[index]) = to_keys(map);
-            }
-            RequiredSettings {
-                top,
-                top_mask,
-                groups,
-                group_masks,
-            }
-        });
-        &REQUIRED
-    }
-
-    /// Closed set of safe refusal reasons for unreadable `settings` JSON so no
-    /// document value can ever be interpolated into `ContractError::Invalid`.
-    pub(super) fn unreadable_reason(error: &serde_json::Error) -> &'static str {
-        let message = error.to_string();
-        if message.starts_with("number out of range") {
-            "number out of range"
-        } else if message.starts_with("recursion limit exceeded") {
-            "recursion limit exceeded"
-        } else {
-            match error.classify() {
-                serde_json::error::Category::Io => "io",
-                serde_json::error::Category::Syntax => "syntax",
-                serde_json::error::Category::Data => "data",
-                serde_json::error::Category::Eof => "eof",
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct Seen {
-        top: u64,
-        groups: [Option<u64>; COMPLETE_MEMBERS.len()],
-    }
-
-    pub(super) fn deserialize_stored<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<NamespaceSettings, D::Error> {
-        let layout = required();
-        let mut seen = Seen::default();
-        let settings = NamespaceSettings::deserialize(SettingsDe {
-            inner: deserializer,
-            layout,
-            seen: &mut seen,
-        })?;
-        if seen.top != layout.top_mask
-            || seen
-                .groups
-                .iter()
-                .zip(layout.group_masks)
-                .any(|(got, expected)| *got != Some(expected))
-        {
-            return Err(D::Error::custom("incomplete stored settings"));
-        }
-        Ok(settings)
-    }
-
-    struct SettingsDe<'a, D> {
-        inner: D,
-        layout: &'static RequiredSettings,
-        seen: &'a mut Seen,
-    }
-
-    impl<'de, D: Deserializer<'de>> Deserializer<'de> for SettingsDe<'_, D> {
-        type Error = D::Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_any(SettingsVisitor {
-                inner: visitor,
-                layout: self.layout,
-                seen: self.seen,
-            })
-        }
-
-        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_map(SettingsVisitor {
-                inner: visitor,
-                layout: self.layout,
-                seen: self.seen,
-            })
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct struct enum identifier ignored_any
-        }
-    }
-
-    struct SettingsVisitor<'a, V> {
-        inner: V,
-        layout: &'static RequiredSettings,
-        seen: &'a mut Seen,
-    }
-
-    impl<'de, V: Visitor<'de>> Visitor<'de> for SettingsVisitor<'_, V> {
-        type Value = V::Value;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.inner.expecting(formatter)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            self.inner.visit_map(SettingsMap {
-                inner: map,
-                layout: self.layout,
-                seen: self.seen,
-                active_group: None,
-            })
-        }
-    }
-
-    struct SettingsMap<'a, A> {
-        inner: A,
-        layout: &'static RequiredSettings,
-        seen: &'a mut Seen,
-        active_group: Option<usize>,
-    }
-
-    impl<'de, A: MapAccess<'de>> MapAccess<'de> for SettingsMap<'_, A> {
-        type Error = A::Error;
-
-        fn next_key_seed<K: DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            self.active_group = None;
-            let mut matched = None;
-            let result = self.inner.next_key_seed(KeyPeekSeed {
-                inner: seed,
-                on_key: |key: &str| {
-                    if let Some(pos) = self.layout.top.iter().position(|&k| k == key) {
-                        self.seen.top |= 1u64 << pos;
-                    }
-                    matched = COMPLETE_MEMBERS.iter().position(|&k| k == key);
-                },
-            })?;
-            self.active_group = matched;
-            Ok(result)
-        }
-
-        fn next_value_seed<V: DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            let Some(group) = self.active_group.take() else {
-                return self.inner.next_value_seed(seed);
-            };
-            // Reset so a repeated group key reflects its last occurrence,
-            // matching map-based completeness checking.
-            self.seen.groups[group] = None;
-            self.inner.next_value_seed(GroupValueSeed {
-                inner: seed,
-                keys: &self.layout.groups[group],
-                seen: &mut self.seen.groups[group],
-            })
-        }
-
-        fn size_hint(&self) -> Option<usize> {
-            self.inner.size_hint()
-        }
-    }
-
-    struct GroupValueSeed<'a, S> {
-        inner: S,
-        keys: &'static [&'static str],
-        seen: &'a mut Option<u64>,
-    }
-
-    impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for GroupValueSeed<'_, S> {
-        type Value = S::Value;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            self.inner.deserialize(GroupDe {
-                inner: deserializer,
-                keys: self.keys,
-                seen: self.seen,
-            })
-        }
-    }
-
-    struct GroupDe<'a, D> {
-        inner: D,
-        keys: &'static [&'static str],
-        seen: &'a mut Option<u64>,
-    }
-
-    impl<'de, D: Deserializer<'de>> Deserializer<'de> for GroupDe<'_, D> {
-        type Error = D::Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_any(GroupVisitor {
-                inner: visitor,
-                keys: self.keys,
-                seen: self.seen,
-            })
-        }
-
-        fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_map(GroupVisitor {
-                inner: visitor,
-                keys: self.keys,
-                seen: self.seen,
-            })
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct struct enum identifier ignored_any
-        }
-    }
-
-    struct GroupVisitor<'a, V> {
-        inner: V,
-        keys: &'static [&'static str],
-        seen: &'a mut Option<u64>,
-    }
-
-    impl<'de, V: Visitor<'de>> Visitor<'de> for GroupVisitor<'_, V> {
-        type Value = V::Value;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.inner.expecting(formatter)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
-            let mut bits = 0u64;
-            let value = self.inner.visit_map(GroupMap {
-                inner: map,
-                keys: self.keys,
-                bits: &mut bits,
-            })?;
-            *self.seen = Some(bits);
-            Ok(value)
-        }
-    }
-
-    struct GroupMap<'a, A> {
-        inner: A,
-        keys: &'static [&'static str],
-        bits: &'a mut u64,
-    }
-
-    impl<'de, A: MapAccess<'de>> MapAccess<'de> for GroupMap<'_, A> {
-        type Error = A::Error;
-
-        fn next_key_seed<K: DeserializeSeed<'de>>(
-            &mut self,
-            seed: K,
-        ) -> Result<Option<K::Value>, Self::Error> {
-            self.inner.next_key_seed(KeyPeekSeed {
-                inner: seed,
-                on_key: |key: &str| {
-                    if let Some(pos) = self.keys.iter().position(|&k| k == key) {
-                        *self.bits |= 1u64 << pos;
-                    }
-                },
-            })
-        }
-
-        fn next_value_seed<V: DeserializeSeed<'de>>(
-            &mut self,
-            seed: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.inner.next_value_seed(seed)
-        }
-
-        fn size_hint(&self) -> Option<usize> {
-            self.inner.size_hint()
-        }
-    }
-
-    struct KeyPeekSeed<S, F> {
-        inner: S,
-        on_key: F,
-    }
-
-    impl<'de, S: DeserializeSeed<'de>, F: FnMut(&str)> DeserializeSeed<'de> for KeyPeekSeed<S, F> {
-        type Value = S::Value;
-
-        fn deserialize<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            self.inner.deserialize(KeyPeekDe {
-                inner: deserializer,
-                on_key: self.on_key,
-            })
-        }
-    }
-
-    struct KeyPeekDe<D, F> {
-        inner: D,
-        on_key: F,
-    }
-
-    impl<'de, D: Deserializer<'de>, F: FnMut(&str)> Deserializer<'de> for KeyPeekDe<D, F> {
-        type Error = D::Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_any(KeyPeekVisitor {
-                inner: visitor,
-                on_key: self.on_key,
-            })
-        }
-
-        fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_str(KeyPeekVisitor {
-                inner: visitor,
-                on_key: self.on_key,
-            })
-        }
-
-        fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_string(KeyPeekVisitor {
-                inner: visitor,
-                on_key: self.on_key,
-            })
-        }
-
-        fn deserialize_identifier<V: Visitor<'de>>(
-            self,
-            visitor: V,
-        ) -> Result<V::Value, Self::Error> {
-            self.inner.deserialize_identifier(KeyPeekVisitor {
-                inner: visitor,
-                on_key: self.on_key,
-            })
-        }
-
-        serde::forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char
-            bytes byte_buf option unit unit_struct newtype_struct seq tuple
-            tuple_struct map struct enum ignored_any
-        }
-    }
-
-    struct KeyPeekVisitor<V, F> {
-        inner: V,
-        on_key: F,
-    }
-
-    impl<'de, V: Visitor<'de>, F: FnMut(&str)> Visitor<'de> for KeyPeekVisitor<V, F> {
-        type Value = V::Value;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.inner.expecting(formatter)
-        }
-
-        fn visit_str<E: Error>(mut self, v: &str) -> Result<Self::Value, E> {
-            (self.on_key)(v);
-            self.inner.visit_str(v)
-        }
-
-        fn visit_borrowed_str<E: Error>(mut self, v: &'de str) -> Result<Self::Value, E> {
-            (self.on_key)(v);
-            self.inner.visit_borrowed_str(v)
-        }
-
-        fn visit_string<E: Error>(mut self, v: String) -> Result<Self::Value, E> {
-            (self.on_key)(&v);
-            self.inner.visit_string(v)
+/// Closed set of safe refusal reasons for unreadable `settings` JSON so no
+/// document value can ever be interpolated into `ContractError::Invalid`.
+fn unreadable_reason(error: &serde_json::Error) -> &'static str {
+    let message = error.to_string();
+    if message.starts_with("number out of range") {
+        "number out of range"
+    } else if message.starts_with("recursion limit exceeded") {
+        "recursion limit exceeded"
+    } else {
+        match error.classify() {
+            serde_json::error::Category::Io => "io",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "eof",
         }
     }
 }

@@ -121,6 +121,32 @@ pub trait Contract: Serialize + DeserializeOwned {
     }
 }
 
+thread_local! {
+    static ON_FAST_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the current thread is inside [`parse_contract`]'s single-pass fast
+/// path. Contract field deserializers use this to enforce completeness only on
+/// the fast path, leaving the error fallback path and direct
+/// `serde_json::from_*` calls unchanged.
+pub(crate) fn on_fast_path() -> bool {
+    ON_FAST_PATH.get()
+}
+
+struct FastPathGuard(bool);
+
+impl FastPathGuard {
+    fn enter() -> Self {
+        Self(ON_FAST_PATH.replace(true))
+    }
+}
+
+impl Drop for FastPathGuard {
+    fn drop(&mut self) {
+        ON_FAST_PATH.set(self.0);
+    }
+}
+
 /// Why a contract document was refused. No variant carries document content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContractError {
@@ -183,7 +209,10 @@ pub(crate) fn check_compatible(
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
     if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
         && let Ok(text) = std::str::from_utf8(bytes)
-        && let Ok(document) = serde_json::from_str::<T>(text)
+        && let Ok(document) = {
+            let _guard = FastPathGuard::enter();
+            serde_json::from_str::<T>(text)
+        }
     {
         check_compatible(T::NAME, T::VERSION, document.schema_version())?;
         return validated(document);
@@ -559,6 +588,59 @@ mod tests {
                     text.replacen("\"settings\":", "\"settings\":{},\"settings\":", 1)
                         .into_bytes()
                 };
+                let duplicated_settings_missing_default = {
+                    let mut first = golden["settings"].clone();
+                    first
+                        .as_object_mut()
+                        .unwrap_or_else(|| unreachable!("settings is an object"))
+                        .remove("fts_positions");
+                    let first_json =
+                        serde_json::to_string(&first).unwrap_or_else(|e| panic!("{e}"));
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"settings\":",
+                        &format!("\"settings\":{first_json},\"settings\":"),
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_number = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":1e999",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_depth = {
+                    let deep = format!("{}1{}", "[".repeat(129), "]".repeat(129));
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        &format!("\"dimensions\":1024,\"future\":{deep}"),
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_surrogate = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":\"\\ud800\"",
+                        1,
+                    )
+                    .into_bytes()
+                };
+                let unreadable_unknown_raw_marker = {
+                    let text = String::from_utf8(valid.clone()).unwrap_or_else(|e| panic!("{e}"));
+                    text.replacen(
+                        "\"dimensions\":1024",
+                        "\"dimensions\":1024,\"future\":{\"$serde_json::private::RawValue\":5}",
+                        1,
+                    )
+                    .into_bytes()
+                };
                 let settings_cases = [
                     (
                         "missing settings",
@@ -641,6 +723,35 @@ mod tests {
                         Some(Err(unsupported.clone())),
                     ),
                     (
+                        "unknown out-of-range number in settings.embedding",
+                        unreadable_unknown_number,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: number out of range".into(),
+                        })),
+                    ),
+                    (
+                        "unknown deep nesting in settings.embedding",
+                        unreadable_unknown_depth,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: recursion limit exceeded".into(),
+                        })),
+                    ),
+                    (
+                        "unknown lone surrogate in settings.embedding",
+                        unreadable_unknown_surrogate,
+                        Some(Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings cannot be read: syntax".into(),
+                        })),
+                    ),
+                    (
+                        "unknown RawValue marker in settings.embedding",
+                        unreadable_unknown_raw_marker,
+                        None,
+                    ),
+                    (
                         "duplicated retrieval (complete last)",
                         duplicated_retrieval,
                         None,
@@ -651,6 +762,11 @@ mod tests {
                         None,
                     ),
                     ("duplicated settings", duplicated_settings, None),
+                    (
+                        "duplicated settings (missing default in first copy)",
+                        duplicated_settings_missing_default,
+                        None,
+                    ),
                 ];
                 for (case, bytes, expected) in settings_cases {
                     let read = outcome(&bytes);
