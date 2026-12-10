@@ -18,10 +18,16 @@ agents must do on top of it.
 
 ## Changes
 
-- One pull request per change; a stacked change says which PR it builds on.
+- One small pull request per change (~300–500 lines where practical); merge
+  each PR on its first green review rather than batching finished PRs or
+  stacking deep unmerged branches. A stacked change says which PR it builds on.
 - Write the least code that works: reuse what the codebase already has,
   delete rather than add, and add no option, abstraction or "for later" code
   nobody asked for. Leave no dead code behind.
+- Before coding a performance or refactor change on a read, commit, lease,
+  rights or sync path, check whether any write, revocation, deletion or
+  visibility moment can happen later than on `main`; escalate that tradeoff
+  before writing code instead of iterating across review rounds.
 - fyrr is built on the Lance crates, pinned to one version in `Cargo.toml`.
   Before you build an engine feature, check whether that Lance version
   already provides it, and use it if so. If it does not, but a Lance change
@@ -37,8 +43,13 @@ agents must do on top of it.
 
 Show these in the pull request; reviewers check them first.
 
+- Let hosted CI run `--quick`, full rows, shards and `mutants`. Locally run
+  only targeted tests, clippy in the checkout's own `target/` (never a second
+  `CARGO_TARGET_DIR`), one targeted failure or mutant check per new test, and
+  the affected `scripts/diff-vs-main` scenarios with `DIFF_VS_MAIN_BIN_CACHE`.
 - A new or changed test fails without the change: revert or mutate the fix
-  and show the failing run.
+  and show the failing run (once per new test; do not repeat multi-mutant
+  rebuild loops on fix rounds).
 - Tests grow only with behaviour. Add a case to an existing test, table or
   fixture before writing a new test function. Test a behaviour once, at the
   lowest layer that proves it; a higher layer adds a case only for what the
@@ -55,6 +66,11 @@ Show these in the pull request; reviewers check them first.
   main's binary, so a reader change needs an `http` step or `bin = "reader"`.
 - Code that splits, matches or highlights text handles non-ASCII input and
   window or token boundaries: run it on such inputs.
+- Diff-first review: when CI is green and the PR body includes the required
+  `scripts/diff-vs-main` output, review from the diff first and rebuild locally
+  only to reproduce a concrete defect or when CI has not run. Once production
+  code passes review, do not start further full review rounds over test or
+  documentation nits.
 
 ## Issues
 
@@ -71,7 +87,10 @@ this file and CONTRIBUTING.md, not in issues.
   divides the cores. Do not throttle `scripts/ci` with `--jobs`, `taskset`,
   `nice` or `CARGO_BUILD_JOBS` to make room for another checkout. Use one
   mbx store (`MBX_CACHE_DIR`) for every command in a checkout; a second one
-  recompiles the whole dependency graph.
+  recompiles the whole dependency graph. Keep `MBX_CACHE_LINKS=0` (default in
+  `scripts/lib.sh` and `scripts/ci-cases`) so ~500 MiB test executables do not
+  evict shared dependency rlibs, and configure a fast linker (`mold` or `lld`)
+  in `mbx` where available.
 - Start and stop the fixtures only with `scripts/s3-fixture` and
   `scripts/keycloak-fixture`; build images only with `scripts/images`.
 - Never prune Docker or touch containers, images or data you did not create.
