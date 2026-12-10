@@ -14,10 +14,13 @@ pub(super) fn log_refresh(status: &str, sequence: u64) {
 /// the generation's memory reservation counts, as a request copy has one. It
 /// stays held until the warmed template replaces the old one (or warming ends),
 /// since `upgrade()` shares the existing reservation's base copy budget.
+/// `yield_to_request` cancels warming with `Busy` when a foreground request
+/// needs that copy permit, without aborting any concurrent version check.
 pub(super) fn prepare_warm(
     reader: &PreparedReader,
     copy: tokio::sync::OwnedSemaphorePermit,
     cancel: CancellationToken,
+    yield_to_request: CancellationToken,
 ) -> VersionPreparation {
     // Only capture owned, nonblocking resources here. Every operation is
     // inside the spawned task's cancellation/timeout boundary.
@@ -60,9 +63,10 @@ pub(super) fn prepare_warm(
             Ok(Some(prepared))
         };
         tokio::select! { biased;
-            () = cancel.cancelled() =>Err(PreparationSuperseded),
-            result=tokio::time::timeout(MAX_PREPARATION,
-                preparation)=>result.map_err(|_|PreparationDeadline)?,
+            () = cancel.cancelled() => Err(PreparationSuperseded),
+            () = yield_to_request.cancelled() => Err(Busy),
+            result = tokio::time::timeout(MAX_PREPARATION,
+                preparation) => result.map_err(|_| PreparationDeadline)?,
         }
     })
 }

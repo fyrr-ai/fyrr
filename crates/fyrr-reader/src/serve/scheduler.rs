@@ -169,6 +169,9 @@ struct Scheduler {
     preparation: Option<VersionPreparation>,
     warming: Option<(Arc<()>, VersionPreparation)>,
     warm_cancel: CancellationToken,
+    /// A foreground request needed the warming copy's permit: yields warming
+    /// with `Busy` without aborting any concurrent version check.
+    warm_yield: CancellationToken,
     next_warm: Instant,
     warm_delay: Duration,
     warm_loss: Option<&'static str>,
@@ -291,6 +294,7 @@ impl Scheduler {
             prewarm_asked,
             prewarm: None,
             warm_cancel: CancellationToken::new(),
+            warm_yield: CancellationToken::new(),
             next_warm: started,
             warm_loss,
             room,
@@ -406,9 +410,15 @@ impl Scheduler {
                 && let Ok(copy) = self.copies.clone().try_acquire_owned()
             {
                 self.warm_cancel = CancellationToken::new();
+                self.warm_yield = CancellationToken::new();
                 self.warming = Some((
                     reader.generation_id.clone(),
-                    prepare_warm(reader, copy, self.warm_cancel.clone()),
+                    prepare_warm(
+                        reader,
+                        copy,
+                        self.warm_cancel.clone(),
+                        self.warm_yield.clone(),
+                    ),
                 ));
             }
             if self.eof
@@ -536,6 +546,8 @@ impl Scheduler {
     fn should_warm(&self, now: Instant) -> bool {
         !self.handover
             && !self.dormant
+            && self.pending.is_empty()
+            && self.running.is_empty()
             && self.preparation.is_none()
             && self.warming.is_none()
             && self.context.mirror.requests() == 0
@@ -658,6 +670,9 @@ impl Scheduler {
                 .position(|job| !self.awaits_check(job, now))
         {
             let Ok(copy) = self.copies.clone().try_acquire_owned() else {
+                if self.warming.is_some() {
+                    self.warm_yield.cancel();
+                }
                 #[cfg(test)]
                 self.context.test_hooks.copy_waited.notify_one();
                 break;
@@ -1563,6 +1578,7 @@ mod accounting_tests {
             scheduler.template.as_ref().unwrap(),
             copy,
             CancellationToken::new(),
+            CancellationToken::new(),
         );
         scheduler.warming = Some((source_id, handle));
         let warmed = (&mut scheduler.warming.as_mut().unwrap().1).await;
@@ -1581,5 +1597,69 @@ mod accounting_tests {
             total,
             "on_warmed must release the warming copy permit after replacing template"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warming_yields_its_copy_to_a_request_at_concurrency_one() {
+        let fixture = LocalPublication::create("warm-yield-concurrency-one").await;
+        let mut config = fixture.config.clone();
+        config.reader.concurrency = 1;
+        config.embedding.reader_live = false;
+        let reader = PreparedReader::open(&config).await.unwrap();
+        assert_eq!(
+            crate::generation::PreparationReservation::worker_count(&config),
+            1
+        );
+        let hooks = reader.test_hooks.clone();
+        hooks
+            .cache_warming
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let service = start(reader).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.cache_warming.entered.notified(),
+        )
+        .await
+        .expect("warming starts and holds the sole copy permit");
+
+        let caller = service.clone();
+        let subject = fixture.subject();
+        let answer = tokio::spawn(async move {
+            caller
+                .call_json(
+                    ToolCall::Report,
+                    Some(subject),
+                    Instant::now(),
+                    Arc::default(),
+                    false,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), hooks.warming_busy.notified())
+            .await
+            .expect("warming yields its copy permit with Busy");
+        let report = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("foreground request completes while cache_warming is still gated")
+            .unwrap();
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(
+            hooks.copies_max.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        hooks
+            .cache_warming
+            .enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        hooks.cache_warming.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.publication().await["warm_ready"] != true {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("warming resumes and reaches warm_ready after the request finishes");
     }
 }

@@ -631,32 +631,32 @@ async fn a_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage
     assert_eq!(hooks.copies_max.load(Ordering::SeqCst), 1);
 }
 
-/// A warming copy counts among the copies of its generation until the warmed
-/// generation's own reservation counts it: a request that comes meanwhile
-/// waits for it, as no more copies run than the reservation was taken for.
+/// A warming copy counts among the copies of its generation for its whole life
+/// so no more copies run than the reservation was taken for, and yields with
+/// `Busy` when a foreground request needs its copy permit at concurrency 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and a warming held before its reservation"]
 async fn a_warming_copy_counts_until_its_reservation_is_taken_on_storage() {
     let (service, hooks, subject) = served_at_concurrency_one(true).await;
-    let (a, mut a_reply) = job_of(&subject, exactneedle(60_000));
+    let (a, a_reply) = job_of(&subject, exactneedle(60_000));
     service.sender.send(a).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), hooks.copy_waited.notified())
+    tokio::time::timeout(Duration::from_secs(10), hooks.warming_busy.notified())
         .await
-        .expect("A waits for the warming copy");
-    assert!(
-        matches!(
-            a_reply.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ),
-        "A ran beside the warming copy"
-    );
-    hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
-    hooks.cache_warming.release.add_permits(1);
+        .expect("warming yields its copy permit to A");
     let a = tokio::time::timeout(Duration::from_secs(10), a_reply).await;
     assert!(
-        a.expect("A is answered once the warming reservation counts its copy")
+        a.expect("A is answered while cache_warming is still gated")
             .unwrap()
             .is_ok()
     );
     assert_eq!(hooks.copies_max.load(Ordering::SeqCst), 1);
+    hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
+    hooks.cache_warming.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("warming resumes and reaches warm_ready once A finishes");
 }
