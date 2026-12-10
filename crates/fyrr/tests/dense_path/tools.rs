@@ -1239,7 +1239,14 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                 .filter(|(_, holds)| holds(n))
                 .map(|(name, _)| format!("grp:{name}"))
                 .collect();
+            // One, five or twelve records, one a section, so pages end inside
+            // the rows of a document of each size.
+            let sections: Vec<Value> = (0..[1, 5, 12][n % 3])
+                .map(|section| json!({"text": body, "readers": null,
+                                     "location": {"kind": "heading", "label": format!("t{section}")}}))
+                .collect();
             json!({"id": format!("d{n:02}"), "text": body, "readers": readers, "title": "t",
+                   "sections": sections,
                    "author": "Ada", "updated_at": format!("2026-09-{:02}T12:00:00+00:00", 10 + n % 3),
                    "project": (n % 5 != 0).then_some("web"),
                    "status": if n % 4 == 0 {"open"} else {"closed"},
@@ -1395,6 +1402,10 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
         100 => "one.txt".to_owned(),
         n => format!("d{n:02}"),
     };
+    // The record a hit names: the least `record_id` of its document's
+    // readable rows, whatever the order. A record id is a digest, so the rows
+    // of a document do not arrive in its order.
+    let mut least = std::collections::HashMap::<String, String>::new();
     for (filter, selects) in &filters {
         for (name, holds) in reads {
             let mut expected: Vec<_> = (0..=100).filter(|n| holds(*n) && selects(*n)).collect();
@@ -1421,6 +1432,24 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                     arguments["offset"] = json!(offset);
                     let answer = listed(name, arguments).await;
                     let page = roots(&answer);
+                    for hit in answer["hits"].as_array().unwrap() {
+                        let root = hit["root_id"].as_str().unwrap();
+                        if !least.contains_key(root) {
+                            let arguments = json!({"source_id": hit["source_id"], "root_id": root});
+                            let fetched =
+                                body(reader.call(&key(name), 6, "fetch", arguments).await);
+                            let records = fetched["documents"][0]["records"].as_array().unwrap();
+                            let ids = records.iter().map(|r| r["record_id"].as_str().unwrap());
+                            least.insert(root.to_owned(), ids.min().unwrap().to_owned());
+                        }
+                        assert_eq!(hit["record_id"], least[root], "{name} {order} {root}");
+                    }
+                    // A page is full until the documents run out.
+                    assert_eq!(
+                        page.len(),
+                        40.min(expected.len() - offset),
+                        "{name} {filter} {order} {offset}"
+                    );
                     if page.is_empty() {
                         // An empty page reports no work, whoever asks.
                         assert_eq!(
@@ -1434,6 +1463,16 @@ async fn tools_counts_and_listings_hold_the_permission_predicate_of_each_subject
                     paged.extend(page);
                 }
                 assert_eq!(paged, expected, "{name} {filter} {order}");
+                // An offset past the last document is an empty page.
+                let mut past = order.clone();
+                if !filter.is_null() {
+                    past["filter"] = filter.clone();
+                }
+                past["offset"] = json!(expected.len() + 1);
+                assert!(
+                    roots(&listed(name, past).await).is_empty(),
+                    "{name} {order}"
+                );
             }
         }
     }
