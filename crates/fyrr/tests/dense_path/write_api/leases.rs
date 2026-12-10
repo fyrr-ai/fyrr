@@ -237,7 +237,10 @@ async fn identity_write_api_a_publication_refused_after_a_stop_is_logged_on_stor
     exits(&mut writer, Duration::from_secs(60)).await;
     let log = std::fs::read_to_string(root.join("service.stderr")).unwrap();
     assert!(
-        log.contains("writer_service event=directory_pull_failed code=storage_unavailable"),
+        log.contains(
+            "writer_service event=directory_pull_failed code=storage_unavailable \
+             cause=permission_denied\n"
+        ),
         "{log}"
     );
     let lease = fyrr_writer::lease::LeaseGuard::acquire(&loaded.config)

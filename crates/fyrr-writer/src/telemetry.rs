@@ -88,14 +88,7 @@ pub(crate) fn head_write_failed(stage: HeadWriteStage, error: &Error) {
         HeadWriteStage::Renew => "renew",
         HeadWriteStage::Release => "release",
     };
-    let category = match error {
-        Error::Precondition { .. } => "precondition",
-        Error::AlreadyExists { .. } => "already_exists",
-        Error::NotFound { .. } => "not_found",
-        Error::PermissionDenied { .. } => "permission_denied",
-        Error::Unauthenticated { .. } => "unauthenticated",
-        _ => "storage_unavailable",
-    };
+    let category = crate::StorageCause::of(error).as_str();
     eprintln!("telemetry head_write=failed stage={stage} category={category}");
 }
 

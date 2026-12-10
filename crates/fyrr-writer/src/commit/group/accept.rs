@@ -211,7 +211,7 @@ pub(super) async fn verify_content(
     }
     if let Err(reason) = verification {
         // Storage that failed a read judges no envelope: the commit is tried again.
-        if !bulk || reason == WriterError::StorageUnavailable {
+        if !bulk || reason.is_storage_unavailable() {
             return Err(reason);
         }
         // A failed genesis bulk is still invisible. Reject and rewind its source

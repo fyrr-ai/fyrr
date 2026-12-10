@@ -666,7 +666,10 @@ pub(crate) fn prepared(
 
 // The provider shares its worker process. Treat the result channel as untrusted:
 // print only configured identifiers, closed codes and parsed numeric statistics.
-fn prepared_report(source: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
+pub(crate) fn prepared_report(
+    source: &str,
+    input: &serde_json::Value,
+) -> Option<serde_json::Value> {
     if input.get("kinds").is_none() {
         let error = worker::closed_code(&input["error"])?;
         return Some(

@@ -441,7 +441,10 @@ mod tests {
         let mut rejected = Vec::new();
         let refused = verify(&mut rejected).await;
         mode(0o644);
-        assert_eq!(refused, Err(WriterError::StorageUnavailable));
+        assert_eq!(
+            refused.map_err(WriterError::as_str),
+            Err("storage_unavailable")
+        );
         assert!(rejected.is_empty(), "{rejected:?}");
         assert_eq!(verify(&mut rejected).await, Ok(true));
         assert!(rejected.is_empty() && !root.join("namespaces/verify-read/rejections").exists());
@@ -542,7 +545,10 @@ mod tests {
         )
         .await;
         mode(0o644).unwrap();
-        assert_eq!(verified.err(), Some(WriterError::StorageUnavailable));
+        assert_eq!(
+            verified.err().map(WriterError::as_str),
+            Some("storage_unavailable")
+        );
         assert!(rejected.is_empty(), "{rejected:?}");
         assert!(!root.join("namespaces/staged-read/rejections").exists());
         // Read again, the rows are those staged.

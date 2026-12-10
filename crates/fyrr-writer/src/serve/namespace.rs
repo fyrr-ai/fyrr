@@ -467,8 +467,9 @@ impl Task {
                     self.run = Some(run);
                 }
             }
-            Err(WriterError::StorageUnavailable)
-                if run.is_idle()
+            Err(error)
+                if error.is_storage_unavailable()
+                    && run.is_idle()
                     && matches!(
                         fyrr_reader::storage::optional_head(&namespace).await,
                         Ok(None)
@@ -568,7 +569,11 @@ impl Task {
                     "busy"
                 }
                 Err(error) => {
-                    eprintln!("writer_service event=commit_failed code={}", error.as_str());
+                    eprintln!(
+                        "writer_service event=commit_failed code={}{}",
+                        error.as_str(),
+                        error.cause_field()
+                    );
                     "failed"
                 }
             };
@@ -614,7 +619,11 @@ impl Task {
                 false
             }
             Err(error) => {
-                eprintln!("writer_service event=commit_failed code={}", error.as_str());
+                eprintln!(
+                    "writer_service event=commit_failed code={}{}",
+                    error.as_str(),
+                    error.cause_field()
+                );
                 true
             }
         };
@@ -639,8 +648,9 @@ impl Task {
             );
             if let Err(error) = pulled.await {
                 eprintln!(
-                    "writer_service event=directory_pull_failed code={}",
-                    error.as_str()
+                    "writer_service event=directory_pull_failed code={}{}",
+                    error.as_str(),
+                    error.cause_field()
                 );
             }
         };

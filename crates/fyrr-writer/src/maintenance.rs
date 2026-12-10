@@ -336,8 +336,9 @@ pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
             Ok(Outcome::Ended | Outcome::Completed) => break,
             Err(WriterError::CommitterBusy) if !run.incarnation.is_empty() => {}
             // Deleted meanwhile, and maybe not created again yet.
-            Err(WriterError::StorageUnavailable)
-                if !run.incarnation.is_empty()
+            Err(error)
+                if error.is_storage_unavailable()
+                    && !run.incarnation.is_empty()
                     && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
             {
                 break;
