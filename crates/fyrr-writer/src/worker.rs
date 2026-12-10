@@ -1,7 +1,6 @@
 //! Bounded worker result channel, process-group cleanup and memory limits.
 //! Provider stdout and stderr are discarded at the OS descriptor boundary.
 
-use crate::WriterError;
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -465,9 +464,6 @@ pub(crate) fn codes() -> impl Iterator<Item = &'static str> {
         .iter()
         .copied()
         .map(crate::WriterError::as_str)
-}
-pub(crate) fn closed_code(value: &serde_json::Value) -> Option<WriterError> {
-    WriterError::parse(value.as_str()?)
 }
 #[cfg(test)]
 #[path = "worker_codes_tests.rs"]

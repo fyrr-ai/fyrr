@@ -20,7 +20,7 @@ use fyrr_core::connector::SyncKind;
 
 use crate::batch::BatchChecker;
 use crate::secrets::Credentials;
-use crate::sync::{ReportDefaults, default_report};
+use crate::sync::{KindOutcome, PreparedReport};
 use crate::worker::Diagnostic;
 use host::Host;
 
@@ -122,7 +122,7 @@ pub(crate) fn prepared_sync(
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
     use fyrr_core::connector::SyncKind;
-    let result = (|| -> Result<serde_json::Value> {
+    let result = (|| -> Result<PreparedReport> {
         let (index, source) = loaded
             .config
             .sources
@@ -160,7 +160,6 @@ pub(crate) fn prepared_sync(
         .map_err(|_| WriterError::ProviderInvalid)?;
         let mut reports = Vec::new();
         let mut cache = prepared::CommandCache::default();
-        let mut failed = false;
         for kind in kinds {
             let run = prepared::KindRun {
                 kind,
@@ -169,45 +168,25 @@ pub(crate) fn prepared_sync(
                 permission_stream,
                 revision_orders,
             };
-            match prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime) {
-                Ok(value) => {
-                    failed |= value.get("error").is_some();
-                    reports.push(value);
-                }
-                Err(error) => {
-                    failed = true;
-                    reports.push(serde_json::json!({"kind":kind,"error":error}));
-                }
-            }
+            reports.push(
+                prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime)
+                    .unwrap_or_else(|error| KindOutcome::failed(kind, error)),
+            );
         }
-        let content = reports
-            .iter()
-            .find(|r| r["kind"] == serde_json::json!(SyncKind::Content))
-            .cloned()
-            .unwrap_or_else(|| default_report(ReportDefaults::Source));
-        let mut report = content;
-        // The earliest time a kind of the source is due again.
-        let next_due = reports
-            .iter()
-            .filter_map(|r| {
-                serde_json::from_value::<chrono::DateTime<chrono::Utc>>(r["next_due"].clone()).ok()
-            })
-            .min();
-        if let Some(next_due) = next_due {
-            report["next_due"] = serde_json::json!(next_due);
-        }
-        report["source_id"] = serde_json::json!(source_id);
-        report["kinds"] = serde_json::json!(reports);
-        report["failed"] = serde_json::json!(failed);
-        Ok(report)
+        Ok(PreparedReport {
+            source_id: source_id.to_owned(),
+            next_due: reports.iter().filter_map(|kind| kind.next_due).min(),
+            kinds: Some(reports),
+            error: None,
+        })
     })();
-    let (report, success) = match result {
-        Ok(report) => {
-            let success = report["failed"] == false;
-            (report, success)
-        }
-        Err(error) => (serde_json::json!({"error":error,"paid_calls":0}), false),
-    };
+    let report = result.unwrap_or_else(|error| PreparedReport {
+        source_id: source_id.to_owned(),
+        kinds: None,
+        error: Some(error),
+        next_due: None,
+    });
+    let success = !report.failed();
     let sent = serde_json::to_vec(&report)
         .ok()
         .is_some_and(|bytes| crate::worker::send(&bytes).is_ok());

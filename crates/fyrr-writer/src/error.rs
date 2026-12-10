@@ -226,6 +226,13 @@ impl serde::Serialize for WriterError {
         serializer.serialize_str(self.as_str())
     }
 }
+/// A closed code, as a worker reports it.
+impl<'de> serde::Deserialize<'de> for WriterError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Self::parse(&code).ok_or_else(|| serde::de::Error::custom("not a closed code"))
+    }
+}
 
 #[cfg(test)]
 mod tests;

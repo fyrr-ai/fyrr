@@ -59,19 +59,15 @@ pub(super) fn prepared_kind(
     cache: &mut CommandCache,
     credentials: &Credentials,
     rt: &Arc<tokio::runtime::Runtime>,
-) -> Result<serde_json::Value> {
+) -> Result<KindOutcome> {
     let KindRun { kind, due, .. } = run;
     let (config, source) = kind_config(loaded, source_id, kind, rt)?;
     // A kind that is not due takes no lease and lists no envelopes: the head
     // and its cursor, which are read, show it. The lease decides the rest.
     if due && let Some(next) = state::idle_until(&config, &source, kind, rt, cache)? {
-        return Ok(scheduled(
-            default_report(ReportDefaults::NotDue(kind)),
-            Some(next),
-        ));
+        return Ok(not_due(kind, Some(next)));
     }
     let mut embedding = None;
-    let mut next_due = None;
     let result = crate::sync_lease::CursorLease::with(rt, &config, &source.id, kind, |lease| {
         let preparation = Preparation {
             config: &config,
@@ -82,17 +78,20 @@ pub(super) fn prepared_kind(
             credentials,
             revision_orders: run.revision_orders,
         };
-        preparation.prepare(cache, run, &mut embedding, &mut next_due)
+        preparation.prepare(cache, run, &mut embedding)
     });
     let result = match result {
-        Ok(value) => Ok(scheduled(value, next_due)),
+        Ok(outcome) => Ok(outcome),
         Err(crate::sync_lease::ScopeError::Operation(code)) => Err(code),
         Err(crate::sync_lease::ScopeError::Lease(code)) => return Err(code),
     };
     match (result, embedding) {
-        (Err(code), Some(cache)) => Ok(serde_json::json!({"kind":kind,"error":code,
-            "paid_calls":cache.stats.embedding_calls,"provider_calls":cache.stats.calls,
-            "reserved_microusd":cache.stats.reserved_microusd})),
+        (Err(code), Some(cache)) => Ok(KindOutcome {
+            paid_calls: cache.stats.embedding_calls,
+            provider_calls: cache.stats.calls,
+            reserved_microusd: cache.stats.reserved_microusd,
+            ..KindOutcome::failed(kind, code)
+        }),
         (result, _) => result,
     }
 }
@@ -164,14 +163,13 @@ fn kind_config(
 impl Preparation<'_> {
     /// The read of the kind under its cursor lease: what waits is scanned, the
     /// provider read and its envelopes written, and the cursor moved. Sets
-    /// `embedding` once a content read opened its cache, and `next_due`.
+    /// `embedding` once a content read opened its cache.
     fn prepare(
         &self,
         cache: &mut CommandCache,
         run: KindRun,
         embedding: &mut Option<WriterEmbedding>,
-        next_due: &mut Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<KindOutcome> {
         let KindRun {
             kind,
             full,
@@ -214,8 +212,7 @@ impl Preparation<'_> {
         let (mut state, skip_not_due, replaces_rejection) =
             preparation.cursor_state(&pending, due)?;
         if skip_not_due {
-            *next_due = state::next_due(source, kind, &state);
-            return Ok(default_report(ReportDefaults::NotDue(kind)));
+            return Ok(not_due(kind, state::next_due(source, kind, &state)));
         }
         preparation.backpressure(&pending, full)?;
         if full {
@@ -297,31 +294,32 @@ impl Preparation<'_> {
         // is the record of the source's last read.
         state.updated_at = fyrr_core::clock::now();
         rt.block_on(lease.write(state.clone()))?;
-        *next_due = state::next_due(source, kind, &state);
+        let next_due = state::next_due(source, kind, &state);
         let Some(cache) = &*embedding else {
-            return Ok(default_report(ReportDefaults::Kind { kind, stats }));
+            return Ok(KindOutcome {
+                next_due,
+                ..KindOutcome::read(kind, stats)
+            });
         };
-        Ok(serde_json::json!({
-            "kind": kind,
-            "stats": stats,
-            "cache_hits": cache.hits,
-            "cache_misses": cache.misses,
-            "paid_calls": cache.stats.embedding_calls,
-            "provider_calls": cache.stats.calls,
-            "reserved_microusd": cache.stats.reserved_microusd
-        }))
+        Ok(KindOutcome {
+            cache_hits: Some(cache.hits),
+            cache_misses: Some(cache.misses),
+            paid_calls: cache.stats.embedding_calls,
+            provider_calls: cache.stats.calls,
+            reserved_microusd: cache.stats.reserved_microusd,
+            next_due,
+            ..KindOutcome::read(kind, stats)
+        })
     }
 }
 
-/// The worker's report with when the schedule makes the kind due again.
-fn scheduled(
-    mut report: serde_json::Value,
-    next_due: Option<chrono::DateTime<chrono::Utc>>,
-) -> serde_json::Value {
-    if let Some(next_due) = next_due {
-        report["next_due"] = serde_json::json!(next_due);
+/// A kind that is not due, and when the schedule makes it due again.
+fn not_due(kind: SyncKind, next_due: Option<chrono::DateTime<chrono::Utc>>) -> KindOutcome {
+    KindOutcome {
+        skipped: Some(crate::sync::Skipped::IntervalNotDue),
+        next_due,
+        ..KindOutcome::read(kind, KindStats::default())
     }
-    report
 }
 
 /// What a read of one kind writes against: the head it is based on, what of
