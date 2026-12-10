@@ -592,6 +592,44 @@ async fn incremental_a_document_read_again_after_its_delete_in_one_read_stays_on
     assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
 }
 
+/// Of a provider that declares it states no revision order, a change quarantined in
+/// one batch stages nothing: the next batch of the same read follows what is
+/// published. One content read finds `a` too large at r2, then at r3: r3 is
+/// published. Had the quarantined r2 been staged, r3 would follow r2, which was
+/// never written, and the commit would refuse it.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_a_quarantined_change_stages_nothing_for_the_next_batch_on_storage() {
+    let (worker, commit, root) = fixture();
+    for config in [&worker, &commit] {
+        let text = std::fs::read_to_string(config).unwrap();
+        assert!(text.contains("type='incremental-test'"));
+        std::fs::write(
+            config,
+            text.replace("type='incremental-test'", "type='incremental-unordered'"),
+        )
+        .unwrap();
+    }
+    let text = std::fs::read_to_string(&worker).unwrap().replace_exactly(
+        "[reader]",
+        "[writer]\ndocument_max_bytes='64KiB'\n[reader]",
+        1,
+    );
+    std::fs::write(&worker, text).unwrap();
+    publish_initial(&worker, &commit, &root);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r1"]);
+    input(
+        &root,
+        json!({"epoch":2,"content":[
+            [doc("a","r2",&"x".repeat(70 * 1024))],
+            [doc("a","r3","fixture document 0")],
+        ]}),
+    );
+    worker_sync(&worker, &["incremental", "--kind", "content"]);
+    publish(&commit);
+    assert_eq!(revisions(&rows(&worker).await, "a"), ["r3"]);
+}
+
 /// A source of `a` and `b`, one row of `chars` characters each, read by
 /// `grp:group`, published once.
 async fn published_large_rows(chars: usize) -> (PathBuf, PathBuf, FixtureRoot) {
