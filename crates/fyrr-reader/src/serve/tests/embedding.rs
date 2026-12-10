@@ -330,6 +330,25 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
     let returned: usize = page.documents.iter().map(|doc| doc.records.len()).sum();
     assert_eq!(returned, 6);
     assert_eq!(take_counts("searchable_text"), [returned]);
+    // A list of windows reads the one record of each, in one take.
+    let windows: Vec<_> = page.documents[1..]
+        .iter()
+        .map(|doc| {
+            let record = &doc.records[0];
+            json!({"source_id":doc.source_id,"root_id":doc.root_id,"window":{
+                "record_id":record.record_id,"revision":record.revision,"start":1,"end":3}})
+        })
+        .collect();
+    let windowed = reader
+        .fetch(&ask(json!({ "documents": windows })))
+        .await
+        .unwrap();
+    for (served, doc) in windowed.documents.iter().zip(&page.documents[1..]) {
+        let text: String = doc.records[0].text.chars().skip(1).take(2).collect();
+        assert_eq!(served.records[0].text, text);
+    }
+    assert_eq!(windowed.documents.len(), 2);
+    assert_eq!(take_counts("searchable_text"), [2]);
     let mut args: QueryRequest =
         serde_json::from_value(json!({"query":"exactneedle","output":"metadata"})).unwrap();
     args.members = serde_json::from_value(json!({
