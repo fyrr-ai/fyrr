@@ -382,23 +382,30 @@ pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), S
 /// settings name it, and a later call with equal ones returns what the first
 /// computed, without reading the environment again (#1072).
 pub fn namespace_location(config: &Config) -> Result<String, StorageError> {
-    type Located = BTreeMap<String, (fyrr_core::config::StorageConfig, String)>;
+    namespace_location_arc(config).map(|location| location.to_string())
+}
+
+pub(super) fn namespace_location_arc(config: &Config) -> Result<Arc<str>, StorageError> {
+    type Located = BTreeMap<String, (fyrr_core::config::StorageConfig, Arc<str>)>;
     static LOCATED: std::sync::Mutex<Located> = std::sync::Mutex::new(BTreeMap::new());
     let name = &config.namespace.name;
     if let Some((storage, location)) = crate::sync::lock(&LOCATED).get(name)
         && *storage == config.storage
     {
-        return Ok(location.clone());
+        return Ok(Arc::clone(location));
     }
     #[cfg(test)]
     LOCATIONS_COMPUTED.with(|computed| computed.set(computed.get() + 1));
-    let location = location_in(config, &ProcessEnvironment, client_environment())?;
+    let location: Arc<str> = location_in(config, &ProcessEnvironment, client_environment())?.into();
     let mut located = crate::sync::lock(&LOCATED);
     // A process serves a bounded set of namespaces; a test makes many.
     if located.len() >= LOCATED_MAX {
         located.clear();
     }
-    located.insert(name.clone(), (config.storage.clone(), location.clone()));
+    located.insert(
+        name.clone(),
+        (config.storage.clone(), Arc::clone(&location)),
+    );
     Ok(location)
 }
 

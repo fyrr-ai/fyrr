@@ -187,10 +187,10 @@ pub fn parse_stored<T: Contract>(bytes: &[u8], other: StorageError) -> Result<T,
 /// defaults the file supplies, or the file itself while the namespace does not
 /// exist. `None` when the namespace has a reranker the file cannot reach.
 pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, StorageError> {
-    let Some(head) = optional_head(config).await? else {
+    let (store, root) = namespace_store(config)?;
+    let Some(head) = head_in(store.as_ref(), &root).await? else {
         return Ok(Some(config.clone()));
     };
-    let (store, root) = namespace_store(config)?;
     let policy: Arc<fyrr_core::publication::PolicyArtifact> = artifact(
         config,
         store.as_ref(),
