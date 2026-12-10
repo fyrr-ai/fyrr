@@ -339,14 +339,11 @@ fn failure_code(source: &str, result: &std::io::Result<Option<Outcome>>) -> &'st
     };
     let reported = outcome
         .result_line()
-        .and_then(|line| serde_json::from_slice(line).ok())
-        .and_then(|value| crate::sync::prepared_report(source, &value))
+        .and_then(|line| crate::sync::prepared_report(source, line))
         .and_then(|report| {
-            let kinds = report["kinds"].as_array().into_iter().flatten();
-            kinds
-                .map(|kind| &kind["error"])
-                .chain(std::iter::once(&report["error"]))
-                .find_map(|code| WriterError::parse(code.as_str()?))
+            (report.kinds.iter().flatten())
+                .find_map(|kind| kind.error)
+                .or(report.error)
         });
     reported.map_or_else(
         || {
@@ -361,8 +358,13 @@ fn failure_code(source: &str, result: &std::io::Result<Option<Outcome>>) -> &'st
 
 /// When the source's kinds are next due, as its worker reported it.
 fn next_due(outcome: &Outcome) -> Option<chrono::DateTime<chrono::Utc>> {
-    let report: serde_json::Value = serde_json::from_slice(outcome.result_line()?).ok()?;
-    serde_json::from_value(report["next_due"].clone()).ok()
+    #[derive(serde::Deserialize)]
+    struct Due {
+        next_due: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    serde_json::from_slice::<Due>(outcome.result_line()?)
+        .ok()?
+        .next_due
 }
 
 #[cfg(test)]
@@ -381,7 +383,7 @@ mod tests {
             }))
         };
         let top = r#"{"error":"provider_invalid"}"#;
-        let kinds = r#"{"kinds":[{"kind":"content","error":"provider_failure"}]}"#;
+        let kinds = r#"{"kinds":[{"kind":"content","error":"provider_failure","paid_calls":0,"provider_calls":0,"reserved_microusd":0}]}"#;
         for (result, code) in [
             (exited(top), "provider_invalid"),
             (exited(kinds), "provider_failure"),
