@@ -87,14 +87,14 @@ pub async fn open_version(
     builder.load().await
 }
 
-/// `dataset` read through `mirror`: the same opened version, metadata and
-/// session, with the reads of this handle counted in `mirror` alone. Its
-/// `refs` still read through the generation's store; the reader reads no
-/// tags or branches.
-pub(crate) async fn read_through(
+/// `dataset` without the reader's mirror: the same opened version, metadata
+/// and session, over the namespace session's one Lance store. Each request
+/// derives its own handle from it with `Dataset::with_object_store_wrappers`,
+/// which reuses this store with its client, throttle and lister, so its reads
+/// are counted in its own mirror without a store of its own.
+pub(crate) async fn unmirrored(
     dataset: &Dataset,
     options: StorageOptions,
-    mirror: Arc<crate::mirror::MirrorStore>,
 ) -> lance::Result<Dataset> {
     let params = lance_io::object_store::ObjectStoreParams {
         storage_options_accessor: Some(Arc::new(
@@ -102,9 +102,7 @@ pub(crate) async fn read_through(
                 options.into_map().into_iter().collect(),
             ),
         )),
-        ..native_store_params(Some(
-            mirror as Arc<dyn lance_io::object_store::WrappingObjectStore>,
-        ))
+        ..native_store_params(None)
     };
     let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
         dataset.session().store_registry(),
