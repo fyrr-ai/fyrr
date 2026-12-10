@@ -1,5 +1,9 @@
 use super::*;
-use futures::StreamExt;
+use futures::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Shared, WeakShared},
+};
+use std::collections::HashMap;
 
 impl PreparedReader {
     /// `rows`: whether the request takes the row mask of its grant. A count and
@@ -44,43 +48,153 @@ impl PreparedReader {
     }
 
     /// Certifies the caller's grant and builds its row mask.
+    /// Concurrent cold misses for the same cache key share one scan; errors
+    /// are never cached, and cancelling one caller leaves sibling waiters
+    /// running while cancelling the last waiter aborts the scan.
     pub(crate) async fn rebuild_admission(&mut self) -> Result<()> {
         // `grant` drops the previous mask: a cancelled build leaves no row
         // selected, and the next request that takes rows builds the mask again.
         self.grant()?;
         let build_started = Instant::now();
         let key = self.cache_key()?;
-        if let Some(admission) = self.cached(&key)? {
-            self.bind(admission);
-            self.settle_once().await;
-            return Ok(());
-        }
+        let mut stale = None;
+        let existing = {
+            let mut cache = self
+                .admission_cache
+                .lock()
+                .map_err(|_| AuthorizationUnavailable)?;
+            if let Some(entry) = cache.get(&key) {
+                ExistingFlight::Cached(entry.admission.clone())
+            } else if let Some(shared) =
+                cache
+                    .admission_flights
+                    .join(&key, Result::is_err, &mut stale)
+            {
+                ExistingFlight::Wait(shared)
+            } else {
+                ExistingFlight::Miss
+            }
+        };
+        drop(stale);
+        let shared = match existing {
+            ExistingFlight::Cached(admission) => {
+                self.bind(admission);
+                self.settle_once().await;
+                return Ok(());
+            }
+            ExistingFlight::Wait(shared) => shared,
+            ExistingFlight::Miss => {
+                let predicate = Self::predicate(
+                    &self.config,
+                    &self.identity,
+                    &self.policy,
+                    self.scope.principal(),
+                )?;
+                let mut stale = None;
+                let plan = {
+                    let mut cache = self
+                        .admission_cache
+                        .lock()
+                        .map_err(|_| AuthorizationUnavailable)?;
+                    if let Some(entry) = cache.get(&key) {
+                        Ok(entry.admission.clone())
+                    } else {
+                        let (
+                            dataset,
+                            indexes,
+                            policy,
+                            fallback_probes,
+                            admission_cache,
+                            flight_key,
+                        ) = (
+                            self.dataset.clone(),
+                            self.indexes.clone(),
+                            self.policy.clone(),
+                            self.fallback_probes,
+                            self.admission_cache.clone(),
+                            key.clone(),
+                        );
+                        #[cfg(test)]
+                        let test_hooks = self.test_hooks.clone();
+                        Err(cache.admission_flights.join_or_start(
+                            &key,
+                            Result::is_err,
+                            &mut stale,
+                            move |flight_id| {
+                                Self::build_admission_flight(
+                                    dataset,
+                                    indexes,
+                                    policy,
+                                    predicate,
+                                    fallback_probes,
+                                    admission_cache,
+                                    flight_key,
+                                    flight_id,
+                                    #[cfg(test)]
+                                    test_hooks,
+                                )
+                                .boxed()
+                            },
+                        ))
+                    }
+                };
+                drop(stale);
+                match plan {
+                    Ok(admission) => {
+                        self.bind(admission);
+                        self.settle_once().await;
+                        return Ok(());
+                    }
+                    Err(shared) => shared,
+                }
+            }
+        };
+        let admission = shared.await?;
+        self.bind(admission);
+        self.settle_once().await;
+        self.admission_build_us = micros(build_started.elapsed());
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_admission_flight(
+        dataset: Arc<Dataset>,
+        indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+        policy: Arc<PolicyArtifact>,
+        predicate: String,
+        fallback_probes: usize,
+        admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+        key: AuthorizationCacheKey,
+        flight_id: u64,
+        #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
+    ) -> Result<Arc<Admission>> {
+        let mut guard = FlightGuard::new(
+            admission_cache.clone(),
+            key.clone(),
+            flight_id,
+            FlightKind::Admission,
+        );
+        let started = Instant::now();
         let mut admitted = 0u64;
-        let retired = if self.policy.retired_sources.is_empty() {
+        let retired = if policy.retired_sources.is_empty() {
             "0"
         } else {
             "1"
         };
         let mut eligible = {
-            let predicate = Self::predicate(
-                &self.config,
-                &self.identity,
-                &self.policy,
-                self.scope.principal(),
-            )?;
             let mut eligible = RowAddrTreeMap::new();
-            let mut scan = self.dataset.scan();
+            let mut scan = dataset.scan();
             // The source column only tells retired sources apart; without
             // any, the rows the predicate selects are the eligible ones, and
             // an index-served predicate needs no data file at all.
-            let by_source = !self.policy.retired_sources.is_empty();
+            let by_source = !policy.retired_sources.is_empty();
             let columns: &[&str] = if by_source { &["source_id"] } else { &[] };
             scan.project(columns).map_err(|_| PublicationInvalid)?;
             scan.filter(&predicate)
                 .map_err(|_| AuthorizationUnavailable)?
                 .with_row_id();
             #[cfg(test)]
-            self.test_hooks.admission_scan.wait_once().await;
+            test_hooks.admission_scan.wait_once().await;
             let mut stream = scan
                 .try_into_stream()
                 .await
@@ -95,7 +209,7 @@ impl PreparedReader {
                     &mut eligible,
                     ids(&batch)?.values(),
                     sources,
-                    &self.policy.retired_sources,
+                    &policy.retired_sources,
                 );
             }
             eligible
@@ -103,7 +217,7 @@ impl PreparedReader {
         // Converts containers to runs where that is smaller; the rows are unchanged.
         eligible.optimize();
         let unindexed = Self::unindexed_rows(&eligible, |fragment| {
-            self.indexes
+            indexes
                 .iter()
                 .filter(|i| i.name == Layout::VECTOR_INDEX)
                 .any(|i| {
@@ -113,37 +227,40 @@ impl PreparedReader {
                 })
         })?;
         let eligible = RowAddrMask::from_allowed(eligible);
-        self.keep(
-            key,
-            Admission {
-                eligible,
-                admitted: Some(admitted),
-                unindexed,
-                maps: None,
-                fallback_probes: self.fallback_probes,
-            },
-        )?;
+        let admission = Arc::new(Admission {
+            eligible,
+            admitted: Some(admitted),
+            unindexed,
+            maps: None,
+            fallback_probes,
+        });
+        let incoming = key.memory_bound() + admission.memory_bound();
+        let estimated = entry_estimated_bytes(&key, &admission);
+        let (kept, deferred) = {
+            let mut cache = admission_cache
+                .lock()
+                .map_err(|_| AuthorizationUnavailable)?;
+            let (kept, deferred) = cache.keep_sized(key.clone(), admission, incoming, estimated);
+            cache.remove_flight(FlightKind::Admission, &key, flight_id);
+            (kept, deferred)
+        };
+        guard.disarm();
+        drop(deferred);
         let labels = [("retired", retired)];
-        crate::metrics::observe(
-            &crate::metrics::ADMISSION_BUILD,
-            &labels,
-            build_started.elapsed(),
-        );
+        crate::metrics::observe(&crate::metrics::ADMISSION_BUILD, &labels, started.elapsed());
         crate::metrics::add(
             &crate::metrics::ADMISSION_ROWS,
             &labels,
             i64::try_from(admitted).unwrap_or(i64::MAX),
         );
-        self.settle_once().await;
-        self.admission_build_us = micros(build_started.elapsed());
-        Ok(())
+        Ok(kept)
     }
 
     /// Builds the partition maps of the admission, for a request that is about
     /// to probe the index of the built-in vector, unless this reader has them.
-    /// A walk that fails or is cancelled leaves none: Lance's own search under
-    /// the permission predicate answers, and the next such request walks again.
-    /// Two workers may walk for one grant at once; the later one's maps stay.
+    /// Concurrent cold routes for the same cache key share one walk; a walk
+    /// that fails or is cancelled leaves none, so Lance's own search under the
+    /// permission predicate answers and the next such request walks again.
     pub(super) async fn route(&mut self, telemetry: &mut Telemetry) -> Result<()> {
         if !self.rows_admitted || self.maps_enabled || !self.preparation_reservation.warm() {
             return Ok(());
@@ -157,23 +274,77 @@ impl PreparedReader {
             self.bind(admission);
             return Ok(());
         }
-        let admission = self.admission.clone();
-        let maps = self.partition_admission(&admission.eligible).await;
-        self.stage(telemetry, "admission", stage, before);
-        let Ok(maps) = maps else { return Ok(()) };
-        if maps.is_empty() {
+        let roots_started = Instant::now();
+        if !matches!(self.settle_roots().await, Ok(true)) || self.vector_roots.get().is_none() {
+            self.stage(telemetry, "admission", stage, before);
             return Ok(());
         }
-        self.keep(
-            key,
-            Admission {
-                eligible: admission.eligible.clone(),
-                admitted: admission.admitted,
-                unindexed: admission.unindexed.clone(),
-                maps: Some(maps),
-                fallback_probes: self.fallback_probes,
-            },
-        )
+        let roots_elapsed = roots_started.elapsed();
+        let mut stale = None;
+        let plan = {
+            let mut cache = self
+                .admission_cache
+                .lock()
+                .map_err(|_| AuthorizationUnavailable)?;
+            if let Some(entry) = cache.get(&key)
+                && self.maps_match(&entry.admission)
+            {
+                Ok(entry.admission.clone())
+            } else {
+                let (dataset, indexes, vector_roots, preparation_reservation, admission) = (
+                    self.dataset.clone(),
+                    self.indexes.clone(),
+                    self.vector_roots.clone(),
+                    self.preparation_reservation.clone(),
+                    self.admission.clone(),
+                );
+                let (fallback_probes, admission_cache, flight_key) = (
+                    self.fallback_probes,
+                    self.admission_cache.clone(),
+                    key.clone(),
+                );
+                #[cfg(test)]
+                let test_hooks = self.test_hooks.clone();
+                Err(cache.route_flights.join_or_start(
+                    &key,
+                    |result| result.outcome.is_err(),
+                    &mut stale,
+                    move |flight_id| {
+                        Self::build_route_flight(
+                            dataset,
+                            indexes,
+                            vector_roots,
+                            preparation_reservation,
+                            admission,
+                            fallback_probes,
+                            admission_cache,
+                            flight_key,
+                            flight_id,
+                            roots_elapsed,
+                            #[cfg(test)]
+                            test_hooks,
+                        )
+                        .boxed()
+                    },
+                ))
+            }
+        };
+        drop(stale);
+        match plan {
+            Ok(admission) => {
+                self.bind(admission);
+                self.stage(telemetry, "admission", stage, before);
+            }
+            Err(shared) => {
+                let result = shared.await;
+                self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
+                self.stage(telemetry, "admission", stage, before);
+                if let Ok(Some(admission)) = result.outcome {
+                    self.bind(admission);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What stdio builds before it serves: its one subject is known then, so
@@ -325,17 +496,6 @@ impl PreparedReader {
         self.rows_admitted = true;
     }
 
-    /// Gives a complete admission to the cache and binds the one it keeps.
-    fn keep(&mut self, key: AuthorizationCacheKey, admission: Admission) -> Result<()> {
-        let kept = self
-            .admission_cache
-            .lock()
-            .map_err(|_| AuthorizationUnavailable)?
-            .keep(key, Arc::new(admission));
-        self.bind(kept);
-        Ok(())
-    }
-
     /// Admits the rows of a listing's page, which its scan selected under the
     /// permission predicate, unless the mask of the grant is complete: then the
     /// page is checked against it. The page stays until the next listing, mask
@@ -391,27 +551,55 @@ impl PreparedReader {
         })
     }
 
-    /// The partition maps of the grant `eligible`: from the generation's
-    /// partition table, which the first walk of the generation reads, or, where
-    /// the table cannot stand for it, from a walk of every partition by row.
-    async fn partition_admission(&mut self, eligible: &RowAddrMask) -> Result<Vec<PartitionMap>> {
-        let started = Instant::now();
-        if !self.settle_roots().await? {
-            return Err(PreparationBudgetExhausted);
-        }
-        let roots = self.vector_roots.clone();
-        let roots = roots.get().ok_or(PartitionMapUnavailable)?;
+    /// The partition maps of `admission.eligible`, shared across concurrent
+    /// cold routes for the same cache key.
+    #[allow(clippy::too_many_arguments)]
+    async fn build_route_flight(
+        dataset: Arc<Dataset>,
+        indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+        vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
+        preparation_reservation: Arc<PreparationReservation>,
+        admission: Arc<Admission>,
+        mut fallback_probes: usize,
+        admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+        key: AuthorizationCacheKey,
+        flight_id: u64,
+        roots_elapsed: std::time::Duration,
+        #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
+    ) -> RouteResult {
+        let mut guard = FlightGuard::new(
+            admission_cache.clone(),
+            key.clone(),
+            flight_id,
+            FlightKind::Route,
+        );
+        let Some(roots) = vector_roots.get() else {
+            return RouteResult {
+                outcome: Err(PartitionMapUnavailable),
+                fallback_probes,
+            };
+        };
         crate::metrics::observe(
             &crate::metrics::PARTITION_WALK,
             &[("phase", "roots")],
-            started.elapsed(),
+            roots_elapsed,
         );
         // The fallback search probes as many partitions as the largest segment
         // the walk reached, as when every grant walked by row.
         let reached = std::sync::atomic::AtomicUsize::new(0);
         let table = roots
             .table
-            .get_or_try_init(|| self.partition_table(roots, &reached))
+            .get_or_try_init(|| {
+                Self::partition_table(
+                    &dataset,
+                    &indexes,
+                    &preparation_reservation,
+                    roots,
+                    &reached,
+                    #[cfg(test)]
+                    &test_hooks,
+                )
+            })
             .await;
         let reached = match table {
             Ok(Some(_)) => roots.len(),
@@ -420,19 +608,24 @@ impl PreparedReader {
             Err(_) => reached.into_inner(),
         };
         for index in roots.iter().take(reached) {
-            self.fallback_probes = self.fallback_probes.max(index.total_partitions());
+            fallback_probes = fallback_probes.max(index.total_partitions());
         }
-        let table = table?;
+        let table = match table {
+            Ok(table) => table,
+            Err(error) => {
+                return RouteResult {
+                    outcome: Err(error),
+                    fallback_probes,
+                };
+            }
+        };
         let started = Instant::now();
-        let segments = self
-            .indexes
-            .iter()
-            .filter(|i| i.name == Layout::VECTOR_INDEX);
+        let segments = indexes.iter().filter(|i| i.name == Layout::VECTOR_INDEX);
         let maps = table.as_ref().and_then(|table| {
             segments
                 .zip(table.iter())
                 .map(|(metadata, table)| {
-                    let (admitted, foreign) = table.count(eligible)?;
+                    let (admitted, foreign) = table.count(&admission.eligible)?;
                     Some(PartitionMap {
                         segment: metadata.uuid.to_string(),
                         admitted,
@@ -442,43 +635,95 @@ impl PreparedReader {
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        if let Some(maps) = maps {
+        let maps = if let Some(maps) = maps {
             crate::metrics::observe(
                 &crate::metrics::PARTITION_WALK,
                 &[("phase", "count")],
                 started.elapsed(),
             );
-            return Ok(maps);
+            maps
+        } else {
+            match Self::walk_by_row(
+                &indexes,
+                &admission.eligible,
+                roots,
+                &mut fallback_probes,
+                #[cfg(test)]
+                &test_hooks,
+            )
+            .await
+            {
+                Ok(maps) => maps,
+                Err(error) => {
+                    return RouteResult {
+                        outcome: Err(error),
+                        fallback_probes,
+                    };
+                }
+            }
+        };
+        if maps.is_empty() {
+            return RouteResult {
+                outcome: Ok(None),
+                fallback_probes,
+            };
         }
-        self.walk_by_row(eligible, roots).await
+        let routed = Arc::new(Admission {
+            eligible: admission.eligible.clone(),
+            admitted: admission.admitted,
+            unindexed: admission.unindexed.clone(),
+            maps: Some(maps),
+            fallback_probes,
+        });
+        let incoming = key.memory_bound() + routed.memory_bound();
+        let estimated = entry_estimated_bytes(&key, &routed);
+        let (kept, deferred) = {
+            let Ok(mut cache) = admission_cache.lock() else {
+                return RouteResult {
+                    outcome: Err(AuthorizationUnavailable),
+                    fallback_probes,
+                };
+            };
+            let (kept, deferred) = cache.keep_sized(key.clone(), routed, incoming, estimated);
+            cache.remove_flight(FlightKind::Route, &key, flight_id);
+            (kept, deferred)
+        };
+        guard.disarm();
+        drop(deferred);
+        RouteResult {
+            outcome: Ok(Some(kept)),
+            fallback_probes,
+        }
     }
 
     /// Reads every partition of every vector segment once, for the
     /// generation's partition table. `None` when it cannot stand for the walk
     /// by row ([`row_masks::SegmentTable::add`]).
     async fn partition_table(
-        &self,
+        dataset: &Dataset,
+        indexes: &[lance_table::format::IndexMetadata],
+        preparation_reservation: &PreparationReservation,
         roots: &VectorRoots,
         reached: &std::sync::atomic::AtomicUsize,
+        #[cfg(test)] test_hooks: &Arc<crate::serve::TestHooks>,
     ) -> Result<Option<Arc<Vec<row_masks::SegmentTable>>>> {
         // Without room kept at the settlement, no table: every grant walks by
         // row, as on main, and nothing is read here.
-        if !self.preparation_reservation.table_room() {
+        if !preparation_reservation.table_room() {
             return Ok(None);
         }
         let started = Instant::now();
         let mut physical = BTreeMap::new();
-        for fragment in self.dataset.manifest().fragments.iter() {
+        for fragment in dataset.manifest().fragments.iter() {
             let (Ok(id), Some(rows)) = (u32::try_from(fragment.id), fragment.physical_rows) else {
                 return Ok(None);
             };
             physical.insert(id, rows as u64);
         }
-        let mut budget = self.partition_table_bytes()?;
+        let mut budget = Self::partition_table_bytes_of(dataset, indexes)?;
         let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
         let mut complete = true;
-        for (metadata, index) in self
-            .indexes
+        for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
             .zip(roots.iter())
@@ -492,7 +737,7 @@ impl PreparedReader {
                     .is_some_and(|b| b.contains(fragment))
             };
             #[cfg(test)]
-            let hooks = &self.test_hooks.clone();
+            let hooks = test_hooks;
             // A partition is a few local reads, and an index of the size its rows ask for has
             // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
             let mut files = futures::stream::iter(0..index.total_partitions())
@@ -557,9 +802,15 @@ impl PreparedReader {
 
     /// The bound of the generation's partition table, which its settlement keeps.
     fn partition_table_bytes(&self) -> Result<u64> {
-        let manifest = self.dataset.manifest();
-        let segments = self
-            .indexes
+        Self::partition_table_bytes_of(&self.dataset, &self.indexes)
+    }
+
+    fn partition_table_bytes_of(
+        dataset: &Dataset,
+        indexes: &[lance_table::format::IndexMetadata],
+    ) -> Result<u64> {
+        let manifest = dataset.manifest();
+        let segments = indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
             .count();
@@ -576,20 +827,22 @@ impl PreparedReader {
     /// The partition maps of `eligible` from a read of every partition, row
     /// by row: for a generation whose partition table cannot stand for it.
     async fn walk_by_row(
-        &mut self,
+        indexes: &[lance_table::format::IndexMetadata],
         eligible: &RowAddrMask,
         roots: &VectorRoots,
+        fallback_probes: &mut usize,
+        #[cfg(test)] test_hooks: &Arc<crate::serve::TestHooks>,
     ) -> Result<Vec<PartitionMap>> {
-        let (indexes, mut maps) = (self.indexes.clone(), Vec::new());
+        let mut maps = Vec::new();
         let (started, mut partitions, mut read) = (Instant::now(), 0u64, 0u64);
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
             .zip(roots.iter())
         {
-            self.fallback_probes = self.fallback_probes.max(index.total_partitions());
+            *fallback_probes = (*fallback_probes).max(index.total_partitions());
             #[cfg(test)]
-            let hooks = &self.test_hooks.clone();
+            let hooks = test_hooks;
             let covered = |fragment: u32| {
                 metadata
                     .fragment_bitmap
@@ -990,12 +1243,14 @@ impl PreparedReader {
                 // A principal belongs to the artifact that resolved it. A fresh
                 // request resolves its binding again in bind_subject; an older
                 // admission must never rebuild under the newer generation.
-                let mut cache = self
-                    .admission_cache
-                    .lock()
-                    .map_err(|_| AuthorizationUnavailable)?;
-                cache.entries.retain(|(key, _)| &key.subject != subject);
-                cache.entries.shrink_to_fit();
+                let removed = {
+                    let mut cache = self
+                        .admission_cache
+                        .lock()
+                        .map_err(|_| AuthorizationUnavailable)?;
+                    cache.remove_subject(subject)
+                };
+                drop(removed);
             }
             self.identity = self
                 .identity_cache
@@ -1105,7 +1360,7 @@ impl PartitionMap {
 }
 
 /// Authorized data never crosses a subject or publication boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct AuthorizationCacheKey {
     pub(super) namespace: String,
     pub(super) incarnation: String,
@@ -1202,6 +1457,7 @@ pub(super) struct CachedAdmission {
     pub(super) _cache_claim: Arc<tokio::sync::OwnedSemaphorePermit>,
     pub(super) admission: Arc<Admission>,
 }
+#[cfg(test)]
 impl CachedAdmission {
     pub(super) fn estimated_private_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.admission.estimated_private_bytes()
@@ -1211,9 +1467,148 @@ impl CachedAdmission {
 /// The content-row count of one content version, set by its first count.
 pub(crate) type ContentRows = Arc<tokio::sync::OnceCell<Option<u64>>>;
 
+pub(super) type SharedFlight<T> = Shared<BoxFuture<'static, T>>;
+
+pub(super) struct FlightTable<T: Clone + Send + 'static> {
+    entries: HashMap<AuthorizationCacheKey, (u64, WeakShared<BoxFuture<'static, T>>)>,
+    next_id: u64,
+}
+impl<T: Clone + Send + 'static> Default for FlightTable<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_id: 0,
+        }
+    }
+}
+impl<T: Clone + Send + 'static> FlightTable<T> {
+    pub(super) fn join(
+        &self,
+        key: &AuthorizationCacheKey,
+        is_err: impl Fn(&T) -> bool,
+        stale: &mut Option<SharedFlight<T>>,
+    ) -> Option<SharedFlight<T>> {
+        let (_, weak) = self.entries.get(key)?;
+        let shared = weak.upgrade()?;
+        if !shared.peek().is_some_and(&is_err) {
+            return Some(shared);
+        }
+        // Drop any completed/errored handle outside the cache mutex.
+        *stale = Some(shared);
+        None
+    }
+
+    pub(super) fn join_or_start(
+        &mut self,
+        key: &AuthorizationCacheKey,
+        is_err: impl Fn(&T) -> bool,
+        stale: &mut Option<SharedFlight<T>>,
+        start: impl FnOnce(u64) -> BoxFuture<'static, T>,
+    ) -> SharedFlight<T> {
+        if let Some(shared) = self.join(key, is_err, stale) {
+            return shared;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let shared = start(id).shared();
+        let weak = shared.downgrade().expect("unpolled flight future");
+        self.entries.insert(key.clone(), (id, weak));
+        shared
+    }
+
+    pub(super) fn remove(&mut self, key: &AuthorizationCacheKey, id: u64) {
+        if self.entries.get(key).is_some_and(|(cur, _)| *cur == id) {
+            self.entries.remove(key);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+enum ExistingFlight<T> {
+    Cached(Arc<Admission>),
+    Wait(SharedFlight<T>),
+    Miss,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FlightKind {
+    Admission,
+    Route,
+}
+
+#[derive(Clone)]
+pub(super) struct RouteResult {
+    pub(super) outcome: Result<Option<Arc<Admission>>>,
+    pub(super) fallback_probes: usize,
+}
+
+/// Removes an in-flight entry if its shared future finishes with an error or is
+/// cancelled when its last waiter drops.
+pub(super) struct FlightGuard {
+    cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+    key: Option<AuthorizationCacheKey>,
+    id: u64,
+    kind: FlightKind,
+}
+impl FlightGuard {
+    pub(super) fn new(
+        cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+        key: AuthorizationCacheKey,
+        id: u64,
+        kind: FlightKind,
+    ) -> Self {
+        Self {
+            cache,
+            key: Some(key),
+            id,
+            kind,
+        }
+    }
+    pub(super) fn disarm(&mut self) {
+        self.key = None;
+    }
+}
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut cache) = self.cache.lock()
+        {
+            cache.remove_flight(self.kind, &key, self.id);
+        }
+    }
+}
+
+fn entry_estimated_bytes(key: &AuthorizationCacheKey, admission: &Admission) -> usize {
+    key.memory_bound()
+        + std::mem::size_of::<CachedAdmission>()
+        + admission.estimated_private_bytes()
+}
+
 #[derive(Debug)]
+struct CacheNode {
+    key: Arc<AuthorizationCacheKey>,
+    entry: Arc<CachedAdmission>,
+    permits: usize,
+    estimated_bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 pub(crate) struct AuthorizationCache {
-    pub(super) entries: std::collections::VecDeque<(AuthorizationCacheKey, Arc<CachedAdmission>)>,
+    index: HashMap<Arc<AuthorizationCacheKey>, usize>,
+    nodes: Vec<Option<CacheNode>>,
+    free: Vec<usize>,
+    /// Oldest (LRU) entry; `next` walks toward MRU (`tail`).
+    head: Option<usize>,
+    /// Newest (MRU) entry; `prev` walks toward LRU (`head`).
+    tail: Option<usize>,
+    /// Running sum of `entry_estimated_bytes` over all resident entries.
+    total_estimated_bytes: usize,
+    pub(super) admission_flights: FlightTable<Result<Arc<Admission>>>,
+    pub(super) route_flights: FlightTable<RouteResult>,
     /// The live rows of one content version of one namespace incarnation that
     /// hold a document, not a state marker; counted once per version
     /// (`content_rows`), unknown if that failed. Every worker shares the cell,
@@ -1223,6 +1618,18 @@ pub(crate) struct AuthorizationCache {
     pub(super) budget: Arc<tokio::sync::Semaphore>,
     pub(super) max_bytes: usize,
 }
+impl std::fmt::Debug for AuthorizationCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AuthorizationCache")
+            .field("len", &self.index.len())
+            .field("total_estimated_bytes", &self.total_estimated_bytes)
+            .field("max_bytes", &self.max_bytes)
+            .field("in_flight_admissions", &self.admission_flights.len())
+            .field("in_flight_routes", &self.route_flights.len())
+            .finish_non_exhaustive()
+    }
+}
 impl Default for AuthorizationCache {
     fn default() -> Self {
         Self::with_max_bytes(AUTHORIZATION_CACHE_MAX_BYTES)
@@ -1231,15 +1638,182 @@ impl Default for AuthorizationCache {
 impl AuthorizationCache {
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            entries: Default::default(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            total_estimated_bytes: 0,
+            admission_flights: FlightTable::default(),
+            route_flights: FlightTable::default(),
             content_rows: None,
             budget: Arc::new(tokio::sync::Semaphore::new(max_bytes)),
             max_bytes,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.index.len()
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+    #[cfg(test)]
+    pub(super) fn total_estimated_bytes(&self) -> usize {
+        self.total_estimated_bytes
+    }
+    #[cfg(test)]
+    pub(super) fn backing_capacity(&self) -> usize {
+        self.nodes.capacity() + self.free.capacity() + self.index.capacity()
+    }
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.release_empty_storage();
+    }
+    /// Resident entries in LRU (`head`) -> MRU (`tail`) order.
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> Vec<(&AuthorizationCacheKey, &Arc<CachedAdmission>)> {
+        let mut out = Vec::with_capacity(self.index.len());
+        let mut cursor = self.head;
+        while let Some(slot) = cursor {
+            let Some(node) = self.nodes[slot].as_ref() else {
+                break;
+            };
+            out.push((node.key.as_ref(), &node.entry));
+            cursor = node.next;
+        }
+        out
+    }
+    #[cfg(test)]
+    pub(super) fn subjects(&self) -> Vec<String> {
+        self.iter()
+            .into_iter()
+            .map(|(k, _)| k.subject.clone())
+            .collect()
+    }
+    #[cfg(test)]
+    pub(super) fn in_flight_counts(&self) -> (usize, usize) {
+        (self.admission_flights.len(), self.route_flights.len())
+    }
+
+    fn release_empty_storage(&mut self) {
+        self.index = HashMap::new();
+        self.nodes = Vec::new();
+        self.free = Vec::new();
+        self.head = None;
+        self.tail = None;
+        self.total_estimated_bytes = 0;
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let Some(node) = self.nodes[slot].as_mut() else {
+            return;
+        };
+        let (prev, next) = (node.prev.take(), node.next.take());
+        match prev {
+            Some(p) => {
+                if let Some(n) = self.nodes[p].as_mut() {
+                    n.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(node) = self.nodes[n].as_mut() {
+                    node.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+    }
+
+    fn link_mru(&mut self, slot: usize) {
+        let old_tail = self.tail.replace(slot);
+        if let Some(t) = old_tail {
+            if let Some(node) = self.nodes[t].as_mut() {
+                node.next = Some(slot);
+            }
+        } else {
+            self.head = Some(slot);
+        }
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = old_tail;
+            node.next = None;
+        }
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.tail != Some(slot) {
+            self.unlink(slot);
+            self.link_mru(slot);
+        }
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> Option<CacheNode> {
+        self.unlink(slot);
+        let node = self.nodes[slot].take()?;
+        self.index.remove(node.key.as_ref());
+        self.total_estimated_bytes = self
+            .total_estimated_bytes
+            .saturating_sub(node.estimated_bytes);
+        self.free.push(slot);
+        Some(node)
+    }
+
+    fn slot_reclaimable_permits(&self, slot: usize) -> usize {
+        self.nodes[slot].as_ref().map_or(0, |node| {
+            if Arc::strong_count(&node.entry) == 1
+                && Arc::strong_count(&node.entry._cache_claim) == 1
+            {
+                node.permits
+            } else {
+                0
+            }
+        })
+    }
+
+    fn evict_slot_deferred(
+        &mut self,
+        slot: usize,
+        deferred: &mut Vec<Arc<Admission>>,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let node = self.remove_slot(slot)?;
+        match Arc::try_unwrap(node.entry) {
+            Ok(unwrapped) => {
+                deferred.push(unwrapped.admission);
+                Some(unwrapped._cache_claim)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn retain_nodes(
+        &mut self,
+        mut keep: impl FnMut(&AuthorizationCacheKey) -> bool,
+    ) -> Vec<Arc<CachedAdmission>> {
+        let mut removed = Vec::new();
+        let mut cursor = self.head;
+        while let Some(slot) = cursor {
+            let Some(node) = self.nodes[slot].as_ref() else {
+                break;
+            };
+            let (next, should_keep) = (node.next, keep(node.key.as_ref()));
+            if !should_keep && let Some(node) = self.remove_slot(slot) {
+                removed.push(node.entry);
+            }
+            cursor = next;
+        }
+        if self.index.is_empty() {
+            self.release_empty_storage();
+        }
+        removed
+    }
+
     pub(crate) fn retain_content(&mut self, version: u64) {
-        self.entries.retain(|(key, _)| key.content == version);
-        self.entries.shrink_to_fit();
+        let _removed = self.retain_nodes(|key| key.content == version);
         if self
             .content_rows
             .as_ref()
@@ -1248,6 +1822,11 @@ impl AuthorizationCache {
             self.content_rows = None;
         }
     }
+
+    pub(super) fn remove_subject(&mut self, subject: &str) -> Vec<Arc<CachedAdmission>> {
+        self.retain_nodes(|key| key.subject != subject)
+    }
+
     /// The cell of the content rows of `version` of `incarnation`: the one kept
     /// for them, or a new empty one that replaces the cell of another version.
     pub(crate) fn content_rows(&mut self, incarnation: &str, version: u64) -> ContentRows {
@@ -1260,79 +1839,209 @@ impl AuthorizationCache {
             }
         }
     }
-    pub(super) fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
-        let i = self.entries.iter().position(|(k, _)| k == key)?;
-        let entry = self.entries.remove(i)?;
-        let result = entry.1.clone();
-        self.entries.push_back(entry);
-        Some(result)
+
+    pub(super) fn remove_flight(&mut self, kind: FlightKind, key: &AuthorizationCacheKey, id: u64) {
+        match kind {
+            FlightKind::Admission => self.admission_flights.remove(key, id),
+            FlightKind::Route => self.route_flights.remove(key, id),
+        }
     }
+
+    pub(super) fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
+        let slot = *self.index.get(key)?;
+        self.touch(slot);
+        self.nodes[slot]
+            .as_ref()
+            .map(|node| Arc::clone(&node.entry))
+    }
+
     /// Evict before reserving; held entries keep their permits after eviction.
-    /// The caller must not insert the entry until this succeeds.
+    /// Verifies enough unpinned permits exist before evicting any entry so an
+    /// unsatisfiable reservation never wipes the cache.
+    #[cfg(test)]
     pub(super) fn reserve(
         &mut self,
         key: &AuthorizationCacheKey,
         incoming: usize,
     ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let mut deferred = Vec::new();
+        let claim = self.reserve_deferred(key, incoming, &mut deferred);
+        drop(deferred);
+        claim
+    }
+
+    fn reserve_deferred(
+        &mut self,
+        key: &AuthorizationCacheKey,
+        incoming: usize,
+        deferred: &mut Vec<Arc<Admission>>,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
         if incoming > self.max_bytes {
             return None;
         }
-        self.entries.retain(|(k, _)| k != key);
-        self.entries.shrink_to_fit();
+        let incoming_u32 = u32::try_from(incoming).ok()?;
+        let existing_slot = self.index.get(key).copied();
+        if existing_slot.is_none()
+            && self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
+            && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
+        {
+            return Some(Arc::new(claim));
+        }
+
+        // Pre-flight check: ensure available permits plus unpinned entries
+        // suffice before evicting anything.
+        let available = self.budget.available_permits();
+        let existing_reclaimable =
+            existing_slot.map_or(0, |slot| self.slot_reclaimable_permits(slot));
+        let mut reclaimable = available.saturating_add(existing_reclaimable);
+        if reclaimable < incoming {
+            let mut cursor = self.head;
+            while let Some(slot) = cursor {
+                if Some(slot) != existing_slot {
+                    reclaimable = reclaimable.saturating_add(self.slot_reclaimable_permits(slot));
+                    if reclaimable >= incoming {
+                        break;
+                    }
+                }
+                cursor = self.nodes[slot].as_ref().and_then(|node| node.next);
+            }
+            if reclaimable < incoming {
+                return None;
+            }
+        }
+
+        if let Some(slot) = existing_slot
+            && let Some(claim) = self.evict_slot_deferred(slot, deferred)
+        {
+            if claim.num_permits() == incoming && Arc::strong_count(&claim) == 1 {
+                return Some(claim);
+            }
+            drop(claim);
+        }
+
+        let mut cursor = self.head;
         loop {
-            if self.entries.len() < AUTHORIZATION_CACHE_SUBJECTS
-                && let Ok(claim) = self
-                    .budget
-                    .clone()
-                    .try_acquire_many_owned(u32::try_from(incoming).ok()?)
+            if self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
+                && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
             {
                 return Some(Arc::new(claim));
             }
-            self.entries.pop_front()?;
-            self.entries.shrink_to_fit();
+            let need_permits = self.budget.available_permits() < incoming;
+            let mut victim = None;
+            while let Some(slot) = cursor {
+                let next = self.nodes[slot].as_ref().and_then(|node| node.next);
+                cursor = next;
+                if !need_permits || self.slot_reclaimable_permits(slot) > 0 {
+                    victim = Some(slot);
+                    break;
+                }
+            }
+            let Some(slot) = victim else {
+                if self.index.len() >= AUTHORIZATION_CACHE_SUBJECTS
+                    && let Some(oldest) = self.head
+                {
+                    let _ = self.evict_slot_deferred(oldest, deferred);
+                    if let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32) {
+                        return Some(Arc::new(claim));
+                    }
+                }
+                return None;
+            };
+            let _ = self.evict_slot_deferred(slot, deferred);
         }
     }
+
     /// Retains a complete admission and returns the one of its key to bind: an
     /// entry with partition maps, which another worker made meanwhile, is not
     /// replaced by one without. The caller holds the cache's lock throughout.
+    #[cfg(test)]
     pub(super) fn keep(
         &mut self,
         key: AuthorizationCacheKey,
         admission: Arc<Admission>,
     ) -> Arc<Admission> {
+        let incoming = key.memory_bound() + admission.memory_bound();
+        let estimated = entry_estimated_bytes(&key, &admission);
+        let (kept, deferred) = self.keep_sized(key, admission, incoming, estimated);
+        drop(deferred);
+        kept
+    }
+
+    /// Retains a complete admission using `incoming` and `estimated` sizes
+    /// precomputed outside the cache mutex, returning any displaced admissions
+    /// so the caller drops them after unlocking.
+    fn keep_sized(
+        &mut self,
+        key: AuthorizationCacheKey,
+        admission: Arc<Admission>,
+        incoming: usize,
+        estimated: usize,
+    ) -> (Arc<Admission>, Vec<Arc<Admission>>) {
         if admission.maps.is_none()
             && let Some(routed) = self.get(&key)
             && routed.admission.maps.is_some()
         {
-            return routed.admission.clone();
+            return (routed.admission.clone(), Vec::new());
         }
         // The cache pays for the one shared admission. Workers that bind it
         // hold the same allocation, so no per-worker copy exists to charge.
-        let incoming = key.memory_bound() + admission.memory_bound();
-        if let Some(claim) = self.reserve(&key, incoming) {
-            self.insert(
+        let mut deferred = Vec::new();
+        if let Some(claim) = self.reserve_deferred(&key, incoming, &mut deferred) {
+            self.insert_sized(
                 key,
                 CachedAdmission {
                     _cache_claim: claim,
                     admission: admission.clone(),
                 },
+                estimated,
+                &mut deferred,
             );
         }
-        admission
+        (admission, deferred)
     }
+
+    #[cfg(test)]
     pub(super) fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
-        self.entries.push_back((key, Arc::new(value)));
-        let estimated = self
-            .entries
-            .iter()
-            .map(|(k, e)| k.memory_bound() + e.estimated_private_bytes())
-            .sum::<usize>();
+        let estimated = key.memory_bound() + value.estimated_private_bytes();
+        let mut deferred = Vec::new();
+        self.insert_sized(key, value, estimated, &mut deferred);
+        drop(deferred);
+    }
+
+    fn insert_sized(
+        &mut self,
+        key: AuthorizationCacheKey,
+        value: CachedAdmission,
+        estimated_bytes: usize,
+        deferred: &mut Vec<Arc<Admission>>,
+    ) {
+        if let Some(&existing) = self.index.get(&key) {
+            let _ = self.evict_slot_deferred(existing, deferred);
+        }
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        });
+        let key = Arc::new(key);
+        let permits = value._cache_claim.num_permits();
+        self.nodes[slot] = Some(CacheNode {
+            key: Arc::clone(&key),
+            entry: Arc::new(value),
+            permits,
+            estimated_bytes,
+            prev: None,
+            next: None,
+        });
+        self.index.insert(key, slot);
+        self.link_mru(slot);
+        self.total_estimated_bytes = self.total_estimated_bytes.saturating_add(estimated_bytes);
+        let estimated = self.total_estimated_bytes;
         let accounted = self.max_bytes - self.budget.available_permits();
         // Fixed numeric operator metrics; no identity labels.
         crate::telemetry::emit(format_args!(
             "authorization_cache subjects={} estimated_private_bytes={estimated} \
                 accounted_bytes={accounted} capacity_subjects={AUTHORIZATION_CACHE_SUBJECTS} capacity_bytes={}",
-            self.entries.len(),
+            self.index.len(),
             self.max_bytes
         ));
     }
