@@ -61,9 +61,19 @@ impl Service {
         address.to_string()
     }
     pub(super) async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
+        Self::spawn_with(config, root, address, &[]).await
+    }
+    /// [`Self::spawn`], with `env` set too.
+    pub(super) async fn spawn_with(
+        config: &Path,
+        root: &Path,
+        address: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
         let log = root.join("service-storage.jsonl");
         let child = super::hosts::worker_command(config)
             .args(["writer", "serve", "--jobs", "1"])
+            .envs(env.iter().copied())
             .env("SCIM_TOKEN", SCIM_TOKEN)
             .env("OP_TOKEN", OP_TOKEN)
             .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)

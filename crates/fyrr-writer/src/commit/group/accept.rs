@@ -425,8 +425,17 @@ pub(crate) async fn idle(
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     // No lease, and no envelope to write an object of.
-    let (identity, identity_changed) =
-        next_identity(config, store.as_ref(), &root, head, policy, &[], 0).await?;
+    let (identity, identity_changed) = next_identity(
+        config,
+        store.as_ref(),
+        &root,
+        head,
+        policy,
+        &[],
+        0,
+        crate::membership::Holding::Fresh,
+    )
+    .await?;
     if identity_changed
         || !crate::envelopes::purged_envelopes(config, policy)
             .await?

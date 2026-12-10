@@ -200,6 +200,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
                 &[],
                 configured,
                 epoch,
+                crate::membership::Holding::Fresh,
                 None,
             )
             .await?

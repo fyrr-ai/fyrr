@@ -446,7 +446,13 @@
       "full:fyrr:test:integration/dense_path::api_keys::oidc_and_keys_coexist": {"tier": "full", "seconds": 7.006},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_crud_patch_replay_collision_and_revocation_on_storage": {"tier": "full", "seconds": 47.941},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refuses_a_state_over_its_bound_on_storage": {"tier": "full", "seconds": 60},
-      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_storage": {"tier": "full", "seconds": 30}
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_storage": {"tier": "full", "seconds": 30},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_change_after_a_resource_over_its_bound_is_refused_on_storage": {"tier": "full", "seconds": 40},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_change_after_a_group_left_invalid_is_refused_on_storage": {"tier": "full", "seconds": 40},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_read_during_a_namespace_deletion_reads_storage_on_storage": {"tier": "full", "seconds": 60},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_read_takes_a_written_identity_from_storage_on_storage": {"tier": "full", "seconds": 60},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_restored_under_another_key_reads_its_inputs_on_storage": {"tier": "full", "seconds": 90},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refusal_after_a_lease_taken_over_answers_unavailable_on_storage": {"tier": "full", "seconds": 60}
     }
   },
   "local-github": {

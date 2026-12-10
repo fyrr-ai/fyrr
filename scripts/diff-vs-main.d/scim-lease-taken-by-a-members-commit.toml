@@ -1,5 +1,5 @@
 # Fable's variant of `scim-changes` (#858 review): the process that takes the
-# lease from the third change between its reads syncs and commits a members
+# lease from the third change once it has written its state syncs and commits a members
 # change, so the identity the third change read is no longer the published
 # one; its publication fails on the head as on main. Requests of the source
 # workers that a publication wakes are not compared, as in `scim-changes`.
@@ -40,6 +40,11 @@ match = '\| (request GET ok directory/\d+-\{hex\}\.json|requests by kind GET dir
 why = "a changed SCIM call reads the published snapshot once, and does not read back the one it has just written"
 
 [[expect]]
+match = '\| (request GET ok (identity/|members/|directory/state-)\S+|requests by kind GET (identity|members)): \d+ -> 0$'
+why = "the process holds the identity, the inputs and the SCIM state it read or wrote, and reads none of them again (#1103)"
+required = true
+
+[[expect]]
 match = '^stop the service \| messages\[\d+\]: '
 why = "each failed SCIM call logs one line with its closed code (scim_failed); the lines after them shift, and writer_busy shows the time it was logged"
 
@@ -68,13 +73,14 @@ run = ["writer", "serve", "--jobs", "1"]
 ready = { path = "/scim/v2/ServiceProviderConfig", status = 401 }
 snapshot = false
 events = [
-  # The second change has read the published identity, snapshot and state.
-  { phase = "after", method = "GET", path = "directory/state-", nth = 1, do = "run", steps = [
+  # The second change has written its state, under the lease. A change that
+  # holds what it read (#1103) reads no state, so the point is its write.
+  { phase = "after", method = "PUT", path = "directory/state-", nth = 2, do = "run", steps = [
     { name = "a change while the lease is held", http = { method = "POST", path = "/scim/v2/Users", headers = { Authorization = "Bearer $SCIM_TOKEN" }, body = { schemas = ["urn:ietf:params:scim:schemas:core:2.0:User"], userName = "busy@example.test", active = true, emails = [{ value = "busy@example.test", primary = true }] } }, snapshot = false },
   ] },
-  # The third change (the replay of the first reads the state too) has read
-  # them: its lease expires and another process takes the lease and publishes.
-  { phase = "after", method = "GET", path = "directory/state-", nth = 3, do = ["replace", "run"], target = "head.json", set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
+  # The third change (the replay of the first writes no state) has written its
+  # state: its lease expires and another process takes the lease and publishes.
+  { phase = "after", method = "PUT", path = "directory/state-", nth = 3, do = ["replace", "run"], target = "head.json", set = { "lease.expires_at" = "1970-01-01T00:00:00Z" }, steps = [
     { name = "members change", input = { epoch = 2, members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }, { id = "v", email = "other@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:v"] }] }] }, run = ["writer", "sync", "incremental", "--kind", "members"], snapshot = false },
     { name = "commit the members", host = "commit", run = ["writer", "commit"], snapshot = false },
   ] },

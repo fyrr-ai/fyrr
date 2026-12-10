@@ -245,6 +245,7 @@ impl Preparation<'_> {
                     config,
                     store.as_ref(),
                     &root,
+                    crate::membership::Holding::Fresh,
                     &identity,
                     &source.id,
                 ))?

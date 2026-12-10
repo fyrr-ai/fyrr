@@ -161,7 +161,8 @@ impl Prior {
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<Self> {
         let identity = Self::identity(config, head).await?;
-        let snapshot = crate::directory_pull::stored(config, &identity).await?;
+        let holding = crate::membership::Holding::Leased(&head.incarnation);
+        let snapshot = crate::directory_pull::stored(config, holding, &identity).await?;
         Ok(Self {
             pointer: head.identity.clone(),
             identity,
@@ -174,14 +175,8 @@ impl Prior {
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<std::sync::Arc<IdentityArtifact>> {
         let (store, root) = namespace_store(config)?;
-        Ok(fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await?)
+        let holding = crate::membership::Holding::Leased(&head.incarnation);
+        crate::membership::identity(config, store.as_ref(), &root, holding, head).await
     }
 }
 
@@ -191,7 +186,7 @@ pub(crate) enum Published {
     Unchanged { generation: u64 },
     Changed {
         generation: u64,
-        identity: Box<IdentityArtifact>,
+        identity: std::sync::Arc<IdentityArtifact>,
     },
 }
 impl Published {
@@ -269,7 +264,8 @@ pub(crate) async fn prepare(
             if snapshot.hashing != identity.hashing {
                 return Err(WriterError::DirectorySnapshotInvalid);
             }
-            let stored = crate::directory_pull::stored(config, &identity).await?;
+            let holding = crate::membership::Holding::Leased(&head.incarnation);
+            let stored = crate::directory_pull::stored(config, holding, &identity).await?;
             (identity, stored)
         }
     };
@@ -322,6 +318,16 @@ pub(crate) async fn prepare(
         config.identity.max_snapshot_bytes.as_u64(),
     )
     .await?;
+    crate::membership::hold_stored(
+        config,
+        &root,
+        crate::membership::Holding::Leased(&head.incarnation),
+        crate::membership::Stored::Directory,
+        &object,
+        &hash,
+        bytes.len() as u64,
+        || snapshot.clone(),
+    )?;
     inputs.retain(|i| i.kind != IdentityInputKind::Directory);
     inputs.push(IdentityInput {
         kind: IdentityInputKind::Directory,
@@ -355,15 +361,19 @@ pub(crate) async fn prepare(
         &[],
         configured,
         epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
         Some((snapshot, &hash, clears)),
     )
     .await?;
-    head.identity =
-        crate::prepare::put_generation(store.as_ref(), &root, "identity", generation, &next)
+    let (pointer, size) =
+        crate::prepare::put_generation_sized(store.as_ref(), &root, "identity", generation, &next)
             .await?;
+    head.identity = pointer;
     head.recovering = next.closed().is_some();
     head.updated_at = fyrr_core::clock::now();
-    let identity = Box::new(next);
+    // The next change of this holder reads it from here, not from storage.
+    let identity = std::sync::Arc::new(next);
+    crate::membership::hold_written(config, &root, &head, size, &identity)?;
     Ok((
         Published::Changed {
             generation,

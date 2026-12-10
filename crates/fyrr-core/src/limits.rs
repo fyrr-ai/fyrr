@@ -257,6 +257,11 @@ pub enum Json {
 /// Panics if `value` does not serialize, as [`crate::write_contract`] does:
 /// for a value whose maps have string keys it always does.
 pub fn digest_json<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> String {
+    digest_json_len(value, form).0
+}
+
+/// [`digest_json`] and [`json_len`] of one writing of `value`.
+pub fn digest_json_len<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> (String, usize) {
     use sha2::{Digest, Sha256};
     let sink = written(
         value,
@@ -267,7 +272,7 @@ pub fn digest_json<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> Strin
         },
     );
     let hash = sink.hash.unwrap_or_else(|| unreachable!("the sink hashes"));
-    format!("sha256:{}", hex::encode(hash.finalize()))
+    (format!("sha256:{}", hex::encode(hash.finalize())), sink.len)
 }
 
 /// The length of `value` written as `form`, counted as it is written, with

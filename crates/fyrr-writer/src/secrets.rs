@@ -9,7 +9,7 @@ use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 
 /// The environment the encryption key is read from: the process's. A unit
 /// test may set a key for its own thread instead of the process environment,
@@ -94,6 +94,10 @@ pub(crate) fn seal(
 pub(crate) fn check_key(config: &Config) -> Result<()> {
     key(config).map(drop)
 }
+/// The ID of the configured encryption key, which every object it seals names.
+pub(crate) fn key_id(config: &Config) -> Result<String> {
+    key(config).map(|(_, id)| id)
+}
 pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<Vec<u8>> {
     envelope
         .validate()
@@ -145,16 +149,6 @@ pub async fn read<T: Contract>(
     max: u64,
 ) -> Result<T> {
     parse_contract(&read_bytes(config, store, path, max).await?)
-        .map_err(|_| WriterError::EncryptedInputInvalid)
-}
-/// Private SCIM resource state is JSON; published inputs use the contract reader.
-pub(crate) async fn read_json<T: DeserializeOwned>(
-    config: &Config,
-    store: &dyn ObjectStore,
-    path: &Path,
-    max: u64,
-) -> Result<T> {
-    serde_json::from_slice(&read_bytes(config, store, path, max).await?)
         .map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// Seals `value`, at most `max` bytes as JSON, and writes it once.

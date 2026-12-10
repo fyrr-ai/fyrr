@@ -912,7 +912,8 @@ pub(super) fn keeps_inputs(envelopes: &[PreparedEnvelope]) -> bool {
 
 /// The identity the configuration and the inputs give, and whether the head
 /// must point at a new generation of it. `epoch` is that of the lease under which
-/// the objects of `envelopes` are written.
+/// the objects of `envelopes` are written; `holding` says whether it is held.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn next_identity(
     config: &Config,
     store: &dyn ObjectStore,
@@ -921,10 +922,9 @@ pub(super) async fn next_identity(
     policy: &PolicyArtifact,
     envelopes: &[PreparedEnvelope],
     epoch: u64,
+    holding: crate::membership::Holding<'_>,
 ) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
-    let current_identity: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
-            .await?;
+    let current_identity = crate::membership::identity(config, store, root, holding, head).await?;
     let built = unchanged_key(config, head, &fyrr_core::config::ProcessEnvironment)?;
     let unchanged = || {
         UNCHANGED
@@ -950,6 +950,7 @@ pub(super) async fn next_identity(
         envelopes,
         configured,
         epoch,
+        holding,
         None,
     )
     .await?;
@@ -990,6 +991,7 @@ pub(super) async fn refresh_identity(
         policy,
         envelopes,
         lease.holder().epoch,
+        crate::membership::Holding::Leased(&head.incarnation),
     )
     .await?;
     if pointer_changed {
@@ -1024,9 +1026,8 @@ pub(super) async fn clear_listings(
     if !head.recovering || listed.is_empty() {
         return Ok(false);
     }
-    let current: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
-            .await?;
+    let holding = crate::membership::Holding::Leased(&head.incarnation);
+    let current = crate::membership::identity(config, store, root, holding, head).await?;
     let Some(gate) = current.closed() else {
         return Ok(false);
     };
@@ -1054,6 +1055,7 @@ pub(super) async fn clear_listings(
         &[],
         configured_identity(config, generation)?,
         lease.holder().epoch,
+        holding,
         None,
     )
     .await?;

@@ -295,6 +295,42 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     read_artifact(store, root, pointer, key).await
 }
 
+/// What [`artifact`] would serve for `pointer` without a request: an object
+/// this process read or wrote under that name and digest in `scope`, still
+/// held. `scope` is what else the value depends on, the incarnation first.
+pub fn held<T: Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    scope: &str,
+    pointer: &GenerationPointer,
+) -> Result<Option<Arc<T>>, StorageError> {
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, scope, pointer);
+    Ok(held_artifact(&key)?.and_then(|held| held.downcast::<T>().ok()))
+}
+
+/// Whether [`hold`] keeps a value stored as `bytes` bytes.
+pub fn keeps(bytes: u64) -> bool {
+    bytes <= ARTIFACT_BYTES_KEPT
+}
+
+/// Holds `value`, which this process has just stored at `pointer` as `bytes`
+/// bytes of that digest, or read and checked, in `scope` for [`held`], within
+/// the bounds of what [`artifact`] holds. One over them is not made.
+pub fn hold<T: Send + Sync + 'static>(
+    config: &Config,
+    root: &Path,
+    scope: &str,
+    pointer: &GenerationPointer,
+    bytes: u64,
+    value: impl FnOnce() -> Arc<T>,
+) -> Result<(), StorageError> {
+    if !keeps(bytes) {
+        return Ok(());
+    }
+    let key = ArtifactKey::of::<T>(namespace_location(config)?, root, scope, pointer);
+    hold_artifact(key, bytes, value())
+}
+
 /// [`artifact`] read from storage whatever this process holds, as a write that
 /// rewrites what it read does: an object damaged since it was held is found.
 pub async fn artifact_fresh<T: fyrr_core::Contract + Send + Sync + 'static>(
@@ -382,6 +418,8 @@ const ARTIFACT_GENERATIONS: usize = 2;
 pub(super) const ARTIFACTS_MAX: usize = 256;
 /// Stored bytes of the artifacts kept in all, which their parsed form roughly
 /// follows. An identity artifact of 100,000 principals is about 16 MiB.
+/// Entries count their stored bytes; parsed, they take more, and a writer in
+/// the process holds its values in this same store.
 pub(super) const ARTIFACT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 /// A larger artifact is read each time and never kept.
 pub(super) const ARTIFACT_BYTES_KEPT: u64 = ARTIFACT_BYTES_MAX / 2;

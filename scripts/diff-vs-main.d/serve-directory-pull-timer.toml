@@ -18,6 +18,10 @@ maintenance = false
 """
 
 # What the service's worker of `incremental` reads as it starts.
+[[expect]]
+match = '\| (request GET ok (identity|members|directory)/\S+|requests by kind GET (identity|members|directory)): (1 -> 0|2 -> 1)$'
+why = "a process holds the identity and the inputs it read or wrote, and reads none of them twice (#1103)"
+
 [[step]]
 name = "content to read"
 input = { epoch = 1, content = [[{ id = "a", revision = "r1", texts = ["fixture document 3"] }]] }
