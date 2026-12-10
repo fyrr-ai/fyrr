@@ -2,7 +2,7 @@
 
 use crate::{Result, WriterError};
 
-use super::{Extent, compaction_fits, encode_uncovered, lineage, publish};
+use super::{Extent, append_indexes, compaction_fits, lineage, publish};
 use crate::{commit, lease::LeaseGuard, prepare};
 use fyrr_core::config::Config;
 use fyrr_core::publication::ServingHead;
@@ -10,8 +10,6 @@ use fyrr_reader::storage::dataset_uri;
 use lance::Dataset;
 use lance::dataset::optimize::{CompactionOptions, CompactionTask, plan_compaction};
 use lance::dataset::transaction::{Operation, RewriteGroup};
-use lance::index::DatasetIndexExt;
-use lance_index::optimize::OptimizeOptions;
 use std::collections::BTreeSet;
 
 pub(super) fn newest_fragment(dataset: &Dataset) -> u64 {
@@ -178,15 +176,7 @@ pub(super) async fn compact_step(
     )
     .await?;
     commit::record_transaction(&dataset, &mut work, before).await?;
-    encode_uncovered(config, lease, &mut dataset, &mut work).await?;
-    let before = dataset.version().version;
-    crate::commit::native_step(
-        lease,
-        dataset.optimize_indices(&OptimizeOptions::append()),
-        WriterError::IndexBuildFailed,
-    )
-    .await?;
-    commit::record_transaction(&dataset, &mut work, before).await?;
+    append_indexes(config, lease, &mut dataset, &mut work).await?;
     publish(config, lease, &dataset, head, work, false, false, None).await?;
     crate::telemetry::compaction_done(rewritten, start.elapsed());
     Ok(true)

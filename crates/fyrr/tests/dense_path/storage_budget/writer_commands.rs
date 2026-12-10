@@ -975,3 +975,105 @@ async fn a_source_command_reads_only_the_envelopes_of_its_source_on_storage() {
     );
     assert_eq!(retired, Vec::<String>::new());
 }
+
+/// Reads of index files by a cold `writer commit` of one more text, the first after the
+/// commit that built the indexes (34 measured).
+const COLD_COMMIT_INDEX_READS: usize = 34;
+
+/// More reads of index files by each later commit, as each of the 12 indexes gains a segment
+/// a commit (24 measured): the older segments of the scalar and full-text indexes, which their
+/// appends open, and two of each older vector segment, which Lance's commit reads to check that
+/// the index keeps one metric and type (`validate_committed_vector_segments`). An append that
+/// opened the older vector segments as well would read 28 more each commit.
+const COLD_COMMIT_INDEX_GROWTH: usize = 24;
+
+/// A commit in a new process appends to the vector index against its newest segment and opens
+/// no older one: of the vector segments' auxiliary files it reads the newest one's and the one it
+/// writes only, however many segments the index has (12 commits; the last appends to an index of
+/// 11).
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_cold_commit_opens_no_older_vector_segment_as_the_index_grows() {
+    let (config, root) = setup_on(Backend::Local);
+    let text = std::fs::read_to_string(&config).unwrap().replace_exactly(
+        "# fyrr-test-head-check = every",
+        "",
+        1,
+    );
+    std::fs::write(&config, &text).unwrap();
+    let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
+    root.embedding.insert_both("ledger", vector);
+    success(&config, &["writer", "namespace", "create"]);
+    // Only the commits run behind the observer, each in a new process.
+    let seen = Seen::default();
+    let (worker, stop, _observer) = behind(root.join("worker.toml"), &text, seen.hook());
+    // The vector segments in storage: the index directories with an auxiliary file.
+    let indexes = super::write_service::storage(&config).join("dataset.lance/_indices");
+    let vector_segments = || -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(&indexes)
+            .into_iter()
+            .flatten()
+            .map(Result::unwrap)
+            .filter(|entry| entry.path().join("auxiliary.idx").exists())
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect()
+    };
+    let mut texts = Vec::new();
+    let (mut reads, mut auxiliary, mut older) = (Vec::new(), Vec::new(), Vec::new());
+    // The vector segment the last commit wrote, the newest before the next one.
+    let mut newest = std::collections::BTreeSet::new();
+    for _ in 0..12 {
+        texts.push((
+            format!("{}.txt", texts.len()),
+            format!("ledger entry {}", texts.len()),
+        ));
+        let shown: Vec<_> = texts
+            .iter()
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .collect();
+        sync_texts(&config, &root, &shown);
+        let (mark, before) = (seen.len(), vector_segments());
+        let commit = run(&worker, &["writer", "commit"]);
+        assert!(commit.status.success(), "{}", report(&commit));
+        let written: std::collections::BTreeSet<_> =
+            vector_segments().difference(&before).cloned().collect();
+        let requests: Vec<_> = seen
+            .all(mark)
+            .into_iter()
+            .filter(|request| request.starts_with("GET dataset.lance/_indices/"))
+            .collect();
+        let read: Vec<_> = requests
+            .iter()
+            .filter_map(|request| {
+                request
+                    .strip_prefix("GET dataset.lance/_indices/")?
+                    .strip_suffix("/auxiliary.idx")
+            })
+            .collect();
+        reads.push(requests.len());
+        auxiliary.push(read.len());
+        older.push(
+            read.into_iter()
+                .filter(|&uuid| !written.contains(uuid) && !newest.contains(uuid))
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
+        newest = written;
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        auxiliary.iter().all(|&read| read <= 2),
+        "GET auxiliary.idx per commit: {auxiliary:?}"
+    );
+    assert!(
+        older.iter().all(Vec::is_empty),
+        "auxiliary.idx of an older vector segment per commit: {older:?}"
+    );
+    assert!(
+        (0..).zip(&reads[1..]).all(
+            |(older, &read)| read <= COLD_COMMIT_INDEX_READS + COLD_COMMIT_INDEX_GROWTH * older
+        ),
+        "GET _indices/ per commit: {reads:?}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
