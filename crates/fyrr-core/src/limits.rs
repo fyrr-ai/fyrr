@@ -204,10 +204,12 @@ pub fn check_id(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_ID_BYTES)
 }
 
-/// An object key or file path relative to a root: a bounded single line of
-/// non-empty segments, none of them `.` or `..`, so it names nothing outside the root.
+/// An object key or file path relative to a root: non-empty, trimmed, without
+/// control characters, and composed of non-empty segments, none of them `.` or
+/// `..`, so it names nothing outside the root without capping valid
+/// multi-segment paths at [`MAX_ID_BYTES`].
 pub(crate) fn check_object_key(field: &str, value: &str) -> Result<(), String> {
-    check_id(field, value)?;
+    check_text(field, value, usize::MAX)?;
     if value
         .split('/')
         .any(|segment| matches!(segment, "" | "." | ".."))

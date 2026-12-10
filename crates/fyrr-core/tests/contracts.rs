@@ -1130,9 +1130,14 @@ fn stored_references_are_bounded() {
         }
         assert!(refused(file, &value), "{file}{pointer}");
     }
-    // Non-ASCII names are keys like any other.
+    // Non-ASCII names and multi-segment paths longer than MAX_ID_BYTES are valid keys.
     let mut value = common::read_json(&format!("{FIXTURES}/{manifest}.json"));
     value["files"][0]["path"] = json!("data/é😀.lance");
+    assert!(!refused(manifest, &value));
+    let seg = "a".repeat(170);
+    let long_path = format!("data/{seg}/{seg}/{seg}");
+    assert!(long_path.len() > 512);
+    value["files"][0]["path"] = json!(long_path);
     assert!(!refused(manifest, &value));
 }
 

@@ -78,7 +78,7 @@ fn names_only(
 ) -> bool {
     use serde_json::Value;
     let Value::Object(schema) = schema else {
-        return true;
+        return !matches!(schema, Value::Bool(false));
     };
     // The target and the keywords beside the reference both bind the request.
     if let Some(Value::String(reference)) = schema.get("$ref")
@@ -91,10 +91,12 @@ fn names_only(
         return false;
     }
     for union in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(branches)) = schema.get(union) {
-            return branches
+        if let Some(Value::Array(branches)) = schema.get(union)
+            && !branches
                 .iter()
-                .any(|branch| names_only(request, branch, root));
+                .any(|branch| names_only(request, branch, root))
+        {
+            return false;
         }
     }
     // A branch of a union fits the value only if its type is the value's.
@@ -695,17 +697,33 @@ mod tests {
             "type": "object",
             "properties": {
                 "list": {"type": "array", "items": {"$ref": "#/$defs/item"}},
+                "empty_only": {"type": "array", "items": false},
+                "never": {"$ref": "#/$defs/never"},
                 "pinned": {"$ref": "#/$defs/item", "type": "object", "properties": {"k": {"type": "string"}}},
+                "pinned_union": {
+                    "$ref": "#/$defs/item",
+                    "anyOf": [{"type": "object"}],
+                    "properties": {"k": {"type": "string"}},
+                },
             },
-            "$defs": {"item": {"type": "object", "properties": {"k": {"type": "string"}, "é": {"type": "string"}}}},
+            "$defs": {
+                "item": {"type": "object", "properties": {"k": {"type": "string"}, "é": {"type": "string"}}},
+                "never": false,
+            },
         });
         for (request, expected) in [
             (json!({"list": [{"k": "x"}, {"é": "y"}]}), true),
             (json!({"list": [{"k": "x"}, {"unknown": "y"}]}), false),
             (json!({"list": [[]]}), false),
+            (json!({"empty_only": []}), true),
+            (json!({"empty_only": [{"unknown": 1}]}), false),
+            (json!({"never": "anything"}), false),
             (json!({"pinned": {"k": "x"}}), true),
             // Declared by the target, not by the keywords beside the reference.
             (json!({"pinned": {"é": "x"}}), false),
+            (json!({"pinned_union": {"k": "x"}}), true),
+            // A union beside properties still enforces the sibling properties.
+            (json!({"pinned_union": {"é": "x"}}), false),
         ] {
             assert_eq!(
                 names_only(&request, &schema, &schema),
