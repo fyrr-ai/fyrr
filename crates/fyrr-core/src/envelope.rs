@@ -449,6 +449,7 @@ impl Contract for PreparedEnvelope {
                 for fragment in &content.fragments {
                     check_digest("fragments[].digest", &fragment.digest)?;
                     for file in &fragment.files {
+                        check_object_key("fragments[].files[].path", &file.path)?;
                         check_digest("fragments[].files[].digest", &file.digest)?;
                     }
                 }
@@ -465,12 +466,11 @@ impl Contract for PreparedEnvelope {
                         &writes.source_revision,
                         MAX_REVISION_BYTES,
                     )?;
-                    if writes
-                        .patch
-                        .as_ref()
-                        .is_some_and(|p| p.values.text.is_some() || p.values.vector.is_some())
-                    {
-                        return Err("a patch by filter writes no text".into());
+                    if let Some(patch) = &writes.patch {
+                        if patch.values.text.is_some() || patch.values.vector.is_some() {
+                            return Err("a patch by filter writes no text".into());
+                        }
+                        check_patch_readers(&patch.values)?;
                     }
                 }
                 for document in &content.documents {
@@ -494,20 +494,20 @@ impl Contract for PreparedEnvelope {
                     if (document.intent == DocumentIntent::Patch) != document.patch.is_some() {
                         return Err("a patch, and only a patch, carries patch values".into());
                     }
-                    if document
-                        .patch
-                        .as_ref()
-                        .is_some_and(|patch| patch.vector.is_some() != patch.text.is_some())
-                    {
-                        return Err("a patch carries a vector with its text, and only so".into());
-                    }
-                    if document
-                        .patch
-                        .as_ref()
-                        .and_then(|patch| patch.vector.as_ref())
-                        .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
-                    {
-                        return Err("patch vector contains a non-finite number".into());
+                    if let Some(patch) = &document.patch {
+                        if patch.vector.is_some() != patch.text.is_some() {
+                            return Err(
+                                "a patch carries a vector with its text, and only so".into()
+                            );
+                        }
+                        if patch
+                            .vector
+                            .as_ref()
+                            .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
+                        {
+                            return Err("patch vector contains a non-finite number".into());
+                        }
+                        check_patch_readers(patch)?;
                     }
                 }
                 SyncKind::Content
@@ -549,6 +549,17 @@ impl Contract for PreparedEnvelope {
         }
         Ok(())
     }
+}
+
+fn check_patch_readers(patch: &DocumentPatch) -> Result<(), String> {
+    if patch.readers.as_ref().is_some_and(|readers| {
+        readers
+            .iter()
+            .any(|token| !crate::identity::is_hashed(token, crate::identity::TOKEN_PREFIX))
+    }) {
+        return Err("patch reader token must be hashed".into());
+    }
+    Ok(())
 }
 
 /// Where an envelope is on its chain, as its ID states it.

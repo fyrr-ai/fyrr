@@ -209,7 +209,7 @@ pub struct WriteApiSettings {
 /// Authorization is checked after connecting, immediately before emitting the
 /// body. A revocation between that check and the provider receiving the bytes
 /// remains possible, as with any read that returns data.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RerankConfig {
     /// What of the reranker decides results: recorded in the namespace.
@@ -229,6 +229,19 @@ pub struct RerankConfig {
     /// This amount is reserved before each dispatch; no provider invoice is trusted.
     #[schemars(range(min = 1))]
     pub max_call_cost_microusd: u64,
+}
+
+impl fmt::Debug for RerankConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RerankConfig")
+            .field("settings", &self.settings)
+            .field("endpoint", &redacted_url(&self.endpoint))
+            .field("api_key", &self.api_key)
+            .field("deadline", &self.deadline)
+            .field("spend_limit_microusd", &self.spend_limit_microusd)
+            .field("max_call_cost_microusd", &self.max_call_cost_microusd)
+            .finish()
+    }
 }
 
 /// What of a reranker decides results: recorded in the namespace when it is
@@ -276,7 +289,7 @@ impl Default for RetrievalConfig {
 
 /// The durable truth: S3 (or S3-compatible) storage, or a local directory
 /// for single-host use. The other keys configure S3 access only.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// Root URI, `s3://bucket[/prefix]` or `file:///absolute/path`.
@@ -307,8 +320,24 @@ pub struct StorageConfig {
     pub kms_key_id: Option<String>,
 }
 
+impl fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageConfig")
+            .field("uri", &redacted_url(&self.uri))
+            .field("region", &self.region)
+            .field("endpoint", &redacted_opt_url(&self.endpoint))
+            .field("allow_http", &self.allow_http)
+            .field("virtual_hosted_style", &self.virtual_hosted_style)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &self.secret_access_key)
+            .field("session_token", &self.session_token)
+            .field("kms_key_id", &self.kms_key_id)
+            .finish()
+    }
+}
+
 /// Embedding identity, role transformations and bounded provider access.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingConfig {
     /// Base URL of the OpenAI-compatible embeddings API. Empty: no provider,
@@ -345,6 +374,24 @@ pub struct EmbeddingConfig {
     pub batch_size: u32,
     #[serde(default = "default_embedding_timeout")]
     pub timeout: ConfigDuration,
+}
+
+impl fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddingConfig")
+            .field("endpoint", &redacted_url(&self.endpoint))
+            .field("model", &self.model)
+            .field("dimensions", &self.dimensions)
+            .field("roles", &self.roles)
+            .field("send_dimensions", &self.send_dimensions)
+            .field("reader_live", &self.reader_live)
+            .field("local_cache", &self.local_cache)
+            .field("spend", &self.spend)
+            .field("api_key", &self.api_key)
+            .field("batch_size", &self.batch_size)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for EmbeddingConfig {
@@ -444,7 +491,7 @@ pub struct IdentityConfig {
 }
 
 /// Where canonical users and groups come from.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryConfig {
     #[serde(default)]
@@ -480,6 +527,23 @@ pub struct DirectoryConfig {
     pub max_clock_skew: ConfigDuration,
 }
 
+impl fmt::Debug for DirectoryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectoryConfig")
+            .field("provider", &self.provider)
+            .field("sync_interval", &self.sync_interval)
+            .field("credentials", &self.credentials)
+            .field("endpoint", &redacted_opt_url(&self.endpoint))
+            .field("realm", &self.realm)
+            .field("issuer", &redacted_opt_url(&self.issuer))
+            .field("client_id", &self.client_id)
+            .field("verified_domains", &self.verified_domains)
+            .field("snapshot_file", &self.snapshot_file)
+            .field("max_clock_skew", &self.max_clock_skew)
+            .finish()
+    }
+}
+
 /// Directory provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -492,7 +556,7 @@ pub enum DirectoryProvider {
 }
 
 /// OIDC resource-server settings for HTTP MCP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// Operator-pinned key endpoint; token headers never choose a URL. With
@@ -513,8 +577,20 @@ pub struct OidcConfig {
     pub audience: String,
 }
 
+impl fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcConfig")
+            .field("jwks_url", &redacted_url(&self.jwks_url))
+            .field("scope", &self.scope)
+            .field("keycloak", &self.keycloak)
+            .field("issuer", &redacted_url(&self.issuer))
+            .field("audience", &self.audience)
+            .finish()
+    }
+}
+
 /// Operator-controlled HTTP boundary and bounded authorized-state retention.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     pub listen: String,
@@ -534,6 +610,31 @@ pub struct HttpConfig {
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpConfig")
+            .field("listen", &self.listen)
+            .field("public_url", &redacted_url(&self.public_url))
+            .field("operator_credential", &self.operator_credential)
+            .field("user_requests_per_minute", &self.user_requests_per_minute)
+            .field("group_requests_per_minute", &self.group_requests_per_minute)
+            .field("metrics_listen", &self.metrics_listen)
+            .finish()
+    }
+}
+
+fn redacted_url(url: &str) -> &str {
+    if effective::has_sensitive_url_part(url) {
+        REDACTED
+    } else {
+        url
+    }
+}
+
+fn redacted_opt_url(url: &Option<String>) -> Option<&str> {
+    url.as_deref().map(redacted_url)
 }
 
 /// Reader settings.

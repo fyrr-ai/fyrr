@@ -189,6 +189,7 @@ fn walk_effective(
             path: path.to_owned(),
             value: if (context.secret && !matches!(leaf, toml::Value::Boolean(_)))
                 || has_url_credentials(leaf)
+                || (is_operator_url_path(path) && leaf.as_str().is_some_and(has_sensitive_url_part))
             {
                 REDACTED.to_owned()
             } else {
@@ -203,13 +204,59 @@ fn walk_effective(
     }
 }
 
+/// Operator-pinned URL fields where queries and fragments are always rejected,
+/// so any query or fragment (such as `?access_token=…` or a signed URL) is
+/// redacted fail-closed in diagnostics.
+fn is_operator_url_path(path: &str) -> bool {
+    matches!(
+        path,
+        "storage.uri"
+            | "storage.endpoint"
+            | "embedding.endpoint"
+            | "namespace.rerank.endpoint"
+            | "identity.directory.endpoint"
+            | "identity.directory.issuer"
+            | "identity.oidc.jwks_url"
+            | "identity.oidc.issuer"
+            | "reader.http.public_url"
+    )
+}
+
+/// Whether an operator URL string carries credentials, a query or a fragment,
+/// including malformed URLs that `url::Url::parse` refuses.
+pub(super) fn has_sensitive_url_part(text: &str) -> bool {
+    has_url_userinfo(text)
+        || url::Url::parse(text).is_ok_and(|url| url.query().is_some() || url.fragment().is_some())
+        || (text.contains("://") && text.contains(['?', '#']))
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+        || authority_has_userinfo(text)
+}
+
+fn has_secret_query_param(text: &str) -> bool {
+    if !text.contains("://") {
+        return false;
+    }
+    let query = text
+        .split_once('?')
+        .map(|(_, rest)| rest.split('#').next().unwrap_or(rest));
+    query.is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let key = pair.split('=').next().unwrap_or_default();
+            secret_like(key)
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "sig" | "signature" | "x-amz-signature" | "auth"
+                )
+        })
+    })
+}
+
 fn has_url_credentials(value: &toml::Value) -> bool {
     match value {
-        toml::Value::String(text) => {
-            url::Url::parse(text)
-                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
-                || authority_has_userinfo(text)
-        }
+        toml::Value::String(text) => has_url_userinfo(text) || has_secret_query_param(text),
         toml::Value::Array(items) => items.iter().any(has_url_credentials),
         _ => false,
     }
