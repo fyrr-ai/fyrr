@@ -311,7 +311,8 @@ impl Table {
             let bytes = entries.saturating_mul(ENTRY_BYTES as u64);
             let bytes = usize::try_from(bytes).unwrap_or(0);
             let have = &mut kept[level];
-            have.reserve_exact(bytes.saturating_sub(have.len()));
+            // A length no allocator grants is not reserved; the level grows as it fills.
+            let _ = have.try_reserve_exact(bytes.saturating_sub(have.len()));
         }
     }
 

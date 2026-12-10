@@ -80,6 +80,9 @@ fn artifact(users: usize) -> IdentityArtifact {
             }
         })
         .collect();
+    // The writer stores the tokens of a `BTreeSet`: ascending.
+    let mut tokens: Vec<String> = (0..users + groups).map(|n| hashed("tok", n)).collect();
+    tokens.sort_unstable();
     IdentityArtifact {
         schema_version: IDENTITY_CONTRACT_VERSION,
         namespace: "bench".into(),
@@ -88,7 +91,7 @@ fn artifact(users: usize) -> IdentityArtifact {
             algorithm: "hmac-sha256".into(),
             key_id: "bench-key".into(),
         },
-        tokens: (0..users + groups).map(|n| hashed("tok", n)).collect(),
+        tokens,
         principals,
         directory: true,
         inputs: None,

@@ -510,3 +510,10 @@ fn the_nodes_of_a_file_are_laid_out_as_its_sidecar() {
     let other = digest(b"x");
     assert!(!authenticated(&[], &[], &other, PAGE_BYTES, CHUNK_ENTRIES));
 }
+
+#[test]
+fn a_length_no_allocator_grants_is_not_reserved() {
+    let mut table = Table::keeping();
+    table.reserve_kept(&[u64::MAX, 1]);
+    assert!(table.is_keeping());
+}

@@ -19,6 +19,12 @@ pub(crate) const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 /// The range either bound may be set to.
 pub(crate) const MIN_DIRECTORY_BYTES: u64 = 1024 * 1024;
 pub const MAX_DIRECTORY_BYTES: u64 = 256 * 1024 * 1024;
+/// Users, groups, links, and the members of one group, in one snapshot.
+const MAX_DIRECTORY_ENTRIES: usize = 100_000;
+/// Group members, and user aliases and subjects, summed over a snapshot.
+const MAX_DIRECTORY_EDGES: usize = 1_000_000;
+/// Aliases, and subjects, of one user.
+const MAX_USER_IDENTIFIERS: usize = 64;
 
 /// Full canonical input, independently versioned from the serving artifact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -28,13 +34,13 @@ pub struct DirectorySnapshot {
     pub provider: String,
     pub built_at: DateTime<Utc>,
     pub hashing: HashingScheme,
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub users: Vec<DirectoryUser>,
     /// Provider and operator groups use the same membership expansion.
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub groups: Vec<DirectoryGroup>,
     #[serde(default)]
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub links: Vec<AccountLink>,
     /// Encrypted provisioning resources, published atomically with this snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,10 +62,10 @@ pub struct DirectoryUser {
     pub token: String,
     pub active: bool,
     #[serde(default)]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = MAX_USER_IDENTIFIERS))]
     pub aliases: Vec<String>,
     #[serde(default)]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = MAX_USER_IDENTIFIERS))]
     pub subjects: Vec<String>,
 }
 
@@ -67,7 +73,7 @@ pub struct DirectoryUser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DirectoryGroup {
     pub token: String,
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub members: Vec<String>,
 }
 
@@ -92,16 +98,16 @@ impl Contract for DirectorySnapshot {
         crate::limits::check_id("provider", &self.provider)?;
         crate::limits::check_id("hashing.key_id", &self.hashing.key_id)?;
         if self.hashing.algorithm != "hmac-sha256"
-            || self.users.len() > 100_000
-            || self.groups.len() > 100_000
-            || self.links.len() > 100_000
-            || self.groups.iter().map(|g| g.members.len()).sum::<usize>() > 1_000_000
+            || self.users.len() > MAX_DIRECTORY_ENTRIES
+            || self.groups.len() > MAX_DIRECTORY_ENTRIES
+            || self.links.len() > MAX_DIRECTORY_ENTRIES
+            || self.groups.iter().map(|g| g.members.len()).sum::<usize>() > MAX_DIRECTORY_EDGES
             || self
                 .users
                 .iter()
                 .map(|u| u.aliases.len() + u.subjects.len())
                 .sum::<usize>()
-                > 1_000_000
+                > MAX_DIRECTORY_EDGES
         {
             return Err("directory bounds or hashing invalid".into());
         }
@@ -126,8 +132,8 @@ impl Contract for DirectorySnapshot {
             };
             if !tokens.insert(token)
                 || !users.insert(key)
-                || u.aliases.len() > 64
-                || u.subjects.len() > 64
+                || u.aliases.len() > MAX_USER_IDENTIFIERS
+                || u.subjects.len() > MAX_USER_IDENTIFIERS
                 || u.aliases
                     .iter()
                     .chain(&u.subjects)
@@ -143,7 +149,7 @@ impl Contract for DirectorySnapshot {
                 return Err("directory group invalid".into());
             };
             if !tokens.insert(token)
-                || g.members.len() > 100_000
+                || g.members.len() > MAX_DIRECTORY_ENTRIES
                 || g.members
                     .iter()
                     .any(|m| !is_hashed(m, KEY_PREFIX) && !is_hashed(m, TOKEN_PREFIX))
