@@ -497,14 +497,10 @@ pub(crate) async fn direct(
                 write.answer(Err(refused));
             }
         };
-        // A read back that a test forbids fails at once, with its code.
-        let forbidden =
-            error == WriterError::FileInventoryUnavailable && super::publication::no_read_back();
-        if forbidden || !ApiError::from(error).retryable() {
+        if !ApiError::from(error).retryable() {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError::OUTCOME_UNKNOWN,
-                false if forbidden => ApiError(503, error.as_str()),
                 false => error.into(),
             });
         }

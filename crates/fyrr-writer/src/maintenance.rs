@@ -17,7 +17,7 @@ use budget::REWRITE_BYTES_PER_SECOND;
 pub(crate) use budget::age;
 use budget::{
     Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
-    rows_within, step_budget, step_cost, test_env, within_step,
+    rows_within, step_budget, step_cost, within_step,
 };
 use cleanup::{
     cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
@@ -48,6 +48,7 @@ use crate::prepare;
 use crate::{commit, lease::LeaseGuard};
 use chrono::Utc;
 use fyrr_core::config::Config;
+use fyrr_core::knobs::Knob;
 use fyrr_core::limits::VERSION_GRACE;
 use fyrr_core::publication::{CommitLineage, ContentManifest, GenerationPointer, ServingHead};
 use fyrr_reader::storage::{namespace_store, pinned};
@@ -611,7 +612,8 @@ async fn turn_held(
                     return Ok(Outcome::GoesOn);
                 }
                 if kind == "skip"
-                    || test_env::<usize>("FYRR_TEST_VECTOR_STEPS")
+                    || Knob::VectorSteps
+                        .value::<usize>()
                         .is_some_and(|most| run.vector_steps >= most)
                 {
                     break;

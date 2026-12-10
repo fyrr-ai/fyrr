@@ -92,16 +92,26 @@ pub(crate) async fn create(config: &Config) -> Result<()> {
 /// only supplies the defaults of.
 pub(crate) async fn create_with(config: &Config, settings: NamespaceSettings) -> Result<()> {
     let (store, root) = namespace_store(config)?;
+    create_in(config, store.as_ref(), &root, settings).await
+}
+
+/// `create_with` in `store`, under `root`.
+pub(crate) async fn create_in(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    settings: NamespaceSettings,
+) -> Result<()> {
     if let Some(head) = fyrr_reader::storage::optional_head(config).await? {
-        return repeat_create(config, store.as_ref(), &root, &head, &settings).await;
+        return repeat_create(config, store, root, &head, &settings).await;
     }
-    match create_new(config, store.as_ref(), &root, settings.clone()).await {
+    match create_new(config, store, root, settings.clone()).await {
         // A concurrent creation won: judge its settings as a repeated one.
         Err(WriterError::ImmutableObjectConflict) => {
             let head = fyrr_reader::storage::optional_head(config)
                 .await?
                 .ok_or(WriterError::ImmutableObjectConflict)?;
-            repeat_create(config, store.as_ref(), &root, &head, &settings).await
+            repeat_create(config, store, root, &head, &settings).await
         }
         result => result,
     }
@@ -151,8 +161,6 @@ async fn create_new(
     let mut debris = clear_to_create(store, root, &own).await?;
     while !debris.is_empty() {
         crate::io::bounded(&debris, |path| remove(store, path)).await?;
-        #[cfg(test)]
-        tests::debris_removed().await;
         debris = clear_to_create(store, root, &own).await?;
     }
     let head = new_head(config, store, root, &identity, &policy).await?;
@@ -501,33 +509,44 @@ pub async fn delete(
         return Err(WriterError::DeleteConfirmationInvalid);
     }
     let (store, root) = namespace_store(config)?;
+    delete_in(config, store, &root, export, confirm).await
+}
+
+/// `delete` in `store`, under `root`, once its confirmation holds.
+async fn delete_in(
+    config: &Config,
+    store: Arc<dyn ObjectStore>,
+    root: &Path,
+    export: Option<&std::path::Path>,
+    confirm: Option<&str>,
+) -> Result<serde_json::Value> {
     let published = fyrr_reader::storage::optional_head(config).await?.is_some();
-    let fenced = deletion_fence(config, store.as_ref(), &root)
+    let fenced = deletion_fence(config, store.as_ref(), root)
         .await?
         .is_some();
     // Without a head, a fence marks a deletion that is still under way, and
     // objects without one are the debris of an interrupted creation.
-    if !published && !fenced && store.list(Some(&root)).try_next().await?.is_none() {
+    if !published && !fenced && store.list(Some(root)).try_next().await?.is_none() {
         fence_removed(config).await?;
         return Ok(serde_json::json!({"deleted":true}));
     }
     if export.is_none() && confirm.is_none() {
-        let objects: Vec<_> = store.list(Some(&root)).try_collect().await?;
+        let objects: Vec<_> = store.list(Some(root)).try_collect().await?;
         return Ok(
             serde_json::json!({"dry_run":true,"objects":objects.len(),"bytes":objects.iter().map(|object|object.size).sum::<u64>()}),
         );
     }
     if !published && !fenced {
-        fence_debris(config, store.as_ref(), &root).await?;
+        fence_debris(config, store.as_ref(), root).await?;
     }
     let verified = if published {
-        unpublish(config, store.clone(), &root, export).await?
+        unpublish(config, store.clone(), root, export).await?
     } else if let Some(export) = export {
-        Some(verify_export(store.as_ref(), &root, None, export).await?)
+        Some(verify_export(store.as_ref(), root, None, export).await?)
     } else {
         None
     };
-    purge(config, store.as_ref(), &root, verified.as_ref()).await?;
+    purge(config, store.as_ref(), root, verified.as_ref()).await?;
     Ok(serde_json::json!({"deleted":true}))
 }
 
@@ -777,8 +796,6 @@ async fn purge(
                 break;
             }
             settled = true;
-            #[cfg(test)]
-            tests::settled().await;
             tokio::time::sleep(ttl).await;
             continue;
         }
@@ -1091,28 +1108,52 @@ pub(super) async fn refresh_policy(
 pub(crate) mod tests {
     use super::*;
 
-    /// Objects a test has appear right after a creation removed sidecars, before
-    /// it lists again: as a deletion's fence could.
-    pub(crate) static AFTER_DEBRIS: std::sync::Mutex<Vec<(Arc<dyn ObjectStore>, Path)>> =
-        std::sync::Mutex::new(Vec::new());
+    pub(crate) use super::create_in;
 
-    pub(super) async fn debris_removed() {
-        let objects = std::mem::take(&mut *AFTER_DEBRIS.lock().unwrap());
-        for (store, path) in objects {
-            store.put(&path, "{}".into()).await.unwrap();
-        }
-    }
-
-    /// Objects a test has appear once a deletion found the prefix empty, while
-    /// it waits to list it again: as a late sidecar could.
-    static AFTER_SETTLED: std::sync::Mutex<Vec<(Arc<dyn ObjectStore>, Path)>> =
-        std::sync::Mutex::new(Vec::new());
-
-    pub(super) async fn settled() {
-        let objects = std::mem::take(&mut *AFTER_SETTLED.lock().unwrap());
-        for (store, path) in objects {
-            store.put(&path, "x".into()).await.unwrap();
-        }
+    /// `store`, in which `late` appears once a deletion found the prefix `ns` empty but for its
+    /// fence, while it waits to list it again: as a late sidecar could. The state ends at 3 when
+    /// `late` was written after that, and a listing of `ns` found it.
+    fn late_after_settled(
+        store: Arc<dyn ObjectStore>,
+        ns: &Path,
+        late: Path,
+    ) -> (Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicU8>) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // 0: not yet settled; 1: `ns` listed with only its fence; 2: `late` written; 3: `late`
+        // listed. Each step follows the one before.
+        let state = Arc::new(AtomicU8::new(0));
+        let appeared = state.clone();
+        let fence = ns.clone().join(DELETE_FENCE);
+        let ns = ns.clone();
+        let hooked =
+            fyrr_reader::storage::hooked::Hooked::new(store).on_list(move |inner, prefix| {
+                let (state, fence, late, ns) =
+                    (state.clone(), fence.clone(), late.clone(), ns.clone());
+                async move {
+                    if state
+                        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        inner.put(&late, "x".into()).await?;
+                    }
+                    let listed: Vec<_> = inner.list(prefix.as_ref()).try_collect().await?;
+                    if prefix.as_ref() == Some(&ns) {
+                        let step = match listed.as_slice() {
+                            [only] if only.location == fence => (0, 1),
+                            _ if listed.iter().any(|object| object.location == late) => (2, 3),
+                            _ => (u8::MAX, u8::MAX),
+                        };
+                        let _ = state.compare_exchange(
+                            step.0,
+                            step.1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    Ok(listed)
+                }
+            });
+        (Arc::new(hooked), appeared)
     }
 
     /// A copy of every object of the namespace at `ns`, as an export is.
@@ -1152,22 +1193,36 @@ pub(crate) mod tests {
             let (config, root) = crate::lease::tests::created("export-sidecars").await;
             let (store, ns) = namespace_store(&config).unwrap();
             let export = export_of(&root, &config.namespace.name);
-            match case {
+            let mut late = None;
+            let deleting = match case {
                 "before" => {
                     store.put(&a_sidecar(&ns, b"1"), "x".into()).await.unwrap();
+                    store.clone()
                 }
-                "settled" => AFTER_SETTLED
-                    .lock()
-                    .unwrap()
-                    .push((store.clone(), a_sidecar(&ns, b"2"))),
+                "settled" => {
+                    let (hooked, appeared) =
+                        late_after_settled(store.clone(), &ns, a_sidecar(&ns, b"2"));
+                    late = Some(appeared);
+                    hooked
+                }
                 _ => {
                     unpublish(&config, store.clone(), &ns, Some(&export))
                         .await
                         .unwrap();
                     store.put(&a_sidecar(&ns, b"3"), "x".into()).await.unwrap();
+                    store.clone()
                 }
+            };
+            delete_in(&config, deleting, &ns, Some(&export), None)
+                .await
+                .unwrap();
+            if let Some(late) = late {
+                assert_eq!(
+                    late.load(std::sync::atomic::Ordering::Acquire),
+                    3,
+                    "no sidecar written after the prefix settled and listed again"
+                );
             }
-            delete(&config, Some(&export), None).await.unwrap();
             let left: Vec<_> = store.list(Some(&ns)).try_collect().await.unwrap();
             assert!(left.is_empty(), "{case}: {left:?}");
             let _ = std::fs::remove_dir_all(root);

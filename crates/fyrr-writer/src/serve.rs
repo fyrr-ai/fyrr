@@ -230,21 +230,22 @@ pub(crate) async fn run(
     directory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (ticks, ticked) = tokio::sync::watch::channel(0);
     let (reports, reported) = tokio::sync::mpsc::unbounded_channel();
-    let park = Arc::new(tokio::sync::RwLock::new(()));
+    // Between two rounds no turn or commit of a task holds a lease (admin paths and sync workers
+    // take theirs outside them): a test moves the clock only while every task is between two
+    // (`fyrr_core::clock::park`, test builds only).
+    let park = fyrr_core::clock::PARKS.then(Arc::default);
     let shared = Arc::new(namespace::Shared {
         config: loaded.config.clone(),
         scheduler: scheduler::Scheduler::new(&loaded.config.namespace.name),
         stop: stop.clone(),
         stop_admin: stop_admin.clone(),
         park: park.clone(),
+        observer: None,
         ticks: ticked,
         reports,
         timeout,
     });
-    // Between two rounds no turn or commit of a task holds a lease (admin paths and sync workers
-    // take theirs outside them): a test moves the clock only while every task is between two
-    // (`fyrr_core::clock::park`, test builds only).
-    let parks = fyrr_core::clock::PARKS.then(|| tokio::spawn(park_between_rounds(park)));
+    let parks = park.map(|park| tokio::spawn(park_between_rounds(park)));
     let mut timers = Some(namespace::Timers {
         timer,
         directory,
