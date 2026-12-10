@@ -10,13 +10,24 @@ pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
 
 pub(crate) mod index;
 
+/// Identifies this host boot and PID namespace so `reap_dead_commands` never
+/// deletes active scratch directories belonging to another PID namespace or
+/// host sharing `TMPDIR`.
+fn process_scope() -> Result<String> {
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_err(|_| ERROR)?;
+    let pid_ns = std::fs::read_link("/proc/self/ns/pid").map_err(|_| ERROR)?;
+    let input = format!("{}:{}", boot_id.trim(), pid_ns.to_string_lossy());
+    Ok(fyrr_core::limits::digest(input.as_bytes())[7..23].to_owned())
+}
+
 /// A sync worker holds no namespace lease and never removes another index.
 pub(crate) fn command_directory(config: &Config) -> Result<PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let base = base(config)?;
-    reap_dead_commands(&base)?;
+    let scope = process_scope()?;
+    reap_dead_commands(&base, &scope)?;
     let scratch = base.join(format!(
-        "command-{}-{}-{}",
+        "command-{scope}-{}-{}-{}",
         std::process::id(),
         fyrr_core::clock::now().timestamp_nanos_opt().ok_or(ERROR)?,
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -25,7 +36,7 @@ pub(crate) fn command_directory(config: &Config) -> Result<PathBuf> {
     Ok(scratch)
 }
 
-fn reap_dead_commands(base: &Path) -> Result<()> {
+fn reap_dead_commands(base: &Path, current_scope: &str) -> Result<()> {
     for entry in std::fs::read_dir(base).map_err(|_| ERROR)? {
         let entry = entry.map_err(|_| ERROR)?;
         let name = entry.file_name();
@@ -33,14 +44,15 @@ fn reap_dead_commands(base: &Path) -> Result<()> {
             continue;
         };
         let parts: Vec<_> = name.split('-').collect();
-        if parts.len() != 4
+        if parts.len() != 5
             || parts[0] != "command"
-            || parts[2].parse::<i64>().is_err()
-            || parts[3].parse::<u64>().is_err()
+            || parts[1] != current_scope
+            || parts[3].parse::<i64>().is_err()
+            || parts[4].parse::<u64>().is_err()
         {
             continue;
         }
-        let Ok(pid) = parts[1].parse::<u32>() else {
+        let Ok(pid) = parts[2].parse::<u32>() else {
             continue;
         };
         if pid == 0 {
@@ -72,6 +84,7 @@ fn reap_dead_commands(base: &Path) -> Result<()> {
 }
 
 fn base(config: &Config) -> Result<PathBuf> {
+    let uid = rustix::process::geteuid().as_raw();
     let base = if let Some(directory) = std::env::var_os("TMPDIR") {
         PathBuf::from(directory)
     } else {
@@ -80,17 +93,14 @@ fn base(config: &Config) -> Result<PathBuf> {
             .and_then(|mirror| mirror.parent().map(Path::to_owned))
             .ok_or(ERROR)?
     }
-    .join("fyrr-writer");
+    .join(format!("fyrr-writer-{uid}"));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&base)
         .map_err(|_| ERROR)?;
     let owner = std::fs::symlink_metadata(&base).map_err(|_| ERROR)?;
-    if !owner.is_dir()
-        || owner.mode() & 0o777 != 0o700
-        || owner.uid() != rustix::process::geteuid().as_raw()
-    {
+    if !owner.is_dir() || owner.mode() & 0o777 != 0o700 || owner.uid() != uid {
         return Err(ERROR);
     }
     Ok(base)
@@ -154,17 +164,30 @@ mod tests {
     fn command_start_reaps_dead_owners_and_preserves_live_owners() {
         let (config, root) = crate::lease::tests::local_config("scratch-reap");
         let base = base(&config).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        assert_eq!(
+            base.file_name().and_then(|name| name.to_str()),
+            Some(format!("fyrr-writer-{uid}").as_str())
+        );
+        let scope = process_scope().unwrap();
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
-        let dead = base.join(format!("command-{pid}-1-0"));
-        let live = base.join(format!("command-{}-2-0", std::process::id()));
+        let dead = base.join(format!("command-{scope}-{pid}-1-0"));
+        let live = base.join(format!("command-{scope}-{}-2-0", std::process::id()));
+        let foreign_scope = base.join(format!("command-0000000000000000-{pid}-3-0"));
         create(&dead).unwrap();
         create(&live).unwrap();
+        create(&foreign_scope).unwrap();
         let own = command_directory(&config).unwrap();
         assert!(!dead.exists());
         assert!(live.exists());
+        assert!(
+            foreign_scope.exists(),
+            "scratch directory of another PID namespace or host must not be reaped"
+        );
         std::fs::remove_dir(live).unwrap();
+        std::fs::remove_dir(foreign_scope).unwrap();
         std::fs::remove_dir(own).unwrap();
         let _ = std::fs::remove_dir_all(root);
     }

@@ -1,7 +1,7 @@
 //! Bounded worker result channel, process-group cleanup and memory limits.
 //! Provider stdout and stderr are discarded at the OS descriptor boundary.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
@@ -9,12 +9,12 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fyrr_core::connector::SyncKind;
+use ring::rand::{SecureRandom, SystemRandom};
 use rustix::process::{
-    Pid, Resource, Rlimit, Signal, WaitOptions, getpgrp, getpid, getppid,
+    Pid, Resource, Rlimit, Signal, WaitOptions, geteuid, getpgrp, getpid, getppid,
     kill_current_process_group, kill_process, kill_process_group, set_child_subreaper,
     set_parent_process_death_signal, setrlimit, waitpid,
 };
@@ -24,9 +24,10 @@ pub(crate) const POLL: Duration = Duration::from_millis(20);
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const DEFAULT_MEMORY: u64 = 2 << 30;
 pub(crate) const RESULT_MAX_BYTES: usize = 1 << 20;
-static NEXT: AtomicU64 = AtomicU64::new(0);
+const MAX_REJECTED_ACCEPTS: usize = 64;
+const WORKER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 // Only supervisor-created workers belong here. Hold the lock across spawn
-// and registration so orphan cleanup cannot mistake a new worker for an orphan.
+// and registration.
 static LIVE_WORKERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// Closed worker diagnostics: no provider-controlled free text crosses here.
@@ -138,11 +139,56 @@ pub(crate) fn command(job: &Job) -> io::Result<Command> {
     Ok(command)
 }
 
-/// Called first in a worker. DATA limits heap and anonymous mappings, without
-/// restricting the allocator's virtual address-space reservations. The limit
-/// is inherited by the Python provider host the worker starts, so it bounds
-/// provider memory in that process and again in this one.
-pub(crate) fn initialize() -> io::Result<()> {
+/// Kills and reaps any remaining children (including detached descendants
+/// adopted via subreaper) when a worker process finishes.
+pub(crate) struct WorkerCleanup;
+
+impl Drop for WorkerCleanup {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + WORKER_CLEANUP_TIMEOUT;
+        loop {
+            let children = direct_children_of(std::process::id());
+            if children.is_empty() {
+                break;
+            }
+            for child in &children {
+                if let Some(pid) = Pid::from_raw(*child as i32) {
+                    let _ = kill_process(pid, Signal::KILL);
+                    let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(
+                Duration::from_millis(1).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+    }
+}
+
+fn supervisor_pid() -> Option<Pid> {
+    std::env::var("FYRR_WORKER_RESULT").ok().and_then(|name| {
+        let (pid, _) = name.strip_prefix("fyrr-worker-")?.split_once('-')?;
+        Pid::from_raw(pid.parse().ok()?)
+    })
+}
+
+fn end_worker_group() -> ! {
+    // Only a group this worker leads: the supervisor starts each in its own.
+    if getpgrp() == getpid() {
+        let _ = kill_current_process_group(Signal::KILL);
+    }
+    std::process::exit(1);
+}
+
+/// Single-threaded worker process setup: redirects stdio to `/dev/null`,
+/// applies memory/core limits, installs subreaper for detached provider
+/// children, and exits immediately if the supervisor is already gone.
+///
+/// Spawns no threads so the caller can apply `writer.threads` before calling
+/// [`follow_supervisor`].
+pub(crate) fn initialize_process() -> io::Result<WorkerCleanup> {
     let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     rustix::stdio::dup2_stdout(&null)?;
     rustix::stdio::dup2_stderr(&null)?;
@@ -164,7 +210,13 @@ pub(crate) fn initialize() -> io::Result<()> {
             maximum: Some(0),
         },
     )?;
-    follow_supervisor()
+    set_child_subreaper(Some(Pid::INIT))?;
+    if let Some(supervisor) = supervisor_pid()
+        && getppid() != Some(supervisor)
+    {
+        end_worker_group();
+    }
+    Ok(WorkerCleanup)
 }
 
 /// Ends the worker's process group, the Python host and the provider's
@@ -173,22 +225,11 @@ pub(crate) fn initialize() -> io::Result<()> {
 /// `writer sync`) would leave it holding the source's cursor lease. The
 /// parent-death signal fires when the supervisor's spawning thread ends; each
 /// supervisor spawns and reaps its workers on one thread. The supervisor's PID
-/// is in the result socket name, `fyrr-worker-<pid>-<n>`; a worker started any
-/// other way is left alone.
-fn follow_supervisor() -> io::Result<()> {
-    let supervisor = std::env::var("FYRR_WORKER_RESULT").ok().and_then(|name| {
-        let (pid, _) = name.strip_prefix("fyrr-worker-")?.split_once('-')?;
-        Pid::from_raw(pid.parse().ok()?)
-    });
-    let Some(supervisor) = supervisor else {
+/// is in the result socket name, `fyrr-worker-<pid>-<token>`; a worker started
+/// any other way is left alone.
+pub(crate) fn follow_supervisor() -> io::Result<()> {
+    let Some(supervisor) = supervisor_pid() else {
         return Ok(());
-    };
-    let end = || {
-        // Only a group this worker leads: the supervisor starts each in its own.
-        if getpgrp() == getpid() {
-            let _ = kill_current_process_group(Signal::KILL);
-        }
-        std::process::exit(1);
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -202,12 +243,12 @@ fn follow_supervisor() -> io::Result<()> {
         // this thread takes the signal, or it would stay pending.
         unblock_terminate();
         runtime.block_on(ended.recv());
-        end();
+        end_worker_group();
     });
     set_parent_process_death_signal(Some(Signal::TERM))?;
     // A supervisor that died before the signal was set is no longer the parent.
     if getppid() != Some(supervisor) {
-        end();
+        end_worker_group();
     }
     Ok(())
 }
@@ -225,6 +266,144 @@ fn unblock_terminate() {
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGTERM);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// Unpredictable Linux abstract socket name carrying the supervisor PID prefix.
+fn result_socket_name() -> io::Result<String> {
+    let mut token = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut token)
+        .map_err(|_| io::Error::other("system randomness unavailable"))?;
+    Ok(format!(
+        "fyrr-worker-{}-{}",
+        std::process::id(),
+        hex::encode(token)
+    ))
+}
+
+/// `(pgrp, starttime)` from `/proc/<pid>/stat`, or `None` if the process is gone.
+fn proc_stat(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let pgrp: u32 = fields.nth(2)?.parse().ok()?;
+    let starttime: u64 = fields.nth(16)?.parse().ok()?;
+    Some((pgrp, starttime))
+}
+
+fn direct_children_of(pid: u32) -> Vec<u32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for task in tasks.flatten() {
+        let Ok(text) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for child in text.split_whitespace() {
+            if let Ok(child_pid) = child.parse::<u32>() {
+                found.push(child_pid);
+            }
+        }
+    }
+    found
+}
+
+/// Walks the live descendant tree rooted at `root_pid`, recording
+/// `(pid -> starttime)` so later signals cannot hit a reused PID.
+pub(crate) fn descendants_of(root_pid: u32) -> BTreeMap<u32, u64> {
+    let mut collected = BTreeMap::new();
+    extend_descendants(&mut collected, root_pid);
+    collected
+}
+
+/// Adds any newly discovered descendants of `root_pid` to `collected`.
+pub(crate) fn extend_descendants(collected: &mut BTreeMap<u32, u64>, root_pid: u32) {
+    let mut stack = vec![root_pid];
+    let mut visited = BTreeSet::from([root_pid]);
+    while let Some(current) = stack.pop() {
+        for child in direct_children_of(current) {
+            if visited.insert(child) {
+                if let Some((_, starttime)) = proc_stat(child) {
+                    collected.entry(child).or_insert(starttime);
+                }
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// Sends `SIGKILL` to every recorded `(pid, starttime)` descendant that still
+/// matches its recorded start time, collecting any grandchildren before killing.
+pub(crate) fn kill_verified_descendants(descendants: &mut BTreeMap<u32, u64>) {
+    let seeds: Vec<u32> = descendants.keys().copied().collect();
+    for seed in seeds {
+        extend_descendants(descendants, seed);
+    }
+    for (&pid, &expected_start) in descendants.iter() {
+        if proc_stat(pid).is_some_and(|(_, start)| start == expected_start)
+            && let Some(raw) = Pid::from_raw(pid as i32)
+        {
+            let _ = kill_process(raw, Signal::KILL);
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn peer_cred(stream: &UnixStream) -> io::Result<libc::ucred> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    // SAFETY: `stream.as_raw_fd()` is a valid Unix domain socket, `cred` is
+    // aligned and writable for `len` bytes, and `len` is initialized to
+    // `size_of::<libc::ucred>()`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(cred)
+}
+
+/// Authenticates a peer connecting to a worker's abstract result socket.
+/// Rejects any other UID and any live same-UID process outside the worker's
+/// process group.
+fn peer_authorized(stream: &UnixStream, worker_pid: u32) -> bool {
+    let Ok(cred) = peer_cred(stream) else {
+        return false;
+    };
+    if cred.uid != geteuid().as_raw() || cred.pid <= 0 {
+        return false;
+    }
+    let peer_pid = cred.pid as u32;
+    if peer_pid == worker_pid {
+        return true;
+    }
+    // Reject any live process outside this worker's process group.
+    match proc_stat(peer_pid) {
+        Some((pgrp, _)) => pgrp == worker_pid,
+        None => true,
+    }
+}
+
+fn unregister_worker(pid: u32) {
+    if let Ok(mut live) = LIVE_WORKERS.lock() {
+        live.remove(&pid);
     }
 }
 
@@ -271,6 +450,7 @@ pub(crate) struct Running {
     invalid: bool,
     eof: bool,
     group_killed: bool,
+    reaped: bool,
     cleaned: bool,
     kill_at: Instant,
     deadline: Instant,
@@ -283,11 +463,7 @@ impl Running {
         let mut live = LIVE_WORKERS
             .lock()
             .map_err(|_| io::Error::other("worker registry unavailable"))?;
-        let name = format!(
-            "fyrr-worker-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        let name = result_socket_name()?;
         let listener = UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name)?)?;
         listener.set_nonblocking(true)?;
         let child = command(job)?
@@ -307,6 +483,7 @@ impl Running {
             invalid: false,
             eof: false,
             group_killed: false,
+            reaped: false,
             cleaned: false,
             kill_at,
             deadline,
@@ -327,14 +504,27 @@ impl Running {
     fn drain(&mut self) -> io::Result<()> {
         let stream = match &mut self.stream {
             Some(stream) => stream,
-            vacant @ None => match self.listener.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(true)?;
-                    vacant.insert(stream)
+            vacant @ None => {
+                let mut accepted = None;
+                for _ in 0..MAX_REJECTED_ACCEPTS {
+                    match self.listener.accept() {
+                        Ok((stream, _)) => {
+                            if peer_authorized(&stream, self.child.id()) {
+                                stream.set_nonblocking(true)?;
+                                accepted = Some(stream);
+                                break;
+                            }
+                            // Unauthorized peer: drop without consuming the slot.
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
-            },
+                let Some(stream) = accepted else {
+                    return Ok(());
+                };
+                vacant.insert(stream)
+            }
         };
         let mut buffer = [0u8; 8192];
         while Instant::now() < self.deadline && !self.invalid {
@@ -360,8 +550,9 @@ impl Running {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if let Some(status) = self.child.try_wait()? {
-            // Kill descendants even after success. Never join a blocking pipe reader.
-            self.cleanup()?;
+            self.reaped = true;
+            unregister_worker(self.child.id());
+            self.cleaned = true;
             self.drain()?;
             if self.eof || self.invalid || Instant::now() >= self.deadline {
                 let result = if self.invalid || !self.eof {
@@ -386,52 +577,59 @@ impl Running {
         Ok(None)
     }
 
-    /// Reap the worker, then all adopted descendants, including those that
-    /// detached with setsid. Killing an adopted parent can reveal another
-    /// generation, so enumerate every thread's children again until empty.
+    /// Freezes and collects the worker's own descendant tree (including
+    /// `setsid`-detached children), kills them and the worker's process group,
+    /// and reaps only the worker and its own verified descendants — never
+    /// unrelated children of this process.
     fn cleanup(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
         }
+        let mut descendants = BTreeMap::new();
+        if !self.reaped && !self.group_killed {
+            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
+                let _ = kill_process_group(pid, Signal::STOP);
+            }
+            // Freeze detached descendants as we discover them so they cannot
+            // fork grandchildren before we kill them.
+            loop {
+                let before = descendants.len();
+                extend_descendants(&mut descendants, self.child.id());
+                for (&pid, &expected_start) in &descendants {
+                    if proc_stat(pid).is_some_and(|(_, start)| start == expected_start)
+                        && let Some(raw) = Pid::from_raw(pid as i32)
+                    {
+                        let _ = kill_process(raw, Signal::STOP);
+                    }
+                }
+                if descendants.len() == before {
+                    break;
+                }
+            }
+        }
         self.kill_group();
+        kill_verified_descendants(&mut descendants);
         loop {
-            let reaped = self.child.try_wait()?.is_some();
-            let mut live = LIVE_WORKERS
-                .lock()
-                .map_err(|_| io::Error::other("worker registry unavailable"))?;
-            if reaped {
-                live.remove(&self.child.id());
+            if !self.reaped && self.child.try_wait()?.is_some() {
+                self.reaped = true;
+                unregister_worker(self.child.id());
             }
-            let mut orphans = BTreeSet::new();
-            for task in std::fs::read_dir("/proc/self/task")? {
-                let path = task?.path().join("children");
-                let text = match std::fs::read_to_string(path) {
-                    Ok(text) => text,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
-                };
-                for pid in text.split_whitespace() {
-                    let pid: u32 = pid.parse().map_err(|_| io::ErrorKind::InvalidData)?;
-                    if !live.contains(&pid) {
-                        orphans.insert(pid);
-                    }
+            descendants.retain(|&pid, &mut expected_start| {
+                if !proc_stat(pid).is_some_and(|(_, start)| start == expected_start) {
+                    return false;
                 }
-            }
-            for pid in &orphans {
-                if let Some(pid) = Pid::from_raw(*pid as i32) {
-                    let _ = kill_process(pid, Signal::KILL);
-                    match waitpid(Some(pid), WaitOptions::NOHANG) {
-                        Ok(_) | Err(rustix::io::Errno::CHILD) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                if let Some(raw) = Pid::from_raw(pid as i32) {
+                    let _ = kill_process(raw, Signal::KILL);
+                    let _ = waitpid(Some(raw), WaitOptions::NOHANG);
                 }
-            }
-            drop(live);
-            if reaped && orphans.is_empty() {
+                proc_stat(pid).is_some_and(|(_, start)| start == expected_start)
+            });
+            if self.reaped && descendants.is_empty() {
                 self.cleaned = true;
                 return Ok(());
             }
             if Instant::now() >= self.deadline {
+                unregister_worker(self.child.id());
                 return Err(io::ErrorKind::TimedOut.into());
             }
             std::thread::sleep(
@@ -455,6 +653,7 @@ impl Drop for Running {
     fn drop(&mut self) {
         // Also covers parent channel/read errors and early returns. No blocking wait.
         let _ = self.cleanup();
+        unregister_worker(self.child.id());
     }
 }
 
@@ -468,3 +667,133 @@ pub(crate) fn codes() -> impl Iterator<Item = &'static str> {
 #[cfg(test)]
 #[path = "worker_codes_tests.rs"]
 mod codes_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_socket_name_is_unpredictable_and_keeps_supervisor_pid_prefix() {
+        let prefix = format!("fyrr-worker-{}-", std::process::id());
+        let first = result_socket_name().unwrap();
+        let second = result_socket_name().unwrap();
+        assert_ne!(first, second);
+        for name in [&first, &second] {
+            let token = name.strip_prefix(&prefix).expect("supervisor PID prefix");
+            assert_eq!(token.len(), 32);
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+    }
+
+    #[test]
+    fn drain_rejects_unauthorized_peer_without_consuming_accept_slot() {
+        let name = result_socket_name().unwrap();
+        let address = SocketAddr::from_abstract_name(&name).unwrap();
+        let listener = UnixListener::bind_addr(&address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let python = crate::repo().join("connectors/.venv/bin/python");
+        assert!(python.exists(), "run scripts/doctor");
+        let script = r#"
+import os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("\0" + os.environ["FYRR_WORKER_RESULT"])
+s.sendall(b"real-worker-result")
+s.close()
+"#;
+        // Connect first from this test process (different process group from
+        // the worker child) to simulate an unauthorized local peer.
+        let mut rogue = UnixStream::connect_addr(&address).unwrap();
+        rogue.write_all(b"forged").unwrap();
+        drop(rogue);
+
+        let child = Command::new(&python)
+            .args(["-P", "-c", script])
+            .env("FYRR_WORKER_RESULT", &name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let running = Running {
+            child,
+            listener,
+            stream: None,
+            result: Vec::new(),
+            invalid: false,
+            eof: false,
+            group_killed: false,
+            reaped: false,
+            cleaned: false,
+            kill_at: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + Duration::from_secs(10),
+            timeout: Duration::from_secs(10),
+        };
+        let outcome = running.wait().unwrap();
+        assert_eq!(
+            outcome.result_line(),
+            Some(b"real-worker-result".as_slice())
+        );
+    }
+
+    #[test]
+    fn cleanup_preserves_non_worker_children_and_clears_live_workers_on_timeout() {
+        let mut innocent = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let name = result_socket_name().unwrap();
+        let listener =
+            UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let worker_child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let worker_pid = worker_child.id();
+        LIVE_WORKERS.lock().unwrap().insert(worker_pid);
+
+        let mut running = Running {
+            child: worker_child,
+            listener,
+            stream: None,
+            result: Vec::new(),
+            invalid: false,
+            eof: false,
+            // Skip kill_group on the first cleanup call to trigger TimedOut
+            // deterministically while the worker child is still running.
+            group_killed: true,
+            reaped: false,
+            cleaned: false,
+            kill_at: Instant::now() - Duration::from_secs(1),
+            deadline: Instant::now() - Duration::from_secs(1),
+            timeout: Duration::ZERO,
+        };
+        let error = running.cleanup().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            !LIVE_WORKERS.lock().unwrap().contains(&worker_pid),
+            "LIVE_WORKERS leaked worker PID on cleanup timeout"
+        );
+
+        // Now perform actual cleanup of the worker and verify the non-worker
+        // child survives untouched.
+        running.group_killed = false;
+        running.deadline = Instant::now() + Duration::from_secs(5);
+        running.cleanup().unwrap();
+        assert!(
+            innocent.try_wait().unwrap().is_none(),
+            "cleanup killed an unrelated non-worker child process"
+        );
+        let _ = innocent.kill();
+        let _ = innocent.wait();
+    }
+}

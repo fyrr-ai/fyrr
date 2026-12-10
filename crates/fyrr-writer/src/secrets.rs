@@ -27,6 +27,34 @@ fn environment() -> impl fyrr_core::config::Environment {
     }
 }
 
+/// Overwrites every byte of `bytes` with zero using volatile writes and a
+/// compiler fence so LLVM cannot dead-store-eliminate the wipe.
+#[allow(unsafe_code)]
+fn wipe_bytes(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed `&mut u8`.
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// RAII guard that wipes its byte buffer on drop, including early `?` returns.
+struct SecretBytes<T: AsMut<[u8]>>(T);
+
+impl<T: AsRef<[u8]> + AsMut<[u8]>> std::ops::Deref for SecretBytes<T> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl<T: AsMut<[u8]>> Drop for SecretBytes<T> {
+    fn drop(&mut self) {
+        wipe_bytes(self.0.as_mut());
+    }
+}
+
 fn key(config: &Config) -> Result<(aead::LessSafeKey, String)> {
     let secret = config
         .identity
@@ -35,14 +63,14 @@ fn key(config: &Config) -> Result<(aead::LessSafeKey, String)> {
         .ok_or(WriterError::EncryptionKeyMissing)?
         .resolve(&environment())
         .map_err(|_| WriterError::EncryptionKeyMissing)?;
-    let mut bytes = hex::decode(secret.expose()).map_err(|_| WriterError::EncryptionKeyInvalid)?;
+    let bytes =
+        SecretBytes(hex::decode(secret.expose()).map_err(|_| WriterError::EncryptionKeyInvalid)?);
     if bytes.len() != 32 {
         return Err(WriterError::EncryptionKeyInvalid);
     }
     let id = fyrr_core::limits::digest(&bytes)[7..].to_owned();
     let key = aead::UnboundKey::new(&aead::AES_256_GCM, &bytes)
         .map_err(|_| WriterError::EncryptionKeyInvalid)?;
-    bytes.fill(0);
     Ok((aead::LessSafeKey::new(key), id))
 }
 fn aad(config: &Config, path: &Path, version: fyrr_core::SchemaVersion) -> String {
@@ -75,11 +103,14 @@ pub(crate) fn seal(
     SystemRandom::new()
         .fill(&mut nonce)
         .map_err(|_| WriterError::EncryptionUnavailable)?;
-    let mut bytes = plaintext.to_vec();
+    let mut bytes = SecretBytes(Vec::with_capacity(
+        plaintext.len().saturating_add(aead::AES_256_GCM.tag_len()),
+    ));
+    bytes.0.extend_from_slice(plaintext);
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
         aead::Aad::from(aad(config, path, EncryptedSecret::VERSION).as_bytes()),
-        &mut bytes,
+        &mut bytes.0,
     )
     .map_err(|_| WriterError::EncryptionUnavailable)?;
     Ok(EncryptedSecret {
@@ -87,7 +118,7 @@ pub(crate) fn seal(
         algorithm: "aes-256-gcm".into(),
         key_id,
         nonce: hex::encode(nonce),
-        ciphertext: hex::encode(bytes),
+        ciphertext: hex::encode(&*bytes),
     })
 }
 /// Whether `config` has a usable encryption key, before anything is sealed.
@@ -106,13 +137,14 @@ pub fn open(config: &Config, path: &Path, envelope: &EncryptedSecret) -> Result<
         .map_err(|_| WriterError::EncryptedInputInvalid)?
         .try_into()
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
-    let mut bytes =
-        hex::decode(&envelope.ciphertext).map_err(|_| WriterError::EncryptedInputInvalid)?;
+    let mut bytes = SecretBytes(
+        hex::decode(&envelope.ciphertext).map_err(|_| WriterError::EncryptedInputInvalid)?,
+    );
     let plaintext = key
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce),
             aead::Aad::from(aad(config, path, envelope.schema_version).as_bytes()),
-            &mut bytes,
+            &mut bytes.0,
         )
         .map_err(|_| WriterError::EncryptedInputInvalid)?;
     Ok(plaintext.to_vec())
@@ -222,12 +254,11 @@ async fn held(
             let version = crate::lease::version_of(&object.meta);
             let held = parse_sealed(object, SEAL_MAX).await?;
             crate::lease::rewritten::<EncryptedSecret>(held.schema_version)?;
-            Ok(
-                match open(config, path, &held)? == secret.expose().as_bytes() {
-                    true => Held::Same,
-                    false => Held::Other(version),
-                },
-            )
+            let plaintext = SecretBytes(open(config, path, &held)?);
+            Ok(match &*plaintext == secret.expose().as_bytes() {
+                true => Held::Same,
+                false => Held::Other(version),
+            })
         }
         Err(object_store::Error::NotFound { .. }) => Ok(Held::Missing),
         Err(_) => Err(WriterError::StorageUnavailable),
@@ -245,7 +276,11 @@ pub(crate) async fn credential_put(
     name: &str,
     from: &str,
 ) -> Result<serde_json::Value> {
-    if name.is_empty() || name.len() > 256 || from.is_empty() || from.len() > 256 {
+    if name.is_empty()
+        || name.len() > 256
+        || from.len() > 256
+        || !fyrr_core::config::valid_env_name(from)
+    {
         return Err(WriterError::CredentialReferenceInvalid);
     }
     let secret = SecretRef { env: from.into() }
@@ -504,7 +539,18 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_credential_without_a_reference_or_that_is_not_text_is_refused() {
         let config = sealing("FYRR_CODES_CREDENTIALS", Some(&"ab".repeat(32)));
-        for (name, from) in [("", "FYRR_X"), ("name", ""), (&"n".repeat(257), "FYRR_X")] {
+        let too_long_name = "n".repeat(257);
+        let too_long_env = "A".repeat(257);
+        for (name, from) in [
+            ("", "FYRR_X"),
+            ("name", ""),
+            (too_long_name.as_str(), "FYRR_X"),
+            ("name", "lower"),
+            ("name", "1BAD"),
+            ("name", "A=B"),
+            ("name", "A-B"),
+            ("name", too_long_env.as_str()),
+        ] {
             assert_eq!(
                 credential_put(&config, name, from).await.unwrap_err(),
                 WriterError::CredentialReferenceInvalid,
@@ -530,5 +576,24 @@ pub(crate) mod tests {
             resolve(&config, &stored).await.unwrap_err(),
             WriterError::CredentialInvalid
         );
+    }
+
+    #[test]
+    fn secret_bytes_guard_wipes_on_normal_and_early_error_drop() {
+        let mut normal = [0xAAu8; 32];
+        {
+            let guard = SecretBytes(&mut normal[..]);
+            assert_eq!(&*guard, &[0xAAu8; 32]);
+        }
+        assert_eq!(normal, [0u8; 32]);
+
+        let mut early = [0x55u8; 32];
+        let failed: std::result::Result<(), ()> = (|| {
+            let _guard = SecretBytes(&mut early[..]);
+            Err(())?;
+            Ok(())
+        })();
+        assert!(failed.is_err());
+        assert_eq!(early, [0u8; 32]);
     }
 }

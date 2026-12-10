@@ -1,8 +1,9 @@
 //! `writer.threads` bounds every CPU pool through variables that the libraries
 //! read from the environment once per process.
 //!
-//! They are set before the first thread exists, and nothing else writes the
-//! environment. Worker subprocesses inherit them and apply them again.
+//! They are set only while the process is single-threaded, and nothing else
+//! writes the environment. Worker subprocesses inherit them and apply them
+//! before spawning any thread.
 
 /// Environment settings that bound the pools for `threads` CPU threads, and
 /// the full-text build workers for the same bound.
@@ -34,28 +35,49 @@ pub(crate) fn pools(threads: usize) -> Pools {
     }
 }
 
+/// Whether this process currently has exactly one OS thread.
+fn single_threaded() -> bool {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return false;
+    };
+    let mut count = 0usize;
+    for entry in tasks {
+        if entry.is_err() {
+            return false;
+        }
+        count += 1;
+        if count > 1 {
+            return false;
+        }
+    }
+    count == 1
+}
+
 /// Applies `writer.threads` to the process; absent changes nothing.
 ///
-/// Call it before the first Tokio runtime, Lance call or other thread of the
-/// process.
+/// Must be called before the first Tokio runtime, Lance call or other thread
+/// of the process. Returns `false` without mutating the environment if more
+/// than one OS thread already exists.
 #[allow(unsafe_code)]
-pub(crate) fn apply(writer: &fyrr_core::config::WriterConfig) {
+pub(crate) fn apply(writer: &fyrr_core::config::WriterConfig) -> bool {
     let Some(threads) = writer.threads else {
-        return;
+        return true;
     };
+    if !single_threaded() {
+        return false;
+    }
     for (name, value) in pools(threads).env {
-        // SAFETY: no other thread reads or writes the environment now. The
-        // callers run before any runtime, Lance call or pool thread starts. In
-        // a worker, `worker::initialize` has started one thread before: it
-        // only waits for `SIGTERM` on a runtime built before it, then kills
-        // its group and exits, and reads no environment.
+        // SAFETY: `single_threaded()` just confirmed this process has exactly
+        // one OS thread (`/proc/self/task` has one entry), so no other thread
+        // can read or write the process environment concurrently.
         unsafe { std::env::set_var(name, value) };
     }
+    true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::pools;
+    use super::{apply, pools};
 
     #[test]
     fn threads_size_every_pool_and_the_full_text_workers() {
@@ -72,5 +94,29 @@ mod tests {
         assert_eq!(pools.fts_workers, 4);
         assert_eq!(super::pools(1).fts_workers, 1);
         assert_eq!(super::pools(3).fts_workers, 1);
+    }
+
+    #[test]
+    fn apply_refuses_to_mutate_environment_when_multithreaded() {
+        let config = fyrr_core::config::WriterConfig {
+            threads: Some(2),
+            ..Default::default()
+        };
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let applied = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                ready_tx.send(()).unwrap();
+                let _ = stop_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            let applied = apply(&config);
+            let _ = stop_tx.send(());
+            applied
+        });
+        assert!(
+            !applied,
+            "apply must not call set_var in a multi-threaded process"
+        );
     }
 }

@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// SQLite's documented `SQLITE_MAX_PAGE_COUNT` (`(1 << 30) - 1`), safely
+/// positive in SQLite's signed `int` `OP_MaxPgcnt` / `sqlite3PagerPagecount`.
+const MAX_PAGE_COUNT: u32 = 1_073_741_823;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Evidence {
     Preparation,
@@ -29,7 +33,7 @@ impl Drop for Index {
             *db = None;
         }
         if self.remove_directory {
-            let _ = std::fs::remove_dir(&self.scratch);
+            let _ = std::fs::remove_dir_all(&self.scratch);
         }
     }
 }
@@ -62,7 +66,7 @@ impl Index {
         db.execute_batch(&format!(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
              PRAGMA locking_mode=EXCLUSIVE; PRAGMA page_size=4096;
-             PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
+             PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;
              PRAGMA max_page_count={CAP};
              CREATE TABLE evidence(kind INTEGER, key TEXT, value BLOB,
                  PRIMARY KEY(kind,key)) WITHOUT ROWID;"
@@ -128,6 +132,23 @@ pub(crate) struct Open<'a> {
     db: &'a Connection,
 }
 
+fn next_page_cap(pages: u32, cap: u32, bytes: usize) -> Result<Option<u32>> {
+    let needed = u32::try_from(bytes / 4096 + 1)
+        .map_err(|_| ERROR)?
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(16))
+        .ok_or(ERROR)?;
+    let required = pages.checked_add(needed).ok_or(ERROR)?;
+    if required < cap {
+        return Ok(None);
+    }
+    let next = required
+        .checked_add(2048)
+        .filter(|n| *n <= MAX_PAGE_COUNT)
+        .ok_or(ERROR)?;
+    Ok(Some(next))
+}
+
 impl Open<'_> {
     fn reserve(&self, bytes: usize) -> Result<()> {
         let db = self.db;
@@ -135,21 +156,15 @@ impl Open<'_> {
             .pragma_query_value(None, "page_count", |row| row.get(0))
             .map_err(|_| ERROR)?;
         let cap = self.index.cap.load(Ordering::Relaxed);
-        let needed = u32::try_from(bytes / 4096 + 1)
-            .map_err(|_| ERROR)?
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(16))
-            .ok_or(ERROR)?;
-        let required = pages.checked_add(needed).ok_or(ERROR)?;
-        if required >= cap {
-            let next = required
-                .checked_add(2048)
-                .filter(|n| *n < u32::MAX)
-                .ok_or(ERROR)?;
+        if let Some(next) = next_page_cap(pages, cap, bytes)? {
             check_space(&self.index.scratch, u64::from(next - cap) * 4096)?;
-            db.pragma_update(None, "max_page_count", next)
+            let actual: u32 = db
+                .pragma_update_and_check(None, "max_page_count", next, |row| row.get(0))
                 .map_err(|_| ERROR)?;
-            self.index.cap.store(next, Ordering::Relaxed);
+            if actual < next {
+                return Err(ERROR);
+            }
+            self.index.cap.store(actual, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -299,5 +314,37 @@ mod tests {
         assert!(Index::open(directory.clone(), true).is_err());
         assert!(!directory.exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drop_removes_non_empty_scratch_directory_and_uses_memory_temp_store() {
+        let (index, root) = index();
+        let temp_store: i64 = index
+            .with_db(|db| {
+                db.pragma_query_value(None, "temp_store", |row| row.get(0))
+                    .map_err(|_| ERROR)
+            })
+            .unwrap();
+        assert_eq!(temp_store, 2, "temp_store must be MEMORY (2)");
+        let scratch = index.scratch.clone();
+        std::fs::write(scratch.join("leftover.tmp"), b"temp").unwrap();
+        drop(index);
+        assert!(
+            !scratch.exists(),
+            "Drop must remove non-empty scratch directory"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn page_cap_is_bounded_by_sqlite_max_page_count() {
+        assert_eq!(
+            next_page_cap(MAX_PAGE_COUNT - 10, MAX_PAGE_COUNT - 10, 4096),
+            Err(ERROR)
+        );
+        assert_eq!(
+            next_page_cap(MAX_PAGE_COUNT - 3000, MAX_PAGE_COUNT - 3000, 4096),
+            Ok(Some(MAX_PAGE_COUNT - 3000 + 20 + 2048))
+        );
     }
 }
