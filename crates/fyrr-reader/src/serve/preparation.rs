@@ -187,11 +187,6 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            context
-                .cache
-                .lock()
-                .map_err(|_| AuthorizationUnavailable)?
-                .retain_content(pointer.lance_version);
             let mut prepared = PreparedReader::open_shared(
                 config,
                 Some((

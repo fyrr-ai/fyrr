@@ -73,7 +73,7 @@ async fn submit(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
-            queued: Arc::default(),
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + deadline,
@@ -501,7 +501,7 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
-            queued: Arc::default(),
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + Duration::from_secs(60),
