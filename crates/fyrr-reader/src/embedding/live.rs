@@ -3,7 +3,8 @@ use super::validate;
 use super::{EmbeddingError::*, Result};
 use crate::provider::BodyError;
 use fyrr_core::config::{DenseElement, EmbeddingConfig, EmbeddingRole, ProcessEnvironment};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::hash::BuildHasher;
 use std::sync::{
     Arc,
@@ -15,6 +16,13 @@ use tokio::time::Instant;
 
 /// Retries after the first attempt of a provider call.
 const MAX_RETRIES: u32 = 3;
+
+/// Largest non-200 response body drained so HTTP/1.1 keep-alive connections
+/// return to the pool without buffering unbounded error bodies.
+const MAX_ERROR_BODY_DRAIN: usize = 64 * 1024;
+
+/// Largest model catalog response accepted during verification.
+const CATALOG_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a final answer other than `200` is: a refusal that asking again does not
 /// change (the request, the key, the model or the endpoint is wrong), or the
@@ -46,7 +54,7 @@ pub struct EmbeddingClient {
     http: Arc<crate::provider::RuntimeHttp>,
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
-    /// Attempts asked again: answered 429 or 5xx, or failed in transport.
+    /// Retry attempts started after a 429, 5xx, transport failure or timeout.
     retried: AtomicU64,
     pool: Option<Arc<Semaphore>>,
 }
@@ -58,6 +66,16 @@ impl std::fmt::Debug for EmbeddingClient {
             .field("reserved_microusd", &self.reserved_microusd())
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Serialize)]
+struct EmbeddingRequest<'a> {
+    model: &'a str,
+    input: Vec<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dimensions: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +121,7 @@ impl EmbeddingClient {
     pub(crate) fn http(timeout: Duration) -> Option<reqwest::Client> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(timeout.min(Duration::from_secs(5)))
             .timeout(timeout)
             .build()
             .ok()
@@ -144,8 +163,8 @@ impl EmbeddingClient {
         self.reserved = spent;
         self
     }
-    /// The attempts of this client that the provider answered with 429 or
-    /// 5xx, or that failed in transport: those it asks again.
+    /// Retry attempts this client has started after a 429, 5xx, transport
+    /// failure or timeout.
     pub fn retried(&self) -> u64 {
         self.retried.load(Ordering::Relaxed)
     }
@@ -190,19 +209,19 @@ impl EmbeddingClient {
     }
     async fn request(
         &self,
-        path: &str,
-        body: Option<&serde_json::Value>,
+        url: &reqwest::Url,
+        body: Option<&hyper::body::Bytes>,
         maximum: usize,
         stats: &mut ProviderStats,
         deadline: Instant,
     ) -> Result<(u16, Vec<u8>, Option<Duration>)> {
-        let url = fyrr_core::config::embedding_url(&self.config.endpoint, path)
-            .ok_or(EmbeddingConfigurationInvalid)?;
         let http = self.http.client().ok_or(EmbeddingProviderUnavailable)?;
         let mut request = if let Some(body) = body {
-            http.post(url).json(body)
+            http.post(url.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
         } else {
-            http.get(url)
+            http.get(url.clone())
         };
         if let Some(key) = &self.config.api_key {
             let secret = key
@@ -218,55 +237,54 @@ impl EmbeddingClient {
         if body.is_some() {
             stats.embedding_calls += 1;
         }
-        async {
-            let response = request.send().await.map_err(|error| {
-                if error.is_timeout() {
-                    EmbeddingTimeout
-                } else {
-                    EmbeddingProviderUnavailable
-                }
-            })?;
-            let status = response.status().as_u16();
-            if status != 200 {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(retry_after_delay);
-                return Ok((status, Vec::new(), retry_after));
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                EmbeddingTimeout
+            } else {
+                EmbeddingProviderUnavailable
             }
-            let bytes = crate::provider::bounded_body(response, maximum)
-                .await
-                .map_err(|error| match error {
-                    BodyError::Transport => EmbeddingProviderUnavailable,
-                    BodyError::TooLarge => EmbeddingResponseInvalid,
-                })?;
-            Ok((status, bytes, None))
+        })?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(retry_after_delay);
+            crate::provider::drain_body(response, MAX_ERROR_BODY_DRAIN, deadline).await;
+            return Ok((status, Vec::new(), retry_after));
         }
-        .await
+        let bytes = crate::provider::bounded_body(response, maximum)
+            .await
+            .map_err(|error| match error {
+                BodyError::Transport => EmbeddingProviderUnavailable,
+                BodyError::Timeout => EmbeddingTimeout,
+                BodyError::TooLarge => EmbeddingResponseInvalid,
+            })?;
+        Ok((status, bytes, None))
     }
     async fn send(
         &self,
         path: &str,
-        body: Option<&serde_json::Value>,
+        body: Option<&hyper::body::Bytes>,
         maximum: usize,
         stats: &mut ProviderStats,
         deadline: Instant,
     ) -> Result<(u16, Vec<u8>)> {
+        let url = fyrr_core::config::embedding_url(&self.config.endpoint, path)
+            .ok_or(EmbeddingConfigurationInvalid)?;
         let mut last = EmbeddingProviderUnavailable;
         for attempt in 0..=MAX_RETRIES {
             if Instant::now() >= deadline {
                 return Err(EmbeddingTimeout);
             }
-            let retry_after = match self.request(path, body, maximum, stats, deadline).await {
+            let retry_after = match self.request(&url, body, maximum, stats, deadline).await {
                 Ok((status, _, retry_after)) if status == 429 || status >= 500 => {
-                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = EmbeddingProviderUnavailable;
                     retry_after
                 }
                 Ok((status, bytes, _)) => return Ok((status, bytes)),
                 Err(code @ (EmbeddingProviderUnavailable | EmbeddingTimeout)) => {
-                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = code;
                     None
                 }
@@ -286,6 +304,10 @@ impl EmbeddingClient {
                     .filter(|wake| *wake < deadline)
                     .ok_or(EmbeddingTimeout)?;
                 tokio::time::sleep_until(wake).await;
+                if Instant::now() >= deadline {
+                    return Err(EmbeddingTimeout);
+                }
+                self.retried.fetch_add(1, Ordering::Relaxed);
             }
         }
         Err(last)
@@ -312,12 +334,19 @@ impl EmbeddingClient {
         if *verified {
             return Ok(());
         }
-        let _memory = self.reserve_memory(4 * 1024 * 1024 * 8)?;
+        // Buffered catalog JSON plus decoded model IDs (no intermediate Value DOM).
+        let _memory = self.reserve_memory(CATALOG_MAX_BYTES * 2)?;
         let (status, bytes) = self
-            .send("embeddings/models", None, 4 * 1024 * 1024, stats, deadline)
+            .send(
+                "embeddings/models",
+                None,
+                CATALOG_MAX_BYTES,
+                stats,
+                deadline,
+            )
             .await?;
         let (status, bytes) = if status == 404 {
-            self.send("models", None, 4 * 1024 * 1024, stats, deadline)
+            self.send("models", None, CATALOG_MAX_BYTES, stats, deadline)
                 .await?
         } else {
             (status, bytes)
@@ -409,27 +438,36 @@ impl EmbeddingClient {
         stats: &mut ProviderStats,
         deadline: Instant,
     ) -> Result<Vec<Vec<f32>>> {
-        let input_bytes = texts
-            .iter()
-            .map(|text| text.len() + self.role(role).prefix.as_ref().map_or(0, String::len))
-            .sum::<usize>();
+        let payload = {
+            let request = EmbeddingRequest {
+                model: &self.config.model,
+                input: texts
+                    .iter()
+                    .map(|text| super::transform(&self.config, text, role))
+                    .collect(),
+                input_type: self.role(role).input_type.as_deref(),
+                dimensions: self
+                    .config
+                    .send_dimensions
+                    .then_some(self.config.dimensions),
+            };
+            serde_json::to_vec(&request).map_err(|_| EmbeddingConfigurationInvalid)?
+        };
         // Profile/batch limits bound this to 512 MiB + framing at the maximum
         // writer shape; queries are independently limited to sixteen vectors.
+        // Response JSON decodes directly into `Vec<f32>` without a `Value` DOM.
         let maximum = texts.len() * self.config.dimensions as usize * 32 + 65536;
-        let _memory = self.reserve_memory(maximum * 8 + input_bytes * 3)?;
-        let mut body = serde_json::json!({"model":self.config.model,
-            "input":texts.iter().map(|text| super::transform(&self.config,
-                 text,
-                 role)).collect::<Vec<_>>()});
-        if let Some(kind) = &self.role(role).input_type {
-            body["input_type"] = kind.clone().into();
-        }
-        if self.config.send_dimensions {
-            body["dimensions"] = self.config.dimensions.into();
-        }
+        let decoded = texts.len() * self.config.dimensions as usize * std::mem::size_of::<f32>();
+        let _memory = self.reserve_memory(
+            maximum
+                .saturating_add(decoded)
+                .saturating_add(payload.len()),
+        )?;
+        let body = hyper::body::Bytes::from(payload);
         let (status, bytes) = self
             .send("embeddings", Some(&body), maximum, stats, deadline)
             .await?;
+        drop(body);
         // Another query may be waiting for only part of this shared batch.
         // Its subset can fit the provider's limit even though this POST did not.
         if status == 413 && role == Role::Query {
