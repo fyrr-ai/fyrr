@@ -157,7 +157,7 @@ pub(crate) async fn content(
     sequence: u64,
     rejected: &mut Vec<String>,
     written: &mut Written,
-) -> Result<(Vec<String>, Vec<serde_json::Value>, bool)> {
+) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };

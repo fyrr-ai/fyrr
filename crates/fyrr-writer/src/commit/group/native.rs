@@ -174,12 +174,7 @@ impl<'a> ContentWork<'a> {
                         .filter(|d| d.intent == DocumentIntent::Replace)
                         .map(|d| ((envelope.source_id.clone(), d.root_id.clone()), d.records)),
                 );
-                for fragment in crate::apply::initial_deletes(config, envelope, sequence).await? {
-                    fragments.push(
-                        serde_json::from_value(fragment)
-                            .map_err(|_| WriterError::PreparedFragmentInvalid)?,
-                    );
-                }
+                fragments.extend(crate::apply::initial_deletes(config, envelope, sequence).await?);
                 for fragment in &payload.fragments {
                     fragments.push(
                         serde_json::from_value(fragment.lance_fragment.clone())
@@ -517,6 +512,41 @@ mod tests {
             assert!(!latest.has_successor_version().await.unwrap(), "v2={v2}");
             let _ = std::fs::remove_dir_all(&directory);
         }
+    }
+
+    /// A first publication does not take a prepared fragment that is not a
+    /// Lance fragment.
+    #[tokio::test]
+    async fn a_first_publication_does_not_take_a_fragment_that_is_not_one() {
+        let (config, root) = crate::lease::tests::created("staged-fragment").await;
+        let lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+        // Of this build's table, so that its fragments are what is judged.
+        let envelope = content(|payload| {
+            payload.table_schema_version = fyrr_core::envelope::TABLE_SCHEMA_VERSION;
+            payload.fragments = vec![fyrr_core::envelope::PreparedFragment {
+                rows: 1,
+                files: Vec::new(),
+                lance_fragment: serde_json::json!({"not": "a fragment"}),
+                digest: "0".repeat(64),
+            }];
+        });
+        let mut work = super::ContentWork::open(&config, &lease, &head, false)
+            .await
+            .unwrap();
+        let mut rejected = Vec::new();
+        let applied = work
+            .apply_groups(&[], vec![vec![&envelope]], 1, &mut rejected)
+            .await;
+        assert_eq!(
+            applied.err(),
+            Some(crate::WriterError::PreparedFragmentInvalid)
+        );
+        assert!(rejected.is_empty(), "{rejected:?}");
+        drop(work);
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A table whose columns name one twice is not created.

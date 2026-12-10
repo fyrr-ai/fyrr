@@ -25,7 +25,7 @@ pub(crate) async fn reconcile(
     envelope: &PreparedEnvelope,
     sequence: u64,
     waiting: Vec<PreparedEnvelope>,
-) -> Result<Option<(Vec<String>, Vec<serde_json::Value>, bool)>> {
+) -> Result<Option<(Vec<String>, Vec<lance::table::format::Fragment>, bool)>> {
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };

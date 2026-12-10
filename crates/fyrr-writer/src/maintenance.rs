@@ -854,10 +854,8 @@ mod purge_tests {
             .await
             .unwrap();
             let left = steps.finish(&config).await.unwrap();
-            let rows: u64 = (left.iter())
-                .map(|f| f["physical_rows"].as_u64().unwrap())
-                .sum();
-            assert_eq!(rows, kept as u64, "{readable:?}");
+            let rows: usize = (left.iter()).map(|f| f.physical_rows.unwrap()).sum();
+            assert_eq!(rows, kept, "{readable:?}");
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }

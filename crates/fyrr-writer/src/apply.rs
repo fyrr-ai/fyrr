@@ -61,6 +61,7 @@ use fyrr_reader::storage::{namespace_store, sql};
 use lance::Dataset;
 #[cfg(test)]
 use lance::dataset::WriteParams;
+use lance::table::format::Fragment;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -125,7 +126,7 @@ pub(crate) async fn initial_deletes(
     config: &Config,
     envelope: &PreparedEnvelope,
     sequence: u64,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Vec<Fragment>> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -607,10 +608,7 @@ mod tests {
         let mut steps = Steps::default();
         steps.push(&config, batch).await.unwrap();
         let fragments = steps.finish(&config).await.unwrap();
-        let sizes: Vec<_> = fragments
-            .iter()
-            .map(|f| f["physical_rows"].as_u64().unwrap())
-            .collect();
+        let sizes: Vec<_> = fragments.iter().map(|f| f.physical_rows.unwrap()).collect();
         assert_eq!(
             sizes,
             [2, 2, 1],
@@ -639,7 +637,7 @@ mod tests {
             }
             let fragments = steps.finish(&config).await.unwrap();
             let sizes: Vec<_> = (fragments.iter())
-                .map(|f| f["physical_rows"].as_u64().unwrap())
+                .map(|f| f.physical_rows.unwrap())
                 .collect();
             assert_eq!(sizes, [2, 2, 1], "no column of a step is over its bound");
         }

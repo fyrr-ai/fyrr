@@ -24,7 +24,7 @@ pub(crate) async fn permissions(
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
-) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+) -> Result<(Vec<String>, Vec<lance::table::format::Fragment>)> {
     let EnvelopePayload::Permissions(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
