@@ -188,7 +188,7 @@ const WRITE_INDEX_READS: usize = 20;
 /// Reads of each vector segment by a commit that adds one: Lance's commit reads
 /// the type and the metric of every segment the index keeps from its file
 /// (`validate_committed_vector_segments`, `compatibility.rs:108` of Lance 15.0.0).
-/// The append itself opens only the newest segment.
+/// The append itself opens only the newest live segment.
 const VECTOR_SEGMENT_READS: usize = 2;
 
 /// A round after the first reads of the indexes only the newest segments: the older

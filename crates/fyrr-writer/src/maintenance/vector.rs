@@ -8,7 +8,6 @@ use super::{
 };
 use crate::{commit, lease::LeaseGuard};
 use arrow_array::Array;
-use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::publication::CommitLineage;
 use lance::Dataset;
@@ -355,9 +354,6 @@ pub(super) async fn vector_step(
     Ok((kind, rows))
 }
 
-/// Index deltas one append builds at a time, one per index with unindexed fragments.
-const INDEX_TASKS_AT_ONCE: usize = 4;
-
 /// Brings every index up to the rows of `dataset` after a write, a compaction or a purge changed
 /// them, in one version: encodes the fragments of an index that no segment answers for
 /// (`encode_uncovered`), then appends to each index a segment over its unindexed fragments.
@@ -367,8 +363,7 @@ const INDEX_TASKS_AT_ONCE: usize = 4;
 /// of the index, to compare their type and metric, though it encodes against the newest live one
 /// only; here the task opens that one alone, and the segments that answer for no fragment go with
 /// the new segment, as they do in Lance's append. The type and the metric of a namespace's vector
-/// indexes are bound for its life, so its segments cannot differ in them. And the deltas are built
-/// `INDEX_TASKS_AT_ONCE` at a time, not one after another.
+/// indexes are bound for its life, so its segments cannot differ in them.
 pub(crate) async fn append_indexes(
     config: &Config,
     lease: &LeaseGuard,
@@ -392,23 +387,17 @@ async fn append(dataset: &mut Dataset, vector: impl Fn(&str) -> bool) -> lance::
     let plan = plan_optimize_indices(dataset, &options).await?;
     let fragments = fragment_rows(dataset);
     let read: &Dataset = dataset;
-    let built: Vec<IndexSegmentResult> = futures::stream::iter(plan.tasks)
-        .map(|task| {
-            let (task, dormant) = encoded_alone(vector(&task.reference.name), task, &fragments);
-            async move {
-                let Some(mut result) = Box::pin(task.execute(read)).await? else {
-                    return Ok(None);
-                };
-                result
-                    .replaces
-                    .extend(dormant.iter().map(|segment| segment.uuid));
-                Ok::<_, lance::Error>(Some(result))
-            }
-        })
-        .buffer_unordered(INDEX_TASKS_AT_ONCE)
-        .try_filter_map(|result| async move { Ok(result) })
-        .try_collect()
-        .await?;
+    // One task after another, as in Lance's `optimize_indices`.
+    let mut built = Vec::with_capacity(plan.tasks.len());
+    for task in plan.tasks {
+        let (task, dormant) = encoded_alone(vector(&task.reference.name), task, &fragments);
+        if let Some(mut result) = Box::pin(task.execute(read)).await? {
+            result
+                .replaces
+                .extend(dormant.iter().map(|segment| segment.uuid));
+            built.push(result);
+        }
+    }
     let mut merged = Vec::with_capacity(plan.merges.len());
     for merge in &plan.merges {
         merged.extend(Box::pin(merge.execute(read, &built)).await?);
@@ -647,6 +636,26 @@ mod tests {
             after.iter().all(|(_, covered)| !covered.is_empty()),
             "{after:?}"
         );
+        // Every row left answers through the index alone, the deleted one not.
+        let query = Float32Array::from_iter_values((0..8).map(|i| (i as f32).cos()));
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 256)
+            .unwrap()
+            .minimum_nprobes(16)
+            .fast_search();
+        scan.project(&["n"]).unwrap();
+        let found = scan.try_into_batch().await.unwrap();
+        let numbers = found.column_by_name("n").unwrap();
+        let numbers = numbers.as_any().downcast_ref::<Int32Array>().unwrap();
+        let mut numbers = numbers.values().to_vec();
+        numbers.sort_unstable();
+        assert_eq!(numbers, (0..128).filter(|&n| n != 64).collect::<Vec<_>>());
+        // An append with nothing left to add commits no version and keeps the segments.
+        append(&mut dataset, |_| true).await.unwrap();
+        assert_eq!(dataset.version().version, version + 1);
+        let again = segments(dataset.clone()).await;
+        let kept: Vec<_> = again.iter().map(|(segment, _)| segment.uuid).collect();
+        assert_eq!(kept, uuids);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -659,20 +668,30 @@ mod tests {
 
     /// The newest segment answers for no fragment that is left: the task encodes against the
     /// newest one that does, opens no other, and its result replaces the ones that answer for
-    /// none, as Lance's append does.
+    /// none, as Lance's append does. A segment with files and a bitmap of no fragment is live, as
+    /// in Lance's `partition_dormant_vector_segments`.
     #[test]
     fn a_vector_task_encodes_against_the_newest_live_segment_and_replaces_the_dead_ones() {
         let fragments = BTreeMap::from([(0, 1), (1, 1), (4, 1)]);
+        let empty = IndexMetadata {
+            files: Some(vec![lance::table::format::IndexFile {
+                path: "auxiliary.idx".to_owned(),
+                size_bytes: 1,
+                file_metadata_size_bytes: None,
+            }]),
+            ..segment(5, &[])
+        };
         let segments = vec![
             segment(1, &[0]),
             segment(2, &[2]),
             segment(3, &[1]),
-            segment(4, &[3]),
+            empty,
+            segment(6, &[3]),
         ];
         let (task, dormant) = encoded_alone(true, planned(segments), &fragments);
-        assert_eq!(task.reference.dataset_version, 3);
+        assert_eq!(task.reference.dataset_version, 5);
         assert!(task.old_segments.is_empty());
-        assert_eq!(versions(&dormant), [2, 4]);
+        assert_eq!(versions(&dormant), [2, 6]);
     }
 
     /// A scalar index's task, one with a segment of only its definition (Lance trains it), and
