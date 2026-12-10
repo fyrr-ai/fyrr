@@ -112,17 +112,22 @@ impl Rng {
     /// `with` in place of one of the first 400 strings of `document`, an
     /// object key or a string value.
     pub fn plant(&mut self, document: &mut serde_json::Value, with: &str) {
-        let mut at = self.index(400);
+        let initial = self.index(400);
+        let mut at = initial;
         if !replace_string(document, &mut at, with) {
-            let mut last = self.index(400 - at);
-            replace_string(document, &mut last, with);
+            // The walk counted every string down from `initial`.
+            let count = initial - at;
+            if count > 0 {
+                let mut target = self.index(count);
+                replace_string(document, &mut target, with);
+            }
         }
     }
 
     /// Four times in ten, one to three bytes of `bytes` deleted, replaced,
     /// inserted or cut off.
     pub fn damage(&mut self, bytes: &mut Vec<u8>) {
-        if !self.chance(0.4) {
+        if bytes.is_empty() || !self.chance(0.4) {
             return;
         }
         for _ in 0..self.between(1, 3) {
@@ -232,5 +237,17 @@ mod tests {
         assert_eq!(planted(3), json!({"a": "é", "b": {"X": ["d"]}}));
         assert_eq!(planted(4), json!({"a": "é", "b": {"c": ["X"]}}));
         assert!(!replace_string(&mut document.clone(), &mut 5, "X"));
+        // A document of fewer strings than the draw is still planted into, and
+        // an empty one or an empty input is left alone.
+        for seed in 0..64 {
+            let mut rng = Rng::new(seed);
+            let mut single = json!("a");
+            rng.plant(&mut single, "X");
+            assert_eq!(single, json!("X"));
+            let mut none = json!([1, null]);
+            rng.plant(&mut none, "X");
+            assert_eq!(none, json!([1, null]));
+            rng.damage(&mut Vec::new());
+        }
     }
 }

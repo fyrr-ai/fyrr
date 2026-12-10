@@ -110,6 +110,23 @@ async fn local_storage_publishes_and_serves_with_permission_filtering() {
     assert!(report(&refused).contains("authorization_unavailable"));
     assert!(!refused.status.success());
 
+    let max = 4096;
+    assert!(serde_json::to_vec(&search).unwrap().len() > max);
+    std::fs::write(
+        &http,
+        text.replace(
+            "[reader]\n",
+            &format!("[reader]\nmax_response_bytes={max}\n"),
+        ),
+    )
+    .unwrap();
+    let limited = run(&http, &arguments);
+    assert!(limited.status.success(), "{}", report(&limited));
+    assert!(limited.stdout.strip_suffix(b"\n").unwrap().len() <= max);
+    let limited: Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert!(!limited["hits"].as_array().unwrap().is_empty());
+    assert!(limited["truncated"].is_object());
+
     let mut client = super::mcp::Mcp::open(&config);
     let found = client.call("search", json!({"query": "fixture query", "limit": 20}));
     assert_eq!(found["isError"], false, "{found}");

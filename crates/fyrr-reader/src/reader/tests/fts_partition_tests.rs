@@ -81,10 +81,8 @@ fn batch(rows: std::ops::Range<usize>) -> (Arc<Schema>, RecordBatch) {
     (schema, batch)
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    crate::repo()
-        .join("target/lance-pin")
-        .join(format!("fts-partitions-{name}-{}", std::process::id()))
+fn scratch(name: &str) -> crate::test_support::TempDir {
+    crate::test_support::TempDir::lance_pin(&format!("fts-partitions-{name}"))
 }
 
 async fn write(path: &std::path::Path, rows: std::ops::Range<usize>, mode: WriteMode) -> Dataset {
@@ -283,7 +281,6 @@ async fn layouts(tag: &str) -> (String, String, String, String, Vec<Vec<usize>>)
             }
             counts.push(partitions(&dataset).await);
             reports.push(report(&dataset, delta).await);
-            std::fs::remove_dir_all(path).unwrap();
         }
     }
     let [one, many, one_delta, many_delta] = <[String; 4]>::try_from(reports).unwrap();
@@ -387,7 +384,6 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
             );
         }
     }
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// A term whose words one edit away take every place of the expansion gets the
@@ -428,11 +424,10 @@ async fn a_full_first_pass_of_near_words_ends_the_search() {
     // `needle` has no word one edit away: the search at two edits is made.
     let (_, lookups) = near(2, "needle").await;
     assert_eq!(lookups, 2);
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// A dataset of one row for each of `words`, its text the word, indexed.
-async fn words_dataset(name: &str, words: &[String]) -> (std::path::PathBuf, Dataset) {
+async fn words_dataset(name: &str, words: &[String]) -> (crate::test_support::TempDir, Dataset) {
     let path = scratch(name);
     let schema = Arc::new(Schema::new(
         ["source_id", "root_id", "record_id", "searchable_text"]
@@ -527,7 +522,7 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
     let mut words = one_edit("zebra", "zezra", 60);
     assert_eq!(words.len(), 60);
     words.push("zezra".into());
-    let (path, mut dataset) = words_dataset("fuzzy-readable", &words).await;
+    let (_path, mut dataset) = words_dataset("fuzzy-readable", &words).await;
     let zezra = words.len() - 1;
     let only = mask([zezra]);
     let every = mask(0..words.len());
@@ -576,7 +571,6 @@ async fn near_words_of_unreadable_rows_leave_their_places_to_readable_ones() {
         fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebra").await,
         [] as [String; 0]
     );
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// At most three windows of near words are set aside for a term: past 150
@@ -586,11 +580,10 @@ async fn at_most_three_windows_of_near_words_are_set_aside() {
     let mut words = one_edit("zebraquest", "zzbraquest", 300);
     assert!(words.len() > 200, "{}", words.len());
     words.push("zzbraquest".into());
-    let (path, dataset) = words_dataset("fuzzy-bound", &words).await;
+    let (_path, dataset) = words_dataset("fuzzy-bound", &words).await;
     let only = mask([words.len() - 1]);
     let roots = fuzzy_roots(&dataset, &only, Some((&only, FUZZY_CHECKS)), "zebraquest").await;
     assert_eq!(roots, [] as [String; 0]);
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// The rows `term` finds at one edit among `eligible`, with their scores, and
@@ -634,7 +627,7 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
 
     let mut words = one_edit("zebra", "zezra", 60);
     words.push("zezra".into());
-    let (path, mut dataset) = words_dataset("fuzzy-every-document", &words).await;
+    let (_path, mut dataset) = words_dataset("fuzzy-every-document", &words).await;
     // A state marker as the writer keeps one beside a deleted document: no
     // reader, no text, a source no grant names. And two rows of a source whose
     // id `LIKE '__fyrr_state_%'` would take for one: `_` matches any character.
@@ -698,7 +691,6 @@ async fn a_grant_of_every_document_finds_without_checks_what_its_checks_found() 
         assert!(!checked.is_empty());
         assert_eq!(unchecked, checked);
     }
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 /// The content rows kept for a version are those of one namespace incarnation:

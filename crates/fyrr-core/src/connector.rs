@@ -501,6 +501,13 @@ impl DocumentChange {
                     if let Some(readers) = &section.readers {
                         check_readers("readers", readers).map_err(at)?;
                     }
+                    if section
+                        .vector
+                        .as_ref()
+                        .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
+                    {
+                        return Err(at("vector contains a non-finite number".into()));
+                    }
                     if let Some(location) = &section.location {
                         check_id("location.kind", &location.kind).map_err(at)?;
                         if let Some(label) = &location.label {

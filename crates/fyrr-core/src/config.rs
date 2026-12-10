@@ -38,11 +38,12 @@ pub use api_key::{ApiKeyRole, is_api_key_secret, prefix_allows};
 pub use storage::{StorageBackend, StorageOptions};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::connector::check_readers;
@@ -208,7 +209,7 @@ pub struct WriteApiSettings {
 /// Authorization is checked after connecting, immediately before emitting the
 /// body. A revocation between that check and the provider receiving the bytes
 /// remains possible, as with any read that returns data.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RerankConfig {
     /// What of the reranker decides results: recorded in the namespace.
@@ -228,6 +229,27 @@ pub struct RerankConfig {
     /// This amount is reserved before each dispatch; no provider invoice is trusted.
     #[schemars(range(min = 1))]
     pub max_call_cost_microusd: u64,
+}
+
+impl fmt::Debug for RerankConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            settings,
+            endpoint,
+            api_key,
+            deadline,
+            spend_limit_microusd,
+            max_call_cost_microusd,
+        } = self;
+        f.debug_struct("RerankConfig")
+            .field("settings", settings)
+            .field("endpoint", &redacted_url(endpoint))
+            .field("api_key", api_key)
+            .field("deadline", deadline)
+            .field("spend_limit_microusd", spend_limit_microusd)
+            .field("max_call_cost_microusd", max_call_cost_microusd)
+            .finish()
+    }
 }
 
 /// What of a reranker decides results: recorded in the namespace when it is
@@ -275,7 +297,7 @@ impl Default for RetrievalConfig {
 
 /// The durable truth: S3 (or S3-compatible) storage, or a local directory
 /// for single-host use. The other keys configure S3 access only.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// Root URI, `s3://bucket[/prefix]` or `file:///absolute/path`.
@@ -306,8 +328,35 @@ pub struct StorageConfig {
     pub kms_key_id: Option<String>,
 }
 
+impl fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            uri,
+            region,
+            endpoint,
+            allow_http,
+            virtual_hosted_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            kms_key_id,
+        } = self;
+        f.debug_struct("StorageConfig")
+            .field("uri", &redacted_url(uri))
+            .field("region", region)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("allow_http", allow_http)
+            .field("virtual_hosted_style", virtual_hosted_style)
+            .field("access_key_id", access_key_id)
+            .field("secret_access_key", secret_access_key)
+            .field("session_token", session_token)
+            .field("kms_key_id", kms_key_id)
+            .finish()
+    }
+}
+
 /// Embedding identity, role transformations and bounded provider access.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingConfig {
     /// Base URL of the OpenAI-compatible embeddings API. Empty: no provider,
@@ -344,6 +393,37 @@ pub struct EmbeddingConfig {
     pub batch_size: u32,
     #[serde(default = "default_embedding_timeout")]
     pub timeout: ConfigDuration,
+}
+
+impl fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint,
+            model,
+            dimensions,
+            roles,
+            send_dimensions,
+            reader_live,
+            local_cache,
+            spend,
+            api_key,
+            batch_size,
+            timeout,
+        } = self;
+        f.debug_struct("EmbeddingConfig")
+            .field("endpoint", &redacted_url(endpoint))
+            .field("model", model)
+            .field("dimensions", dimensions)
+            .field("roles", roles)
+            .field("send_dimensions", send_dimensions)
+            .field("reader_live", reader_live)
+            .field("local_cache", local_cache)
+            .field("spend", spend)
+            .field("api_key", api_key)
+            .field("batch_size", batch_size)
+            .field("timeout", timeout)
+            .finish()
+    }
 }
 
 impl Default for EmbeddingConfig {
@@ -443,7 +523,7 @@ pub struct IdentityConfig {
 }
 
 /// Where canonical users and groups come from.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryConfig {
     #[serde(default)]
@@ -479,6 +559,35 @@ pub struct DirectoryConfig {
     pub max_clock_skew: ConfigDuration,
 }
 
+impl fmt::Debug for DirectoryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            provider,
+            sync_interval,
+            credentials,
+            endpoint,
+            realm,
+            issuer,
+            client_id,
+            verified_domains,
+            snapshot_file,
+            max_clock_skew,
+        } = self;
+        f.debug_struct("DirectoryConfig")
+            .field("provider", provider)
+            .field("sync_interval", sync_interval)
+            .field("credentials", credentials)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("realm", realm)
+            .field("issuer", &redacted_opt_url(issuer))
+            .field("client_id", client_id)
+            .field("verified_domains", verified_domains)
+            .field("snapshot_file", snapshot_file)
+            .field("max_clock_skew", max_clock_skew)
+            .finish()
+    }
+}
+
 /// Directory provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -491,7 +600,7 @@ pub enum DirectoryProvider {
 }
 
 /// OIDC resource-server settings for HTTP MCP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// Operator-pinned key endpoint; token headers never choose a URL. With
@@ -512,8 +621,27 @@ pub struct OidcConfig {
     pub audience: String,
 }
 
+impl fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            jwks_url,
+            scope,
+            keycloak,
+            issuer,
+            audience,
+        } = self;
+        f.debug_struct("OidcConfig")
+            .field("jwks_url", &redacted_url(jwks_url))
+            .field("scope", scope)
+            .field("keycloak", keycloak)
+            .field("issuer", &redacted_url(issuer))
+            .field("audience", audience)
+            .finish()
+    }
+}
+
 /// Operator-controlled HTTP boundary and bounded authorized-state retention.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     pub listen: String,
@@ -533,6 +661,39 @@ pub struct HttpConfig {
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            listen,
+            public_url,
+            operator_credential,
+            user_requests_per_minute,
+            group_requests_per_minute,
+            metrics_listen,
+        } = self;
+        f.debug_struct("HttpConfig")
+            .field("listen", listen)
+            .field("public_url", &redacted_url(public_url))
+            .field("operator_credential", operator_credential)
+            .field("user_requests_per_minute", user_requests_per_minute)
+            .field("group_requests_per_minute", group_requests_per_minute)
+            .field("metrics_listen", metrics_listen)
+            .finish()
+    }
+}
+
+fn redacted_url(url: &str) -> &str {
+    if effective::has_sensitive_url_part(url) {
+        REDACTED
+    } else {
+        url
+    }
+}
+
+fn redacted_opt_url(url: &Option<String>) -> Option<&str> {
+    url.as_deref().map(redacted_url)
 }
 
 /// Reader settings.
@@ -718,7 +879,7 @@ pub struct WriterAdminConfig {
 }
 
 /// One connector source (`[[sources]]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// Source ID, stable for the life of the source.
@@ -742,11 +903,48 @@ pub struct SourceConfig {
     #[schemars(range(min = 1))]
     pub retention_days: Option<u32>,
     /// Sync scope; validated by the provider's schema.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub scope: Map<String, Value>,
     /// Provider connection settings; secrets as `{ env = "VAR" }`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub settings: Map<String, Value>,
+}
+
+impl fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("permissions", &self.permissions)
+            .field("readers", &self.readers)
+            .field("intervals", &self.intervals)
+            .field("row_error", &self.row_error)
+            .field("retention_days", &self.retention_days)
+            .field("scope", &"<redacted>")
+            .field("settings", &"<redacted>")
+            .finish()
+    }
+}
+
+fn deserialize_opaque_table<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let table = Map::<String, Value>::deserialize(deserializer)?;
+    if table.values().any(contains_null) {
+        return Err(serde::de::Error::custom(
+            "opaque provider tables cannot hold null, NaN or infinite numbers",
+        ));
+    }
+    Ok(table)
+}
+
+fn contains_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(values) => values.iter().any(contains_null),
+        Value::Object(table) => table.values().any(contains_null),
+        _ => false,
+    }
 }
 
 /// Permissions mode of a connection.

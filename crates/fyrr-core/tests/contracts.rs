@@ -918,6 +918,11 @@ fn semantic_violations_are_refused_without_echoing_values() {
                 v["body"]["changes"][1]["sections"] = json!([{ "text": "x" }]);
             }),
         ),
+        (
+            // 1e47 is beyond `f32` and reads as an infinity.
+            "non-finite section vector",
+            Box::new(|v| v["body"]["changes"][0]["sections"][0]["vector"][1] = json!(1e47)),
+        ),
     ];
     for (case, mutate) in cases {
         let mut document = base.clone();
@@ -1007,6 +1012,41 @@ fn semantic_violations_are_refused_without_echoing_values() {
     });
     assert!(parse::<PreparedEnvelope>(&by_filter).is_ok());
 
+    // A patch vector is finite, like a section's, and its readers are hashed.
+    let mut patched = common::read_json("fixtures/contracts/prepared-envelope/content.json");
+    let hashed_token = format!("tok:{}", "a".repeat(64));
+    patched["payload"]["documents"][0]["intent"] = json!("patch");
+    patched["payload"]["documents"][0]["records"] = json!(0);
+    patched["payload"]["documents"][0]["patch"] = json!({
+        "readers": [hashed_token],
+        "text": "x",
+        "vector": [0.5, 1.0],
+        "attributes": {},
+    });
+    parse::<PreparedEnvelope>(&patched).expect("a finite patch vector and hashed reader");
+    patched["payload"]["documents"][0]["patch"]["vector"][1] = json!(1e47);
+    let error = parse::<PreparedEnvelope>(&patched).unwrap_err();
+    assert!(error.to_string().contains("non-finite"), "{error}");
+
+    patched["payload"]["documents"][0]["patch"]["vector"][1] = json!(1.0);
+    patched["payload"]["documents"][0]["patch"]["readers"] = json!(["usr:alice"]);
+    let error = parse::<PreparedEnvelope>(&patched).unwrap_err();
+    assert!(error.to_string().contains("hashed"), "{error}");
+    assert!(!error.to_string().contains("alice"), "{error}");
+
+    let mut filter_patch = common::read_json("fixtures/contracts/prepared-envelope/content.json");
+    filter_patch["payload"]["filter_writes"] = json!({
+        "source_revision": "rev-1",
+        "revision_order": 1,
+        "patch": {
+            "filter": {"field": "price", "op": "lt", "value": 1},
+            "values": {"readers": ["grp:secret-team"], "attributes": {}},
+        },
+    });
+    let error = parse::<PreparedEnvelope>(&filter_patch).unwrap_err();
+    assert!(error.to_string().contains("hashed"), "{error}");
+    assert!(!error.to_string().contains("secret-team"), "{error}");
+
     let base_artifact = common::read_json("fixtures/contracts/identity-artifact/artifact.json");
     let mut artifact = base_artifact.clone();
     artifact["principals"][0]["tokens"] = json!([0, 99]);
@@ -1063,7 +1103,11 @@ fn stored_references_are_bounded() {
     use fyrr_core::publication::ServingHead;
 
     let (head, manifest) = ("serving-head/head", "content-manifest/manifest");
-    let (permissions, members) = ("prepared-envelope/permissions", "prepared-envelope/members");
+    let (permissions, members, content) = (
+        "prepared-envelope/permissions",
+        "prepared-envelope/members",
+        "prepared-envelope/content",
+    );
     let long = "x".repeat(513);
     let id = leased_envelope_id("ns", "docs", SyncKind::Content, 1, 0, None, 0);
     let cases = [
@@ -1071,6 +1115,10 @@ fn stored_references_are_bounded() {
         (head, "/content/manifest", json!("/publications/p.json")),
         (head, "/content/manifest", json!("publications/../p.json")),
         (head, "/content/sequence", json!(0)),
+        (head, "/policy/object", json!("")),
+        (head, "/policy/object", json!("/policy/g.json")),
+        (head, "/identity/object", json!("identity/../g.json")),
+        (head, "/identity/object", json!("a/".repeat(513))),
         (head, "/lease/holder", json!("")),
         (head, "/lease/epoch", json!(0)),
         (head, "/rejected_envelope_ids", json!(["not-an-envelope"])),
@@ -1078,6 +1126,11 @@ fn stored_references_are_bounded() {
         (manifest, "/sequence", json!(0)),
         (manifest, "/identity/digest", json!("sha256:é")),
         (manifest, "/policy/digest", json!("")),
+        (manifest, "/policy/object", json!("")),
+        (manifest, "/policy/object", json!("policy//g.json")),
+        (manifest, "/identity/object", json!("/identity/g.json")),
+        (manifest, "/identity/object", json!("x".repeat(1025))),
+        (manifest, "/files/0/path", json!("x".repeat(1025))),
         (manifest, "/files/0/path", json!("")),
         (manifest, "/files/0/path", json!("data//x.lance")),
         (manifest, "/files/0/path", json!("data/../x.lance")),
@@ -1115,6 +1168,17 @@ fn stored_references_are_bounded() {
             "/payload/snapshot_object",
             json!("members/./a.json"),
         ),
+        (content, "/payload/fragments/0/files/0/path", json!("")),
+        (
+            content,
+            "/payload/fragments/0/files/0/path",
+            json!("data/../x.lance"),
+        ),
+        (
+            content,
+            "/payload/fragments/0/files/0/path",
+            json!("x".repeat(1025)),
+        ),
     ];
     let refused = |file: &str, value: &Value| match file {
         f if f == head => parse::<ServingHead>(value).is_err(),
@@ -1138,6 +1202,10 @@ fn stored_references_are_bounded() {
     let long_path = format!("data/{seg}/{seg}/{seg}");
     assert!(long_path.len() > 512);
     value["files"][0]["path"] = json!(long_path);
+    assert!(!refused(manifest, &value));
+    // The key limit is MAX_OBJECT_KEY_BYTES, itself accepted.
+    value["files"][0]["path"] = json!("x".repeat(fyrr_core::limits::MAX_OBJECT_KEY_BYTES));
+    value["identity"]["object"] = value["files"][0]["path"].clone();
     assert!(!refused(manifest, &value));
 }
 

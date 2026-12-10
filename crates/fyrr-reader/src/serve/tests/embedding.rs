@@ -115,7 +115,16 @@ impl ParkedEmbedding {
                 .unwrap()
                 .iter()
                 .enumerate()
-                .map(|(index, _)| json!({"index":index,"embedding":vector}))
+                .map(|(index, text)| {
+                    if text
+                        .as_str()
+                        .is_some_and(|text| text.ends_with("invalid-f16"))
+                    {
+                        json!({"index":index,"embedding":vec![1e-8_f32; 1024]})
+                    } else {
+                        json!({"index":index,"embedding":vector})
+                    }
+                })
                 .collect();
             Ok(axum::Json(json!({"model":"BAAI/bge-m3","data":data})))
         }
@@ -1491,6 +1500,8 @@ async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and shared embedding cache over MCP"]
 async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
+    use fyrr_core::config::DenseElement;
+
     let mut fixture = ParkedEmbedding::open("10s").await;
     fixture.parked(1).await;
     fixture.provider.release.add_permits(1);
@@ -1551,6 +1562,40 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
         assert!(telemetry.get("rerank_us").is_none());
         assert_eq!(telemetry["queue_wait_ms"], 0);
     }
+
+    // The process cache can serve readers of either dense element type.
+    let mut reader = PreparedReader::open(&fixture.config).await.unwrap();
+    assert_eq!(
+        reader.config.namespace.settings.dense_element,
+        DenseElement::F16
+    );
+    let query = "exactneedle invalid-f16";
+    let runtime = reader.query_embeddings.clone();
+    let mut work = runtime.prepare(&[query]).unwrap();
+    fixture.provider.release.add_permits(1);
+    runtime
+        .complete(
+            &mut work,
+            &[query],
+            true,
+            std::time::Instant::now() + Duration::from_secs(5),
+            DenseElement::F32,
+        )
+        .await;
+    assert!(runtime.prepare(&[query]).unwrap().vectors[0].is_ok());
+    for body in [
+        json!({"query":query}),
+        json!({"sub_queries":[{"query":query,"limit":5}]}),
+    ] {
+        let output = reader
+            .search(&serde_json::from_value(body).unwrap())
+            .await
+            .unwrap();
+        assert!(!output.hits.is_empty());
+        assert_eq!(output.metadata.degraded, [fyrr_core::mcp::Lane::Dense]);
+    }
+    let exact = serde_json::from_value(json!({"query":query,"exact":true})).unwrap();
+    assert_eq!(reader.search(&exact).await, Err(EmbeddingInvalid));
     fixture.close().await;
 }
 

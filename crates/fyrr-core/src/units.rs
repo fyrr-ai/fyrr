@@ -35,16 +35,16 @@ impl ConfigDuration {
         Self(millis)
     }
     pub const fn from_secs(secs: u64) -> Self {
-        Self(secs * 1_000)
+        Self(secs.saturating_mul(1_000))
     }
     pub(crate) const fn from_mins(mins: u64) -> Self {
-        Self(mins * 60_000)
+        Self(mins.saturating_mul(60_000))
     }
     pub(crate) const fn from_hours(hours: u64) -> Self {
-        Self(hours * 3_600_000)
+        Self(hours.saturating_mul(3_600_000))
     }
     pub const fn from_days(days: u64) -> Self {
-        Self(days * 86_400_000)
+        Self(days.saturating_mul(86_400_000))
     }
     pub const fn as_millis(self) -> u64 {
         self.0
@@ -64,13 +64,13 @@ impl ByteSize {
         Self(bytes)
     }
     pub const fn kib(kib: u64) -> Self {
-        Self(kib << 10)
+        Self(kib.saturating_mul(1 << 10))
     }
     pub const fn mib(mib: u64) -> Self {
-        Self(mib << 20)
+        Self(mib.saturating_mul(1 << 20))
     }
     pub const fn gib(gib: u64) -> Self {
-        Self(gib << 30)
+        Self(gib.saturating_mul(1 << 30))
     }
     pub const fn as_u64(self) -> u64 {
         self.0
@@ -186,3 +186,34 @@ string_serde!(
     "^(0|[1-9][0-9]*)(B|KiB|MiB|GiB|TiB)?$",
     "Byte size: an integer followed by B, KiB, MiB, GiB or TiB (bytes when omitted)."
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{ByteSize, ConfigDuration};
+
+    #[test]
+    fn units_saturate_instead_of_wrapping() {
+        assert_eq!(ByteSize::kib(2).as_u64(), 2048);
+        assert_eq!(ByteSize::mib(2).as_u64(), 2 << 20);
+        assert_eq!(ByteSize::gib(2).as_u64(), 2 << 30);
+        for size in [
+            ByteSize::kib(u64::MAX),
+            ByteSize::mib(u64::MAX),
+            ByteSize::gib(u64::MAX),
+        ] {
+            assert_eq!(size.as_u64(), u64::MAX);
+        }
+        assert_eq!(ConfigDuration::from_secs(2).as_millis(), 2_000);
+        assert_eq!(ConfigDuration::from_mins(2).as_millis(), 120_000);
+        assert_eq!(ConfigDuration::from_hours(2).as_millis(), 7_200_000);
+        assert_eq!(ConfigDuration::from_days(2).as_millis(), 172_800_000);
+        for duration in [
+            ConfigDuration::from_secs(u64::MAX),
+            ConfigDuration::from_mins(u64::MAX),
+            ConfigDuration::from_hours(u64::MAX),
+            ConfigDuration::from_days(u64::MAX),
+        ] {
+            assert_eq!(duration.as_millis(), u64::MAX);
+        }
+    }
+}

@@ -7,7 +7,7 @@ writer pay inside `fyrr-core`:
 - the parse and validation of a `search` request;
 - `Config::with_settings`.
 
-The bench uses the `bench` profile, which inherits `release` (fat LTO, one codegen unit). It ran on a 12th Gen Intel Core i9-12900H (20 threads), which other builds shared at the time, and prints the fastest and the median of its runs: 7 for an identity, 10,001 or 101 repetitions for a search and 10,001 for `with_settings`.
+The bench uses the `bench` profile, which inherits `release` but sets thin LTO and 16 codegen units, so it compiles faster than the shipping fat-LTO, one-codegen-unit build. The identity, request and HTTP-body tables below ran under fat LTO and one codegen unit, on a 12th Gen Intel Core i9-12900H (20 threads) that other builds shared at the time. The bench prints the fastest and the median of its runs: 7 for an identity, 10,001 or 101 repetitions for a search and 10,001 for `with_settings`.
 
 ## Identity
 
@@ -58,6 +58,20 @@ With inline 8-byte key prefixes in `IndexedIdentity`, single-pass principal and 
 Under lighter host load matching the table above (`typed read` 87.1 ms at 100,000 users), `validate` (`IndexedIdentity`) ran in 15.9 ms fastest (16.2 ms median), `index` in 16.5 ms fastest (16.7 ms median, including dropping the artifact), and `parse_contract::<IndexedIdentity>` in 100.8 ms fastest (102.1 ms median).
 
 Not measured here: the GET of the artifact. An identity of 66 MiB is also larger than the 32 MiB a reader process keeps (`ARTIFACT_BYTES_KEPT`), so it is read and parsed again at each open of a generation.
+
+The synthetic identity lists its tokens in ascending order and remaps each principal's `tokens` and `groups` indices against that sorted list, matching how the writer stores them from a `BTreeSet` so `validate` takes its single ascending pass. Tokens listed in index order instead of hash order leave the pass at the fourth token and trigger the prefix-sort fallback; the earlier identity tables above ran with unsorted tokens and include that fallback. With sorted tokens and remapped indices on the same i9-12900H host under light load (`bench` profile, 64.3 MiB for 100,000 principals), `validate indexed` ran in 14.0 ms fastest (14.2 ms median), `index` in 14.1 ms fastest (14.4 ms median), and `parse_contract::<IndexedIdentity>` in 99.6 ms fastest (100.5 ms median).
+
+## Content manifest
+
+`parse_contract::<ContentManifest>` reads a valid manifest in one pass: the stored settings are checked while the manifest is deserialized, so it builds no map of the document's members first. The bench measures a manifest of 1,000 `FileRef`s (169 KiB), fastest / median of 101 runs, under the `bench` profile on the same i9-12900H host:
+
+| step | fastest / median (µs) |
+|---|---|
+| first read (the members of the document) | 148.4 / 156.8 |
+| typed read (`serde_json::from_str`, without the one-pass checks or `validate`) | 133.4 / 137.6 |
+| `parse_contract` (one read with the checks of the stored settings, then `validate`) | 208.3 / 223.8 |
+
+Skipping the members-first pass saves the full `first read` step (~150 µs) compared to reading members first and then deserializing and validating the manifest. A document that fails the single-pass typed read (malformed JSON, missing or unreadable `settings`, or a non-object) still falls back to the members-first path for the same diagnostics; an unsupported major version or a semantic validation failure on a structurally valid document is refused directly after the single read.
 
 ## Requests and settings
 

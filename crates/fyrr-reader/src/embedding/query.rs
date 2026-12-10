@@ -250,11 +250,13 @@ impl QueryEmbeddings {
                 Ok(Ok(vectors)) => {
                     for (position, indices) in members {
                         let vector = &vectors[position];
-                        if super::validate(vector, self.config.dimensions, element).is_ok() {
+                        let valid = super::validate(vector, self.config.dimensions, element)
+                            .map_err(ReaderError::from);
+                        if valid.is_ok() {
                             self.remember(&work.keys[indices[0]], vector);
-                            for index in indices {
-                                work.vectors[index] = Ok(vector.clone());
-                            }
+                        }
+                        for index in indices {
+                            work.vectors[index] = valid.map(|()| vector.clone());
                         }
                     }
                     continue;
