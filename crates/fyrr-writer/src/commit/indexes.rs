@@ -10,7 +10,6 @@ use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
-use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
 use lance_index::{IndexType, scalar::ScalarIndexParams};
@@ -58,15 +57,7 @@ pub(super) async fn build_indexes(
 ) -> Result<()> {
     if !first {
         let start = std::time::Instant::now();
-        crate::maintenance::encode_uncovered(config, lease, dataset, lineage).await?;
-        let before = dataset.version().version;
-        native_step(
-            lease,
-            dataset.optimize_indices(&OptimizeOptions::append()),
-            WriterError::IndexBuildFailed,
-        )
-        .await?;
-        record_transaction(dataset, lineage, before).await?;
+        crate::maintenance::append_indexes(config, lease, dataset, lineage).await?;
         stage(stage_timings, "index_append", start);
     }
     let fts_changed = previous_manifest.is_none_or(|m| {

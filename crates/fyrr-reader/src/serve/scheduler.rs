@@ -384,7 +384,8 @@ impl Scheduler {
             {
                 if self.template.take().is_some() {
                     self.idle.clear();
-                    crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    let removed = crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    drop(removed);
                     self.next_check = now;
                 }
                 if now >= self.next_check {
@@ -817,8 +818,9 @@ impl Scheduler {
                 self.warm_cancel.cancel();
                 self.idle = workers;
                 let reader = self.template.insert(new);
-                crate::sync::lock(&self.context.cache)
+                let removed = crate::sync::lock(&self.context.cache)
                     .retain_content(reader.manifest.lance_version);
+                drop(removed);
                 self.context.adopt(reader);
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.head_cache.past(reader.manifest.sequence) {

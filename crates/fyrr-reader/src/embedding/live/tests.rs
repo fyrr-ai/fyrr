@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use fyrr_core::config::SpendConfig;
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 struct Fake {
@@ -23,6 +24,7 @@ struct Fake {
     peers: Mutex<std::collections::BTreeSet<std::net::SocketAddr>>,
     /// Statuses the embedding and the model catalog answer with instead, if any.
     status: std::sync::atomic::AtomicU16,
+    fail_once_status: std::sync::atomic::AtomicU16,
     catalog_status: std::sync::atomic::AtomicU16,
     amber_status: std::sync::atomic::AtomicU16,
 }
@@ -39,6 +41,7 @@ impl Default for Fake {
             release: tokio::sync::Semaphore::new(0),
             peers: Mutex::default(),
             status: 0.into(),
+            fail_once_status: 0.into(),
             catalog_status: 0.into(),
             amber_status: 0.into(),
         }
@@ -166,7 +169,53 @@ async fn server() -> Server {
         ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
         Json(body): Json<serde_json::Value>,
     ) -> axum::response::Response {
+        use futures::StreamExt;
+
         fake.peers.lock().unwrap().insert(peer);
+        let fail_once = fake.fail_once_status.swap(0, Ordering::Relaxed);
+        if fail_once != 0 {
+            let status = StatusCode::from_u16(fail_once).unwrap();
+            let detail = "x".repeat(32 * 1024);
+            return (status, Json(serde_json::json!({"error": detail}))).into_response();
+        }
+        if fake.case.load(Ordering::Relaxed) == 15 {
+            let stream =
+                futures::stream::once(async { Ok::<_, std::io::Error>(b"{\"data\":[".to_vec()) })
+                    .chain(futures::stream::pending());
+            return (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response();
+        }
+        if fake
+            .case
+            .compare_exchange(16, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let stream =
+                futures::stream::once(async { Ok::<_, std::io::Error>(b"{\"error\":\"".to_vec()) })
+                    .chain(futures::stream::pending());
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response();
+        }
+        if fake.case.load(Ordering::Relaxed) == 17 {
+            let oversized = format!(
+                "{{\"model\":\"test/embed\",\"data\":[{{\"index\":0,\"embedding\":[{}]}}]}}",
+                vec!["0"; 32_768].join(",")
+            );
+            return (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                oversized,
+            )
+                .into_response();
+        }
         let (status, body) = embeddings(State(fake.clone()), Json(body)).await;
         let retry = fake.retry_after.lock().unwrap().take();
         match retry {
@@ -396,6 +445,10 @@ async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
     let mut optional = config.clone();
     optional.send_dimensions = false;
     optional.roles = Default::default();
+    assert!(matches!(
+        crate::embedding::transform(&optional, "unprefixed", Role::Query),
+        Cow::Borrowed("unprefixed")
+    ));
     EmbeddingClient::new(&optional, None)
         .unwrap()
         .embed(&["unprefixed"], Role::Query, &mut stats)
@@ -425,6 +478,7 @@ async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
     assert_eq!(stats.calls, 4);
     assert_eq!(stats.embedding_calls, 4);
     assert_eq!(stats.reserved_microusd, 4);
+    assert_eq!(client.retried(), u64::from(MAX_RETRIES));
     let before = server.fake.posts.lock().unwrap().len();
     assert_eq!(
         client
@@ -496,7 +550,27 @@ async fn live_deadline_retains_reservation_and_never_returns_provider_errors() {
     assert_eq!(stats.embedding_calls, 1);
     assert_eq!(stats.reserved_microusd, 1);
     assert_eq!(client.reserved_microusd(), 2);
+    assert_eq!(client.retried(), 0);
     server.fake.release.add_permits(1);
+
+    // A 200 OK whose response body stalls past the HTTP timeout maps to
+    // `EmbeddingTimeout` (`BodyError::Timeout`), not `EmbeddingProviderUnavailable`.
+    server.fake.case.store(15, Ordering::Relaxed);
+    let mut stalled_config = config.clone();
+    stalled_config.timeout = serde_json::from_value(serde_json::json!("5s")).unwrap();
+    let stalled_client = EmbeddingClient::with_http(&stalled_config, None, |_| {
+        crate::provider::RuntimeHttp::new_embedding(Duration::from_millis(80)).map(Arc::new)
+    })
+    .unwrap();
+    let mut stalled_stats = ProviderStats::default();
+    assert_eq!(
+        stalled_client
+            .embed(&["stalled body"], Role::Query, &mut stalled_stats)
+            .await
+            .unwrap_err(),
+        EmbeddingError::EmbeddingTimeout
+    );
+    assert_eq!(stalled_client.retried(), u64::from(MAX_RETRIES));
 }
 
 #[allow(clippy::print_stdout)] // Emit paid-attempt counts for before/after evidence.
@@ -524,36 +598,96 @@ async fn live_retry_after_exceeding_budget_never_admits_another_paid_attempt() {
             result.map(|_| ()),
             stats.embedding_calls,
             stats.reserved_microusd,
+            client.retried(),
         ));
     }
     println!("retry-after budget: {observations:?}");
-    assert!(observations.iter().all(|(result, calls, reserved)| *result
-        == Err(EmbeddingError::EmbeddingTimeout)
-        && *calls == 1
-        && *reserved == 1));
+    assert!(
+        observations
+            .iter()
+            .all(|(result, calls, reserved, retried)| *result
+                == Err(EmbeddingError::EmbeddingTimeout)
+                && *calls == 1
+                && *reserved == 1
+                && *retried == 0)
+    );
 }
 
 #[tokio::test]
 async fn live_retry_after_waits_before_a_successful_paid_retry() {
     let server = server().await;
     let mut config = config(&server);
-    config.timeout = serde_json::from_value(serde_json::json!("3s")).unwrap();
-    let client = EmbeddingClient::new(&config, None).unwrap();
+    config.timeout = serde_json::from_value(serde_json::json!("5s")).unwrap();
+    let client = Arc::new(EmbeddingClient::new(&config, None).unwrap());
     client
         .verify_model(&mut ProviderStats::default())
         .await
         .unwrap();
-    *server.fake.retry_after.lock().unwrap() = Some("1".into());
-    let mut stats = ProviderStats::default();
-    client
-        .embed(&["retry once"], Role::Query, &mut stats)
-        .await
-        .unwrap();
-    let attempts = server.fake.attempts.lock().unwrap();
-    assert_eq!(attempts.len(), 2);
-    assert!(attempts[1].duration_since(attempts[0]) >= std::time::Duration::from_secs(1));
+    *server.fake.retry_after.lock().unwrap() = Some("2".into());
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let mut stats = ProviderStats::default();
+            client
+                .embed(&["retry once"], Role::Query, &mut stats)
+                .await
+                .unwrap();
+            stats
+        }
+    });
+    // `retried()` increments immediately before sleeping on `Retry-After` (2 s)
+    // so concurrent writer batch throttling reacts without waiting for backoff.
+    crate::test_support::wait_until_async(
+        "retried increments during Retry-After sleep",
+        Duration::from_millis(1200),
+        Duration::from_millis(10),
+        || async {
+            let retried = client.retried();
+            (retried == 1).then_some(()).ok_or(retried)
+        },
+    )
+    .await;
+    assert_eq!(server.fake.attempts.lock().unwrap().len(), 1);
+    let stats = task.await.unwrap();
+    {
+        let attempts = server.fake.attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts[1].duration_since(attempts[0]) >= std::time::Duration::from_secs(2));
+    }
     assert_eq!(stats.embedding_calls, 2);
     assert_eq!(stats.reserved_microusd, 2);
+    assert_eq!(client.retried(), 1);
+    assert_eq!(server.fake.peers.lock().unwrap().len(), 1);
+
+    // Draining a small non-200 error body keeps the HTTP/1.1 connection alive
+    // across a 503 followed by a 200 retry.
+    server.fake.peers.lock().unwrap().clear();
+    server.fake.fail_once_status.store(503, Ordering::Relaxed);
+    let reuse_client = EmbeddingClient::new(&config, None).unwrap();
+    let mut reuse_stats = ProviderStats::default();
+    reuse_client
+        .embed(&["reuse after 503"], Role::Query, &mut reuse_stats)
+        .await
+        .unwrap();
+    assert_eq!(reuse_stats.embedding_calls, 2);
+    assert_eq!(reuse_client.retried(), 1);
+    assert_eq!(
+        server.fake.peers.lock().unwrap().len(),
+        1,
+        "keep-alive connection reused across 503 + 200 retry"
+    );
+
+    // A stalled 503 error body must hit the short drain grace limit and still
+    // leave time for the retry to succeed well before the request deadline.
+    server.fake.case.store(16, Ordering::Relaxed);
+    let stalled_503_client = EmbeddingClient::new(&config, None).unwrap();
+    let mut stalled_503_stats = ProviderStats::default();
+    stalled_503_client
+        .embed(&["stalled 503"], Role::Query, &mut stalled_503_stats)
+        .await
+        .unwrap();
+    assert_eq!(stalled_503_stats.embedding_calls, 2);
+    assert_eq!(stalled_503_client.retried(), 1);
 }
 
 #[test]
@@ -824,6 +958,78 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         vec![Err(ReaderError::EmbeddingResponseInvalid); 2]
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+    // Tighter response scratch claim (no Value DOM, bounded deserialization)
+    // fits in 96 pages (vs 161 on main), and an oversized vector inside the
+    // byte limit fails during bounded deserialization with `EmbeddingInvalid`.
+    server.fake.case.store(0, Ordering::Relaxed);
+    assert!(embedded(&config, 96, &["query"]).await[0].is_ok());
+    server.fake.case.store(17, Ordering::Relaxed);
+    assert_eq!(
+        embedded(&config, 96, &["query"]).await,
+        [Err(ReaderError::EmbeddingInvalid)]
+    );
+    // Direct decoder checks prove bounded early-stopping (cannot pass on an
+    // unbounded decoder, which would hit the trailing non-float and return
+    // `EmbeddingResponseInvalid`, nor on a truncating decoder, which would
+    // accept the valid non-zero prefix) and that an extra item fails before
+    // deserializing its embedding.
+    assert_eq!(
+        deserialize_response(
+            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0,0.0,"not-a-float"]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingInvalid)
+    );
+    assert_eq!(
+        deserialize_response(
+            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0,0.0,0.0,0.0]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingResponseInvalid)
+    );
+    assert!(
+        catalog_has_model(
+            br#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#,
+            "test/model",
+        )
+        .unwrap()
+    );
+    assert!(catalog_has_model(br#"{"data":[["test/model"]]}"#, "test/model").unwrap());
+    // Unexpected strings in object/sequence/numeric slots must fail with a
+    // constant-size message rather than Debug-formatting the input string.
+    let err = catalog_has_model(br#""sentinel_never_echoed""#, "test/model").unwrap_err();
+    assert!(!err.to_string().contains("sentinel_never_echoed"));
+    assert_eq!(
+        deserialize_response(
+            br#"{"data":[{"index":"sentinel_never_echoed","embedding":[1.0,0.0]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingResponseInvalid)
+    );
+    // `BoundedF32` preserves exact `serde_json` `f32` rounding (including
+    // `float_roundtrip` when enabled in the dependency graph).
+    let rounded = deserialize_response(
+        br#"{"data":[{"index":0,"embedding":[1.0000000596046448,0.0]}]}"#,
+        "test/model",
+        1,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        rounded.data[0].embedding[0].to_bits(),
+        serde_json::from_str::<f32>("1.0000000596046448")
+            .unwrap()
+            .to_bits()
+    );
 }
 
 /// Shutting down one namespace scheduler's Tokio runtime after a keep-alive
@@ -981,6 +1187,15 @@ async fn a_refusal_of_the_provider_is_final_and_named() {
             .await;
         assert_eq!(embedded.unwrap_err(), error, "{status}");
         assert_eq!(posts() - before, attempts, "{status}");
+        assert_eq!(
+            client.retried(),
+            if attempts > 1 {
+                u64::from(MAX_RETRIES)
+            } else {
+                0
+            },
+            "{status}"
+        );
         server.fake.status.store(0, Ordering::Relaxed);
         // The catalog answers `status`; a 404 there means there is none.
         if status == 404 {

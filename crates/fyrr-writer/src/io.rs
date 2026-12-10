@@ -53,6 +53,23 @@ pub(crate) async fn delete_all(
     Ok(gone)
 }
 
+/// Deletes `paths` one request each, [`CONCURRENCY`] at a time as [`bounded`]
+/// runs them, each after a check of `lease`: once the lease is lost no delete
+/// starts, and after a failure the admitted ones still finish. One that is not
+/// there is gone. Returns how many are gone.
+pub(crate) async fn delete_held(
+    lease: &crate::lease::LeaseGuard,
+    store: &dyn ObjectStore,
+    paths: Vec<Path>,
+) -> Result<usize> {
+    let gone = bounded(paths, |path| async move {
+        lease.check().await?;
+        crate::commit::remove(store, &path).await
+    })
+    .await?;
+    Ok(gone.len())
+}
+
 pub(crate) async fn bounded<I, F, Fut, T>(items: I, mut operation: F) -> Result<Vec<T>>
 where
     I: IntoIterator,
@@ -91,6 +108,126 @@ where
 mod tests {
     use super::*;
     use futures::TryStreamExt;
+    use fyrr_reader::storage::hooked::Hooked;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A namespace lease on local storage, and the directory to remove.
+    async fn held() -> (Arc<crate::lease::LeaseGuard>, std::path::PathBuf) {
+        let (config, root) = crate::lease::tests::local_config("held-delete");
+        crate::lease::tests::put_head(&config).await;
+        (
+            crate::lease::LeaseGuard::acquire(&config).await.unwrap(),
+            root,
+        )
+    }
+
+    /// `count` objects in memory, and their paths.
+    async fn objects(count: usize) -> (Arc<dyn ObjectStore>, Vec<Path>) {
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let paths: Vec<_> = (0..count)
+            .map(|i| Path::from(format!("o/{i:03}")))
+            .collect();
+        for path in &paths {
+            inner.put(path, "x".into()).await.unwrap();
+        }
+        (inner, paths)
+    }
+
+    /// How many of `paths` are still there.
+    async fn left(inner: &dyn ObjectStore, paths: &[Path]) -> usize {
+        let mut left = 0;
+        for path in paths {
+            left += usize::from(inner.head(path).await.is_ok());
+        }
+        left
+    }
+
+    /// A held delete of 130 objects deletes every one, each with a request of
+    /// its own (a delete is a `delete_stream` of one key): the lease is checked
+    /// before each.
+    #[tokio::test]
+    async fn a_held_delete_deletes_each_object_with_one_request() {
+        let (lease, root) = held().await;
+        let (inner, paths) = objects(130).await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = requests.clone();
+        let store = Hooked::new(inner.clone()).on_delete_stream(move |inner, locations| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            inner.delete_stream(locations)
+        });
+        assert_eq!(delete_held(&lease, &store, paths.clone()).await, Ok(130));
+        assert_eq!(left(inner.as_ref(), &paths).await, 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 130);
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Once the lease is lost no held delete starts: of 70 objects, a lease lost
+    /// after the first delete sees only the deletes admitted before it done, at
+    /// most [`CONCURRENCY`], and the delete fails.
+    #[tokio::test]
+    async fn a_held_delete_starts_none_once_the_lease_is_lost() {
+        let (lease, root) = held().await;
+        let (inner, paths) = objects(70).await;
+        let (first, holder) = (Arc::new(AtomicBool::new(true)), lease.clone());
+        let store = Hooked::new(inner.clone()).on_delete(move |inner, location| {
+            let (first, holder) = (first.clone(), holder.clone());
+            async move {
+                inner.delete(&location).await?;
+                if first.swap(false, Ordering::SeqCst) {
+                    holder.release().await.unwrap();
+                }
+                Ok(location)
+            }
+        });
+        assert_eq!(
+            delete_held(&lease, &store, paths.clone()).await,
+            Err(WriterError::LeaseLost)
+        );
+        let deleted = paths.len() - left(inner.as_ref(), &paths).await;
+        assert!((1..=CONCURRENCY).contains(&deleted), "{deleted} deleted");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A failed held delete lets the admitted ones finish: of 70 objects whose
+    /// first fails once the others are done, only that one is left, and the
+    /// error is returned.
+    #[tokio::test]
+    async fn a_failed_held_delete_lets_the_admitted_ones_finish() {
+        let (lease, root) = held().await;
+        let (inner, paths) = objects(70).await;
+        let (done, others) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let store = Hooked::new(inner.clone()).on_delete(move |inner, location| {
+            let (done, others) = (done.clone(), others.clone());
+            async move {
+                if location.as_ref() == "o/000" {
+                    // Fails after the others, or after a second when none follow.
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(1), others.notified())
+                            .await;
+                    return Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "locked".into(),
+                    });
+                }
+                inner.delete(&location).await?;
+                if done.fetch_add(1, Ordering::SeqCst) + 1 == 69 {
+                    others.notify_one();
+                }
+                Ok(location)
+            }
+        });
+        assert_eq!(
+            delete_held(&lease, &store, paths.clone()).await,
+            Err(WriterError::StorageUnavailable)
+        );
+        assert_eq!(left(inner.as_ref(), &paths).await, 1);
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
 
     /// A failed delete starts no more: the paths after it stay, and the error
     /// is returned; one that is not there counts as gone.
