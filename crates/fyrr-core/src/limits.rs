@@ -9,9 +9,6 @@ use sha2::{Digest, Sha256};
 
 /// Source, root, record, container and listing identifiers.
 pub const MAX_ID_BYTES: usize = 512;
-/// An object key or file path relative to a namespace root: the S3 key limit,
-/// which leaves room for multi-segment Lance inventory paths.
-pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
 /// Canonical source URIs.
 pub(crate) const MAX_URI_BYTES: usize = 4096;
 /// Small metadata strings: title, author, team, project, status, labels.
@@ -209,6 +206,12 @@ pub mod schema {
 pub fn check_id(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_ID_BYTES)
 }
+
+/// An object key or file path relative to a namespace root: the S3 key limit,
+/// which leaves room for multi-segment Lance inventory paths. Declared after
+/// [`mcp`] because the Python connector SDK mirrors only the connector-batch
+/// bounds above it.
+pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
 
 /// An object key or file path relative to a root: non-empty, trimmed, without
 /// control characters, and composed of non-empty segments, none of them `.` or
