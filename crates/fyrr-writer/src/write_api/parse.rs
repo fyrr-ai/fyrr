@@ -483,12 +483,11 @@ fn patch_values(
             return Err(ApiError::TEXT_NOT_PATCHABLE);
         }
     }
-    let mut schema = config.namespace.settings.attributes.clone();
+    let schema = &config.namespace.settings.attributes;
     for (name, value) in &attributes {
-        if !schema.contains_key(name) {
-            return Err(ApiError::ATTRIBUTE_UNDECLARED);
-        }
-        fyrr_core::attributes::resolve(&mut schema, name, value)?;
+        let kind = schema.get(name).ok_or(ApiError::ATTRIBUTE_UNDECLARED)?;
+        fyrr_core::attributes::check_name(name)?;
+        fyrr_core::attributes::check_value(*kind, value)?;
     }
     Ok(DocumentPatch {
         readers,

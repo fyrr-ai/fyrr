@@ -73,8 +73,7 @@ impl Serialize for SchemaVersion {
 
 impl<'de> Deserialize<'de> for SchemaVersion {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        text.parse().map_err(serde::de::Error::custom)
+        crate::deserialize_text(deserializer, str::parse)
     }
 }
 
@@ -308,6 +307,10 @@ mod tests {
             let version = SchemaVersion::new(rng.next_u64() as u16, rng.next_u64() as u16);
             assert_eq!(version.to_string().parse(), Ok(version), "case {case}");
         }
+        assert_eq!(
+            serde_json::from_str::<SchemaVersion>(r#""1\u002e2""#).unwrap(),
+            SchemaVersion::new(1, 2)
+        );
     }
 
     /// Planted in document values; no refusal may repeat any part of it.

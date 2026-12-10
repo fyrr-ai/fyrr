@@ -79,22 +79,24 @@ pub fn host_env_refusal(name: &str) -> Option<&'static str> {
 /// The environment references (`{ env = "NAME" }`) in a provider's `settings`
 /// or `scope`, as (path, name): the one walk that `config check` and the writer
 /// worker, which delivers the stored credentials, both use.
-pub fn env_references(path: &str, value: &Value, found: &mut Vec<(String, String)>) {
-    match value {
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(name) = map.get("env").and_then(Value::as_str)
-            {
-                found.push((path.to_owned(), name.to_owned()));
-            } else {
-                for (key, child) in map {
-                    env_references(&format!("{path}.{key}"), child, found);
-                }
-            }
+pub fn env_references(path: &str, map: &Map<String, Value>, found: &mut Vec<(String, String)>) {
+    if map.len() == 1
+        && let Some(name) = map.get("env").and_then(Value::as_str)
+    {
+        found.push((path.to_owned(), name.to_owned()));
+    } else {
+        for (key, child) in map {
+            value_env_references(&format!("{path}.{key}"), child, found);
         }
+    }
+}
+
+fn value_env_references(path: &str, value: &Value, found: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(map) => env_references(path, map, found),
         Value::Array(items) => {
             for (index, child) in items.iter().enumerate() {
-                env_references(&format!("{path}[{index}]"), child, found);
+                value_env_references(&format!("{path}[{index}]"), child, found);
             }
         }
         _ => {}
@@ -229,24 +231,32 @@ pub(super) fn secret_like(key: &str) -> bool {
 /// Opaque provider tables must not hold secrets inline: a string or number
 /// under a secret-like key, or anywhere inside a table under one, is refused
 /// (its value is never echoed). `config show` redacts the same paths.
-pub(super) fn find_inline_secrets(
+pub(super) fn find_inline_secrets_in_object(
+    path: &str,
+    object: &Map<String, Value>,
+    inherited: bool,
+    found: &mut Vec<(String, String)>,
+) {
+    if !is_secret_ref_object(object) {
+        for (key, value) in object {
+            find_inline_secrets(
+                &format!("{path}.{key}"),
+                value,
+                inherited || secret_like(key),
+                found,
+            );
+        }
+    }
+}
+
+fn find_inline_secrets(
     path: &str,
     value: &Value,
     inherited: bool,
     found: &mut Vec<(String, String)>,
 ) {
     match value {
-        Value::Object(object) if is_secret_ref_object(object) => {}
-        Value::Object(object) => {
-            for (key, value) in object {
-                find_inline_secrets(
-                    &format!("{path}.{key}"),
-                    value,
-                    inherited || secret_like(key),
-                    found,
-                );
-            }
-        }
+        Value::Object(object) => find_inline_secrets_in_object(path, object, inherited, found),
         Value::Array(items) => {
             for (index, value) in items.iter().enumerate() {
                 find_inline_secrets(&format!("{path}[{index}]"), value, inherited, found);

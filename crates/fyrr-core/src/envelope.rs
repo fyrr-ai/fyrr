@@ -321,7 +321,7 @@ impl EmbeddingSettings {
     /// A tuple avoids JSON object-order differences between feature graphs.
     pub fn fingerprint(&self, model: &str, dimensions: u32) -> String {
         digest_json(
-            &serde_json::json!([
+            &(
                 "embedding-profile-v1",
                 model,
                 dimensions,
@@ -329,13 +329,13 @@ impl EmbeddingSettings {
                 // The prefix both roles shared, which is gone: every other
                 // profile keeps its fingerprint, and the vectors cached under it.
                 "",
-                self.roles.document.prefix,
-                self.roles.document.input_type,
-                self.roles.query.prefix,
-                self.roles.query.input_type,
+                self.roles.document.prefix.as_deref(),
+                self.roles.document.input_type.as_deref(),
+                self.roles.query.prefix.as_deref(),
+                self.roles.query.input_type.as_deref(),
                 self.send_dimensions,
-                "exact-utf8"
-            ]),
+                "exact-utf8",
+            ),
             Json::Compact,
         )
     }
@@ -599,11 +599,14 @@ pub fn leased_envelope_id(
         part(b"lease");
         part(&lease_generation.to_le_bytes());
     }
-    let digest = hasher.finalize();
+    let mut suffix = [0; 32];
+    hex::encode_to_slice(&hasher.finalize()[..16], &mut suffix)
+        .unwrap_or_else(|_| unreachable!("the suffix uses 32 hexadecimal digits"));
+    let suffix =
+        str::from_utf8(&suffix).unwrap_or_else(|_| unreachable!("hexadecimal digits are ASCII"));
     format!(
-        "env-{source_id}-{}-{sequence:016x}-{rejection_generation:08x}-{}",
-        kind.as_str(),
-        hex::encode(&digest[..16])
+        "env-{source_id}-{}-{sequence:016x}-{rejection_generation:08x}-{suffix}",
+        kind.as_str()
     )
 }
 

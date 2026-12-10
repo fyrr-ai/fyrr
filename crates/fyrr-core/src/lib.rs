@@ -42,6 +42,44 @@ pub mod version;
 
 pub use version::{Contract, ContractError, SchemaVersion, parse_contract, write_contract};
 
+/// Parses serialized text directly from the deserializer's string buffer.
+fn deserialize_text<'de, D, T, E>(
+    deserializer: D,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    E: std::fmt::Display,
+{
+    use serde::de::{Error, Unexpected, Visitor};
+
+    struct TextVisitor<F>(F);
+
+    impl<'de, F, T, E> Visitor<'de> for TextVisitor<F>
+    where
+        F: FnOnce(&str) -> Result<T, E>,
+        E: std::fmt::Display,
+    {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_str<D: Error>(self, text: &str) -> Result<T, D> {
+            (self.0)(text).map_err(D::custom)
+        }
+
+        fn visit_bytes<D: Error>(self, bytes: &[u8]) -> Result<T, D> {
+            let text = str::from_utf8(bytes)
+                .map_err(|_| D::invalid_value(Unexpected::Bytes(bytes), &self))?;
+            self.visit_str(text)
+        }
+    }
+
+    deserializer.deserialize_str(TextVisitor(parse))
+}
+
 /// Process exit codes of the `fyrr` binary.
 pub mod exit {
     /// A command or check failed (also: partial failure of a sync).

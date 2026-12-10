@@ -78,7 +78,7 @@ impl ByteSize {
 }
 
 /// The text is not an integer with a supported unit.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("expected {expected}")]
 pub struct UnitParseError {
     expected: &'static str,
@@ -98,15 +98,15 @@ fn parse_scaled(
     let error = UnitParseError { expected };
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     let (number, unit) = text.split_at(digits);
-    let value: u64 = crate::limits::canonical_number(number).ok_or(error.clone())?;
+    let value: u64 = crate::limits::canonical_number(number).ok_or(error)?;
     let scale = if unit.is_empty() {
-        default_unit.ok_or(error.clone())?
+        default_unit.ok_or(error)?
     } else {
         units
             .iter()
             .find(|(name, _)| *name == unit)
             .map(|(_, scale)| *scale)
-            .ok_or(error.clone())?
+            .ok_or(error)?
     };
     value.checked_mul(scale).ok_or(error)
 }
@@ -155,8 +155,7 @@ macro_rules! string_serde {
 
         impl<'de> Deserialize<'de> for $type {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let text = String::deserialize(deserializer)?;
-                text.parse().map_err(serde::de::Error::custom)
+                crate::deserialize_text(deserializer, str::parse)
             }
         }
 

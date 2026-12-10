@@ -1,5 +1,5 @@
 use super::*;
-use crate::limits::VERSION_GRACE;
+use crate::limits::{Json, VERSION_GRACE, json_len};
 
 impl LoadedConfig {
     /// Cross-field validation. Errors make the file unusable.
@@ -11,7 +11,8 @@ impl LoadedConfig {
         identity_keys(config, &mut error);
         api_key::validate(config, &mut error);
         identity_urls_and_http(config, &mut error);
-        patterns(config, &mut error);
+        let namespace_valid = is_namespace_name(&config.namespace.name);
+        patterns(config, namespace_valid, &mut error);
         namespace_settings(
             &config.namespace.settings,
             config.embedding.dimensions,
@@ -24,7 +25,7 @@ impl LoadedConfig {
         embedding_endpoint(config, &mut error);
         write_api_keys(&self.raw, &mut error);
         reader(config, &mut error);
-        writer_bounds(config, &mut error);
+        writer_bounds(config, namespace_valid, &mut error);
         positive_intervals(config, &mut error);
         administration(config, &mut error);
         metrics(config, &mut error);
@@ -212,35 +213,25 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
     }
 }
 
-fn patterns(config: &Config, error: &mut impl FnMut(&str, String)) {
+fn patterns(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str, String)) {
     // The schema's patterns and ranges (same constants as the attributes).
-    let mut checks = vec![(
-        "namespace.name".to_owned(),
-        is_namespace_name(&config.namespace.name),
-        NAMESPACE_PATTERN,
-    )];
-    if let Some(key) = &config.storage.kms_key_id {
-        checks.push((
-            "storage.kms_key_id".to_owned(),
-            is_kms_key_id(key),
-            KMS_KEY_ID_PATTERN,
-        ));
+    let mut check = |path: &str, pattern: &str| {
+        error(path, format!("does not match the pattern {pattern}"));
+    };
+    if !namespace_valid {
+        check("namespace.name", NAMESPACE_PATTERN);
+    }
+    if let Some(key) = &config.storage.kms_key_id
+        && !is_kms_key_id(key)
+    {
+        check("storage.kms_key_id", KMS_KEY_ID_PATTERN);
     }
     for (index, source) in config.sources.iter().enumerate() {
-        checks.push((
-            format!("sources[{index}].id"),
-            is_source_id(&source.id),
-            SOURCE_ID_PATTERN,
-        ));
-        checks.push((
-            format!("sources[{index}].type"),
-            is_provider_name(&source.provider),
-            PROVIDER_PATTERN,
-        ));
-    }
-    for (path, valid, pattern) in checks {
-        if !valid {
-            error(&path, format!("does not match the pattern {pattern}"));
+        if !is_source_id(&source.id) {
+            check(&format!("sources[{index}].id"), SOURCE_ID_PATTERN);
+        }
+        if !is_provider_name(&source.provider) {
+            check(&format!("sources[{index}].type"), PROVIDER_PATTERN);
         }
     }
 }
@@ -362,25 +353,25 @@ fn embedding(config: &Config, error: &mut impl FnMut(&str, String)) {
 fn namespace_ranges(namespace: &PersistedSettings, error: &mut impl FnMut(&str, String)) {
     let ranges = [
         (
-            "namespace.retrieval.source_cap".into(),
+            "namespace.retrieval.source_cap",
             namespace.retrieval.source_cap as u64,
             0,
             RESULT_SLOTS_MAX,
         ),
         (
-            "namespace.retrieval.max_documents".into(),
+            "namespace.retrieval.max_documents",
             namespace.retrieval.max_documents as u64,
             1,
             MAX_DOCUMENTS_MAX,
         ),
         (
-            "namespace.dense_rq_bits".to_owned(),
+            "namespace.dense_rq_bits",
             u64::from(namespace.dense_rq_bits),
             1,
             DENSE_RQ_BITS_MAX,
         ),
         (
-            "namespace.dense_partition_rows".to_owned(),
+            "namespace.dense_partition_rows",
             u64::from(namespace.dense_partition_rows),
             DENSE_PARTITION_ROWS_MIN,
             DENSE_PARTITION_ROWS_MAX,
@@ -388,57 +379,54 @@ fn namespace_ranges(namespace: &PersistedSettings, error: &mut impl FnMut(&str, 
     ];
     for (path, value, min, max) in ranges {
         if let Some(message) = range_issue(value, min, max) {
-            error(&path, message);
+            error(path, message);
         }
     }
 }
 
 fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
-    let mut ranges = vec![
+    let ranges = [
         (
-            "embedding.dimensions".to_owned(),
+            "embedding.dimensions",
             u64::from(config.embedding.dimensions),
             1,
             DIMENSIONS_MAX,
         ),
         (
-            "embedding.batch_size".to_owned(),
+            "embedding.batch_size",
             u64::from(config.embedding.batch_size),
             1,
             BATCH_SIZE_MAX,
         ),
         (
-            "identity.max_tokens_per_user".to_owned(),
+            "identity.max_tokens_per_user",
             u64::from(config.identity.max_tokens_per_user),
             1,
             MAX_TOKENS_PER_USER_MAX,
         ),
         (
-            "identity.max_state_bytes".to_owned(),
+            "identity.max_state_bytes",
             config.identity.max_state_bytes.as_u64(),
             crate::directory::MIN_DIRECTORY_BYTES,
             crate::directory::MAX_DIRECTORY_BYTES,
         ),
         (
-            "identity.max_snapshot_bytes".to_owned(),
+            "identity.max_snapshot_bytes",
             config.identity.max_snapshot_bytes.as_u64(),
             crate::directory::MIN_DIRECTORY_BYTES,
             crate::directory::MAX_DIRECTORY_BYTES,
         ),
     ];
-    for (index, source) in config.sources.iter().enumerate() {
-        if let Some(days) = source.retention_days {
-            ranges.push((
-                format!("sources[{index}].retention_days"),
-                u64::from(days),
-                1,
-                u64::MAX,
-            ));
-        }
-    }
     for (path, value, min, max) in ranges {
         if let Some(message) = range_issue(value, min, max) {
-            error(&path, message);
+            error(path, message);
+        }
+    }
+    for (index, source) in config.sources.iter().enumerate() {
+        if let Some(days) = source.retention_days
+            && let Some(message) = range_issue(u64::from(days), 1, u64::MAX)
+        {
+            error(&format!("sources[{index}].retention_days"), message);
         }
     }
 }
@@ -551,7 +539,10 @@ fn reader(config: &Config, error: &mut impl FnMut(&str, String)) {
     }
 }
 
-fn writer_bounds(config: &Config, error: &mut impl FnMut(&str, String)) {
+fn writer_bounds(config: &Config, namespace_valid: bool, error: &mut impl FnMut(&str, String)) {
+    static EMPTY_NAMESPACE_END_BYTES: LazyLock<u64> = LazyLock::new(|| {
+        json_len(&crate::envelope::largest_permission_end(""), Json::Contract) as u64
+    });
     let writer = &config.writer;
     if writer.purge_window.as_duration() <= VERSION_GRACE {
         error(
@@ -570,10 +561,15 @@ fn writer_bounds(config: &Config, error: &mut impl FnMut(&str, String)) {
             "must be between 1B and 9223372036854775807B".into(),
         );
     }
-    let end = crate::write_contract(&crate::envelope::largest_permission_end(
-        &config.namespace.name,
-    ))
-    .len() as u64;
+    let namespace = &config.namespace.name;
+    // The namespace occurs once as JSON text; it also affects the ID's hash,
+    // whose encoded width is fixed. Valid names never need JSON escapes.
+    let escaped_bytes = if namespace_valid {
+        namespace.len()
+    } else {
+        json_len(namespace, Json::Compact) - 2
+    };
+    let end = *EMPTY_NAMESPACE_END_BYTES + escaped_bytes as u64;
     if writer.commit.group_max_bytes.as_u64() < end {
         error(
             "writer.commit.group_max_bytes",
@@ -827,19 +823,15 @@ fn sources(config: &Config, error: &mut impl FnMut(&str, String)) {
             }
         }
         for (table, value) in [("scope", &source.scope), ("settings", &source.settings)] {
+            let path = at(table);
             let mut inline = Vec::new();
-            find_inline_secrets(
-                &at(table),
-                &Value::Object(value.clone()),
-                false,
-                &mut inline,
-            );
+            find_inline_secrets_in_object(&path, value, false, &mut inline);
             for (path, message) in inline {
                 error(&path, message);
             }
             // A stored credential reaches the provider host's environment.
             let mut references = Vec::new();
-            env_references(&at(table), &Value::Object(value.clone()), &mut references);
+            env_references(&path, value, &mut references);
             for (path, name) in references {
                 if writer.credentials.contains_key(&name)
                     && let Some(message) = host_env_refusal(&name)

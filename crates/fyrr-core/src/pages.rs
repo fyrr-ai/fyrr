@@ -440,10 +440,10 @@ impl Table {
         loop {
             let Some(current) = self.levels.get_mut(level) else {
                 // No page at all, or the level above the last chunk: empty.
-                return format!("sha256:{}", hex::encode(Sha256::digest(b"")));
+                return crate::limits::digest(b"");
             };
             if current.total <= self.chunk_entries as u64 {
-                return format!("sha256:{}", hex::encode(current.chunk.finalize_reset()));
+                return crate::limits::format_digest(&current.chunk.finalize_reset().into());
             }
             let last = entry(&mut current.chunk);
             current.in_chunk = 0;

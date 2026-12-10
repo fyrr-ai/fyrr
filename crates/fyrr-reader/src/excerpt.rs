@@ -39,7 +39,7 @@ pub fn analyzer_params(analyzer: &Analyzer) -> lance_core::Result<InvertedIndexP
         .custom_stop_words(analyzer.stop_words.clone())
         .ascii_folding(analyzer.ascii_folding);
     if let Some(language) = analyzer.language {
-        fts = fts.language(&language.lance_name())?;
+        fts = fts.language(language.lance_name())?;
     }
     if analyzer.tokenizer == Tokenizer::Ngram {
         fts = fts

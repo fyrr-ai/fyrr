@@ -212,27 +212,15 @@ impl SdkVersion {
     /// The release part of an installed distribution version (`1.2`,
     /// `1.2.3`, `1.2.3rc1`, `1.2.3.post1`).
     pub fn parse_installed(text: &str) -> Result<Self, MalformedSdkVersion> {
-        let numbers: Vec<u64> = text
-            .split('.')
-            .map_while(|part| {
-                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-                (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
-            })
-            .take(3)
-            .collect();
-        match numbers.as_slice() {
-            [major, minor] => Ok(Self {
-                major: *major,
-                minor: *minor,
-                patch: 0,
-            }),
-            [major, minor, patch] => Ok(Self {
-                major: *major,
-                minor: *minor,
-                patch: *patch,
-            }),
-            _ => Err(MalformedSdkVersion),
-        }
+        let mut numbers = text.split('.').map_while(|part| {
+            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+            part[..digits].parse().ok()
+        });
+        Ok(Self {
+            major: numbers.next().ok_or(MalformedSdkVersion)?,
+            minor: numbers.next().ok_or(MalformedSdkVersion)?,
+            patch: numbers.next().unwrap_or(0),
+        })
     }
 }
 

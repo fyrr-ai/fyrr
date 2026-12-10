@@ -305,6 +305,23 @@ fn names_are_accepted_exactly_by_the_documented_rule() {
         accepted += usize::from(!refused);
     }
     assert!((100..900).contains(&accepted), "{accepted} accepted");
+
+    // Even an invalid namespace keeps the diagnostic's exact byte bound.
+    let mut loaded = parse(EXAMPLE).unwrap();
+    loaded.config.writer.commit.group_max_bytes = crate::units::ByteSize::bytes(1);
+    for namespace in ["", "acme-12", "café😀", "a\"b\\c\n\t\r\u{1}"] {
+        loaded.config.namespace.name = namespace.into();
+        let size = crate::write_contract(&crate::envelope::largest_permission_end(namespace)).len();
+        let issues = loaded.validate();
+        let bound = issues
+            .iter()
+            .find(|issue| issue.path == "writer.commit.group_max_bytes")
+            .unwrap();
+        assert!(
+            bound.message.ends_with(&format!(": {size}B")),
+            "{namespace:?}: {bound}"
+        );
+    }
 }
 
 fn lower(c: char) -> bool {
