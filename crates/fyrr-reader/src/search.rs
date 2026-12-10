@@ -99,6 +99,8 @@ pub(crate) struct FilterSelection {
 }
 
 /// A content pin and the authorization artifacts used to admit its queries.
+/// Not `Clone`: every copy of a generation is made by `request`, which the
+/// scheduler takes a place for among the copies its memory reservation counts.
 #[derive(Debug)]
 pub struct PreparedReader {
     #[cfg(test)]
@@ -163,6 +165,8 @@ pub struct PreparedReader {
     pub(crate) filter_selection: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
+    /// A request copy's place among the copies the scheduler keeps alive.
+    pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.

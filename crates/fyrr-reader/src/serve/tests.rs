@@ -279,7 +279,7 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
 
 #[tokio::test]
 #[ignore = "real S3 publication supplied by the sampler fixture"]
-async fn recall_sampler_cancellation_during_native_scan_reuses_worker() {
+async fn recall_sampler_cancellation_during_native_scan_leaves_foreground_work() {
     let (reader, args, _) = reader().await;
     let hooks = reader.test_hooks.clone();
     let read = reader.mirror.sample_read();
@@ -303,7 +303,7 @@ async fn recall_sampler_cancellation_during_native_scan_reuses_worker() {
         .await
         .unwrap();
     // The native flat scan is held at a data read, before it can finish.
-    // Keep that read held while the same worker completes foreground work.
+    // Keep that read held while foreground work completes.
     let listing: QueryRequest =
         serde_json::from_value(json!({"sources":["allowed"],"order":"updated_at","limit":1}))
             .unwrap();
@@ -450,14 +450,19 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     assert!(late.provider_answered());
 }
 
-/// A request that waits in the channel, behind `cap` requests that wait for a
-/// worker, is answered `DeadlineExceeded` when its deadline passes, not only
-/// once one in front of it leaves (#399 N115). With a concurrency of 1, A's
-/// answer is held on the one worker, B waits for it, and C, with a deadline
-/// of 500 ms, waits in the channel behind B.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real publication and an answer held past a queued request's deadline"]
-async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
+/// The publication fixture served warm at a concurrency of 1, without live
+/// embeddings, and a subject that may search it.
+///
+/// `hold_warming`: the first warming waits at its start, before its
+/// generation's reservation takes the warm state; the helper returns once it
+/// does. Otherwise it returns once the namespace is warm.
+async fn served_at_concurrency_one(
+    hold_warming: bool,
+) -> (
+    McpService,
+    Arc<TestHooks>,
+    crate::auth::AuthenticatedSubject,
+) {
     let path = std::env::var_os("FYRR_TEST_EMBED_CONFIG").expect("publication fixture config");
     let mut config = fyrr_core::config::load(std::path::Path::new(&path))
         .unwrap()
@@ -473,7 +478,20 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 600,
     };
+    hooks
+        .cache_warming
+        .enabled
+        .store(hold_warming, Ordering::SeqCst);
     let service = start(reader).await.unwrap();
+    if hold_warming {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            hooks.cache_warming.entered.notified(),
+        )
+        .await
+        .expect("the reader starts warming");
+        return (service, hooks, subject);
+    }
     tokio::time::timeout(Duration::from_secs(60), async {
         while service.publication().await["warm_ready"] != true {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -481,42 +499,62 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
     })
     .await
     .expect("the reader warms its namespace");
-    let search = |deadline_ms: u64| {
-        ToolCall::Search(Box::new(
-            serde_json::from_value(json!({
-                "query":"exactneedle", "limit":1, "output":"metadata", "deadline_ms": deadline_ms
-            }))
+    (service, hooks, subject)
+}
+
+fn exactneedle(deadline_ms: u64) -> ToolCall {
+    ToolCall::Search(Box::new(
+        serde_json::from_value(json!({
+            "query":"exactneedle", "limit":1, "output":"metadata", "deadline_ms": deadline_ms
+        }))
+        .unwrap(),
+    ))
+}
+
+/// A job of `subject` with a transport permit of its own.
+fn job_of(
+    subject: &crate::auth::AuthenticatedSubject,
+    request: ToolCall,
+) -> (Job, oneshot::Receiver<Result<Value>>) {
+    let permit = Arc::new(
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
             .unwrap(),
-        ))
+    );
+    let (reply, receiver) = oneshot::channel();
+    let now = Instant::now();
+    let job = Job {
+        request,
+        reply,
+        sent: crate::response_budget::Sent::Json,
+        subject: Some(subject.clone()),
+        _permit: permit,
+        response_claims: Arc::default(),
+        recall_query_index: 0,
+        strong: false,
+        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        timing: RequestTiming {
+            arrived: now,
+            deadline: now + Duration::from_secs(60),
+            cancelled: CancellationToken::new(),
+            authorization_build_us: 0,
+        },
     };
+    (job, receiver)
+}
+
+/// A request that waits in the channel, behind `cap` requests that wait for a
+/// worker, is answered `DeadlineExceeded` when its deadline passes, not only
+/// once one in front of it leaves (#399 N115). With a concurrency of 1, A's
+/// answer is held on the one worker, B waits for it, and C, with a deadline
+/// of 500 ms, waits in the channel behind B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and an answer held past a queued request's deadline"]
+async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
+    let (service, hooks, subject) = served_at_concurrency_one(false).await;
+    let search = exactneedle;
     // A and B come in with admission slots of their own, so that C's is free.
-    let send = |request: ToolCall| {
-        let permit = Arc::new(
-            Arc::new(tokio::sync::Semaphore::new(1))
-                .try_acquire_owned()
-                .unwrap(),
-        );
-        let (reply, receiver) = oneshot::channel();
-        let now = Instant::now();
-        let job = Job {
-            request,
-            reply,
-            sent: crate::response_budget::Sent::Json,
-            subject: Some(subject.clone()),
-            _permit: permit,
-            response_claims: Arc::default(),
-            recall_query_index: 0,
-            strong: false,
-            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            timing: RequestTiming {
-                arrived: now,
-                deadline: now + Duration::from_secs(60),
-                cancelled: CancellationToken::new(),
-                authorization_build_us: 0,
-            },
-        };
-        (job, receiver)
-    };
+    let send = |request: ToolCall| job_of(&subject, request);
     // Every answer is held once it is computed, until released.
     hooks.completion.enabled.store(true, Ordering::SeqCst);
     let (a, a_reply) = send(search(60_000));
@@ -547,4 +585,78 @@ async fn a_queued_request_is_answered_at_its_deadline_on_storage() {
     assert!(waited < Duration::from_secs(2), "{waited:?}");
     assert!(a_reply.await.unwrap().is_ok());
     assert!(b_reply.await.unwrap().is_ok());
+}
+
+/// A finished request keeps its copy of the generation until the scheduler has
+/// it back, also after its native slot and transport permit are free. With a
+/// concurrency of 1, A's finished reader is held in its task while B comes
+/// in: B waits for it, so that no more copies are alive than the generation's
+/// memory reservation counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and a finished request held in its task"]
+async fn a_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage() {
+    let (service, hooks, subject) = served_at_concurrency_one(false).await;
+    let send = |request: ToolCall| job_of(&subject, request);
+    hooks.request_return.enabled.store(true, Ordering::SeqCst);
+    let (a, a_reply) = send(exactneedle(60_000));
+    service.sender.send(a).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        hooks.request_return.entered.notified(),
+    )
+    .await
+    .expect("A finishes and is held in its task");
+    assert!(a_reply.await.unwrap().is_ok());
+    let (b, mut b_reply) = send(exactneedle(60_000));
+    service.sender.send(b).await.unwrap();
+    // B is pending, with the native slot and A's transport permit free: the
+    // scheduler tries to dispatch it and finds A's copy still alive.
+    tokio::time::timeout(Duration::from_secs(10), hooks.copy_waited.notified())
+        .await
+        .expect("B waits for a copy");
+    assert!(
+        matches!(
+            b_reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "B ran beside A's copy"
+    );
+    hooks.request_return.release.add_permits(1);
+    let b = tokio::time::timeout(Duration::from_secs(10), b_reply).await;
+    assert!(
+        b.expect("B is answered once A's copy is back")
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(hooks.copies_max.load(Ordering::SeqCst), 1);
+}
+
+/// A warming copy counts among the copies of its generation for its whole life
+/// so no more copies run than the reservation was taken for, and yields with
+/// `Busy` when a foreground request needs its copy permit at concurrency 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "real publication and a warming held before its reservation"]
+async fn a_warming_copy_counts_until_its_reservation_is_taken_on_storage() {
+    let (service, hooks, subject) = served_at_concurrency_one(true).await;
+    let (a, a_reply) = job_of(&subject, exactneedle(60_000));
+    service.sender.send(a).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), hooks.warming_busy.notified())
+        .await
+        .expect("warming yields its copy permit to A");
+    let a = tokio::time::timeout(Duration::from_secs(10), a_reply).await;
+    assert!(
+        a.expect("A is answered while cache_warming is still gated")
+            .unwrap()
+            .is_ok()
+    );
+    assert_eq!(hooks.copies_max.load(Ordering::SeqCst), 1);
+    hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
+    hooks.cache_warming.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while service.publication().await["warm_ready"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("warming resumes and reaches warm_ready once A finishes");
 }

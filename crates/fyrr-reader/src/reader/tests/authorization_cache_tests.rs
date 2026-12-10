@@ -572,10 +572,7 @@ async fn maps_come_with_the_first_dense_search(
     let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
     let stores = || reader.dataset.session().store_registry().stats().misses;
     let built = stores();
-    let (mut first, mut second) = (
-        reader.worker().await.unwrap(),
-        reader.worker().await.unwrap(),
-    );
+    let (mut first, mut second) = (reader.request(), reader.request());
     // Workers read through the generation's Lance store: none builds one.
     assert_eq!(stores(), built);
     first.bind_subject(subject, true).await.unwrap();
@@ -701,7 +698,7 @@ async fn maps_come_with_the_first_dense_search(
     ]);
     for lane in [&dense, &sub_queries] {
         cache.lock().unwrap().clear();
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         worker.vector_roots = fresh.clone();
         worker.preparation_reservation = room.clone();
         worker.bind_subject(subject, true).await.unwrap();
@@ -723,7 +720,7 @@ async fn maps_come_with_the_first_dense_search(
     // A generation whose settlement kept no room for the partition table has
     // none: every grant walks by row, as on main, with the same maps and hits.
     cache.lock().unwrap().clear();
-    let mut walker = reader.worker().await.unwrap();
+    let mut walker = reader.request();
     walker.vector_roots = Arc::default();
     walker.preparation_reservation = reader.preparation_reservation.settled_for_test(false);
     walker.bind_subject(subject, true).await.unwrap();
@@ -776,7 +773,7 @@ async fn maps_come_with_the_first_dense_search(
     // A mask build counts the rows it admits, not those its scan returned: with
     // the subject's source retired, the scan returns its rows and none counts.
     cache.lock().unwrap().clear();
-    let mut retiring = reader.worker().await.unwrap();
+    let mut retiring = reader.request();
     let mut policy = (*retiring.policy).clone();
     policy.retired_sources.insert(
         "allowed".into(),
@@ -802,10 +799,7 @@ async fn maps_come_with_the_first_dense_search(
     cache.lock().unwrap().clear();
     // Concurrent cold bindings for one key coalesce into a single scan, and
     // cancelling the leader leaves its sibling waiter completing cleanly.
-    let (mut slow, mut quick) = (
-        reader.worker().await.unwrap(),
-        reader.worker().await.unwrap(),
-    );
+    let (mut slow, mut quick) = (reader.request(), reader.request());
     let built_key = r#"fyrr_reader_admission_build_seconds_count{retired="0"}"#;
     let scan = &reader.test_hooks.admission_scan;
     let builds_before = value(built_key);
@@ -832,6 +826,38 @@ async fn maps_come_with_the_first_dense_search(
     );
     assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
+    // A template learns probes only from requests of its own generation: a
+    // request that finishes after a switch searched the index before.
+    let mut template = reader.request();
+    let probes = template.fallback_probes;
+    let mut older = reader.request();
+    older.generation_id = Arc::new(());
+    older.fallback_probes = probes + 4096;
+    template.learn(older);
+    assert_eq!(template.fallback_probes, probes);
+    let mut own = template.request();
+    own.fallback_probes = probes + 1;
+    template.learn(own);
+    assert_eq!(template.fallback_probes, probes + 1);
+    // A same-head request without maps never downgrades a template that already
+    // holds certified maps.
+    let mut without_maps = template.request();
+    without_maps.maps_enabled = false;
+    let had_maps = template.maps_enabled;
+    template.learn(without_maps);
+    assert_eq!(template.maps_enabled, had_maps);
+    // A listing's page stays with its request: the template keeps the
+    // admission it held (this stdio subject's mask), so no page outlives its
+    // request beside the mask the next request binds.
+    let (kept, admitted) = (template.admission.clone(), template.rows_admitted);
+    let mut listing = template.request();
+    listing.bind_subject(subject, false).await.unwrap();
+    let page = search(serde_json::json!({"order": "updated_at"}));
+    assert!(!listing.search(&page).await.unwrap().hits.is_empty());
+    assert!(!Arc::ptr_eq(&listing.admission, &kept));
+    template.learn(listing);
+    assert!(Arc::ptr_eq(&template.admission, &kept));
+    assert_eq!(template.rows_admitted, admitted);
 
     // Leader cancel during cold admission build and cold route walk still
     // completes for the sibling, starts only one flight each, performs real
@@ -847,10 +873,7 @@ async fn maps_come_with_the_first_dense_search(
     let cold_cache = &cold_reader.admission_cache;
     let cold_scan = &cold_reader.test_hooks.admission_scan;
     let cold_walk = &cold_reader.test_hooks.partition_walk;
-    let (mut cold_slow, mut cold_quick) = (
-        cold_reader.worker().await.unwrap(),
-        cold_reader.worker().await.unwrap(),
-    );
+    let (mut cold_slow, mut cold_quick) = (cold_reader.request(), cold_reader.request());
     let builds_before = value(built_key);
     let ((adm_starts_before, adm_joins_before), _) = cold_cache.lock().unwrap().flight_metrics();
     cold_scan.enabled.store(true, Ordering::SeqCst);
@@ -955,11 +978,40 @@ async fn maps_come_with_the_first_dense_search(
     assert_eq!(cold_quick.fallback_probes, 4096);
 
     cache.lock().unwrap().clear();
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     let recall = serde_json::from_value(serde_json::json!({"count": 1})).unwrap();
     assert!(worker.recall(&recall, None).await.unwrap().approximate);
     assert!(worker.maps_enabled);
+}
+
+/// Publishes the namespace's identity again under the next generation, with
+/// the same principals, and points the head at it: an identity publication
+/// alone.
+async fn publish_identity_only(config: &fyrr_core::config::Config, head: &mut ServingHead) {
+    use object_store::ObjectStoreExt;
+    let (store, storage_root) = namespace_store(config).unwrap();
+    let path = |object: &str| object_store::path::Path::from(format!("{storage_root}/{object}"));
+    let stored = store.get(&path(&head.identity.object)).await.unwrap();
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&stored.bytes().await.unwrap()).unwrap();
+    let generation = head.identity.generation + 1;
+    identity["generation"] = generation.into();
+    let bytes = serde_json::to_vec(&identity).unwrap();
+    let digest = crate::embedding::digest(&bytes);
+    head.identity = fyrr_core::publication::GenerationPointer {
+        generation,
+        object: format!("identity/{generation}-{}.json", &digest[7..]),
+        digest,
+    };
+    store
+        .put(&path(&head.identity.object), bytes.into())
+        .await
+        .unwrap();
+    store
+        .put(&path("head.json"), fyrr_core::write_contract(&*head).into())
+        .await
+        .unwrap();
 }
 
 fn over_http(config: &fyrr_core::config::Config) -> fyrr_core::config::Config {
@@ -1029,7 +1081,7 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
     config.reader.mirror_max_bytes = 0;
     config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-lexical"));
     let reader = PreparedReader::open(&config).await.unwrap();
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     assert!(!worker.maps_enabled, "the request walks");
     let data = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
@@ -1072,7 +1124,7 @@ async fn sub_query_stages_count_each_request_once(
     config.reader.mirror_max_bytes = 0;
     config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-stages"));
     let reader = PreparedReader::open(&config).await.unwrap();
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -1173,7 +1225,7 @@ async fn no_claim_waits_for_a_dense_search(
         config.embedding.reader_live = !text;
         let mut reader = PreparedReader::open(&config).await.unwrap();
         with_returning_claim(&mut reader);
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         worker.bind_subject(subject, true).await.unwrap();
         worker.search(&dense).await.unwrap();
         // The search opened the roots and settled the claim, which stays warm.
@@ -1442,8 +1494,10 @@ async fn authorization_cache_budget_on_storage() {
     let config_path = std::path::PathBuf::from(std::env::var_os("FYRR_TEST_CACHE_CONFIG").unwrap());
     let config = fyrr_core::config::load(&config_path).unwrap().config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
-    // The first worker reuses the stdio subject's admission and opened version.
-    // Without a mirror, a subsequent cold read counts for its worker alone.
+    // Requests clone the generation's opened version: creating one reads
+    // nothing, and a read on the empty mirror counts for its request alone.
+    // Opening counts the content rows (#780), which reads the data files, so
+    // this reader keeps nothing in its mirror and every read is a cold one.
     {
         let mut unmirrored = config.clone();
         unmirrored.reader.mirror_max_bytes = 0;
@@ -1451,16 +1505,14 @@ async fn authorization_cache_budget_on_storage() {
             (unmirrored.reader.mirror_path).map(|path| format!("{path}-unmirrored"));
         let reader = PreparedReader::open(&unmirrored).await.unwrap();
         // The stdio subject's maps are ready before any request, in the opened
-        // reader and in its workers.
+        // reader and in its requests.
         assert!(reader.maps_enabled && reader.admission.maps.is_some());
+        assert!(reader.request().maps_enabled);
         let before = reader.mirror.totals();
-        let (first, second) = (
-            reader.worker().await.unwrap(),
-            reader.worker().await.unwrap(),
-        );
+        let (first, second) = (reader.request(), reader.request());
         assert!(first.maps_enabled);
         assert!(Arc::ptr_eq(&reader.admission, &first.admission));
-        assert_eq!(reader.mirror.totals(), before, "a worker opens no version");
+        assert_eq!(reader.mirror.totals(), before, "a request opens no version");
         assert_eq!(first.mirror.counters(), Default::default());
         let mut scan = first.dataset.scan();
         scan.project(&["root_id"]).unwrap();
@@ -1604,6 +1656,105 @@ async fn authorization_cache_budget_on_storage() {
                 && key.content == manifest.lance_version)
     );
 
+    // An identity publication alone. The requests after it find the identity
+    // that the first one read and the generation learned: twenty requests of
+    // one subject build its mask once, not once each.
+    publish_identity_only(&config, &mut head).await;
+    service.refresh().await.unwrap();
+    for subject in &mut subjects {
+        subject.identity = Some(head.identity.clone());
+    }
+    let builds = || {
+        series("fyrr_reader_admission_build_seconds_count")
+            .values()
+            .map(|count| count.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let built = builds();
+    // A request's generation learns once the scheduler has its reader back.
+    let _ = futures::FutureExt::now_or_never(hooks.request_finished.notified());
+    for _ in 0..20 {
+        assert_eq!(
+            request(&service, &subjects[0], &args).await["hits"],
+            exact[0]
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            hooks.request_finished.notified(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(builds() - built, 1, "one mask for twenty requests");
+
+    // A stdio reader whose subject's mask the cache cannot hold. After an
+    // identity publication alone its generation keeps the mask the first
+    // search certified with the new head, as a worker kept it, also when a
+    // listing, which builds no mask, read the new head first: the searches
+    // after it build none.
+    {
+        let mut template = PreparedReader::open(&config).await.unwrap();
+        template.admission_cache =
+            Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(1)));
+        assert!(template.rows_admitted && template.config.reader.http.is_none());
+        publish_identity_only(&config, &mut head).await;
+        template
+            .head_cache
+            .read_fresh(template.control_store.as_ref(), &template.control_root)
+            .await
+            .unwrap();
+        let built = builds();
+        let listing = serde_json::from_value(serde_json::json!({"order": "updated_at"})).unwrap();
+        let mut copy = template.request();
+        copy.search(&listing).await.unwrap();
+        template.learn(copy);
+        assert_eq!(template.head.identity, head.identity);
+        let mut answers = Vec::new();
+        for _ in 0..5 {
+            let mut copy = template.request();
+            answers.push(copy.search(&args).await.unwrap().hits.len());
+            template.learn(copy);
+        }
+        assert!(
+            answers.iter().all(|hits| *hits == answers[0]),
+            "{answers:?}"
+        );
+        assert_eq!(builds() - built, 1, "one stdio mask for five searches");
+        assert!(template.rows_admitted);
+
+        // A request whose refresh takes a newer head and then fails its
+        // authorization check (here: content the head no longer names) keeps
+        // the mask of the older head. The template takes the newer head
+        // without that mask.
+        publish_identity_only(&config, &mut head).await;
+        template
+            .head_cache
+            .read_fresh(template.control_store.as_ref(), &template.control_root)
+            .await
+            .unwrap();
+        let mut failed = template.request();
+        let mut manifest = (*failed.manifest).clone();
+        manifest.publication_id = "another publication".into();
+        manifest.sequence += 1;
+        failed.manifest = Arc::new(manifest);
+        assert!(failed.refresh_authorization().await.is_err());
+        assert_eq!(failed.head.identity, head.identity);
+        assert!(
+            failed.rows_admitted,
+            "the failed refresh kept the older mask"
+        );
+        template.learn(failed);
+        assert_eq!(template.head.identity, head.identity);
+        assert!(
+            !template.rows_admitted,
+            "a mask taken for a head it was not certified with"
+        );
+    }
+    service.refresh().await.unwrap();
+    for subject in &mut subjects {
+        subject.identity = Some(head.identity.clone());
+    }
+
     // Hold after real retrieval, and a listing between its scan and the take of
     // its page; publish a revoke, then permit the final live recheck.
     hooks
@@ -1654,6 +1805,8 @@ async fn authorization_cache_budget_on_storage() {
 /// A mask build of a deleted namespace that ends after the reader opened the one
 /// created in its place, at the same Lance version and under equal identity and
 /// policy generations, does not admit that namespace's rows.
+/// Then a request of the older generation of that namespace, finished after a
+/// newer one opened, leaves the newer one its own mask.
 #[tokio::test]
 #[ignore = "real writer publication supplied by the dense_path mask fixture"]
 async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
@@ -1685,7 +1838,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 3600,
     };
-    let mut worker = old.worker().await.unwrap();
+    let mut worker = old.request();
     hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
     let mut build = Box::pin(worker.bind_subject(&subject, true));
     tokio::select! {
@@ -1746,7 +1899,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
             .any(|(key, _)| key.subject == subject.key),
         "the held build cached its mask"
     );
-    let mut worker = new.worker().await.unwrap();
+    let mut worker = new.request();
     worker.bind_subject(&subject, true).await.unwrap();
     let args = serde_json::from_value(serde_json::json!({
         "query": "fixture document", "limit": 10, "output": "metadata"
@@ -1754,4 +1907,49 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     .unwrap();
     let hits = worker.search(&args).await.unwrap().hits;
     assert!(hits.is_empty(), "{hits:?}");
+
+    // A finished request of an older generation teaches a newer one of the
+    // same namespace nothing. A stdio request binds no subject: a mask the
+    // newer generation kept from it would serve the newer version's requests
+    // under equal identity and policy, and admit none of the rows published
+    // since. The stdio readers read `allowed` and none of `denied`.
+    drop((worker, new, old));
+    let stdio = fyrr_core::config::load(&path).unwrap().config;
+    let older = PreparedReader::open(&stdio).await.unwrap();
+    let mut finished = older.request();
+    let hits = finished.search(&args).await.unwrap().hits;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(finished.rows_admitted, "the request built its mask");
+    writer(&path, &["writer", "sync", "allowed"]);
+    writer(&path, &["writer", "commit"]);
+    let (store, root) = namespace_store(&stdio).unwrap();
+    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
+        .await
+        .unwrap();
+    let mut newer = PreparedReader::open_shared(
+        &stdio,
+        Some((
+            (store, root),
+            Arc::downgrade(&older.native_session),
+            older.mirror.clone(),
+            older.admission_cache.clone(),
+            older.query_embeddings.clone(),
+            older.policy_cache.clone(),
+            older.identity_cache.clone(),
+            older.head_cache.clone(),
+            head,
+        )),
+        older.preparation_budget.clone(),
+        AUTHORIZATION_CACHE_MAX_BYTES,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(newer.manifest.incarnation, older.manifest.incarnation);
+    assert_ne!(newer.manifest.lance_version, older.manifest.lance_version);
+    assert_eq!(newer.head.identity, older.head.identity);
+    assert_eq!(newer.head.policy, older.head.policy);
+    newer.learn(finished);
+    let hits = newer.request().search(&args).await.unwrap().hits;
+    assert!(!hits.is_empty(), "the newer version kept the older mask");
 }

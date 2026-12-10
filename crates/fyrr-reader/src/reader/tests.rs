@@ -2211,6 +2211,7 @@ async fn synthetic_reader_in(
         filter_selection: None,
         response_claim: None,
         execution_slot: None,
+        copy_claim: None,
     }
 }
 
@@ -2658,7 +2659,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         .unwrap(),
     );
     reader.config = Arc::new(http_config);
-    let mut sibling = reader.worker().await.unwrap();
+    let mut sibling = reader.request();
     sibling.maps_enabled = true;
     assert!(Arc::ptr_eq(&reader.vector_roots, &sibling.vector_roots));
 

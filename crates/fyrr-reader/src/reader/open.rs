@@ -258,6 +258,7 @@ impl PreparedReader {
             filter_selection: None,
             response_claim: None,
             execution_slot: None,
+            copy_claim: None,
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
@@ -427,97 +428,108 @@ impl PreparedReader {
             preparation_reservation,
         ))
     }
-    pub(crate) fn worker(
-        &self,
-    ) -> impl std::future::Future<Output = Result<Self>> + Send + 'static {
-        let config = self.config.clone();
-        let process_config = self.process_config.clone();
-        let manifest = self.manifest.clone();
-        let head = self.head.clone();
-        let policy = self.policy.clone();
-        let policy_cache = self.policy_cache.clone();
-        let identity_cache = self.identity_cache.clone();
-        let head_cache = self.head_cache.clone();
-        let identity = self.identity.clone();
-        let scope = self.scope.without_admission();
-        let admission_cache = self.admission_cache.clone();
-        let indexes = self.indexes.clone();
-        let vector_roots = self.vector_roots.clone();
-        let content_rows = self.content_rows.clone();
-        let fts_indexes = self.fts_indexes.clone();
-        let tokenizers = self.tokenizers.clone();
-        let mirror_pin = self.mirror_pin.clone();
-        let generation_id = self.generation_id.clone();
-        let native_session = self.native_session.clone();
-        let preparation_budget = self.preparation_budget.clone();
-        let preparation_reservation = self.preparation_reservation.clone();
-        let control_backend = self.control_backend.clone();
-        let control_root = self.control_root.clone();
+    /// The reader of one request: the generation's state, with I/O counters
+    /// of its own over the generation's one Lance store.
+    pub(crate) fn request(&self) -> Self {
         let mirror = Arc::new(self.mirror.worker());
-        // The generation's one opened version and store, with this worker's I/O counters.
-        let dataset = Arc::new(
-            self.unmirrored
-                .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
-        );
-        let unmirrored = self.unmirrored.clone();
-        let generation_state = self.generation_state;
-        let fallback_probes = self.fallback_probes;
-        let reranker = self.reranker.clone();
-        let query_embeddings = self.query_embeddings.clone();
-        #[cfg(test)]
-        let test_hooks = self.test_hooks.clone();
-        async move {
-            let control_store = mirror.wrap("control", control_backend.clone());
-            let mut worker = Self {
-                #[cfg(test)]
-                test_hooks,
-                #[cfg(test)]
-                stage_trace: None,
-                config,
-                process_config,
-                dataset,
-                unmirrored,
-                manifest,
-                head,
-                policy_cache,
-                identity_cache,
-                head_cache,
-                policy,
-                identity,
-                scope,
-                admission_cache,
-                admission_build_us: 0,
-                admission: Arc::new(Admission::nothing()),
-                rows_admitted: false,
-                maps_enabled: false,
-                indexes,
-                fallback_probes,
-                vector_roots,
-                content_rows,
-                fts_indexes,
-                tokenizers,
-                mirror,
-                mirror_pin,
-                generation_state,
-                generation_id,
-                native_session,
-                preparation_budget,
-                preparation_reservation,
-                query_embeddings,
-                reranker,
-                control_store,
-                control_backend,
-                control_root,
-                filter_selection: None,
-                response_claim: None,
-                execution_slot: None,
-            };
-            if worker.config.reader.http.is_none() {
-                worker.prepare_admission().await?;
-            } else if worker.scope.principal().is_some() {
-                worker.rebuild_admission().await?;
+        Self {
+            #[cfg(test)]
+            stage_trace: None,
+            dataset: Arc::new(
+                self.unmirrored
+                    .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
+            ),
+            control_store: mirror.wrap("control", self.control_backend.clone()),
+            mirror,
+            admission_build_us: 0,
+            filter_selection: None,
+            response_claim: None,
+            execution_slot: None,
+            copy_claim: None,
+            #[cfg(test)]
+            test_hooks: self.test_hooks.clone(),
+            config: self.config.clone(),
+            process_config: self.process_config.clone(),
+            unmirrored: self.unmirrored.clone(),
+            manifest: self.manifest.clone(),
+            head: self.head.clone(),
+            head_cache: self.head_cache.clone(),
+            policy: self.policy.clone(),
+            policy_cache: self.policy_cache.clone(),
+            identity: self.identity.clone(),
+            identity_cache: self.identity_cache.clone(),
+            scope: self.scope.clone(),
+            admission_cache: self.admission_cache.clone(),
+            admission: self.admission.clone(),
+            rows_admitted: self.rows_admitted,
+            maps_enabled: self.maps_enabled,
+            indexes: self.indexes.clone(),
+            fallback_probes: self.fallback_probes,
+            vector_roots: self.vector_roots.clone(),
+            content_rows: self.content_rows.clone(),
+            fts_indexes: self.fts_indexes.clone(),
+            tokenizers: self.tokenizers.clone(),
+            mirror_pin: self.mirror_pin.clone(),
+            generation_state: self.generation_state,
+            generation_id: self.generation_id.clone(),
+            native_session: self.native_session.clone(),
+            preparation_budget: self.preparation_budget.clone(),
+            preparation_reservation: self.preparation_reservation.clone(),
+            reranker: self.reranker.clone(),
+            query_embeddings: self.query_embeddings.clone(),
+            control_backend: self.control_backend.clone(),
+            control_root: self.control_root.clone(),
+        }
+    }
+    /// Keeps what `finished`, a request of this generation, learned. A
+    /// request of an older generation teaches nothing: its probe count is of
+    /// another index. From one of this generation it keeps the fallback probes
+    /// and, unless its head is older than the one held, the policy and identity
+    /// that head names; otherwise every request after an identity publication
+    /// finds the identity changed and purges its subject's admissions again.
+    ///
+    /// A stdio template has one fixed subject. It takes the request's mask
+    /// when the request certified it for the head it ends with, as a worker
+    /// kept it, since the subject cache may not hold it. Any other template
+    /// never takes a request's mask: a listing's page or a bound subject's mask
+    /// stays with its request. A template that takes a newer head without a
+    /// mask certified for it drops its own, certified with the older head; the
+    /// next request binds its mask again.
+    pub(crate) fn learn(&mut self, finished: Self) {
+        if !Arc::ptr_eq(&self.generation_id, &finished.generation_id) {
+            return;
+        }
+        self.fallback_probes = self.fallback_probes.max(finished.fallback_probes);
+        let head = &finished.head;
+        if head.incarnation != self.head.incarnation
+            || head.policy.generation < self.head.policy.generation
+            || head.identity.generation < self.head.identity.generation
+        {
+            return;
+        }
+        let newer = head.policy != self.head.policy || head.identity != self.head.identity;
+        let certified = self.config.reader.http.is_none()
+            && finished.scope.http_key().is_none()
+            && finished.rows_admitted
+            && finished.scope.identity_for_refresh() == Some(&head.identity);
+        if !certified && !newer {
+            return;
+        }
+        self.head = finished.head;
+        self.policy = finished.policy;
+        self.identity = finished.identity;
+        if certified {
+            if newer || !self.rows_admitted || (finished.maps_enabled && !self.maps_enabled) {
+                self.scope = finished.scope;
+                self.admission = finished.admission;
+                self.rows_admitted = true;
+                self.maps_enabled = finished.maps_enabled;
             }
-            Ok(worker)
+        } else {
+            self.scope.refuse();
+            self.admission = Arc::new(Admission::nothing());
+            self.rows_admitted = false;
+            self.maps_enabled = false;
         }
     }
     /// Verify all immutable mirror inputs before advertising warm readiness.

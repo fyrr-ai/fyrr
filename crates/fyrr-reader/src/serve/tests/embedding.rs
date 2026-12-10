@@ -582,6 +582,9 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     // The cache keeps the vectors of both texts.
     fixture.embedded += 2;
     fixture.settled(0, 1, 2).await;
+    // Live embedding lets twice the concurrency of copies be alive: the
+    // parked request's and the fetch's.
+    assert_eq!(fixture.hooks.copies_max.load(Ordering::SeqCst), 2);
     fixture.close().await;
 
     // A fetch that waits for the slot runs as soon as the sub-queries give it
@@ -1360,8 +1363,7 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
         observations: Vec::new(),
     });
     let readiness = fixture.service.publication().await;
-    // Live embeddings reserve two drivers at concurrency one. Exercise both
-    // before the change, then verify their identities rather than assuming reuse.
+    // Two requests before the change.
     for id in 1..=2 {
         fixture.parked(id).await;
         fixture.provider.release.add_permits(1);
@@ -1446,10 +1448,6 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
             .iter()
             .filter(|state| !state.before_cleanup)
             .collect();
-        assert_ne!(completed[0].worker, completed[1].worker);
-        assert_eq!(completed[0].worker, completed[2].worker);
-        assert_eq!(completed[1].worker, completed[3].worker);
-        assert_eq!(completed[2].worker, completed[4].worker);
         assert_eq!(completed[2].head, fixture.head);
         assert!(
             !completed[2].selected,
@@ -1459,21 +1457,21 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
     assert_eq!(
         visible,
         vec![Some(0), Some(0)],
-        "both reused workers must answer successfully without retired-source rows"
+        "both later requests must answer successfully without retired-source rows"
     );
     fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3, MCP filters and cancellation before filter installation"]
-async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
+async fn request_filters_preserve_base_admission_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
     *crate::sync::lock(&fixture.hooks.admission_probe) = Some(AdmissionProbe {
         row: fixture.probe_row,
         observations: Vec::new(),
     });
     // An empty selection is a successful filtered request, not a change to
-    // the worker's base admission. It also avoids the embedding provider.
+    // the generation's base admission. It also avoids the embedding provider.
     fixture
         .wire
         .call(
@@ -1561,10 +1559,6 @@ async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
             .filter(|state| !state.before_cleanup)
             .collect();
         assert_eq!(completed.len(), 5);
-        assert_ne!(completed[0].worker, completed[1].worker);
-        assert_eq!(completed[0].worker, completed[2].worker);
-        assert_eq!(completed[1].worker, completed[3].worker);
-        assert_eq!(completed[2].worker, completed[4].worker);
     }
     fixture.close().await;
 }
