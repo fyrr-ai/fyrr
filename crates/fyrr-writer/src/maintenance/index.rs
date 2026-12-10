@@ -3,16 +3,21 @@
 use crate::{Result, WriterError};
 
 use super::{
-    INDEX_SEGMENT_LIMIT, Run, boundary, command_recover, lineage, publish, skip_merge, text_step,
-    vector_column, vector_step, version, within_step,
+    Boundaries, INDEX_SEGMENT_LIMIT, Run, Work, boundary, command_recover, lineage, publish,
+    publish_with, scalar_index, skip_merge, step_budget, step_cost, text_step, vector_column,
+    vector_step, version, within_step,
 };
 use crate::{commit, lease::LeaseGuard};
 use fyrr_core::config::Config;
+use fyrr_core::envelope::FileRef;
 use fyrr_core::publication::{ContentManifest, ServingHead};
 use fyrr_reader::storage::pinned;
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
-use lance::index::optimize::{IndexSegmentResult, OptimizeIndicesPlan};
+use lance::index::optimize::{
+    IndexSegmentResult, OptimizeIndexMerge, OptimizeIndicesPlan, commit_optimize_indices,
+    plan_optimize_indices,
+};
 use lance_index::optimize::OptimizeOptions;
 use std::collections::BTreeMap;
 
@@ -119,6 +124,180 @@ pub(super) async fn merge_once(
     }
 }
 
+/// What a step that merges several indexes together did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Together {
+    /// It published the merge of these indexes, in one publication.
+    Merged(Vec<String>),
+    /// It ran out of time. The run recovered, and from now on each index merges alone.
+    TimedOut,
+    /// It did not run, and published nothing.
+    NotTried,
+}
+
+/// The indexes among `names` that are neither vector nor full-text and have more than one
+/// segment, each merged as its own step would merge it, and published together. `names` is in the
+/// order in which steps of one index each would merge them; the first is the one such a step would
+/// merge next, and unless it is among them nothing is tried. Between two indexes, where a turn of
+/// one index per step would end, the indexes merged so far are published and the rest wait. It is
+/// tried only where `rows` times the indexes fit one step, and not once such a step ran out of
+/// time in this run.
+pub(super) async fn merge_together(
+    config: &Config,
+    lease: &LeaseGuard,
+    run: &mut Run,
+    turn: &mut Boundaries<'_>,
+    log_read: &mut commit::Read,
+    names: &[String],
+    rows: u64,
+) -> Result<Together> {
+    let together: Vec<&String> = names
+        .iter()
+        .filter(|name| scalar_index(config, name))
+        .collect();
+    if run.apart
+        || together.first().copied() != names.first()
+        || together.len() < 2
+        || step_cost(Work::Merge {
+            rows,
+            indexes: together.len(),
+        }) > step_budget(config)
+    {
+        return Ok(Together::NotTried);
+    }
+    let head = boundary(config, lease, log_read).await?;
+    let dataset = pinned(config, &head).await?;
+    let indices = dataset.load_indices().await?;
+    let together: Vec<String> = together
+        .into_iter()
+        .filter(|name| {
+            let mut segments = indices.iter().filter(|segment| segment.name == **name);
+            segments.clone().nth(1).is_some() && !segments.any(inverted)
+        })
+        .cloned()
+        .collect();
+    if together.len() < 2 || together.first() != names.first() {
+        return Ok(Together::NotTried);
+    }
+    let start = std::time::Instant::now();
+    let staged = Box::pin(stage_together(
+        config, lease, turn, log_read, dataset, head, &together,
+    ));
+    match within_step(config, staged).await {
+        Ok(Some((merged, rows))) => {
+            run.index_merge_steps += 1;
+            crate::telemetry::index_merge_done("merge", rows, start.elapsed());
+            Ok(Together::Merged(merged))
+        }
+        Ok(None) => Ok(Together::NotTried),
+        Err(WriterError::MaintenanceStepDeadline) => {
+            run.apart = true;
+            command_recover(config, lease, run, log_read).await?;
+            Ok(Together::TimedOut)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The merges of `names`, each planned, staged and made durable alone at the version of
+/// `dataset`, and the indexes staged so far committed in one transaction and published once a
+/// turn would end or a change of rights waits, or at the end: the indexes it merged and the rows
+/// of the table. None if it committed nothing.
+async fn stage_together(
+    config: &Config,
+    lease: &LeaseGuard,
+    turn: &mut Boundaries<'_>,
+    log_read: &mut commit::Read,
+    mut dataset: Dataset,
+    head: ServingHead,
+    names: &[String],
+) -> Result<Option<(Vec<String>, u64)>> {
+    let before = dataset.version().version;
+    let mut work = lineage(lease, &head);
+    let failed = || WriterError::IndexMergeFailed;
+    let (mut staged, mut merged, mut synced) = (Vec::new(), Vec::new(), Vec::new());
+    for name in names {
+        let options = merge_options(vec![name.clone()]);
+        let plan = plan_optimize_indices(&dataset, &options);
+        let plan = commit::native_step(lease, plan, failed()).await?;
+        let segments = merge_all(&dataset, &plan);
+        let segments = commit::native_step(lease, segments, failed()).await?;
+        // Its publication waits for no file of an index staged before it.
+        let files: Vec<_> = segments.iter().flat_map(index_files).collect();
+        synced.extend(files.iter().map(|file| file.path.clone()));
+        fyrr_reader::storage::persist_native_files(config, files).await?;
+        staged.extend(segments);
+        merged.push(name.clone());
+        // What waits is read right before the next index: the log from storage, then the queue,
+        // so that a request queued while the log was read is seen.
+        if merged.len() < names.len()
+            && (commit::authorization_waits(config, lease, log_read).await? || turn.would_end())
+        {
+            break;
+        }
+    }
+    let options = merge_options(merged.clone());
+    let commit = commit_optimize_indices(&mut dataset, staged, &options);
+    commit::native_step(lease, commit, failed()).await?;
+    commit::record_transaction(&dataset, &mut work, before).await?;
+    if dataset.version().version == before {
+        return Ok(None);
+    }
+    let rows = dataset.count_rows(None).await? as u64;
+    let options = commit::PublishOptions {
+        synced: &synced,
+        ..commit::PublishOptions::default()
+    };
+    publish_with(config, lease, &dataset, head, work, options).await?;
+    Ok(Some((merged, rows)))
+}
+
+/// The files of the segment of `result`, by path in the dataset; none if Lance did not list them.
+fn index_files(result: &IndexSegmentResult) -> Vec<FileRef> {
+    let uuid = result.segment.uuid;
+    let files = result.segment.files.iter().flatten();
+    files
+        .map(|file| FileRef {
+            path: format!("_indices/{uuid}/{}", file.path),
+            size_bytes: file.size_bytes,
+            digest: String::new(),
+        })
+        .collect()
+}
+
+/// A merge of all the segments of `names`, without training again.
+fn merge_options(names: Vec<String>) -> OptimizeOptions {
+    let mut options = OptimizeOptions::merge(usize::MAX);
+    options.index_names = Some(names);
+    options.retrain = false;
+    options
+}
+
+/// Every merge of `plan`, written but not committed.
+async fn merge_all(
+    dataset: &Dataset,
+    plan: &OptimizeIndicesPlan,
+) -> lance::Result<Vec<IndexSegmentResult>> {
+    let mut results = Vec::new();
+    for merge in &plan.merges {
+        results.extend(execute(dataset, plan, merge).await?);
+    }
+    Ok(results)
+}
+
+/// The tasks of `merge`'s group, then `merge` itself: its segment, written but not committed.
+async fn execute(
+    dataset: &Dataset,
+    plan: &OptimizeIndicesPlan,
+    merge: &OptimizeIndexMerge,
+) -> lance::Result<Option<IndexSegmentResult>> {
+    let mut built = Vec::new();
+    for task in plan.tasks.iter().filter(|task| task.group == merge.group) {
+        built.extend(task.execute(dataset).await?);
+    }
+    merge.execute(dataset, &built).await
+}
+
 /// Merge the first group of `plan`, which packs the segments of an index into runs of at most
 /// `max_rows_per_segment` rows: the result to commit and the rows it rewrote; none if there is no
 /// run. A run is one step: it rewrites no more than that, and a segment that is that large already
@@ -128,11 +307,7 @@ pub(super) async fn merge_tier(
     plan: &OptimizeIndicesPlan,
 ) -> lance::Result<Option<(IndexSegmentResult, u64)>> {
     for merge in &plan.merges {
-        let mut built = Vec::new();
-        for task in plan.tasks.iter().filter(|task| task.group == merge.group) {
-            built.extend(task.execute(dataset).await?);
-        }
-        if let Some(result) = merge.execute(dataset, &built).await? {
+        if let Some(result) = execute(dataset, plan, merge).await? {
             let rows = result
                 .segment
                 .fragment_bitmap
@@ -149,11 +324,17 @@ pub(super) async fn merge_tier(
 
 /// Whether `name` is a full-text index.
 pub(super) async fn is_text(dataset: &Dataset, name: &str) -> lance::Result<bool> {
-    Ok(dataset.load_indices().await?.iter().any(|segment| {
-        let details = segment.index_details.as_ref();
-        segment.name == name
-            && details.is_some_and(|details| details.type_url.ends_with("InvertedIndexDetails"))
-    }))
+    Ok(dataset
+        .load_indices()
+        .await?
+        .iter()
+        .any(|segment| segment.name == name && inverted(segment)))
+}
+
+/// Whether `segment` is one of a full-text index.
+fn inverted(segment: &lance::table::format::IndexMetadata) -> bool {
+    let details = segment.index_details.as_ref();
+    details.is_some_and(|details| details.type_url.ends_with("InvertedIndexDetails"))
 }
 
 /// The rows of each fragment of the dataset.
@@ -197,9 +378,7 @@ pub(super) async fn merge_step(
 ) -> Result<Option<(&'static str, u64)>> {
     let before = dataset.version().version;
     let mut work = lineage(lease, &head);
-    let mut options = OptimizeOptions::merge(usize::MAX);
-    options.index_names = Some(vec![name.clone()]);
-    options.retrain = false;
+    let options = merge_options(vec![name.clone()]);
     let rows = if vector_column(config, &name).is_some() {
         commit::native_step(
             lease,

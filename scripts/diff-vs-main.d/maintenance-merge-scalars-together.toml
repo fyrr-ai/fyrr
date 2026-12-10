@@ -1,0 +1,479 @@
+# #1098: 65 single-row writes leave each of the 12 indexes with 65 segments,
+# above the 64 that maintenance leaves alone. The indexes that are neither
+# vector nor full-text then merge in one step and one publication, where main
+# merges each in a step and a publication of its own: `writer maintain` gets the
+# indexes back under the limit in 3 publications instead of 12, and its whole
+# run publishes 7 times instead of 25. `writer status` before and after shows
+# the segments; the run shows the publications and storage requests.
+
+# Publications are compared by the Lance versions each added.
+history = "added"
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write", "admin"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "1s"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[expect]]
+match = '^stop the writer \| messages\[\d+\]: '
+why = "whether the writer logs its last publication before or after its idle round is timing, also from main to main"
+
+[[expect]]
+match = '^writer maintain \| report\[0\]: (\{.*"index_merge_steps": )23(, .*\}) -> \1([1-5])\2$'
+why = "the ten scalar indexes merge in one step: 5 merge steps instead of 23"
+required = true
+
+[[expect]]
+match = '^writer maintain \| state\.history: \[(.*"#\d+ \+2 rows=65 deletions=0 ")(, "#\d+ \+1 rows=65 deletions=0 "){12}, "#\d+ \+3 rows=65 deletions=0 "(, "#\d+ \+1 rows=65 deletions=0 "){11}, "#\d+ \+0 rows=65 deletions=0 "\] -> \[\1(, "#\d+ \+1 rows=65 deletions=0 "){3}, "#\d+ \+3 rows=65 deletions=0 "(, "#\d+ \+1 rows=65 deletions=0 "){2}, "#\d+ \+0 rows=65 deletions=0 "\]$'
+why = "the indexes get back under the segment limit in 3 merge publications (the ten scalar ones together, the vector and the full-text index) instead of 12, and after the compaction 2 instead of 11; the compaction and the last publication are main's"
+required = true
+
+[[expect]]
+match = '^(writer maintain \| state\.(head\.content\.sequence|status\.content_sequence)|status after \| report\[0\]: \{.*"content_sequence"): \d+'
+why = "the run publishes 7 times instead of 25, so the content sequence ends lower"
+
+[[expect]]
+match = '^writer maintain \| (request \S+ \S+ (dataset\.lance/(_versions|_transactions)/\S+|head\.json|publications/pub-\{hex\}\.json|envelopes|policy/1-\{hex\}\.json)|requests by kind \S+ (dataset\.lance|head\.json|publications|envelopes|policy)): \d+ -> \d+$'
+why = "each publication left out is a Lance commit, a head and a publication record fewer, with the reads and probes around them"
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "write 0"
+sleep = 3
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r0", text = "row 0", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 1"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r1", text = "row 1", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 2"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r2", text = "row 2", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 3"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r3", text = "row 3", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 4"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r4", text = "row 4", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 5"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r5", text = "row 5", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 6"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r6", text = "row 6", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 7"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r7", text = "row 7", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 8"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r8", text = "row 8", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 9"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r9", text = "row 9", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 10"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r10", text = "row 10", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 11"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r11", text = "row 11", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 12"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r12", text = "row 12", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 13"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r13", text = "row 13", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 14"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r14", text = "row 14", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 15"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r15", text = "row 15", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 16"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r16", text = "row 16", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 17"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r17", text = "row 17", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 18"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r18", text = "row 18", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 19"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r19", text = "row 19", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 20"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r20", text = "row 20", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 21"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r21", text = "row 21", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 22"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r22", text = "row 22", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 23"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r23", text = "row 23", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 24"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r24", text = "row 24", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 25"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r25", text = "row 25", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 26"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r26", text = "row 26", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 27"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r27", text = "row 27", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 28"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r28", text = "row 28", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 29"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r29", text = "row 29", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 30"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r30", text = "row 30", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 31"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r31", text = "row 31", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 32"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r32", text = "row 32", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 33"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r33", text = "row 33", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 34"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r34", text = "row 34", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 35"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r35", text = "row 35", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 36"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r36", text = "row 36", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 37"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r37", text = "row 37", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 38"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r38", text = "row 38", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 39"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r39", text = "row 39", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 40"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r40", text = "row 40", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 41"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r41", text = "row 41", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 42"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r42", text = "row 42", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 43"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r43", text = "row 43", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 44"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r44", text = "row 44", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 45"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r45", text = "row 45", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 46"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r46", text = "row 46", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 47"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r47", text = "row 47", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 48"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r48", text = "row 48", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 49"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r49", text = "row 49", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 50"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r50", text = "row 50", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 51"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r51", text = "row 51", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 52"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r52", text = "row 52", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 53"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r53", text = "row 53", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 54"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r54", text = "row 54", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 55"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r55", text = "row 55", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 56"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r56", text = "row 56", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 57"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r57", text = "row 57", vector = { "$vector" = 1 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 58"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r58", text = "row 58", vector = { "$vector" = 2 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 59"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r59", text = "row 59", vector = { "$vector" = 3 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 60"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r60", text = "row 60", vector = { "$vector" = 4 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 61"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r61", text = "row 61", vector = { "$vector" = 5 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 62"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r62", text = "row 62", vector = { "$vector" = 6 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 63"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r63", text = "row 63", vector = { "$vector" = 7 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "write 64"
+requests = false
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "r64", text = "row 64", vector = { "$vector" = 0 } }] }, retry = 50, want = 200 }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot = false
+
+[[step]]
+name = "status before"
+run = ["writer", "status"]
+requests = false
+snapshot = false
+
+[[step]]
+name = "writer maintain"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "status after"
+run = ["writer", "status"]
+requests = false
+snapshot = false

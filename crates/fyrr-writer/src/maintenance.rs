@@ -30,8 +30,10 @@ use compaction::{compact_step, deletions, newest_fragment};
 #[cfg(test)]
 use due::MERGE_SKIPPED;
 pub(crate) use due::{Due, crowded_pair_rows, due, vector_column};
-use due::{crowded, lacks_index, merge_skipped, skip_merge};
-use index::{build_indexes, fragment_rows, index_segments, merge_once, merge_tier};
+use due::{crowded_names, lacks_index, merge_skipped, scalar_index, skip_merge};
+use index::{
+    Together, build_indexes, fragment_rows, index_segments, merge_once, merge_tier, merge_together,
+};
 #[cfg(test)]
 use purge::purged;
 use purge::{PURGE_ROOTS, purge_denied};
@@ -126,6 +128,9 @@ pub(crate) struct Run {
     /// The indexes it has merged, and those that no step of it could merge.
     merged: BTreeSet<String>,
     skipped: BTreeSet<String>,
+    /// A step that merged several indexes together ran out of time: each merges alone for the
+    /// rest of the run.
+    apart: bool,
     /// The parts of the cleanup that are done, and the oldest version that its files remain of.
     cleanup: u8,
     oldest: Option<u64>,
@@ -307,7 +312,13 @@ impl Boundaries<'_> {
     }
 
     fn ends(&mut self) -> bool {
-        self.steps > 0 && (self.one_step || self.waited_for())
+        self.steps > 0 && self.would_end()
+    }
+
+    /// Whether the turn ends at a boundary here, past a step: a step that merges several indexes
+    /// asks between two of them, where a turn of one index per step would end.
+    fn would_end(&mut self) -> bool {
+        self.one_step || self.waited_for()
     }
 
     /// What waits in another process cannot be seen: `TURN` stands in for it.
@@ -436,6 +447,19 @@ fn version(head: &ServingHead) -> u64 {
     head.content.as_ref().map_or(0, |p| p.lance_version)
 }
 
+/// Whether this run may still merge the index `name` at `head`: it has not merged it, and no step
+/// of it, or none at this version, ran out of time on it.
+fn mergeable(config: &Config, run: &Run, head: &ServingHead, name: &str) -> bool {
+    !run.merged.contains(name)
+        && !run.skipped.contains(name)
+        && !merge_skipped(
+            &config.namespace.name,
+            &head.incarnation,
+            name,
+            version(head),
+        )
+}
+
 async fn turn_held(
     config: &Config,
     lease: &LeaseGuard,
@@ -461,11 +485,27 @@ async fn turn_held(
             return Ok(Outcome::GoesOn);
         }
     }
-    while let Some(name) = manifest.as_ref().and_then(|m| crowded(config, run, m)) {
-        match Box::pin(merge_once(config, lease, run, log_read, &name, None)).await? {
-            Some("skip") => {}
-            Some(_) => run.join = true,
-            None => drop(run.skipped.insert(name)),
+    while let Some(served) = &manifest {
+        let names = crowded_names(config, run, served);
+        let Some(name) = names.first().cloned() else {
+            break;
+        };
+        // Where the next is neither vector nor full-text, so are the crowded ones it merges with.
+        let rows = served.stats.rows;
+        match Box::pin(merge_together(
+            config, lease, run, turn, log_read, &names, rows,
+        ))
+        .await?
+        {
+            Together::Merged(_) => run.join = true,
+            Together::TimedOut => {}
+            Together::NotTried => {
+                match Box::pin(merge_once(config, lease, run, log_read, &name, None)).await? {
+                    Some("skip") => {}
+                    Some(_) => run.join = true,
+                    None => drop(run.skipped.insert(name)),
+                }
+            }
         }
         if turn.step() {
             return Ok(Outcome::GoesOn);
@@ -578,17 +618,33 @@ async fn turn_held(
             *names.entry(index.name.clone()).or_default() += 1;
         }
         let listed = (head.incarnation.as_str(), version(&head));
+        // The vector and full-text indexes merge alone in the loop below.
+        let due: Vec<String> = names
+            .iter()
+            .filter(|&(name, &segments)| {
+                segments > 1 && scalar_index(config, name) && mergeable(config, run, &head, name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let rows = fragment_rows(&dataset).values().sum();
+        let stepped = match Box::pin(merge_together(
+            config, lease, run, turn, log_read, &due, rows,
+        ))
+        .await?
+        {
+            Together::Merged(merged) => {
+                run.merged.extend(merged);
+                true
+            }
+            Together::TimedOut => true,
+            Together::NotTried => false,
+        };
+        if stepped && turn.step() {
+            return Ok(Outcome::GoesOn);
+        }
         for (name, segments) in names {
             // An index that ran out of time on this version waits for a new publication.
-            if run.merged.contains(&name)
-                || run.skipped.contains(&name)
-                || merge_skipped(
-                    &config.namespace.name,
-                    &head.incarnation,
-                    &name,
-                    version(&head),
-                )
-            {
+            if !mergeable(config, run, &head, &name) {
                 continue;
             }
             // Each step merges the newest segments only, so the next one finds
@@ -726,29 +782,35 @@ async fn publish(
     maintenance_completed: bool,
     carry: Option<&fyrr_core::attributes::AttributeIndexes>,
 ) -> Result<()> {
+    let options = commit::PublishOptions {
+        acl_changed,
+        maintenance_completed,
+        carry,
+        ..commit::PublishOptions::default()
+    };
+    publish_with(config, lease, dataset, head, work, options).await
+}
+
+/// `publish`, with `options` but the manifest it checks.
+async fn publish_with(
+    config: &Config,
+    lease: &LeaseGuard,
+    dataset: &Dataset,
+    head: ServingHead,
+    work: CommitLineage,
+    options: commit::PublishOptions<'_>,
+) -> Result<()> {
     let served = commit::served_manifest(config, &head).await?;
     if let Some(manifest) = &served {
         crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
     }
     let checked = head.content.clone().zip(served);
     let incarnation = head.incarnation.clone();
-    let (pointer, manifest) = commit::publish(
-        config,
-        lease,
-        dataset,
-        head,
-        work,
-        commit::PublishOptions {
-            acl_changed,
-            maintenance_completed,
-            carry,
-            checked: checked
-                .as_ref()
-                .map(|(pointer, manifest)| (pointer, &**manifest)),
-            ..commit::PublishOptions::default()
-        },
-    )
-    .await?;
+    let checked = checked
+        .as_ref()
+        .map(|(pointer, manifest)| (pointer, &**manifest));
+    let options = commit::PublishOptions { checked, ..options };
+    let (pointer, manifest) = commit::publish(config, lease, dataset, head, work, options).await?;
     commit::hold_published(config, incarnation, &pointer, manifest)
 }
 
@@ -910,9 +972,25 @@ mod chain_tests {
 #[cfg(test)]
 mod merge_run_tests {
     use super::{
-        Extent, INDEX_SEGMENT_LIMIT, MERGE_SKIPPED, REWRITE_BYTES_PER_SECOND, compaction_fits,
-        crowded_pair_rows, due, merge_skipped, runs, skip_merge,
+        Extent, INDEX_SEGMENT_LIMIT, MERGE_SKIPPED, REWRITE_BYTES_PER_SECOND, Work,
+        compaction_fits, crowded_pair_rows, due, merge_skipped, runs, skip_merge, step_budget,
+        step_cost,
     };
+
+    /// At the default 5-minute step, ten indexes that are neither vector nor full-text merge in
+    /// one step up to 1,601,423 rows: half the step, 150 s, at 3,000,000 rows in 28.1 s each.
+    #[test]
+    fn ten_scalar_indexes_fit_one_step_up_to_1_6_million_rows() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='merge'\n[namespace.write_api]\n[storage]\nuri='s3://merge'\n\
+             [embedding]\nendpoint='https://cache.invalid'\ndimensions=128\n",
+        )
+        .unwrap()
+        .config;
+        let fits = |rows| step_cost(Work::Merge { rows, indexes: 10 }) <= step_budget(&config);
+        assert!(fits(1_601_423));
+        assert!(!fits(1_601_424));
+    }
 
     #[test]
     fn a_compaction_prices_every_vector_index_it_encodes_again() {

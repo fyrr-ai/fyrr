@@ -919,19 +919,20 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
     }
     assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
     assert!(all.iter().all(|run| run.sidecar_deletes == 2), "{all:?}");
-    // Measured: 26, 27, 34 and 35 manifests; 300, 94, 354 and 143 version reads.
+    // Measured: 11, 12, 19 and 20 manifests; 149, 53, 201 and 101 version reads, with the
+    // indexes that are neither vector nor full-text merged in one step (#1098).
     // One manifest read of each is the sidecar scan's (#105): a new process
     // reads the served manifest once to find files without a sidecar.
     assert!(
-        short_first.manifests <= 26 && long_settled.manifests <= 35,
+        short_first.manifests <= 11 && long_settled.manifests <= 20,
         "{all:?}"
     );
     assert!(
-        short_first.versions <= 300 && long_first.versions <= 354,
+        short_first.versions <= 149 && long_first.versions <= 201,
         "{all:?}"
     );
     assert!(
-        short_settled.versions <= 94 && long_settled.versions <= 143,
+        short_settled.versions <= 53 && long_settled.versions <= 101,
         "{all:?}"
     );
 }

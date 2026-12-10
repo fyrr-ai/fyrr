@@ -16,6 +16,24 @@ why = "#884: the history cleanup reads the head in storage before it deletes fro
 documents = 8
 publish = true
 
+# #1098: the indexes that are neither vector nor full-text merge in one step and
+# one publication; the merged namespace is main's.
+[[expect]]
+match = '^writer maintain( \(\d\))? \| report\[0\]: (\{.*"index_merge_steps": )1[78](, .*\}) -> \2[34]\3$'
+why = "the ten scalar indexes merge in one step: 4 merge steps instead of 18, 3 instead of 17"
+
+[[expect]]
+match = '^writer maintain( \(\d\))? \| state\.history: \[((?:"[^"]*", ){3}).*"#\d+ v\d+ (rows=\d+ files=\d+ deletions=0 )"\] -> \[\2.*"#\d+ v\d+ \3"\]$'
+why = "fewer merge publications; the publications before the run and the rows and files of the last are main's"
+
+[[expect]]
+match = '^writer maintain( \(\d\))? \| state\.(head\.content\.(lance_version|sequence)|status\.content_sequence): \d+ -> \d+$'
+why = "fewer merge publications and Lance versions, so the sequence and the version end lower"
+
+[[expect]]
+match = '^writer maintain( \(\d\))? \| (request \S+ \S+ (dataset\.lance/(_versions|_transactions)/\S+|head\.json|publications/pub-\{hex\}\.json|envelopes)|requests by kind \S+ (dataset\.lance|head\.json|publications|envelopes)): \d+ -> \d+$'
+why = "each publication left out is a Lance commit, a head and a publication record fewer, with the reads and probes around them"
+
 [[step]]
 name = "change a file"
 files = { "sources/1.txt" = "fixture document changed" }

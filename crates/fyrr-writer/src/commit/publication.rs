@@ -25,6 +25,8 @@ pub(crate) struct PublishOptions<'a> {
     /// digests recorded there: a restore's target. A copy's source is the
     /// `copied_from` of [`write_manifest`].
     pub(crate) known: Option<&'a ContentManifest>,
+    /// The new files the caller has already made durable, by path in the dataset.
+    pub(crate) synced: &'a [String],
 }
 
 /// Whether a publication lists the index `name`: a vector index of the
@@ -98,6 +100,7 @@ pub(crate) async fn write_manifest(
         carry,
         checked,
         known,
+        synced,
     } = options;
     let (store, root) = namespace_store(config)?;
     // A manifest is immutable: the one checked by the pointer the head still holds is it.
@@ -245,7 +248,7 @@ pub(crate) async fn write_manifest(
         config,
         files
             .iter()
-            .filter(|file| !durable.contains(file.path.as_str()))
+            .filter(|file| !durable.contains(file.path.as_str()) && !synced.contains(&file.path))
             .cloned()
             .collect(),
     )

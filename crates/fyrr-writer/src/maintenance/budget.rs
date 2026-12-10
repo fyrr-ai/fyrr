@@ -32,6 +32,11 @@ pub(super) const REWRITE_BYTES_PER_SECOND: f64 = 10e6;
 // Lance 15 a debug build merged 13 to 38 MB a second (#381). Re-measure with `scripts/bench-scale`:
 // a higher rate only makes the next run merge what there is into larger segments.
 pub(super) const TEXT_BYTES_PER_SECOND: f64 = 2e6;
+// Rows of the table that a step merges per second into one segment of an index that is neither a
+// vector nor a full-text index, all its segments at once. The slowest measured on #377: scalar and
+// full-text merges of 3,000,000 rows took up to 28.1 s on `writer maintain`, 2 writer threads, a
+// host at load 7 to 22.
+pub(super) const MERGE_ROWS_PER_SECOND: f64 = 3e6 / 28.1;
 // A vector index gets a new model when its rows ask for this many times the partitions of the
 // model it has, or for Lance's ceiling: each model serves until the rows about double.
 pub(super) const MODEL_GROWTH: usize = 2;
@@ -51,6 +56,9 @@ pub(super) enum Work<'a> {
     Copy { rows: u64, dimensions: usize },
     /// Full-text segments of `rows`, whose files hold `bytes`, merged into one.
     Text { rows: u64, bytes: u64 },
+    /// The segments of `indexes` indexes that are neither vector nor full-text, over `rows`, each
+    /// merged into one.
+    Merge { rows: u64, indexes: usize },
     /// Training a model of `partitions` of `dimensions` on `VECTOR_SAMPLE_RATE` vectors each.
     Train {
         partitions: usize,
@@ -74,6 +82,8 @@ pub(super) fn step_cost(work: Work) -> f64 {
                 / ENCODE_DISTANCES_PER_SECOND
         }
         Work::Copy { rows, .. } if test => rows as f64,
+        Work::Merge { rows, indexes } if test => (rows * indexes as u64) as f64,
+        Work::Merge { rows, indexes } => (rows * indexes as u64) as f64 / MERGE_ROWS_PER_SECOND,
         Work::Text { rows, bytes } if test => Knob::TextRowBytes
             .value::<f64>()
             .map_or(rows as f64, |row| bytes as f64 / row),

@@ -7,6 +7,7 @@ use super::incremental_source::{
 };
 use super::*;
 use object_store::ObjectStoreExt;
+use std::collections::BTreeSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -1289,6 +1290,82 @@ async fn maintenance_purges_permissions_of_another_process_between_two_turns_on_
     .await;
 }
 
+/// One `writer maintain` in which another process writes a permission read that takes the
+/// readers of `a` away while the first of the indexes that merge together merges, or, with
+/// `after_it`, once that index is merged, when the run first reads the head or the log, and before it reads
+/// them on. As where each index merges alone, the read is the publication right after that index,
+/// before the next one merges (#1098).
+async fn a_permission_read_passes_after_one_index(after_it: bool) {
+    let (worker, commit, root) = fixture();
+    // No compaction: the first step of the run merges the indexes.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(&commit, format!("# fyrr-test-group-rows = 1\n{text}")).unwrap();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]],"permissions":[[{"id":"c","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "permissions"],
+    );
+    publish(&commit);
+    let before = publication(&commit).await.1.sequence;
+    let written = Arc::new(AtomicBool::new(false));
+    let indexed = AtomicBool::new(false);
+    let (once, host, inputs) = (written.clone(), worker.clone(), root.to_path_buf());
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
+        let index = !after && request.starts_with("PUT ") && request.contains("/_indices/");
+        let read = request.starts_with("GET ")
+            && (request.contains("/head.json ") || request.contains("/envelopes/"));
+        let now = if after_it {
+            if index {
+                indexed.store(true, Ordering::SeqCst);
+            }
+            after && read && indexed.load(Ordering::SeqCst)
+        } else {
+            index
+        };
+        if now && !once.swap(true, Ordering::SeqCst) {
+            input(
+                &inputs,
+                json!({"epoch":3,"permissions":[[{"id":"a","revision":"p2","readers":[]}]]}),
+            );
+            worker_sync(&host, &["incremental", "--kind", "permissions"]);
+        }
+        false
+    });
+    let (endpoint, guard) = proxy(hook);
+    let output = run(&proxied(&commit, &endpoint), &["writer", "maintain"]);
+    drop(guard);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(written.load(Ordering::SeqCst));
+    let mut history = manifests(&commit).await;
+    history.reverse();
+    history.retain(|manifest| manifest.sequence >= before);
+    let read = history
+        .iter()
+        .position(|manifest| manifest.sequence > before && !manifest.envelope_ids.is_empty())
+        .expect("the permission read is published");
+    let merged = merged_between(&history[read - 2], &history[read - 1]);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let reader = reader_config(&worker, &root, "interval");
+    assert!(!readable(&fetch(&mut mcp::Mcp::open(&reader), "a")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_publishes_a_permission_read_of_another_process_after_one_index_on_storage() {
+    a_permission_read_passes_after_one_index(false).await;
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_publishes_a_permission_read_written_right_after_one_index_on_storage() {
+    a_permission_read_passes_after_one_index(true).await;
+}
+
 /// Another process publishes the content of a document that nobody may read, between two
 /// turns of one `writer maintain`: a content group, no authorization group. The next turn
 /// purges it.
@@ -2475,6 +2552,116 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
     assert_eq!(shape, [(1, false), (11, false), (SINGLE, false)]);
     assert_eq!((ids().await, answers().await), (rows, before));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The indexes whose segments differ between two publications.
+pub(super) fn merged_between(
+    before: &ContentManifest,
+    after: &ContentManifest,
+) -> std::collections::BTreeSet<String> {
+    let of = |manifest: &ContentManifest| {
+        let indexes = manifest.indexes.iter();
+        indexes
+            .map(|index| (index.name.clone(), index.uuid.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (before, after) = (of(before), of(after));
+    let changed = before.symmetric_difference(&after);
+    changed.map(|(name, _)| name.clone()).collect()
+}
+
+/// The segments of each index of `manifest`.
+fn segments_of(manifest: &ContentManifest) -> std::collections::BTreeMap<String, usize> {
+    let mut segments = std::collections::BTreeMap::new();
+    for index in &manifest.indexes {
+        *segments.entry(index.name.clone()).or_default() += 1;
+    }
+    segments
+}
+
+/// What one `writer maintain` with `env` does after 65 single-row publications, which leave every
+/// index with 65 segments, above the 64 that maintenance leaves alone: the indexes each
+/// publication of the run merged, its report, and the names of every index and of those that
+/// are neither vector nor full-text. Its namespace is removed.
+async fn crowded_maintained(
+    env: &[(&str, &str)],
+) -> (Vec<BTreeSet<String>>, Value, [BTreeSet<String>; 2]) {
+    use super::write_service::vector;
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let single = (0..65).map(
+        |n| json!({"upserts": [{"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)}]}),
+    );
+    written(&config, &root, single).await;
+    let before = publication(&config).await.1;
+    let segments = segments_of(&before);
+    assert!(segments.values().all(|&n| n == 65), "{segments:?}");
+    let every: BTreeSet<_> = segments.into_keys().collect();
+    let mut scalar = every.clone();
+    for alone in ["fts_idx", "vector_idx"] {
+        assert!(scalar.remove(alone), "{alone}");
+    }
+    assert!(scalar.len() >= 2, "{scalar:?}");
+
+    let output = maintain(&config, env);
+    let done: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut history = manifests(&config).await;
+    history.reverse();
+    history.retain(|manifest| manifest.sequence >= before.sequence);
+    let merged: Vec<_> = history
+        .windows(2)
+        .map(|pair| merged_between(&pair[0], &pair[1]))
+        .collect();
+    let after = segments_of(&publication(&config).await.1);
+    assert!(after.values().all(|&n| n == 1), "{after:?}");
+    assert_eq!(command(&config, &["writer", "verify"])["verified"], true);
+    std::fs::remove_dir_all(root).unwrap();
+    (merged, done, [every, scalar])
+}
+
+/// What a run merges from 65 single-row publications, where the indexes that are neither vector
+/// nor full-text merge together: the crowded ones together, the full-text and the vector index
+/// each alone, the compaction, which gives every index a segment of what it joined, the merges
+/// of those segments, and the end of the run.
+fn merged_together([every, scalar]: [BTreeSet<String>; 2]) -> Vec<BTreeSet<String>> {
+    let alone = |name: &str| BTreeSet::from([name.to_owned()]);
+    vec![
+        scalar.clone(),
+        alone("fts_idx"),
+        alone("vector_idx"),
+        every,
+        scalar,
+        alone("fts_idx"),
+        BTreeSet::new(),
+    ]
+}
+
+/// One `writer maintain` brings 65 single-row publications back under the segment limit in
+/// three publications: the indexes that are neither vector nor full-text merge together, and the
+/// full-text and the vector index each alone, where a step of one index each made twelve
+/// (#1098). After the compaction, those indexes merge together again.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_merges_the_crowded_scalar_indexes_in_one_step_on_storage() {
+    let (merged, done, names) = crowded_maintained(&[]).await;
+    assert_eq!(merged, merged_together(names));
+    assert_eq!(done["index_merge_steps"], 5, "{done}");
+}
+
+/// The indexes that are neither vector nor full-text merge together where their rows times their
+/// number fit a step; the full-text and vector indexes crowded with them do not count. With
+/// `FYRR_TEST_STEP_ROWS` (debug builds) a merged row of an index costs one: ten indexes of 65
+/// rows fit 650 and merge together. At 649 the first merges alone, and the nine after it fit.
+#[tokio::test]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_merges_the_scalar_indexes_together_where_they_fit_a_step_on_storage() {
+    let (merged, done, names) = crowded_maintained(&[("FYRR_TEST_STEP_ROWS", "650")]).await;
+    assert_eq!(names[1].len(), 10, "{names:?}");
+    assert_eq!(merged, merged_together(names));
+    assert_eq!(done["index_merge_steps"], 5, "{done}");
+    let (merged, _, [_, scalar]) = crowded_maintained(&[("FYRR_TEST_STEP_ROWS", "649")]).await;
+    let (first, nine) = (&merged[0], &merged[1]);
+    assert_eq!((first.len(), nine.len()), (1, 9), "{merged:?}");
+    assert!(first.union(nine).eq(scalar.iter()), "{merged:?}");
 }
 
 /// A step joins no more than fits its budget: with `FYRR_TEST_STEP_ROWS = 20` (debug

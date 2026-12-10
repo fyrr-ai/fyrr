@@ -1,8 +1,9 @@
 //! What maintenance is due, judged from the served manifest, and the merges a turn skips.
 use super::{INDEX_SEGMENT_LIMIT, Run, age, copy_rows, max_dimensions};
 use chrono::Utc;
-use fyrr_core::attributes::stale_analyzers;
+use fyrr_core::attributes::{IndexOption, possible_indexes, stale_analyzers};
 use fyrr_core::config::Config;
+use fyrr_core::layout::NamespaceLayout;
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::ContentManifest;
 use std::collections::BTreeMap;
@@ -67,6 +68,15 @@ pub(crate) fn vector_column<'a>(config: &'a Config, name: &str) -> Option<&'a st
     vectors
         .find(|vector| fyrr_core::attributes::vector_index_name(vector) == name)
         .map(String::as_str)
+}
+
+/// Whether the configuration makes `name` neither a vector nor a full-text index: one that merges
+/// with others of its kind in one step.
+pub(super) fn scalar_index(config: &Config, name: &str) -> bool {
+    vector_column(config, name).is_none()
+        && name != NamespaceLayout::FTS_INDEX
+        && !possible_indexes(&config.namespace.settings.attributes)
+            .any(|(_, _, option, index)| option == IndexOption::FullText && index == name)
 }
 
 /// For a vector index of more segments than `INDEX_SEGMENT_LIMIT`, from each live segment's first
@@ -164,14 +174,14 @@ pub(super) fn lacks_index(config: &Config, manifest: &ContentManifest) -> bool {
         .is_some()
 }
 
-/// The index to merge before anything else: the one with the most segments of those above the
-/// limit. A vector index, which alone makes maintenance due, comes last among equals.
-pub(super) fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) -> Option<String> {
+/// The indexes above the limit, in the order to merge them: the ones with the most segments
+/// first. A vector index, which alone makes maintenance due, comes last among equals.
+pub(super) fn crowded_names(config: &Config, run: &Run, manifest: &ContentManifest) -> Vec<String> {
     let mut segments = BTreeMap::<&String, usize>::new();
     for index in &manifest.indexes {
         *segments.entry(&index.name).or_default() += 1;
     }
-    segments
+    let mut crowded: Vec<_> = segments
         .into_iter()
         .filter(|&(name, segments)| {
             segments > INDEX_SEGMENT_LIMIT
@@ -183,6 +193,10 @@ pub(super) fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) ->
                     manifest.lance_version,
                 )
         })
-        .max_by_key(|&(name, segments)| (segments, vector_column(config, name).is_none()))
-        .map(|(name, _)| name.clone())
+        .collect();
+    // Among equals, the last by name first.
+    crowded.sort_by_key(|&(name, segments)| {
+        std::cmp::Reverse((segments, vector_column(config, name).is_none(), name))
+    });
+    crowded.into_iter().map(|(name, _)| name.clone()).collect()
 }

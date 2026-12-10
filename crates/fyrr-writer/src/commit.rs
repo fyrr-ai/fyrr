@@ -325,6 +325,18 @@ async fn served_receipt(config: &Config, head: &ServingHead) -> Result<(CommitRe
     Ok((receipt, due))
 }
 
+/// Whether the log holds an authorization envelope, as `drain_authorization` finds them, read
+/// from storage now: the stored head, then the log.
+pub(crate) async fn authorization_waits(
+    config: &Config,
+    lease: &LeaseGuard,
+    read: &mut Read,
+) -> Result<bool> {
+    let head = lease.held_in_storage().await?;
+    let pending = pending_of(config, &head, None, read, true).await?;
+    Ok(pending.iter().any(|e| e.kind.is_authorization()))
+}
+
 /// Maintenance services authorization at every boundary without draining
 /// content backlog, until no authorization is pending.
 pub(crate) async fn drain_authorization(

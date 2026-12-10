@@ -1604,9 +1604,25 @@
       "shard": 3,
       "seconds": 30.6
     },
+    "full:fyrr:test:integration/dense_path::maintenance::maintenance_merges_the_crowded_scalar_indexes_in_one_step_on_storage": {
+      "shard": 3,
+      "seconds": 70.0
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::maintenance_merges_the_scalar_indexes_together_where_they_fit_a_step_on_storage": {
+      "shard": 2,
+      "seconds": 100.0
+    },
     "full:fyrr:test:integration/dense_path::maintenance::maintenance_pending_revoke_purge_and_verify_on_storage": {
       "shard": 2,
       "seconds": 20.4
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::maintenance_publishes_a_permission_read_of_another_process_after_one_index_on_storage": {
+      "shard": 3,
+      "seconds": 40.0
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::maintenance_publishes_a_permission_read_written_right_after_one_index_on_storage": {
+      "shard": 3,
+      "seconds": 40.0
     },
     "full:fyrr:test:integration/dense_path::maintenance::maintenance_purge_killed_before_its_head_publication_converges_on_storage": {
       "shard": 2,
@@ -1704,9 +1720,21 @@
       "shard": 2,
       "seconds": 28.3
     },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_pass_after_crowded_indexes_ran_out_of_time_on_storage": {
+      "shard": 2,
+      "seconds": 70.0
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_pass_after_due_indexes_ran_out_of_time_on_storage": {
+      "shard": 1,
+      "seconds": 40.0
+    },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_pass_after_each_part_of_the_cleanup_on_storage": {
       "shard": 2,
       "seconds": 23.9
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_pass_after_one_index_of_a_step_of_several_on_storage": {
+      "shard": 1,
+      "seconds": 60.0
     },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_pass_at_the_end_of_the_history_on_storage": {
       "shard": 1,
@@ -1720,6 +1748,10 @@
       "shard": 1,
       "seconds": 10.3
     },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage": {
+      "shard": 2,
+      "seconds": 60.0
+    },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_storage": {
       "shard": 2,
       "seconds": 7.6
@@ -1731,6 +1763,10 @@
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_storage": {
       "shard": 3,
       "seconds": 20.8
+    },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_makes_each_index_of_a_step_of_several_durable_as_it_merges_on_storage": {
+      "shard": 1,
+      "seconds": 60.0
     },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_never_done_is_late_by_the_first_publication_on_storage": {
       "shard": 3,
