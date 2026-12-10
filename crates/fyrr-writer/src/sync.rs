@@ -859,7 +859,8 @@ mod report_tests {
         assert_eq!(
             printed(
                 json!({"kinds":[{"kind":"content","error":"storage_unavailable","paid_calls":0,
-                "provider_calls":0,"reserved_microusd":0}]})
+                "provider_calls":0,"reserved_microusd":0,"stats":stats,"cache_hits":1,
+                "cache_misses":2,"skipped":"interval_not_due"}]})
             ),
             format!(
                 r#"{},"source_id":"fixture","failed":true,"kinds":[{failed}]}}"#,
@@ -918,12 +919,31 @@ mod report_tests {
             assert_eq!(read["kinds"][0]["reserved_microusd"], 4);
             assert_eq!(read["kinds"][1]["stats"]["permission_documents"], 17);
         }
+        let read = json!({"kind":"content","stats":KindStats::default(),"cache_hits":0,
+            "cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0});
+        let without = |field: &str| {
+            let mut kind = read.clone();
+            kind.as_object_mut().unwrap().remove(field);
+            json!({"kinds":[kind]})
+        };
+        assert!(report(json!({"kinds":[read]})).is_some());
+        let mut skipped = read.clone();
+        skipped["skipped"] = json!("other");
         for value in [
+            json!({}),
             json!({"error":"private_exception"}),
             json!({"error":4}),
             json!({"kinds":[{"kind":"content","error":"private_exception"}]}),
+            without("paid_calls"),
+            without("provider_calls"),
+            without("reserved_microusd"),
+            without("stats"),
+            without("cache_hits"),
+            without("cache_misses"),
+            json!({"kinds":[read, read]}),
+            json!({"kinds":[skipped]}),
         ] {
-            assert!(report(value).is_none());
+            assert!(report(value.clone()).is_none(), "{value}");
         }
     }
 }

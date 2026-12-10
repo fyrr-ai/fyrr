@@ -383,11 +383,17 @@ mod tests {
             }))
         };
         let top = r#"{"error":"provider_invalid"}"#;
+        let stats = serde_json::to_string(&crate::batch::KindStats::default()).unwrap();
+        let read = format!(
+            r#"{{"error":"provider_invalid","kinds":[{{"kind":"content","stats":{stats},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]}}"#
+        );
         let kinds = r#"{"kinds":[{"kind":"content","error":"provider_failure","paid_calls":0,"provider_calls":0,"reserved_microusd":0}]}"#;
         for (result, code) in [
             (exited(top), "provider_invalid"),
             (exited(kinds), "provider_failure"),
             (exited(r#"{"error":"private-exception"}"#), "worker_failure"),
+            // A top-level code next to kinds that all read is not the source's failure.
+            (exited(&read), "worker_failure"),
             (exited("not json"), "worker_failure"),
             (
                 Ok(Some(Outcome::TimedOut(Duration::from_secs(1)))),
