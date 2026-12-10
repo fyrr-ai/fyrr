@@ -175,14 +175,8 @@ impl Prior {
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<std::sync::Arc<IdentityArtifact>> {
         let (store, root) = namespace_store(config)?;
-        Ok(fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await?)
+        let holding = crate::membership::Holding::Leased(&head.incarnation);
+        crate::membership::identity(config, store.as_ref(), &root, holding, head).await
     }
 }
 
@@ -377,16 +371,9 @@ pub(crate) async fn prepare(
     head.identity = pointer;
     head.recovering = next.closed().is_some();
     head.updated_at = fyrr_core::clock::now();
-    // The next change of this process reads it from here, not from storage.
+    // The next change of this holder reads it from here, not from storage.
     let identity = std::sync::Arc::new(next);
-    fyrr_reader::storage::hold(
-        config,
-        &root,
-        &head.incarnation,
-        &head.identity,
-        size,
-        || identity.clone(),
-    )?;
+    crate::membership::hold_written(config, &root, &head, size, &identity)?;
     Ok((
         Published::Changed {
             generation,

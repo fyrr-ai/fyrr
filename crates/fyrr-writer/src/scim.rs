@@ -440,7 +440,7 @@ impl ScimState {
         size: usize,
         state: impl FnOnce() -> Self,
     ) -> Result<()> {
-        if size as u64 > config.identity.max_state_bytes.as_u64() {
+        if !Self::holds(config, size) {
             return Ok(());
         }
         Ok(fyrr_reader::storage::hold(
@@ -451,6 +451,12 @@ impl ScimState {
             size as u64,
             || std::sync::Arc::new(state()),
         )?)
+    }
+    /// Whether a state stored as `size` bytes is held: within
+    /// `identity.max_state_bytes` and what the artifacts keep.
+    fn holds(config: &Config, size: usize) -> bool {
+        size as u64 <= config.identity.max_state_bytes.as_u64()
+            && fyrr_reader::storage::keeps(size as u64)
     }
     /// The key of a state in the artifacts this process holds.
     fn key(pointer: &DirectoryStatePointer) -> fyrr_core::publication::GenerationPointer {
@@ -718,7 +724,8 @@ async fn build(
     .await?;
     // The next change takes the state from here as it would read it back:
     // parsed from the stored bytes and checked, or not at all.
-    if let Some(scope) = holding.scope(config, true)?
+    if ScimState::holds(config, bytes.len())
+        && let Some(scope) = holding.scope(config, true)?
         && let Ok((stored, size)) = ScimState::checked(&bytes, &pointer.digest)
     {
         ScimState::hold(config, &root, &scope, &pointer, size, || stored)?;

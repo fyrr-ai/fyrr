@@ -67,12 +67,12 @@ impl Stored {
     }
 
     /// The most bytes of one that is held: a directory snapshot within
-    /// `identity.max_snapshot_bytes`, one read over it is read again.
+    /// `identity.max_snapshot_bytes`, one read over it is read again. A sealed
+    /// input is read and written within its bound already.
     fn held_max(self, config: &Config) -> u64 {
         match self {
-            Self::Sealed(max) => max,
             Self::Directory => config.identity.max_snapshot_bytes.as_u64(),
-            Self::Contract => u64::MAX,
+            Self::Sealed(_) | Self::Contract => u64::MAX,
         }
     }
 }
@@ -100,6 +100,53 @@ impl Holding<'_> {
             incarnation.to_owned()
         }))
     }
+}
+
+/// The scope an identity that the holder of `incarnation`'s lease wrote is
+/// held in. Only a leased read takes it; any other read takes the identity
+/// from storage first, as every read takes one this process did not write.
+fn written(incarnation: &str) -> String {
+    format!("{incarnation}/written")
+}
+
+/// The identity `head` names: under `holding`'s lease, one its holder wrote
+/// and holds; otherwise, or when none is held, as it is read.
+pub(crate) async fn identity(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    holding: Holding<'_>,
+    head: &fyrr_core::publication::ServingHead,
+) -> Result<std::sync::Arc<IdentityArtifact>> {
+    if let Holding::Leased(incarnation) = holding
+        && let Some(held) =
+            fyrr_reader::storage::held(config, root, &written(incarnation), &head.identity)?
+    {
+        return Ok(held);
+    }
+    Ok(
+        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
+            .await?,
+    )
+}
+
+/// Holds `identity`, which the holder of `head`'s lease has just stored at
+/// `head.identity` as `size` bytes, for its next leased read ([`identity`]).
+pub(crate) fn hold_written(
+    config: &Config,
+    root: &Path,
+    head: &fyrr_core::publication::ServingHead,
+    size: u64,
+    identity: &std::sync::Arc<IdentityArtifact>,
+) -> Result<()> {
+    Ok(fyrr_reader::storage::hold(
+        config,
+        root,
+        &written(&head.incarnation),
+        &head.identity,
+        size,
+        || identity.clone(),
+    )?)
 }
 
 /// The stored identity input at `object`. One that a writer wrote, of a newer

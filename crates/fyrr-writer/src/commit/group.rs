@@ -576,6 +576,7 @@ mod tests {
             &policy,
             std::slice::from_ref(&members),
             1,
+            crate::membership::Holding::Fresh,
         )
         .await;
         assert_eq!(next.err(), Some(WriterError::IdentityGenerationOverflow));
