@@ -46,7 +46,7 @@ pub(crate) async fn verify_files(
             .iter()
             .map(|file| file.path.clone())
             .collect();
-        let (files, binding) = crate::prepare::bind_files(store.as_ref(), &root, &paths)
+        let (files, binding) = crate::prepare::bind_files(store.as_ref(), &root, &paths, None)
             .await
             .map_err(|error| match error {
                 // It was read when it was written, and storage shows a written file
@@ -93,6 +93,9 @@ pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -
     }
     Ok(())
 }
+/// The staged rows of `payload`, read when the commit applies an envelope it
+/// accepted: its files are bound by digest again right before the scan, so
+/// that a file changed or gone since its acceptance refuses the envelope.
 async fn fragment_rows(
     config: &Config,
     dataset: &Dataset,

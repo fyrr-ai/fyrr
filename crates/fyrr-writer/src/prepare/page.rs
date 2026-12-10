@@ -722,7 +722,8 @@ impl RowColumns {
                 .iter()
                 .map(|file| format!("data/{}", file.path))
                 .collect();
-            let (files, binding) = bind_files(store.as_ref(), root, &paths).await?;
+            let (files, binding) =
+                bind_files(store.as_ref(), root, &paths, Some(uri.as_str())).await?;
             fragments.push(PreparedFragment {
                 digest: binding,
                 rows: fragment.physical_rows.unwrap_or(0) as u64,

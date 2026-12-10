@@ -288,13 +288,15 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(
-                bind_files(store.as_ref(), &root, &paths).await.unwrap(),
+                bind_files(store.as_ref(), &root, &paths, None)
+                    .await
+                    .unwrap(),
                 expected
             );
             // Another order binds otherwise.
             let reversed: Vec<_> = paths.iter().rev().cloned().collect();
             assert_ne!(
-                bind_files(store.as_ref(), &root, &reversed)
+                bind_files(store.as_ref(), &root, &reversed, None)
                     .await
                     .unwrap()
                     .1,
@@ -303,7 +305,7 @@ mod tests {
             // A missing file.
             let missing = [String::from("data/missing.lance")];
             assert!(matches!(
-                bind_files(store.as_ref(), &root, &missing).await,
+                bind_files(store.as_ref(), &root, &missing, None).await,
                 Err(object_store::Error::NotFound { .. })
             ));
             // A changed byte.
@@ -316,7 +318,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (files, binding) = bind_files(store.as_ref(), &root, &paths).await.unwrap();
+            let (files, binding) = bind_files(store.as_ref(), &root, &paths, None)
+                .await
+                .unwrap();
             let mut changed_files = expected.0.clone();
             changed_files[3].digest = fyrr_core::pages::digest(&changed);
             assert_ne!(changed_files[3].digest, expected.0[3].digest);
@@ -334,7 +338,7 @@ mod tests {
             .unwrap();
             let cut_paths = [String::from("data/cut.lance")];
             assert!(
-                bind_files(&cut, &root, &cut_paths).await.is_err(),
+                bind_files(&cut, &root, &cut_paths, None).await.is_err(),
                 "fail {fail}"
             );
         }

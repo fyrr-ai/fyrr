@@ -415,3 +415,7 @@ name = "stop the writer at the end"
 stop = "writer"
 ignore_messages = ["^writer_service event=(idle|published|committer_busy)$", "^writer_busy holder="]
 snapshot_parts = ["history", "settings", "rows"]
+
+[[expect]]
+match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 11 -> 10)$'
+why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"

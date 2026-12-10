@@ -88,16 +88,27 @@ pub(crate) async fn put_generation<T: Contract>(
     })
 }
 
+/// The files at `paths` of the namespace's dataset, with their sizes and
+/// digests, and the digest that binds them in their order. With `written`, the
+/// dataset's URI, a file this process wrote is taken as its recorder digested
+/// it on its way to storage; any other is read back.
 pub(crate) async fn bind_files(
     store: &dyn ObjectStore,
     root: &Path,
     paths: &[String],
+    written: Option<&str>,
 ) -> object_store::Result<(Vec<FileRef>, String)> {
     let mut files = Vec::new();
     let mut bound = Vec::new();
     for path in paths {
-        let (file_digest, size_bytes) =
-            streamed_digest(store, &Path::from(format!("{root}/dataset.lance/{path}"))).await?;
+        let recorded = written.and_then(|uri| fyrr_reader::storage::written::take_under(uri, path));
+        let (file_digest, size_bytes) = match recorded {
+            Some(written) => (written.digest, written.size),
+            None => {
+                let location = Path::from(format!("{root}/dataset.lance/{path}"));
+                streamed_digest(store, &location).await?
+            }
+        };
         bound.extend_from_slice(file_digest.as_bytes());
         files.push(FileRef {
             path: path.clone(),
