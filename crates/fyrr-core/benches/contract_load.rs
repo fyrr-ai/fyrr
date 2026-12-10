@@ -64,19 +64,33 @@ fn hashed(kind: &str, n: usize) -> String {
 /// subject binding.
 fn artifact(users: usize) -> IdentityArtifact {
     let groups = users / 20;
+    // The writer stores the tokens of a `BTreeSet` in ascending order and
+    // indexes each principal's tokens and groups against that sorted list.
+    let total_tokens = users + groups;
+    let mut keyed: Vec<(String, usize)> =
+        (0..total_tokens).map(|n| (hashed("tok", n), n)).collect();
+    keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut rank = vec![0u32; total_tokens];
+    let mut tokens = Vec::with_capacity(total_tokens);
+    for (sorted_index, (token, original)) in keyed.into_iter().enumerate() {
+        rank[original] = u32::try_from(sorted_index).unwrap();
+        tokens.push(token);
+    }
     let principals = (0..users)
         .map(|user| {
-            let groups: Vec<u32> = (0..GROUPS_EACH)
-                .map(|k| u32::try_from(users + (user * 7 + k * 131) % groups).unwrap())
+            let user_groups: Vec<u32> = (0..GROUPS_EACH)
+                .map(|k| rank[users + (user * 7 + k * 131) % groups])
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let mut tokens = vec![u32::try_from(user).unwrap()];
-            tokens.extend(&groups);
+            let mut user_tokens = Vec::with_capacity(1 + user_groups.len());
+            user_tokens.push(rank[user]);
+            user_tokens.extend(&user_groups);
+            user_tokens.sort_unstable();
             Principal {
                 key: hashed("key", user),
-                tokens,
-                groups,
+                tokens: user_tokens,
+                groups: user_groups,
             }
         })
         .collect();
@@ -88,7 +102,7 @@ fn artifact(users: usize) -> IdentityArtifact {
             algorithm: "hmac-sha256".into(),
             key_id: "bench-key".into(),
         },
-        tokens: (0..users + groups).map(|n| hashed("tok", n)).collect(),
+        tokens,
         principals,
         directory: true,
         inputs: None,

@@ -11,7 +11,9 @@ pub(crate) const SECRET_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 
 /// plaintext of at most `plaintext_max` bytes takes: two characters a byte, the
 /// tag and the envelope's other fields, with room to spare.
 pub const fn ciphertext_max(plaintext_max: u64) -> u64 {
-    2 * plaintext_max + 2 * 1024 * 1024
+    plaintext_max
+        .saturating_mul(2)
+        .saturating_add(2 * 1024 * 1024)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -48,5 +50,17 @@ impl Contract for EncryptedSecret {
             return Err("encrypted envelope invalid".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ciphertext_max;
+
+    #[test]
+    fn the_ciphertext_bound_saturates_instead_of_overflowing() {
+        assert_eq!(ciphertext_max(0), 2 * 1024 * 1024);
+        assert_eq!(ciphertext_max(10), 20 + 2 * 1024 * 1024);
+        assert_eq!(ciphertext_max(u64::MAX), u64::MAX);
     }
 }

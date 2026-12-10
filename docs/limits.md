@@ -26,6 +26,7 @@ bound; it is what applies when the request names none.
 | Constant | Value | Meaning |
 | --- | --- | --- |
 | `limits::MAX_ID_BYTES` | 512 | Source, root, record, container and listing identifiers. |
+| `limits::MAX_OBJECT_KEY_BYTES` | 1,024 | An object key or file path relative to a namespace root: the `identity` and `policy` objects of a head or manifest, the files of a manifest, the manifest a head names and the snapshot object of a members envelope. |
 | `limits::MAX_URI_BYTES` | 4,096 | Canonical source URIs. |
 | `limits::MAX_METADATA_VALUE_BYTES` | 1,024 | Small metadata strings of a connector document: title, author, team, project, status, labels. |
 | `limits::MAX_LABELS` | 32 | Labels per connector document. |

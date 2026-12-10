@@ -575,6 +575,8 @@ impl Contract for ContentManifest {
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;
         check_digest("policy.digest", &self.policy.digest)?;
+        check_object_key("identity.object", &self.identity.object)?;
+        check_object_key("policy.object", &self.policy.object)?;
         for file in &self.files {
             check_object_key("files[].path", &file.path)?;
             check_digest("files[].digest", &file.digest)?;
@@ -641,6 +643,8 @@ impl Contract for ServingHead {
         check_id("namespace", &self.namespace)?;
         check_digest("policy.digest", &self.policy.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;
+        check_object_key("policy.object", &self.policy.object)?;
+        check_object_key("identity.object", &self.identity.object)?;
         check_id("incarnation", &self.incarnation)?;
         if let Some(content) = &self.content {
             check_id("content.publication_id", &content.publication_id)?;

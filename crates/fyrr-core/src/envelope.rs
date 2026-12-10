@@ -347,7 +347,7 @@ impl EmbeddingIdentity {
     pub fn validate_profile(&self) -> Result<(), String> {
         check_digest("embedding.fingerprint", &self.fingerprint)?;
         if self.model.is_empty()
-            || self.model.len() > 512
+            || self.model.len() as u64 > crate::config::MODEL_MAX_BYTES
             || self.dimensions == 0
             || u64::from(self.dimensions) > crate::config::DIMENSIONS_MAX
         {
@@ -500,6 +500,14 @@ impl Contract for PreparedEnvelope {
                         .is_some_and(|patch| patch.vector.is_some() != patch.text.is_some())
                     {
                         return Err("a patch carries a vector with its text, and only so".into());
+                    }
+                    if document
+                        .patch
+                        .as_ref()
+                        .and_then(|patch| patch.vector.as_ref())
+                        .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
+                    {
+                        return Err("patch vector contains a non-finite number".into());
                     }
                 }
                 SyncKind::Content
