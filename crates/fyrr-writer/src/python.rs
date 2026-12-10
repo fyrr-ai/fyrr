@@ -96,6 +96,25 @@ pub(crate) fn discover_provider(host: &mut Host, name: &str) -> Result<String, S
     host.document(&serde_json::json!({"t": "discover", "name": name}))
 }
 
+/// The metadata of the provider of `source` (`index` locates it in the file),
+/// checked as `fyrr config check` checks it: parsed metadata may belong to a
+/// refused provider, so no kind runs until the source matches it.
+pub(crate) fn checked_provider(
+    host: &mut Host,
+    index: usize,
+    source: &fyrr_core::config::SourceConfig,
+) -> Result<crate::providers::Discovery, String> {
+    let discovery =
+        crate::providers::parse_discovery(discover_provider(host, &source.provider)?.as_bytes())?;
+    if crate::providers::check_source(index, source, &discovery)
+        .iter()
+        .any(|issue| issue.severity == fyrr_core::config::Severity::Error)
+    {
+        return Err("the source does not match its provider; run `fyrr config check`".into());
+    }
+    Ok(discovery)
+}
+
 mod driver;
 mod host;
 mod interpreter;
@@ -133,19 +152,8 @@ pub(crate) fn prepared_sync(
         // Whether the provider delivers permissions through its own stream, and
         // whether it may state a revision order.
         let (kinds, permission_stream, revision_orders) = with_host(credentials, |host| {
-            let discovery = crate::providers::parse_discovery(
-                discover_provider(host, &source.provider)?.as_bytes(),
-            )?;
-            // Parsed metadata may belong to a refused provider. Apply the same
-            // checks as dry run before dispatching any kind, including serve jobs.
-            if crate::providers::check_source(index, source, &discovery)
-                .iter()
-                .any(|issue| issue.severity == fyrr_core::config::Severity::Error)
-            {
-                return Err(
-                    "the source does not match its provider; run `fyrr config check`".into(),
-                );
-            }
+            // The checks of a dry run, before any kind runs, serve jobs included.
+            let discovery = checked_provider(host, index, source)?;
             let info = discovery
                 .find(&source.provider)
                 .and_then(|p| p.info.as_ref())

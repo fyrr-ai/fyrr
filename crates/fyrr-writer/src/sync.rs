@@ -669,14 +669,7 @@ fn sync_source(
     // The discovery host ends with this call, before any kind starts its own:
     // at most one Python process per worker runs at a time.
     let checked = python::with_host(credentials, |host| {
-        let discovery = providers::parse_discovery(
-            python::discover_provider(host, &source.provider)?.as_bytes(),
-        )?;
-        let issues = providers::check_source(index, source, &discovery);
-        if issues.iter().any(|issue| issue.severity == Severity::Error) {
-            return Err("the source does not match its provider; run `fyrr config check`".into());
-        }
-        Ok(())
+        python::checked_provider(host, index, source).map(drop)
     });
     if checked.is_err() {
         return SourceReport {
