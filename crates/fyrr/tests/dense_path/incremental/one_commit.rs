@@ -188,8 +188,9 @@ async fn incremental_one_commit_of_mixed_envelopes_is_served_as_each_says_on_sto
         assert_eq!(served.len(), expected.len(), "{source}");
         for (row, (id, revision, text, readers, at)) in served.into_iter().zip(expected) {
             let readers: Vec<_> = readers.iter().map(|r| (*r).to_owned()).collect();
-            let rights =
-                fyrr_writer::apply::permission_readers(&loaded.config, source, &readers, &[]);
+            let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+            let rights = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, source)
+                .readers(&readers, &[]);
             assert_eq!(column("root_id").value(row), id, "{source}");
             assert_eq!(column("source_revision").value(row), revision, "{id}");
             assert_eq!(column("searchable_text").value(row), text, "{id}");

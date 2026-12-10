@@ -327,9 +327,9 @@ fn section_readers(batch: &arrow_array::RecordBatch, id: &str) -> [BTreeSet<Stri
 async fn incremental_section_readers_survive_a_later_permission_state_on_storage() {
     let (worker, commit, root) = fixture_host(768, false);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let token = |reader: &str| {
-        fyrr_writer::apply::reader_token(&loaded.config, "incremental", reader).unwrap()
-    };
+    let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+    let tokens = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
+    let token = |reader: &str| tokens.token(reader).unwrap();
     let (group, other) = (token("grp:group"), token("grp:other"));
     let set = |tokens: &[&String]| tokens.iter().map(|t| (*t).clone()).collect::<BTreeSet<_>>();
     let content = |id: &str, revision: &str, prior: Option<&str>| {
@@ -604,11 +604,11 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
             let tokens: std::collections::BTreeSet<String> = (0..tokens.len())
                 .map(|t| tokens.value(t).to_owned())
                 .collect();
+            let hasher = fyrr_reader::storage::Hasher::new(&loaded);
+            let source = fyrr_writer::apply::SourceTokens::new(&loaded, &hasher, "incremental");
             let expected: std::collections::BTreeSet<String> = granted(epoch, at)
                 .into_iter()
-                .map(|reader| {
-                    fyrr_writer::apply::reader_token(&loaded, "incremental", reader).unwrap()
-                })
+                .map(|reader| source.token(reader).unwrap())
                 .collect();
             assert_eq!(tokens, expected, "p{at} at {epoch}");
             *records.entry(at).or_default() += 1;

@@ -116,9 +116,11 @@ pub(super) async fn stage(
     } else {
         attributes
     };
+    let hasher = fyrr_reader::storage::Hasher::new(config);
     let page = Page {
         config,
         source,
+        tokens: crate::apply::SourceTokens::new(config, &hasher, &source.id),
         store: &store,
         root: &root,
         base_head,
@@ -146,6 +148,8 @@ pub(super) async fn stage(
 struct Page<'a> {
     config: &'a Config,
     source: &'a fyrr_core::config::SourceConfig,
+    /// The reader and container tokens of the source, for every row of the page.
+    tokens: crate::apply::SourceTokens<'a>,
     store: &'a Arc<dyn ObjectStore>,
     root: &'a Path,
     base_head: &'a Option<BaseHead>,
@@ -481,7 +485,6 @@ impl<'a> DocumentRows<'a> {
                 tokens: None,
             });
         }
-        let config = page.config;
         let mut base = serde_json::to_value(&common).map_err(|_| WriterError::DocumentInvalid)?;
         base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
             revision: change.source_revision.clone(),
@@ -498,12 +501,7 @@ impl<'a> DocumentRows<'a> {
             } else {
                 Some(crate::apply::PermissionState {
                     revision: change.permission_revision.clone(),
-                    readers: crate::apply::permission_readers(
-                        config,
-                        &source.id,
-                        &change.readers,
-                        &change.containers,
-                    )?,
+                    readers: page.tokens.readers(&change.readers, &change.containers)?,
                     containers: change.containers.clone(),
                 })
             },
@@ -512,9 +510,7 @@ impl<'a> DocumentRows<'a> {
         let tokens = if change.sections.iter().any(|s| s.readers.is_none()) {
             let mut tokens = section_tokens(page, &change.readers)?;
             for container in &change.containers {
-                tokens.push(crate::apply::container_token(
-                    config, &source.id, container,
-                )?);
+                tokens.push(page.tokens.container(container)?);
             }
             Some(tokens)
         } else {
@@ -569,7 +565,7 @@ fn section_tokens(page: &Page<'_>, readers: &[String]) -> Result<Vec<String>> {
     };
     readers
         .iter()
-        .map(|token| crate::apply::reader_token(page.config, &source.id, token))
+        .map(|token| page.tokens.token(token))
         .collect()
 }
 impl RowColumns {
@@ -771,9 +767,11 @@ mod tests {
         .unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (root, staged) = (Path::from("tokens"), Arc::default());
+        let hasher = fyrr_reader::storage::Hasher::new(&config);
         let page = Page {
             config: &config,
             source: &source,
+            tokens: crate::apply::SourceTokens::new(&config, &hasher, "s"),
             store: &store,
             root: &root,
             base_head: &None,
@@ -797,13 +795,13 @@ mod tests {
             WriterError::DocumentRevisionMissing
         );
 
-        let reader = crate::apply::reader_token(&config, "s", "usr:other").unwrap();
-        let container = crate::apply::container_token(&config, "s", "space-1").unwrap();
+        let reader = page.tokens.token("usr:other").unwrap();
+        let container = page.tokens.container("space-1").unwrap();
         assert_eq!(columns.readers[0], [reader.clone(), container]);
         assert_eq!(columns.readers[1], std::slice::from_ref(&reader));
-        let permission =
-            crate::apply::permission_readers(&config, "s", &change.readers, &change.containers)
-                .unwrap();
+        let permission = (page.tokens)
+            .readers(&change.readers, &change.containers)
+            .unwrap();
         for (row, own) in columns.metadata.iter().zip([None, Some(vec![reader])]) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(

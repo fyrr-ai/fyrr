@@ -702,17 +702,19 @@ type UserTokens = BTreeMap<String, BTreeSet<String>>;
 /// token counts as written, and again under every `permissions = "sync"`
 /// source, whose rows carry source-scoped tokens.
 fn operator_grants(config: &Config, readers: &[String]) -> Result<BTreeSet<String>> {
+    let hasher = Hasher::new(config);
     let mut tokens = readers
         .iter()
-        .map(|token| hash_principal(config, "tok", token).map_err(WriterError::from))
+        .map(|token| hasher.principal("tok", token).map_err(WriterError::from))
         .collect::<Result<BTreeSet<_>>>()?;
     for source in config
         .sources
         .iter()
         .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync)
     {
+        let source = crate::apply::SourceTokens::new(config, &hasher, &source.id);
         for token in readers {
-            tokens.insert(crate::apply::reader_token(config, &source.id, token)?);
+            tokens.insert(source.token(token)?);
         }
     }
     Ok(tokens)
@@ -894,6 +896,7 @@ async fn container_grants(
         .iter()
         .any(|input| input.id.starts_with("permissions:"))
         .then(|| Holders::new(grants));
+    let hasher = Hasher::new(config);
     for input in inputs {
         let Some(holders) = holders
             .as_mut()
@@ -915,10 +918,9 @@ async fn container_grants(
         let EnvelopePayload::Permissions(payload) = snapshot.payload else {
             return Err(WriterError::PermissionSnapshotInvalid);
         };
+        let tokens = crate::apply::SourceTokens::new(config, &hasher, &snapshot.source_id);
         for grant in payload.container_grants {
-            let token =
-                crate::apply::container_token(config, &snapshot.source_id, &grant.container_id)?;
-            holders.grant(&grant.readers, token);
+            holders.grant(&grant.readers, tokens.container(&grant.container_id)?);
         }
     }
     Ok(())

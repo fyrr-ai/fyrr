@@ -3,7 +3,7 @@
 use super::steps::STEP_ROWS;
 use super::steps::{Steps, in_steps};
 use super::{
-    PermissionState, container_token, content_state, deleted, effective_readers, keys_filter,
+    PermissionState, SourceTokens, content_state, deleted, effective_readers, keys_filter,
     marker_row, own_readers, state_source, strings, with_state,
 };
 use crate::{Result, WriterError};
@@ -37,6 +37,8 @@ pub(crate) async fn permissions(
         .await?
         .0;
     let mut steps = Steps::default();
+    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let tokens = SourceTokens::new(config, &hasher, &envelope.source_id);
     // Each changed document, with its state and permission.
     let mut writes = Vec::new();
     for document in &payload.documents {
@@ -58,7 +60,7 @@ pub(crate) async fn permissions(
             readers: {
                 let mut readers = document.readers.clone();
                 for id in &document.containers {
-                    readers.push(container_token(config, &envelope.source_id, id)?);
+                    readers.push(tokens.container(id)?);
                 }
                 readers.sort();
                 readers.dedup();

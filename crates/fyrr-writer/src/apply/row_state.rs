@@ -117,22 +117,21 @@ pub(crate) fn effective_readers(own: Option<&[String]>, document: &[String]) -> 
     }
 }
 
-pub fn reader_token(config: &Config, source: &str, token: &str) -> Result<String> {
-    SourceTokens::new(config, &fyrr_reader::storage::Hasher::new(config), source).token(token)
-}
-
-/// The reader tokens of one source, hashed with one [`Hasher`]: whether the
-/// source syncs its permissions, which scopes its tokens, is looked up once.
+/// The reader and container tokens of one source, hashed with one [`Hasher`]:
+/// whether the source syncs its permissions, which scopes its tokens, is looked
+/// up once, and the hashing key is read at the first hash. A loop over tokens
+/// builds one before it.
 ///
 /// [`Hasher`]: fyrr_reader::storage::Hasher
-pub(crate) struct SourceTokens<'a> {
+#[derive(Debug)]
+pub struct SourceTokens<'a> {
     hasher: &'a fyrr_reader::storage::Hasher<'a>,
     source: &'a str,
     sync: bool,
 }
 
 impl<'a> SourceTokens<'a> {
-    pub(crate) fn new(
+    pub fn new(
         config: &Config,
         hasher: &'a fyrr_reader::storage::Hasher<'a>,
         source: &'a str,
@@ -149,8 +148,9 @@ impl<'a> SourceTokens<'a> {
         }
     }
 
-    /// [`reader_token`] of `token` in this source.
-    pub(crate) fn token(&self, token: &str) -> Result<String> {
+    /// The token of reader `token` in this source: scoped by the source's id
+    /// where it syncs its permissions.
+    pub fn token(&self, token: &str) -> Result<String> {
         let source = self.source;
         self.hasher
             .principal(
@@ -163,27 +163,29 @@ impl<'a> SourceTokens<'a> {
             )
             .map_err(WriterError::from)
     }
-}
-pub fn permission_readers(
-    config: &Config,
-    source: &str,
-    raw: &[String],
-    containers: &[String],
-) -> Result<Vec<String>> {
-    let mut readers = raw
-        .iter()
-        .map(|t| reader_token(config, source, t))
-        .collect::<Result<Vec<_>, _>>()?;
-    for container in containers {
-        readers.push(container_token(config, source, container)?);
+
+    /// The token of container `id` of this source.
+    pub fn container(&self, id: &str) -> Result<String> {
+        let source = self.source;
+        self.hasher
+            .principal("tok", &format!("container:{source}:{id}"))
+            .map_err(WriterError::from)
     }
-    readers.sort();
-    readers.dedup();
-    Ok(readers)
-}
-pub(crate) fn container_token(config: &Config, source: &str, id: &str) -> Result<String> {
-    fyrr_reader::storage::hash_principal(config, "tok", &format!("container:{source}:{id}"))
-        .map_err(WriterError::from)
+
+    /// The readers of a row: the tokens of the readers `raw` and of the
+    /// `containers`, as a set.
+    pub fn readers(&self, raw: &[String], containers: &[String]) -> Result<Vec<String>> {
+        let mut readers = raw
+            .iter()
+            .map(|token| self.token(token))
+            .collect::<Result<Vec<_>>>()?;
+        for container in containers {
+            readers.push(self.container(container)?);
+        }
+        readers.sort();
+        readers.dedup();
+        Ok(readers)
+    }
 }
 
 pub fn state_source(source: &str) -> String {
@@ -401,22 +403,19 @@ mod tests {
         .config;
         let hash = |text: &str| fyrr_reader::storage::hash_principal(&config, "tok", text).unwrap();
         let hasher = fyrr_reader::storage::Hasher::new(&config);
+        let sync = SourceTokens::new(&config, &hasher, "drive");
+        let fixed = SourceTokens::new(&config, &hasher, "notes");
         for token in ["usr:alice", "grp:eng", "staff", "drive:usr:alice", ""] {
-            let sync = SourceTokens::new(&config, &hasher, "drive");
             assert_eq!(sync.token(token).unwrap(), hash(&format!("drive:{token}")));
             assert_eq!(
-                reader_token(&config, "drive", token).unwrap(),
-                hash(&format!("drive:{token}"))
-            );
-            assert_eq!(
-                container_token(&config, "drive", token).unwrap(),
+                sync.container(token).unwrap(),
                 hash(&format!("container:drive:{token}"))
             );
-            let fixed = SourceTokens::new(&config, &hasher, "notes");
             assert_eq!(fixed.token(token).unwrap(), hash(token));
         }
         assert_eq!(
-            permission_readers(&config, "drive", &["usr:a".into()], &["f1".into()]).unwrap(),
+            sync.readers(&["usr:a".into(), "usr:a".into()], &["f1".into()])
+                .unwrap(),
             {
                 let mut both = vec![hash("drive:usr:a"), hash("container:drive:f1")];
                 both.sort();
@@ -493,7 +492,7 @@ mod tests {
         let allowed: BTreeMap<(&str, &str), usize> = [
             // `SourceTokens`: a sync row's readers and containers.
             (("fyrr-writer/src/apply/row_state.rs", "token"), 1),
-            (("fyrr-writer/src/apply/row_state.rs", "container_token"), 1),
+            (("fyrr-writer/src/apply/row_state.rs", "container"), 1),
             // A fixed source's configured readers.
             (("fyrr-writer/src/commit.rs", "fixed_grants"), 1),
             // The stdio subject's readers.

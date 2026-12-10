@@ -228,7 +228,10 @@ pub(crate) async fn content(
         .iter()
         .find(|s| s.id == envelope.source_id)
         .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Fixed)
-        .map(|s| permission_readers(config, &s.id, &s.readers, &[]))
+        .map(|s| {
+            let hasher = fyrr_reader::storage::Hasher::new(config);
+            SourceTokens::new(config, &hasher, &s.id).readers(&s.readers, &[])
+        })
         .transpose()?;
     // An API envelope is one request: it is applied whole or refused whole,
     // and a change that would not advance a document is a refusal, not a skip.
