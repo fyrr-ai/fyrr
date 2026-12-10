@@ -98,17 +98,12 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             let warm_cancel = CancellationToken::new();
             let next_warm = Instant::now();
             #[cfg(test)]
-            let tick = if context
+            let held_tick = context
                 .test_hooks
                 .held_tick
-                .load(std::sync::atomic::Ordering::SeqCst)
-            {
-                Duration::from_secs(3600)
-            } else {
-                TICK
-            };
+                .load(std::sync::atomic::Ordering::SeqCst);
             #[cfg(not(test))]
-            let tick = TICK;
+            let held_tick = false;
             let warm_loss = if template
                 .as_ref()
                 .is_some_and(|r| !r.preparation_reservation.warm())
@@ -153,7 +148,12 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
                 tick: {
-                    let mut tick = tokio::time::interval(tick);
+                    let mut tick = if held_tick {
+                        let period = Duration::from_secs(3600);
+                        tokio::time::interval_at(Instant::now() + period, period)
+                    } else {
+                        tokio::time::interval(TICK)
+                    };
                     // A process that did not run passes once, not once per missed tick.
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     tick
@@ -284,7 +284,7 @@ struct Scheduler {
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
     native_slots: Arc<tokio::sync::Semaphore>,
-    /// A request gave its native permit up for a provider wait.
+    /// A request gave its native permit up (for a provider wait or on drop).
     released: Arc<tokio::sync::Notify>,
     idle: VecDeque<PreparedReader>,
     template: Option<PreparedReader>,

@@ -124,8 +124,14 @@ impl ExecutionSlot {
 /// the slot, wakes the scheduler as a release does.
 impl Drop for ExecutionSlot {
     fn drop(&mut self) {
-        let mut state = crate::sync::lock(&self.state);
-        self.release(&mut state);
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(permit) = state.held.take() {
+            drop(permit);
+            self.released.notify_one();
+        }
     }
 }
 /// Shared local resources, without ownership of a serving generation's claim.
