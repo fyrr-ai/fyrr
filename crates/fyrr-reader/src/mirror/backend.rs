@@ -392,7 +392,7 @@ impl MirrorStore {
                 expected.digest,
             )
         });
-        Self::exact(result, expected.size, range, head, whole_digest).await
+        Self::exact(result, expected.size, range, head, whole_digest)
     }
     /// `range` of an object of `size` bytes, refused when it reaches past the end.
     fn within(range: &GetRange, size: u64) -> Result<std::ops::Range<u64>> {
@@ -411,78 +411,45 @@ impl MirrorStore {
             })
     }
     /// `result`, if it is the object of `size` bytes and, unless a head, of
-    /// `range`. Unverified whole-file pass-through answers are checked against
-    /// `whole_digest` off the runtime: a local file payload is hashed before
-    /// returning `Ok`, and a streamed payload verifies as chunks arrive and
-    /// refuses the final chunk on mismatch so callers reading `length` bytes
-    /// never finish without seeing the error (earlier chunks of a multi-chunk
-    /// pass-through stream may still stream before the final chunk arrives).
-    /// Mirror blobs and paged whole-file reads are already verified before
-    /// reaching here.
-    async fn exact(
+    /// `range`. Unverified whole-file pass-through answers (both streamed and
+    /// local file payloads) are streamed through off-runtime page-tree digest
+    /// verification against `whole_digest`, refusing the final chunk on
+    /// mismatch so callers reading `length` bytes never finish without seeing
+    /// the error and in-place overwrites after `get()` are still caught
+    /// (earlier chunks of a multi-chunk stream may still stream before the
+    /// final chunk arrives). Mirror blobs and paged whole-file reads are
+    /// already verified before reaching here.
+    fn exact(
         mut result: GetResult,
         size: u64,
         range: std::ops::Range<u64>,
         head: bool,
         whole_digest: Option<(String, String)>,
     ) -> Result<GetResult> {
+        enum HashStep {
+            More(fyrr_core::pages::Table),
+            Done(String),
+        }
         if result.meta.size != size || (!head && result.range != range) {
             return Err(Self::failure());
         }
-        if head {
+        if head || (matches!(result.payload, GetResultPayload::File(..)) && whole_digest.is_none())
+        {
             return Ok(result);
         }
-        match &result.payload {
-            GetResultPayload::File(file, _) => {
-                if let Some((blob, expected)) = whole_digest {
-                    let reader = file.try_clone().map_err(|_| Self::failure())?;
-                    let matched = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-                        let mut table = fyrr_core::pages::Table::new();
-                        let mut buffer = [0_u8; 64 * 1024];
-                        let mut offset = 0_u64;
-                        while offset < size {
-                            let want = usize::try_from((size - offset).min(buffer.len() as u64))
-                                .unwrap_or(buffer.len());
-                            let count = match reader.read_at(&mut buffer[..want], offset) {
-                                Ok(0) => return Ok(false),
-                                Ok(count) => count,
-                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                    continue;
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            table.update(&buffer[..count]);
-                            offset = offset.saturating_add(count as u64);
-                        }
-                        let mut extra = [0_u8; 1];
-                        let trailing = loop {
-                            match reader.read_at(&mut extra, size) {
-                                Ok(count) => break count,
-                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                    continue;
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        };
-                        Ok(trailing == 0 && table.finish() == expected)
-                    })
-                    .await
-                    .map_err(|_| Self::failure())?
-                    .map_err(|_| Self::failure())?;
-                    if !matched {
-                        Self::digest_mismatch(&blob);
-                        return Err(Self::failure());
-                    }
-                }
-                return Ok(result);
-            }
-            GetResultPayload::Stream(_) => {}
-        }
-        let GetResultPayload::Stream(body) = std::mem::replace(
+        let body = match std::mem::replace(
             &mut result.payload,
             GetResultPayload::Stream(futures::stream::empty().boxed()),
-        ) else {
-            unreachable!("a streamed payload was matched");
+        ) {
+            GetResultPayload::Stream(body) => body,
+            payload => GetResult {
+                payload,
+                meta: result.meta.clone(),
+                range: result.range.clone(),
+                attributes: Default::default(),
+                extensions: Default::default(),
+            }
+            .into_stream(),
         };
         let length = range.end - range.start;
         let table =
@@ -497,27 +464,27 @@ impl MirrorStore {
                     } else if let Some((blob, expected, mut table)) = table.take() {
                         let complete = seen == length;
                         let hashed = chunk.clone();
-                        let Ok(hashed) = tokio::task::spawn_blocking(move || {
+                        let Ok(step) = tokio::task::spawn_blocking(move || {
                             table.update(&hashed);
                             if complete {
-                                Err(table.finish())
+                                HashStep::Done(table.finish())
                             } else {
-                                Ok(table)
+                                HashStep::More(table)
                             }
                         })
                         .await
                         else {
                             return Some((Err(Self::failure()), None));
                         };
-                        match hashed {
-                            Err(computed) => {
+                        match step {
+                            HashStep::Done(computed) => {
                                 if computed != expected {
                                     Self::digest_mismatch(&blob);
                                     return Some((Err(Self::failure()), None));
                                 }
                                 Some((Ok(chunk), Some((body, seen, None))))
                             }
-                            Ok(table) => {
+                            HashStep::More(table) => {
                                 Some((Ok(chunk), Some((body, seen, Some((blob, expected, table))))))
                             }
                         }

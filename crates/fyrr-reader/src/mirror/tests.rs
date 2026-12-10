@@ -4177,8 +4177,9 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
     );
     assert!(read < authentic.len());
 
-    // 4. Local filesystem pass-through (`GetResultPayload::File`) also refuses
-    // a tampered same-length file before returning `Ok`, and serves authentic.
+    // 4. Local filesystem pass-through (`GetResultPayload::File`) verifies the
+    // bytes actually read, refusing both a tampered file and an in-place
+    // overwrite of the same inode after `get()`, and serves authentic bytes.
     let local_root = temporary_directory("tampered-local-passthrough");
     std::fs::create_dir_all(&local_root).unwrap();
     let local_source =
@@ -4188,10 +4189,29 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
         .await
         .unwrap();
     let local_zero = zero_handle.wrap("s3$bucket", local_source.clone());
-    let err = local_zero.get(&path).await.unwrap_err();
+    let err = async { local_zero.get(&path).await?.bytes().await }
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("storage_unavailable"),
         "expected storage_unavailable on local pass-through, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
+    let pending = local_zero.get(&path).await.unwrap();
+    let disk_path = local_root.join(path.as_ref());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&disk_path)
+        .unwrap()
+        .write_all(&tampered)
+        .unwrap();
+    let err = pending.bytes().await.unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable after in-place inode overwrite, got {err}"
     );
     local_source
         .put(&path, authentic.clone().into())
