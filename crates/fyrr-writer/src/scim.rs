@@ -867,6 +867,48 @@ fn apply_mutation(
 mod tests {
     use super::*;
 
+    /// A user's deletion leaves a group without members as it was.
+    #[test]
+    fn a_user_s_deletion_leaves_a_group_without_members_as_it_was() {
+        let mut state = ScimState::default();
+        let post = |users: bool, body: Value| Mutation {
+            users,
+            method: "POST".into(),
+            id: None,
+            version: None,
+            idempotency: None,
+            body,
+        };
+        let created = |result: Result<MutationResult>| match result.unwrap() {
+            MutationResult::Changed(Some(value)) => value,
+            _ => panic!("a POST creates a resource"),
+        };
+        let user = created(apply_mutation(
+            &mut state,
+            &post(
+                true,
+                json!({"schemas":[USER_SCHEMA],"userName":"gone@example.test"}),
+            ),
+            1,
+        ));
+        let group = created(apply_mutation(
+            &mut state,
+            &post(
+                false,
+                json!({"schemas":[GROUP_SCHEMA],"displayName":"empty"}),
+            ),
+            2,
+        ));
+        let delete = Mutation {
+            method: "DELETE".into(),
+            id: Some(user["id"].as_str().unwrap().to_owned()),
+            version: Some(etag(&user)),
+            ..post(true, Value::Null)
+        };
+        apply_mutation(&mut state, &delete, 3).unwrap();
+        assert_eq!(state.groups[group["id"].as_str().unwrap()], group);
+    }
+
     /// A change whose head write failed is published when the head that the
     /// release wrote back holds another identity than the one it read, is
     /// refused with `503` when it holds that one, and is unknown, `500`, when
