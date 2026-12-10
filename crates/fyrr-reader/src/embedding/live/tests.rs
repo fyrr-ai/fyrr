@@ -188,6 +188,33 @@ async fn server() -> Server {
             )
                 .into_response();
         }
+        if fake
+            .case
+            .compare_exchange(16, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            let stream =
+                futures::stream::once(async { Ok::<_, std::io::Error>(b"{\"error\":\"".to_vec()) })
+                    .chain(futures::stream::pending());
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response();
+        }
+        if fake.case.load(Ordering::Relaxed) == 17 {
+            let oversized = format!(
+                "{{\"model\":\"test/embed\",\"data\":[{{\"index\":0,\"embedding\":[{}]}}]}}",
+                vec!["0"; 32_768].join(",")
+            );
+            return (
+                StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                oversized,
+            )
+                .into_response();
+        }
         let (status, body) = embeddings(State(fake.clone()), Json(body)).await;
         let retry = fake.retry_after.lock().unwrap().take();
         match retry {
@@ -590,17 +617,37 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
     let server = server().await;
     let mut config = config(&server);
     config.timeout = serde_json::from_value(serde_json::json!("3s")).unwrap();
-    let client = EmbeddingClient::new(&config, None).unwrap();
+    let client = Arc::new(EmbeddingClient::new(&config, None).unwrap());
     client
         .verify_model(&mut ProviderStats::default())
         .await
         .unwrap();
     *server.fake.retry_after.lock().unwrap() = Some("1".into());
-    let mut stats = ProviderStats::default();
-    client
-        .embed(&["retry once"], Role::Query, &mut stats)
-        .await
-        .unwrap();
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let mut stats = ProviderStats::default();
+            client
+                .embed(&["retry once"], Role::Query, &mut stats)
+                .await
+                .unwrap();
+            stats
+        }
+    });
+    // `retried()` increments immediately before sleeping on `Retry-After` so
+    // concurrent writer batch throttling reacts without waiting for backoff.
+    crate::test_support::wait_until_async(
+        "retried increments during Retry-After sleep",
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || async {
+            let retried = client.retried();
+            (retried == 1).then_some(()).ok_or(retried)
+        },
+    )
+    .await;
+    assert_eq!(server.fake.attempts.lock().unwrap().len(), 1);
+    let stats = task.await.unwrap();
     {
         let attempts = server.fake.attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
@@ -628,6 +675,18 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
         1,
         "keep-alive connection reused across 503 + 200 retry"
     );
+
+    // A stalled 503 error body must hit the short drain grace limit and still
+    // leave time for the retry to succeed well before the request deadline.
+    server.fake.case.store(16, Ordering::Relaxed);
+    let stalled_503_client = EmbeddingClient::new(&config, None).unwrap();
+    let mut stalled_503_stats = ProviderStats::default();
+    stalled_503_client
+        .embed(&["stalled 503"], Role::Query, &mut stalled_503_stats)
+        .await
+        .unwrap();
+    assert_eq!(stalled_503_stats.embedding_calls, 2);
+    assert_eq!(stalled_503_client.retried(), 1);
 }
 
 #[test]
@@ -898,9 +957,16 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         vec![Err(ReaderError::EmbeddingResponseInvalid); 2]
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
-    // Tighter response scratch claim (no Value DOM) fits in 32 pages.
+    // Tighter response scratch claim (no Value DOM, bounded deserialization)
+    // fits in 48 pages (vs 161 on main), and an oversized vector inside the
+    // byte limit fails during bounded deserialization with `EmbeddingInvalid`.
     server.fake.case.store(0, Ordering::Relaxed);
-    assert!(embedded(&config, 32, &["query"]).await[0].is_ok());
+    assert!(embedded(&config, 48, &["query"]).await[0].is_ok());
+    server.fake.case.store(17, Ordering::Relaxed);
+    assert_eq!(
+        embedded(&config, 48, &["query"]).await,
+        [Err(ReaderError::EmbeddingInvalid)]
+    );
 }
 
 /// Shutting down one namespace scheduler's Tokio runtime after a keep-alive

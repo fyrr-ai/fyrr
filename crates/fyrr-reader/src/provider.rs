@@ -169,7 +169,11 @@ pub(crate) async fn bounded_body(
     {
         return Err(BodyError::TooLarge);
     }
-    let mut bytes = Vec::new();
+    let initial = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(maximum));
+    let mut bytes = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await.map_err(|error| {
         if error.is_timeout() {
             BodyError::Timeout
