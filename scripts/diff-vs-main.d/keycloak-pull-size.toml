@@ -1,0 +1,26 @@
+# #1105: the requests of a directory pull of 2,000 users and 150 groups (50
+# top-level groups of 2 children each), each membership request and each read
+# of a group's children answered 5 ms late. Main reads each user's groups as a
+# count, a page and a second count, and one group's children after another; the
+# head reads one page per user and the children of 16 groups at once. What it
+# publishes must equal main's.
+
+[[expect]]
+match = '^(first|second) pull \| keycloak\.GET user groups count: 4000 -> -$'
+why = "a user in fewer than 100 groups is read as one page, without the two counts (#1105)"
+
+[fixture]
+documents = 2
+keycloak = { users = 2000, groups = 50, children = 2, delay_ms = 5, group_delay_ms = 5 }
+
+[[step]]
+name = "first pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+timeout = 1200
+
+[[step]]
+name = "second pull"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+timeout = 1200

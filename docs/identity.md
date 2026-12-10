@@ -107,11 +107,17 @@ stale (`directory_snapshot_stale`).
 Keycloak directory snapshots are bounded to 100,000 users, 100,000 groups
 and 1,000,000 combined user/group membership edges, and to
 `identity.max_snapshot_bytes`, which binds first at the default (see
-[directory sizes](#directory-sizes)). Each user needs two membership count
-checks and a paged membership read, plus directory and group scans. The
-membership reads of up to 16 users run at once; each user's own three stay in
-order, and the first user that fails, in user order, fails the pull. The whole
-pull uses `--timeout` (default `10m`).
+[directory sizes](#directory-sizes)). A pull of U users and G groups makes
+about U + G + U/100 + 7 requests: the user and group counts before and after
+the read, the pages of users and of top-level groups, one read of each group's
+children, and one membership page per user. A user in 100 groups or more has
+its membership pages read between two counts of them instead, which must agree
+with the pages. Up to 16 users, or the children of up to 16 groups, are read at
+once; each user's own reads stay in order, and the first user that fails, in
+user order, fails the pull. A request that times out, loses its connection or
+is answered 5xx or 429 is tried 3 more times, after 0.25 s, 0.5 s and 1 s,
+before it fails the pull. The whole pull, retries included, uses `--timeout`
+(default `10m`).
 
 Keycloak membership reads can miss changes during a pull; see [source revocation timing](security.md#source-polling).
 

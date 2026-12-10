@@ -293,10 +293,11 @@ class Fake:
 class Keycloak(http.server.ThreadingHTTPServer):
     """The admin API reads of a Keycloak directory pull, over a realm of
     `[fixture.keycloak]`: `users` users `u00000`… (`user-N@example.test`, enabled
-    and verified), `groups` top-level groups `g000`… without children, and user N
-    in groups N % groups and 7N % groups. Each membership request is answered
-    `delay_ms` late; the service pulls every `sync_interval` (15 min unless
-    given). A step's `keycloak_events` change it, delay or refuse a
+    and verified), `groups` top-level groups `g000`… with `children` child groups
+    each (`g000c0`…, without children), and user N in groups N % groups and
+    7N % groups. Each membership request is answered `delay_ms` late, and each
+    read of a group's children `group_delay_ms` late; the service pulls every
+    `sync_interval` (15 min unless given). A step's `keycloak_events` change it, delay or refuse a
     request while the pull runs; its requests are counted by kind, and its
     membership reads measured: the most users read at once and the most earlier
     users unfinished when a user's reads start (`keycloak.users in flight`,
@@ -321,11 +322,17 @@ class Keycloak(http.server.ThreadingHTTPServer):
             for n in range(realm.get("users", 20))
         ]
         self.groups = [{"id": f"g{n:03d}", "name": f"g{n}"} for n in range(size)]
+        # Each top-level group's child groups, which have none of their own.
+        self.children = {
+            g["id"]: [{"id": f"{g['id']}c{c}", "name": f"{g['name']}c{c}"} for c in range(realm.get("children", 0))]
+            for g in self.groups
+        }
         self.members = {
             f"u{n:05d}": {f"g{n % size:03d}", f"g{7 * n % size:03d}"}
             for n in range(len(self.users))
         }
         self.delay = realm.get("delay_ms", 0) / 1000
+        self.group_delay = realm.get("group_delay_ms", 0) / 1000
         self.sync_interval = realm.get("sync_interval", "15m")
         self.counts = collections.Counter()
         self.events = []
@@ -411,34 +418,49 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
         server = self.server
         kind = next((k for k, pattern in self.KINDS if re.search(pattern, path)), path)
         user = path.split("/")[2] if kind.startswith("user groups") else None
-        delay = server.delay if user else 0
-        fail = False
+        parent = path.split("/")[2] if kind == "group children page" else None
+        delay = server.delay if user else server.group_delay if kind == "group children page" else 0
+        fail = duplicate = False
+        removed = []
         with server.lock:
             step = server.steps
             server.counts[f"GET {kind}"] += 1
             for event in server.events:
-                if event["fired"] or not re.search(event["path"], path):
+                if not re.search(event["path"], path):
                     continue
                 event["seen"] += 1
-                if event["seen"] != event.get("nth", 1):
+                first = event.get("nth", 1)
+                if not first <= event["seen"] < first + event.get("times", 1):
                     continue
                 event["fired"] = True
                 if event["do"] == "remove":
-                    server.members[event["user"]].discard(event["group"])
+                    removed.append(event)
                 elif event["do"] == "fail":
                     fail = True
                 elif event["do"] == "delay":
                     delay += event["seconds"]
+                elif event["do"] == "duplicate":
+                    duplicate = True
+            for event in removed:
+                if not event.get("after"):
+                    server.members[event["user"]].discard(event["group"])
         time.sleep(delay)
-        answer = self.answer(kind, query, user, fail)
+        status, body = self.answer(kind, query, user or parent, fail)
+        if duplicate and status == 200 and isinstance(body, list) and body:
+            body = [*body, body[0]]
+        with server.lock:
+            for event in removed:
+                if event.get("after"):
+                    server.members[event["user"]].discard(event["group"])
         # Before the reply: a client that reads one user after another sends its
         # next request only after this one ends.
         if user:
             server.read(user, started, time.monotonic(), step)
-        self.reply(*answer)
+        self.reply(status, body)
 
     def answer(self, kind, query, user, fail):
-        """The status and body of a request, from the realm as it is now."""
+        """The status and body of a request, from the realm as it is now; `user`
+        is the user or the parent group the path names."""
         server = self.server
         if fail:
             return 500, {"error": "fixture"}
@@ -448,14 +470,15 @@ class KeycloakHandler(http.server.BaseHTTPRequestHandler):
             if kind == "users count":
                 return 200, len(server.users)
             if kind == "groups count":
-                return 200, {"count": len(server.groups)}
+                every = len(server.groups) + sum(map(len, server.children.values()))
+                return 200, {"count": every if query.get("top") == "false" else len(server.groups)}
             if kind == "users page":
                 return 200, page(server.users)
             if kind == "groups page":
                 return 200, page(server.groups)
             if kind == "group children page":
-                return 200, []
-            groups = sorted(server.members.get(user, ())) if user else []
+                return 200, page(server.children.get(user, []))
+            groups = sorted(server.members.get(user, ())) if kind.startswith("user groups") else []
             if kind == "user groups count":
                 return 200, {"count": len(groups)}
             if kind == "user groups page":
@@ -2061,7 +2084,7 @@ EVENT = {
     **CHANGE,
     **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate", "optional"]),
 }
-KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "do", "user", "group", "seconds", "optional"])
+KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "times", "do", "after", "user", "group", "seconds", "optional"])
 REQUEST = {
     **dict.fromkeys(
         [
@@ -2109,7 +2132,7 @@ SCENARIO = {
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
-        "keycloak": dict.fromkeys(["users", "groups", "delay_ms", "sync_interval"]),
+        "keycloak": dict.fromkeys(["users", "groups", "children", "delay_ms", "group_delay_ms", "sync_interval"]),
         "fake": {"script": None, "source": None, "env": None},
     },
     "step": [STEP],
