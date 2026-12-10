@@ -101,7 +101,3 @@ why = "an envelope of another source is not read (#912 W5-13)"
 [[expect]]
 match = '^retire allowed \| (request (GET|HEAD|LIST) (ok|not_found) (envelopes|dataset\.lance|cursors/allowed-).*: \d+ -> 0|requests by kind (GET|HEAD|LIST) (envelopes|dataset\.lance|cursors): \d+ -> 0)$'
 why = "a configured source is known without a read (#912 W5-13)"
-
-[[expect]]
-match = '^purge denied \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 4 -> 2$'
-why = "a purge deletes up to 64 objects per request, each request after a check of the lease, instead of one object per request (#1110)"

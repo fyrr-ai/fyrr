@@ -68,7 +68,7 @@ pub(crate) use namespace::sources_allowed;
 pub(crate) use namespace::tests as namespace_tests;
 pub(crate) use namespace::{configured_identity, takes_row_key};
 pub(crate) use namespace::{create, set_read_only};
-pub(crate) use namespace::{create_with, in_use};
+pub(crate) use namespace::{create_with, in_use, remove};
 pub use namespace::{delete, set_read_only_held};
 pub(crate) use namespace::{deleting, fence_of};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};

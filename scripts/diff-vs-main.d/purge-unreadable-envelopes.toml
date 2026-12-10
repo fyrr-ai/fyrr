@@ -100,6 +100,3 @@ run = ["writer", "status"]
 want = 0
 snapshot = false
 
-[[expect]]
-match = '^purge incremental \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 12 -> 4$'
-why = "a purge deletes up to 64 objects per request, each request after a check of the lease, instead of one object per request (#1110)"

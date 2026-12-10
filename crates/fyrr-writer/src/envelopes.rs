@@ -714,7 +714,13 @@ pub(crate) async fn cleanup_held(
         }
         retired.push(held.path);
     }
-    let deleted = crate::io::delete_held(lease, store.as_ref(), retired).await?;
+    // Old envelopes go a `DeleteObjects` request at a time: a lease lost during
+    // one request can still see that request's objects deleted.
+    let mut deleted = 0;
+    for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
+        lease.check().await?;
+        deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
+    }
     durability.finish().await?;
     Ok((deleted, unreadable.is_empty().then_some(members)))
 }
