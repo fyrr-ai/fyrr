@@ -303,7 +303,10 @@ fn positions<T>(items: &[T], most: usize, name: impl Fn(&T) -> &str) -> Option<V
         return None;
     }
     let mut entries = Vec::with_capacity(items.len());
-    for (pos, item) in (0u32..).zip(items) {
+    for (pos, item) in items.iter().enumerate() {
+        let Ok(pos) = u32::try_from(pos) else {
+            return None;
+        };
         entries.push(IndexEntry {
             prefix: key_prefix(name(item)),
             pos,
@@ -405,6 +408,7 @@ impl Contract for IndexedIdentity {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.artifact.validate_header_and_tokens()?;
         match (&self.by_key, &self.by_subject) {
             (Some(by_key), Some(by_subject)) => {
                 self.artifact.validate_with_index(by_key, by_subject)
@@ -490,7 +494,6 @@ impl IdentityArtifact {
         by_key: &[IndexEntry],
         by_subject: &[IndexEntry],
     ) -> Result<(), String> {
-        self.validate_header_and_tokens()?;
         // `by_key` groups equal keys in ascending stored order, so the smallest
         // second position across all adjacent equal pairs is the first
         // principal whose key repeats.
@@ -587,7 +590,6 @@ impl IdentityArtifact {
     }
 
     fn validate_unindexed(&self) -> Result<(), String> {
-        self.validate_header_and_tokens()?;
         let token_count = self.tokens.len();
         let mut keys = HashSet::with_capacity(self.principals.len());
         let mut groups_invalid = false;
@@ -752,6 +754,7 @@ impl Contract for IdentityArtifact {
     }
 
     fn validate(&self) -> Result<(), String> {
+        self.validate_header_and_tokens()?;
         if let (Some(by_key), Some(by_subject)) = (
             positions(&self.principals, u32::MAX as usize, |p| p.key.as_str()),
             positions(&self.subjects, u32::MAX as usize, |b| b.subject.as_str()),
