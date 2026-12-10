@@ -433,23 +433,107 @@ impl MirrorStore {
         if result.meta.size != size || (!head && result.range != range) {
             return Err(Self::failure());
         }
-        if head || (matches!(result.payload, GetResultPayload::File(..)) && whole_digest.is_none())
-        {
+        if head {
             return Ok(result);
         }
-        let body = match std::mem::replace(
+        if matches!(result.payload, GetResultPayload::File(..)) {
+            let Some((blob, expected)) = whole_digest else {
+                return Ok(result);
+            };
+            let GetResultPayload::File(file, _) = std::mem::replace(
+                &mut result.payload,
+                GetResultPayload::Stream(futures::stream::empty().boxed()),
+            ) else {
+                unreachable!("a file payload was matched");
+            };
+            let exact = futures::stream::unfold(
+                Some((file, 0_u64, Some(fyrr_core::pages::Table::new()))),
+                move |state| {
+                    let blob = blob.clone();
+                    let expected = expected.clone();
+                    async move {
+                        let (file, offset, mut table) = state?;
+                        if offset >= size {
+                            if let Some(table) = table
+                                && table.finish() != expected
+                            {
+                                Self::digest_mismatch(&blob);
+                                return Some((Err(Self::failure()), None));
+                            }
+                            return None;
+                        }
+                        let mut table = table.take()?;
+                        let want =
+                            usize::try_from((size - offset).min(64 * 1024)).unwrap_or(64 * 1024);
+                        let Ok(step) = tokio::task::spawn_blocking(move || {
+                            let mut buf = vec![0_u8; want];
+                            let count = loop {
+                                match file.read_at(&mut buf, offset) {
+                                    Ok(count) => break count,
+                                    Err(error)
+                                        if error.kind() == std::io::ErrorKind::Interrupted =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            };
+                            if count == 0 {
+                                return Ok(None);
+                            }
+                            buf.truncate(count);
+                            table.update(&buf);
+                            let next = offset.saturating_add(count as u64);
+                            let step = if next == size {
+                                let mut extra = [0_u8; 1];
+                                let trailing = loop {
+                                    match file.read_at(&mut extra, size) {
+                                        Ok(n) => break n,
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::Interrupted =>
+                                        {
+                                            continue;
+                                        }
+                                        Err(error) => return Err(error),
+                                    }
+                                };
+                                if trailing != 0 {
+                                    return Ok(None);
+                                }
+                                HashStep::Done(table.finish())
+                            } else {
+                                HashStep::More(table)
+                            };
+                            Ok(Some((file, next, Bytes::from(buf), step)))
+                        })
+                        .await
+                        else {
+                            return Some((Err(Self::failure()), None));
+                        };
+                        match step {
+                            Ok(Some((file, next, chunk, HashStep::Done(computed)))) => {
+                                if computed != expected {
+                                    Self::digest_mismatch(&blob);
+                                    return Some((Err(Self::failure()), None));
+                                }
+                                Some((Ok(chunk), Some((file, next, None))))
+                            }
+                            Ok(Some((file, next, chunk, HashStep::More(table)))) => {
+                                Some((Ok(chunk), Some((file, next, Some(table)))))
+                            }
+                            _ => Some((Err(Self::failure()), None)),
+                        }
+                    }
+                },
+            );
+            result.payload = GetResultPayload::Stream(exact.boxed());
+            return Ok(result);
+        }
+        let GetResultPayload::Stream(body) = std::mem::replace(
             &mut result.payload,
             GetResultPayload::Stream(futures::stream::empty().boxed()),
-        ) {
-            GetResultPayload::Stream(body) => body,
-            payload => GetResult {
-                payload,
-                meta: result.meta.clone(),
-                range: result.range.clone(),
-                attributes: Default::default(),
-                extensions: Default::default(),
-            }
-            .into_stream(),
+        ) else {
+            unreachable!("a streamed payload was matched");
         };
         let length = range.end - range.start;
         let table =

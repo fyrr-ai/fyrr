@@ -4217,6 +4217,25 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
         .put(&path, authentic.clone().into())
         .await
         .unwrap();
+    let truncated = local_zero.get(&path).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&disk_path)
+        .unwrap()
+        .set_len((authentic.len() / 2) as u64)
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), truncated.bytes())
+        .await
+        .expect("truncated local pass-through must terminate, not loop")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable after in-place truncation, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
     assert_eq!(
         local_zero.get(&path).await.unwrap().bytes().await.unwrap(),
         authentic
