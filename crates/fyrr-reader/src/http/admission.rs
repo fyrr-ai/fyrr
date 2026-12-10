@@ -73,29 +73,27 @@ impl Admission {
         pointer: &GenerationPointer,
         read: &mut bool,
     ) -> Result<Arc<IndexedIdentity>, ReaderError> {
-        if let Some(identity) = self.cached_identity.held(pointer) {
-            if identity.namespace != config.namespace.name
-                || identity.generation != pointer.generation
-            {
-                return Err(AuthorizationUnavailable);
-            }
-            return Ok(identity);
-        }
-        let identity: Arc<IndexedIdentity> = crate::storage::artifact_for(
-            config,
-            self.store.as_ref(),
-            &self.root,
-            incarnation,
-            pointer,
-            read,
-        )
-        .await?;
+        let expected_namespace = config.namespace.name.clone();
+        let expected_generation = pointer.generation;
+        let identity = self
+            .cached_identity
+            .get_or_load_for(
+                config,
+                self.store.as_ref(),
+                &self.root,
+                incarnation,
+                pointer,
+                read,
+                move |identity| {
+                    identity.namespace == expected_namespace
+                        && identity.generation == expected_generation
+                },
+            )
+            .await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
         {
             return Err(AuthorizationUnavailable);
         }
-        self.cached_identity
-            .store(pointer.clone(), identity.clone());
         Ok(identity)
     }
     /// Whether `subject` may use a route that needs one of `roles` in the
@@ -747,6 +745,91 @@ mod tests {
                 .now_or_never()
                 .unwrap()
                 .is_some()
+        );
+
+        // Stale-write race: a slow load of `gen1` that completes after `gen2`
+        // is already held must not overwrite `gen2` or send `/readyz` back to 503.
+        let gate_object = Arc::new(std::sync::Mutex::new(Some(gen1.object.clone())));
+        let stale_entered = Arc::new(tokio::sync::Notify::new());
+        let stale_release = Arc::new(tokio::sync::Notify::new());
+        let race_hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+            let (gate_object, stale_entered, stale_release) = (
+                gate_object.clone(),
+                stale_entered.clone(),
+                stale_release.clone(),
+            );
+            move |inner, location, options| {
+                let (gate_object, stale_entered, stale_release) = (
+                    gate_object.clone(),
+                    stale_entered.clone(),
+                    stale_release.clone(),
+                );
+                async move {
+                    let wait = crate::sync::lock(&gate_object)
+                        .as_deref()
+                        .is_some_and(|obj| location.as_ref().ends_with(obj));
+                    if wait {
+                        stale_entered.notify_one();
+                        stale_release.notified().await;
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        let fresh_admission = Admission::new(
+            Arc::new(race_hooked),
+            Path::from("namespace"),
+            Default::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
+            test.admission.api_keys.clone(),
+        );
+        // Use a fresh incarnation name so `gen1` misses process-wide ARTIFACTS
+        // and hits the gated GET while `gen2` loads unobstructed.
+        let inc1 = format!("{}-race-1", test.head.incarnation);
+        let mut slow_read = false;
+        let (slow_old, ()) = tokio::join!(
+            fresh_admission.identity(&test.config, &inc1, &gen1, &mut slow_read),
+            async {
+                stale_entered.notified().await;
+                fresh_admission
+                    .identity(&test.config, &inc1, &gen2, &mut false)
+                    .await
+                    .unwrap();
+                assert!(
+                    fresh_admission
+                        .held_identity(&test.config, &gen2)
+                        .now_or_never()
+                        .unwrap()
+                        .is_some()
+                );
+                stale_release.notify_waiters();
+            }
+        );
+        slow_old.unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen2)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "stale gen1 load must not overwrite newer gen2"
+        );
+
+        // Recreated namespace incarnation restarting at generation 1 replaces
+        // the older incarnation cleanly when started later.
+        let inc2 = format!("{}-race-2", test.head.incarnation);
+        *crate::sync::lock(&gate_object) = None;
+        fresh_admission
+            .identity(&test.config, &inc2, &gen1, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "new incarnation gen1 must replace old incarnation gen2"
         );
     }
 }

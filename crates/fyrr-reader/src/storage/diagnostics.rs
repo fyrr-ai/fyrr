@@ -455,10 +455,7 @@ fn chained_native_wrapper(
     let Some(mirror) = mirror else {
         return native();
     };
-    let mut cache = CHAINED
-        .get_or_init(Default::default)
-        .lock()
-        .expect("diagnostic wrapper cache lock poisoned");
+    let mut cache = crate::sync::lock(CHAINED.get_or_init(Default::default));
     cache.retain(|_, (_, wrapped)| wrapped.strong_count() > 0);
     let key = Arc::as_ptr(&mirror) as *const () as usize;
     if let Some((orig, wrapped)) = cache.get(&key)
