@@ -291,7 +291,6 @@ impl PreparedReader {
             return Ok(());
         }
         let roots_elapsed = roots_started.elapsed();
-        let flight_mirror = self.mirror.for_current_request();
         let mut stale = None;
         let plan = {
             let mut cache = self
@@ -338,7 +337,6 @@ impl PreparedReader {
                         );
                         Self::build_route_flight(
                             unmirrored,
-                            flight_mirror,
                             mirror_pin,
                             indexes,
                             vector_roots,
@@ -420,6 +418,13 @@ impl PreparedReader {
         let roots = self.vector_roots.clone();
         let roots = roots
             .get_or_try_init(|| async {
+                // Pin shared vector roots to the initiating request's counter
+                // snapshot so detached route flights and concurrent workers
+                // never credit a later request on the worker that opened them.
+                let dataset =
+                    self.unmirrored
+                        .with_object_store_wrappers([Arc::new(self.mirror.for_current_request())
+                            as Arc<dyn WrappingObjectStore>]);
                 let mut roots = Vec::new();
                 for metadata in self
                     .indexes
@@ -427,7 +432,7 @@ impl PreparedReader {
                     .filter(|i| i.name == Layout::VECTOR_INDEX)
                 {
                     roots.push(
-                        self.dataset
+                        dataset
                             .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
                             .await
                             .map_err(|_| PartitionMapUnavailable)?,
@@ -587,8 +592,7 @@ impl PreparedReader {
     /// cold routes for the same cache key.
     #[allow(clippy::too_many_arguments)]
     async fn build_route_flight(
-        unmirrored: Arc<Dataset>,
-        flight_mirror: crate::mirror::MirrorStore,
+        dataset: Arc<Dataset>,
         _mirror_pin: Arc<MirrorLease>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
@@ -602,8 +606,6 @@ impl PreparedReader {
         roots_elapsed: std::time::Duration,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> RouteResult {
-        let dataset = unmirrored
-            .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
         let Some(roots) = vector_roots.get() else {
             return RouteResult {
                 outcome: Err(PartitionMapUnavailable),
@@ -766,6 +768,10 @@ impl PreparedReader {
             .zip(roots.iter())
         {
             reached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Held before the segment's partitions are read, so leader-cancel
+            // tests observe real partition I/O after the leader resets.
+            #[cfg(test)]
+            test_hooks.partition_walk.wait_once().await;
             let mut table = row_masks::SegmentTable::new(index.total_partitions());
             let covered = |fragment: u32| {
                 metadata
@@ -773,8 +779,6 @@ impl PreparedReader {
                     .as_ref()
                     .is_some_and(|b| b.contains(fragment))
             };
-            #[cfg(test)]
-            let hooks = test_hooks;
             // A partition is a few local reads, and an index of the size its rows ask for has
             // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
             let mut files = futures::stream::iter(0..index.total_partitions())
@@ -790,11 +794,6 @@ impl PreparedReader {
                         .map_err(|_| PartitionMapUnavailable)?
                     {
                         rows.extend_from_slice(ids(&batch)?.values());
-                    }
-                    // Held after the first partition, while the others are not read.
-                    #[cfg(test)]
-                    if partition == 0 {
-                        hooks.partition_walk.wait_once().await;
                     }
                     Ok::<_, ReaderError>((partition, rows))
                 })
@@ -878,8 +877,9 @@ impl PreparedReader {
             .zip(roots.iter())
         {
             *fallback_probes = (*fallback_probes).max(index.total_partitions());
+            // Held before the segment's partitions are read.
             #[cfg(test)]
-            let hooks = test_hooks;
+            test_hooks.partition_walk.wait_once().await;
             let covered = |fragment: u32| {
                 metadata
                     .fragment_bitmap
@@ -907,11 +907,6 @@ impl PreparedReader {
                                 covered,
                                 eligible,
                             );
-                        }
-                        // Held after the first partition, while the others are not counted.
-                        #[cfg(test)]
-                        if partition == 0 {
-                            hooks.partition_walk.wait_once().await;
                         }
                         Ok::<_, ReaderError>((count, read))
                     })

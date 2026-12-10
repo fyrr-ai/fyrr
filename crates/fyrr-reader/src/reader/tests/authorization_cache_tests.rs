@@ -816,20 +816,34 @@ async fn maps_come_with_the_first_dense_search(
     assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
 
-    // Leader cancel during cold admission build still completes for sibling,
-    // starts only one flight, and does not leak subsequent scan I/O into the
-    // cancelled worker's next request.
-    cache.lock().unwrap().clear();
+    // Leader cancel during cold admission build and cold route walk still
+    // completes for the sibling, starts only one flight each, performs real
+    // storage I/O after the leader resets, and never credits the cancelled
+    // worker's next request.
+    let mut cold_cfg = over_http(&reader.config);
+    cold_cfg.reader.mirror_max_bytes = 0;
+    cold_cfg.reader.mirror_path = cold_cfg
+        .reader
+        .mirror_path
+        .map(|path| format!("{path}-flight-cancel"));
+    let cold_reader = PreparedReader::open(&cold_cfg).await.unwrap();
+    let cold_cache = &cold_reader.admission_cache;
+    let cold_scan = &cold_reader.test_hooks.admission_scan;
+    let cold_walk = &cold_reader.test_hooks.partition_walk;
+    let (mut cold_slow, mut cold_quick) = (
+        cold_reader.worker().await.unwrap(),
+        cold_reader.worker().await.unwrap(),
+    );
     let builds_before = value(built_key);
-    let ((adm_starts_before, adm_joins_before), _) = cache.lock().unwrap().flight_metrics();
-    scan.enabled.store(true, Ordering::SeqCst);
-    let mut leader = Box::pin(slow.bind_subject(subject, true));
+    let ((adm_starts_before, adm_joins_before), _) = cold_cache.lock().unwrap().flight_metrics();
+    cold_scan.enabled.store(true, Ordering::SeqCst);
+    let mut leader = Box::pin(cold_slow.bind_subject(subject, true));
     tokio::select! {
-        () = scan.entered.notified() => {},
+        () = cold_scan.entered.notified() => {},
         result = &mut leader => panic!("leader bound before it was held: {result:?}"),
     }
-    let mut waiter = Box::pin(quick.bind_subject(subject, true));
-    while cache.lock().unwrap().flight_metrics().0.1 == adm_joins_before {
+    let mut waiter = Box::pin(cold_quick.bind_subject(subject, true));
+    while cold_cache.lock().unwrap().flight_metrics().0.1 == adm_joins_before {
         tokio::select! {
             biased;
             result = &mut waiter => panic!("waiter did not join flight: {result:?}"),
@@ -837,44 +851,53 @@ async fn maps_come_with_the_first_dense_search(
         }
     }
     drop(leader);
-    // Simulate `slow` moving on to serve another request after cancellation.
-    slow.mirror.start_request(false);
-    scan.release.add_permits(1);
+    // Simulate `cold_slow` moving on to serve another request after cancellation.
+    cold_slow.mirror.start_request(false);
+    let adm_totals_before = cold_slow.mirror.totals();
+    cold_scan.release.add_permits(1);
     waiter.await.unwrap();
+    let adm_totals_after = cold_slow.mirror.totals();
+    assert!(
+        adm_totals_after.requests > adm_totals_before.requests,
+        "detached admission flight must read storage after leader reset ({adm_totals_before:?} -> {adm_totals_after:?})"
+    );
     assert_eq!(
-        slow.mirror.counters(),
+        cold_slow.mirror.counters(),
         Default::default(),
         "detached flight I/O must not credit the cancelled worker's next request"
     );
     assert_eq!(value(built_key), builds_before + 1.0);
     assert_eq!(
-        cache.lock().unwrap().flight_metrics().0.0,
+        cold_cache.lock().unwrap().flight_metrics().0.0,
         adm_starts_before + 1,
         "cancelling leader after waiter joins must not start a second admission flight"
     );
-    assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
+    assert!(Arc::ptr_eq(
+        &cold_quick.admission,
+        &cached(cold_cache, subject)
+    ));
 
     // Concurrent cold dense searches for one key coalesce into one partition walk,
-    // and cancelling the leader does not cancel the sibling's walk.
-    let fresh_route = Arc::<tokio::sync::OnceCell<VectorRoots>>::default();
-    let route_room = reader.preparation_reservation.settled_for_test(true);
-    for worker in [&mut slow, &mut quick] {
-        worker.vector_roots = fresh_route.clone();
+    // and cancelling the leader does not cancel the sibling's walk or credit the
+    // leader's next request with the remaining partition reads.
+    let route_room = cold_reader.preparation_reservation.settled_for_test(true);
+    for worker in [&mut cold_slow, &mut cold_quick] {
         worker.preparation_reservation = route_room.clone();
         worker.bind_subject(subject, true).await.unwrap();
         assert!(!worker.maps_enabled);
     }
     let walk_counts_key = r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#;
     let walks_before = value(walk_counts_key);
-    let (_, (route_starts_before, route_joins_before)) = cache.lock().unwrap().flight_metrics();
-    walk.enabled.store(true, Ordering::SeqCst);
-    let mut route_leader = Box::pin(slow.search(&dense));
+    let (_, (route_starts_before, route_joins_before)) =
+        cold_cache.lock().unwrap().flight_metrics();
+    cold_walk.enabled.store(true, Ordering::SeqCst);
+    let mut route_leader = Box::pin(cold_slow.search(&dense));
     tokio::select! {
-        () = walk.entered.notified() => {},
+        () = cold_walk.entered.notified() => {},
         result = &mut route_leader => panic!("routed before held walk: {result:?}"),
     }
-    let mut route_waiter = Box::pin(quick.search(&dense));
-    while cache.lock().unwrap().flight_metrics().1.1 == route_joins_before {
+    let mut route_waiter = Box::pin(cold_quick.search(&dense));
+    while cold_cache.lock().unwrap().flight_metrics().1.1 == route_joins_before {
         tokio::select! {
             biased;
             result = &mut route_waiter => panic!("sibling did not coalesce route: {result:?}"),
@@ -882,11 +905,17 @@ async fn maps_come_with_the_first_dense_search(
         }
     }
     drop(route_leader);
-    slow.mirror.start_request(false);
-    walk.release.add_permits(1);
+    cold_slow.mirror.start_request(false);
+    let route_totals_before = cold_slow.mirror.totals();
+    cold_walk.release.add_permits(1);
     route_waiter.await.unwrap();
+    let route_totals_after = cold_slow.mirror.totals();
+    assert!(
+        route_totals_after.requests > route_totals_before.requests,
+        "detached route flight must read storage after leader reset ({route_totals_before:?} -> {route_totals_after:?})"
+    );
     assert_eq!(
-        slow.mirror.counters(),
+        cold_slow.mirror.counters(),
         Default::default(),
         "detached route flight I/O must not credit the cancelled worker's next request"
     );
@@ -896,15 +925,17 @@ async fn maps_come_with_the_first_dense_search(
         "one walk after leader cancel"
     );
     assert_eq!(
-        cache.lock().unwrap().flight_metrics().1.0,
+        cold_cache.lock().unwrap().flight_metrics().1.0,
         route_starts_before + 1,
         "cancelling leader after waiter joins must not start a second route flight"
     );
-    assert!(quick.maps_enabled && Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
+    assert!(
+        cold_quick.maps_enabled && Arc::ptr_eq(&cold_quick.admission, &cached(cold_cache, subject))
+    );
     // An entry does not lower the probes of the fallback search.
-    quick.fallback_probes = 4096;
-    quick.bind_subject(subject, true).await.unwrap();
-    assert_eq!(quick.fallback_probes, 4096);
+    cold_quick.fallback_probes = 4096;
+    cold_quick.bind_subject(subject, true).await.unwrap();
+    assert_eq!(cold_quick.fallback_probes, 4096);
 
     cache.lock().unwrap().clear();
     let mut worker = reader.worker().await.unwrap();
