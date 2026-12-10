@@ -108,7 +108,7 @@ struct Shared {
     lock: Arc<tokio::sync::Mutex<()>>,
     totals: IoCounters,
     reported: Arc<ReportedBytes>,
-    verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
+    verified: std::sync::Mutex<BTreeMap<PathBuf, (CachedFile, String)>>,
     /// The counted files of the directory, shared by every mirror kept there.
     usage: Arc<std::sync::Mutex<watch::Usage>>,
     /// The native cache prefix and root of the dataset, bound once.
@@ -285,7 +285,11 @@ impl CachedFile {
     }
 }
 
-type VerificationResult = std::result::Result<bool, Arc<std::io::Error>>;
+/// `Ok(Some(digest))` when the file matches its `.checksum`, `Ok(None)` when
+/// absent or corrupt, or `Err` on a transient I/O error. Returning the file's
+/// own verified digest prevents handles with different expected digests from
+/// cross-contaminating one another through the process-wide memo.
+type VerificationResult = std::result::Result<Option<String>, Arc<std::io::Error>>;
 
 // Process-wide work ownership survives cancellation of every waiting caller.
 struct Verification {
@@ -1007,6 +1011,12 @@ impl MirrorStore {
             ));
         }
     }
+    /// Logs a downloaded or streamed object whose digest disagreed with the manifest.
+    fn digest_mismatch(name: &str) {
+        crate::telemetry::emit(format_args!(
+            "telemetry event=mirror_digest_mismatch blob={name}"
+        ));
+    }
     pub(crate) async fn evict_unpinned(&self) -> std::io::Result<()> {
         self.sweep(false).await
     }
@@ -1160,11 +1170,12 @@ impl MirrorStore {
             source: "storage_unavailable".into(),
         }
     }
-    /// The descriptor returned here is the descriptor whose fingerprint was checked.
+    /// The descriptor returned here is the descriptor whose fingerprint and
+    /// page-tree digest were checked against `<stem>.checksum`.
     async fn open_verified_blob(
         &self,
         path: &std::path::Path,
-    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    ) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata, String)>> {
         let file = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(
@@ -1181,26 +1192,39 @@ impl MirrorStore {
             return Err(std::io::Error::other("storage_unavailable"));
         }
         let fingerprint = CachedFile::of(&metadata);
-        let known = crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint);
-        if !known {
-            if !self.verified_file(path).await? {
-                return Ok(None);
+        let known = match crate::sync::lock(&self.shared.verified).get(path) {
+            Some((cached, digest)) if *cached == fingerprint => Some(digest.clone()),
+            _ => None,
+        };
+        let digest = match known {
+            Some(digest) => digest,
+            None => {
+                let Some(digest) = self.verify_blob_digest(path).await? else {
+                    return Ok(None);
+                };
+                // Verification can join another caller's path lookup. Accept it only
+                // when it verified this opened inode and it did not change meanwhile.
+                let after = file.metadata()?;
+                if !Self::owned_private_file(&after) {
+                    return Err(std::io::Error::other("storage_unavailable"));
+                }
+                if CachedFile::of(&after) != fingerprint {
+                    return Ok(None);
+                }
+                let matched = matches!(
+                    crate::sync::lock(&self.shared.verified).get(path),
+                    Some((cached, cached_digest))
+                        if *cached == fingerprint && *cached_digest == digest
+                );
+                if !matched {
+                    return Ok(None);
+                }
+                digest
             }
-            // Verification can join another caller's path lookup. Accept it only
-            // when it verified this opened inode and it did not change meanwhile.
-            let after = file.metadata()?;
-            if !Self::owned_private_file(&after) {
-                return Err(std::io::Error::other("storage_unavailable"));
-            }
-            if CachedFile::of(&after) != fingerprint
-                || crate::sync::lock(&self.shared.verified).get(path) != Some(&fingerprint)
-            {
-                return Ok(None);
-            }
-        }
+        };
         #[cfg(test)]
         self.shared.test.verified_read.wait_once().await;
-        Ok(Some((file, metadata)))
+        Ok(Some((file, metadata, digest)))
     }
 
     fn blob_result(
@@ -1246,16 +1270,20 @@ impl MirrorStore {
         path: &std::path::Path,
         fingerprint: &CachedFile,
         checksum: Option<&CachedFile>,
-    ) -> std::io::Result<bool> {
+    ) -> std::io::Result<Option<String>> {
         let mut file = Self::private_file(path, false)?;
         if CachedFile::of(&file.metadata()?) != *fingerprint {
-            return Ok(false);
+            return Ok(None);
         }
         let proof = match Self::private_file(&path.with_extension("checksum"), false) {
             Ok(mut proof) => {
                 let meta = proof.metadata()?;
-                if meta.len() != 64 || Some(&CachedFile::of(&meta)) != checksum {
-                    return Ok(false);
+                // A 64-byte legacy flat-SHA256 `.checksum` fails this length check
+                // cleanly and triggers a verified re-download.
+                if meta.len() != crate::file_digest::DIGEST_LEN as u64
+                    || Some(&CachedFile::of(&meta)) != checksum
+                {
+                    return Ok(None);
                 }
                 // A proof that cannot be read is an error, not a mismatch:
                 // only a computed digest that differs condemns the blob.
@@ -1270,13 +1298,13 @@ impl MirrorStore {
                 read?;
                 text
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
         #[cfg(test)]
         self.shared.test.digests.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
-        let digest = crate::file_digest::sha256(&mut InterruptedOnce {
+        let digest = crate::file_digest::page_tree(&mut InterruptedOnce {
             file: &mut file,
             pending: self
                 .shared
@@ -1286,24 +1314,29 @@ impl MirrorStore {
             read: false,
         })?;
         #[cfg(not(test))]
-        let digest = crate::file_digest::sha256(&mut file)?;
+        let digest = crate::file_digest::page_tree(&mut file)?;
         if proof != digest.as_bytes()
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
         {
-            return Ok(false);
+            return Ok(None);
         }
-        crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint.clone());
-        Ok(true)
+        crate::sync::lock(&self.shared.verified)
+            .insert(path.to_owned(), (fingerprint.clone(), digest.clone()));
+        Ok(Some(digest))
     }
-    async fn verified_file(&self, path: &std::path::Path) -> std::io::Result<bool> {
+    /// Verifies that `path` matches its `<stem>.checksum` page-tree digest and
+    /// returns that digest (`Ok(None)` when absent or corrupt).
+    async fn verify_blob_digest(&self, path: &std::path::Path) -> std::io::Result<Option<String>> {
         loop {
             let Some(fingerprint) = Self::file_fingerprint(path)? else {
-                return Ok(false);
+                return Ok(None);
             };
             // The common immutable-file hit never enters the blocking pool.
-            if crate::sync::lock(&self.shared.verified).get(path) == Some(&fingerprint) {
-                return Ok(true);
+            if let Some((cached, digest)) = crate::sync::lock(&self.shared.verified).get(path)
+                && *cached == fingerprint
+            {
+                return Ok(Some(digest.clone()));
             }
             let checksum = Self::file_fingerprint(&path.with_extension("checksum"))?;
             let key = std::path::absolute(path)?;
@@ -1350,11 +1383,11 @@ impl MirrorStore {
                         .map_err(std::io::Error::other)
                         .and_then(|r| r)
                         .map_err(Arc::new);
-                        // Remove `Ok(true)` (cached in `self.shared.verified`) and
-                        // `Err` (transient) before waking waiters. Keep `Ok(false)`
+                        // Remove `Ok(Some(_))` (cached in `self.shared.verified`) and
+                        // `Err` (transient) before waking waiters. Keep `Ok(None)`
                         // for the same corrupt `(fingerprint, checksum)` so `populate`
-                        // does not re-hash SHA-256 under the global lock.
-                        if !matches!(result, Ok(false)) {
+                        // does not re-hash under the global lock.
+                        if !matches!(result, Ok(None)) {
                             let mut files = crate::sync::lock(&pool.files);
                             if files
                                 .get(&key_of_task)
@@ -1382,11 +1415,26 @@ impl MirrorStore {
             let Some(result) = receiver.borrow().clone() else {
                 unreachable!("the verification task has completed");
             };
-            if matches!(result, Ok(true)) {
-                crate::sync::lock(&self.shared.verified).insert(path.to_owned(), fingerprint);
+            if let Ok(Some(digest)) = &result {
+                crate::sync::lock(&self.shared.verified)
+                    .insert(path.to_owned(), (fingerprint, digest.clone()));
             }
             return result.map_err(std::io::Error::other);
         }
+    }
+    /// Verifies that `path` matches its `<stem>.checksum` page-tree digest and,
+    /// when `expected_digest` (or this handle's manifest) states a digest for it,
+    /// that the verified digest matches.
+    async fn verified_file(
+        &self,
+        path: &std::path::Path,
+        expected_digest: Option<&str>,
+    ) -> std::io::Result<bool> {
+        let expected = expected_digest.or_else(|| self.manifest_digest(path));
+        Ok(self
+            .verify_blob_digest(path)
+            .await?
+            .is_some_and(|digest| expected.is_none_or(|expected| digest == expected)))
     }
     /// Files filled at once by `prewarm`. A download streams its body to disk in
     /// chunks, so one in-flight fill holds a few buffers and a sparse file of its
@@ -1506,7 +1554,7 @@ impl MirrorStore {
     ) -> Result<(), ReaderError> {
         let path = Path::from(format!("{root}/{}", file.path));
         let result = store
-            .fill(&path, file.size_bytes, evict)
+            .fill(&path, file.size_bytes, &file.digest, evict)
             .await
             .map_err(|_| StorageUnavailable)?;
         if result.meta.size != file.size_bytes {
@@ -1517,7 +1565,7 @@ impl MirrorStore {
                 .ok_or(StorageUnavailable)?,
         );
         if !self
-            .verified_file(&blob)
+            .verified_file(&blob, Some(&file.digest))
             .await
             .map_err(|_| StorageUnavailable)?
         {

@@ -1,11 +1,13 @@
-//! Streaming SHA-256 for immutable local files; callers retain their own error policy.
-use sha2::{Digest, Sha256};
+//! Streaming page-tree digest for immutable local files; callers retain their own error policy.
 use std::io::{self, Read};
 
-/// An interrupted read is tried again, keeping what the hash has taken: it is
+/// Length of a formatted page-tree digest (`sha256:` followed by 64 lowercase hex digits).
+pub(crate) const DIGEST_LEN: usize = "sha256:".len() + 64;
+
+/// An interrupted read is tried again, keeping what the table has taken: it is
 /// no verdict on the file, as `read_to_end` treats it.
-pub(crate) fn sha256(file: &mut impl Read) -> io::Result<String> {
-    let mut hash = Sha256::new();
+pub(crate) fn page_tree(file: &mut impl Read) -> io::Result<String> {
+    let mut table = fyrr_core::pages::Table::new();
     let mut buffer = [0; 64 * 1024];
     loop {
         let count = match file.read(&mut buffer) {
@@ -14,9 +16,9 @@ pub(crate) fn sha256(file: &mut impl Read) -> io::Result<String> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        hash.update(&buffer[..count]);
+        table.update(&buffer[..count]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(table.finish())
 }
 
 #[cfg(test)]
@@ -53,7 +55,9 @@ mod tests {
     #[test]
     fn an_interrupted_read_keeps_what_was_hashed() {
         let bytes: Vec<u8> = (0..200_000_u32).map(|i| (i % 251) as u8).collect();
-        let whole = sha256(&mut bytes.as_slice()).unwrap();
+        let whole = page_tree(&mut bytes.as_slice()).unwrap();
+        assert_eq!(whole, fyrr_core::pages::digest(&bytes));
+        assert_eq!(whole.len(), DIGEST_LEN);
         for after in [0, 1, 70_000, 199_999] {
             let mut reader = Interrupted {
                 bytes: &bytes,
@@ -62,7 +66,7 @@ mod tests {
                 interrupted: false,
             };
             assert_eq!(
-                sha256(&mut reader).unwrap(),
+                page_tree(&mut reader).unwrap(),
                 whole,
                 "interrupted after {after}"
             );
@@ -78,6 +82,6 @@ mod tests {
                 Err(io::Error::other("injected"))
             }
         }
-        assert!(sha256(&mut Fails).is_err());
+        assert!(page_tree(&mut Fails).is_err());
     }
 }

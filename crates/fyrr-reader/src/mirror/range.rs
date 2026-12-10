@@ -246,18 +246,19 @@ impl MirrorStore {
                     })
             })
     }
+    /// What the publication of this handle states for the object behind `blob`.
+    pub(super) fn manifest_expected(&self, blob: &std::path::Path) -> Option<&Expected> {
+        let name = blob.file_name()?.to_str()?;
+        self.files.as_ref()?.get(name)
+    }
     /// The size the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
-        let name = blob.file_name()?.to_str()?;
-        self.files.as_ref()?.get(name).map(|expected| expected.size)
+        self.manifest_expected(blob).map(|expected| expected.size)
     }
     /// The digest the publication of this handle states for the object behind `blob`.
-    fn manifest_digest(&self, blob: &std::path::Path) -> Option<String> {
-        let name = blob.file_name()?.to_str()?;
-        self.files
-            .as_ref()?
-            .get(name)
-            .map(|expected| expected.digest.clone())
+    pub(super) fn manifest_digest(&self, blob: &std::path::Path) -> Option<&str> {
+        self.manifest_expected(blob)
+            .map(|expected| expected.digest.as_str())
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -779,9 +780,11 @@ impl MirrorStore {
                     .into_iter()
                     .map(|buf| axum::body::Bytes::from(buf.unwrap_or_default()))
                     .collect();
-                return Self::slice_spans(&spans, &span_bytes, ranges);
+                return self
+                    .finish_pages_ranges(blob, size, ranges, &spans, &span_bytes)
+                    .await;
             }
-            let digest = self.manifest_digest(blob);
+            let digest = self.manifest_digest(blob).map(str::to_owned);
             let mut stale: Vec<SharedPageFetch> = Vec::new();
             let waiters = {
                 let mut waiters: Vec<(u64, SharedPageFetch)> = Vec::new();
@@ -926,8 +929,51 @@ impl MirrorStore {
                 }
                 span_bytes.push(axum::body::Bytes::from(span));
             }
-            return Self::slice_spans(&spans, &span_bytes, ranges);
+            return self
+                .finish_pages_ranges(blob, size, ranges, &spans, &span_bytes)
+                .await;
         }
+    }
+    fn covers_whole(ranges: &[std::ops::Range<u64>], size: u64) -> bool {
+        let mut sorted: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+        sorted.sort_unstable();
+        let mut end = 0_u64;
+        for (start, r_end) in sorted {
+            if start > end {
+                return false;
+            }
+            end = end.max(r_end);
+        }
+        end == size
+    }
+    /// Verifies the whole file against `Expected.digest` off the runtime when
+    /// the requested ranges cover `0..size`, dropping pages on mismatch.
+    async fn finish_pages_ranges(
+        &self,
+        blob: &std::path::Path,
+        size: u64,
+        ranges: &[std::ops::Range<u64>],
+        spans: &[(u64, u64)],
+        span_bytes: &[axum::body::Bytes],
+    ) -> Result<Vec<axum::body::Bytes>> {
+        if Self::covers_whole(ranges, size)
+            && let Some(expected) = self.manifest_expected(blob)
+            && span_bytes.len() == 1
+            && span_bytes[0].len() as u64 == size
+        {
+            let whole = span_bytes[0].clone();
+            let computed = tokio::task::spawn_blocking(move || fyrr_core::pages::digest(&whole))
+                .await
+                .map_err(|_| Self::failure())?;
+            if computed != expected.digest {
+                if let Some(name) = blob.file_name().and_then(|n| n.to_str()) {
+                    Self::digest_mismatch(name);
+                }
+                self.drop_pages(blob).await;
+                return Err(Self::failure());
+            }
+        }
+        Self::slice_spans(spans, span_bytes, ranges)
     }
     fn slice_spans(
         spans: &[(u64, u64)],
