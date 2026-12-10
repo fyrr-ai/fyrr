@@ -67,7 +67,7 @@ The `search` arguments are measured in three steps:
 2. the value to the request: `mcp::decode::<SearchInput>` and `QueryRequest::from`, as the MCP tool runs them, each run on its own copy of the value, made before the clock starts;
 3. `validate`.
 
-The filter-heavy request fills the top-level filter lists and the 64-node tree, with scalar `eq` leaves and no query vectors. The HTTP query route reads its body with `decode_bytes` (#1082) and is not measured. Fastest of 10,001 (typical) or 101 (filter-heavy) repetitions, two runs:
+The filter-heavy request fills the top-level filter lists and the 64-node tree, with scalar `eq` leaves and no query vectors. The HTTP query route is measured separately below. Fastest of 10,001 (typical) or 101 (filter-heavy) repetitions, two runs:
 
 | case | bytes | standalone JSON baseline | to the request | validate |
 |---|---|---|---|---|
@@ -77,3 +77,42 @@ The filter-heavy request fills the top-level filter lists and the 64-node tree, 
 `with_settings` of the policy fixture takes 0.2–0.3 µs.
 
 These are absolute times; no end-to-end request is measured here, and #1083 changes nothing for them.
+
+## HTTP bodies
+
+`cargo bench --locked -p fyrr-core --bench contract_load` also measures
+`decode_bytes::<QueryRequest>` on the same typical and filter-heavy arguments
+as HTTP bodies and on two dense queries. The write body has 10,000 upserts with
+an ID, text and project per row. It measures the `repeats_a_member` walk in
+isolation. Request construction and query validation are outside the timings.
+
+The table gives median ranges in microseconds from two interleaved runs per
+build on an Intel Core i9-12900H. Each run makes 10,001 repetitions for the
+typical query and 101 for each other case.
+
+| case | bytes | baseline | stack and entry lookup | single-pass prototype |
+| --- | ---: | ---: | ---: | ---: |
+| Typical query | 168 | 2.1–4.1 | 1.8–2.1 | 0.9–1.0 |
+| Filter-heavy query | 641,082 | 1,098.2–1,287.9 | 568.5–618.6 | 278.9–298.4 |
+| 1024-dim `vector` | 7,067 | 93.5–96.9 | 58.4–85.7 | 37.7–38.3 |
+| 32×1024-dim `vectors` | 225,869 | 3,728.0–7,186.6 | 2,115.8–2,379.3 | 1,189.3–1,212.8 |
+| 10,000 write rows | 598,903 | 3,603.0–6,549.3 | 1,344.9–2,206.8 | n/e |
+
+Absolute times vary with shared host load. For example, the prototype's write
+path still uses the baseline implementation and measured 1.82–1.84 ms.
+
+The duplicate walk keeps up to 16 keys on the stack and seeds a hash set
+when it sees a 17th key. Escaped keys still need owned strings. The tree
+parser uses a single map entry lookup per key and checks for a repeat before
+reading its value.
+
+The single-pass prototype checks for duplicate and reserved keys in
+`MapAccess`, decodes structs as maps and requires strings for unit
+enums. It falls back to the existing decoder on error for the same refused
+member diagnostics. Serde buffers flattened fields in `Content`, then
+deserializes nested fields from that buffer beyond the wrapper's control.
+The prototype failed the schema conformance test by accepting positional
+arrays inside query objects, including `caps[0]`. Preserving the shape checks
+would still require guarding the replayed fields. The wrapper adds 174 lines
+and leaves the value-based decoder in use for tool calls and diagnostics, so
+the production path keeps the tree and schema checks.

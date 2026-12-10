@@ -180,6 +180,10 @@ fn a_repeated_member_is_refused_at_any_depth() {
 fn the_walk_for_repeats_finds_what_the_tree_refuses_as_a_repeat() {
     use fyrr_core::mcp::{NotUnique, repeats_a_member, unique};
     let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+    let wide = (0..20)
+        .map(|n| format!(r#""k{n}":{n}"#))
+        .collect::<Vec<_>>()
+        .join(",");
     let bodies = [
         r#"{"limit":1}"#.to_owned(),
         r#"{"limit":1,"limit":1000}"#.to_owned(),
@@ -191,6 +195,10 @@ fn the_walk_for_repeats_finds_what_the_tree_refuses_as_a_repeat() {
         r#"{"aggregations":[{"op":"count","op":"count"}]}"#.to_owned(),
         r#"{"a":{"b":1},"b":{"a":1}}"#.to_owned(),
         r#"{"a":1,"\u0061":1}"#.to_owned(),
+        r#"{"é":1,"\u00e9":2}"#.to_owned(),
+        format!(r#"{{"é":1,{wide}}}"#),
+        format!(r#"{{"é":1,{wide},"\u00e9":2}}"#),
+        format!(r#"{{{wide},"k19":20}}"#),
         r#"{"$serde_json::private::RawValue":"{\"query\":\"a\"}"}"#.to_owned(),
         r#"{"a":[{"b":1},{"b":2}]}"#.to_owned(),
         r#"{"a":1e400}"#.to_owned(),

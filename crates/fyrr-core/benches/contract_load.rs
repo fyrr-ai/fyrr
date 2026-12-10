@@ -2,8 +2,9 @@
 //!
 //! What the reader pays inside `fyrr-core` per stored contract and per
 //! request: the load of an identity artifact by its stages, the parse and
-//! validation of a `search` request, and `Config::with_settings`. Each case
-//! prints the fastest and the median of its repetitions in microseconds.
+//! validation of a `search` request, HTTP body decoding and duplicate checks,
+//! and `Config::with_settings`. Each case prints the fastest and the median
+//! of its repetitions in microseconds.
 use std::collections::BTreeSet;
 use std::hint::black_box;
 use std::time::Instant;
@@ -13,7 +14,7 @@ use fyrr_core::identity::{
     HashingScheme, IDENTITY_CONTRACT_VERSION, IdentityArtifact, IndexedIdentity, Principal,
     SubjectBinding,
 };
-use fyrr_core::mcp::{SearchInput, decode};
+use fyrr_core::mcp::{SearchInput, decode, decode_bytes, repeats_a_member};
 use fyrr_core::publication::PolicyArtifact;
 use fyrr_core::{Contract, parse_contract, write_contract};
 use serde_json::{Value, json};
@@ -28,6 +29,8 @@ fn main() {
     }
     search();
     with_settings();
+    vector_queries();
+    write_body();
 }
 
 /// The fastest and the median of `repeat` runs of `run`, in microseconds.
@@ -214,6 +217,7 @@ fn search() {
         report(&format!("search {case}: validate"), repeat, || {
             input.validate().unwrap();
         });
+        query_body(case, &text, repeat);
     }
 }
 
@@ -240,5 +244,39 @@ endpoint = "https://embeddings.example/v1"
     assert!(config.with_settings(&policy.settings).is_some());
     report("with_settings", 10_001, || {
         black_box(config.with_settings(&policy.settings));
+    });
+}
+
+#[allow(clippy::print_stdout)]
+fn query_body(case: &str, bytes: &[u8], repeat: usize) {
+    decode_bytes::<QueryRequest>(bytes)
+        .unwrap()
+        .validate()
+        .unwrap();
+    println!("query {case}: {} bytes", bytes.len());
+    report(&format!("query {case}: decode_bytes"), repeat, || {
+        black_box(decode_bytes::<QueryRequest>(black_box(bytes)).unwrap());
+    });
+}
+
+fn vector_queries() {
+    let vector: Vec<_> = (1..=1024).map(|i| f64::from(i) / 10_000.0).collect();
+    let single = json!({"vector": vector});
+    let multi = json!({"vectors": vec![vector; 32], "vector_attribute": "embeddings"});
+    for (case, body) in [("1024-dim vector", single), ("32x1024-dim vectors", multi)] {
+        query_body(case, &serde_json::to_vec(&body).unwrap(), 101);
+    }
+}
+
+#[allow(clippy::print_stdout)]
+fn write_body() {
+    let upserts: Vec<_> = (0..10_000)
+        .map(|id| json!({"id": id.to_string(), "text": "quarterly forecast", "project": "north"}))
+        .collect();
+    let bytes = serde_json::to_vec(&json!({"upserts": upserts})).unwrap();
+    assert!(!repeats_a_member(&bytes));
+    println!("write 10,000 rows: {} bytes", bytes.len());
+    report("write 10,000 rows: repeats_a_member", 101, || {
+        assert!(!black_box(repeats_a_member(black_box(&bytes))));
     });
 }
