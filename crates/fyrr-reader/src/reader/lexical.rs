@@ -23,11 +23,154 @@ const FUZZY_EXPANSIONS: usize = 50;
 /// The most windows of [`FUZZY_EXPANSIONS`] near words of one term that are set
 /// aside because no row the caller may read holds any of them.
 const FUZZY_UNREADABLE_WINDOWS: usize = 3;
+/// The largest expansion window `near_words` asks Lance for on one edit pass:
+/// well above the `(FUZZY_UNREADABLE_WINDOWS + 1) * FUZZY_EXPANSIONS + 1` (201)
+/// words needed for three set-aside windows plus one kept window and the term
+/// itself, leaving headroom for stems dropped by `spelling` while capping
+/// exponential window doubling on pathological dictionaries.
+pub(super) const FUZZY_MAX_WINDOW: usize = 1024;
 /// The most checks of one request of whether its caller may read a row of a
 /// full window of near words. A check is one search of the rows the caller's
 /// grant admits, and, when that finds none, one more of every live row. Once
 /// they are spent, a full window is kept as it is.
 pub(super) const FUZZY_CHECKS: usize = 8;
+
+/// Scan statistics of one full-text index in a generation. Holds only small
+/// per-segment counts, never `InvertedIndex` handles or dictionaries, so
+/// Lance's bounded `Session::index_cache` governs dictionary memory and every
+/// worker rebinds its own `MirrorStore` counters through `open_scalar_index`.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedFtsStats {
+    pub(crate) stats: Vec<(u64, u64)>,
+    pub(crate) unindexed: u64,
+}
+
+/// Generation-bound cache of full-text index scan statistics, keyed by index
+/// name. Shared across a generation's workers and dropped with them; per-index
+/// `OnceCell` coalesces concurrent opens and never caches errors.
+#[derive(Debug, Default)]
+pub(crate) struct FtsIndexCache {
+    entries: std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<CachedFtsStats>>>>>,
+    #[cfg(test)]
+    opens: std::sync::atomic::AtomicUsize,
+}
+
+impl FtsIndexCache {
+    pub(crate) async fn get_or_open(
+        &self,
+        dataset: &Dataset,
+        indexes: &[lance_table::format::IndexMetadata],
+        name: &str,
+        column: &str,
+        open_error: ReaderError,
+    ) -> Result<Arc<CachedFtsStats>> {
+        let cell = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+                .clone()
+        };
+        let cached = cell
+            .get_or_try_init(|| async {
+                #[cfg(test)]
+                self.opens
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                open_fts_stats(dataset, indexes, name, column, open_error)
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(cached))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opens(&self) -> usize {
+        self.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Opens every segment of the full-text index `name` on `column` from
+/// `indexes` via `lance::index::scalar::open_scalar_index` so Lance reuses its
+/// bounded session index cache while rebinding each segment to `dataset`'s
+/// worker store without calling `dataset.load_indices()`.
+async fn open_fts_segments(
+    dataset: &Dataset,
+    indexes: &[lance_table::format::IndexMetadata],
+    name: &str,
+    column: &str,
+    open_error: ReaderError,
+) -> Result<Vec<Arc<InvertedIndex>>> {
+    let mut segments = Vec::new();
+    for segment in indexes.iter().filter(|i| i.name == name) {
+        let index = lance::index::scalar::open_scalar_index(
+            dataset,
+            column,
+            segment,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .map_err(|_| open_error)?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or(IncompatibleIndex)?;
+        segments.push(Arc::new(inverted.clone()));
+    }
+    Ok(segments)
+}
+
+/// Collects `(partition_count, num_docs)` stats and uncovered physical row
+/// count for the full-text index `name` on `column`, dropping the opened
+/// handles immediately so dictionaries remain governed by Lance's session cache.
+pub(crate) async fn open_fts_stats(
+    dataset: &Dataset,
+    indexes: &[lance_table::format::IndexMetadata],
+    name: &str,
+    column: &str,
+    open_error: ReaderError,
+) -> Result<CachedFtsStats> {
+    let meta: Vec<_> = indexes.iter().filter(|i| i.name == name).collect();
+    let mut stats = Vec::with_capacity(meta.len());
+    for segment in &meta {
+        let index = lance::index::scalar::open_scalar_index(
+            dataset,
+            column,
+            segment,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .map_err(|_| open_error)?;
+        let inverted = index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or(IncompatibleIndex)?;
+        let documents = index
+            .statistics()
+            .ok()
+            .and_then(|statistics| statistics["num_docs"].as_u64())
+            .ok_or(IncompatibleIndex)?;
+        stats.push((inverted.partition_count() as u64, documents));
+    }
+    let covered = |fragment: u64| {
+        u32::try_from(fragment).is_ok_and(|id| {
+            meta.iter().any(|segment| {
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| bitmap.contains(id))
+            })
+        })
+    };
+    let unindexed = dataset
+        .manifest()
+        .fragments
+        .iter()
+        .filter(|fragment| !covered(fragment.id))
+        .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
+        .fold(0u64, u64::saturating_add);
+    Ok(CachedFtsStats { stats, unindexed })
+}
 
 /// The rights a caller's full windows of near words are checked against: the
 /// rows its grant admits, and the SQL form of the grant where the text lane
@@ -51,12 +194,20 @@ impl FuzzyRights<'_> {
 /// What the text lane of a query matches and scores: whether a document needs
 /// every term, the full-text attributes it scores with their weights, and the
 /// edits it allows. No attribute named: `searchable_text`.
+type FuzzyExpansion = (
+    Fuzziness,
+    Vec<Arc<dyn LanceTokenizer>>,
+    Arc<Vec<lance_table::format::IndexMetadata>>,
+);
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct TextMatch {
     pub(crate) all_terms: bool,
     pub(crate) attributes: Vec<(String, f32)>,
-    /// The edits, and the tokenizer of the index of each attribute, in their order.
-    pub(crate) fuzzy: Option<(Fuzziness, Vec<Arc<dyn LanceTokenizer>>)>,
+    /// The edits, the tokenizer of each attribute's index in order, and the
+    /// generation's cached index metadata so fuzzy expansion skips
+    /// `dataset.load_indices()`.
+    pub(crate) fuzzy: Option<FuzzyExpansion>,
 }
 
 impl TextMatch {
@@ -92,9 +243,14 @@ impl TextMatch {
         let mut attributes = Vec::new();
         for (n, (attribute, weight)) in self.scored().into_iter().enumerate() {
             let mut text = text.to_owned();
-            if let Some((fuzziness, tokenizers)) = &self.fuzzy {
-                for word in near_words(
+            if let Some((fuzziness, tokenizers, indexes)) = &self.fuzzy {
+                let name = Self::index(attribute);
+                let segments =
+                    open_fts_segments(dataset, indexes, &name, attribute, StorageUnavailable)
+                        .await?;
+                for word in near_words_in(
                     dataset,
+                    &segments,
                     rights,
                     attribute,
                     *fuzziness,
@@ -169,6 +325,8 @@ fn fuzzy_terms(
 /// of) an `i` and a combining dot, the word with the `İ` back. None for a stem that its
 /// stemmer would reduce again.
 fn spelling(tokenizer: &mut dyn LanceTokenizer, word: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    FUZZY_SPELLINGS.with(|count| count.set(count.get() + 1));
     let mut reduces = |spelling: &str| -> Result<bool> {
         let mut reduced = Vec::new();
         let mut stream = tokenizer.token_stream_for_search(spelling);
@@ -191,6 +349,8 @@ thread_local! {
     pub(super) static FUZZY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The searches that check a full window of near words (`holds`).
     pub(super) static FUZZY_HOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The `spelling` round-trips checking whether a near word reduces to itself.
+    pub(super) static FUZZY_SPELLINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// For each time a term of `text` that takes edits occurs in it, the words of the index
@@ -205,6 +365,7 @@ thread_local! {
 /// reduce again (2 % of the stems of a vocabulary), or, with ASCII folding or the
 /// `icu` tokenizer, a word of a few rare characters; pass the words as they are when
 /// Lance takes a query of terms.
+#[cfg(test)]
 pub(super) async fn near_words(
     dataset: &Dataset,
     rights: Option<&FuzzyRights<'_>>,
@@ -213,23 +374,33 @@ pub(super) async fn near_words(
     tokenizer: &dyn LanceTokenizer,
     text: &str,
 ) -> Result<Vec<String>> {
-    let name = TextMatch::index(attribute);
-    let mut segments = Vec::new();
     let indexes = dataset
         .load_indices()
         .await
         .map_err(|_| StorageUnavailable)?;
-    for index in indexes.iter().filter(|index| index.name == name) {
-        let opened = dataset
-            .open_generic_index(attribute, &index.uuid, &NoOpMetricsCollector)
-            .await
-            .map_err(|_| StorageUnavailable)?;
-        let opened = opened
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .ok_or(IncompatibleIndex)?;
-        segments.push(Arc::new(opened.clone()));
-    }
+    let segments = open_fts_segments(
+        dataset,
+        &indexes,
+        &TextMatch::index(attribute),
+        attribute,
+        StorageUnavailable,
+    )
+    .await?;
+    near_words_in(
+        dataset, &segments, rights, attribute, fuzziness, tokenizer, text,
+    )
+    .await
+}
+
+pub(super) async fn near_words_in(
+    dataset: &Dataset,
+    segments: &[Arc<InvertedIndex>],
+    rights: Option<&FuzzyRights<'_>>,
+    attribute: &str,
+    fuzziness: Fuzziness,
+    tokenizer: &dyn LanceTokenizer,
+    text: &str,
+) -> Result<Vec<String>> {
     let mut tokenizer = tokenizer.box_clone();
     let mut of_term: HashMap<String, Vec<String>> = HashMap::new();
     let mut near = Vec::new();
@@ -240,12 +411,11 @@ pub(super) async fn near_words(
         }
         // The words in index order, each with the text that reduces to it.
         let mut words: Vec<(String, String)> = Vec::new();
-        // Words that take every place, none of them in a row the caller's grant
-        // admits but some in a live row it does not, leave their places to the
-        // next words: they would match nothing it may read. Words that no live
-        // row holds keep them, as for a caller granted every row. At most
-        // `FUZZY_UNREADABLE_WINDOWS` times for a term and `FUZZY_CHECKS` checks
-        // for a request, which bounds the reads.
+        // Words skipped on later windows and edit passes: full windows whose
+        // words no row the caller's grant admits holds (at most
+        // `FUZZY_UNREADABLE_WINDOWS` times per term and `FUZZY_CHECKS` checks
+        // per request), plus words rejected by `spelling` so doubling `window`
+        // never re-checks them.
         let mut aside: HashSet<String> = HashSet::new();
         let mut set_aside = 0;
         for edits in 1..=most {
@@ -256,7 +426,7 @@ pub(super) async fn near_words(
                 break;
             }
             // The term and the nearer words come back too; a window of words that are
-            // all taken or dropped is followed by a larger one.
+            // all taken or dropped is followed by a larger one, up to `FUZZY_MAX_WINDOW`.
             let mut window = FUZZY_EXPANSIONS + 1;
             loop {
                 let params = FtsSearchParams::new()
@@ -266,7 +436,7 @@ pub(super) async fn near_words(
                 let tokens = Tokens::new(vec![term.clone()], DocType::Text);
                 #[cfg(test)]
                 FUZZY_LOOKUPS.with(|count| count.set(count.get() + 1));
-                let found = prepare_bm25_query(&segments, tokens, &params, None, None)
+                let found = prepare_bm25_query(segments, tokens, &params, None, None)
                     .await
                     .map_err(|_| StorageUnavailable)?;
                 let found = found.tokens();
@@ -277,9 +447,13 @@ pub(super) async fn near_words(
                     if *word != term
                         && !aside.contains(word)
                         && words.iter().all(|(taken, _)| taken != word)
-                        && let Some(spelling) = spelling(tokenizer.as_mut(), word)?
                     {
-                        words.push((word.clone(), spelling));
+                        match spelling(tokenizer.as_mut(), word)? {
+                            Some(spelling) => words.push((word.clone(), spelling)),
+                            None => {
+                                aside.insert(word.clone());
+                            }
+                        }
                     }
                     if words.len() == FUZZY_EXPANSIONS
                         && set_aside < FUZZY_UNREADABLE_WINDOWS
@@ -292,10 +466,13 @@ pub(super) async fn near_words(
                         aside.extend(words.drain(..).map(|(word, _)| word));
                     }
                 }
-                if words.len() == FUZZY_EXPANSIONS || found.len() < window {
+                if words.len() == FUZZY_EXPANSIONS
+                    || found.len() < window
+                    || window >= FUZZY_MAX_WINDOW
+                {
                     break;
                 }
-                window *= 2;
+                window = window.saturating_mul(2).min(FUZZY_MAX_WINDOW);
             }
         }
         let spellings: Vec<String> = words.into_iter().map(|(_, spelling)| spelling).collect();
@@ -380,10 +557,14 @@ impl PreparedReader {
                     .iter()
                     .map(|analyzer| self.tokenizers.get(analyzer));
                 let tokenizers = tokenizers.collect::<lance_core::Result<_>>();
-                text.fuzzy = Some((fuzziness, tokenizers.map_err(|_| ConfigurationInvalid)?));
+                text.fuzzy = Some((
+                    fuzziness,
+                    tokenizers.map_err(|_| ConfigurationInvalid)?,
+                    self.indexes.clone(),
+                ));
             }
         }
-        if let Some((fuzziness, tokenizers)) = &text.fuzzy {
+        if let Some((fuzziness, tokenizers, _)) = &text.fuzzy {
             for query in queries {
                 let mut edited = 0;
                 for tokenizer in tokenizers {

@@ -534,21 +534,45 @@ impl PreparedReader {
         contains: Option<&[Contains]>,
         phrase: Option<&Phrase>,
     ) -> Result<()> {
-        let mut queries = Vec::new();
-        for condition in contains.unwrap_or_default() {
-            queries.push(self.contains_query(condition).await?);
+        let contains = contains.unwrap_or_default();
+        // Validate every condition before any short-circuit so invalid
+        // arguments are still refused when no row is selected.
+        let mut validated = Vec::with_capacity(contains.len());
+        for condition in contains {
+            self.check_full_text(&condition.attribute)?;
+            let (text, all) = condition.text().ok_or(InvalidArgument)?;
+            validated.push((condition, text, all));
         }
-        if let Some(phrase) = phrase {
-            queries.push(self.phrase_query(phrase).await?);
+        if phrase.is_some() && !self.manifest.settings.namespace.fts_positions {
+            return Err(InvalidArgument);
         }
-        if queries.is_empty() {
+        if validated.is_empty() && phrase.is_none() {
             return Ok(());
         }
-        let mut selected = self.selected_rows().clone();
-        for scan in queries {
+        let mut selected = if self.selected_rows().max_len() == Some(0) {
+            RowAddrMask::allow_nothing()
+        } else {
+            self.selected_rows().clone()
+        };
+        for (condition, text, all) in validated {
+            if selected.max_len() == Some(0) {
+                break;
+            }
+            let scan = self.contains_query(condition, text, all).await?;
             selected =
                 Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
                     .await?;
+        }
+        if let Some(phrase) = phrase
+            && selected.max_len() != Some(0)
+        {
+            let scan = self.phrase_query(phrase).await?;
+            selected =
+                Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
+                    .await?;
+        }
+        if selected.max_len() == Some(0) {
+            selected = RowAddrMask::allow_nothing();
         }
         self.filter_selection = Some(FilterSelection {
             predicate: self
@@ -615,51 +639,17 @@ impl PreparedReader {
     }
     /// The partitions and documents of each segment of the full-text index
     /// `name` of `column`, and the rows no segment covers.
+    #[cfg(test)]
     pub(crate) async fn index_segments(
         dataset: &lance::Dataset,
         indexes: &[lance_table::format::IndexMetadata],
         name: &str,
         column: &str,
     ) -> Result<(Vec<(u64, u64)>, u64)> {
-        use lance::index::DatasetIndexInternalExt;
-        use lance_index::metrics::NoOpMetricsCollector;
-        use lance_index::scalar::inverted::InvertedIndex;
-        let segments: Vec<_> = indexes.iter().filter(|i| i.name == name).collect();
-        let mut out = Vec::with_capacity(segments.len());
-        for segment in &segments {
-            let index = dataset
-                .open_generic_index(column, &segment.uuid, &NoOpMetricsCollector)
-                .await
-                .map_err(|_| IncompatibleIndex)?;
-            let inverted = index
-                .as_any()
-                .downcast_ref::<InvertedIndex>()
-                .ok_or(IncompatibleIndex)?;
-            let documents = index
-                .statistics()
-                .ok()
-                .and_then(|statistics| statistics["num_docs"].as_u64())
-                .ok_or(IncompatibleIndex)?;
-            out.push((inverted.partition_count() as u64, documents));
-        }
-        let covered = |fragment: u64| {
-            u32::try_from(fragment).is_ok_and(|id| {
-                segments.iter().any(|segment| {
-                    segment
-                        .fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|bitmap| bitmap.contains(id))
-                })
-            })
-        };
-        let unindexed = dataset
-            .manifest()
-            .fragments
-            .iter()
-            .filter(|fragment| !covered(fragment.id))
-            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
-            .fold(0u64, u64::saturating_add);
-        Ok((out, unindexed))
+        let cached =
+            crate::search::open_fts_stats(dataset, indexes, name, column, IncompatibleIndex)
+                .await?;
+        Ok((cached.stats, cached.unindexed))
     }
     /// The scan of a condition on the full-text index `index` of `column`,
     /// whose analyzer cuts `text` into the terms the scan looks up.
@@ -671,8 +661,17 @@ impl PreparedReader {
         text: &str,
         array: bool,
     ) -> Result<ContainsScan> {
-        let (segments, unindexed) =
-            Self::index_segments(&self.dataset, &self.indexes, index, column).await?;
+        let cached = self
+            .fts_indexes
+            .get_or_open(
+                &self.dataset,
+                &self.indexes,
+                index,
+                column,
+                IncompatibleIndex,
+            )
+            .await?;
+        let (segments, unindexed) = (cached.stats.clone(), cached.unindexed);
         let positions = if matches!(query, FtsQuery::Phrase(_)) {
             // A row is one unit of text; a term and a separator take two bytes.
             u64::from(self.manifest.chunk_profile.max_unit_bytes).div_ceil(2)
@@ -706,12 +705,9 @@ impl PreparedReader {
             .ok_or(InvalidArgument)
     }
     /// The phrase query on the index of `searchable_text`, which needs the
-    /// positions the namespace may not store.
+    /// positions the namespace may not store (`apply_contains` validates this).
     async fn phrase_query(&self, phrase: &Phrase) -> Result<ContainsScan> {
         let settings = &self.manifest.settings.namespace;
-        if !settings.fts_positions {
-            return Err(InvalidArgument);
-        }
         let query = FtsQuery::Phrase(
             PhraseQuery::new(phrase.text.clone())
                 .with_column(Some("searchable_text".into()))
@@ -729,11 +725,14 @@ impl PreparedReader {
         )
         .await
     }
-    /// The full-text query of one condition: a match query on the attribute's
-    /// index, joined by AND or OR.
-    async fn contains_query(&self, condition: &Contains) -> Result<ContainsScan> {
-        self.check_full_text(&condition.attribute)?;
-        let (text, all) = condition.text().ok_or(InvalidArgument)?;
+    /// The full-text query of one validated condition: a match query on the
+    /// attribute's index, joined by AND or OR.
+    async fn contains_query(
+        &self,
+        condition: &Contains,
+        text: &str,
+        all: bool,
+    ) -> Result<ContainsScan> {
         let query = FtsQuery::Match(
             MatchQuery::new(text.into())
                 .with_column(Some(condition.attribute.clone()))
