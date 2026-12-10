@@ -146,45 +146,39 @@ impl NamespaceSettings {
         names_only(request, &SCHEMA, &SCHEMA)
     }
 
-    /// Refuses a stored document that leaves a setting out, which this build
-    /// would fill with its own default, and a `retrieval` or `analyzer` that
-    /// leaves out one of its members.
-    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
-        // The settings alone are read as a tree, to see which keys they write.
-        let settings: Option<serde_json::Value> = members
-            .get("settings")
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()
-            .map_err(|error| {
-                // The reason alone: its position is within the settings.
-                let reason = error.to_string();
-                let reason = reason.split(" at line ").next().unwrap_or_default();
-                format!("settings cannot be read: {reason}")
-            })?;
-        let stored = settings.as_ref().and_then(|s| s.as_object());
+    /// Deserializes stored settings, refusing a document that leaves a setting
+    /// out, which this build would fill with its own default, or omits a
+    /// `retrieval` or `analyzer` member.
+    fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        Self::check_complete(raw.get()).map_err(crate::version::refuse_during_deserialize)?;
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+    }
+
+    fn check_complete(raw: &str) -> Result<(), String> {
+        let settings: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
+            let reason = error.to_string();
+            let reason = reason.split(" at line ").next().unwrap_or_default();
+            format!("settings cannot be read: {reason}")
+        })?;
+        let stored = settings.as_object().ok_or("settings are missing")?;
         let defaults = PersistedSettings::defaults();
         let missing =
             |stored: &serde_json::Map<String, serde_json::Value>,
-             defaults: &serde_json::Map<String, serde_json::Value>| {
-                defaults
-                    .keys()
-                    .find(|key| !stored.contains_key(*key))
-                    .cloned()
+             defaults: &'static serde_json::Map<String, serde_json::Value>| {
+                defaults.keys().find(|key| !stored.contains_key(*key))
             };
-        let Some(stored) = stored else {
-            return Err("settings are missing".into());
-        };
         if let Some(key) = missing(stored, defaults) {
             return Err(format!("settings.{key} is missing"));
         }
         for key in COMPLETE_MEMBERS {
             let group = stored
                 .get(key)
-                .and_then(|value| value.as_object())
+                .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| format!("settings.{key} must be an object"))?;
-            if let Some(defaults) = defaults[key].as_object()
-                && let Some(member) = missing(group, defaults)
-            {
+            if let Some(member) = defaults[key].as_object().and_then(|d| missing(group, d)) {
                 return Err(format!("settings.{key}.{member} is missing"));
             }
         }
@@ -213,6 +207,7 @@ pub struct PolicyArtifact {
     pub generation: u64,
     /// Fixed for the life of the namespace but its attributes and their
     /// indexes, which only grow and change by a schema request.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     /// Source-wide fixed grants: the hashed reader tokens of every source with
     /// `permissions = "fixed"`. Rows of other sources carry their own readers.
@@ -245,8 +240,6 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
-        Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version
@@ -304,6 +297,7 @@ pub struct ContentManifest {
     /// The namespace's settings as this version was built with them. The reader
     /// refuses a version that differs from the policy's, apart from
     /// `attribute_indexes`, which here holds the indexes that are built.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     pub chunk_profile: ChunkProfileIdentity,
     pub indexes: Vec<IndexIdentity>,
@@ -533,8 +527,6 @@ pub struct Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
-    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
-        Some(NamespaceSettings::check_complete);
 
     fn schema_version(&self) -> SchemaVersion {
         self.schema_version

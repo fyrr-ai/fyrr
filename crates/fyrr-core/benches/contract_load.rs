@@ -31,6 +31,7 @@ fn main() {
     with_settings();
     vector_queries();
     write_body();
+    content_manifest();
 }
 
 /// The fastest and the median of `repeat` runs of `run`, in microseconds.
@@ -279,4 +280,51 @@ fn write_body() {
     report("write 10,000 rows: repeats_a_member", 101, || {
         assert!(!black_box(repeats_a_member(black_box(&bytes))));
     });
+}
+
+/// `parse_contract::<ContentManifest>` of a manifest with 1,000 `FileRef`s.
+#[allow(clippy::print_stdout)]
+fn content_manifest() {
+    use fyrr_core::envelope::FileRef;
+    use fyrr_core::publication::ContentManifest;
+
+    let mut manifest: ContentManifest = parse_contract(include_bytes!(
+        "../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let files = 1_000;
+    manifest.files = (0..files)
+        .map(|n| FileRef {
+            path: format!("data/file-{n:06}.lance"),
+            size_bytes: 18_734 + n as u64,
+            digest: fyrr_core::limits::digest(format!("file-{n}").as_bytes()),
+        })
+        .collect();
+    let bytes = write_contract(&manifest);
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(
+        serde_json::from_str::<ContentManifest>(text).unwrap(),
+        manifest
+    );
+    assert_eq!(parse_contract::<ContentManifest>(&bytes).unwrap(), manifest);
+    println!(
+        "content manifest of {files} files: {} bytes ({:.1} KiB)",
+        bytes.len(),
+        bytes.len() as f64 / 1024.0
+    );
+    report(&format!("manifest {files} files: first read"), 101, || {
+        let members: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_slice(&bytes).unwrap();
+        black_box(members);
+    });
+    report(&format!("manifest {files} files: typed read"), 101, || {
+        black_box(serde_json::from_str::<ContentManifest>(text).unwrap());
+    });
+    report(
+        &format!("manifest {files} files: parse_contract"),
+        101,
+        || {
+            black_box(parse_contract::<ContentManifest>(&bytes).unwrap());
+        },
+    );
 }

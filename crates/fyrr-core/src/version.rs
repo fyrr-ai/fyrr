@@ -17,12 +17,14 @@
 //! position and an error category only, because contract documents hold
 //! tokens, identities and source text.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 
 /// A contract's `major.minor` schema version, written as a string such as
 /// `"1.0"`.
@@ -92,25 +94,12 @@ impl JsonSchema for SchemaVersion {
     }
 }
 
-/// The top-level members of a contract document, each as it is written.
-pub(crate) type Members<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
-
-/// A check on the members of a contract document; the message must not
-/// contain document values.
-pub(crate) type DocumentCheck = fn(&Members<'_>) -> Result<(), String>;
-
 /// A versioned contract document with a top-level `schema_version` field.
 pub trait Contract: Serialize + DeserializeOwned {
     /// Stable contract name, used in errors and golden-fixture paths.
     const NAME: &'static str;
     /// The version this build writes. Its major is the only major it reads.
     const VERSION: SchemaVersion;
-
-    /// Checks on the members of the document before it is read as `Self`: what
-    /// the typed form cannot tell, such as a field that is absent and defaulted.
-    /// A contract without them is read in one pass when the document reads as
-    /// `Self`.
-    const CHECK_DOCUMENT: Option<DocumentCheck> = None;
 
     /// The `schema_version` of the document read.
     fn schema_version(&self) -> SchemaVersion;
@@ -120,6 +109,17 @@ pub trait Contract: Serialize + DeserializeOwned {
     fn validate(&self) -> Result<(), String> {
         Ok(())
     }
+}
+
+thread_local! {
+    static REFUSAL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records a safe refusal message (never containing document values) and
+/// returns a deserialization error carrying it.
+pub(crate) fn refuse_during_deserialize<E: serde::de::Error>(message: String) -> E {
+    REFUSAL.with_borrow_mut(|slot| *slot = Some(message.clone()));
+    E::custom(message)
 }
 
 /// Why a contract document was refused. No variant carries document content.
@@ -173,25 +173,28 @@ pub(crate) fn check_compatible(
 /// Parses a contract document, refusing an unknown major version (fail
 /// closed), then validates it.
 ///
-/// An object that reads as `T` at once, of a contract that does not check its
-/// members, is judged by the version it holds, with nothing more read: one
-/// pass over the bytes after a check that all of them are UTF-8, which the
-/// typed read does not make of a member it skips. Any other document is read
-/// as before, its members first, with no tree of the body, for the version
-/// and [`Contract::CHECK_DOCUMENT`]; then as `T` from its bytes, so a data error has its
+/// An object that reads as `T` at once is judged by the version it holds, with
+/// nothing more read: one pass over the bytes after a check that all of them
+/// are UTF-8, which the typed read does not make of a member it skips. Any
+/// other document is read as before, its members first, with no tree of the
+/// body, for the version; then as `T` from its bytes, so a data error has its
 /// line and column. Both ways read every document to the same value or the
 /// same refusal; an array, which `T` would read by position, never takes the
 /// first.
 pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-    if T::CHECK_DOCUMENT.is_none()
-        && bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
         && let Ok(text) = std::str::from_utf8(bytes)
         && let Ok(document) = serde_json::from_str::<T>(text)
     {
         check_compatible(T::NAME, T::VERSION, document.schema_version())?;
         return validated(document);
     }
-    let members: Members<'_> = match serde_json::from_slice(bytes) {
+    parse_members_first(bytes)
+}
+
+fn parse_members_first<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
+    REFUSAL.with_borrow_mut(Option::take);
+    let members: BTreeMap<String, &RawValue> = match serde_json::from_slice(bytes) {
         Ok(members) => members,
         // JSON of another kind is no object; anything that is no JSON is
         // malformed, where a read of all of it finds that.
@@ -213,13 +216,15 @@ pub fn parse_contract<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
             .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
     };
     check_compatible(T::NAME, T::VERSION, version)?;
-    if let Some(check) = T::CHECK_DOCUMENT {
-        check(&members).map_err(|message| ContractError::Invalid {
-            contract: T::NAME,
-            message,
-        })?;
-    }
-    let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
+    let document: T = serde_json::from_slice(bytes).map_err(|error| {
+        REFUSAL.with_borrow_mut(Option::take).map_or_else(
+            || malformed::<T>(&error),
+            |message| ContractError::Invalid {
+                contract: T::NAME,
+                message,
+            },
+        )
+    })?;
     validated(document)
 }
 
@@ -395,54 +400,15 @@ mod tests {
         assert_eq!(tried.len(), contracts);
     }
 
-    /// `parse_contract` as it read every document before it had a path of one
-    /// read: the members first, for the version and `CHECK_DOCUMENT`, then the
-    /// typed read. The outcome every document must keep.
-    fn reference_parse<T: Contract>(bytes: &[u8]) -> Result<T, ContractError> {
-        let members: Members<'_> = match serde_json::from_slice(bytes) {
-            Ok(members) => members,
-            Err(error) if error.classify() == serde_json::error::Category::Data => {
-                return Err(
-                    match serde_json::from_slice::<serde::de::IgnoredAny>(bytes) {
-                        Ok(_) => ContractError::NotAnObject { contract: T::NAME },
-                        Err(error) => malformed::<T>(&error),
-                    },
-                );
-            }
-            Err(error) => return Err(malformed::<T>(&error)),
-        };
-        let version = match members.get("schema_version") {
-            None => return Err(ContractError::MissingVersion { contract: T::NAME }),
-            Some(raw) => serde_json::from_str::<String>(raw.get())
-                .ok()
-                .and_then(|text| text.parse::<SchemaVersion>().ok())
-                .ok_or(ContractError::MalformedVersion { contract: T::NAME })?,
-        };
-        check_compatible(T::NAME, T::VERSION, version)?;
-        if let Some(check) = T::CHECK_DOCUMENT {
-            check(&members).map_err(|message| ContractError::Invalid {
-                contract: T::NAME,
-                message,
-            })?;
-        }
-        let document: T = serde_json::from_slice(bytes).map_err(|error| malformed::<T>(&error))?;
-        document
-            .validate()
-            .map_err(|message| ContractError::Invalid {
-                contract: T::NAME,
-                message,
-            })?;
-        Ok(document)
-    }
-
     /// Variants of every golden document of `T`, each read by `parse_contract`
-    /// with the outcome and the error of `reference_parse`; the named ones
+    /// with the outcome and the error of `parse_members_first`; the named ones
     /// with a refusal of their own also with that refusal. Returns the
     /// documents tried.
     fn same_outcome<T: Contract>(rng: &mut crate::testgen::Rng) -> usize {
         use serde_json::{Value, json};
         let outcome = |bytes: &[u8]| parse_contract::<T>(bytes).map(|read| write_contract(&read));
-        let before = |bytes: &[u8]| reference_parse::<T>(bytes).map(|read| write_contract(&read));
+        let before =
+            |bytes: &[u8]| parse_members_first::<T>(bytes).map(|read| write_contract(&read));
         let root = std::path::PathBuf::from(
             std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| unreachable!("set by Cargo")),
         );
@@ -532,25 +498,72 @@ mod tests {
                 }
                 tried += 1;
             }
-            if T::CHECK_DOCUMENT.is_some() {
-                // A member the typed read would default, which the check
-                // refuses.
-                let bytes = with(&|m| {
-                    if let Some(settings) = m.get_mut("settings").and_then(Value::as_object_mut) {
-                        settings.remove("retrieval");
-                    }
-                });
-                let read = outcome(&bytes);
-                assert_eq!(read, before(&bytes), "{path:?}: no settings.retrieval");
-                assert_eq!(
-                    read.map(drop),
-                    Err(ContractError::Invalid {
-                        contract: T::NAME,
-                        message: "settings.retrieval is missing".into(),
-                    }),
-                    "{path:?}: no settings.retrieval"
-                );
-                tried += 1;
+            if golden.get("settings").is_some() {
+                // Defaulted settings and nested members are refused when
+                // absent; an unsupported major with incomplete settings still
+                // fails on the version first.
+                let settings_cases = [
+                    (
+                        "no settings.retrieval",
+                        with(&|m| {
+                            if let Some(s) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                                s.remove("retrieval");
+                            }
+                        }),
+                        Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.retrieval is missing".into(),
+                        }),
+                    ),
+                    (
+                        "no settings.retrieval.dense_weight",
+                        with(&|m| {
+                            if let Some(g) = m
+                                .get_mut("settings")
+                                .and_then(|s| s.get_mut("retrieval"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                g.remove("dense_weight");
+                            }
+                        }),
+                        Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.retrieval.dense_weight is missing".into(),
+                        }),
+                    ),
+                    (
+                        "no settings.analyzer.max_token_length",
+                        with(&|m| {
+                            if let Some(g) = m
+                                .get_mut("settings")
+                                .and_then(|s| s.get_mut("analyzer"))
+                                .and_then(Value::as_object_mut)
+                            {
+                                g.remove("max_token_length");
+                            }
+                        }),
+                        Err(ContractError::Invalid {
+                            contract: T::NAME,
+                            message: "settings.analyzer.max_token_length is missing".into(),
+                        }),
+                    ),
+                    (
+                        "unsupported major with incomplete settings",
+                        with(&|m| {
+                            m.insert("schema_version".into(), json!(newer));
+                            if let Some(s) = m.get_mut("settings").and_then(Value::as_object_mut) {
+                                s.remove("retrieval");
+                            }
+                        }),
+                        Err(unsupported.clone()),
+                    ),
+                ];
+                for (case, bytes, expected) in settings_cases {
+                    let read = outcome(&bytes);
+                    assert_eq!(read, before(&bytes), "{path:?}: {case}");
+                    assert_eq!(read.map(drop), expected, "{path:?}: {case}");
+                    tried += 1;
+                }
             }
             // A byte that is no UTF-8 where it is skipped, where it is read and
             // in a name: each document is refused, as it was.
