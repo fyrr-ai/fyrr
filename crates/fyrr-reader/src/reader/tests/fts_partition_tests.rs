@@ -331,8 +331,11 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
+    let indexes = dataset.load_indices().await.unwrap();
+    let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
         fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
+        fts: Some((indexes.clone(), fts_cache.clone())),
         ..TextMatch::default()
     };
     let everyone = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
@@ -384,6 +387,64 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
             );
         }
     }
+    // All six fuzzy queries and concurrent stats lookups share one segment open,
+    // and cached stats match an uncached `index_segments` read identically.
+    let (a, b) = tokio::join!(
+        fts_cache.get_or_open(
+            &dataset,
+            &indexes,
+            Layout::FTS_INDEX,
+            "searchable_text",
+            IncompatibleIndex,
+        ),
+        fts_cache.get_or_open(
+            &dataset,
+            &indexes,
+            Layout::FTS_INDEX,
+            "searchable_text",
+            IncompatibleIndex,
+        ),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(fts_cache.opens(), 1);
+    let uncached =
+        PreparedReader::index_segments(&dataset, &indexes, Layout::FTS_INDEX, "searchable_text")
+            .await
+            .unwrap();
+    assert_eq!((a.stats.clone(), a.unindexed), uncached);
+    // Errors are never cached: a failed open retries instead of poisoning the cell.
+    let err_cache = FtsIndexCache::default();
+    let mut bad_indexes = (*indexes).clone();
+    bad_indexes[0].uuid = Default::default();
+    for attempt in 1..=2 {
+        assert_eq!(
+            err_cache
+                .get_or_open(
+                    &dataset,
+                    &bad_indexes,
+                    Layout::FTS_INDEX,
+                    "searchable_text",
+                    StorageUnavailable,
+                )
+                .await
+                .unwrap_err(),
+            StorageUnavailable
+        );
+        assert_eq!(err_cache.opens(), attempt);
+    }
+    let recovered = err_cache
+        .get_or_open(
+            &dataset,
+            &indexes,
+            Layout::FTS_INDEX,
+            "searchable_text",
+            StorageUnavailable,
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_cache.opens(), 3);
+    assert_eq!((recovered.stats.clone(), recovered.unindexed), uncached);
 }
 
 /// A term whose words one edit away take every place of the expansion gets the
@@ -493,8 +554,11 @@ async fn fuzzy_roots(
     grant: Option<(&RowAddrMask, usize)>,
     term: &str,
 ) -> Vec<String> {
+    let indexes = dataset.load_indices().await.unwrap();
+    let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
         fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
+        fts: Some((indexes.clone(), fts_cache.clone())),
         ..TextMatch::default()
     };
     let rights = grant.map(|(rows, checks)| FuzzyRights {
@@ -586,6 +650,92 @@ async fn at_most_three_windows_of_near_words_are_set_aside() {
     assert_eq!(roots, [] as [String; 0]);
 }
 
+/// Words rejected by `spelling` are remembered across window doublings so they
+/// are checked once, and `window` stops at `FUZZY_MAX_WINDOW` on pathological
+/// dictionaries where every near word is rejected.
+#[tokio::test]
+async fn near_words_skips_rejected_words_and_caps_window() {
+    use super::lexical::{FUZZY_LOOKUPS, FUZZY_MAX_WINDOW, FUZZY_SPELLINGS, near_words};
+    let term = "zbcdfghjklmnpqrtvwbcdfx";
+    let alphabet: Vec<char> = "bcdfghjklmnpqrtvwx0123456789".chars().collect();
+    let mut words = Vec::new();
+    for pos in 1..term.len() - 1 {
+        for &ch in &alphabet {
+            let mut candidate: Vec<char> = term.chars().collect();
+            if candidate[pos] != ch {
+                candidate[pos] = ch;
+                words.push(candidate.into_iter().collect::<String>());
+            }
+        }
+    }
+    for pos in 1..term.len() {
+        for &ch in &alphabet {
+            let mut candidate = String::with_capacity(term.len() + 1);
+            candidate.push_str(&term[..pos]);
+            candidate.push(ch);
+            candidate.push_str(&term[pos..]);
+            words.push(candidate);
+        }
+    }
+    words.sort();
+    words.dedup();
+    words.truncate(FUZZY_MAX_WINDOW + 128);
+    assert!(words.len() > FUZZY_MAX_WINDOW);
+    let (_path, dataset) = words_dataset("fuzzy-rejected-cap", &words).await;
+
+    // Reject all near words via stop words: window doubles 51->102->204->408->816->1024
+    // (6 lookups) and each distinct word is spelled at most once (<= FUZZY_MAX_WINDOW).
+    let reject_all = Analyzer {
+        language: None,
+        stop_words: Some(words.clone()),
+        ..Analyzer::default()
+    };
+    let reject_all_tok = crate::excerpt::Tokenizers::default()
+        .get(&reject_all)
+        .unwrap();
+    FUZZY_LOOKUPS.with(|c| c.set(0));
+    FUZZY_SPELLINGS.with(|c| c.set(0));
+    let found = near_words(
+        &dataset,
+        None,
+        "searchable_text",
+        Fuzziness::Edits(1),
+        &*reject_all_tok,
+        term,
+    )
+    .await
+    .unwrap();
+    assert!(found.is_empty());
+    assert_eq!(FUZZY_LOOKUPS.with(std::cell::Cell::get), 6);
+    assert_eq!(FUZZY_SPELLINGS.with(std::cell::Cell::get), FUZZY_MAX_WINDOW);
+
+    // Reject the first 60 words only: window doubles 51->102->204 and returns the next 50
+    // accepted words, checking each of the 110 words once (not 51 + 102 + 110).
+    let reject_first = Analyzer {
+        language: None,
+        stop_words: Some(words[..60].to_vec()),
+        ..Analyzer::default()
+    };
+    let reject_first_tok = crate::excerpt::Tokenizers::default()
+        .get(&reject_first)
+        .unwrap();
+    FUZZY_LOOKUPS.with(|c| c.set(0));
+    FUZZY_SPELLINGS.with(|c| c.set(0));
+    let found = near_words(
+        &dataset,
+        None,
+        "searchable_text",
+        Fuzziness::Edits(1),
+        &*reject_first_tok,
+        term,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found, words[60..110]);
+    assert_eq!(FUZZY_LOOKUPS.with(std::cell::Cell::get), 3);
+    assert_eq!(FUZZY_SPELLINGS.with(std::cell::Cell::get), 110);
+}
+
 /// The rows `term` finds at one edit among `eligible`, with their scores, and
 /// the searches that checked a full window of near words.
 async fn fuzzy_hits(
@@ -595,8 +745,11 @@ async fn fuzzy_hits(
     term: &str,
 ) -> (Vec<(String, u64)>, usize) {
     use super::lexical::FUZZY_HOLDS;
+    let indexes = dataset.load_indices().await.unwrap();
+    let fts_cache = Arc::new(FtsIndexCache::default());
     let text = TextMatch {
         fuzzy: Some((Fuzziness::Edits(1), vec![default_tokenizer()])),
+        fts: Some((indexes.clone(), fts_cache.clone())),
         ..TextMatch::default()
     };
     let rights = grant.map(|rows| FuzzyRights {
@@ -822,5 +975,10 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         CONTENT_COUNTS.with(std::cell::Cell::get),
         1,
         "counted again after the cache dropped the version"
+    );
+    assert_eq!(
+        reader.fts_indexes.opens(),
+        1,
+        "generation opened FTS segments once across all workers and fuzzy queries"
     );
 }
