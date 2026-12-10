@@ -97,6 +97,13 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             let next_check = started + first_check.map_or(interval, |d| d.min(interval));
             let warm_cancel = CancellationToken::new();
             let next_warm = Instant::now();
+            #[cfg(test)]
+            let held_tick = context
+                .test_hooks
+                .held_tick
+                .load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let held_tick = false;
             let warm_loss = if template
                 .as_ref()
                 .is_some_and(|r| !r.preparation_reservation.warm())
@@ -141,7 +148,12 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
                 tick: {
-                    let mut tick = tokio::time::interval(TICK);
+                    let mut tick = if held_tick {
+                        let period = Duration::from_secs(3600);
+                        tokio::time::interval_at(Instant::now() + period, period)
+                    } else {
+                        tokio::time::interval(TICK)
+                    };
                     // A process that did not run passes once, not once per missed tick.
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     tick
@@ -151,6 +163,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 reload_reply: None,
                 reload_force: false,
                 native_slots,
+                released: Arc::default(),
                 idle,
                 template,
                 input,
@@ -271,6 +284,8 @@ struct Scheduler {
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
     native_slots: Arc<tokio::sync::Semaphore>,
+    /// A request gave its native permit up (for a provider wait or on drop).
+    released: Arc<tokio::sync::Notify>,
     idle: VecDeque<PreparedReader>,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
@@ -422,6 +437,7 @@ impl Scheduler {
             self.asleep = (!busy).then_some(timer);
             tokio::select! {
                 _ = self.tick.tick(), if busy => {},
+                () = self.released.notified() => {},
                 () = tokio::time::sleep_until(timer.unwrap_or(now)),
                     if timer.is_some() => {},
                 () = async {
@@ -611,7 +627,11 @@ impl Scheduler {
             let Some(mut reader) = self.idle.pop_front() else {
                 unreachable!("dispatch requires an idle worker");
             };
-            reader.execution_slot = Some(ExecutionSlot::new(self.native_slots.clone(), permit));
+            reader.execution_slot = Some(ExecutionSlot::new(
+                self.native_slots.clone(),
+                self.released.clone(),
+                permit,
+            ));
             let mut timing = RequestTiming {
                 arrived: job.timing.arrived,
                 deadline: job.timing.deadline,
