@@ -60,12 +60,41 @@ fn repo() -> PathBuf {
     Path::new(&manifest).join("../..").canonicalize().unwrap()
 }
 
-fn directory(name: &str) -> PathBuf {
+#[must_use]
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempDir {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn directory(name: &str) -> TempDir {
     let path = repo()
         .join("target/lance-pin")
         .join(format!("{}-{name}", std::process::id()));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TempDir(path)
 }
 async fn write(path: &Path, rows: &[(i64, String)], mode: WriteMode) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
@@ -199,7 +228,6 @@ async fn positionless_native_fts_and_saving() {
             bytes; saving={} bytes; 1000 identical BM25 results",
         yes_bytes - no_bytes
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The row ids of the rows a query finds, through a row mask as the reader
@@ -257,7 +285,7 @@ fn holds_phrase(text: &str, tokens: &[&str], slop: usize) -> bool {
 /// refuses it. This fails when Lance fixes it.
 #[tokio::test]
 async fn phrase_mask_narrows_a_ranking_to_the_true_top_10_on_three_segments_and_under_a_mask() {
-    let (dataset, texts) = segmented(
+    let (_root, dataset, texts) = segmented(
         "phrase",
         3000,
         &InvertedIndexParams::default().with_position(true),
@@ -436,7 +464,6 @@ async fn bm25_global_statistics_deletions_merge_and_rebuild() {
             rows; rebuild counts 8",
         filtered[&0], isolated_scores[&0], deleted[&0], merged[&0], rebuilt[&0]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An append and a merge cut the rows they index with the stop words the index
@@ -474,7 +501,6 @@ async fn custom_stop_words_survive_an_append_and_a_merge() {
         let stopped = scores(&dataset, FullTextSearchQuery::new("needle".into()), None).await;
         assert!(stopped.is_empty(), "{stopped:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -522,7 +548,6 @@ async fn configurable_max_token_length_default_40_and_override_128() {
         "native indexed boundary hits: default 40 => 39 only; rebuilt override 128 => \
             39,40,41,127; lengths 128,129 dropped (exclusive byte bound)"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A tokenizer's probes: each query with the ids of the rows it hits.
@@ -585,7 +610,6 @@ async fn unicode_word_tokenizer_segments_chinese_and_japanese_by_dictionary() {
             assert_eq!(found, *hits, "{tokenizer}: {query}");
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Every language the settings offer has a stemmer and a stop-word list in the
@@ -797,7 +821,6 @@ async fn every_offered_attribute_type_has_an_index_that_answers_its_filters() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The string filters of `filter`: a prefix is answered from a B-tree, a
@@ -886,7 +909,6 @@ async fn string_filters_use_the_btree_and_the_ngram_index_where_they_can() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The `_distance` of a stored vector under each metric is the one the
@@ -970,7 +992,11 @@ async fn flat_distance_of_each_metric_on_both_element_types() {
 
 /// Rows of three to eight words of a small vocabulary, written in three parts
 /// that the inverted index covers as three segments.
-async fn segmented(name: &str, rows: i64, params: &InvertedIndexParams) -> (Dataset, Vec<String>) {
+async fn segmented(
+    name: &str,
+    rows: i64,
+    params: &InvertedIndexParams,
+) -> (TempDir, Dataset, Vec<String>) {
     const WORDS: [&str; 8] = [
         "alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa", "theta",
     ];
@@ -988,7 +1014,8 @@ async fn segmented(name: &str, rows: i64, params: &InvertedIndexParams) -> (Data
                 .join(" ")
         })
         .collect();
-    let path = directory(name).join("segments.lance");
+    let root = directory(name);
+    let path = root.join("segments.lance");
     let rows_of = |range: std::ops::Range<usize>| -> Vec<(i64, String)> {
         range
             .map(|n| (i64::try_from(n).unwrap(), texts[n].clone()))
@@ -1005,7 +1032,7 @@ async fn segmented(name: &str, rows: i64, params: &InvertedIndexParams) -> (Data
             .unwrap();
     }
     assert_eq!(dataset.load_indices().await.unwrap().len(), 3);
-    (dataset, texts)
+    (root, dataset, texts)
 }
 /// The score of every row `query` finds, the best `limit` of them, through a
 /// row mask as the reader passes one.
@@ -1068,7 +1095,7 @@ fn assert_true_top_10(top: &BTreeMap<i64, f32>, every: &BTreeMap<i64, f32>) {
 #[tokio::test]
 async fn all_terms_and_prefix_queries_return_the_true_top_10_on_three_segments_and_under_a_mask() {
     let tokens = |text: &str| text.split(' ').map(str::to_owned).collect::<Vec<_>>();
-    let (dataset, texts) = segmented(
+    let (_root, dataset, texts) = segmented(
         "all-terms",
         900,
         &InvertedIndexParams::default().with_position(false),
@@ -1119,7 +1146,7 @@ async fn all_terms_and_prefix_queries_return_the_true_top_10_on_three_segments_a
     // that hold each of them anywhere. The unindexed rows follow the same rule,
     // and a text shorter than an n-gram finds nothing.
     for prefix_only in [true, false] {
-        let (dataset, mut texts) = segmented(
+        let (root, dataset, mut texts) = segmented(
             &format!("ngram-{prefix_only}"),
             900,
             &InvertedIndexParams::default()
@@ -1146,7 +1173,7 @@ async fn all_terms_and_prefix_queries_return_the_true_top_10_on_three_segments_a
         .map(|(text, id)| (id, text.to_owned()))
         .collect();
         texts.extend(tail.iter().map(|(_, text)| text.clone()));
-        let path = directory(&format!("ngram-{prefix_only}")).join("segments.lance");
+        let path = root.join("segments.lance");
         let dataset = write(&path, &tail, WriteMode::Append).await;
         let holds = |text: &str, query: &str| -> bool {
             let chars: Vec<char> = query.chars().collect();
@@ -1194,7 +1221,7 @@ async fn all_terms_and_prefix_queries_return_the_true_top_10_on_three_segments_a
 /// A table of `id`, a string column `title`, a string column `body` and a
 /// string array column `tags`, written in three parts that each text index
 /// covers as one segment.
-async fn attributes(name: &str, rows: i64) -> (Dataset, Vec<[String; 2]>) {
+async fn attributes(name: &str, rows: i64) -> (TempDir, Dataset, Vec<[String; 2]>) {
     const WORDS: [&str; 8] = [
         "alpha", "beta", "gamma", "delta", "omega", "sigma", "kappa", "theta",
     ];
@@ -1218,7 +1245,8 @@ async fn attributes(name: &str, rows: i64) -> (Dataset, Vec<[String; 2]>) {
         Field::new("title", DataType::Utf8, false),
         Field::new("body", DataType::Utf8, false),
     ]));
-    let path = directory(name).join("attributes.lance");
+    let root = directory(name);
+    let path = root.join("attributes.lance");
     let part = |range: std::ops::Range<usize>| {
         RecordBatch::try_new(
             schema.clone(),
@@ -1279,7 +1307,7 @@ async fn attributes(name: &str, rows: i64) -> (Dataset, Vec<[String; 2]>) {
     }
     let dataset = dataset.unwrap();
     assert_eq!(dataset.load_indices().await.unwrap().len(), 6);
-    (dataset, texts)
+    (root, dataset, texts)
 }
 
 /// The text ranking over several attributes, each with its own weight: a
@@ -1288,7 +1316,7 @@ async fn attributes(name: &str, rows: i64) -> (Dataset, Vec<[String; 2]>) {
 /// unlimited search, on three segments, under a row mask, for either operator.
 #[tokio::test]
 async fn weighted_attribute_query_returns_the_true_top_10_on_three_segments_and_under_a_mask() {
-    let (dataset, texts) = attributes("weighted", 900).await;
+    let (_root, dataset, texts) = attributes("weighted", 900).await;
     let mask = even_rows(&dataset).await;
     let terms = "alpha beta";
     let one = |column: &str, boost: f32, operator: Operator| {
@@ -1384,7 +1412,8 @@ async fn string_array_indexed_per_element_never_matches_across_two_elements() {
         ],
     )
     .unwrap();
-    let path = directory("tags").join("tags.lance");
+    let root = directory("tags");
+    let path = root.join("tags.lance");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         path.to_str().unwrap(),
@@ -1679,7 +1708,6 @@ async fn multivector_query_on_ivf_rq_ranks_the_true_rows_under_a_mask() {
     assert!(plan.contains("Warp"), "{plan}");
     assert_eq!(ids[0], 2, "{ids:?}");
     assert!(!ids.contains(&0) && !ids.contains(&1), "{ids:?}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The sign of a zero decides nothing in an equality, a range and the membership
@@ -1758,7 +1786,6 @@ async fn a_negative_zero_is_the_zero_a_filter_asks_for() {
             }
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A process with one I/O slot (`LANCE_IO_THREADS=1`) commits, also over an
@@ -1799,7 +1826,6 @@ async fn a_process_with_one_io_slot_commits() {
         status.is_some_and(|status| status.success()),
         "{status:?}: a commit did not end in 60 s"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The plan of a cleanup, as the writer asks for it, names the files that no
@@ -1912,7 +1938,6 @@ async fn cleanup_names_an_orphan_older_than_seven_days_and_no_younger_one() {
     named.sort();
     old.sort();
     assert_eq!(named, old);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A text query of several terms finds the best hits when a term is dense in
@@ -2034,7 +2059,6 @@ async fn an_or_query_finds_its_best_hits_alone_and_inside_a_boolean() {
             }
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An n-gram index of a string array holds one document per element: an AND
@@ -2072,7 +2096,8 @@ async fn ngram_index_of_a_string_array_matches_within_one_element() {
         .unwrap()
     };
     for (prefix_only, expected) in [(true, vec![0, 10]), (false, vec![0, 3, 10, 13])] {
-        let path = directory(&format!("ngram-tags-{prefix_only}")).join("tags.lance");
+        let root = directory(&format!("ngram-tags-{prefix_only}"));
+        let path = root.join("tags.lance");
         let write = |first: i64, mode: WriteMode| {
             Dataset::write(
                 RecordBatchIterator::new(vec![Ok(batch(first))], schema.clone()),
@@ -2180,7 +2205,8 @@ async fn a_term_expands_to_the_words_within_its_edits_in_alphabetical_order() {
         .zip(0..)
         .map(|(word, id)| (id, (*word).to_owned()))
         .collect();
-    let path = directory("fuzzy").join("words.lance");
+    let root = directory("fuzzy");
+    let path = root.join("words.lance");
     let params = InvertedIndexParams::default()
         .stem(false)
         .remove_stop_words(false)
@@ -2241,7 +2267,8 @@ async fn a_term_expands_to_the_words_within_its_edits_in_alphabetical_order() {
 /// always builds. Of a longer one it may not, which is an error.
 #[tokio::test]
 async fn every_term_of_up_to_24_characters_expands() {
-    let path = directory("fuzzy-length").join("words.lance");
+    let root = directory("fuzzy-length");
+    let path = root.join("words.lance");
     let mut dataset = write(&path, &[(0, "alpha".into())], WriteMode::Create).await;
     let params = InvertedIndexParams::default().with_position(false);
     index(&mut dataset, params, false).await;
@@ -2278,7 +2305,7 @@ type Texts = Vec<Vec<&'static str>>;
 /// A table of `id` and the text columns `title` and `body`, written in three parts
 /// that each index covers as one segment, the last one only if `indexed`, and the
 /// words of the two columns.
-async fn fuzzy_table(name: &str, indexed: bool) -> (Dataset, [Texts; 2]) {
+async fn fuzzy_table(name: &str, indexed: bool) -> (TempDir, Dataset, [Texts; 2]) {
     const ROWS: usize = 1200;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut next = |bound: u64| {
@@ -2307,7 +2334,8 @@ async fn fuzzy_table(name: &str, indexed: bool) -> (Dataset, [Texts; 2]) {
         Field::new("title", DataType::Utf8, false),
         Field::new("body", DataType::Utf8, false),
     ]));
-    let path = directory(name).join("attributes.lance");
+    let root = directory(name);
+    let path = root.join("attributes.lance");
     let mut dataset = None;
     for part in 0..3 {
         let range = part * ROWS / 3..(part + 1) * ROWS / 3;
@@ -2361,7 +2389,7 @@ async fn fuzzy_table(name: &str, indexed: bool) -> (Dataset, [Texts; 2]) {
     let dataset = dataset.unwrap();
     let segments = dataset.load_indices().await.unwrap().len();
     assert_eq!(segments, if indexed { 6 } else { 4 });
-    (dataset, columns)
+    (root, dataset, columns)
 }
 
 /// The score of every row for the terms a query's matches expand to, each a word, by
@@ -2451,7 +2479,7 @@ fn fuzzy_truth(
 /// does not bind here.)
 #[tokio::test]
 async fn a_fuzzy_match_scores_as_a_match_of_the_words_it_expands_to() {
-    let (dataset, columns) = fuzzy_table("fuzzy-native", true).await;
+    let (_root, dataset, columns) = fuzzy_table("fuzzy-native", true).await;
     let queries: [(&[&str], u32); 6] = [
         (&["park"], 1),
         (&["drive"], 2),
@@ -2500,7 +2528,7 @@ type Readable = fn(i64) -> bool;
 /// three segments and under a row mask; every row counts in the statistics.
 #[tokio::test]
 async fn fuzzy_queries_return_the_true_top_10_on_three_segments_and_under_a_mask() {
-    let (dataset, columns) = fuzzy_table("fuzzy-top", true).await;
+    let (_root, dataset, columns) = fuzzy_table("fuzzy-top", true).await;
     let mask = even_rows(&dataset).await;
     // Few rows, which Lance scores one by one instead of reading the postings.
     let few: RowAddrTreeMap = (0..400).filter(|row| row % 7 == 0).collect();
@@ -2544,7 +2572,7 @@ async fn fuzzy_queries_return_the_true_top_10_on_three_segments_and_under_a_mask
 /// find the same rows.
 #[tokio::test]
 async fn fuzzy_queries_find_the_rows_after_the_index() {
-    let (dataset, columns) = fuzzy_table("fuzzy-tail", false).await;
+    let (_root, dataset, columns) = fuzzy_table("fuzzy-tail", false).await;
     for (terms, distance) in FUZZY_QUERIES {
         for attributes in FUZZY_ATTRIBUTES {
             let query = fuzzy_query(attributes, terms, distance);
@@ -2788,5 +2816,4 @@ async fn an_explicitly_trained_model_replaces_the_first_and_serves_the_true_top_
         .unwrap();
     let (_, partitions) = check(dataset).await;
     assert_eq!(partitions, [PARTITIONS]);
-    std::fs::remove_dir_all(root).unwrap();
 }

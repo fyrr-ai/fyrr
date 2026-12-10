@@ -1,6 +1,3 @@
-ReaderError::index_rows_invalid
-ReaderError::partition_map_unavailable
-ReaderError::search_result_invalid
 WriterError::embedding_memory_budget_exhausted
 WriterError::encryption_unavailable
 WriterError::runtime_unavailable

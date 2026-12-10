@@ -1344,7 +1344,7 @@ fn every_hashed_input_has_its_own_framed_mac() {
     let mut keys: Vec<(String, String)> = std::env::vars()
         .filter(|(name, value)| !value.is_empty() && fyrr_core::config::valid_env_name(name))
         .collect();
-    keys.sort();
+    keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     keys.dedup_by(|a, b| a.1 == b.1);
     keys.truncate(4);
     assert!(keys.len() >= 2, "two distinct keys: {keys:?}");

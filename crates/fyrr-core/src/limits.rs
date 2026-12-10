@@ -191,7 +191,7 @@ pub mod schema {
     /// and vector index. A reader opens an index when it first searches it,
     /// and that costs 2 storage requests (measured by
     /// `a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests`).
-    /// 16 of them cost 32, within the 36 requests a reader makes to open a
+    /// 16 of them cost 32, within the 37 requests a reader makes to open a
     /// namespace without any and answer its first search; that test holds the
     /// two together.
     pub const MAX_VECTOR_ATTRIBUTES: usize = 16;
