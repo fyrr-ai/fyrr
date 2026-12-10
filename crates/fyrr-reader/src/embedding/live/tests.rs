@@ -617,13 +617,13 @@ async fn live_retry_after_exceeding_budget_never_admits_another_paid_attempt() {
 async fn live_retry_after_waits_before_a_successful_paid_retry() {
     let server = server().await;
     let mut config = config(&server);
-    config.timeout = serde_json::from_value(serde_json::json!("3s")).unwrap();
+    config.timeout = serde_json::from_value(serde_json::json!("5s")).unwrap();
     let client = Arc::new(EmbeddingClient::new(&config, None).unwrap());
     client
         .verify_model(&mut ProviderStats::default())
         .await
         .unwrap();
-    *server.fake.retry_after.lock().unwrap() = Some("1".into());
+    *server.fake.retry_after.lock().unwrap() = Some("2".into());
     let task = tokio::spawn({
         let client = client.clone();
         async move {
@@ -635,11 +635,11 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
             stats
         }
     });
-    // `retried()` increments immediately before sleeping on `Retry-After` (1 s)
+    // `retried()` increments immediately before sleeping on `Retry-After` (2 s)
     // so concurrent writer batch throttling reacts without waiting for backoff.
     crate::test_support::wait_until_async(
         "retried increments during Retry-After sleep",
-        Duration::from_millis(500),
+        Duration::from_millis(1200),
         Duration::from_millis(10),
         || async {
             let retried = client.retried();
@@ -999,6 +999,21 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
             "test/model",
         )
         .unwrap()
+    );
+    assert!(catalog_has_model(br#"{"data":[["test/model"]]}"#, "test/model").unwrap());
+    // Unexpected strings in object/sequence/numeric slots must fail with a
+    // constant-size message rather than Debug-formatting the input string.
+    let err = catalog_has_model(br#""sentinel_never_echoed""#, "test/model").unwrap_err();
+    assert!(!err.to_string().contains("sentinel_never_echoed"));
+    assert_eq!(
+        deserialize_response(
+            br#"{"data":[{"index":"sentinel_never_echoed","embedding":[1.0,0.0]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingResponseInvalid)
     );
 }
 
