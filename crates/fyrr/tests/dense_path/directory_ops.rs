@@ -348,6 +348,89 @@ async fn identity_directory_scim_read_takes_a_written_identity_from_storage_on_s
         .await;
 }
 
+/// A change refused by the state it holds answers so only while its lease
+/// holds: one whose lease another process took over, and whose namespace it
+/// deleted, before the release answers `503` (#1103).
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_refusal_after_a_lease_taken_over_answers_unavailable_on_storage() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    drop(Service::start(&commit, &root).await);
+    // Once armed, each head write after the first, which takes the lease,
+    // waits until it is released.
+    let armed = std::sync::Arc::new(AtomicBool::new(false));
+    let writes = std::sync::Arc::new(AtomicUsize::new(0));
+    let held = std::sync::Arc::new(AtomicBool::new(true));
+    let hook: super::boundary::BoundaryHook = {
+        let (armed, writes, held) = (armed.clone(), writes.clone(), held.clone());
+        std::sync::Arc::new(move |request: &str, _: &[u8], after: bool| {
+            if !after
+                && armed.load(Ordering::SeqCst)
+                && request.starts_with("PUT ")
+                && request.contains("/head.json")
+                && writes.fetch_add(1, Ordering::SeqCst) > 0
+            {
+                wait_until(
+                    "the head write is released",
+                    Duration::from_secs(120),
+                    Duration::from_millis(10),
+                    || (!held.load(Ordering::SeqCst)).then_some(()).ok_or("held"),
+                );
+            }
+            false
+        })
+    };
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
+        "local-storage".into(),
+        std::sync::Arc::new(AtomicBool::new(false)),
+        hook,
+    );
+    let quick = super::namespaces::quick_lease(&commit);
+    let fault = super::boundary::proxied(&quick, &endpoint);
+    let service = Service::start(&fault, &root).await;
+    let first = service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("first@example.test"),
+            None,
+            201,
+        )
+        .await;
+    service.quiet().await;
+    armed.store(true, Ordering::SeqCst);
+    // Refused by the held state, with a version it never had.
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    let refused = tokio::spawn(
+        service
+            .client
+            .patch(format!("{}{}", service.endpoint, path(&first, true)))
+            .bearer_auth(SCIM_TOKEN)
+            .header("If-Match", "W/\"0\"")
+            .json(&change)
+            .send(),
+    );
+    wait_until_async(
+        "the release waits",
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+        async || {
+            (writes.load(Ordering::SeqCst) > 1)
+                .then_some(())
+                .ok_or("not yet")
+        },
+    )
+    .await;
+    // The lease lapses, and another process takes it and deletes the namespace.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    delete_namespace(&commit);
+    held.store(false, Ordering::SeqCst);
+    let response = refused.await.unwrap().unwrap();
+    assert_eq!(response.status().as_u16(), 503);
+}
+
 /// A namespace deleted and restored from a copy under another encryption
 /// key, whose operator accepts the rights the copy carried, serves the users
 /// its directory holds under that key; the process that wrote them under the

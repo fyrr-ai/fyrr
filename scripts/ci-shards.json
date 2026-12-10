@@ -88,6 +88,10 @@
       "shard": 2,
       "seconds": 90.0
     },
+    "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_refusal_after_a_lease_taken_over_answers_unavailable_on_storage": {
+      "shard": 3,
+      "seconds": 60.0
+    },
     "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_storage": {
       "shard": 3,
       "seconds": 19.3
