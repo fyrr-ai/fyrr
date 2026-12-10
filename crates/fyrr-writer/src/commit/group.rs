@@ -157,14 +157,16 @@ pub(crate) async fn commit_as(
         listed,
         ..
     } = work;
+    let content_changed = !envelopes.is_empty() || !lineage.transactions.is_empty();
     let verify_start = std::time::Instant::now();
     let verified = match &dataset {
-        Some(dataset) => {
+        Some(dataset) if content_changed => {
             verify_content(
                 config, dataset, &head, &envelopes, rejected, sequence, &written,
             )
             .await?
         }
+        Some(_) => Some(BTreeMap::new()),
         None => None,
     };
     stage(stage_timings, "verify", verify_start);
@@ -195,16 +197,18 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
-    build_indexes(
-        config,
-        lease,
-        &mut dataset,
-        &mut lineage,
-        head.content.is_none(),
-        previous_manifest.as_ref(),
-        stage_timings,
-    )
-    .await?;
+    if content_changed {
+        build_indexes(
+            config,
+            lease,
+            &mut dataset,
+            &mut lineage,
+            head.content.is_none(),
+            previous_manifest.as_ref(),
+            stage_timings,
+        )
+        .await?;
+    }
     head.rejected_envelope_ids = on_chains(rejected);
     let publication_start = std::time::Instant::now();
     let version = publish(
@@ -654,6 +658,66 @@ mod tests {
         )
         .await;
         assert_eq!(next.err(), Some(WriterError::IdentityGenerationOverflow));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A policy-only commit on an already-published namespace (no envelopes, no
+    /// new fragments) skips `verify_content` and `build_indexes` while still
+    /// publishing the updated policy in a new manifest.
+    #[tokio::test]
+    async fn policy_only_commit_on_published_namespace_skips_verify_and_indexes() {
+        let (_, root) = crate::lease::tests::local_config("policy-only");
+        let mut config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='policy-only'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [[sources]]\nid='docs'\ntype='test'\npermissions='fixed'\nreaders=['grp:a']\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        crate::commit::create(&config).await.unwrap();
+        let row = staged_row(&config, "docs", "d", "text");
+        let (envelope, _) = staged_envelope(&config, row).await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let v1 = commit_one(
+            &config,
+            false,
+            &lease,
+            vec![envelope],
+            &mut Outcome::default(),
+        )
+        .await
+        .unwrap();
+        let head_v1 = lease.head().await.unwrap();
+        let pointer = head_v1.content.as_ref().unwrap();
+        // Mark the previous manifest's FTS setting differently so that if
+        // `build_indexes` were invoked on the policy-only commit it would
+        // rebuild `fts_idx` and advance the Lance dataset version past `v1`.
+        let (store, ns) = namespace_store(&config).unwrap();
+        let manifest_path = Path::from(format!("{ns}/{}", pointer.manifest));
+        let mut previous: ContentManifest =
+            fyrr_reader::storage::read_contract(store.as_ref(), &manifest_path)
+                .await
+                .unwrap();
+        previous.settings.namespace.fts_positions = !previous.settings.namespace.fts_positions;
+        store
+            .put(&manifest_path, write_contract(&previous).into())
+            .await
+            .unwrap();
+        config.sources[0].readers = vec!["grp:b".into()];
+        let v2 = commit_one(&config, false, &lease, Vec::new(), &mut Outcome::default())
+            .await
+            .unwrap();
+        assert_eq!(v2, v1);
+        let head_v2 = lease.head().await.unwrap();
+        assert_eq!(head_v2.policy.generation, head_v1.policy.generation + 1);
+        assert_eq!(
+            head_v2.content.as_ref().unwrap().sequence,
+            pointer.sequence + 1
+        );
+        lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

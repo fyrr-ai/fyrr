@@ -30,7 +30,13 @@ pub(crate) async fn apply_staged(
             lance::dataset::DeleteBuilder::new(Arc::new(dataset.clone()), keys.join(" OR "))
                 .execute_uncommitted()
                 .await
-                .map_err(|_| WriterError::DeleteStageFailed)?;
+                .map_err(|error| {
+                    if is_not_found(&error) {
+                        WriterError::Storage(crate::StorageCause::NotFound)
+                    } else {
+                        WriterError::DeleteStageFailed
+                    }
+                })?;
         let Operation::Delete {
             updated_fragments,
             deleted_fragment_ids,
@@ -105,6 +111,35 @@ pub(crate) async fn record_transaction(
     Ok(())
 }
 
+/// Whether `error` (or a carried source error) reports a missing dataset, object
+/// or file, so callers can detect deleted namespaces or staged files without
+/// retrying until their deadline.
+pub(crate) fn is_not_found(error: &lance::Error) -> bool {
+    if crate::StorageCause::of_dataset(error) == crate::StorageCause::NotFound {
+        return true;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(err) = current.downcast_ref::<lance::Error>()
+            && crate::StorageCause::of_dataset(err) == crate::StorageCause::NotFound
+        {
+            return true;
+        }
+        if let Some(err) = current.downcast_ref::<object_store::Error>()
+            && crate::StorageCause::of(err) == crate::StorageCause::NotFound
+        {
+            return true;
+        }
+        if let Some(err) = current.downcast_ref::<std::io::Error>()
+            && err.kind() == std::io::ErrorKind::NotFound
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
 pub(crate) async fn native_step<T>(
     lease: &LeaseGuard,
     work: impl std::future::Future<Output = lance::Result<T>>,
@@ -113,7 +148,13 @@ pub(crate) async fn native_step<T>(
     lease.head().await?;
     let result = work.await;
     lease.head().await?;
-    result.map_err(|_| error)
+    result.map_err(|cause| {
+        if is_not_found(&cause) {
+            WriterError::Storage(crate::StorageCause::NotFound)
+        } else {
+            error
+        }
+    })
 }
 
 pub(super) const INDEXES: &[(&str, &str, IndexType)] = &[
@@ -130,3 +171,81 @@ pub(super) const INDEXES: &[(&str, &str, IndexType)] = &[
     ("attributes", "attributes_idx", IndexType::LabelList),
     ("searchable_text", "fts_idx", IndexType::Inverted),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    /// `native_step` and `apply_staged` preserve `StorageCause::NotFound` so
+    /// callers fail fast when a namespace is deleted mid-commit, while keeping
+    /// stage-specific error codes for other storage failures.
+    #[tokio::test]
+    async fn native_step_and_apply_staged_preserve_not_found_cause() {
+        let (config, root) = crate::lease::tests::created("lance-not-found").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let not_found = lance::Error::External {
+            source: Box::new(object_store::Error::NotFound {
+                path: "missing".into(),
+                source: "gone".into(),
+            }),
+        };
+        assert_eq!(
+            native_step(
+                &lease,
+                async { Err::<(), _>(not_found) },
+                WriterError::NativeUpdateFailed
+            )
+            .await
+            .err(),
+            Some(WriterError::Storage(crate::StorageCause::NotFound))
+        );
+        let generic = lance::Error::External {
+            source: Box::new(object_store::Error::Generic {
+                store: "test",
+                source: "transient".into(),
+            }),
+        };
+        assert_eq!(
+            native_step(
+                &lease,
+                async { Err::<(), _>(generic) },
+                WriterError::NativeUpdateFailed
+            )
+            .await
+            .err(),
+            Some(WriterError::NativeUpdateFailed)
+        );
+        // Real dataset deleted on disk before `apply_staged` stages a delete.
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "root_id",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(StringArray::from(vec!["d1"]))],
+        )
+        .unwrap();
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root.join("namespaces/lance-not-found/dataset.lance")).unwrap();
+        let mut lineage = crate::maintenance::lineage(&lease, &lease.head().await.unwrap());
+        let err = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            vec!["root_id = 'd1'".into()],
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -203,6 +203,10 @@ impl<D: Leased> HeldLease<D> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeadStatus {
     Live,
+    /// A conditional write was rejected by storage (`412 Precondition Failed`):
+    /// guaranteed not committed.
+    Rejected,
+    /// A conditional write failed ambiguously: storage may have committed it.
     Failed,
     Deleted,
 }
@@ -211,6 +215,8 @@ enum HeadStatus {
 struct HeldHead {
     held: HeldLease<ServingHead>,
     status: HeadStatus,
+    /// Whether `LeaseGuard::publish` has already committed a head under this lease.
+    published: bool,
 }
 
 /// The head with no live lease on it, as this build writes it, and the version a
@@ -295,8 +301,11 @@ impl Held {
         Fut: std::future::Future<Output = Result<T, E>>,
     {
         let result = body(self.lease.clone()).await;
+        let published = self.lease.published().await;
         let release = self.release().await;
-        if result.is_ok() {
+        // Once `body` committed to `head.json`, a failed release does not undo
+        // that publication and must not turn a committed result into a retryable error.
+        if result.is_ok() && !published {
             release.map_err(E::from)?;
         }
         result
@@ -379,6 +388,7 @@ impl LeaseGuard {
             state: Mutex::new(HeldHead {
                 held,
                 status: HeadStatus::Live,
+                published: false,
             }),
         }))
     }
@@ -444,7 +454,21 @@ impl LeaseGuard {
         let mut state = self.state.lock().await;
         self.live(&mut state)?;
         head.lease = state.held.document.lease.clone();
-        self.write(&mut state, head, HeadWriteStage::Publish).await
+        self.write(&mut state, head, HeadWriteStage::Publish)
+            .await?;
+        state.published = true;
+        Ok(())
+    }
+
+    /// Whether a conditional head write on this lease failed ambiguously
+    /// (not `412 Precondition Failed`), so storage may have committed it.
+    pub(crate) async fn write_uncertain(&self) -> bool {
+        self.state.lock().await.status == HeadStatus::Failed
+    }
+
+    /// Whether this lease has already committed a publication to `head.json`.
+    pub(crate) async fn published(&self) -> bool {
+        self.state.lock().await.published
     }
 
     async fn write(
@@ -457,7 +481,10 @@ impl LeaseGuard {
             .write(self.store.as_ref(), &self.path, head, None)
             .await;
         written.map_err(|error| {
-            state.status = HeadStatus::Failed;
+            state.status = match error {
+                object_store::Error::Precondition { .. } => HeadStatus::Rejected,
+                _ => HeadStatus::Failed,
+            };
             telemetry::head_write_failed(stage, &error);
             WriterError::HeadCasFailed
         })
@@ -537,3 +564,97 @@ impl LeaseGuard {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod write_and_with_tests {
+    use super::*;
+
+    /// `LeaseGuard::write` distinguishes HTTP 412 `Precondition` (guaranteed
+    /// uncommitted) from ambiguous transport/storage errors.
+    #[tokio::test]
+    async fn precondition_is_not_uncertain_while_other_write_errors_are() {
+        for (precondition, expected_uncertain) in [(true, false), (false, true)] {
+            let (config, root) = tests::local_config(&format!("write-kind-{precondition}"));
+            let head = tests::put_head(&config).await;
+            let mut lease = LeaseGuard::acquire(&config).await.unwrap();
+            let store = fyrr_reader::storage::hooked::Hooked::new(lease.store.clone()).on_put(
+                move |_inner, path, _payload, _options| async move {
+                    Err(if precondition {
+                        object_store::Error::Precondition {
+                            path: path.to_string(),
+                            source: "412".into(),
+                        }
+                    } else {
+                        object_store::Error::Generic {
+                            store: "test",
+                            source: "503".into(),
+                        }
+                    })
+                },
+            );
+            Arc::get_mut(&mut lease).unwrap().store = Arc::new(store);
+            assert_eq!(
+                lease.publish(head).await.err(),
+                Some(WriterError::HeadCasFailed)
+            );
+            assert_eq!(
+                lease.write_uncertain().await,
+                expected_uncertain,
+                "precondition={precondition}"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// `Held::with` preserves a committed result when `body` already published
+    /// to `head.json` and `release()` subsequently fails, while still reporting
+    /// release failure when `body` published nothing.
+    #[tokio::test]
+    async fn held_with_preserves_committed_result_when_release_fails() {
+        for publish_in_body in [true, false] {
+            let (config, root) = tests::local_config(&format!("with-release-{publish_in_body}"));
+            tests::put_head(&config).await;
+            let mut held = Held::acquire_unscanned(&config).await.unwrap();
+            let fail_release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let armed = fail_release.clone();
+            let inner = held.lease.store.clone();
+            let hooked = fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+                move |inner, path, payload, options| {
+                    let armed = armed.clone();
+                    async move {
+                        if armed.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err(object_store::Error::Generic {
+                                store: "test",
+                                source: "release failed".into(),
+                            });
+                        }
+                        inner.put_opts(&path, payload, options).await
+                    }
+                },
+            );
+            // Stop the keepalive before mutating the lease store, then re-arm it.
+            held.keepalive.stop().await.unwrap();
+            Arc::get_mut(&mut held.lease).unwrap().store = Arc::new(hooked);
+            held.keepalive = held.lease.keepalive();
+            let result = held
+                .with(|lease| {
+                    let fail_release = fail_release.clone();
+                    async move {
+                        if publish_in_body {
+                            let head = lease.head().await?;
+                            lease.publish(head).await?;
+                        }
+                        fail_release.store(true, std::sync::atomic::Ordering::Release);
+                        Ok::<_, WriterError>(42u32)
+                    }
+                })
+                .await;
+            if publish_in_body {
+                assert_eq!(result, Ok(42));
+            } else {
+                assert_eq!(result, Err(WriterError::HeadCasFailed));
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
