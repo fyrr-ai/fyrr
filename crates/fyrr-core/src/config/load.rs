@@ -51,10 +51,19 @@ impl fmt::Display for Issue {
 }
 
 /// A parsed configuration with the raw file table, for value origins.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LoadedConfig {
     pub config: Config,
     pub(super) raw: toml::Table,
+}
+
+impl fmt::Debug for LoadedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedConfig")
+            .field("config", &self.config)
+            .field("raw", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Reads and parses a configuration file. The error names the file and a

@@ -1,3 +1,4 @@
+use super::secret::HOST_ENV_NAME_MAX;
 use super::*;
 use crate::limits::{Json, VERSION_GRACE, json_len};
 
@@ -434,18 +435,23 @@ fn ranges(config: &Config, error: &mut impl FnMut(&str, String)) {
 fn storage(config: &Config, error: &mut impl FnMut(&str, String)) {
     let storage = &config.storage;
     if let Some(endpoint) = &storage.endpoint {
-        if endpoint.starts_with("http://") {
-            if !storage.allow_http {
-                error(
-                    "storage.endpoint",
-                    "a plain-HTTP endpoint needs storage.allow_http = true".into(),
-                );
-            }
-        } else if !endpoint.starts_with("https://") {
-            error(
+        let url = if endpoint.len() as u64 <= URL_MAX_BYTES {
+            http_endpoint(endpoint)
+        } else {
+            None
+        };
+        match url {
+            Some(url) if url.scheme() == "http" && !storage.allow_http => error(
                 "storage.endpoint",
-                "must be an http:// or https:// URL".into(),
-            );
+                "a plain-HTTP endpoint needs storage.allow_http = true".into(),
+            ),
+            None => error(
+                "storage.endpoint",
+                format!(
+                    "must be an http:// or https:// URL of at most {URL_MAX_BYTES} bytes with a host, without credentials, query or fragment"
+                ),
+            ),
+            Some(_) => (),
         }
     }
     if storage.access_key_id.is_some() != storage.secret_access_key.is_some() {
@@ -464,7 +470,7 @@ fn storage(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn embedding_endpoint(config: &Config, error: &mut impl FnMut(&str, String)) {
     let endpoint = &config.embedding.endpoint;
-    if !endpoint.is_empty() && embedding_base(endpoint).is_none() {
+    if !endpoint.is_empty() && http_endpoint(endpoint).is_none() {
         error(
             "embedding.endpoint",
             "must be an http:// or https:// URL with a host, without credentials, query or fragment"
@@ -725,11 +731,9 @@ fn directory(config: &Config, error: &mut impl FnMut(&str, String)) {
 
 fn writer_credentials(config: &Config, error: &mut impl FnMut(&str, String)) {
     let writer = &config.writer;
-    if writer
-        .credentials
-        .iter()
-        .any(|(env, id)| env.is_empty() || env.len() > 256 || id.is_empty() || id.len() > 256)
-    {
+    if writer.credentials.iter().any(|(env, id)| {
+        env.is_empty() || env.len() > HOST_ENV_NAME_MAX || id.is_empty() || id.len() > 256
+    }) {
         error(
             "writer.credentials",
             "credential references must be bounded and nonempty".into(),
