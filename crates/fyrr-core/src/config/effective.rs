@@ -304,9 +304,8 @@ fn has_url_credentials(value: &toml::Value) -> bool {
 fn authority_after_scheme(text: &str) -> Option<&str> {
     let trimmed = text.trim();
     trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .or_else(|| trimmed.strip_prefix("//"))
+        .strip_prefix("//")
+        .or_else(|| trimmed.split_once("://").map(|(_, rest)| rest))
 }
 
 fn authority_has_userinfo_in(after_scheme: &str) -> bool {

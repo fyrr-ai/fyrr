@@ -1353,7 +1353,7 @@ fn config_show_redacts_inline_secrets() {
             &format!("https://{SENTINEL}@embeddings.example/v1"),
         );
     let loaded = parse(&format!(
-        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', scheme_rel='//user:{SENTINEL}@jira.example/v1', path_email='https://jira.example/users/alice@acme.com', signed='https://jira.example/doc?access_token={SENTINEL}', encoded_key='https://jira.example/doc?access%5Ftoken={SENTINEL}', bad_encoded='https://jira.example:bad/doc?%74oken={SENTINEL}', semi='https://jira.example/doc?a=1;authorization={SENTINEL}', frag_secret='https://jira.example/cb#access_token={SENTINEL}&token_type=bearer', frag_q='https://jira.example/help#faq?auth=overview', frag_anchor='https://jira.example/docs#api-tokens', search='https://jira.example/search?project=ENG' }}"
+        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', scheme_rel='//user:{SENTINEL}@jira.example/v1', scheme_rel_next='//jira.example/cb?token={SENTINEL}&next=https://docs.example', path_email='https://jira.example/users/alice@acme.com', signed='https://jira.example/doc?access_token={SENTINEL}', encoded_key='https://jira.example/doc?access%5Ftoken={SENTINEL}', bad_encoded='https://jira.example:bad/doc?%74oken={SENTINEL}', semi='https://jira.example/doc?a=1;authorization={SENTINEL}', frag_secret='https://jira.example/cb#access_token={SENTINEL}&token_type=bearer', frag_q='https://jira.example/help#faq?auth=overview', frag_anchor='https://jira.example/docs#api-tokens', search='https://jira.example/search?project=ENG' }}"
     ))
     .unwrap();
     assert!(!format!("{loaded:?}").contains(SENTINEL));
@@ -1372,6 +1372,7 @@ fn config_show_redacts_inline_secrets() {
         "sources[0].settings.empty_host",
         "sources[0].settings.spaced_host",
         "sources[0].settings.scheme_rel",
+        "sources[0].settings.scheme_rel_next",
         "sources[0].settings.signed",
         "sources[0].settings.encoded_key",
         "sources[0].settings.bad_encoded",
