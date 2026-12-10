@@ -138,6 +138,11 @@ export const navigation = [
         "What loading an identity artifact and parsing a search request cost in fyrr-core."
       ],
       [
+        "investigations/config-per-namespace.md",
+        "Config for the process and for one namespace",
+        "Design note: which configuration keys belong to the process and which to one namespace."
+      ],
+      [
         "reader-writer.md",
         "Reader and writer",
         "Two crews, two sets of limits."
