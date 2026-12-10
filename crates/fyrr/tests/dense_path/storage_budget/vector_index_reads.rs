@@ -281,13 +281,15 @@ async fn a_cold_dense_query_on_a_merged_vector_index_stays_within_its_storage_re
 /// listings of a subject over `COUNTED_ROWS` rows, on an HTTP reader without a
 /// mirror. They run in this order on one reader: the listings find the index
 /// pages and the file metadata that the counts of the same subject left in
-/// memory, but no row mask.
+/// memory, but no row mask. The namespace is written through the API, so the
+/// counts read no document key (#1063); the first listing reads the key pages
+/// itself, one request more than when a count had read them.
 const COUNT_BUDGETS: [(&str, usize); 9] = [
-    ("a subject's first count", 6),
-    ("its first filtered count", 4),
-    ("its first list_filters", 4),
-    ("its first count under a filter no index answers", 6),
-    ("a subject's first listing page", 7),
+    ("a subject's first count", 2),
+    ("its first filtered count", 3),
+    ("its first list_filters", 2),
+    ("its first count under a filter no index answers", 5),
+    ("a subject's first listing page", 8),
     ("its second listing page", 4),
     ("its next page by document key", 10),
     ("an empty page by document key", 0),

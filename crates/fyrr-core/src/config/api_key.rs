@@ -24,9 +24,10 @@ pub fn is_api_key_secret(text: &str) -> bool {
     })
 }
 
-/// What an API key may do over HTTP. `list`, `write` and `admin` name roles
-/// of routes that do not exist yet; a key holds them so that the routes need
-/// no new key format.
+/// What an API key may do over HTTP: `read` searches, fetches, aggregates and
+/// prewarms; `list` lists namespaces and reports, as `admin` may; `write`
+/// writes documents through the writer's routes; `admin` runs the writer's
+/// admin routes and, with `read`, `recall`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKeyRole {
@@ -116,7 +117,7 @@ pub(super) fn validate(config: &Config, error: &mut impl FnMut(&str, String)) {
     let mut names = BTreeSet::new();
     for (index, key) in config.identity.api_keys.iter().enumerate() {
         let at = |field: &str| format!("identity.api_keys[{index}].{field}");
-        if !SOURCE_ID.is_match(&key.name) {
+        if !is_source_id(&key.name) {
             error(
                 &at("name"),
                 format!("does not match the pattern {SOURCE_ID_PATTERN}"),

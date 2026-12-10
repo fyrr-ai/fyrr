@@ -217,6 +217,9 @@ fn openapi() -> Value {
     });
     let error = answers.subschema_for::<ErrorBody>();
     let mut schemas = requests.take_definitions(false);
+    // The reader counts every bounded string of a request in bytes
+    // (`bounded_text`), as `tools/list` states it.
+    schemas.values_mut().for_each(length_in_bytes);
     schemas.extend(answers.take_definitions(false));
     // The query route also answers what `fields` asks for. The MCP schema of a
     // hit leaves these out (`schemars(skip)`) to keep `tools/list` small.
@@ -295,6 +298,20 @@ fn openapi() -> Value {
             "schemas": schemas,
         },
     })
+}
+
+/// States each `maxLength` of `schema` as `x-maxUtf8Bytes` too.
+fn length_in_bytes(schema: &mut Value) {
+    match schema {
+        Value::Object(object) => {
+            if let Some(max) = object.get("maxLength").cloned() {
+                object.insert("x-maxUtf8Bytes".into(), max);
+            }
+            object.values_mut().for_each(length_in_bytes);
+        }
+        Value::Array(items) => items.iter_mut().for_each(length_in_bytes),
+        _ => {}
+    }
 }
 
 /// Sorts object keys recursively: Arrow metadata is a hash map, and the

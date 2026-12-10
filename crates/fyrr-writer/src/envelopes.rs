@@ -568,17 +568,16 @@ pub(crate) async fn discard(
     let mut retired = Vec::new();
     for (path, envelope) in purged {
         if let EnvelopePayload::Content(payload) = &envelope.payload {
+            // A refused envelope stays in the log with any name: a name the
+            // committer does not take never stops the purge and is left in place.
             let files = payload
                 .fragments
                 .iter()
                 .flat_map(|fragment| &fragment.files)
-                .filter(|file| !named.contains(&file.path))
+                .filter(|file| {
+                    crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
+                })
                 .collect::<Vec<_>>();
-            for file in &files {
-                if !file.path.starts_with("data/") || file.path.contains("..") {
-                    return Err(WriterError::ChangedRowsInvalid);
-                }
-            }
             let deletion_store = store.as_ref();
             let root = &root;
             crate::io::bounded(files, |file| async move {
@@ -726,14 +725,11 @@ pub(crate) async fn cleanup_held(
         }
         retired.push(held.path);
     }
-    let deletion_store = store.as_ref();
-    let deleted = crate::io::bounded(retired, |path| async move {
+    let mut deleted = 0;
+    for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
         lease.head().await?;
-        deletion_store.delete(&path).await?;
-        Ok(())
-    })
-    .await?
-    .len();
+        deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
+    }
     durability.finish().await?;
     Ok((deleted, unreadable.is_empty().then_some(members)))
 }
@@ -803,6 +799,9 @@ mod tests {
     impl Contract for TrackedEnvelope {
         const NAME: &'static str = PreparedEnvelope::NAME;
         const VERSION: SchemaVersion = PreparedEnvelope::VERSION;
+        fn schema_version(&self) -> SchemaVersion {
+            self.envelope.schema_version
+        }
         fn validate(&self) -> Result<(), String> {
             self.envelope.validate()
         }

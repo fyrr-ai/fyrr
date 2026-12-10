@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{PersistedSettings, RerankSettings};
 use crate::connector::{LastEnvelope, SyncKind};
 use crate::envelope::{ChunkProfileIdentity, EmbeddingIdentity, FileRef, chain_position};
-use crate::limits::{check_digest, check_id};
+use crate::limits::{check_digest, check_id, check_object_key};
 use crate::version::{Contract, SchemaVersion};
 
 /// The version of the serving head and the history cut.
@@ -78,19 +78,25 @@ fn names_only(
 ) -> bool {
     use serde_json::Value;
     let Value::Object(schema) = schema else {
-        return true;
+        return !matches!(schema, Value::Bool(false));
     };
-    if let Some(Value::String(reference)) = schema.get("$ref") {
-        return reference
-            .strip_prefix("#/")
-            .and_then(|path| root.pointer(&format!("/{path}")))
-            .is_some_and(|target| names_only(request, target, root));
+    // The target and the keywords beside the reference both bind the request.
+    if let Some(Value::String(reference)) = schema.get("$ref")
+        && !reference
+            .strip_prefix('#')
+            .filter(|pointer| pointer.starts_with('/'))
+            .and_then(|pointer| root.pointer(pointer))
+            .is_some_and(|target| names_only(request, target, root))
+    {
+        return false;
     }
     for union in ["anyOf", "oneOf"] {
-        if let Some(Value::Array(branches)) = schema.get(union) {
-            return branches
+        if let Some(Value::Array(branches)) = schema.get(union)
+            && !branches
                 .iter()
-                .any(|branch| names_only(request, branch, root));
+                .any(|branch| names_only(request, branch, root))
+        {
+            return false;
         }
     }
     // A branch of a union fits the value only if its type is the value's.
@@ -127,6 +133,14 @@ fn names_only(
             // An enum or a constant is no object.
             (None, None) => !schema.contains_key("enum") && !schema.contains_key("const"),
         },
+        Value::Array(elements) => {
+            declared.is_none()
+                && schema.get("items").is_none_or(|items| {
+                    elements
+                        .iter()
+                        .all(|element| names_only(element, items, root))
+                })
+        }
         // A struct does not stand in for an array: serde would read one.
         _ => declared.is_none(),
     }
@@ -145,49 +159,57 @@ impl NamespaceSettings {
         names_only(request, &SCHEMA, &SCHEMA)
     }
 
-    /// Refuses a stored document that leaves a setting out, which this build
-    /// would fill with its own default, and a `retrieval` or `analyzer` that
-    /// leaves out one of its members.
-    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
-        // The settings alone are read as a tree, to see which keys they write.
-        let settings: Option<serde_json::Value> = members
-            .get("settings")
-            .map(|raw| serde_json::from_str(raw.get()))
-            .transpose()
-            .map_err(|error| {
-                // The reason alone: its position is within the settings.
-                let reason = error.to_string();
-                let reason = reason.split(" at line ").next().unwrap_or_default();
-                format!("settings cannot be read: {reason}")
-            })?;
-        let stored = settings.as_ref().and_then(|s| s.as_object());
+    /// Deserializes stored settings. On [`crate::version::parse_contract`]'s
+    /// single-pass fast path, checks completeness and value readability without
+    /// re-parsing the outer document; on the error fallback path and in direct
+    /// deserialization, delegates straight to `NamespaceSettings::deserialize`
+    /// so error positions and duplicate-field handling match `main`.
+    fn deserialize_stored<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        if !crate::version::on_fast_path() {
+            return Self::deserialize(deserializer);
+        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        Self::check_complete_raw(raw.get()).map_err(serde::de::Error::custom)?;
+        serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
+    }
+
+    fn check_complete_raw(raw: &str) -> Result<(), String> {
+        let settings: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|error| format!("settings cannot be read: {}", unreadable_reason(&error)))?;
+        let Some(stored) = settings.as_object() else {
+            return Err("settings are missing".into());
+        };
         let defaults = PersistedSettings::defaults();
         let missing =
             |stored: &serde_json::Map<String, serde_json::Value>,
-             defaults: &serde_json::Map<String, serde_json::Value>| {
-                defaults
-                    .keys()
-                    .find(|key| !stored.contains_key(*key))
-                    .cloned()
+             defaults: &'static serde_json::Map<String, serde_json::Value>| {
+                defaults.keys().find(|key| !stored.contains_key(*key))
             };
-        let Some(stored) = stored else {
-            return Err("settings are missing".into());
-        };
         if let Some(key) = missing(stored, defaults) {
             return Err(format!("settings.{key} is missing"));
         }
         for key in COMPLETE_MEMBERS {
             let group = stored
                 .get(key)
-                .and_then(|value| value.as_object())
+                .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| format!("settings.{key} must be an object"))?;
-            if let Some(defaults) = defaults[key].as_object()
-                && let Some(member) = missing(group, defaults)
-            {
+            if let Some(member) = defaults[key].as_object().and_then(|d| missing(group, d)) {
                 return Err(format!("settings.{key}.{member} is missing"));
             }
         }
         Ok(())
+    }
+
+    /// Error-path completeness check over the top-level members of a document
+    /// that failed the single-pass read, preserving refusal diagnostics and
+    /// check precedence.
+    fn check_complete(members: &crate::version::Members<'_>) -> Result<(), String> {
+        let Some(raw) = members.get("settings") else {
+            return Err("settings are missing".into());
+        };
+        Self::check_complete_raw(raw.get())
     }
 
     /// The bounds a configuration file is held to, so that no stored settings
@@ -212,6 +234,7 @@ pub struct PolicyArtifact {
     pub generation: u64,
     /// Fixed for the life of the namespace but its attributes and their
     /// indexes, which only grow and change by a schema request.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     /// Source-wide fixed grants: the hashed reader tokens of every source with
     /// `permissions = "fixed"`. Rows of other sources carry their own readers.
@@ -244,15 +267,19 @@ pub struct RetiredSource {
 impl Contract for PolicyArtifact {
     const NAME: &'static str = "policy-artifact";
     const VERSION: SchemaVersion = POLICY_CONTRACT_VERSION;
-    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
-        NamespaceSettings::check_complete(members)
+    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
+        Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         if self.settings.namespace.write_api.is_none()
-            && crate::attributes::CONNECTOR_COLUMNS
-                .iter()
-                .any(|(name, kind)| self.settings.namespace.attributes.get(*name) != Some(kind))
+            && crate::attributes::missing_connector_columns(&self.settings.namespace.attributes)
+                .next()
+                .is_some()
         {
             return Err("a connector namespace needs its typed connector columns".into());
         }
@@ -300,6 +327,7 @@ pub struct ContentManifest {
     /// The namespace's settings as this version was built with them. The reader
     /// refuses a version that differs from the policy's, apart from
     /// `attribute_indexes`, which here holds the indexes that are built.
+    #[serde(deserialize_with = "NamespaceSettings::deserialize_stored")]
     pub settings: NamespaceSettings,
     pub chunk_profile: ChunkProfileIdentity,
     pub indexes: Vec<IndexIdentity>,
@@ -373,6 +401,10 @@ pub const HISTORY_CUT_OBJECT: &str = "history-cut.json";
 impl Contract for HistoryCut {
     const NAME: &'static str = "history-cut";
     const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("publication_id", &self.publication_id)?;
@@ -525,17 +557,28 @@ pub struct Lease {
 impl Contract for ContentManifest {
     const NAME: &'static str = "content-manifest";
     const VERSION: SchemaVersion = MANIFEST_CONTRACT_VERSION;
+    const CHECK_DOCUMENT: Option<crate::version::DocumentCheck> =
+        Some(NamespaceSettings::check_complete);
+    const CHECK_DOCUMENT_IN_DESERIALIZE: bool = true;
 
-    fn check_document(members: &crate::version::Members<'_>) -> Result<(), String> {
-        NamespaceSettings::check_complete(members)
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
     }
 
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("publication_id", &self.publication_id)?;
         check_id("incarnation", &self.incarnation)?;
+        if self.sequence == 0 {
+            return Err("sequence must be positive".into());
+        }
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
+        check_digest("identity.digest", &self.identity.digest)?;
+        check_digest("policy.digest", &self.policy.digest)?;
+        check_object_key("identity.object", &self.identity.object)?;
+        check_object_key("policy.object", &self.policy.object)?;
         for file in &self.files {
+            check_object_key("files[].path", &file.path)?;
             check_digest("files[].digest", &file.digest)?;
         }
         self.settings.validate()?;
@@ -592,11 +635,105 @@ impl Contract for ServingHead {
     const NAME: &'static str = "serving-head";
     const VERSION: SchemaVersion = PUBLICATION_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_digest("policy.digest", &self.policy.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;
+        check_object_key("policy.object", &self.policy.object)?;
+        check_object_key("identity.object", &self.identity.object)?;
         check_id("incarnation", &self.incarnation)?;
+        if let Some(content) = &self.content {
+            check_id("content.publication_id", &content.publication_id)?;
+            check_object_key("content.manifest", &content.manifest)?;
+            if content.sequence == 0 {
+                return Err("content.sequence must be positive".into());
+            }
+        }
+        if let Some(lease) = &self.lease {
+            check_id("lease.holder", &lease.holder)?;
+            if lease.epoch == 0 {
+                return Err("lease.epoch must be positive".into());
+            }
+        }
+        check_unique("rejected_envelope_ids", &self.rejected_envelope_ids)?;
+        if self
+            .rejected_envelope_ids
+            .iter()
+            .any(|id| chain_position(id).is_none())
+        {
+            return Err("rejected_envelope_ids: an ID has no position".into());
+        }
         Ok(())
+    }
+}
+
+/// Closed set of safe refusal reasons for unreadable `settings` JSON so no
+/// document value can ever be interpolated into `ContractError::Invalid`.
+fn unreadable_reason(error: &serde_json::Error) -> &'static str {
+    let message = error.to_string();
+    if message.starts_with("number out of range") {
+        "number out of range"
+    } else if message.starts_with("recursion limit exceeded") {
+        "recursion limit exceeded"
+    } else {
+        match error.classify() {
+            serde_json::error::Category::Io => "io",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "eof",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A request names only what the schema declares, inside arrays and beside a `$ref`.
+    #[test]
+    fn names_only_reads_array_items_and_the_keywords_beside_a_reference() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "list": {"type": "array", "items": {"$ref": "#/$defs/item"}},
+                "empty_only": {"type": "array", "items": false},
+                "never": {"$ref": "#/$defs/never"},
+                "pinned": {"$ref": "#/$defs/item", "type": "object", "properties": {"k": {"type": "string"}}},
+                "pinned_union": {
+                    "$ref": "#/$defs/item",
+                    "anyOf": [{"type": "object"}],
+                    "properties": {"k": {"type": "string"}},
+                },
+            },
+            "$defs": {
+                "item": {"type": "object", "properties": {"k": {"type": "string"}, "é": {"type": "string"}}},
+                "never": false,
+            },
+        });
+        for (request, expected) in [
+            (json!({"list": [{"k": "x"}, {"é": "y"}]}), true),
+            (json!({"list": [{"k": "x"}, {"unknown": "y"}]}), false),
+            (json!({"list": [[]]}), false),
+            (json!({"empty_only": []}), true),
+            (json!({"empty_only": [{"unknown": 1}]}), false),
+            (json!({"never": "anything"}), false),
+            (json!({"pinned": {"k": "x"}}), true),
+            // Declared by the target, not by the keywords beside the reference.
+            (json!({"pinned": {"é": "x"}}), false),
+            (json!({"pinned_union": {"k": "x"}}), true),
+            // A union beside properties still enforces the sibling properties.
+            (json!({"pinned_union": {"é": "x"}}), false),
+        ] {
+            assert_eq!(
+                names_only(&request, &schema, &schema),
+                expected,
+                "{request}"
+            );
+        }
     }
 }

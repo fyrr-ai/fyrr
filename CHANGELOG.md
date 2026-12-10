@@ -9,6 +9,8 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A `fetch` cursor has a new form: one issued by another release answers `stale_cursor`;
+  fetch again without it. A cursor expires after 15 minutes anyway (#1066).
 - **Breaking:** `writer namespace copy` copies a namespace whose rights are synchronized
   (`permissions = "sync"` sources or a directory); it failed with `copy_inputs_unsupported`,
   which is gone. The copy carries the source's member, grant and directory snapshots,
@@ -38,6 +40,16 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   makes `fixed` a source whose synchronized rights it carries, fails with the new code
   `copy_source_unsupported`, and the copy prints `origin_scan_seconds`,
   `credentials_not_copied` and `recovery`
+  ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- `writer namespace recovery confirm --directory` clears a copy's SCIM `directory` entry
+  once the identity provider has provisioned the directory again, which no SCIM change
+  tells: it prints the directory object and digest it confirmed, and publishes an empty
+  directory first when no change arrived since the copy, whose SCIM API starts empty.
+  `writer namespace recovery accept-backup-rights` opens the gate with the rights the copy
+  carried, for when their reads will not come: a read that followed the copy keeps what it
+  read, also an empty grant set, and the gate keeps only `rights_as_of`, `copied_at` and
+  `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
+  new code `recovery_not_pending` when there is nothing to confirm or accept
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
 - **Breaking:** the content manifest and a prepared envelope record a digest for
   every file (`files[].digest`, `fragments[].files[].digest`): the SHA-256 root of
@@ -634,6 +646,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   ([#625](https://github.com/fyrr-ai/fyrr/issues/625)).
 
 ### Added
+
+- An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
+  `recall` body names the member that failed when it can, in a new optional `member`: a
+  path in the published input schema such as `caps[1].max`, never a value of the request.
+  MCP contract and HTTP API document 4.1 (#1085).
 
 - The writer writes a sidecar for each file above 1 MiB that it publishes,
   `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
@@ -1239,6 +1256,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`400 body_invalid`), as the documentation states: the body is one object. Before,
   a list was read as the fields of the request in their order, so `[null,[],["a"]]`
   deleted `a` and `[]` was `400 empty_request`.
+- The write API refuses a body in which an object, at any depth, names a member
+  twice (`400 body_invalid`), as the reader's JSON routes refuse one. Before, a
+  row or the settings kept the last of the repeated members, so
+  `{"id":"a","text":"t","text":"u"}` was written with the text `u`.
 - A content batch whose Arrow schema names a field twice, at the top or inside
   `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
   read the first column of that name and ignored the other, which another reader of the

@@ -812,6 +812,8 @@ class ErrorBody(TypedDict):
     """The body of an error answer of the reader and of the writer's namespace routes."""
     error: str
     """A code that [`docs/http-api.md`](../docs/http-api.md) lists."""
+    member: NotRequired[str | None]
+    """With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body."""
 
 
 # How much text a hit carries.

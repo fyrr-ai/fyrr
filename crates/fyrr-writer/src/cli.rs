@@ -157,6 +157,11 @@ pub enum NamespaceAction {
         #[arg(long)]
         to_config: std::path::PathBuf,
     },
+    /// The recovery gate of a copy: its ways out that only an operator takes.
+    Recovery {
+        #[command(subcommand)]
+        action: RecoveryAction,
+    },
     /// List the namespaces of the storage root, in name order: a name is listed
     /// while any object exists under it, so a namespace whose deletion has not
     /// finished is listed.
@@ -165,6 +170,24 @@ pub enum NamespaceAction {
         #[arg(long, value_parser = namespace_prefix)]
         prefix: Option<String>,
     },
+}
+
+/// The operator's ways out of a copy's recovery gate.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum RecoveryAction {
+    /// Confirm that the SCIM directory holds what the identity provider
+    /// provisioned since the copy, run after its full re-provision: the gate
+    /// stops waiting for it. With no SCIM change since the copy, an empty
+    /// directory is published first.
+    Confirm {
+        /// The directory: the only read an operator confirms.
+        #[arg(long, required = true)]
+        directory: bool,
+    },
+    /// Serve the rights the copy carried, for when the reads they came from
+    /// will not come: a read that followed the copy keeps what it read. The
+    /// gate opens, and `writer status` keeps when the rights were read.
+    AcceptBackupRights,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -345,6 +368,18 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
                 };
                 runtime_command(runtime, crate::commit::copy(config, &to))
             }
+            WriterCommand::Namespace {
+                action:
+                    NamespaceAction::Recovery {
+                        action: RecoveryAction::Confirm { .. },
+                    },
+            } => runtime_command(runtime, crate::recovery::confirm_directory(config)),
+            WriterCommand::Namespace {
+                action:
+                    NamespaceAction::Recovery {
+                        action: RecoveryAction::AcceptBackupRights,
+                    },
+            } => runtime_command(runtime, crate::recovery::accept_backup_rights(config)),
             WriterCommand::Namespace {
                 action: NamespaceAction::List { prefix },
             } => runtime_command(runtime, async {

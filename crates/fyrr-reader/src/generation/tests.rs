@@ -91,20 +91,97 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     )
     .unwrap()
     .config;
-    let manifest: ContentManifest = serde_json::from_str(include_str!(
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
+    let uuid = manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == "vector_idx")
+        .unwrap()
+        .uuid
+        .clone();
+    manifest.files.push(fyrr_core::envelope::FileRef {
+        path: format!("_indices/{uuid}/index.idx"),
+        size_bytes: 16 * 1024 * 1024,
+        digest: fyrr_core::pages::digest(b""),
+    });
+    let total = 1024 * 1024;
+    let cold_pages =
+        usize::try_from(PreparationReservation::cold_bytes(&config, &manifest, 1).div_ceil(4096))
+            .unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(total));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
     assert!(reservation.warm());
+    assert!(reservation.estimate_valid());
+    assert!(reservation.bytes() > cold_pages as u64 * PAGE_BYTES);
+    let warm_pages = usize::try_from(reservation.bytes() / PAGE_BYTES).unwrap();
     let held = reservation.clone();
-    assert!(!reservation.settle(reservation.bytes() + 1, 0).unwrap());
+    let shared_roots = Arc::new(tokio::sync::OnceCell::new());
+    shared_roots
+        .set(crate::search::VectorRoots {
+            segments: Vec::new(),
+            table: tokio::sync::OnceCell::new(),
+            degraded_permit: std::sync::OnceLock::new(),
+        })
+        .unwrap();
+    let sibling_owner = Arc::clone(&shared_roots);
+    let (warm, excess) = reservation.settle(reservation.bytes() + 1, 0).unwrap();
+    assert!(!warm);
     assert!(!held.warm(), "all workers observe cold degradation");
+    assert!(!held.estimate_valid());
+    let excess = excess.expect("degraded settle returns excess warm permit");
+    shared_roots
+        .get()
+        .unwrap()
+        .degraded_permit
+        .set(excess)
+        .unwrap();
+    drop(shared_roots);
+    assert_eq!(
+        held.bytes(),
+        cold_pages as u64 * PAGE_BYTES,
+        "reservation itself drops to cold_bytes"
+    );
+    assert_eq!(
+        pool.available_permits(),
+        total - warm_pages,
+        "excess warm permits stay held while a sibling worker still owns the roots"
+    );
+    drop(sibling_owner);
+    assert_eq!(
+        pool.available_permits(),
+        total - cold_pages,
+        "excess warm permits return once the last root owner drops"
+    );
     assert!(
-        held.upgrade(pool).is_err(),
+        held.upgrade(pool.clone()).is_err(),
         "a known bad estimate cannot allocate the same roots on a later warming retry"
     );
+    drop((reservation, held));
+    assert_eq!(pool.available_permits(), total);
+
+    // An upgraded cold-to-warm reservation also returns all warm delta permits on degradation.
+    let tight = Arc::new(tokio::sync::Semaphore::new(cold_pages));
+    let cold = PreparationReservation::acquire(&config, &manifest, 1, tight.clone()).unwrap();
+    assert!(!cold.warm());
+    let additional =
+        usize::try_from(cold.warm_bytes.saturating_sub(cold.bytes()).div_ceil(4096)).unwrap();
+    assert!(additional > 0);
+    tight.add_permits(additional);
+    let upgraded = cold.upgrade(tight.clone()).unwrap();
+    assert_eq!(tight.available_permits(), 0);
+    let (warm, excess) = upgraded.settle(upgraded.bytes() + 1, 0).unwrap();
+    assert!(!warm && !upgraded.warm() && !upgraded.estimate_valid());
+    assert_eq!(upgraded.bytes(), cold_pages as u64 * PAGE_BYTES);
+    assert_eq!(
+        tight.available_permits(),
+        0,
+        "excess permits stay held until the caller drops them with the roots"
+    );
+    drop(excess);
+    assert_eq!(tight.available_permits(), additional);
 }
 
 /// A second subject's admission settles again after searches grew the roots'
@@ -146,7 +223,7 @@ fn settling_returns_the_claim_beyond_the_roots() {
     assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
     let cold = PreparationReservation::cold_bytes(&config, &manifest, rows);
     let roots = 1024 * 1024;
-    assert!(reservation.settle(roots, 0).unwrap());
+    assert!(reservation.settle(roots, 0).unwrap().0);
     assert!(reservation.warm() && !reservation.unsettled());
     let kept = pages(cold + roots + scratch);
     assert!(kept < pages(warm));
@@ -163,7 +240,7 @@ fn settling_returns_the_claim_beyond_the_roots() {
         let reservation =
             PreparationReservation::acquire(&config, &manifest, rows, pool.clone()).unwrap();
         assert_eq!(reservation.bytes(), pages(warm) * PAGE_BYTES);
-        assert!(reservation.settle(roots, table).unwrap());
+        assert!(reservation.settle(roots, table).unwrap().0);
         (reservation.table_room(), reservation.bytes() / PAGE_BYTES)
     };
     // Fragments of 2,000 and 8,000 rows and one past a container, 2 segments.
@@ -195,10 +272,10 @@ fn only_the_first_settlement_decides() {
     .unwrap();
     let pool = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool).unwrap();
-    assert!(reservation.settle(0, 0).unwrap());
+    assert!(reservation.settle(0, 0).unwrap().0);
     let settled = reservation.bytes();
     // Alone, this size degrades (see the test above).
-    assert!(reservation.settle(settled + 1, 0).unwrap());
+    assert!(reservation.settle(settled + 1, 0).unwrap().0);
     assert!(reservation.warm());
     assert_eq!(
         reservation.bytes(),
@@ -389,4 +466,38 @@ fn a_replaced_namespace_gets_its_own_session_or_the_handover() {
     let new = NativeSession::acquire(roomy, needed, 0, Some(old.clone()), "second").unwrap();
     assert!(!Arc::ptr_eq(&new, &old));
     assert_eq!(new.bytes(), 160 * mib);
+}
+
+#[test]
+fn native_session_retries_with_smaller_capacity_under_concurrent_claim() {
+    let mib = 1024 * 1024u64;
+    let pool = MemoryPool {
+        cap: 200 * mib,
+        permits: Arc::new(tokio::sync::Semaphore::new(
+            (200 * mib / PAGE_BYTES) as usize,
+        )),
+        spent: Default::default(),
+    };
+    let mut stolen = None;
+    let contender = pool.clone();
+    let session = NativeSession::acquire_with(
+        pool.clone(),
+        (100 * mib, 60 * mib),
+        40 * mib,
+        None,
+        "first",
+        || {
+            if stolen.is_none() {
+                stolen = contender.try_claim(80 * mib);
+            }
+        },
+    )
+    .unwrap();
+    assert!(stolen.is_some());
+    // 200 MiB - 80 MiB stolen - 40 MiB warm reserve = 80 MiB valid smaller session.
+    assert_eq!(session.bytes(), 80 * mib);
+    assert_eq!(
+        pool.permits.available_permits() as u64 * PAGE_BYTES,
+        40 * mib
+    );
 }

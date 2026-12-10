@@ -13,11 +13,7 @@ const QUOTED_MIN: usize = 8;
 
 fuzz_target!(|data: &[u8]| {
     let values = string_values(data);
-    // Known: a section vector element beyond `f32` parses to an infinity,
-    // which validation accepts and the writer writes as `null` (fuzz/README.md).
-    if !overflows_f32(data) {
-        check::<ConnectorBatch>(data, &values);
-    }
+    check::<ConnectorBatch>(data, &values);
     check::<CursorState>(data, &values);
 });
 
@@ -81,18 +77,4 @@ fn marked(value: &str, keys: &[String]) -> bool {
         && value
             .chars()
             .any(|c| c.is_control() || (!c.is_ascii() && c != '…'))
-}
-
-/// Whether a section of a parsed batch holds a vector element that is not
-/// finite as an `f32`.
-fn overflows_f32(data: &[u8]) -> bool {
-    use fyrr_core::connector::BatchBody;
-    parse_contract::<ConnectorBatch>(data).is_ok_and(|batch| match batch.body {
-        BatchBody::DocumentChanges { changes } => changes
-            .iter()
-            .flat_map(|change| &change.sections)
-            .flat_map(|section| section.vector.iter().flatten())
-            .any(|element| !element.is_finite()),
-        _ => false,
-    })
 }

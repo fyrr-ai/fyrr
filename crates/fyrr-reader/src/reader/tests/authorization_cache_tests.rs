@@ -134,7 +134,7 @@ fn writer(config: &std::path::Path, args: &[&str]) {
 async fn request(
     service: &crate::serve::McpService,
     subject: &crate::auth::AuthenticatedSubject,
-    args: &SearchInput,
+    args: &QueryRequest,
 ) -> serde_json::Value {
     let reply = cache_test_enqueue(
         service,
@@ -275,7 +275,8 @@ async fn maps_come_with_the_first_dense_search(
     let cache = &reader.admission_cache;
     // The fixture's first document.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let search = |body: serde_json::Value| -> SearchInput { serde_json::from_value(body).unwrap() };
+    let search =
+        |body: serde_json::Value| -> QueryRequest { serde_json::from_value(body).unwrap() };
     let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
     let (mut first, mut second) = (
         reader.worker().await.unwrap(),
@@ -538,7 +539,7 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     let reader = PreparedReader::open(&over_http(config)).await.unwrap();
     let (cache, hooks) = (reader.admission_cache.clone(), reader.test_hooks.clone());
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let dense: SearchInput =
+    let dense: QueryRequest =
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
     let service = crate::serve::start(reader).await.unwrap();
     let call = || ToolCall::Search(Box::new(dense.clone()));
@@ -595,7 +596,7 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
     let hidden = data.with_extension("hidden");
     std::fs::rename(&data, &hidden).unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
     args.members.sub_queries = Some(vec![
         serde_json::from_value(
             serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5}),
@@ -631,7 +632,7 @@ async fn sub_query_stages_count_each_request_once(
     let mut worker = reader.worker().await.unwrap();
     worker.bind_subject(subject, true).await.unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let mut args: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
     let sub = serde_json::json!({"query": "fixture query", "vector": vector, "limit": 5});
     args.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 2]);
     let answer = worker.search(&args).await.unwrap();
@@ -706,7 +707,7 @@ async fn no_claim_waits_for_a_dense_search(
 ) {
     let mut config = over_http(config);
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
-    let dense: SearchInput =
+    let dense: QueryRequest =
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
     // Eight sub-queries by vector, or by text without a live embedding.
     let batch = |text: bool| {
@@ -715,7 +716,7 @@ async fn no_claim_waits_for_a_dense_search(
         } else {
             serde_json::json!({"vector": vector, "limit": 1})
         };
-        let mut batch: SearchInput = serde_json::from_value(serde_json::json!({})).unwrap();
+        let mut batch: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
         batch.members.sub_queries = Some(vec![serde_json::from_value(sub).unwrap(); 8]);
         batch
     };
@@ -924,7 +925,7 @@ struct CachePressure {
 async fn hold_cache_budget(
     service: &crate::serve::McpService,
     subjects: &[crate::auth::AuthenticatedSubject],
-    args: &SearchInput,
+    args: &QueryRequest,
     cache: &Arc<std::sync::Mutex<AuthorizationCache>>,
     exact: &[serde_json::Value],
     exact_filters: &[serde_json::Value],
@@ -995,12 +996,8 @@ async fn authorization_cache_budget_on_storage() {
     let config_path = std::path::PathBuf::from(std::env::var_os("FYRR_TEST_CACHE_CONFIG").unwrap());
     let config = fyrr_core::config::load(&config_path).unwrap().config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
-    // Workers clone the generation's opened version: creating one reads
-    // nothing, and a read on the empty mirror counts for its worker alone.
-    // The first worker builds the stdio subject's admission into the cache
-    // (`open` leaves it empty); the next ones bind the cached one. Opening
-    // counts the content rows (#780), which reads the data files, so this
-    // reader keeps nothing in its mirror and every read is a cold one.
+    // The first worker reuses the stdio subject's admission and opened version.
+    // Without a mirror, a subsequent cold read counts for its worker alone.
     {
         let mut unmirrored = config.clone();
         unmirrored.reader.mirror_max_bytes = 0;
@@ -1010,13 +1007,13 @@ async fn authorization_cache_budget_on_storage() {
         // The stdio subject's maps are ready before any request, in the opened
         // reader and in its workers.
         assert!(reader.maps_enabled && reader.admission.maps.is_some());
-        let builds_admission = reader.worker().await.unwrap();
-        assert!(builds_admission.maps_enabled);
         let before = reader.mirror.totals();
         let (first, second) = (
             reader.worker().await.unwrap(),
             reader.worker().await.unwrap(),
         );
+        assert!(first.maps_enabled);
+        assert!(Arc::ptr_eq(&reader.admission, &first.admission));
         assert_eq!(reader.mirror.totals(), before, "a worker opens no version");
         assert_eq!(first.mirror.counters(), Default::default());
         let mut scan = first.dataset.scan();
@@ -1033,7 +1030,7 @@ async fn authorization_cache_budget_on_storage() {
     let mut manifest = reader.manifest.as_ref().clone();
     let old_publication = manifest.publication_id.clone();
     let mut subjects = cache_subjects(&config, &head.identity);
-    let args: SearchInput = serde_json::from_value(serde_json::json!({
+    let args: QueryRequest = serde_json::from_value(serde_json::json!({
         "query":"fixture query", "sources":["allowed", "denied"], "limit":10,
         "exclude":[{"source_id":"allowed", "root_id":"cache-next.txt"}],
     }))
@@ -1259,12 +1256,14 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     publish("denied");
 
     let (store, root) = namespace_store(&config).unwrap();
-    let head = read_contract(store.as_ref(), &root.join("head.json"))
+    let kept = store.clone();
+    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
         .await
         .unwrap();
     let new = PreparedReader::open_shared(
         &config,
         Some((
+            (store, root),
             Arc::downgrade(&old.native_session),
             old.mirror.clone(),
             old.admission_cache.clone(),
@@ -1275,10 +1274,13 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
             head,
         )),
         old.preparation_budget.clone(),
+        AUTHORIZATION_CACHE_MAX_BYTES,
         None,
     )
     .await
     .unwrap();
+    // The new generation reads its head through the backend it was given.
+    assert!(Arc::ptr_eq(&new.control_backend, &kept));
     assert_ne!(new.manifest.incarnation, old.manifest.incarnation);
     assert_eq!(new.manifest.lance_version, old.manifest.lance_version);
     assert_eq!(new.head.identity, old.head.identity);

@@ -37,6 +37,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
                 config: Arc::new(config.clone()),
                 admission: admission.clone(),
                 service: service.clone(),
+                room_reply: None,
             }),
             tokio::sync::mpsc::unbounded_channel().0,
         )),
@@ -52,7 +53,6 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
             .unwrap(),
         auth: Some(crate::auth::Authenticator::new(&Arc::new(config.clone())).unwrap()),
         config: Arc::new(config),
-        permits: Arc::new(Semaphore::new(MAX_REQUESTS_IN_FLIGHT)),
         controls: Arc::new(Semaphore::new(MAX_CONTROLS_IN_FLIGHT)),
         control_limits: Arc::new(Mutex::new(ControlLimits {
             subjects: Windows::default(),
@@ -358,6 +358,7 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
             config: Arc::new(config),
             admission,
             service,
+            room_reply: None,
         }),
         tokio::sync::mpsc::unbounded_channel().0,
     );

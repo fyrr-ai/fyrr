@@ -42,14 +42,13 @@ pub struct Sidecar {
 /// built by the writer. It is shared by every namespace the process writes.
 pub const SIDECAR_BUDGET_BYTES: usize = 64 << 20;
 
-/// [`SIDECAR_BUDGET_BYTES`]; debug builds take `FYRR_TEST_SIDECAR_BUDGET_BYTES`
-/// instead, so that a test can make it small.
+/// [`SIDECAR_BUDGET_BYTES`]; debug builds take
+/// [`Knob::SidecarBudgetBytes`](fyrr_core::knobs::Knob::SidecarBudgetBytes) instead, so that a
+/// test can make it small.
 pub fn budget_bytes() -> usize {
-    let forced = cfg!(debug_assertions)
-        .then(|| std::env::var("FYRR_TEST_SIDECAR_BUDGET_BYTES").ok())
-        .flatten()
-        .and_then(|bytes| bytes.parse().ok());
-    forced.unwrap_or(SIDECAR_BUDGET_BYTES)
+    fyrr_core::knobs::Knob::SidecarBudgetBytes
+        .value()
+        .unwrap_or(SIDECAR_BUDGET_BYTES)
 }
 
 /// The sidecar budget of this process, in bytes. A permit is taken without
@@ -102,11 +101,11 @@ impl Default for Recorder {
 }
 
 // shortcut: an object that is written but never published (an aborted commit,
-// a file Lance cleans up, a fragment a worker prepares in this process) stays
-// recorded until the recorder holds LIMIT entries, and is then forgotten with
-// every other: a publication reads back the files it misses, and counts them in
-// `fyrr_writer_file_read_backs_total`. Forget an object on delete when that
-// counter shows such reads.
+// a file Lance cleans up) stays recorded until the recorder holds LIMIT entries,
+// and is then forgotten with every other: a publication reads back the files it
+// misses, and counts them in `fyrr_writer_file_read_backs_total`. Forget an
+// object on delete when that counter shows such reads. A fragment this process
+// stages for the API is taken when it is bound (`take_under`).
 const LIMIT: usize = 1 << 16;
 
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
@@ -119,6 +118,12 @@ pub fn enable() {
 /// What was written at `path` through this process's recorder, forgotten once taken.
 pub fn take(path: &str) -> Option<Written> {
     RECORDER.get()?.take(path)
+}
+
+/// What was written at `path` of the dataset at `uri` (as `dataset_uri` names
+/// it) through this process's recorder, forgotten once taken.
+pub fn take_under(uri: &str, path: &str) -> Option<Written> {
+    take(&format!("{}{path}", dataset_prefix(uri)?))
 }
 
 /// Gives back the budget of the sidecars kept for objects recorded at least

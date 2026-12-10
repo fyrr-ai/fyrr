@@ -11,6 +11,8 @@ use crate::limits::mcp::*;
 /// comparison of a field with a value. At most [`MAX_FILTER_NODES`] nodes in
 /// [`MAX_FILTER_DEPTH`] levels. It is read from the request in one pass that
 /// stops at the first bound it exceeds.
+// The doc above is the published schema's description. The pass walks a
+// `Value`: the filter's JSON is read whole before it.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Filter {
@@ -25,6 +27,7 @@ pub enum Filter {
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES), extend("x-maxUtf8Bytes" = MAX_NAME_BYTES))]
     pub field: String,
     pub op: Op,
     pub value: Value,
@@ -124,7 +127,7 @@ impl Filter {
             }
             value => scalar(value),
         };
-        if bounded_text(&comparison.field, 128) && value_fits {
+        if bounded_text(&comparison.field, MAX_NAME_BYTES) && value_fits {
             Ok(Self::Compare(comparison))
         } else {
             Err("filter comparison is out of bounds")

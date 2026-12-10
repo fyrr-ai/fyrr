@@ -2,146 +2,15 @@
 use super::hosts::{host_command, publication};
 use super::incremental_source::{fixture, publish, publish_initial};
 use super::mcp::Mcp;
+use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, user};
 use super::*;
 use reqwest::{Client, Method};
-use std::time::{Duration, Instant};
-const USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
+use std::time::Duration;
 const GROUP: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
 const EXT: &str = "urn:fyrr:params:scim:schemas:extension:identity:2.0:User";
-const SCIM_TOKEN: &str = "owned-fixture-scim-token-only";
-const OP_TOKEN: &str = "owned-fixture-operator-token-only";
 
-struct Service {
-    child: std::process::Child,
-    endpoint: String,
-    client: Client,
-    /// The service's storage requests (`FYRR_OBJECT_STORE_DIAGNOSTICS`).
-    log: PathBuf,
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
-            .status();
-        let until = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < until {
-            if self.child.try_wait().unwrap().is_some() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-impl Service {
-    async fn start(config: &Path, root: &Path) -> Self {
-        let text = std::fs::read_to_string(config).unwrap();
-        // Started again: as configured the first time.
-        let address = match text.split_once("[writer.serve.admin]\nlisten='") {
-            Some((_, rest)) => rest.split('\'').next().unwrap().to_owned(),
-            None => Self::configure(config),
-        };
-        Self::spawn(config, root, &address).await
-    }
-    fn configure(config: &Path) -> String {
-        let address = free_address();
-        // The case advances the clock by days: a worker that this made due would write
-        // envelopes, which the maintenance beside it publishes instead of going on
-        // with what it deletes.
-        let text = std::fs::read_to_string(config)
-            .unwrap()
-            .replace_exactly(
-                "\"]\n[sources.scope]",
-                "\"]\n[sources.intervals]\ncontent='90d'\nreconcile='90d'\n[sources.scope]",
-                2,
-            )
-            .replace_exactly(
-                "permissions='5m'\nmembers='5m'",
-                "content='90d'\nreconcile='90d'\npermissions='90d'\nmembers='90d'",
-                1,
-            );
-        assert_eq!(text.matches("content='90d'").count(), 3);
-        std::fs::write(config, format!("{text}\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n[writer.commit]\ncoalescing_timer='10m'\n[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n")).unwrap();
-        address.to_string()
-    }
-    async fn spawn(config: &Path, root: &Path, address: &str) -> Self {
-        let log = root.join("service-storage.jsonl");
-        let child = super::hosts::worker_command(config)
-            .args(["writer", "serve", "--jobs", "1"])
-            .env("SCIM_TOKEN", SCIM_TOKEN)
-            .env("OP_TOKEN", OP_TOKEN)
-            .env("FYRR_OBJECT_STORE_DIAGNOSTICS", &log)
-            .stdout(std::fs::File::create(root.join("service.stdout")).unwrap())
-            .stderr(std::fs::File::create(root.join("service.stderr")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut service = Self {
-            child,
-            log,
-            endpoint: format!("http://{address}"),
-            client: Client::builder()
-                .timeout(Duration::from_secs(40))
-                .build()
-                .unwrap(),
-        };
-        wait_until_async(
-            "the writer answers SCIM",
-            Duration::from_secs(5),
-            Duration::from_millis(50),
-            async || {
-                let status = ready_request(
-                    &mut service.child,
-                    &root.join("service.stderr"),
-                    service
-                        .client
-                        .get(format!(
-                            "{}/scim/v2/ServiceProviderConfig",
-                            service.endpoint
-                        ))
-                        .bearer_auth(SCIM_TOKEN),
-                )
-                .await;
-                status.filter(|status| status.is_success()).ok_or(status)
-            },
-        )
-        .await;
-        service
-    }
-    async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Value,
-        version: Option<&str>,
-        status: u16,
-    ) -> Value {
-        let mut request = self
-            .client
-            .request(method, format!("{}{path}", self.endpoint))
-            .bearer_auth(SCIM_TOKEN);
-        if let Some(version) = version {
-            request = request.header("If-Match", version);
-        }
-        if !body.is_null() {
-            request = request.json(&body);
-        }
-        let response = request.send().await.unwrap();
-        let actual = response.status().as_u16();
-        let bytes = response.bytes().await.unwrap();
-        assert_eq!(actual, status, "{}", String::from_utf8_lossy(&bytes));
-        if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap()
-        }
-    }
-}
 fn patch(ops: Value) -> Value {
     json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":ops})
-}
-fn user(email: &str) -> Value {
-    json!({"schemas":[USER],"userName":email,"active":true,"emails":[{"value":email,"primary":true,"type":"work"}]})
 }
 fn path(resource: &Value, users: bool) -> String {
     format!(
@@ -258,6 +127,67 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     super::hosts::worker_sync(&worker, &["incremental", "--kind", "members"]);
     publish(&commit);
     assert!(state(&commit).await.identity.generation > before.generation);
+}
+
+/// A SCIM change whose head write storage takes, but answers only after the
+/// change's 30 s deadline, is published, and the client is told so (#1116): a
+/// `503` would tell the provider that nothing changed while the user it made
+/// is stored.
+#[tokio::test]
+#[ignore = "writer HTTP and real S3; scripts/ci"]
+async fn identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3()
+ {
+    let (worker, commit, root) = super::incremental_source::fixture_on(Backend::S3);
+    publish_initial(&worker, &commit, &root);
+    // Configured once, then served through a proxy that holds the response of
+    // the head write that publishes the change.
+    drop(Service::start(&commit, &root).await);
+    let before = state(&commit).await.identity.generation;
+    let (gate, hook) = super::boundary::RequestGate::new(move |request, body, after| {
+        after
+            && request.starts_with("PUT ")
+            && request.contains("/head.json")
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|head| head["identity"]["generation"] == before + 1)
+    });
+    let (endpoint, _proxy) = super::boundary::proxy_at_boundary(
+        std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap(),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        hook,
+    );
+    let fault = super::boundary::proxied(&commit, &endpoint);
+    let service = Service::start(&fault, &root).await;
+    let held = std::thread::spawn(move || {
+        gate.entered();
+        std::thread::sleep(Duration::from_secs(35));
+        gate.release();
+        gate
+    });
+    // The answer is checked last: before it, that the change is published.
+    let response = service
+        .client
+        .post(format!("{}/scim/v2/Users", service.endpoint))
+        .bearer_auth(SCIM_TOKEN)
+        .json(&user("held@example.test"))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let created: Value = response.json().await.unwrap_or(Value::Null);
+    drop(held.join().unwrap());
+    let generation = state(&commit).await.identity.generation;
+    let listed = service
+        .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+        .await;
+    let names: Vec<_> = (listed["Resources"].as_array().unwrap().iter())
+        .map(|user| user["userName"].clone())
+        .collect();
+    assert_eq!(
+        (generation, names),
+        (before + 1, vec![json!("held@example.test")])
+    );
+    assert_eq!(status, 201, "{created}");
+    assert_eq!(listed["Resources"][0]["id"], created["id"]);
 }
 
 #[tokio::test]
@@ -1139,69 +1069,60 @@ impl Service {
     }
 }
 
-/// Asserts the storage requests of one SCIM call against their budget by
-/// method, and keeps the report for CI.
-#[allow(clippy::print_stderr)]
-fn scim_budget(call: &str, requests: &[String], budget: &[(&str, usize)]) {
-    let count = |method: &str| {
-        requests
-            .iter()
-            .filter(|r| r.split(' ').next() == Some(method))
-            .count()
-    };
-    let report = format!(
-        "budget SCIM {call}: {}\n{}\n",
-        budget
-            .iter()
-            .map(|(method, allowed)| format!("{} {method} (budget {allowed})", count(method)))
-            .collect::<Vec<_>>()
-            .join(", "),
-        requests.join("\n")
-    );
-    eprint!("{report}");
-    if let Some(directory) = std::env::var_os("FYRR_CI_LOG_DIR") {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(Path::new(&directory).join("storage-budget.txt"))
-            .and_then(|mut file| file.write_all(report.as_bytes()))
-            .unwrap();
-    }
-    for (method, allowed) in budget {
-        assert!(count(method) <= *allowed, "{report}");
-    }
-    // Each stored identity input is read at most once a call.
-    for kind in ["identity", "directory snapshot", "directory state"] {
-        let reads = requests
-            .iter()
-            .filter(|r| **r == format!("GET {kind}"))
-            .count();
-        assert!(reads <= 1, "{kind} read {reads} times\n{report}");
-    }
-    let methods: Vec<&str> = budget.iter().map(|(method, _)| *method).collect();
-    assert!(
-        requests
-            .iter()
-            .all(|r| methods.contains(&r.split(' ').next().unwrap())),
-        "{report}"
-    );
-}
+/// The storage requests of a SCIM change that is published: the snapshot, the
+/// state, the identity and the source's members read once each, and the
+/// snapshot, the state and the identity written.
+const PUBLISHED: &[(&str, usize)] = &[
+    ("GET directory snapshot", 1),
+    ("GET directory state", 1),
+    ("GET head.json", 2),
+    ("GET identity", 1),
+    ("GET members", 1),
+    ("PUT directory snapshot", 1),
+    ("PUT directory state", 1),
+    ("PUT head.json", 3),
+    ("PUT identity", 1),
+];
 
-/// The storage requests of SCIM calls on `backend`: a changed `PATCH`, the same
-/// `PATCH` again, which changes nothing, and a point read of the user. Each is
+/// The storage requests of SCIM calls by method and kind of object, measured
+/// on main: a `PATCH` that adds a member to a group, a changed `PATCH` of a user,
+/// the same `PATCH` again, which changes nothing, and a point read of the user.
+/// Each stored identity input is read at most once a call.
+const SCIM_REQUESTS: [(&str, &[(&str, usize)]); 4] = [
+    ("PATCH Groups/{id} members", PUBLISHED),
+    ("PATCH Users/{id}, changed", PUBLISHED),
+    (
+        "PATCH Users/{id}, unchanged",
+        &[
+            ("GET directory snapshot", 1),
+            ("GET directory state", 1),
+            ("GET head.json", 2),
+            ("GET identity", 1),
+            ("PUT head.json", 2),
+        ],
+    ),
+    (
+        "GET Users/{id}",
+        &[
+            ("GET directory snapshot", 1),
+            ("GET directory state", 1),
+            ("GET head.json", 1),
+        ],
+    ),
+];
+
+/// The storage requests of SCIM calls on `backend` (`SCIM_REQUESTS`). Each is
 /// counted from a quiet log to its answer: a published change wakes the source
-/// workers, whose requests the same log records. `main`
-/// (db916e65) made 8 `GET` and 6 `PUT`, 5 and 2, and 3 `GET`: the changed
-/// `PATCH` read the directory snapshot three times, twice the one it had read,
-/// then the one it had just written. A failed call logs its closed code and the
-/// kind of resource, nothing that names a user; a refused token logs nothing.
+/// workers, whose requests the same log records. A failed call logs its closed
+/// code and the kind of resource, nothing that names a user; a refused token
+/// logs nothing.
 async fn scim_requests_on(backend: Option<Backend>) {
     let (worker, commit, root) = match backend {
         Some(backend) => super::incremental_source::fixture_on(backend),
         None => fixture(),
     };
     publish_initial(&worker, &commit, &root);
+    std::fs::write(&commit, super::boundary::unrenewed(&commit)).unwrap();
     let service = Service::start(&commit, &root).await;
     let first = service
         .request(
@@ -1212,7 +1133,7 @@ async fn scim_requests_on(backend: Option<Backend>) {
             201,
         )
         .await;
-    service
+    let second = service
         .request(
             Method::POST,
             "/scim/v2/Users",
@@ -1221,6 +1142,28 @@ async fn scim_requests_on(backend: Option<Backend>) {
             201,
         )
         .await;
+    let group = json!({"schemas":[GROUP],"displayName":"team","members":[{"value":first["id"],"type":"User"}]});
+    let group = service
+        .request(Method::POST, "/scim/v2/Groups", group, None, 201)
+        .await;
+    let mut calls = Vec::new();
+    let member =
+        json!([{"op":"add","path":"members","value":[{"value":second["id"],"type":"User"}]}]);
+    let mark = service.quiet().await;
+    service
+        .request(
+            Method::PATCH,
+            &path(&group, false),
+            patch(member),
+            Some(version(&group)),
+            200,
+        )
+        .await;
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
     let mark = service.quiet().await;
     let changed = service
@@ -1232,10 +1175,11 @@ async fn scim_requests_on(backend: Option<Backend>) {
             200,
         )
         .await;
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("PATCH, changed", &requests, &[("GET", 6), ("PUT", 6)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let mark = service.quiet().await;
     service
         .request(
@@ -1246,19 +1190,24 @@ async fn scim_requests_on(backend: Option<Backend>) {
             200,
         )
         .await;
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("PATCH, unchanged", &requests, &[("GET", 5), ("PUT", 2)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
     let mark = service.quiet().await;
     let read = service
         .request(Method::GET, &path(&first, true), Value::Null, None, 200)
         .await;
     assert_eq!(read["displayName"], "First");
-    let requests = service
-        .requests_between(&commit, mark, service.mark())
-        .await;
-    scim_budget("GET Users/{id}", &requests, &[("GET", 3)]);
+    calls.push(
+        service
+            .requests_between(&commit, mark, service.mark())
+            .await,
+    );
+    for ((call, measured), requests) in SCIM_REQUESTS.iter().zip(&calls) {
+        super::boundary::as_measured(&format!("SCIM {call}"), requests, measured);
+    }
     // A stale version, and an unknown resource.
     service
         .request(

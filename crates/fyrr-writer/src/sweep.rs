@@ -52,7 +52,11 @@ async fn pass(config: &Config, found: &mpsc::Sender<Found>) {
     let names = match list(config).await {
         Ok(names) => names,
         Err(error) => {
-            eprintln!("writer_service event=sweep_failed code={}", error.as_str());
+            eprintln!(
+                "writer_service event=sweep_failed code={}{}",
+                error.as_str(),
+                error.cause_field()
+            );
             return;
         }
     };

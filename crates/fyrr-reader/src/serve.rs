@@ -3,8 +3,10 @@ use crate::error::*;
 use crate::search::PreparedReader;
 use crate::telemetry::{emit, micros};
 use futures::{StreamExt, stream::FuturesUnordered};
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::mcp::{
-    AggregateInput, FetchInput, ListFiltersInput, RecallInput, SearchInput, ToolError,
+    AggregateInput, FetchInput, ListFiltersInput, Member, RecallInput, Refused, SearchInput,
+    ToolError,
 };
 use lance_io::object_store::WrappingObjectStore;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
@@ -319,7 +321,7 @@ fn grant(head: &fyrr_core::publication::ServingHead) -> Grant {
 /// request performs its normal binding. The cleanup ends within 1 s, as under
 /// load: a mask that never finished is never served, and the next request
 /// binds again.
-async fn clean_up(reader: &mut PreparedReader) -> Option<fyrr_core::publication::ServingHead> {
+async fn clean_up(reader: &mut PreparedReader) -> Option<Arc<fyrr_core::publication::ServingHead>> {
     let mut read = None;
     let cleanup = async {
         #[cfg(test)]

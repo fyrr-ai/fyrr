@@ -2,7 +2,8 @@
 //! strings drawn from the characters that break text handling (whitespace of
 //! every kind, controls, quotes, escapes, multibyte and combining characters).
 //! Built for tests only: the dev-only `test-clock` feature, which shipping
-//! builds refuse, makes it available to the other crates' tests.
+//! builds refuse, makes it available to the other crates' tests, and the
+//! `testgen` feature to this crate's integration tests.
 
 /// splitmix64: a seeded stream of numbers.
 #[derive(Debug)]
@@ -38,7 +39,7 @@ impl Rng {
 
     /// True with probability `p`.
     pub fn chance(&mut self, p: f64) -> bool {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 100.0 < p * 100.0
+        ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64) < p
     }
 
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
@@ -96,6 +97,90 @@ impl Rng {
             .map(|_| self.next_u64().to_le_bytes()[0])
             .collect()
     }
+
+    /// A string that carries `marker`: repeated past [`Self::size`] around
+    /// `edge` bytes, between drawn text, or after one character. An empty
+    /// marker is carried by any string.
+    pub fn carrying(&mut self, marker: &str, edge: usize) -> String {
+        match self.below(4) {
+            0 => marker.repeat(1 + self.size(edge) / marker.len().max(1)),
+            1 => format!("{}{marker}{}", self.text(3), self.text(3)),
+            _ => format!("x{marker}"),
+        }
+    }
+
+    /// `with` in place of one of the first 400 strings of `document`, an
+    /// object key or a string value.
+    pub fn plant(&mut self, document: &mut serde_json::Value, with: &str) {
+        let initial = self.index(400);
+        let mut at = initial;
+        if !replace_string(document, &mut at, with) {
+            // The walk counted every string down from `initial`.
+            let count = initial - at;
+            if count > 0 {
+                let mut target = self.index(count);
+                replace_string(document, &mut target, with);
+            }
+        }
+    }
+
+    /// Four times in ten, one to three bytes of `bytes` deleted, replaced,
+    /// inserted or cut off.
+    pub fn damage(&mut self, bytes: &mut Vec<u8>) {
+        if bytes.is_empty() || !self.chance(0.4) {
+            return;
+        }
+        for _ in 0..self.between(1, 3) {
+            let at = self.index(bytes.len());
+            match self.below(4) {
+                0 => drop(bytes.remove(at)),
+                1 => bytes[at] = self.next_u64().to_le_bytes()[0],
+                2 => bytes.insert(at, *self.pick(b"\"{}[],:0e-.\\ \x00\xff")),
+                _ => bytes.truncate(at),
+            }
+            if bytes.is_empty() {
+                break;
+            }
+        }
+    }
+}
+
+/// Replaces the `n`th string of `value`, an object key or a string value, in
+/// the order of a walk; else counts `n` down by the strings it has.
+fn replace_string(value: &mut serde_json::Value, n: &mut usize, with: &str) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            if *n == 0 {
+                with.clone_into(text);
+                return true;
+            }
+            *n -= 1;
+        }
+        Value::Array(items) => {
+            return items.iter_mut().any(|item| replace_string(item, n, with));
+        }
+        Value::Object(members) => {
+            let mut renamed = None;
+            for (key, member) in members.iter_mut() {
+                if *n == 0 {
+                    renamed = Some(key.clone());
+                    break;
+                }
+                *n -= 1;
+                if replace_string(member, n, with) {
+                    return true;
+                }
+            }
+            if let Some(key) = renamed {
+                let member = members.remove(&key).unwrap_or(Value::Null);
+                members.insert(with.to_owned(), member);
+                return true;
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 /// Unicode `White_Space`, and two characters that look like it and are not.
@@ -125,3 +210,44 @@ const MULTIBYTE: &[char] = &[
     '１',
 ];
 const ASCII: &[char] = &['a', 'z', 'A', 'Z', '0', '9', 'f', 'F', 'g'];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_of_the_generators() {
+        let mut rng = Rng::new(7);
+        // An empty marker is carried without a division by zero.
+        for _ in 0..64 {
+            rng.carrying("", 5);
+        }
+        assert!((0..64).all(|_| rng.chance(1.0)) && !(0..64).any(|_| rng.chance(0.0)));
+        // The nth string of a walk is replaced, an object key or a value.
+        use serde_json::json;
+        let document = json!({"a": "é", "b": {"c": ["d"]}});
+        let planted = |n| {
+            let mut copy = document.clone();
+            assert!(replace_string(&mut copy, &mut { n }, "X"));
+            copy
+        };
+        assert_eq!(planted(0), json!({"X": "é", "b": {"c": ["d"]}}));
+        assert_eq!(planted(1), json!({"a": "X", "b": {"c": ["d"]}}));
+        assert_eq!(planted(2), json!({"a": "é", "X": {"c": ["d"]}}));
+        assert_eq!(planted(3), json!({"a": "é", "b": {"X": ["d"]}}));
+        assert_eq!(planted(4), json!({"a": "é", "b": {"c": ["X"]}}));
+        assert!(!replace_string(&mut document.clone(), &mut 5, "X"));
+        // A document of fewer strings than the draw is still planted into, and
+        // an empty one or an empty input is left alone.
+        for seed in 0..64 {
+            let mut rng = Rng::new(seed);
+            let mut single = json!("a");
+            rng.plant(&mut single, "X");
+            assert_eq!(single, json!("X"));
+            let mut none = json!([1, null]);
+            rng.plant(&mut none, "X");
+            assert_eq!(none, json!([1, null]));
+            rng.damage(&mut Vec::new());
+        }
+    }
+}

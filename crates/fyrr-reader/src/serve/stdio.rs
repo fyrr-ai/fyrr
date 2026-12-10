@@ -74,7 +74,7 @@ where
                 if duplicate {
                     // rmcp tracks requests by ID too; never let a duplicate overwrite
                     // an executing request's cancellation or response ownership.
-                    let mut result = tool_error(Busy);
+                    let mut result = tool_error(Busy, None);
                     result.result_type = None;
                     self.inner
                         .send(ServerJsonRpcMessage::Response(JsonRpcResponse {

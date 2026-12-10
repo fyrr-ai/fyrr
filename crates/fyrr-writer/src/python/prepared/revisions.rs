@@ -34,7 +34,8 @@ fn presence_only(doc: &fyrr_core::envelope::EnvelopeDocument) -> bool {
 /// The pending envelopes of one source, read once into a summary, with the
 /// store they are read from and the configuration the summary is built under.
 pub(super) struct PendingRevisions {
-    paths: Arc<Vec<Path>>,
+    /// The pending envelopes, each with the size of its object.
+    paths: Arc<Vec<(Path, u64)>>,
     source: String,
     store: Arc<dyn ObjectStore>,
     /// The command's index of envelope bodies.
@@ -51,7 +52,7 @@ pub(super) struct PendingRevisions {
 }
 impl PendingRevisions {
     pub(super) fn new(
-        paths: Arc<Vec<Path>>,
+        paths: Arc<Vec<(Path, u64)>>,
         source: String,
         store: Arc<dyn ObjectStore>,
         bodies: Arc<Index>,
@@ -98,42 +99,53 @@ impl PendingRevisions {
 
     /// A summary of the pending envelopes, each asked of storage now: one
     /// whose e-tag changed since it was read is read again, so a summary never
-    /// mixes versions of an object read at different moments.
+    /// mixes versions of an object read at different moments. A run of them is
+    /// asked at once, as the committer reads envelopes; each is then taken in
+    /// their order.
     async fn summarized(&self) -> Result<Index> {
         let index = Index::command(&self.config)?;
-        for path in self.paths.iter() {
-            let envelope = self.body(path).await?;
-            if envelope.source_id != self.source {
-                continue;
-            }
-            let EnvelopePayload::Content(payload) = envelope.payload else {
-                continue;
-            };
-            let sequence = envelope.sequence;
-            for doc in &payload.documents {
-                let old: Option<Summary> = index.get(Evidence::PendingRevision, &doc.root_id)?;
-                let mut new = old.clone();
-                if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
-                    let revision = if doc.intent == DocumentIntent::Delete {
-                        None
-                    } else {
-                        doc.source_revision.clone()
-                    };
-                    let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                    new = Some((sequence, revision, rows));
+        let mut rest = self.paths.as_slice();
+        while !rest.is_empty() {
+            let (run, after) =
+                rest.split_at(crate::commit::run_of(rest.iter().map(|(_, size)| *size)));
+            rest = after;
+            let bodies =
+                futures::future::join_all(run.iter().map(|(path, _)| self.body(path))).await;
+            for envelope in bodies {
+                let envelope = envelope?;
+                if envelope.source_id != self.source {
+                    continue;
                 }
-                if !presence_only(doc)
-                    && let Some((.., rows)) = &mut new
-                {
-                    let item = rows.get_or_insert((0, 0));
-                    if sequence > item.0 {
-                        *item = (sequence, doc.records as u64);
+                let EnvelopePayload::Content(payload) = envelope.payload else {
+                    continue;
+                };
+                let sequence = envelope.sequence;
+                for doc in &payload.documents {
+                    let old: Option<Summary> =
+                        index.get(Evidence::PendingRevision, &doc.root_id)?;
+                    let mut new = old.clone();
+                    if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                        let revision = if doc.intent == DocumentIntent::Delete {
+                            None
+                        } else {
+                            doc.source_revision.clone()
+                        };
+                        let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                        new = Some((sequence, revision, rows));
                     }
-                }
-                if new != old
-                    && let Some(new) = &new
-                {
-                    index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                    if !presence_only(doc)
+                        && let Some((.., rows)) = &mut new
+                    {
+                        let item = rows.get_or_insert((0, 0));
+                        if sequence > item.0 {
+                            *item = (sequence, doc.records as u64);
+                        }
+                    }
+                    if new != old
+                        && let Some(new) = &new
+                    {
+                        index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
+                    }
                 }
             }
         }
@@ -412,7 +424,10 @@ impl Preparation<'_> {
             .boxed();
         let effective_pending = pending.clone();
         let pending_stream = futures::stream::iter(
-            revision_paths.iter().cloned().collect::<Vec<_>>(),
+            revision_paths
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
         )
         .then(move |path| {
             let source = source_pending.clone();
@@ -601,7 +616,7 @@ mod tests {
                     .unwrap();
             }
             let pending = PendingRevisions::new(
-                Arc::new(paths),
+                Arc::new(paths.into_iter().map(|path| (path, 0)).collect()),
                 template.source_id.clone(),
                 store.clone(),
                 bodies,
@@ -680,6 +695,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The summary asks storage for its envelopes in runs as the committer
+    /// reads them: up to 8 at once, but one whose size is not known (a link
+    /// read by ID, counted as `MAX_ENVELOPE_BYTES`) alone.
+    #[tokio::test]
+    async fn a_summary_asks_an_envelope_of_unknown_size_alone() {
+        let (config, _root) = crate::lease::tests::local_config("summary-runs");
+        let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let template: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../../../fixtures/contracts/prepared-envelope/content.json"
+        ))
+        .unwrap();
+        let mut paths = Vec::new();
+        let mut seed = Vec::new();
+        for sequence in 1..=3 {
+            let mut envelope = template.clone();
+            envelope.namespace.clone_from(&config.namespace.name);
+            envelope.sequence = sequence;
+            envelope.envelope_id = fyrr_core::envelope::leased_envelope_id(
+                &envelope.namespace,
+                &envelope.source_id,
+                envelope.kind,
+                envelope.sequence,
+                envelope.rejection_generation,
+                envelope.cursor.start.as_deref(),
+                0,
+            );
+            envelope.validate().unwrap();
+            let path = namespace
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", envelope.envelope_id));
+            seed.push((path.clone(), fyrr_core::write_contract(&envelope)));
+            paths.push(path);
+        }
+        fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
+        // The reads waiting at once now, and at most; each waits 20 ms.
+        let counts: Arc<[std::sync::atomic::AtomicUsize; 2]> = Arc::default();
+        let counted = counts.clone();
+        let hooked: Arc<dyn ObjectStore> = Arc::new(
+            fyrr_reader::storage::hooked::Hooked::new(store).on_get(move |inner, path, options| {
+                let counted = counted.clone();
+                async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    let now = counted[0].fetch_add(1, SeqCst) + 1;
+                    counted[1].fetch_max(now, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    let got = inner.get_opts(&path, options).await;
+                    counted[0].fetch_sub(1, SeqCst);
+                    got
+                }
+            }),
+        );
+        let most = |sizes: [u64; 3]| {
+            let pending = PendingRevisions::new(
+                Arc::new(paths.iter().cloned().zip(sizes).collect()),
+                template.source_id.clone(),
+                hooked.clone(),
+                Arc::new(Index::command(&config).unwrap()),
+                Arc::default(),
+                config.clone(),
+            );
+            let counts = counts.clone();
+            async move {
+                counts[1].store(0, std::sync::atomic::Ordering::SeqCst);
+                pending.pending_rows().await.unwrap();
+                counts[1].load(std::sync::atomic::Ordering::SeqCst)
+            }
+        };
+        assert_eq!(most([1, 1, 1]).await, 3, "known sizes are read together");
+        let unknown = fyrr_core::limits::MAX_ENVELOPE_BYTES;
+        assert_eq!(most([1, unknown, 1]).await, 1, "one of unknown size alone");
+    }
+
     #[tokio::test]
     async fn pending_revision_overflow_keeps_exact_unsigned_overlays_without_rescans() {
         let (config, root) = crate::lease::tests::local_config("revision-overflow");
@@ -756,7 +844,7 @@ mod tests {
         fyrr_reader::storage::test_store::seed_local_fixture(&config, seed).unwrap();
         let bodies = Arc::new(Index::command(&config).unwrap());
         let pending = PendingRevisions::new(
-            Arc::new(paths.clone()),
+            Arc::new(paths.iter().map(|path| (path.clone(), 0)).collect()),
             tail.source_id,
             store.clone(),
             bodies,

@@ -74,6 +74,17 @@ impl NativeSession {
         existing: Option<Arc<Self>>,
         incarnation: &str,
     ) -> Result<Arc<Self>> {
+        Self::acquire_with(pool, needed, warm_bytes, existing, incarnation, || {})
+    }
+    fn acquire_with(
+        pool: MemoryPool,
+        needed: (u64, u64),
+        warm_bytes: u64,
+        existing: Option<Arc<Self>>,
+        incarnation: &str,
+        mut before_claim: impl FnMut(),
+    ) -> Result<Arc<Self>> {
+        const MAX_ATTEMPTS: usize = 8;
         let replaced = existing
             .as_ref()
             .is_some_and(|session| session.incarnation != incarnation);
@@ -87,27 +98,41 @@ impl NativeSession {
         // Claims precede caches. Leave one full next-generation warm claim free;
         // settlement is never credited before its permits actually return.
         let reserve = warm_bytes.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
-        let available =
-            (pool.permits.available_permits() as u64 * PAGE_BYTES).saturating_sub(reserve);
-        let capacity = Self::allocation(needed, available);
-        if let Some(session) = existing
-            && (capacity.0 < needed.0 || capacity.1 < needed.1)
-        {
-            // The old incarnation's session cannot serve this one. The drain
-            // releases it, and the open after it is the open of a restart.
-            if replaced {
-                return Err(PreparationBudgetExhausted);
+        let (capacity, permit) = {
+            let mut attempt = 0;
+            loop {
+                let available =
+                    (pool.permits.available_permits() as u64 * PAGE_BYTES).saturating_sub(reserve);
+                let capacity = Self::allocation(needed, available);
+                if let Some(session) = &existing
+                    && (capacity.0 < needed.0 || capacity.1 < needed.1)
+                {
+                    // The old incarnation's session cannot serve this one. The drain
+                    // releases it, and the open after it is the open of a restart.
+                    if replaced {
+                        return Err(PreparationBudgetExhausted);
+                    }
+                    let alone = Self::allocation(
+                        needed,
+                        pool.cap.saturating_sub(reserve.saturating_mul(2)),
+                    );
+                    if alone.0 >= needed.0 && alone.1 >= needed.1 {
+                        return Err(PreparationBudgetExhausted);
+                    }
+                    // Draining cannot cure this shortfall. Keep the indexed session.
+                    return Ok(session.clone());
+                }
+                before_claim();
+                let total = capacity.0.saturating_add(capacity.1);
+                if let Some(permit) = pool.try_claim(total) {
+                    break (capacity, permit);
+                }
+                attempt += 1;
+                if attempt >= MAX_ATTEMPTS || u32::try_from(total.div_ceil(PAGE_BYTES)).is_err() {
+                    return Err(PreparationBudgetExhausted);
+                }
             }
-            let alone =
-                Self::allocation(needed, pool.cap.saturating_sub(reserve.saturating_mul(2)));
-            if alone.0 >= needed.0 && alone.1 >= needed.1 {
-                return Err(PreparationBudgetExhausted);
-            }
-            // Draining cannot cure this shortfall. Keep the indexed session.
-            return Ok(session);
-        }
-        let total = capacity.0.saturating_add(capacity.1);
-        let permit = pool.try_claim(total).ok_or(PreparationBudgetExhausted)?;
+        };
         Ok(Arc::new(Self {
             session: Arc::new(lance::session::Session::new(
                 usize::try_from(capacity.0).map_err(|_| PreparationBudgetExhausted)?,
@@ -359,6 +384,11 @@ impl PreparationReservation {
     pub(crate) fn warm(&self) -> bool {
         self.warm.load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Whether the reservation's warm estimate is still trusted for warming.
+    fn estimate_valid(&self) -> bool {
+        self.estimate_valid
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     /// Whether the claim for opening the vector index is still held.
     pub(crate) fn unsettled(&self) -> bool {
         self.warm() && !self.settled.load(std::sync::atomic::Ordering::Acquire)
@@ -398,10 +428,7 @@ impl PreparationReservation {
         self: &Arc<Self>,
         pool: Arc<tokio::sync::Semaphore>,
     ) -> Result<Arc<Self>> {
-        if !self
-            .estimate_valid
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !self.estimate_valid() {
             return Err(PreparationBudgetExhausted);
         }
         if self.warm() {
@@ -443,11 +470,19 @@ impl PreparationReservation {
     /// 6 for small data files) less headroom than on main for as long as the
     /// generation serves: less for the other namespaces of an HTTP reader and
     /// for the next generation of a handover.
+    /// On Cold degradation (`Ok((false, Some(excess)))`), the excess warm
+    /// permit is returned rather than dropped immediately so the caller can
+    /// bind its lifetime to the shared `VectorRoots` until every worker drops
+    /// them.
     // Bounded numeric accounting at the loss site.
-    pub(crate) fn settle(&self, roots: u64, table: u64) -> Result<bool> {
+    pub(crate) fn settle(
+        &self,
+        roots: u64,
+        table: u64,
+    ) -> Result<(bool, Option<tokio::sync::OwnedSemaphorePermit>)> {
         let mut permit = self.permit.lock().map_err(|_| StorageUnavailable)?;
         if self.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            return Ok(self.warm());
+            return Ok((self.warm(), None));
         }
         let required = self.cold_bytes.saturating_add(roots).div_ceil(PAGE_BYTES);
         let claimed = permit.num_permits();
@@ -466,7 +501,14 @@ impl PreparationReservation {
                     (claimed as u64 + base) * PAGE_BYTES
                 ));
             }
-            return Ok(false);
+            let retained = self
+                .cold_bytes
+                .div_ceil(PAGE_BYTES)
+                .saturating_sub(base)
+                .min(claimed as u64);
+            let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
+            let excess = permit.split(claimed - retained);
+            return Ok((false, excess));
         }
         // Retain additional scratch growth allowance, capped by the original
         // envelope. This never borrows extra permits after allocating roots.
@@ -493,7 +535,7 @@ impl PreparationReservation {
         };
         let retained = usize::try_from(retained).map_err(|_| StorageUnavailable)?;
         drop(permit.split(claimed - retained));
-        Ok(true)
+        Ok((true, None))
     }
     // Fixed telemetry loss reason and numeric dimensions only.
     fn degraded(reserved_bytes: u64, budget_bytes: u64) {

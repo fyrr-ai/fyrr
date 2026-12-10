@@ -77,20 +77,19 @@ fn changes(
     }
     changes.extend(deletes.into_iter().map(|id| change(ChangeOp::Delete, id)));
     let source = api_source();
-    for change in &changes {
-        match crate::prepare::quarantine_reason(config, &source, change) {
-            None => {}
-            Some("document_oversized") => return Err(ApiError::DOCUMENT_TOO_LARGE),
-            Some(_) => return Err(ApiError::DOCUMENT_INVALID),
-        }
-    }
-    let mut changes: Vec<_> = changes
+    let mut changes = changes
         .into_iter()
         .map(|change| {
-            let condition = conditions.remove(&change.root_id);
-            ContentChange::Write(Box::new(change), condition)
+            let judged = Judged::new(config, &source, change);
+            match judged.verdict {
+                None => {}
+                Some("document_oversized") => return Err(ApiError::DOCUMENT_TOO_LARGE),
+                Some(_) => return Err(ApiError::DOCUMENT_INVALID),
+            }
+            let condition = conditions.remove(&judged.change.root_id);
+            Ok(ContentChange::Write(judged, condition))
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     changes.extend(patches.into_iter().map(|(root_id, patch)| {
         let condition = conditions.remove(&root_id);
         ContentChange::Present(EnvelopeDocument {
@@ -109,8 +108,9 @@ fn changes(
     changes.extend(filter_writes.map(|writes| ContentChange::Where(Box::new(writes))));
     crate::prepare::check_atomic(config, &source, &changes, attributes)?;
     // A delete states it too: its marker tells that this request wrote it.
+    // Its verdict stands: a delete's revision is never weighed.
     for change in &mut changes {
-        if let ContentChange::Write(change, _) = change
+        if let ContentChange::Write(Judged { change, .. }, _) = change
             && change.op == ChangeOp::Delete
         {
             change.source_revision = Some(revision.to_owned());
@@ -422,7 +422,6 @@ pub(super) async fn execute(
             // rows then take these vectors: no call follows the publication.
             let calls = crate::prepare::texts_to_embed(
                 &request.config,
-                &api_source(),
                 &request.changes,
                 &request.attributes,
             )?;
@@ -475,7 +474,7 @@ fn touches(anything: bool, changes: &[ContentChange]) -> super::order::Touches {
     let mut documents = std::collections::BTreeSet::new();
     for change in changes {
         match change {
-            ContentChange::Write(change, _) => documents.insert(change.root_id.clone()),
+            ContentChange::Write(judged, _) => documents.insert(judged.change.root_id.clone()),
             ContentChange::Present(document) => documents.insert(document.root_id.clone()),
             ContentChange::Where(_) => return Touches::All,
         };

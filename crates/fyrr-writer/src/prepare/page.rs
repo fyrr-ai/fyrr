@@ -83,7 +83,7 @@ pub(super) async fn stage(
 ) -> Result<ContentPayload> {
     let (store, root) = namespace_store(config)?;
     for change in &changes {
-        let ContentChange::Write(change, _) = change else {
+        let ContentChange::Write(Judged { change, .. }, _) = change else {
             continue;
         };
         if source.provider == "local-files"
@@ -98,10 +98,9 @@ pub(super) async fn stage(
             return Err(WriterError::LocalFilesReadersInvalid);
         }
     }
-    // Each change is judged once, as it is written: the texts it sends to embed
-    // and the rows it writes follow the same verdict.
-    let verdicts = verdicts(config, source, &changes);
-    let embedding_texts = section_texts(&changes, &verdicts);
+    // Each change was judged once, when it was made: the texts it sends to embed
+    // and the rows it writes follow that verdict.
+    let embedding_texts = section_texts(&changes);
     let mut embedded = cache.embed(&embedding_texts).await?.into_iter();
     let filled;
     let attributes = if config
@@ -116,9 +115,11 @@ pub(super) async fn stage(
     } else {
         attributes
     };
+    let hasher = fyrr_reader::storage::Hasher::new(config);
     let page = Page {
         config,
         source,
+        tokens: crate::apply::SourceTokens::new(config, &hasher, &source.id),
         store: &store,
         root: &root,
         base_head,
@@ -127,8 +128,8 @@ pub(super) async fn stage(
         staged,
     };
     let mut rows = PageRows::default();
-    for (change, verdict) in changes.into_iter().zip(verdicts) {
-        rows.append(&page, change, verdict, &mut embedded)?;
+    for change in changes {
+        rows.append(&page, change, &mut embedded)?;
     }
     let fragments = rows.columns.fragments(&page).await?;
     Ok(ContentPayload {
@@ -146,6 +147,8 @@ pub(super) async fn stage(
 struct Page<'a> {
     config: &'a Config,
     source: &'a fyrr_core::config::SourceConfig,
+    /// The reader and container tokens of the source, for every row of the page.
+    tokens: crate::apply::SourceTokens<'a>,
     store: &'a Arc<dyn ObjectStore>,
     root: &'a Path,
     base_head: &'a Option<BaseHead>,
@@ -184,29 +187,15 @@ struct RowColumns {
     /// The typed columns of a connector's rows; an API request brings its own.
     typed: Option<AttributeColumns>,
 }
-/// Why each change is quarantined, if it is: what [`stage`] judges it by.
-fn verdicts(
-    config: &Config,
-    source: &fyrr_core::config::SourceConfig,
-    changes: &[ContentChange],
-) -> Vec<Option<&'static str>> {
-    changes
-        .iter()
-        .map(|change| match change {
-            ContentChange::Write(change, _) => quarantine_reason(config, source, change),
-            ContentChange::Present(_) | ContentChange::Where(_) => None,
-        })
-        .collect()
-}
-
 /// The texts of the sections without a vector of the upserts that are not
 /// quarantined, chunk by chunk: what [`stage`] embeds of the documents.
-fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) -> Vec<&'a str> {
+fn section_texts(changes: &[ContentChange]) -> Vec<&str> {
     changes
         .iter()
-        .zip(verdicts)
-        .filter_map(|(change, verdict)| match change {
-            ContentChange::Write(change, _) if verdict.is_none() => Some(change),
+        .filter_map(|change| match change {
+            ContentChange::Write(Judged { change, verdict }, _) if verdict.is_none() => {
+                Some(change)
+            }
             ContentChange::Write(..) | ContentChange::Present(_) | ContentChange::Where(_) => None,
         })
         .filter(|change| change.op == ChangeOp::Upsert)
@@ -221,11 +210,10 @@ fn section_texts<'a>(changes: &'a [ContentChange], verdicts: &[Option<&str>]) ->
 /// source. For a caller that embeds them before, as [`stage`] would.
 pub(crate) fn texts_to_embed<'a>(
     config: &Config,
-    source: &fyrr_core::config::SourceConfig,
     changes: &'a [ContentChange],
     attributes: &'a [(String, ArrayRef)],
 ) -> Result<Vec<Vec<&'a str>>> {
-    let mut calls = vec![section_texts(changes, &verdicts(config, source, changes))];
+    let mut calls = vec![section_texts(changes)];
     for unfilled in unfilled(config, attributes)? {
         let strings = attributes[unfilled.from].1.as_any();
         let strings = strings.downcast_ref::<StringArray>();
@@ -361,11 +349,12 @@ impl PageRows {
         &mut self,
         page: &Page<'_>,
         change: ContentChange,
-        verdict: Option<&'static str>,
         embedded: &mut impl Iterator<Item = Vec<f32>>,
     ) -> Result<()> {
-        let (change, condition) = match change {
-            ContentChange::Write(change, condition) => (*change, condition),
+        let (change, verdict, condition) = match change {
+            ContentChange::Write(Judged { change, verdict }, condition) => {
+                (*change, verdict, condition)
+            }
             ContentChange::Present(document) => {
                 self.documents.push(document);
                 return Ok(());
@@ -481,7 +470,6 @@ impl<'a> DocumentRows<'a> {
                 tokens: None,
             });
         }
-        let config = page.config;
         let mut base = serde_json::to_value(&common).map_err(|_| WriterError::DocumentInvalid)?;
         base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
             revision: change.source_revision.clone(),
@@ -498,12 +486,7 @@ impl<'a> DocumentRows<'a> {
             } else {
                 Some(crate::apply::PermissionState {
                     revision: change.permission_revision.clone(),
-                    readers: crate::apply::permission_readers(
-                        config,
-                        &source.id,
-                        &change.readers,
-                        &change.containers,
-                    )?,
+                    readers: page.tokens.readers(&change.readers, &change.containers)?,
                     containers: change.containers.clone(),
                 })
             },
@@ -512,9 +495,7 @@ impl<'a> DocumentRows<'a> {
         let tokens = if change.sections.iter().any(|s| s.readers.is_none()) {
             let mut tokens = section_tokens(page, &change.readers)?;
             for container in &change.containers {
-                tokens.push(crate::apply::container_token(
-                    config, &source.id, container,
-                )?);
+                tokens.push(page.tokens.container(container)?);
             }
             Some(tokens)
         } else {
@@ -569,7 +550,7 @@ fn section_tokens(page: &Page<'_>, readers: &[String]) -> Result<Vec<String>> {
     };
     readers
         .iter()
-        .map(|token| crate::apply::reader_token(page.config, &source.id, token))
+        .map(|token| page.tokens.token(token))
         .collect()
 }
 impl RowColumns {
@@ -722,7 +703,8 @@ impl RowColumns {
                 .iter()
                 .map(|file| format!("data/{}", file.path))
                 .collect();
-            let (files, binding) = bind_files(store.as_ref(), root, &paths).await?;
+            let (files, binding) =
+                bind_files(store.as_ref(), root, &paths, Some(uri.as_str())).await?;
             fragments.push(PreparedFragment {
                 digest: binding,
                 rows: fragment.physical_rows.unwrap_or(0) as u64,
@@ -770,9 +752,11 @@ mod tests {
         .unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (root, staged) = (Path::from("tokens"), Arc::default());
+        let hasher = fyrr_reader::storage::Hasher::new(&config);
         let page = Page {
             config: &config,
             source: &source,
+            tokens: crate::apply::SourceTokens::new(&config, &hasher, "s"),
             store: &store,
             root: &root,
             base_head: &None,
@@ -796,13 +780,13 @@ mod tests {
             WriterError::DocumentRevisionMissing
         );
 
-        let reader = crate::apply::reader_token(&config, "s", "usr:other").unwrap();
-        let container = crate::apply::container_token(&config, "s", "space-1").unwrap();
+        let reader = page.tokens.token("usr:other").unwrap();
+        let container = page.tokens.container("space-1").unwrap();
         assert_eq!(columns.readers[0], [reader.clone(), container]);
         assert_eq!(columns.readers[1], std::slice::from_ref(&reader));
-        let permission =
-            crate::apply::permission_readers(&config, "s", &change.readers, &change.containers)
-                .unwrap();
+        let permission = (page.tokens)
+            .readers(&change.readers, &change.containers)
+            .unwrap();
         for (row, own) in columns.metadata.iter().zip([None, Some(vec![reader])]) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(
@@ -839,7 +823,10 @@ mod tests {
         .unwrap();
         let mut cache =
             WriterEmbedding::open_shared(&config, "files", Arc::default(), Arc::default()).unwrap();
-        let changes = vec![ContentChange::Write(Box::new(change), None)];
+        let changes = vec![ContentChange::Write(
+            Judged::new(&config, &config.sources[0], change),
+            None,
+        )];
         let refused = stage(
             &config,
             &config.sources[0],

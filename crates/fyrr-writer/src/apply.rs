@@ -28,20 +28,18 @@ pub(crate) struct Applied {
     pub deleted: u64,
 }
 
-pub(crate) use content_apply::content;
+pub(crate) use content_apply::{StepState, content, content_state};
 pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;
 pub(crate) use reconcile::{part_of, reconcile};
+pub(crate) use row_state::{DocumentState, PermissionState, keys_filter, rows_filter};
 pub(crate) use row_state::{
-    DocumentState, PermissionState, container_token, keys_filter, rows_filter, states,
+    OWN_READERS, effective_readers, has_readers, marker_row, own_readers, with_patch, with_state,
+    with_typed,
 };
-pub(crate) use row_state::{
-    OWN_READERS, SourceTokens, effective_readers, has_readers, marker_row, own_readers, with_patch,
-    with_state, with_typed,
-};
-pub use row_state::{permission_readers, reader_token, state, state_source, strings, tokens};
-pub(crate) use staged::{check_table, valid_vector, verified_staged, verify_files};
+pub use row_state::{SourceTokens, state, state_source, strings, tokens};
+pub(crate) use staged::{check_table, staged_name, valid_vector, verified_staged, verify_files};
 #[cfg(test)]
 pub(crate) use steps::STEP_ROWS;
 pub(crate) use steps::{
@@ -61,6 +59,7 @@ use fyrr_reader::storage::{namespace_store, sql};
 use lance::Dataset;
 #[cfg(test)]
 use lance::dataset::WriteParams;
+use lance::table::format::Fragment;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -125,7 +124,7 @@ pub(crate) async fn initial_deletes(
     config: &Config,
     envelope: &PreparedEnvelope,
     sequence: u64,
-) -> Result<Vec<serde_json::Value>> {
+) -> Result<Vec<Fragment>> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -533,6 +532,28 @@ mod tests {
             readers[&("root".to_owned(), last.clone())],
             [format!("tok:{last}")]
         );
+        // Within what a run has left: the readers of every row and the bytes
+        // of their tokens, or the read fails.
+        let dataset = Dataset::open(directory.to_str().unwrap()).await.unwrap();
+        let rows = states.len() as u64;
+        let bytes: u64 = readers.values().flatten().map(|t| t.len() as u64).sum();
+        let within = async |mut left: (u64, u64)| {
+            let (roots, of) = (["root".into()], ["root"].into());
+            let read = content_apply::state_within(&dataset, "one", &roots, &of, &mut left).await;
+            read.map(|(_, readers)| (readers.len(), left))
+        };
+        assert_eq!(within((rows, bytes)).await, Ok((states.len(), (0, 0))));
+        assert_eq!(
+            within((rows + 1, bytes + 2)).await,
+            Ok((states.len(), (1, 2)))
+        );
+        for left in [(rows - 1, u64::MAX), (u64::MAX, bytes - 1)] {
+            assert_eq!(
+                within(left).await,
+                Err(WriterError::ChangedRowScanFailed),
+                "{left:?}"
+            );
+        }
         let other = DocumentState {
             publication_sequence: 1,
             ..Default::default()
@@ -585,10 +606,7 @@ mod tests {
         let mut steps = Steps::default();
         steps.push(&config, batch).await.unwrap();
         let fragments = steps.finish(&config).await.unwrap();
-        let sizes: Vec<_> = fragments
-            .iter()
-            .map(|f| f["physical_rows"].as_u64().unwrap())
-            .collect();
+        let sizes: Vec<_> = fragments.iter().map(|f| f.physical_rows.unwrap()).collect();
         assert_eq!(
             sizes,
             [2, 2, 1],
@@ -617,7 +635,7 @@ mod tests {
             }
             let fragments = steps.finish(&config).await.unwrap();
             let sizes: Vec<_> = (fragments.iter())
-                .map(|f| f["physical_rows"].as_u64().unwrap())
+                .map(|f| f.physical_rows.unwrap())
                 .collect();
             assert_eq!(sizes, [2, 2, 1], "no column of a step is over its bound");
         }

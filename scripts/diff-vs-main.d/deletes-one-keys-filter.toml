@@ -79,3 +79,7 @@ run = ["writer", "commit"]
 name = "purge the denied rows"
 host = "commit"
 run = ["writer", "maintain"]
+
+[[expect]]
+match = '^commit content \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
+why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"

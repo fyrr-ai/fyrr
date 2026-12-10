@@ -10,10 +10,27 @@ use std::time::Duration;
 
 const CHILD: &str = "storage::local::tests::local_store_child_process";
 
+/// The pause, hold or sync record of `point`, under the stage names the
+/// process-kill tests set.
+pub(super) fn point(point: Point<'_>, path: &std::path::Path) {
+    // Stage names predate point names: `locked`, `unlinked` are not `Locked`, `Unlinked`.
+    match point {
+        Point::Staged => pause("staged"),
+        Point::Versioned => pause("versioned"),
+        Point::Renaming => pause("locked"),
+        Point::Published => pause("published"),
+        Point::Removed => pause("removed"),
+        Point::Batched => pause("unlinked"),
+        Point::Opened => hold("opened"),
+        Point::Synced(_) => synced(path),
+        _ => {}
+    }
+}
+
 /// Test-only fault point: with `FYRR_TEST_LOCAL_PAUSE_<STAGE>` set, a write
 /// announces the stage by creating the named file and then never returns, so
 /// its process can be killed exactly there.
-pub(super) fn pause(stage: &str) {
+fn pause(stage: &str) {
     let variable = format!("FYRR_TEST_LOCAL_PAUSE_{}", stage.to_uppercase());
     if let Some(marker) = std::env::var_os(variable) {
         std::fs::write(marker, b"").expect("announce the paused stage");
@@ -31,7 +48,7 @@ thread_local! {
 /// The same, of every thread: for a call that syncs on a blocking thread.
 static SYNCED_ANYWHERE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
-pub(super) fn synced(path: &std::path::Path) {
+fn synced(path: &std::path::Path) {
     SYNCED.with(|synced| synced.borrow_mut().push(path.to_owned()));
     SYNCED_ANYWHERE.lock().unwrap().push(path.to_owned());
 }
@@ -75,7 +92,7 @@ pub(super) fn directory_hook(directory: &std::path::Path) {
 /// Test-only gate: with `FYRR_TEST_LOCAL_HOLD_<STAGE>` set, a write announces
 /// the stage once by creating the named file and continues when the file
 /// with the added extension `go` appears.
-pub(super) fn hold(stage: &str) {
+fn hold(stage: &str) {
     let variable = format!("FYRR_TEST_LOCAL_HOLD_{}", stage.to_uppercase());
     let Some(marker) = std::env::var_os(variable).map(PathBuf::from) else {
         return;
@@ -1872,6 +1889,85 @@ async fn local_store_delete_removes_emptied_directories_up_to_the_namespace() {
     assert_eq!(listed.common_prefixes, [at(&store, "namespaces/kept")]);
     assert!(root.join("namespaces").exists());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Deleting a key no file can be at succeeds and changes nothing, as on S3: a
+/// name longer than the filesystem holds, a directory, and a key beneath a file,
+/// for Lance's files and for control objects alike.
+#[tokio::test]
+async fn local_store_delete_of_a_key_no_file_can_be_at_succeeds() {
+    let root = scratch("no-object");
+    let store = LocalStore::open(&root).unwrap();
+    let long = "l".repeat(256);
+    for base in ["namespaces/ns/dataset.lance/data", "namespaces/ns/leases"] {
+        store
+            .put(
+                &at(&store, &format!("{base}/dir/kept")),
+                b"{}".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        for key in [
+            format!("{base}/{long}"),
+            format!("{base}/{long}/x"),
+            format!("{base}/dir"),
+            format!("{base}/dir/kept/x"),
+        ] {
+            store.delete(&at(&store, &key)).await.unwrap();
+        }
+        assert_eq!(
+            std::fs::read(root.join(base).join("dir/kept")).unwrap(),
+            b"{}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A delete fails when a directory above the key is there but cannot be
+/// opened: the object may be in it, so nothing is acknowledged.
+#[tokio::test]
+async fn local_store_delete_below_a_directory_it_cannot_open_fails() {
+    if rustix::process::geteuid().is_root() {
+        return; // root opens a directory whatever its mode
+    }
+    let root = scratch("unopenable");
+    let store = LocalStore::open(&root).unwrap();
+    for base in ["namespaces/ns/dataset.lance/data", "namespaces/ns/leases"] {
+        let key = at(&store, &format!("{base}/a"));
+        store.put(&key, b"{}".to_vec().into()).await.unwrap();
+        let directory = root.join(base);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let deleted = store.delete(&key).await;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(deleted.is_err(), "{base}: {deleted:?}");
+        assert_eq!(std::fs::read(directory.join("a")).unwrap(), b"{}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A delete fails when the root path no longer names the held root, here
+/// because a directory above it became a file: the object is still in the
+/// held root.
+#[tokio::test]
+async fn local_store_delete_after_its_root_path_changed_fails() {
+    let above = scratch("moved-root");
+    let root = above.join("root");
+    std::fs::create_dir(&above).unwrap();
+    let store = LocalStore::open(&root).unwrap();
+    let key = at(&store, "namespaces/ns/dataset.lance/data/a.lance");
+    store.put(&key, b"{}".to_vec().into()).await.unwrap();
+    let moved = above.with_file_name(format!(
+        "{}-moved",
+        above.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::rename(&above, &moved).unwrap();
+    std::fs::write(&above, b"file").unwrap();
+    let deleted = store.delete(&key).await;
+    assert!(deleted.is_err(), "{deleted:?}");
+    let kept = moved.join("root/namespaces/ns/dataset.lance/data/a.lance");
+    assert_eq!(std::fs::read(kept).unwrap(), b"{}");
+    std::fs::remove_file(&above).unwrap();
+    std::fs::remove_dir_all(moved).unwrap();
 }
 
 /// A put whose directory a delete removed after the put opened it, as the

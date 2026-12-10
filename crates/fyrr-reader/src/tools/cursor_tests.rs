@@ -1,4 +1,17 @@
 use super::*;
+
+/// A cursor of `selector` at the position `after`, `offset`.
+fn cursor(selector: FetchSelector, after: (String, String, String), offset: usize) -> FetchCursor {
+    FetchCursor {
+        namespace: "n".into(),
+        subject: "s".into(),
+        content_version: 7,
+        expires: 9,
+        selector,
+        position: CursorPosition { after, offset },
+    }
+}
+
 #[test]
 fn list_cursor_maximum_identifiers_and_windows_fit_and_roundtrip() {
     let documents: Vec<_> = (0..5)
@@ -14,44 +27,62 @@ fn list_cursor_maximum_identifiers_and_windows_fit_and_roundtrip() {
             }),
         })
         .collect();
-    let legacy = CursorWire {
-        namespace: "n".repeat(63).into(),
-        subject: "s".repeat(71).into(),
+    let after = ("s".repeat(63), "\"".repeat(512), "\\".repeat(512));
+    let widest = FetchCursor {
+        namespace: "n".repeat(63),
+        subject: "s".repeat(71),
         content_version: u64::MAX,
         expires: i64::MAX,
-        uri: None,
-        source: None,
-        root: None,
-        after: Cow::Owned(("s".repeat(63), "\"".repeat(512), "\\".repeat(512))),
-        offset: usize::MAX,
-        documents: Some(Cow::Owned(documents.clone())),
-        document_index: 4,
+        ..cursor(
+            FetchSelector::Documents {
+                documents: documents.clone(),
+                index: 4,
+            },
+            after.clone(),
+            usize::MAX,
+        )
     };
-    let cursor = FetchCursor::try_from(legacy.clone()).unwrap();
-    let bytes = serde_json::to_vec(&cursor).unwrap();
-    assert_eq!(bytes, serde_json::to_vec(&legacy).unwrap());
+    let bytes = serde_json::to_vec(&widest).unwrap();
     assert!(
         bytes.len() + 65 <= fyrr_core::limits::mcp::MAX_CURSOR_BYTES,
         "{}",
         bytes.len() + 65
     );
     let decoded: FetchCursor = serde_json::from_slice(&bytes).unwrap();
-    let FetchCursor::Documents(decoded) = decoded else {
+    let FetchSelector::Documents {
+        documents: read,
+        index: 4,
+    } = decoded.selector
+    else {
         panic!("document cursor")
     };
-    assert_eq!(decoded.documents, documents);
-    assert_eq!(decoded.position.after, *legacy.after);
+    assert_eq!(read, documents);
+    assert_eq!(decoded.position.after, after);
+    assert_eq!(decoded.position.offset, usize::MAX);
 }
 
+/// Each selector reads back as written; a cursor of the form before one
+/// struct held them is refused, so it answers `stale_cursor`.
 #[test]
-fn cursor_wire_bytes_preserve_lookup_and_document_envelopes() {
-    const LEGACY_DOCUMENT: &str = concat!(
+fn every_selector_round_trips_and_the_earlier_form_is_refused() {
+    const EARLIER_DOCUMENT: &str = concat!(
         "{\"namespace\":\"n\",\"subject\":\"s\",\"content_version\":7,\"expires\"",
         ":9,\"uri\":null,\"source\":null,\"root\":null,\"after\":[\"a\",\"b\",\"c\"",
         "],\"offset\":2,\"documents\":\"AQMAc3JjBAByb290AQMAcmVjRwBzaGEyNT",
         "Y6MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD",
         "AwMDAwMDAwMDAwMDAwMDAwMDAwMAUAAAAAAwAAAA\"}",
     );
+    const EARLIER_ROOT: &str = concat!(
+        "{\"namespace\":\"n\",\"subject\":\"s\",\"content_version\":7,\"expires\"",
+        ":9,\"uri\":null,\"source\":\"src\",\"root\":\"root\",\"after\":",
+        "[\"a\",\"b\",\"c\"],\"offset\":2}",
+    );
+    for earlier in [EARLIER_DOCUMENT, EARLIER_ROOT] {
+        assert!(
+            serde_json::from_str::<FetchCursor>(earlier).is_err(),
+            "{earlier}"
+        );
+    }
 
     let document = FetchDocument {
         source_id: "src".into(),
@@ -64,46 +95,46 @@ fn cursor_wire_bytes_preserve_lookup_and_document_envelopes() {
             context: Some(3),
         }),
     };
-    let base = CursorWire {
-        namespace: "n".into(),
-        subject: "s".into(),
-        content_version: 7,
-        expires: 9,
-        uri: None,
-        source: None,
-        root: None,
-        after: Cow::Owned(("a".into(), "b".into(), "c".into())),
-        offset: 2,
-        documents: Some(Cow::Owned(vec![document])),
-        document_index: 0,
+    let other = FetchDocument {
+        source_id: "other".into(),
+        root_id: "other".into(),
+        window: None,
     };
-
-    assert_eq!(serde_json::to_string(&base).unwrap(), LEGACY_DOCUMENT);
-    let mut uri = base.clone();
-    uri.documents = None;
-    uri.uri = Some("https://example.test/\"x".into());
-    let mut root = base.clone();
-    root.documents = None;
-    root.source = Some("src".into());
-    root.root = Some("root".into());
-    let mut continuation = base.clone();
-    continuation
-        .documents
-        .as_mut()
-        .unwrap()
-        .to_mut()
-        .push(FetchDocument {
-            source_id: "other".into(),
-            root_id: "other".into(),
-            window: None,
-        });
-    continuation.document_index = 1;
-    for wire in [base, uri, root, continuation] {
-        let before = serde_json::to_vec(&wire).unwrap();
-        let cursor = FetchCursor::try_from(wire).unwrap();
-        assert_eq!(serde_json::to_vec(&cursor).unwrap(), before);
-        let decoded: FetchCursor = serde_json::from_slice(&before).unwrap();
-        assert_eq!(serde_json::to_vec(&decoded).unwrap(), before);
+    let at = || ("a".to_owned(), "b".to_owned(), "c".to_owned());
+    for written in [
+        cursor(
+            FetchSelector::Documents {
+                documents: vec![document.clone()],
+                index: 0,
+            },
+            at(),
+            2,
+        ),
+        cursor(
+            FetchSelector::Documents {
+                documents: vec![document, other],
+                index: 1,
+            },
+            Default::default(),
+            0,
+        ),
+        cursor(
+            FetchSelector::Uri("https://example.test/\"x".into()),
+            at(),
+            2,
+        ),
+        cursor(
+            FetchSelector::SourceRoot {
+                source: "src".into(),
+                root: "root".into(),
+            },
+            at(),
+            0,
+        ),
+    ] {
+        let bytes = serde_json::to_vec(&written).unwrap();
+        let read: FetchCursor = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&read).unwrap(), bytes);
     }
 }
 
@@ -141,20 +172,12 @@ fn generated_documents(rng: &mut fyrr_core::testgen::Rng) -> Vec<FetchDocument> 
 
 /// The cursor of `documents`, as written.
 fn documents_cursor(documents: Vec<FetchDocument>) -> String {
-    let wire = CursorWire {
-        namespace: "n".into(),
-        subject: "s".into(),
-        content_version: 7,
-        expires: 9,
-        uri: None,
-        source: None,
-        root: None,
-        after: Cow::Owned(("a".into(), "b".into(), "c".into())),
-        offset: 2,
-        documents: Some(Cow::Owned(documents)),
-        document_index: 0,
+    let selector = FetchSelector::Documents {
+        documents,
+        index: 0,
     };
-    serde_json::to_string(&FetchCursor::try_from(wire).unwrap()).unwrap()
+    let after = ("a".into(), "b".into(), "c".into());
+    serde_json::to_string(&cursor(selector, after, 2)).unwrap()
 }
 
 /// Generated document lists read back from their cursor unchanged; and a
@@ -168,10 +191,14 @@ fn cursor_documents_round_trip_and_read_only_their_one_encoding() {
     for case in 0..4_000 {
         let documents = generated_documents(&mut rng);
         let written = documents_cursor(documents.clone());
-        let FetchCursor::Documents(read) = serde_json::from_str(&written).unwrap() else {
+        let read: FetchCursor = serde_json::from_str(&written).unwrap();
+        let FetchSelector::Documents {
+            documents: read, ..
+        } = read.selector
+        else {
             panic!("case {case}: a document cursor")
         };
-        assert_eq!(read.documents, documents, "case {case}");
+        assert_eq!(read, documents, "case {case}");
 
         // The encoded documents of the cursor, as bytes.
         let (head, rest) = written.split_once("\"documents\":\"").unwrap();

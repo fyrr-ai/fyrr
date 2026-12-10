@@ -248,6 +248,16 @@ pub struct DocumentPermission {
     pub containers: Vec<String>,
 }
 
+impl DocumentPermission {
+    /// The bounds of everything but `readers`, which a batch and a prepared
+    /// envelope write in their own forms.
+    pub(crate) fn check_identity(&self) -> Result<(), String> {
+        check_id("root_id", &self.root_id)?;
+        check_revision("permission_revision", &self.permission_revision)?;
+        check_ids("containers", &self.containers, MAX_CONTAINERS)
+    }
+}
+
 /// Readers granted on a container, resolved like a source grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ContainerGrant {
@@ -256,6 +266,15 @@ pub struct ContainerGrant {
     pub container_kind: String,
     pub permission_revision: String,
     pub readers: Vec<String>,
+}
+
+impl ContainerGrant {
+    /// The bounds of everything but `readers`.
+    pub(crate) fn check_identity(&self) -> Result<(), String> {
+        check_id("container_id", &self.container_id)?;
+        check_id("container_kind", &self.container_kind)?;
+        check_revision("permission_revision", &self.permission_revision)
+    }
 }
 
 /// One part of a full principal snapshot of the source.
@@ -368,6 +387,10 @@ impl Contract for ConnectorBatch {
     const NAME: &'static str = "connector-batch";
     const VERSION: SchemaVersion = CONNECTOR_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("source_id", &self.source_id)?;
         if let Some(start) = &self.cursor.start {
@@ -395,18 +418,12 @@ impl Contract for ConnectorBatch {
             } => {
                 for (index, document) in documents.iter().enumerate() {
                     let at = |error| format!("documents[{index}]: {error}");
-                    check_id("root_id", &document.root_id).map_err(at)?;
-                    check_revision("permission_revision", &document.permission_revision)
-                        .map_err(at)?;
+                    document.check_identity().map_err(at)?;
                     check_readers("readers", &document.readers).map_err(at)?;
-                    check_ids("containers", &document.containers).map_err(at)?;
                 }
                 for (index, grant) in container_grants.iter().enumerate() {
                     let at = |error| format!("container_grants[{index}]: {error}");
-                    check_id("container_id", &grant.container_id).map_err(at)?;
-                    check_id("container_kind", &grant.container_kind).map_err(at)?;
-                    check_revision("permission_revision", &grant.permission_revision)
-                        .map_err(at)?;
+                    grant.check_identity().map_err(at)?;
                     check_readers("readers", &grant.readers).map_err(at)?;
                 }
                 SyncKind::Permissions
@@ -432,7 +449,7 @@ impl Contract for ConnectorBatch {
                 if listing.complete && !listing.last {
                     return Err("listing: only the final part can be complete".into());
                 }
-                check_ids("root_ids", &listing.root_ids)?;
+                check_ids("root_ids", &listing.root_ids, MAX_ROOT_IDS)?;
                 SyncKind::Reconcile
             }
         };
@@ -460,7 +477,7 @@ impl DocumentChange {
             }
         }
         check_readers("readers", &self.readers)?;
-        check_ids("containers", &self.containers)?;
+        check_ids("containers", &self.containers, MAX_CONTAINERS)?;
         match self.op {
             ChangeOp::Delete => {
                 if self.metadata.is_some()
@@ -483,6 +500,13 @@ impl DocumentChange {
                     let at = |error| format!("sections[{index}]: {error}");
                     if let Some(readers) = &section.readers {
                         check_readers("readers", readers).map_err(at)?;
+                    }
+                    if section
+                        .vector
+                        .as_ref()
+                        .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
+                    {
+                        return Err(at("vector contains a non-finite number".into()));
                     }
                     if let Some(location) = &section.location {
                         check_id("location.kind", &location.kind).map_err(at)?;
@@ -533,6 +557,10 @@ impl Contract for CursorState {
     const NAME: &'static str = "connector-cursor";
     const VERSION: SchemaVersion = CURSOR_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("source_id", &self.source_id)?;
@@ -554,8 +582,13 @@ fn check_revision(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_REVISION_BYTES)
 }
 
-fn check_ids(field: &str, values: &[String]) -> Result<(), String> {
-    check_count(field, values.len(), MAX_READERS)?;
+/// Containers a document sits in.
+const MAX_CONTAINERS: usize = 16_384;
+/// Root ids in one part of a reconcile listing.
+const MAX_ROOT_IDS: usize = 16_384;
+
+fn check_ids(field: &str, values: &[String], max: usize) -> Result<(), String> {
+    check_count(field, values.len(), max)?;
     values
         .iter()
         .try_for_each(|value| check_text(field, value, MAX_ID_BYTES))
@@ -576,6 +609,16 @@ pub fn check_readers(field: &str, values: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `key` is an attribute key: 1 to [`MAX_ATTRIBUTE_KEY_BYTES`] bytes of
+/// lowercase letters, digits, `.`, `_` and `-`.
+pub(crate) fn is_attribute_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_ATTRIBUTE_KEY_BYTES
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 /// Filterable attributes: `key=value`, key of lowercase letters, digits, `.`, `_`
 /// or `-`, value non-empty.
 fn check_attributes(values: &[String]) -> Result<(), String> {
@@ -585,12 +628,7 @@ fn check_attributes(values: &[String]) -> Result<(), String> {
         let (key, rest) = value
             .split_once('=')
             .ok_or("attributes entries must be key=value")?;
-        let key_ok = !key.is_empty()
-            && key.len() <= MAX_ATTRIBUTE_KEY_BYTES
-            && key.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            });
-        if !key_ok || rest.is_empty() {
+        if !is_attribute_key(key) || rest.is_empty() {
             return Err("attributes entries must be key=value with a [a-z0-9._-] key".into());
         }
     }

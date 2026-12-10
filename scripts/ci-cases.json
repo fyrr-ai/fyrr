@@ -114,7 +114,8 @@
     "kind": "rust",
     "batch": true,
     "owns": {
-      "full:fyrr-core:test:integration/mcp::": {"tier": "quick", "seconds": 0.005}
+      "full:fyrr-core:test:integration/mcp::": {"tier": "quick", "seconds": 0.005},
+      "full:fyrr-core:test:integration/refused::": {"tier": "quick", "seconds": 0.1}
     }
   },
   "lance-pin": {
@@ -183,12 +184,15 @@
       "full:fyrr:test:integration/dense_path::coordination::coordination_stale_publish_preserves_authoritative_head_on_local_storage": {"tier": "quick", "seconds": 1.535},
       "full:fyrr:test:integration/dense_path::dense_path_and_namespace_contracts_on_local_storage": {"tier": "full", "seconds": 32.088},
       "full:fyrr:test:integration/dense_path::local_storage::local_storage_publishes_and_serves_with_permission_filtering": {"tier": "quick", "seconds": 31.39},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_commit_step_reads_the_stored_state_once_on_storage": {"tier": "full", "seconds": 20},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_content_kind_with_pending_envelopes_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 40},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_directory_pull_and_the_commit_after_it_stay_within_their_budget": {"tier": "full", "seconds": 20},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_first_read_of_a_source_reads_no_envelope_of_another_source": {"tier": "full", "seconds": 14.2},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_maintenance_run_reads_each_publication_once_on_storage": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_permissions_read_that_changes_nothing_writes_its_cursor_three_times": {"tier": "full", "seconds": 19.0},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_source_command_reads_only_the_envelopes_of_its_source_on_storage": {"tier": "full", "seconds": 20},
-      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_with_nothing_due_reads_the_policy_once": {"tier": "full", "seconds": 17.8},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_reads_no_more_manifests_as_the_history_grows": {"tier": "full", "seconds": 23.8},
+      "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::a_sync_worker_stays_within_its_storage_request_budget": {"tier": "full", "seconds": 25},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_and_receipts_read_the_chain_no_more_than_main": {"tier": "full", "seconds": 14.8},
       "full:fyrr:test:integration/dense_path::storage_budget::writer_commands::status_without_envelopes_reads_the_chain_no_more_than_main": {"tier": "full", "seconds": 13.8}
     }
@@ -856,6 +860,7 @@
       "full:fyrr:test:integration/dense_path::incremental::log_reads::incremental_a_commit_reads_each_waiting_envelope_once_on_real_s3": {"tier": "full", "seconds": 29.061},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_an_envelope_changed_and_restored_around_its_read_is_seen_restored_on_real_s3": {"tier": "full", "seconds": 47.886},
       "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_reads_each_stored_object_once_per_call_on_real_s3": {"tier": "full", "seconds": 30},
+      "full:fyrr:test:integration/dense_path::directory_ops::identity_directory_scim_answers_a_change_whose_head_write_outlasts_its_deadline_on_real_s3": {"tier": "full", "seconds": 60},
       "full:fyrr:test:integration/dense_path::incremental::provider_host::incremental_waiting_envelopes_are_read_conditionally_on_real_s3": {"tier": "full", "seconds": 30.86},
       "full:fyrr:test:integration/dense_path::storage_budget::idle_writer::an_idle_writer_service_probes_one_manifest_a_tick_on_real_s3": {"tier": "full", "seconds": 60.0}
     }

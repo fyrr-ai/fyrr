@@ -30,8 +30,15 @@ fn a_32_bit_vector_is_checked_as_sent_and_a_16_bit_one_after_rounding() {
     assert!(validate(&[1.0; 1023], 1024, DenseElement::F32).is_err());
     // A number that could overflow in a distance is refused, whatever the type.
     for element in [DenseElement::F16, DenseElement::F32] {
+        assert!(validate(&[], 0, element).is_err());
         assert!(validate(&[1.5e6; 1024], 1024, element).is_err());
         assert!(validate(&[-1e20; 1024], 1024, element).is_err());
+        assert!(validate(&[1e-21; 1024], 1024, element).is_err());
+        for bad in [f32::NAN, f32::NEG_INFINITY, -1.5e6] {
+            let mut late_bad = vec![1.0; 1024];
+            late_bad[1023] = bad;
+            assert!(validate(&late_bad, 1024, element).is_err());
+        }
     }
     assert!(validate(&[1e6; 8192], 8192, DenseElement::F32).is_ok());
 }

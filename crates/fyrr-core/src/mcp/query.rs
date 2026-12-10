@@ -4,14 +4,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Filter, McpTime, bounded_text, dense_key, valid_dense_key, valid_query_text};
+use super::{Filter, McpTime, Member, bounded_text, check_dense_key, dense_key, valid_query_text};
 use crate::limits::mcp::*;
 use crate::units::ConfigDuration;
 
 /// The members of the JSON `query` request that are no `search` tool arguments,
-/// declared once: the schema of the route flattens them next to `SearchInput`, and
-/// the route splits them off the body with [`QueryMembers::split`].
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+/// declared once: `QueryRequest` flattens them next to `SearchInput`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 pub struct QueryMembers {
     /// What a hit returns besides its document fields.
     pub fields: Option<ReturnFields>,
@@ -27,36 +26,19 @@ pub struct QueryMembers {
     /// With `query` or `queries`: the edits of a character (insert, delete, substitute) a term of the text ranking may differ by from a word of a document; default 0. `auto` is 0 up to 2 characters of the term, 1 up to 5, 2 above. The first character is always exact. Not with `query_match` `all`, also not `0`.
     pub query_fuzziness: Option<Fuzziness>,
     /// With `query` or `queries`: 1-8 attributes with a full-text index that the text ranking scores, each with a weight; default `searchable_text`. A string array attribute stands alone.
-    #[schemars(length(min = 1, max = 8))]
+    #[schemars(length(min = 1, max = MAX_QUERY_ATTRIBUTES))]
     pub query_attributes: Option<Vec<QueryAttribute>>,
     /// Conditions on full-text attributes, each also required of a hit, like `filter`. Not with a listing.
-    #[schemars(length(min = 1, max = 16))]
+    #[schemars(length(min = 1, max = MAX_CONTAINS))]
     pub contains: Option<Vec<Contains>>,
     /// 1-8 terms added to the relevance score of a text or vector ranking: a weight times a function of an attribute. Not with a listing, `sub_queries` or `fusion`.
-    #[schemars(length(min = 1, max = 8))]
+    #[schemars(length(min = 1, max = MAX_BOOSTS))]
     pub boosts: Option<Vec<Boost>>,
     /// `false` returns every matching record, not the best one of each document; default `true`. Not with a listing, `queries` or `sub_queries`.
     pub group_documents: Option<bool>,
     /// 1-4 caps of at most `max` hits per value of an attribute; the total `limit` still applies. Not with a listing, `queries` or `sub_queries`.
-    #[schemars(length(min = 1, max = 4))]
+    #[schemars(length(min = 1, max = MAX_CAPS))]
     pub caps: Option<Vec<ValueCap>>,
-}
-
-impl QueryMembers {
-    /// Splits the members off the arguments of a JSON `query` request: the members,
-    /// and the arguments of the `search` tool that are left. `None` when a member does
-    /// not decode.
-    pub fn split(arguments: serde_json::Value) -> Option<(Self, serde_json::Value)> {
-        #[derive(Deserialize)]
-        struct Split {
-            #[serde(flatten)]
-            members: QueryMembers,
-            #[serde(flatten)]
-            rest: serde_json::Map<String, serde_json::Value>,
-        }
-        let split: Split = serde_json::from_value(arguments).ok()?;
-        Some((split.members, serde_json::Value::Object(split.rest)))
-    }
 }
 
 /// The `query_match` member of a JSON `query` request: whether a document
@@ -73,7 +55,7 @@ pub enum TermMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Fuzziness {
-    Edits(#[schemars(range(max = 2))] u32),
+    Edits(#[schemars(range(max = MAX_FUZZINESS))] u32),
     Auto(AutoFuzziness),
 }
 
@@ -85,7 +67,7 @@ pub enum AutoFuzziness {
 
 impl Fuzziness {
     pub(super) fn is_valid(self) -> bool {
-        matches!(self, Self::Edits(0..=2) | Self::Auto(_))
+        matches!(self, Self::Edits(0..=MAX_FUZZINESS) | Self::Auto(_))
     }
 }
 
@@ -100,15 +82,15 @@ impl Fuzziness {
 ]))]
 pub struct Contains {
     /// A string or string array attribute with a full-text index.
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub attribute: String,
     /// The value, or one element of an array, holds every token of this text, 1-4096 UTF-8 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub all: Option<String>,
     /// The value, or one element of an array, holds at least one token of this text, 1-4096 UTF-8 bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub any: Option<String>,
 }
 
@@ -120,11 +102,11 @@ pub struct Contains {
 #[serde(deny_unknown_fields)]
 pub struct Phrase {
     /// 1-4096 UTF-8 bytes.
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub text: String,
     /// Tokens allowed between two tokens of the phrase; only 0 (adjacent) until a newer Lance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0, max = 0))]
+    #[schemars(range(min = 0, max = MAX_PHRASE_SLOP))]
     pub slop: Option<u32>,
 }
 
@@ -132,8 +114,10 @@ impl Phrase {
     pub fn slop(&self) -> u32 {
         self.slop.unwrap_or(0)
     }
-    pub(super) fn is_valid(&self) -> bool {
-        valid_query_text(&self.text) && (0..=MAX_PHRASE_SLOP).contains(&self.slop())
+    /// The member of the phrase that is invalid, if one is.
+    pub(super) fn check(&self) -> Result<(), Member> {
+        fail(valid_query_text(&self.text), "text")?;
+        fail((0..=MAX_PHRASE_SLOP).contains(&self.slop()), "slop")
     }
 }
 
@@ -146,11 +130,11 @@ impl Phrase {
 pub struct QueryAttribute {
     /// `searchable_text`, the text of the document, or a `string` or string
     /// array attribute with a full-text index.
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub attribute: String,
     /// 0.000001 to 100; default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 0.000001, max = 100))]
+    #[schemars(range(min = MIN_QUERY_ATTRIBUTE_WEIGHT, max = MAX_QUERY_ATTRIBUTE_WEIGHT))]
     pub weight: Option<f64>,
 }
 
@@ -158,9 +142,14 @@ impl QueryAttribute {
     pub fn weight(&self) -> f64 {
         self.weight.unwrap_or(1.0)
     }
-    pub(super) fn is_valid(&self) -> bool {
-        bounded_text(&self.attribute, 128)
-            && (MIN_QUERY_ATTRIBUTE_WEIGHT..=MAX_QUERY_ATTRIBUTE_WEIGHT).contains(&self.weight())
+    /// The member that is invalid, if one is.
+    pub(super) fn check(&self) -> Result<(), Member> {
+        fail(bounded_text(&self.attribute, MAX_NAME_BYTES), "attribute")?;
+        fail(
+            (MIN_QUERY_ATTRIBUTE_WEIGHT..=f64::from(MAX_QUERY_ATTRIBUTE_WEIGHT))
+                .contains(&self.weight()),
+            "weight",
+        )
     }
 }
 
@@ -173,9 +162,14 @@ impl Contains {
             _ => None,
         }
     }
-    pub(super) fn is_valid(&self) -> bool {
-        bounded_text(&self.attribute, 128)
-            && self.text().is_some_and(|(text, _)| valid_query_text(text))
+    /// The member that is invalid, if one is: `all` or `any`, or none of
+    /// them when the condition has both or neither.
+    pub(super) fn check(&self) -> Result<(), Option<Member>> {
+        fail(bounded_text(&self.attribute, MAX_NAME_BYTES), "attribute").map_err(Some)?;
+        let Some((text, all)) = self.text() else {
+            return Err(None);
+        };
+        fail(valid_query_text(text), if all { "all" } else { "any" }).map_err(Some)
     }
 }
 
@@ -192,9 +186,10 @@ pub enum Boost {
     /// counts as 0.
     Attribute {
         /// An `int`, `uint` or `float` attribute.
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
         attribute: String,
         /// 0 to 1000000.
+        #[schemars(range(min = 0, max = MAX_BOOST_WEIGHT))]
         weight: f64,
         /// Greater than 0, the value of `x` that earns half the weight.
         midpoint: f64,
@@ -205,9 +200,10 @@ pub enum Boost {
     /// clock, so the request names the origin, usually the time it is sent.
     Recency {
         /// A `datetime` attribute, or `updated_at`.
-        #[schemars(length(min = 1, max = 128))]
+        #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
         attribute: String,
         /// 0 to 1000000.
+        #[schemars(range(min = 0, max = MAX_BOOST_WEIGHT))]
         weight: f64,
         /// Greater than 0: an integer followed by ms, s, m, h or d.
         midpoint: ConfigDuration,
@@ -227,14 +223,18 @@ impl Boost {
             Self::Attribute { weight, .. } | Self::Recency { weight, .. } => *weight,
         }
     }
-    pub(super) fn is_valid(&self) -> bool {
+    /// The member of the term that is invalid, if one is.
+    pub(super) fn check(&self) -> Result<(), Member> {
         let positive_midpoint = match self {
             Self::Attribute { midpoint, .. } => midpoint.is_finite() && *midpoint > 0.0,
             Self::Recency { midpoint, .. } => midpoint.as_millis() > 0,
         };
-        bounded_text(self.attribute(), 128)
-            && (0.0..=MAX_BOOST_WEIGHT).contains(&self.weight())
-            && positive_midpoint
+        fail(bounded_text(self.attribute(), MAX_NAME_BYTES), "attribute")?;
+        fail(
+            (0.0..=f64::from(MAX_BOOST_WEIGHT)).contains(&self.weight()),
+            "weight",
+        )?;
+        fail(positive_midpoint, "midpoint")
     }
 }
 
@@ -245,7 +245,7 @@ impl Boost {
 #[serde(deny_unknown_fields)]
 pub struct ValueCap {
     /// `author`, `project`, `source_type` or a declared `string` attribute.
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub attribute: String,
     /// 1 to 75.
     #[schemars(range(min = 1, max = MAX_SEARCH_LIMIT))]
@@ -260,7 +260,7 @@ pub struct ValueCap {
 #[serde(deny_unknown_fields)]
 pub struct SubQuery {
     /// Query text, 1-4096 UTF-8 bytes.
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub query: Option<String>,
     /// Query vector of the namespace's dimensions, instead of an embedding of query.
     pub vector: Option<Vec<f32>>,
@@ -270,7 +270,7 @@ pub struct SubQuery {
     pub vectors: Option<Vec<Vec<f32>>>,
     /// Named vector attribute this sub-query searches; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub vector_attribute: Option<String>,
     /// Filter tree of this sub-query, joined by `and` with the request's filters.
     pub filter: Option<Filter>,
@@ -313,23 +313,27 @@ pub struct RerankChoice {
     pub enabled: Option<bool>,
     /// The attribute whose value is scored: a string attribute, or the text
     /// attribute of the namespace. Default the text of the record.
-    #[schemars(length(min = 1, max = 128))]
+    #[schemars(length(min = 1, max = MAX_NAME_BYTES))]
     pub attribute: Option<String>,
     /// The text candidates are scored against, 1-4096 UTF-8 bytes. Default the
     /// text of each sub-query; with it a search by vector alone is reranked too.
-    #[schemars(length(min = 1, max = 4096), extend("x-maxUtf8Bytes" = 4096))]
+    #[schemars(length(min = 1, max = MAX_QUERY_BYTES), extend("x-maxUtf8Bytes" = MAX_QUERY_BYTES))]
     pub query: Option<String>,
 }
 
 impl Fusion {
-    pub(super) fn valid_for(&self, lists: usize) -> bool {
-        self.rank_constant() != 0
-            && self.weights.as_ref().is_none_or(|weights| {
-                weights.len() == lists
-                    && weights
-                        .iter()
-                        .all(|w| (0.0..=MAX_FUSION_WEIGHT).contains(w))
-            })
+    /// The member that is invalid for `lists` ranked lists, if one is.
+    pub(super) fn check_for(&self, lists: usize) -> Result<(), Member> {
+        fail(self.rank_constant() != 0, "rank_constant")?;
+        if let Some(weights) = &self.weights {
+            fail(weights.len() == lists, "weights")?;
+            for (at, weight) in weights.iter().enumerate() {
+                if !(0.0..=MAX_FUSION_WEIGHT).contains(weight) {
+                    return Err(Member::named("weights").at(at));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn rank_constant(&self) -> u32 {
@@ -345,17 +349,15 @@ impl RerankChoice {
     pub fn on(&self) -> bool {
         self.enabled.unwrap_or(true)
     }
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        if self
-            .attribute
-            .as_ref()
-            .is_none_or(|name| bounded_text(name, 128))
-            && self.query.as_deref().is_none_or(valid_query_text)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+    /// The member that is invalid, if one is.
+    pub(crate) fn check(&self) -> Result<(), Member> {
+        fail(
+            self.attribute
+                .as_ref()
+                .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES)),
+            "attribute",
+        )?;
+        fail(self.query.as_deref().is_none_or(valid_query_text), "query")
     }
 }
 
@@ -377,18 +379,31 @@ pub struct ReturnFields {
 }
 
 impl ReturnFields {
-    pub(super) fn is_valid(&self) -> bool {
-        let names = |names: &Vec<String>| {
-            names.len() <= crate::limits::schema::MAX_ATTRIBUTES + 1
-                && names
-                    .iter()
-                    .all(|name| bounded_text(name, crate::limits::schema::MAX_NAME_BYTES))
+    /// The member that is invalid, if one is.
+    pub(super) fn check(&self) -> Result<(), Member> {
+        let names = |names: &Vec<String>, name: &'static str| {
+            fail(
+                names.len() <= crate::limits::schema::MAX_ATTRIBUTES + 1,
+                name,
+            )?;
+            for (at, each) in names.iter().enumerate() {
+                if !bounded_text(each, MAX_NAME_BYTES) {
+                    return Err(Member::named(name).at(at));
+                }
+            }
+            Ok(())
         };
-        self.include
-            .as_ref()
-            .is_none_or(|n| !n.is_empty() && names(n))
-            && self.exclude.as_ref().is_none_or(names)
-            && !(self.include.is_some() && self.exclude.is_some())
+        if let Some(include) = &self.include {
+            fail(!include.is_empty(), "include")?;
+            names(include, "include")?;
+        }
+        if let Some(exclude) = &self.exclude {
+            names(exclude, "exclude")?;
+        }
+        fail(
+            !(self.include.is_some() && self.exclude.is_some()),
+            "exclude",
+        )
     }
 }
 
@@ -402,14 +417,26 @@ impl SubQuery {
     pub fn dense_key(&self) -> Option<std::borrow::Cow<'_, [f32]>> {
         dense_key(&self.vector, &self.vectors)
     }
-    pub(super) fn valid(&self) -> bool {
-        (self.query.is_some() || self.has_dense())
-            && self.query.as_deref().is_none_or(valid_query_text)
-            && valid_dense_key(&self.vector, &self.vectors, &self.vector_attribute)
-            && self
-                .vector_attribute
+    /// The member of the sub-query that is invalid, if one is.
+    pub(super) fn check(&self) -> Result<(), Member> {
+        fail(self.query.is_some() || self.has_dense(), "query")?;
+        fail(self.query.as_deref().is_none_or(valid_query_text), "query")?;
+        check_dense_key(&self.vector, &self.vectors, &self.vector_attribute)?;
+        fail(
+            self.vector_attribute
                 .as_ref()
-                .is_none_or(|name| bounded_text(name, crate::limits::schema::MAX_NAME_BYTES))
-            && (1..=MAX_SEARCH_LIMIT).contains(&self.limit)
+                .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES)),
+            "vector_attribute",
+        )?;
+        fail((1..=MAX_SEARCH_LIMIT).contains(&self.limit), "limit")
+    }
+}
+
+/// `Ok` when `valid`, else the member `name`.
+fn fail(valid: bool, name: &'static str) -> Result<(), Member> {
+    if valid {
+        Ok(())
+    } else {
+        Err(Member::named(name))
     }
 }

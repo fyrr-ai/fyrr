@@ -183,7 +183,8 @@ impl Preparation<'_> {
         // Whether the commit takes each change as it follows: one whose provider states
         // another prior revision is refused there, and stages nothing.
         let mut refused = std::collections::BTreeSet::new();
-        for (at, change) in changes.iter_mut().enumerate() {
+        let mut judged = Vec::with_capacity(changes.len());
+        for (at, mut change) in changes.into_iter().enumerate() {
             let follows = effective(&change.root_id).cloned();
             match &change.expected_prior_revision {
                 None => change.expected_prior_revision = follows,
@@ -192,8 +193,10 @@ impl Preparation<'_> {
                 }
                 Some(_) => {}
             }
-            if budget.limited && crate::prepare::quarantine_reason(config, source, change).is_none()
-            {
+            // Judged as it is written, with the prior revision it follows.
+            let crate::prepare::Judged { change, verdict } =
+                crate::prepare::Judged::new(config, source, change);
+            if budget.limited && verdict.is_none() {
                 let rows = change
                     .sections
                     .iter()
@@ -215,18 +218,16 @@ impl Preparation<'_> {
                 budget.known_counts.insert(change.root_id.clone(), rows);
                 budget.source_rows = projected;
             }
+            judged.push(crate::prepare::Judged { change, verdict });
         }
         // What this batch stages: not a quarantined change, which writes nothing, nor one
         // the commit refuses.
-        for (at, change) in changes.iter().enumerate() {
+        for (at, crate::prepare::Judged { change, verdict }) in judged.iter().enumerate() {
             let Some(staged) = staged.as_mut() else {
                 break;
             };
             let root = &change.root_id;
-            if refused.contains(&at)
-                || staged.unknown.contains(root)
-                || crate::prepare::quarantine_reason(config, source, change).is_some()
-            {
+            if refused.contains(&at) || staged.unknown.contains(root) || verdict.is_some() {
                 continue;
             }
             match change.op {
@@ -246,9 +247,9 @@ impl Preparation<'_> {
             }
         }
         prepared_changes.extend(
-            changes
+            judged
                 .into_iter()
-                .map(|change| crate::prepare::ContentChange::Write(Box::new(change), None)),
+                .map(|change| crate::prepare::ContentChange::Write(change, None)),
         );
         stats.quarantined += rt.block_on(crate::prepare::content(
             config,

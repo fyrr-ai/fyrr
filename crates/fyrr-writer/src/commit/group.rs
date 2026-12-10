@@ -77,6 +77,7 @@ pub(crate) async fn commit_as(
     .await?;
     let rejected = &mut outcome.rejected;
     stage(stage_timings, "envelopes", preparation_start);
+    let grants_start = std::time::Instant::now();
     // What the head was, before the grants of these envelopes were prepared.
     let unchanged = head.clone();
     let identity_changed = configures
@@ -104,6 +105,7 @@ pub(crate) async fn commit_as(
         }
         false => (false, false),
     };
+    stage(stage_timings, "grants", grants_start);
     let data_start = std::time::Instant::now();
     let mut work = native::ContentWork::open(config, lease, &head, acl_changed).await?;
     if envelopes.is_empty()
@@ -116,6 +118,7 @@ pub(crate) async fn commit_as(
             head.updated_at = fyrr_core::clock::now();
             lease.publish(head.clone()).await?;
         }
+        stage(stage_timings, "data_commit", data_start);
         return Ok(head.content.map_or(0, |p| p.lance_version));
     }
     let sequence = head.content.as_ref().map_or(Ok(1), |p| {
@@ -154,6 +157,7 @@ pub(crate) async fn commit_as(
         listed,
         ..
     } = work;
+    let verify_start = std::time::Instant::now();
     let verified = match &dataset {
         Some(dataset) => {
             verify_content(
@@ -163,17 +167,21 @@ pub(crate) async fn commit_as(
         }
         None => None,
     };
+    stage(stage_timings, "verify", verify_start);
     let (Some(mut dataset), Some(counted)) = (dataset, verified) else {
+        let publication_start = std::time::Instant::now();
         publish_rejections(
             config, lease, head, unchanged, &envelopes, &judged, rejected,
         )
         .await?;
+        stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
     outcome.applied = counted;
     // A listing that applied every delete it derives clears what a recovery
     // gate waits for of it, in the publication that serves those deletes.
     if configures {
+        let listings_start = std::time::Instant::now();
         clear_listings(
             config,
             lease,
@@ -184,6 +192,7 @@ pub(crate) async fn commit_as(
             &listed,
         )
         .await?;
+        stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
     build_indexes(
@@ -432,70 +441,85 @@ mod tests {
         let mut rejected = Vec::new();
         let refused = verify(&mut rejected).await;
         mode(0o644);
-        assert_eq!(refused, Err(WriterError::StorageUnavailable));
+        assert_eq!(
+            refused.map_err(WriterError::as_str),
+            Err("storage_unavailable")
+        );
         assert!(rejected.is_empty(), "{rejected:?}");
         assert_eq!(verify(&mut rejected).await, Ok(true));
         assert!(rejected.is_empty() && !root.join("namespaces/verify-read/rejections").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A first publication of connectors whose staged rows storage fails to give
-    /// rejects none of its envelopes: the commit fails, and is tried again.
-    #[tokio::test]
-    async fn a_staged_read_that_fails_in_a_first_publication_rejects_nothing() {
-        let (config, root) = crate::lease::tests::local_config("staged-read");
-        let head = crate::lease::tests::put_head(&config).await;
-        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+    /// A row of `root` as its source `source` stages it, of revision `rev-0`,
+    /// with `text`.
+    fn staged_row(config: &Config, source: &str, root: &str, text: &str) -> RecordBatch {
         let (dimensions, element) = (
             config.embedding.dimensions,
             config.namespace.settings.dense_element,
         );
-        // A row of `root` as staged by its source `docs`, of revision `rev-0`.
-        let row = |root: &str| {
-            let state = crate::apply::DocumentState {
-                revision: Some("rev-0".into()),
-                ..Default::default()
-            };
-            let row = crate::apply::marker_row(dimensions, element, "docs", root, &state).unwrap();
-            let mut columns = row.columns().to_vec();
-            for (name, value) in [("source_id", "docs"), ("searchable_text", "text")] {
-                let at = row.schema().index_of(name).unwrap();
-                columns[at] = Arc::new(arrow_array::StringArray::from(vec![value]));
-            }
-            let at = row.schema().index_of("vector").unwrap();
-            let ones = vec![1.0f32; dimensions as usize];
-            columns[at] =
-                crate::prepare::vector_column(element, dimensions, [&ones[..]].into_iter());
-            RecordBatch::try_new(row.schema(), columns).unwrap()
-        };
-        let uri = fyrr_reader::storage::dataset_uri(&config);
-        let params = lance::dataset::WriteParams {
-            store_params: Some(store_params(&config).unwrap()),
+        let state = crate::apply::DocumentState {
+            revision: Some("rev-0".into()),
             ..Default::default()
         };
-        let table = row("other");
+        let row = crate::apply::marker_row(dimensions, element, source, root, &state).unwrap();
+        let mut columns = row.columns().to_vec();
+        for (name, value) in [("source_id", source), ("searchable_text", text)] {
+            let at = row.schema().index_of(name).unwrap();
+            columns[at] = Arc::new(arrow_array::StringArray::from(vec![value]));
+        }
+        let at = row.schema().index_of("vector").unwrap();
+        let ones = vec![1.0f32; dimensions as usize];
+        columns[at] = crate::prepare::vector_column(element, dimensions, [&ones[..]].into_iter());
+        RecordBatch::try_new(row.schema(), columns).unwrap()
+    }
+
+    /// The namespace's dataset, of one row of `docs`.
+    async fn stored_table(config: &Config) {
+        let table = staged_row(config, "docs", "other", "text");
         let schema = table.schema();
+        let params = lance::dataset::WriteParams {
+            store_params: Some(store_params(config).unwrap()),
+            ..Default::default()
+        };
+        let uri = fyrr_reader::storage::dataset_uri(config);
         Dataset::write(
-            RecordBatchIterator::new([Ok(table)], schema.clone()),
+            RecordBatchIterator::new([Ok(table)], schema),
             &uri,
-            Some(params.clone()),
+            Some(params),
         )
         .await
         .unwrap();
+    }
+
+    /// `row` staged as a fragment of the namespace's dataset, and an envelope of
+    /// its source that replaces its document with it, bound to its file, the
+    /// path of which under the dataset it gives too.
+    async fn staged_envelope(config: &Config, row: RecordBatch) -> (PreparedEnvelope, String) {
+        let source =
+            arrow_array::cast::AsArray::as_string::<i32>(row.column_by_name("source_id").unwrap())
+                .value(0)
+                .to_owned();
+        let uri = fyrr_reader::storage::dataset_uri(config);
+        let params = lance::dataset::WriteParams {
+            store_params: Some(store_params(config).unwrap()),
+            ..Default::default()
+        };
+        let schema = row.schema();
         let fragment = lance::dataset::fragment::write::FragmentCreateBuilder::new(&uri)
             .write_params(&params)
-            .write(RecordBatchIterator::new([Ok(row("d"))], schema), None)
+            .write(RecordBatchIterator::new([Ok(row)], schema), None)
             .await
             .unwrap();
         let paths: Vec<_> = (fragment.files.iter())
             .map(|file| format!("data/{}", file.path))
             .collect();
-        let (store, ns) = namespace_store(&config).unwrap();
-        let (files, digest) = crate::prepare::bind_files(store.as_ref(), &ns, &paths)
+        let (store, ns) = namespace_store(config).unwrap();
+        let (files, digest) = crate::prepare::bind_files(store.as_ref(), &ns, &paths, None)
             .await
             .unwrap();
-        let mut envelope = crate::commit::direct::tests::envelope(&config);
-        envelope.source_id = "docs".into();
+        let mut envelope = crate::commit::direct::tests::envelope(config);
+        envelope.source_id = source;
         if let EnvelopePayload::Content(payload) = &mut envelope.payload {
             payload.documents[0].intent = DocumentIntent::Replace;
             payload.documents[0].records = 1;
@@ -506,6 +530,63 @@ mod tests {
                 digest,
             }];
         }
+        (envelope, paths[0].clone())
+    }
+
+    /// Writes of the API whose staged file another one replaced, or deleted,
+    /// after the commit accepted them are refused when they are applied, each
+    /// alone: the file is bound again right before its rows are read.
+    #[tokio::test]
+    async fn a_staged_file_changed_or_gone_after_acceptance_refuses_its_write_alone() {
+        let (config, root) = crate::lease::tests::local_config("staged-after");
+        crate::lease::tests::put_head(&config).await;
+        stored_table(&config).await;
+        let api = fyrr_core::connector::API_SOURCE_ID;
+        let staged =
+            async |text| staged_envelope(&config, staged_row(&config, api, "d", text)).await;
+        let (kept, _) = staged("text").await;
+        let (changed, changed_path) = staged("text").await;
+        let (gone, gone_path) = staged("text").await;
+        let content = |e: &PreparedEnvelope| match &e.payload {
+            EnvelopePayload::Content(payload) => payload.clone(),
+            _ => unreachable!(),
+        };
+        for envelope in [&kept, &changed, &gone] {
+            let accepted =
+                crate::apply::verify_files(&config, envelope, &content(envelope), false).await;
+            assert!(accepted.is_ok(), "{accepted:?}");
+        }
+        // Other text of the same row, in the file the envelope bound; and a
+        // file deleted.
+        let (_, other) = staged("other text").await;
+        let dataset_dir = root.join("namespaces/staged-after/dataset.lance");
+        std::fs::copy(dataset_dir.join(&other), dataset_dir.join(&changed_path)).unwrap();
+        std::fs::remove_file(dataset_dir.join(&gone_path)).unwrap();
+        let dataset = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+            .await
+            .unwrap();
+        let rows = async |e| {
+            let read = crate::apply::verified_staged(&config, &dataset, e, false).await;
+            read.map(|rows| rows.num_rows())
+        };
+        assert_eq!(rows(&kept).await, Ok(1));
+        assert_eq!(rows(&changed).await, Err(WriterError::ChangedRowsInvalid));
+        assert_eq!(rows(&gone).await, Err(WriterError::ChangedRowsInvalid));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A first publication of connectors whose staged rows storage fails to give
+    /// rejects none of its envelopes: the commit fails, and is tried again.
+    #[tokio::test]
+    async fn a_staged_read_that_fails_in_a_first_publication_rejects_nothing() {
+        let (config, root) = crate::lease::tests::local_config("staged-read");
+        let head = crate::lease::tests::put_head(&config).await;
+        assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
+        stored_table(&config).await;
+        let (envelope, path) =
+            staged_envelope(&config, staged_row(&config, "docs", "d", "text")).await;
+        let paths = [path];
+        let uri = fyrr_reader::storage::dataset_uri(&config);
         let dataset = Dataset::open(&uri).await.unwrap();
         // Storage refuses the staged file's read for now.
         use std::os::unix::fs::PermissionsExt;
@@ -533,7 +614,10 @@ mod tests {
         )
         .await;
         mode(0o644).unwrap();
-        assert_eq!(verified.err(), Some(WriterError::StorageUnavailable));
+        assert_eq!(
+            verified.err().map(WriterError::as_str),
+            Some("storage_unavailable")
+        );
         assert!(rejected.is_empty(), "{rejected:?}");
         assert!(!root.join("namespaces/staged-read/rejections").exists());
         // Read again, the rows are those staged.

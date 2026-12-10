@@ -36,12 +36,6 @@ pub(crate) fn published_index(config: &Config, name: &str) -> bool {
             .any(|(_, _, _, index)| index == name)
 }
 
-/// Debug builds only: a test that sets `FYRR_TEST_NO_READ_BACK` proves that
-/// its path reads no file back. Such a read fails the publication for good.
-pub(crate) fn no_read_back() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("FYRR_TEST_NO_READ_BACK").is_some()
-}
-
 /// Publish native work through the same immutable manifest and fenced head CAS.
 /// It returns the manifest it wrote, and the pointer the head names it by.
 pub(crate) async fn publish(
@@ -612,7 +606,8 @@ async fn file_inventory(
         };
         inventory.insert(path, entry);
     }
-    if !unknown.is_empty() && no_read_back() {
+    // Debug builds only: a test that sets it proves that its path reads no file back.
+    if !unknown.is_empty() && fyrr_core::knobs::Knob::NoReadBack.set() {
         return Err(WriterError::FileInventoryUnavailable);
     }
     let native_root = &dataset_root;

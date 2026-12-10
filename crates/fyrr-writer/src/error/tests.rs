@@ -129,6 +129,7 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
         ("copy_same_storage", false),
         ("copy_incomplete", false),
         ("copy_source_changed", false),
+        ("recovery_not_pending", false),
         ("file_inventory_unavailable", false),
         ("file_digest_mismatch", false),
         ("sidecar_too_large", false),
@@ -251,5 +252,163 @@ fn writer_error_wire_strings_and_admission_are_unchanged() {
     ] {
         assert_eq!(WriterError::from(index), writer);
         assert_eq!(writer.as_str(), wire);
+    }
+}
+
+#[test]
+fn a_storage_failure_keeps_a_closed_cause_and_the_one_wire_code() {
+    use super::StorageCause as C;
+    use object_store::Error as E;
+    let source = || Box::new(std::io::Error::other("private/path")) as _;
+    let path = || "namespaces/private/head.json".to_owned();
+    let stores = [
+        (
+            E::Precondition {
+                path: path(),
+                source: source(),
+            },
+            C::Precondition,
+        ),
+        (
+            E::AlreadyExists {
+                path: path(),
+                source: source(),
+            },
+            C::AlreadyExists,
+        ),
+        (
+            E::NotFound {
+                path: path(),
+                source: source(),
+            },
+            C::NotFound,
+        ),
+        (
+            E::PermissionDenied {
+                path: path(),
+                source: source(),
+            },
+            C::PermissionDenied,
+        ),
+        (
+            E::Unauthenticated {
+                path: path(),
+                source: source(),
+            },
+            C::Unauthenticated,
+        ),
+        (
+            E::Generic {
+                store: "private",
+                source: source(),
+            },
+            C::Unavailable,
+        ),
+    ];
+    for (error, cause) in stores {
+        let writer = WriterError::from(error);
+        assert_eq!(writer, WriterError::Storage(cause));
+        assert_eq!(writer.as_str(), "storage_unavailable");
+        assert!(writer.provider_allowed());
+        assert!(writer.is_storage_unavailable());
+        let field = match cause {
+            // The code says as much.
+            C::Unavailable => String::new(),
+            _ => format!(" cause={}", cause.as_str()),
+        };
+        assert_eq!(writer.cause_field(), field);
+    }
+    let datasets = [
+        (
+            lance::Error::from(E::PermissionDenied {
+                path: path(),
+                source: source(),
+            }),
+            C::PermissionDenied,
+        ),
+        (
+            lance::Error::from(E::NotFound {
+                path: path(),
+                source: source(),
+            }),
+            C::NotFound,
+        ),
+        (
+            lance::Error::wrapped(Box::new(E::Precondition {
+                path: path(),
+                source: source(),
+            })),
+            C::Precondition,
+        ),
+        (
+            lance::Error::dataset_already_exists(path()),
+            C::AlreadyExists,
+        ),
+        (
+            lance::Error::dataset_not_found(path(), source()),
+            C::NotFound,
+        ),
+        (
+            lance::Error::External {
+                source: Box::new(E::Unauthenticated {
+                    path: path(),
+                    source: source(),
+                }),
+            },
+            C::Unauthenticated,
+        ),
+        (lance::Error::io("private message"), C::Unavailable),
+        (
+            lance::Error::invalid_input("private message"),
+            C::Unavailable,
+        ),
+    ];
+    for (error, cause) in datasets {
+        assert_eq!(WriterError::from(error), WriterError::Storage(cause));
+    }
+    let categories: Vec<_> = [
+        C::Precondition,
+        C::AlreadyExists,
+        C::NotFound,
+        C::PermissionDenied,
+        C::Unauthenticated,
+        C::Unavailable,
+    ]
+    .map(C::as_str)
+    .into();
+    assert_eq!(
+        categories,
+        [
+            "precondition",
+            "already_exists",
+            "not_found",
+            "permission_denied",
+            "unauthenticated",
+            "storage_unavailable"
+        ]
+    );
+    // A storage failure without a known cause, and any other code, logs none.
+    assert!(WriterError::StorageUnavailable.is_storage_unavailable());
+    assert_eq!(WriterError::StorageUnavailable.cause_field(), "");
+    assert!(!WriterError::LeaseLost.is_storage_unavailable());
+    assert_eq!(WriterError::LeaseLost.cause_field(), "");
+}
+
+#[test]
+fn a_worker_diagnostic_logs_the_code_its_report_spells() {
+    use crate::worker::Diagnostic as D;
+    for diagnostic in [
+        D::ProviderFailure,
+        D::BatchRejected,
+        D::InvalidSource,
+        D::WorkerFailure,
+        D::TimedOut,
+        D::InvalidReport,
+    ] {
+        assert_eq!(
+            serde_json::to_value(diagnostic).unwrap(),
+            diagnostic.code(),
+            "{diagnostic:?}"
+        );
     }
 }

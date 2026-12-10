@@ -20,7 +20,7 @@ use fyrr_core::connector::SyncKind;
 
 use crate::batch::BatchChecker;
 use crate::secrets::Credentials;
-use crate::sync::{ReportDefaults, default_report};
+use crate::sync::{KindOutcome, PreparedReport};
 use crate::worker::Diagnostic;
 use host::Host;
 
@@ -96,6 +96,25 @@ pub(crate) fn discover_provider(host: &mut Host, name: &str) -> Result<String, S
     host.document(&serde_json::json!({"t": "discover", "name": name}))
 }
 
+/// The metadata of the provider of `source` (`index` locates it in the file),
+/// checked as `fyrr config check` checks it: parsed metadata may belong to a
+/// refused provider, so no kind runs until the source matches it.
+pub(crate) fn checked_provider(
+    host: &mut Host,
+    index: usize,
+    source: &fyrr_core::config::SourceConfig,
+) -> Result<crate::providers::Discovery, String> {
+    let discovery =
+        crate::providers::parse_discovery(discover_provider(host, &source.provider)?.as_bytes())?;
+    if crate::providers::check_source(index, source, &discovery)
+        .iter()
+        .any(|issue| issue.severity == fyrr_core::config::Severity::Error)
+    {
+        return Err("the source does not match its provider; run `fyrr config check`".into());
+    }
+    Ok(discovery)
+}
+
 mod driver;
 mod host;
 mod interpreter;
@@ -122,7 +141,7 @@ pub(crate) fn prepared_sync(
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
     use fyrr_core::connector::SyncKind;
-    let result = (|| -> Result<serde_json::Value> {
+    let result = (|| -> Result<PreparedReport> {
         let (index, source) = loaded
             .config
             .sources
@@ -133,19 +152,8 @@ pub(crate) fn prepared_sync(
         // Whether the provider delivers permissions through its own stream, and
         // whether it may state a revision order.
         let (kinds, permission_stream, revision_orders) = with_host(credentials, |host| {
-            let discovery = crate::providers::parse_discovery(
-                discover_provider(host, &source.provider)?.as_bytes(),
-            )?;
-            // Parsed metadata may belong to a refused provider. Apply the same
-            // checks as dry run before dispatching any kind, including serve jobs.
-            if crate::providers::check_source(index, source, &discovery)
-                .iter()
-                .any(|issue| issue.severity == fyrr_core::config::Severity::Error)
-            {
-                return Err(
-                    "the source does not match its provider; run `fyrr config check`".into(),
-                );
-            }
+            // The checks of a dry run, before any kind runs, serve jobs included.
+            let discovery = checked_provider(host, index, source)?;
             let info = discovery
                 .find(&source.provider)
                 .and_then(|p| p.info.as_ref())
@@ -160,7 +168,6 @@ pub(crate) fn prepared_sync(
         .map_err(|_| WriterError::ProviderInvalid)?;
         let mut reports = Vec::new();
         let mut cache = prepared::CommandCache::default();
-        let mut failed = false;
         for kind in kinds {
             let run = prepared::KindRun {
                 kind,
@@ -169,45 +176,25 @@ pub(crate) fn prepared_sync(
                 permission_stream,
                 revision_orders,
             };
-            match prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime) {
-                Ok(value) => {
-                    failed |= value.get("error").is_some();
-                    reports.push(value);
-                }
-                Err(error) => {
-                    failed = true;
-                    reports.push(serde_json::json!({"kind":kind,"error":error}));
-                }
-            }
+            reports.push(
+                prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime)
+                    .unwrap_or_else(|error| KindOutcome::failed(kind, error)),
+            );
         }
-        let content = reports
-            .iter()
-            .find(|r| r["kind"] == serde_json::json!(SyncKind::Content))
-            .cloned()
-            .unwrap_or_else(|| default_report(ReportDefaults::Source));
-        let mut report = content;
-        // The earliest time a kind of the source is due again.
-        let next_due = reports
-            .iter()
-            .filter_map(|r| {
-                serde_json::from_value::<chrono::DateTime<chrono::Utc>>(r["next_due"].clone()).ok()
-            })
-            .min();
-        if let Some(next_due) = next_due {
-            report["next_due"] = serde_json::json!(next_due);
-        }
-        report["source_id"] = serde_json::json!(source_id);
-        report["kinds"] = serde_json::json!(reports);
-        report["failed"] = serde_json::json!(failed);
-        Ok(report)
+        Ok(PreparedReport {
+            source_id: source_id.to_owned(),
+            next_due: reports.iter().filter_map(|kind| kind.next_due).min(),
+            kinds: Some(reports),
+            error: None,
+        })
     })();
-    let (report, success) = match result {
-        Ok(report) => {
-            let success = report["failed"] == false;
-            (report, success)
-        }
-        Err(error) => (serde_json::json!({"error":error,"paid_calls":0}), false),
-    };
+    let report = result.unwrap_or_else(|error| PreparedReport {
+        source_id: source_id.to_owned(),
+        kinds: None,
+        error: Some(error),
+        next_due: None,
+    });
+    let success = !report.failed();
     let sent = serde_json::to_vec(&report)
         .ok()
         .is_some_and(|bytes| crate::worker::send(&bytes).is_ok());

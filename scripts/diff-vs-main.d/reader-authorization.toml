@@ -174,6 +174,24 @@ ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
+name = "all counts its rows"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, aggregations = [{ op = "count" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_object_store_", "fyrr_reader_mirror_"] } }
+# On S3 the reader's version checks fall between requests by time.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "all counts its rows per parity"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, group_by = ["parity"], aggregations = [{ op = "count" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_object_store_", "fyrr_reader_mirror_"] } }
+# On S3 the reader's version checks fall between requests by time.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false

@@ -102,23 +102,23 @@ struct Fetched {
 impl MirrorStore {
     /// A `data/` or `_indices/` file of the bound dataset.
     pub(super) fn ranged_class(&self, location: &Path) -> bool {
-        let key = crate::sync::lock(&self.shared.dataset_cache_key);
-        key.as_ref().is_some_and(|(_, root)| {
-            location
-                .as_ref()
-                .strip_prefix(root.as_str())
-                .and_then(|relative| relative.strip_prefix('/'))
-                .is_some_and(|relative| {
-                    relative.starts_with("data/") || relative.starts_with("_indices/")
-                })
-        })
+        self.shared
+            .dataset_cache_key
+            .get()
+            .is_some_and(|(_, root)| {
+                location
+                    .as_ref()
+                    .strip_prefix(root.as_str())
+                    .and_then(|relative| relative.strip_prefix('/'))
+                    .is_some_and(|relative| {
+                        relative.starts_with("data/") || relative.starts_with("_indices/")
+                    })
+            })
     }
-    /// The size a pinned manifest states for the object behind `blob`.
+    /// The size the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
         let name = blob.file_name()?.to_str()?;
-        crate::sync::lock(&self.shared.manifest_sizes)
-            .get(name)
-            .copied()
+        self.files.as_ref()?.get(name).map(|expected| expected.size)
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -509,8 +509,7 @@ impl MirrorStore {
         let Some(header) = Self::header(size, generation, tag) else {
             return Ok(None);
         };
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+        let locked = self.locked().await.map_err(|_| Self::failure())?;
         // The complete file, published or being downloaded, supersedes pages.
         // A partial left by a failed download is removed rather than obeyed.
         let partial = blob.with_extension("partial");
@@ -529,7 +528,8 @@ impl MirrorStore {
             return Ok(Some(pages));
         }
         self.remove_pages(blob).map_err(|_| Self::failure())?;
-        if !self.make_room(size + Self::map_len(size))? {
+        let (_locked, room) = self.room(locked, size + Self::map_len(size), true).await?;
+        if !room {
             return Ok(None);
         }
         let create = |path: &std::path::Path, len: u64| -> std::io::Result<std::fs::File> {

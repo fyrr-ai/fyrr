@@ -7,6 +7,7 @@ use super::incremental_source::{
 };
 use super::*;
 use object_store::ObjectStoreExt;
+use std::collections::BTreeSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -1289,6 +1290,81 @@ async fn maintenance_purges_permissions_of_another_process_between_two_turns_on_
     .await;
 }
 
+/// One `writer maintain` in which another process writes a permission read that takes the
+/// readers of `a` away while the first index of the run merges, or, with `after_it`, right after
+/// that index is published. The read is the publication after that index, before the next one
+/// merges (#1098).
+async fn a_permission_read_passes_after_one_index(after_it: bool) {
+    let (worker, commit, root) = fixture();
+    // No compaction: the first step of the run merges the indexes.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    std::fs::write(&commit, format!("# fyrr-test-group-rows = 1\n{text}")).unwrap();
+    publish_initial(&worker, &commit, &root);
+    input(
+        &root,
+        json!({"epoch":2,"content":[[doc("c","r1","fixture document 2")]],"permissions":[[{"id":"c","revision":"p1","readers":["grp:group"]}]]}),
+    );
+    worker_sync(
+        &worker,
+        &["incremental", "--kind", "content", "--kind", "permissions"],
+    );
+    publish(&commit);
+    let before = publication(&commit).await.1.sequence;
+    let written = Arc::new(AtomicBool::new(false));
+    let indexed = AtomicBool::new(false);
+    let (once, host, inputs) = (written.clone(), worker.clone(), root.to_path_buf());
+    let hook: boundary::BoundaryHook = Arc::new(move |request, _, after| {
+        let put = request.starts_with("PUT ");
+        let index = !after && put && request.contains("/_indices/");
+        let now = if after_it {
+            if index {
+                indexed.store(true, Ordering::SeqCst);
+            }
+            // The head that publishes the first index.
+            after && put && request.contains("/head.json ") && indexed.load(Ordering::SeqCst)
+        } else {
+            index
+        };
+        if now && !once.swap(true, Ordering::SeqCst) {
+            input(
+                &inputs,
+                json!({"epoch":3,"permissions":[[{"id":"a","revision":"p2","readers":[]}]]}),
+            );
+            worker_sync(&host, &["incremental", "--kind", "permissions"]);
+        }
+        false
+    });
+    let (endpoint, guard) = proxy(hook);
+    let output = run(&proxied(&commit, &endpoint), &["writer", "maintain"]);
+    drop(guard);
+    assert!(output.status.success(), "{}", report(&output));
+    assert!(written.load(Ordering::SeqCst));
+    let mut history = manifests(&commit).await;
+    history.reverse();
+    history.retain(|manifest| manifest.sequence >= before);
+    let read = history
+        .iter()
+        .position(|manifest| manifest.sequence > before && !manifest.envelope_ids.is_empty())
+        .expect("the permission read is published");
+    let merged = merged_between(&history[0], &history[read - 1]);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let reader = reader_config(&worker, &root, "interval");
+    assert!(!readable(&fetch(&mut mcp::Mcp::open(&reader), "a")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_publishes_a_permission_read_of_another_process_after_one_index_on_storage() {
+    a_permission_read_passes_after_one_index(false).await;
+}
+
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn maintenance_publishes_a_permission_read_written_right_after_one_index_on_storage() {
+    a_permission_read_passes_after_one_index(true).await;
+}
+
 /// Another process publishes the content of a document that nobody may read, between two
 /// turns of one `writer maintain`: a content group, no authorization group. The next turn
 /// purges it.
@@ -2475,6 +2551,19 @@ async fn maintenance_joins_a_run_of_neighbors_in_one_step_on_storage() {
     assert_eq!(shape, [(1, false), (11, false), (SINGLE, false)]);
     assert_eq!((ids().await, answers().await), (rows, before));
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The indexes whose segments differ between two publications.
+fn merged_between(before: &ContentManifest, after: &ContentManifest) -> BTreeSet<String> {
+    let of = |manifest: &ContentManifest| {
+        let indexes = manifest.indexes.iter();
+        indexes
+            .map(|index| (index.name.clone(), index.uuid.clone()))
+            .collect::<BTreeSet<_>>()
+    };
+    let (before, after) = (of(before), of(after));
+    let changed = before.symmetric_difference(&after);
+    changed.map(|(name, _)| name.clone()).collect()
 }
 
 /// A step joins no more than fits its budget: with `FYRR_TEST_STEP_ROWS = 20` (debug

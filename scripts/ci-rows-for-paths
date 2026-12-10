@@ -27,6 +27,7 @@ IDENTITY = ("local: identity",)
 MAINTENANCE = ("local: maintenance",)
 INCREMENTAL = ("local: incremental",)
 KEYCLOAK = ("external: keycloak",)
+LIFECYCLE = ("local: publication-lifecycle",)
 # `local storage` in rows that each take less than the quick tier: the
 # writer's three, the reader's three.
 WRITER = ("local storage: idle writer", "local storage: writer service", "local storage: writer")
@@ -44,12 +45,17 @@ HARNESS = ("crates/fyrr/tests/dense_path.rs", TESTS + "harness/*")
 SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-reader/src/*", READER),
     # `local: identity` alone takes longer than the quick tier: only the
-    # reader's authentication, HTTP and serving code select it.
+    # reader's authentication, HTTP and serving code select it, and the fetch
+    # code below.
     ("crates/fyrr-reader/src/auth.rs", IDENTITY),
     ("crates/fyrr-reader/src/http.rs", IDENTITY),
     ("crates/fyrr-reader/src/http/*", IDENTITY),
     ("crates/fyrr-reader/src/serve.rs", IDENTITY),
     ("crates/fyrr-reader/src/serve/*", IDENTITY),
+    # The documents a count, an aggregate and `list_filters` scan: one row each
+    # in a namespace written through the API (`write_api_aggregate` in
+    # `local: identity`), and the requests of their scan (`storage_budget`).
+    ("crates/fyrr-reader/src/tools/filters.rs", (*IDENTITY, "local storage: reader requests")),
     # The reader's `local storage` rows check the mirror (`mirror_identity`, the
     # mirror budgets of `storage_budget` and `api_keys`), the scheduler and
     # preparation (the prewarm and request budgets of `storage_budget`, the
@@ -59,10 +65,20 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # has the LocalStore unit tests of the quick tier; `serve.rs` and the rest
     # of `serve/` have the rows above. `reader/open.rs` has them too, and its
     # request budgets are left out.
+    # A fetch and its cursor: the request budgets of `storage_budget`, the
+    # cursor of a replaced namespace (`mirror_identity`) and the cursor across
+    # API keys and roles (`api_keys`, with `http_json` and `http_mcp` in
+    # `local: identity`). `tools.rs` holds the cursor's types.
+    ("crates/fyrr-reader/src/tools.rs", STORAGE_READER + IDENTITY),
+    ("crates/fyrr-reader/src/tools/fetch.rs", STORAGE_READER + IDENTITY),
+    ("crates/fyrr-reader/src/tools/page.rs", STORAGE_READER + IDENTITY),
     ("crates/fyrr-reader/src/mirror.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/mirror/*", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/scheduler.rs", STORAGE_READER),
     ("crates/fyrr-reader/src/serve/preparation.rs", STORAGE_READER),
+    # How every request's arguments are decoded (`decode`): the code each
+    # refusal answers (`error_codes`).
+    ("crates/fyrr-core/src/mcp.rs", ("local: error-codes",)),
     ("crates/fyrr-reader/src/storage.rs", STORAGE),
     ("crates/fyrr-reader/src/storage/local.rs", STORAGE),
     # The writer code the writer's `local storage` rows check: the writer
@@ -102,9 +118,19 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),
+    # What a commit step reads of the stored state: counted by
+    # `storage_budget::writer_commands`, and judged per envelope by
+    # `incremental::rights`, whose step loop is `native.rs`.
+    ("crates/fyrr-writer/src/apply/content_apply.rs", ("local storage: writer",)),
+    ("crates/fyrr-writer/src/commit/group/native.rs", INCREMENTAL),
     # Pulling a directory from Keycloak: only the Keycloak fixture's cases
     # (`directory_ops`) read what it keeps of a user.
     ("crates/fyrr-writer/src/directory_pull.rs", KEYCLOAK),
+    # The stages a commit times (`writer commit --stage-timings`): only
+    # `publication_lifecycle` checks their order.
+    ("crates/fyrr-writer/src/commit.rs", LIFECYCLE),
+    ("crates/fyrr-writer/src/commit/group.rs", LIFECYCLE),
+    ("crates/fyrr-writer/src/commit/indexes.rs", LIFECYCLE),
 )
 # The workflow that runs these rows, and the table that shards them
 # (`scripts/ci-shards.json`): a change to either runs every row it can name.

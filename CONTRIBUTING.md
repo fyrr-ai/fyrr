@@ -120,7 +120,9 @@ top-level run removes them when no process of the checkout uses them, and a
 reboot always. Never share a
 writable `CARGO_TARGET_DIR` or run two top-level CI processes in one
 checkout. Compiler actions can be shared across worktrees; their Cargo
-outputs stay private. The shared store is kept under 40 GiB (`MBX_GC_MAX_SIZE`).
+outputs stay private. The shared store is kept under 40 GiB (`MBX_GC_MAX_SIZE`),
+and linked executables are excluded (`MBX_CACHE_LINKS=0`) so ~500 MiB test
+binaries do not evict shared dependency rlibs.
 
 `scripts/ci-cases.json` owns the cases and their `quick`/`full` tiers; the
 ownership gate checks all cases, including those excluded from the selected tier.

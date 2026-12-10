@@ -5,7 +5,9 @@
 //! provider paths need the full build.
 //!
 //! Conditional head-write storage errors are also guarded on real S3 by
-//! `dense_path::head_diagnostics`, using this shared sentinel harness.
+//! `dense_path::head_diagnostics`, and refused tool arguments and JSON bodies
+//! on the real HTTP reader by `dense_path::http_json`, using this shared
+//! sentinel harness.
 
 use crate::common;
 
@@ -1404,34 +1406,6 @@ mod providers {
             stdout.contains("sources[0].settings.accesses = <redacted: secret field>"),
             "{stdout}"
         );
-    }
-}
-
-#[test]
-fn mcp_validation_errors_keep_filter_cursor_and_window_values_private() {
-    use fyrr_core::mcp::{ErrorCode, FetchInput, SearchInput, ToolError};
-    let mut sentinels = Sentinels::new();
-    let sandbox = Sandbox::new("privacy-mcp-validation");
-    let filter = sentinels.mark("filter");
-    let cursor = sentinels.mark("cursor");
-    let revision = sentinels.mark("window-revision");
-    let search: SearchInput =
-        serde_json::from_value(serde_json::json!({"query":"x","authors":[filter.repeat(512)]}))
-            .unwrap();
-    let fetch:FetchInput=serde_json::from_value(serde_json::json!({"cursor":cursor,"source_id":"s","root_id":"r","window":{"record_id":"r:0","revision":revision,"start":2,"end":1}})).unwrap();
-    for result in [search.validate(), fetch.validate()] {
-        assert_eq!(result, Err("invalid_argument"));
-        let error = ToolError {
-            code: ErrorCode::InvalidArgument,
-            message: ErrorCode::InvalidArgument.meaning().into(),
-            retryable: false,
-        };
-        let output = std::process::Output {
-            status: std::os::unix::process::ExitStatusExt::from_raw(0),
-            stdout: serde_json::to_vec(&error).unwrap(),
-            stderr: vec![],
-        };
-        assert_clean(&sentinels, &output, &sandbox, "MCP input diagnostics");
     }
 }
 

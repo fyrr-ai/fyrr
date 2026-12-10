@@ -25,10 +25,42 @@ pub(crate) async fn reconcile(
     envelope: &PreparedEnvelope,
     sequence: u64,
     waiting: Vec<PreparedEnvelope>,
-) -> Result<Option<(Vec<String>, Vec<serde_json::Value>, bool)>> {
+) -> Result<Option<(Vec<String>, Vec<lance::table::format::Fragment>, bool)>> {
     let EnvelopePayload::Reconcile(listing) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
+    // The parts of a listing are the links before its last one on the chain its
+    // cursor confirmed: one a worker left unconfirmed is never a part. A part
+    // that is not there, or is of another read, leaves the listing incomplete.
+    // A part still pending is the one read with `waiting`, as `superseded` takes
+    // it; only one that an earlier publication took is read again.
+    let (store, root) = namespace_store(config)?;
+    let mut present: BTreeSet<_> = listing.root_ids.iter().cloned().collect();
+    let mut previous = envelope.previous.clone();
+    for part in (0..listing.part).rev() {
+        let Some(id) = previous.take() else {
+            return Ok(None);
+        };
+        let stored;
+        let before = match waiting
+            .iter()
+            .find(|before| before.envelope_id == id && part_of(before, part, envelope).is_some())
+        {
+            Some(before) => before,
+            None => match crate::commit::stored_link(store.as_ref(), &root, &id).await? {
+                Some(before) => {
+                    stored = before;
+                    &stored
+                }
+                None => return Ok(None),
+            },
+        };
+        let Some(p) = part_of(before, part, envelope) else {
+            return Ok(None);
+        };
+        present.extend(p.root_ids.iter().cloned());
+        previous.clone_from(&before.previous);
+    }
     // The documents delivered since the read, by the digest of their ID, as
     // a quarantined one is: a root named like another's digest spares only itself.
     let mut delivered = BTreeSet::new();
@@ -52,25 +84,6 @@ pub(crate) async fn reconcile(
             }
             delivered.extend(p.quarantined.into_iter().map(|q| q.root_digest));
         }
-    }
-    // The parts of a listing are the links before its last one on the chain its
-    // cursor confirmed: one a worker left unconfirmed is never a part. A part
-    // that is not there, or is of another read, leaves the listing incomplete.
-    let (store, root) = namespace_store(config)?;
-    let mut present: BTreeSet<_> = listing.root_ids.iter().cloned().collect();
-    let mut previous = envelope.previous.clone();
-    for part in (0..listing.part).rev() {
-        let Some(id) = previous else {
-            return Ok(None);
-        };
-        let Some(before) = crate::commit::stored_link(store.as_ref(), &root, &id).await? else {
-            return Ok(None);
-        };
-        let Some(p) = part_of(&before, part, envelope) else {
-            return Ok(None);
-        };
-        present.extend(p.root_ids.iter().cloned());
-        previous = before.previous;
     }
     // Listing necessarily visits all IDs, but projects no text/vector and bounds the delete output.
     // Of the markers only a purged document's holds rights that a delete ends: a permissions

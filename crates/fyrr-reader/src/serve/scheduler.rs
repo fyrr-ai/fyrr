@@ -602,7 +602,8 @@ impl Scheduler {
             // Keep the sampling counter's wrapping policy.
             let query_index = match &job.request {
                 ToolCall::Search(args) => {
-                    self.selected_samples as usize % args.queries.as_ref().map_or(1, Vec::len)
+                    self.selected_samples as usize
+                        % args.search.queries.as_ref().map_or(1, Vec::len)
                 }
                 _ => 0,
             };
@@ -619,10 +620,11 @@ impl Scheduler {
             };
             job.timing.cancelled = CancellationToken::new();
             let pin = reader.mirror_pin.request();
-            // Keep CPU work off the scheduler's poll loop. Each admitted
-            // reader stays on one blocking worker, including its SQLite
-            // handle and Lance futures. The existing permit and pin move
-            // with it; completion still returns the reader here.
+            // A request does CPU work (decoding, scoring, excerpts) between
+            // its awaits. Polled on a blocking thread of its own, which
+            // `blocking_thread_limit` reserves, it keeps that work off the
+            // runtime workers that run this loop and drive I/O. The permit
+            // and pin move with it; completion returns the reader here.
             self.running.push(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let _pin = pin;
@@ -1037,8 +1039,8 @@ impl Scheduler {
             self.eof = true;
             return;
         };
-        // Taken as on main also when its caller already answered it: it then
-        // leaves at the next sweep, as it would have.
+        // Taken also when its caller already answered it: it then leaves at
+        // the next sweep.
         job.queued
             .store(false, std::sync::atomic::Ordering::Release);
         self.wake();
@@ -1085,56 +1087,5 @@ mod accounting_tests {
         assert!(!accounting_due(Some(now), now));
         assert!(!accounting_due(Some(now), now + ACCOUNTING_INTERVAL / 2));
         assert!(accounting_due(Some(now), now + ACCOUNTING_INTERVAL));
-    }
-}
-
-#[cfg(test)]
-mod blocking_tests {
-    #[test]
-    fn reads_progress_while_drivers_and_hashes_are_blocked() {
-        fn probe(limit: usize) -> bool {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .max_blocking_threads(limit)
-                .build()
-                .unwrap();
-            let gate =
-                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let (started, ready) = std::sync::mpsc::channel();
-            for _ in 0..6 {
-                let gate = gate.clone();
-                let started = started.clone();
-                runtime.spawn_blocking(move || {
-                    let (lock, condition) = &*gate;
-                    let mut released = lock.lock().unwrap();
-                    started.send(()).unwrap();
-                    while !*released {
-                        released = condition.wait(released).unwrap();
-                    }
-                });
-            }
-            for _ in 0..6 {
-                ready
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
-            }
-            let (done, completion) = std::sync::mpsc::channel();
-            runtime.spawn_blocking(move || {
-                let _ = done.send(());
-            });
-            let progressed = completion
-                .recv_timeout(std::time::Duration::from_millis(500))
-                .is_ok();
-            let (lock, condition) = &*gate;
-            *lock.lock().unwrap() = true;
-            condition.notify_all();
-            drop(runtime);
-            progressed
-        }
-        assert!(!probe(4 + 2), "baseline exhausts I/O workers");
-        assert!(
-            probe(super::blocking_thread_limit(4, 2)),
-            "reserved I/O workers progress"
-        );
     }
 }

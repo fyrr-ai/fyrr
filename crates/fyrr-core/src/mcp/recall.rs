@@ -3,10 +3,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Filter, valid_deadline};
+use super::{Filter, Member, Refused, check, check_deadline};
 
 /// The arguments of the JSON `recall` route; it is no MCP tool.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecallInput {
     /// Stored vectors to sample, 1 to 100: each is searched by the index and
@@ -16,7 +16,7 @@ pub struct RecallInput {
     /// The rows to sample and search, as in `search`: they must also be rows the caller may read.
     pub filter: Option<Filter>,
     /// Deadline in milliseconds; default 10000.
-    #[schemars(range(min = 1, max = 300_000))]
+    #[schemars(range(min = 1, max = crate::limits::mcp::MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
 }
 
@@ -37,13 +37,11 @@ pub struct RecallOutput {
 }
 
 impl RecallInput {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if (1..=crate::limits::recall::MAX_SAMPLES).contains(&self.count)
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+    pub fn validate(&self) -> Result<(), Refused> {
+        check(
+            (1..=crate::limits::recall::MAX_SAMPLES).contains(&self.count),
+            || Member::named("count"),
+        )?;
+        check_deadline(self.deadline_ms)
     }
 }
