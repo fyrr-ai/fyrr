@@ -162,11 +162,33 @@ pub(super) async fn put_envelope(
     lease: &crate::sync_lease::CursorLease,
 ) -> Result<()> {
     let (store, root) = namespace_store(config)?;
+    put_envelope_in(
+        config,
+        store.as_ref(),
+        root,
+        envelope,
+        confirmed,
+        state,
+        lease,
+    )
+    .await
+}
+
+/// Puts `envelope` into an already opened namespace store and records it in `state`.
+pub(super) async fn put_envelope_in(
+    config: &Config,
+    store: &dyn object_store::ObjectStore,
+    root: object_store::path::Path,
+    envelope: PreparedEnvelope,
+    confirmed: bool,
+    state: &mut CursorState,
+    lease: &crate::sync_lease::CursorLease,
+) -> Result<()> {
     lease.state().await?;
     lease.persist_observed().await?;
     crate::commit::ensure_writable(config, envelope.kind).await?;
     put_immutable(
-        store.as_ref(),
+        store,
         &root
             .join("envelopes")
             .join(format!("{}.json", envelope.envelope_id)),

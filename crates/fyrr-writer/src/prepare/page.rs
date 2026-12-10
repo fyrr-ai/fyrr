@@ -13,9 +13,13 @@ pub(super) async fn content_page(
     advances_cursor: bool,
     permission_stream: bool,
 ) -> Result<u64> {
-    // The envelope is numbered before its rows are written: a cursor at its last
-    // sequence writes no data file that no envelope could name.
-    next_id(config, state, SyncKind::Content, &source.id)?;
+    let (store, root) = namespace_store(config)?;
+    // The next sequence is checked before its rows are written: a cursor at
+    // its last sequence writes no data file that no envelope could name.
+    state
+        .sequence
+        .checked_add(1)
+        .ok_or(WriterError::CursorSequenceOverflow)?;
     lease.state().await?;
     let payload = stage(
         config,
@@ -48,7 +52,7 @@ pub(super) async fn content_page(
         state,
         base_head,
     )?;
-    put_envelope(config, envelope, true, state, lease).await?;
+    put_envelope_in(config, store.as_ref(), root, envelope, true, state, lease).await?;
     Ok(quarantined_count)
 }
 
@@ -837,7 +841,6 @@ mod tests {
             .await
             .unwrap();
         let mut state = lease.state().await.unwrap();
-        state.sequence = u64::MAX;
         let dimensions = config.embedding.dimensions as usize;
         let change: DocumentChange = serde_json::from_value(serde_json::json!({
             "op": "upsert", "root_id": "doc", "source_revision": "r1",
@@ -876,11 +879,36 @@ mod tests {
             files
         };
         let before = data_files();
+        // Positive control: the same change stages a data file when the sequence has room.
+        let written = content_page(
+            &config,
+            &source,
+            &batch,
+            vec![ContentChange::Write(
+                Judged::new(&config, &source, change.clone()),
+                None,
+            )],
+            &mut state,
+            &lease,
+            None,
+            &mut cache,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(written.unwrap(), 0);
+        let after_valid = data_files();
+        assert_eq!(after_valid, before + 1, "valid page writes one data file");
+
+        state.sequence = u64::MAX;
         let refused = content_page(
             &config,
             &source,
             &batch,
-            vec![ContentChange::Write(Box::new(change), None)],
+            vec![ContentChange::Write(
+                Judged::new(&config, &source, change),
+                None,
+            )],
             &mut state,
             &lease,
             None,
@@ -890,7 +918,7 @@ mod tests {
         )
         .await;
         assert_eq!(refused.err(), Some(WriterError::CursorSequenceOverflow));
-        assert_eq!(data_files(), before, "no data file is written");
+        assert_eq!(data_files(), after_valid, "no data file is written");
         std::fs::remove_dir_all(storage).ok();
     }
 
