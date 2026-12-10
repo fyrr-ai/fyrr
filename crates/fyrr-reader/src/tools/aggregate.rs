@@ -252,19 +252,27 @@ impl Measure {
             (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
             (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
             // A running mean: the sum of two large finite values overflows,
-            // their mean does not. Same-sign values use `delta / n` so a
-            // constant stream stays exact to the bit; opposite signs use the
-            // weighted form so large cancelling pairs keep precision and avoid
-            // overflow.
+            // their mean does not. Two-sum on `value - mean` keeps constant
+            // streams, subnormals, and large cancelling pairs exact while
+            // staying on one division in the common case; only a difference
+            // past the float range falls back to the weighted form.
             (AggregateOp::Avg, Scalar::Float(value)) => {
                 if acc.count == 1 {
                     acc.float = value.0;
                 } else {
                     let n = acc.count as f64;
-                    let same_sign = (acc.float >= 0.0) == (value.0 >= 0.0);
                     let delta = value.0 - acc.float;
-                    if same_sign && delta.is_finite() {
-                        acc.float += delta / n;
+                    if delta.is_finite() {
+                        let b = delta - value.0;
+                        let err = (value.0 - (delta - b)) - (acc.float + b);
+                        if err.is_finite() {
+                            acc.float += delta / n;
+                            if err != 0.0 {
+                                acc.float += err / n;
+                            }
+                        } else {
+                            acc.float = acc.float - acc.float / n + value.0 / n;
+                        }
                     } else {
                         acc.float = acc.float - acc.float / n + value.0 / n;
                     }
@@ -556,8 +564,8 @@ mod tests {
         };
         let mean = average(&[1e308, -1e308, 1e308]).unwrap();
         assert!((mean - 1e308 / 3.0).abs() <= 1e293, "{mean}");
-        // Large cancelling opposite-sign pairs keep precision instead of
-        // rounding a finite `delta` at a coarser ULP.
+        // Large cancelling opposite-sign pairs, scaled zero-sum triples, and
+        // cancelling subnormals stay exact without ULP drift or underflow.
         assert_eq!(
             average(&[10_000_000_000_000_000.0, -9_999_999_999_999_998.0]),
             Some(1.0)
@@ -566,6 +574,11 @@ mod tests {
             average(&[-10_000_000_000_000_000.0, 9_999_999_999_999_998.0]),
             Some(-1.0)
         );
+        assert_eq!(average(&[1.0, 1.0, -2.0]), Some(0.0));
+        let scale = 2.0_f64.powi(1000);
+        assert_eq!(average(&[scale, scale, -2.0 * scale]), Some(0.0));
+        let min_sub = f64::from_bits(1);
+        assert_eq!(average(&[min_sub, -min_sub]), Some(0.0));
         // The mean of a constant is that constant, to the bit.
         for value in [10.0, 0.3, -0.3, 1e-305, -1e-305] {
             assert_eq!(average(&[value; 10]), Some(value));
