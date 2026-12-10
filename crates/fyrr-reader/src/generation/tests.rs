@@ -91,20 +91,62 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     )
     .unwrap()
     .config;
-    let manifest: ContentManifest = serde_json::from_str(include_str!(
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
         "../../../../fixtures/contracts/content-manifest/manifest.json"
     ))
     .unwrap();
-    let pool = Arc::new(tokio::sync::Semaphore::new(1024 * 1024));
+    let uuid = manifest
+        .indexes
+        .iter()
+        .find(|index| index.name == "vector_idx")
+        .unwrap()
+        .uuid
+        .clone();
+    manifest.files.push(fyrr_core::envelope::FileRef {
+        path: format!("_indices/{uuid}/index.idx"),
+        size_bytes: 16 * 1024 * 1024,
+        digest: fyrr_core::pages::digest(b""),
+    });
+    let total = 1024 * 1024;
+    let cold_pages =
+        usize::try_from(PreparationReservation::cold_bytes(&config, &manifest, 1).div_ceil(4096))
+            .unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(total));
     let reservation = PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
     assert!(reservation.warm());
+    assert!(reservation.estimate_valid());
+    assert!(reservation.bytes() > cold_pages as u64 * PAGE_BYTES);
     let held = reservation.clone();
     assert!(!reservation.settle(reservation.bytes() + 1, 0).unwrap());
     assert!(!held.warm(), "all workers observe cold degradation");
+    assert!(!held.estimate_valid());
+    assert_eq!(
+        held.bytes(),
+        cold_pages as u64 * PAGE_BYTES,
+        "degraded settle releases excess warm permits down to cold_bytes"
+    );
+    assert_eq!(pool.available_permits(), total - cold_pages);
     assert!(
-        held.upgrade(pool).is_err(),
+        held.upgrade(pool.clone()).is_err(),
         "a known bad estimate cannot allocate the same roots on a later warming retry"
     );
+    drop((reservation, held));
+    assert_eq!(pool.available_permits(), total);
+
+    // An upgraded cold-to-warm reservation also returns all warm delta permits on degradation.
+    let tight = Arc::new(tokio::sync::Semaphore::new(cold_pages));
+    let cold = PreparationReservation::acquire(&config, &manifest, 1, tight.clone()).unwrap();
+    assert!(!cold.warm());
+    let additional =
+        usize::try_from(cold.warm_bytes.saturating_sub(cold.bytes()).div_ceil(4096)).unwrap();
+    assert!(additional > 0);
+    tight.add_permits(additional);
+    let upgraded = cold.upgrade(tight.clone()).unwrap();
+    assert_eq!(tight.available_permits(), 0);
+    assert!(!upgraded.settle(upgraded.bytes() + 1, 0).unwrap());
+    assert!(!upgraded.warm() && !upgraded.estimate_valid());
+    assert_eq!(upgraded.bytes(), cold_pages as u64 * PAGE_BYTES);
+    assert_eq!(tight.available_permits(), additional);
 }
 
 /// A second subject's admission settles again after searches grew the roots'
@@ -389,4 +431,38 @@ fn a_replaced_namespace_gets_its_own_session_or_the_handover() {
     let new = NativeSession::acquire(roomy, needed, 0, Some(old.clone()), "second").unwrap();
     assert!(!Arc::ptr_eq(&new, &old));
     assert_eq!(new.bytes(), 160 * mib);
+}
+
+#[test]
+fn native_session_retries_with_smaller_capacity_under_concurrent_claim() {
+    let mib = 1024 * 1024u64;
+    let pool = MemoryPool {
+        cap: 200 * mib,
+        permits: Arc::new(tokio::sync::Semaphore::new(
+            (200 * mib / PAGE_BYTES) as usize,
+        )),
+        spent: Default::default(),
+    };
+    let mut stolen = None;
+    let contender = pool.clone();
+    let session = NativeSession::acquire_with(
+        pool.clone(),
+        (100 * mib, 60 * mib),
+        40 * mib,
+        None,
+        "first",
+        || {
+            if stolen.is_none() {
+                stolen = contender.try_claim(80 * mib);
+            }
+        },
+    )
+    .unwrap();
+    assert!(stolen.is_some());
+    // 200 MiB - 80 MiB stolen - 40 MiB warm reserve = 80 MiB valid smaller session.
+    assert_eq!(session.bytes(), 80 * mib);
+    assert_eq!(
+        pool.permits.available_permits() as u64 * PAGE_BYTES,
+        40 * mib
+    );
 }

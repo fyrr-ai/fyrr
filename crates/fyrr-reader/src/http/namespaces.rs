@@ -12,6 +12,9 @@ pub(super) struct Served {
     pub(super) service: crate::serve::McpService,
 }
 impl Served {
+    fn is_live(&self) -> bool {
+        !self.service.is_closed()
+    }
     /// The admission of `reader`; every namespace shares the deployment's API keys.
     pub(super) fn admission_of(
         reader: &crate::search::PreparedReader,
@@ -85,60 +88,114 @@ pub(super) fn prewarm_limit() -> Duration {
     }
     fyrr_core::limits::MAX_PREPARATION
 }
+/// A shared lazy cell for one open namespace.
+pub(super) type OpenCell<T> = Arc<tokio::sync::OnceCell<Arc<T>>>;
+/// One entry in [`Open`].
+pub(super) type OpenEntry<T> = (String, OpenCell<T>);
 /// Open namespaces, least recently used first. Each has one place that
 /// concurrent requests share, so a namespace is opened once.
-pub(super) type Open<T> = VecDeque<(String, Arc<tokio::sync::OnceCell<Arc<T>>>)>;
+pub(super) type Open<T> = VecDeque<OpenEntry<T>>;
 
-/// Closes the least recently used namespace that nothing but `open` holds: not
-/// one that is opening, failed to open or serves a request, and not `except`.
-/// Its name, if there was one.
-pub(super) fn close_idle<T>(open: &mut Open<T>, except: Option<&str>) -> Option<String> {
+/// Removes initialized entries that are no longer live, returning them so the
+/// caller drops them outside the lock.
+fn evict_closed<T>(open: &mut Open<T>, live: &impl Fn(&T) -> bool) -> Vec<OpenEntry<T>> {
+    let mut evicted = Vec::new();
+    let mut index = 0;
+    while index < open.len() {
+        if open[index].1.get().is_some_and(|served| !live(served)) {
+            if let Some(entry) = open.remove(index) {
+                evicted.push(entry);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    evicted
+}
+
+/// Closes the least recently used live namespace that nothing but `open` holds:
+/// not one that is opening, failed to open, already closed or serves a request,
+/// and not `except`. Returns the removed entry so the caller drops it outside
+/// the lock.
+pub(super) fn close_idle<T>(
+    open: &mut Open<T>,
+    except: Option<&str>,
+    live: impl Fn(&T) -> bool,
+) -> Option<OpenEntry<T>> {
     let idle = open.iter().position(|(name, cell)| {
         Some(name.as_str()) != except
             && Arc::strong_count(cell) == 1
             && cell
                 .get()
-                .is_some_and(|served| Arc::strong_count(served) == 1)
+                .is_some_and(|served| live(served) && Arc::strong_count(served) == 1)
     })?;
-    open.remove(idle).map(|(name, _)| name)
+    open.remove(idle)
 }
 
-/// The place of `name` in `open`, made most recent. A name without one gets it
-/// only with `create`, by dropping the places of failed opens or else closing
-/// the least recently used namespace that nothing but `open` holds: not one
+/// The place of `name` in `open`, made most recent, along with any evicted
+/// entries to drop outside the lock. An initialized entry that is no longer
+/// live is evicted rather than reused. A name without one gets it only with
+/// `create`, by dropping closed entries or failed opens or else closing the
+/// least recently used live namespace that nothing but `open` holds: not one
 /// that is opening or serving a request. `Busy` when there is none.
 pub(super) fn place<T>(
     open: &mut Open<T>,
     name: &str,
     create: bool,
     capacity: usize,
-) -> Result<Option<Arc<tokio::sync::OnceCell<Arc<T>>>>> {
+    live: impl Fn(&T) -> bool,
+) -> (Result<Option<OpenCell<T>>>, Vec<OpenEntry<T>>) {
+    let mut evicted = Vec::new();
     let held = open
         .iter()
         .position(|(held, _)| held == name)
         .and_then(|index| open.remove(index));
+    let held = match held {
+        Some(entry) if entry.1.get().is_some_and(|served| !live(served)) => {
+            evicted.push(entry);
+            None
+        }
+        other => other,
+    };
     let entry = match held {
         Some(entry) => entry,
         None if create => {
             if open.len() >= capacity {
-                open.retain(|(_, cell)| Arc::strong_count(cell) > 1 || cell.get().is_some());
+                evicted.extend(evict_closed(open, &live));
             }
-            if open.len() >= capacity && close_idle(open, None).is_none() {
-                return Err(Busy);
+            if open.len() >= capacity {
+                let mut index = 0;
+                while index < open.len() {
+                    if Arc::strong_count(&open[index].1) == 1 && open[index].1.get().is_none() {
+                        if let Some(entry) = open.remove(index) {
+                            evicted.push(entry);
+                        }
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            if open.len() >= capacity {
+                let Some(closed) = close_idle(open, None, &live) else {
+                    return (Err(Busy), evicted);
+                };
+                evicted.push(closed);
             }
             (name.to_owned(), Arc::default())
         }
-        None => return Ok(None),
+        None => return (Ok(None), evicted),
     };
     let cell = entry.1.clone();
     open.push_back(entry);
-    Ok(Some(cell))
+    (Ok(Some(cell)), evicted)
+}
+/// How many dynamic namespaces in `open` have finished opening.
+fn open_count<T>(open: &Open<T>) -> usize {
+    open.iter().filter(|(_, cell)| cell.get().is_some()).count()
 }
 /// Sets `fyrr_reader_open_namespaces`: the configured namespace, which is
-/// always open, and those of `open` that opened, not one whose open is under
-/// way or failed.
-pub(super) fn report_open<T>(open: &Open<T>) {
-    let opened = open.iter().filter(|(_, cell)| cell.get().is_some()).count();
+/// always open, and `opened` dynamic namespaces.
+fn report_open_count(opened: usize) {
     crate::metrics::set(
         &crate::metrics::OPEN_NAMESPACES,
         &[],
@@ -153,6 +210,7 @@ impl Namespaces {
         configured: Arc<Served>,
         asks: tokio::sync::mpsc::UnboundedSender<(String, Arc<crate::serve::RoomReply>)>,
     ) -> Self {
+        report_open_count(0);
         Self {
             process,
             budget,
@@ -171,24 +229,45 @@ impl Namespaces {
         name.clone_into(&mut config.namespace.name);
         config
     }
-    pub(super) fn cell(
-        &self,
-        name: &str,
-        create: bool,
-    ) -> Result<Option<Arc<tokio::sync::OnceCell<Arc<Served>>>>> {
-        let mut open = crate::sync::lock(&self.open);
-        let cell = place(&mut open, name, create, MAX_OPEN_NAMESPACES);
-        report_open(&open);
+    pub(super) fn cell(&self, name: &str, create: bool) -> Result<Option<OpenCell<Served>>> {
+        let (cell, evicted, changed) = {
+            let mut open = crate::sync::lock(&self.open);
+            let before = open_count(&open);
+            let (cell, evicted) = place(
+                &mut open,
+                name,
+                create,
+                MAX_OPEN_NAMESPACES,
+                Served::is_live,
+            );
+            let after = open_count(&open);
+            (cell, evicted, (after != before).then_some(after))
+        };
+        drop(evicted);
+        if let Some(count) = changed {
+            report_open_count(count);
+        }
         cell
     }
     /// Closes the least recently used namespace that serves nothing, except
     /// `except`, logged with `reason`. Whether there was one.
     fn close_idle(&self, except: Option<&str>, reason: &str) -> bool {
-        let mut open = crate::sync::lock(&self.open);
-        let Some(name) = close_idle(&mut open, except) else {
+        let (closed, evicted, changed) = {
+            let mut open = crate::sync::lock(&self.open);
+            let before = open_count(&open);
+            let evicted = evict_closed(&mut open, &Served::is_live);
+            let closed = close_idle(&mut open, except, Served::is_live);
+            let after = open_count(&open);
+            (closed, evicted, (after != before).then_some(after))
+        };
+        drop(evicted);
+        if let Some(count) = changed {
+            report_open_count(count);
+        }
+        let Some((name, cell)) = closed else {
             return false;
         };
-        report_open(&open);
+        drop(cell);
         crate::telemetry::emit(format_args!(
             "telemetry namespace=closed reason={reason} name={name}"
         ));
@@ -200,9 +279,9 @@ impl Namespaces {
     /// has been closed since it asked gets nothing.
     pub(super) async fn make_room(&self, requester: &str, reply: &crate::serve::RoomReply) {
         let open = requester == self.configured.config.namespace.name
-            || crate::sync::lock(&self.open)
-                .iter()
-                .any(|(name, _)| name == requester);
+            || crate::sync::lock(&self.open).iter().any(|(name, cell)| {
+                name == requester && cell.get().is_none_or(|served| served.is_live())
+            });
         if !open {
             return;
         }
@@ -226,7 +305,10 @@ impl Namespaces {
         if name == self.configured.config.namespace.name {
             return Ok(Some(self.configured.clone()));
         }
-        Ok(self.cell(name, false)?.and_then(|cell| cell.get().cloned()))
+        Ok(self
+            .cell(name, false)?
+            .and_then(|cell| cell.get().cloned())
+            .filter(|served| served.is_live()))
     }
     /// The namespace `name`, opened if it is not; `None` when it has no head
     /// or no content. A namespace that cannot be served costs one read of its
@@ -309,7 +391,8 @@ impl Namespaces {
                 .cloned();
             // Here, not in the caller, which may have stopped waiting.
             if opened.is_ok() {
-                report_open(&crate::sync::lock(&namespaces.open));
+                let count = open_count(&crate::sync::lock(&namespaces.open));
+                report_open_count(count);
             }
             opened
         })

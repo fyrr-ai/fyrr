@@ -179,12 +179,28 @@ async fn server() -> Server {
         }
     }
 
+    async fn rerank(
+        State(fake): State<Arc<Fake>>,
+        ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        fake.peers.lock().unwrap().insert(peer);
+        if fake.case.load(Ordering::Relaxed) == 10 {
+            fake.entered.notify_one();
+            fake.release.acquire().await.unwrap().forget();
+        }
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({"data":[{"index":0,"relevance_score":0.9}]})),
+        )
+    }
+
     let fake = Arc::new(Fake::default());
 
     let router = Router::new()
         .route("/embeddings/models", get(models))
         .route("/models", get(models))
         .route("/embeddings", post(with_retry_after))
+        .route("/rerank", post(rerank))
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -788,6 +804,119 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         vec![Err(ReaderError::EmbeddingResponseInvalid); 2]
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
+}
+
+/// Shutting down one namespace scheduler's Tokio runtime after a keep-alive
+/// provider call must not break another runtime's embedding or rerank call
+/// sharing the same `Spent` state.
+#[test]
+fn shutting_down_one_runtime_does_not_break_another_runtimes_provider_calls() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let rt_server = runtime();
+    let server = rt_server.block_on(server());
+    let mut cfg = config(&server);
+    // Exact budget for 3 embedding calls (A, B in-flight, B after shutdown):
+    // any retry from a dead pooled connection exhausts spend or posts extra.
+    cfg.spend = Some(SpendConfig {
+        limit_microusd: 3,
+        max_call_microusd: 1,
+    });
+    let rerank_cfg: fyrr_core::config::RerankConfig = serde_json::from_value(serde_json::json!({
+        "endpoint": format!("{}/rerank", server.endpoint),
+        "model": "test/rerank",
+        "candidates": 1,
+        "weight": 1.0,
+        "deadline": "10s",
+        "spend_limit_microusd": 3,
+        "max_call_cost_microusd": 1,
+    }))
+    .unwrap();
+    let spent = crate::provider::Spent::default();
+    let memory = Arc::new(Semaphore::new(1 << 16));
+    // Construct both namespaces' handles outside their scheduler runtimes, as
+    // `PreparedReader::open` and `PreparedReader::open_in` do on the HTTP runtime.
+    let qe_a = spent.query_embeddings(&cfg, memory.clone()).unwrap();
+    let qe_b = spent.query_embeddings(&cfg, memory).unwrap();
+    let rr_a = spent.reranker().unwrap();
+    let rr_b = spent.reranker().unwrap();
+    assert!(Arc::ptr_eq(&rr_a, &rr_b));
+
+    let embed_once = |qe: Arc<crate::embedding::QueryEmbeddings>, text: &'static str| async move {
+        let mut work = qe.prepare(&[text]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        qe.complete(&mut work, &[text], true, deadline, DenseElement::F32)
+            .await;
+        work.vectors.remove(0)
+    };
+    let rerank_once = |rr: Arc<crate::rerank::Reranker>, cfg: fyrr_core::config::RerankConfig| async move {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        rr.scores(&cfg, "q", vec!["doc".into()], deadline, async { Ok(()) })
+            .await
+    };
+
+    let rt_a = runtime();
+    let rt_b = runtime();
+
+    // Runtime A warms keep-alive connections for both embedding and reranking.
+    assert!(rt_a.block_on(embed_once(qe_a, "from-a")).is_ok());
+    assert_eq!(
+        rt_a.block_on(rerank_once(rr_a, rerank_cfg.clone()))
+            .unwrap(),
+        [0.9]
+    );
+
+    // Hold Runtime B's requests in flight on the server while Runtime A shuts down.
+    server.fake.case.store(10, Ordering::Relaxed);
+    let b_embed = {
+        let entered = server.fake.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let handle = rt_b.spawn(embed_once(qe_b.clone(), "from-b-inflight"));
+        rt_server.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), entered)
+                .await
+                .expect("Runtime B embedding reaches the server");
+        });
+        handle
+    };
+    let b_rerank = {
+        let entered = server.fake.entered.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let handle = rt_b.spawn(rerank_once(rr_b.clone(), rerank_cfg.clone()));
+        rt_server.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), entered)
+                .await
+                .expect("Runtime B rerank reaches the server");
+        });
+        handle
+    };
+
+    // Evicting Namespace A drops its scheduler runtime while Runtime B is active.
+    drop(rt_a);
+    server.fake.release.add_permits(2);
+
+    assert!(
+        rt_b.block_on(b_embed).unwrap().is_ok(),
+        "Runtime B embedding must survive Runtime A shutdown without retrying"
+    );
+    assert_eq!(
+        rt_b.block_on(b_rerank).unwrap().unwrap(),
+        [0.9],
+        "Runtime B rerank must survive Runtime A shutdown"
+    );
+
+    // Follow-up calls on Runtime B after Runtime A is gone also succeed cleanly.
+    server.fake.case.store(0, Ordering::Relaxed);
+    assert!(rt_b.block_on(embed_once(qe_b, "from-b-after")).is_ok());
+    assert_eq!(rt_b.block_on(rerank_once(rr_b, rerank_cfg)).unwrap(), [0.9]);
+    assert_eq!(server.fake.posts.lock().unwrap().len(), 3);
 }
 
 /// Every publication and namespace of a process reranks with one client, where
