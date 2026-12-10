@@ -1353,9 +1353,11 @@ fn config_show_redacts_inline_secrets() {
             &format!("https://{SENTINEL}@embeddings.example/v1"),
         );
     let loaded = parse(&format!(
-        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', path_email='https://jira.example/users/alice@acme.com' }}"
+        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', scheme_rel='//user:{SENTINEL}@jira.example/v1', scheme_rel_next='//jira.example/cb?token={SENTINEL}&next=https://docs.example', path_email='https://jira.example/users/alice@acme.com', signed='https://jira.example/doc?access_token={SENTINEL}', encoded_key='https://jira.example/doc?access%5Ftoken={SENTINEL}', bad_encoded='https://jira.example:bad/doc?%74oken={SENTINEL}', semi='https://jira.example/doc?a=1;authorization={SENTINEL}', frag_secret='https://jira.example/cb#access_token={SENTINEL}&token_type=bearer', frag_q='https://jira.example/help#faq?auth=overview', frag_anchor='https://jira.example/docs#api-tokens', search='https://jira.example/search?project=ENG' }}"
     ))
     .unwrap();
+    assert!(!format!("{loaded:?}").contains(SENTINEL));
+    assert!(!format!("{:?}", loaded.config).contains(SENTINEL));
     assert!(
         errors(&loaded)
             .iter()
@@ -1369,6 +1371,13 @@ fn config_show_redacts_inline_secrets() {
         "sources[0].settings.bad_port",
         "sources[0].settings.empty_host",
         "sources[0].settings.spaced_host",
+        "sources[0].settings.scheme_rel",
+        "sources[0].settings.scheme_rel_next",
+        "sources[0].settings.signed",
+        "sources[0].settings.encoded_key",
+        "sources[0].settings.bad_encoded",
+        "sources[0].settings.semi",
+        "sources[0].settings.frag_secret",
     ] {
         assert!(
             values
@@ -1381,10 +1390,74 @@ fn config_show_redacts_inline_secrets() {
         values.iter().all(|value| !value.value.contains(SENTINEL)),
         "{values:#?}"
     );
-    assert!(values.iter().any(|value| {
-        value.path == "sources[0].settings.path_email"
-            && value.value == "\"https://jira.example/users/alice@acme.com\""
-    }));
+    for (path, expected) in [
+        (
+            "sources[0].settings.path_email",
+            "\"https://jira.example/users/alice@acme.com\"",
+        ),
+        (
+            "sources[0].settings.frag_q",
+            "\"https://jira.example/help#faq?auth=overview\"",
+        ),
+        (
+            "sources[0].settings.frag_anchor",
+            "\"https://jira.example/docs#api-tokens\"",
+        ),
+        (
+            "sources[0].settings.search",
+            "\"https://jira.example/search?project=ENG\"",
+        ),
+    ] {
+        assert!(
+            values
+                .iter()
+                .any(|value| value.path == path && value.value == expected),
+            "{path} was unexpectedly redacted"
+        );
+    }
+    // Operator endpoint URLs with query, fragment or userinfo secrets are
+    // redacted in both `config show` and `Debug` output, even when schemeless
+    // or malformed.
+    let query_urls = format!(
+        "{MINIMAL}{RERANK}\n[identity.directory]\nprovider = 'keycloak'\nendpoint = 'https://kc.example/?sig={SENTINEL}'\nissuer = 'https://kc.example/realms/a#{SENTINEL}'\n[identity.oidc]\njwks_url = 'https://kc.example/certs?token={SENTINEL}'\nissuer = 'https://user:{SENTINEL}@kc.example'\naudience = 'fyrr'\n[reader.http]\nlisten = '127.0.0.1:9000'\npublic_url = 'user:{SENTINEL}@fyrr.example/v1'"
+    )
+    .replace(
+        "[storage]",
+        &format!("[storage]\nendpoint = 'storage.example/?access_token={SENTINEL}'"),
+    )
+    .replace(
+        "https://embeddings.example/v1",
+        &format!("embeddings.example/v1#{SENTINEL}"),
+    )
+    .replace(
+        "http://127.0.0.1:1234/rerank",
+        &format!("//user:{SENTINEL}@127.0.0.1:1234/rerank"),
+    );
+    let loaded = parse(&query_urls).unwrap();
+    assert!(!format!("{loaded:?}").contains(SENTINEL));
+    assert!(!format!("{:?}", loaded.config).contains(SENTINEL));
+    let values = loaded.effective_values(&env(&[]));
+    for path in [
+        "storage.endpoint",
+        "embedding.endpoint",
+        "namespace.rerank.endpoint",
+        "identity.directory.endpoint",
+        "identity.directory.issuer",
+        "identity.oidc.jwks_url",
+        "identity.oidc.issuer",
+        "reader.http.public_url",
+    ] {
+        assert!(
+            values
+                .iter()
+                .any(|value| value.path == path && value.value == fyrr_core::config::REDACTED),
+            "{path} was not redacted"
+        );
+    }
+    assert!(
+        values.iter().all(|value| !value.value.contains(SENTINEL)),
+        "{values:#?}"
+    );
     // Non-secret settings and secret references stay visible.
     let text = format!(
         "{MINIMAL}\n[[sources]]\nid = \"j\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nbase_url = \"https://jira.example\"\napi_token = {{ env = \"FYRR_JIRA\" }}"
