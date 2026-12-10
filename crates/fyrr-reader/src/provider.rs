@@ -181,8 +181,18 @@ pub(crate) async fn bounded_body(
             BodyError::Transport
         }
     })? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
+        let need = bytes.len().saturating_add(chunk.len());
+        if need > maximum {
             return Err(BodyError::TooLarge);
+        }
+        if need > bytes.capacity() {
+            let target = bytes
+                .capacity()
+                .max(4096)
+                .saturating_mul(2)
+                .min(maximum)
+                .max(need);
+            bytes.reserve_exact(target - bytes.len());
         }
         bytes.extend_from_slice(&chunk);
     }

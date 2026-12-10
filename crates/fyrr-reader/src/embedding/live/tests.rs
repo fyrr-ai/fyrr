@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use fyrr_core::config::SpendConfig;
+use std::borrow::Cow;
 use std::sync::Mutex;
 
 struct Fake {
@@ -634,11 +635,11 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
             stats
         }
     });
-    // `retried()` increments immediately before sleeping on `Retry-After` so
-    // concurrent writer batch throttling reacts without waiting for backoff.
+    // `retried()` increments immediately before sleeping on `Retry-After` (1 s)
+    // so concurrent writer batch throttling reacts without waiting for backoff.
     crate::test_support::wait_until_async(
         "retried increments during Retry-After sleep",
-        Duration::from_secs(2),
+        Duration::from_millis(500),
         Duration::from_millis(10),
         || async {
             let retried = client.retried();
@@ -958,14 +959,46 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
     );
     assert_eq!(server.fake.posts.lock().unwrap().len(), 1);
     // Tighter response scratch claim (no Value DOM, bounded deserialization)
-    // fits in 48 pages (vs 161 on main), and an oversized vector inside the
+    // fits in 96 pages (vs 161 on main), and an oversized vector inside the
     // byte limit fails during bounded deserialization with `EmbeddingInvalid`.
     server.fake.case.store(0, Ordering::Relaxed);
-    assert!(embedded(&config, 48, &["query"]).await[0].is_ok());
+    assert!(embedded(&config, 96, &["query"]).await[0].is_ok());
     server.fake.case.store(17, Ordering::Relaxed);
     assert_eq!(
-        embedded(&config, 48, &["query"]).await,
+        embedded(&config, 96, &["query"]).await,
         [Err(ReaderError::EmbeddingInvalid)]
+    );
+    // Direct decoder checks prove bounded early-stopping (cannot pass on an
+    // unbounded decoder, which would hit the trailing non-float and return
+    // `EmbeddingResponseInvalid`, nor on a truncating decoder, which would
+    // accept the valid non-zero prefix) and that an extra item fails before
+    // deserializing its embedding.
+    assert_eq!(
+        deserialize_response(
+            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0,0.0,"not-a-float"]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingInvalid)
+    );
+    assert_eq!(
+        deserialize_response(
+            br#"{"model":"test/model","data":[{"index":0,"embedding":[1.0,0.0]},{"index":1,"embedding":[1.0,0.0,0.0,0.0]}]}"#,
+            "test/model",
+            1,
+            2,
+        )
+        .err(),
+        Some(EmbeddingError::EmbeddingResponseInvalid)
+    );
+    assert!(
+        catalog_has_model(
+            br#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#,
+            "test/model",
+        )
+        .unwrap()
     );
 }
 

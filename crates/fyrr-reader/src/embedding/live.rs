@@ -3,9 +3,8 @@ use super::validate;
 use super::{EmbeddingError::*, Result};
 use crate::provider::BodyError;
 use fyrr_core::config::{DenseElement, EmbeddingConfig, EmbeddingRole, ProcessEnvironment};
+use serde::Serialize;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::hash::BuildHasher;
 use std::sync::{
     Arc,
@@ -59,7 +58,7 @@ pub struct EmbeddingClient {
     http: Arc<crate::provider::RuntimeHttp>,
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
-    /// Retry attempts started after a 429, 5xx, transport failure or timeout.
+    /// Retries scheduled after a 429, 5xx, transport failure or timeout.
     retried: AtomicU64,
     pool: Option<Arc<Semaphore>>,
 }
@@ -73,31 +72,222 @@ impl std::fmt::Debug for EmbeddingClient {
     }
 }
 
+/// Writes `prefix` followed by `text` as one JSON string without allocating an
+/// intermediate `String` (using `serde_json::Serializer::collect_str`).
+struct PrefixedText<'a> {
+    prefix: &'a str,
+    text: &'a str,
+}
+
+impl Serialize for PrefixedText<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.prefix.is_empty() {
+            serializer.serialize_str(self.text)
+        } else {
+            serializer.collect_str(&format_args!("{}{}", self.prefix, self.text))
+        }
+    }
+}
+
+/// Streams a batch of prefixed inputs as a JSON array without allocating a
+/// `Vec<Cow<str>>` or prefixed copies.
+struct PrefixedInputs<'a> {
+    prefix: &'a str,
+    texts: &'a [&'a str],
+}
+
+impl Serialize for PrefixedInputs<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.texts.len()))?;
+        for &text in self.texts {
+            seq.serialize_element(&PrefixedText {
+                prefix: self.prefix,
+                text,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+/// Counts exact serialized JSON bytes with zero heap allocations.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
-    input: Vec<Cow<'a, str>>,
+    input: PrefixedInputs<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input_type: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<u32>,
 }
 
-#[derive(Deserialize)]
-struct Model {
-    id: String,
-}
 struct Item {
     index: usize,
     embedding: Vec<f32>,
 }
 struct Response {
-    model: Option<String>,
+    model_mismatch: bool,
     data: Vec<Item>,
 }
 
-/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>`.
+/// Compares a JSON string against `expected` without allocating a `String`.
+struct MatchesStr<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for MatchesStr<'_> {
+    type Value = bool;
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<bool, D::Error> {
+        struct StrVisitor<'a>(&'a str);
+        impl Visitor<'_> for StrVisitor<'_> {
+            type Value = bool;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<bool, E> {
+                Ok(value == self.0)
+            }
+        }
+        deserializer.deserialize_str(StrVisitor(self.0))
+    }
+}
+
+/// Compares an optional JSON string (`string` or `null`) against `expected`
+/// without allocating a `String`.
+struct MatchesOptionalStr<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for MatchesOptionalStr<'_> {
+    type Value = Option<bool>;
+    fn deserialize<D: de::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Option<bool>, D::Error> {
+        struct OptVisitor<'a>(&'a str);
+        impl<'de> Visitor<'de> for OptVisitor<'_> {
+            type Value = Option<bool>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an optional string")
+            }
+            fn visit_none<E: de::Error>(self) -> std::result::Result<Option<bool>, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> std::result::Result<Option<bool>, E> {
+                Ok(None)
+            }
+            fn visit_some<D: de::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Option<bool>, D::Error> {
+                MatchesStr(self.0).deserialize(deserializer).map(Some)
+            }
+        }
+        deserializer.deserialize_option(OptVisitor(self.0))
+    }
+}
+
+/// Fails immediately when a JSON sequence contains more items than expected,
+/// without deserializing or allocating the extra element.
+struct RejectExtraItem;
+impl<'de> DeserializeSeed<'de> for RejectExtraItem {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, _: D) -> std::result::Result<(), D::Error> {
+        Err(de::Error::custom("too many embedding items"))
+    }
+}
+
+/// Scans a catalog JSON body for `expected` without buffering `Vec<Model>` or
+/// allocating `String` keys/IDs.
 fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
+    enum ModelField {
+        Id,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for ModelField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = ModelField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog model field")
+                }
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<ModelField, E> {
+                    Ok(match value {
+                        "id" => ModelField::Id,
+                        _ => ModelField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<ModelField, E> {
+                    Ok(match value {
+                        b"id" => ModelField::Id,
+                        _ => ModelField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
+    struct ModelSeed<'a>(&'a str);
+    impl<'de> DeserializeSeed<'de> for ModelSeed<'_> {
+        type Value = bool;
+        fn deserialize<D: de::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> std::result::Result<bool, D::Error> {
+            struct MapVisitor<'a>(&'a str);
+            impl<'de> Visitor<'de> for MapVisitor<'_> {
+                type Value = bool;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog model object")
+                }
+                fn visit_map<A: MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> std::result::Result<bool, A::Error> {
+                    let mut matched = None;
+                    while let Some(field) = map.next_key::<ModelField>()? {
+                        match field {
+                            ModelField::Id => {
+                                if matched.is_some() {
+                                    return Err(de::Error::duplicate_field("id"));
+                                }
+                                matched = Some(map.next_value_seed(MatchesStr(self.0))?);
+                            }
+                            ModelField::Ignore => {
+                                let _ = map.next_value::<de::IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    matched.ok_or_else(|| de::Error::missing_field("id"))
+                }
+            }
+            deserializer.deserialize_map(MapVisitor(self.0))
+        }
+    }
     struct CatalogData<'a>(&'a str);
     impl<'de> DeserializeSeed<'de> for CatalogData<'_> {
         type Value = bool;
@@ -116,13 +306,49 @@ fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, 
                     mut seq: A,
                 ) -> std::result::Result<bool, A::Error> {
                     let mut found = false;
-                    while let Some(model) = seq.next_element::<Model>()? {
-                        found |= model.id == self.0;
+                    while let Some(matched) = seq.next_element_seed(ModelSeed(self.0))? {
+                        found |= matched;
                     }
                     Ok(found)
                 }
             }
             deserializer.deserialize_seq(SeqVisitor(self.0))
+        }
+    }
+    enum CatalogField {
+        Data,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for CatalogField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = CatalogField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a catalog object field")
+                }
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<CatalogField, E> {
+                    Ok(match value {
+                        "data" => CatalogField::Data,
+                        _ => CatalogField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<CatalogField, E> {
+                    Ok(match value {
+                        b"data" => CatalogField::Data,
+                        _ => CatalogField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
         }
     }
     struct CatalogSeed<'a>(&'a str);
@@ -143,14 +369,17 @@ fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, 
                     mut map: A,
                 ) -> std::result::Result<bool, A::Error> {
                     let mut found = None;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        if key == "data" {
-                            if found.is_some() {
-                                return Err(de::Error::duplicate_field("data"));
+                    while let Some(field) = map.next_key::<CatalogField>()? {
+                        match field {
+                            CatalogField::Data => {
+                                if found.is_some() {
+                                    return Err(de::Error::duplicate_field("data"));
+                                }
+                                found = Some(map.next_value_seed(CatalogData(self.0))?);
                             }
-                            found = Some(map.next_value_seed(CatalogData(self.0))?);
-                        } else {
-                            let _ = map.next_value::<de::IgnoredAny>()?;
+                            CatalogField::Ignore => {
+                                let _ = map.next_value::<de::IgnoredAny>()?;
+                            }
                         }
                     }
                     found.ok_or_else(|| de::Error::missing_field("data"))
@@ -168,7 +397,12 @@ fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, 
 /// Decodes an embedding response while bounding `data` and each `embedding`
 /// vector during deserialization so malformed responses cannot allocate beyond
 /// the reserved batch shape.
-fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Result<Response> {
+fn deserialize_response(
+    bytes: &[u8],
+    expected_model: &str,
+    max_items: usize,
+    max_dims: usize,
+) -> Result<Response> {
     struct EmbeddingSeed<'a> {
         max_dims: usize,
         too_long: &'a mut bool,
@@ -193,12 +427,15 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                     mut seq: A,
                 ) -> std::result::Result<Vec<f32>, A::Error> {
                     let mut values = Vec::with_capacity(self.max_dims);
-                    while let Some(value) = seq.next_element::<f32>()? {
-                        if values.len() == self.max_dims {
-                            *self.too_long = true;
-                            return Err(de::Error::custom("embedding exceeds dimensions"));
-                        }
+                    while values.len() < self.max_dims {
+                        let Some(value) = seq.next_element::<f32>()? else {
+                            return Ok(values);
+                        };
                         values.push(value);
+                    }
+                    if seq.next_element::<f32>()?.is_some() {
+                        *self.too_long = true;
+                        return Err(de::Error::custom("embedding exceeds dimensions"));
                     }
                     Ok(values)
                 }
@@ -207,6 +444,42 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                 max_dims: self.max_dims,
                 too_long: self.too_long,
             })
+        }
+    }
+    enum ItemField {
+        Index,
+        Embedding,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for ItemField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = ItemField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an embedding item field")
+                }
+                fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<ItemField, E> {
+                    Ok(match value {
+                        "index" => ItemField::Index,
+                        "embedding" => ItemField::Embedding,
+                        _ => ItemField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<ItemField, E> {
+                    Ok(match value {
+                        b"index" => ItemField::Index,
+                        b"embedding" => ItemField::Embedding,
+                        _ => ItemField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
         }
     }
     struct ItemSeed<'a> {
@@ -234,15 +507,15 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                 ) -> std::result::Result<Item, A::Error> {
                     let mut index = None;
                     let mut embedding = None;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        match key.as_ref() {
-                            "index" => {
+                    while let Some(field) = map.next_key::<ItemField>()? {
+                        match field {
+                            ItemField::Index => {
                                 if index.is_some() {
                                     return Err(de::Error::duplicate_field("index"));
                                 }
                                 index = Some(map.next_value()?);
                             }
-                            "embedding" => {
+                            ItemField::Embedding => {
                                 if embedding.is_some() {
                                     return Err(de::Error::duplicate_field("embedding"));
                                 }
@@ -251,7 +524,7 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                                     too_long: self.too_long,
                                 })?);
                             }
-                            _ => {
+                            ItemField::Ignore => {
                                 let _ = map.next_value::<de::IgnoredAny>()?;
                             }
                         }
@@ -295,15 +568,17 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                     mut seq: A,
                 ) -> std::result::Result<Vec<Item>, A::Error> {
                     let mut items = Vec::with_capacity(self.max_items);
-                    while let Some(item) = seq.next_element_seed(ItemSeed {
-                        max_dims: self.max_dims,
-                        too_long: self.too_long,
-                    })? {
-                        if items.len() == self.max_items {
-                            return Err(de::Error::custom("too many embedding items"));
-                        }
+                    while items.len() < self.max_items {
+                        let Some(item) = seq.next_element_seed(ItemSeed {
+                            max_dims: self.max_dims,
+                            too_long: self.too_long,
+                        })?
+                        else {
+                            return Ok(items);
+                        };
                         items.push(item);
                     }
+                    let _ = seq.next_element_seed(RejectExtraItem)?;
                     Ok(items)
                 }
             }
@@ -314,7 +589,47 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
             })
         }
     }
+    enum ResponseField {
+        Model,
+        Data,
+        Ignore,
+    }
+    impl<'de> de::Deserialize<'de> for ResponseField {
+        fn deserialize<D: de::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = ResponseField;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an embedding response field")
+                }
+                fn visit_str<E: de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<ResponseField, E> {
+                    Ok(match value {
+                        "model" => ResponseField::Model,
+                        "data" => ResponseField::Data,
+                        _ => ResponseField::Ignore,
+                    })
+                }
+                fn visit_bytes<E: de::Error>(
+                    self,
+                    value: &[u8],
+                ) -> std::result::Result<ResponseField, E> {
+                    Ok(match value {
+                        b"model" => ResponseField::Model,
+                        b"data" => ResponseField::Data,
+                        _ => ResponseField::Ignore,
+                    })
+                }
+            }
+            deserializer.deserialize_identifier(FieldVisitor)
+        }
+    }
     struct ResponseSeed<'a> {
+        expected_model: &'a str,
         max_items: usize,
         max_dims: usize,
         too_long: &'a mut bool,
@@ -326,6 +641,7 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
             deserializer: D,
         ) -> std::result::Result<Response, D::Error> {
             struct ResponseVisitor<'a> {
+                expected_model: &'a str,
                 max_items: usize,
                 max_dims: usize,
                 too_long: &'a mut bool,
@@ -339,17 +655,19 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                     self,
                     mut map: A,
                 ) -> std::result::Result<Response, A::Error> {
-                    let mut model = None;
+                    let mut model_matches = None;
                     let mut data = None;
-                    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                        match key.as_ref() {
-                            "model" => {
-                                if model.is_some() {
+                    while let Some(field) = map.next_key::<ResponseField>()? {
+                        match field {
+                            ResponseField::Model => {
+                                if model_matches.is_some() {
                                     return Err(de::Error::duplicate_field("model"));
                                 }
-                                model = Some(map.next_value::<Option<String>>()?);
+                                model_matches = Some(
+                                    map.next_value_seed(MatchesOptionalStr(self.expected_model))?,
+                                );
                             }
-                            "data" => {
+                            ResponseField::Data => {
                                 if data.is_some() {
                                     return Err(de::Error::duplicate_field("data"));
                                 }
@@ -359,18 +677,19 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
                                     too_long: self.too_long,
                                 })?);
                             }
-                            _ => {
+                            ResponseField::Ignore => {
                                 let _ = map.next_value::<de::IgnoredAny>()?;
                             }
                         }
                     }
                     Ok(Response {
-                        model: model.flatten(),
+                        model_mismatch: model_matches.flatten() == Some(false),
                         data: data.ok_or_else(|| de::Error::missing_field("data"))?,
                     })
                 }
             }
             deserializer.deserialize_map(ResponseVisitor {
+                expected_model: self.expected_model,
                 max_items: self.max_items,
                 max_dims: self.max_dims,
                 too_long: self.too_long,
@@ -380,6 +699,7 @@ fn deserialize_response(bytes: &[u8], max_items: usize, max_dims: usize) -> Resu
     let mut too_long = false;
     let mut de = serde_json::Deserializer::from_slice(bytes);
     let response = ResponseSeed {
+        expected_model,
         max_items,
         max_dims,
         too_long: &mut too_long,
@@ -462,8 +782,8 @@ impl EmbeddingClient {
         self.reserved = spent;
         self
     }
-    /// Retry attempts this client has started after a 429, 5xx, transport
-    /// failure or timeout.
+    /// Retries this client has scheduled after a 429, 5xx, transport failure
+    /// or timeout.
     pub fn retried(&self) -> u64 {
         self.retried.load(Ordering::Relaxed)
     }
@@ -640,7 +960,11 @@ impl EmbeddingClient {
         }
         // Buffered catalog JSON (up to 2x when chunked without Content-Length);
         // `catalog_has_model` scans model IDs in O(1) memory without Vec<Model>.
-        let _memory = self.reserve_memory(CATALOG_MAX_BYTES * 2)?;
+        // `bounded_body` caps the raw response buffer at `CATALOG_MAX_BYTES`
+        // (peak <2x during growth), and `catalog_has_model` allocates no
+        // `Model`/`String` values; reserving 4x also covers worst-case
+        // `serde_json` string-unescape scratch growth on escaped keys/IDs.
+        let _memory = self.reserve_memory(CATALOG_MAX_BYTES * 4)?;
         let (status, bytes) = self
             .send(
                 "embeddings/models",
@@ -737,48 +1061,33 @@ impl EmbeddingClient {
         stats: &mut ProviderStats,
         deadline: Instant,
     ) -> Result<Vec<Vec<f32>>> {
-        let prefix_len = self.role(role).prefix.as_ref().map_or(0, String::len);
-        let input_bytes = texts
-            .iter()
-            .map(|text| text.len().saturating_add(prefix_len))
-            .fold(0usize, usize::saturating_add);
+        let prefix = self.role(role).prefix.as_deref().unwrap_or("");
+        let request = EmbeddingRequest {
+            model: &self.config.model,
+            input: PrefixedInputs { prefix, texts },
+            input_type: self.role(role).input_type.as_deref(),
+            dimensions: self
+                .config
+                .send_dimensions
+                .then_some(self.config.dimensions),
+        };
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer(&mut counter, &request).map_err(|_| EmbeddingConfigurationInvalid)?;
+        let payload_len = counter.0;
         // Reserve before allocating the serialized request or response buffers.
-        // `bounded_body` holds at most 2x `maximum` (chunked `Vec` growth),
-        // `deserialize_response` caps `data` and each pre-sized `Vec<f32>` at
-        // the exact batch shape, and `request_bound` covers prefixed copies
-        // plus worst-case JSON escaping (`\u00xx`, 6x) and framing.
+        // Phase 1 (HTTP): exact `payload_len` (no realloc or prefix copies) +
+        // `bounded_body` (capacity <= `maximum`, realloc peak < 2x `maximum`).
+        // Phase 2 (after `drop(body)`): `bytes` (<= `maximum`) + worst-case
+        // `serde_json` unescape scratch realloc (< 3x `maximum`) + `decoded`
+        // (capped to exact batch shape and per-item headers).
         let maximum = texts.len() * self.config.dimensions as usize * 32 + 65536;
-        let decoded = texts.len() * self.config.dimensions as usize * std::mem::size_of::<f32>();
-        let prefix_copy = if prefix_len > 0 { input_bytes } else { 0 };
-        let request_bound = input_bytes
-            .saturating_mul(6)
-            .saturating_add(prefix_copy)
-            .saturating_add(texts.len().saturating_mul(4))
-            .saturating_add(1024);
-        let _memory = self.reserve_memory(
-            maximum
-                .saturating_mul(2)
-                .saturating_add(decoded)
-                .saturating_add(request_bound),
-        )?;
-        let mut payload = Vec::with_capacity(input_bytes.saturating_add(256));
-        {
-            let request = EmbeddingRequest {
-                model: &self.config.model,
-                input: texts
-                    .iter()
-                    .map(|text| super::transform(&self.config, text, role))
-                    .collect(),
-                input_type: self.role(role).input_type.as_deref(),
-                dimensions: self
-                    .config
-                    .send_dimensions
-                    .then_some(self.config.dimensions),
-            };
-            serde_json::to_writer(&mut payload, &request)
-                .map_err(|_| EmbeddingConfigurationInvalid)?;
-        }
-        payload.shrink_to_fit();
+        let decoded = texts.len() * self.config.dimensions as usize * std::mem::size_of::<f32>()
+            + texts.len() * 64;
+        let send_peak = maximum.saturating_mul(2).saturating_add(payload_len);
+        let decode_peak = maximum.saturating_mul(4).saturating_add(decoded);
+        let _memory = self.reserve_memory(send_peak.max(decode_peak))?;
+        let mut payload = Vec::with_capacity(payload_len);
+        serde_json::to_writer(&mut payload, &request).map_err(|_| EmbeddingConfigurationInvalid)?;
         let body = hyper::body::Bytes::from(payload);
         let (status, bytes) = self
             .send("embeddings", Some(&body), maximum, stats, deadline)
@@ -793,12 +1102,13 @@ impl EmbeddingClient {
             return Err(unanswered(status));
         }
 
-        let response = deserialize_response(&bytes, texts.len(), self.config.dimensions as usize)?;
-        if response
-            .model
-            .as_ref()
-            .is_some_and(|model| model != &self.config.model)
-        {
+        let response = deserialize_response(
+            &bytes,
+            &self.config.model,
+            texts.len(),
+            self.config.dimensions as usize,
+        )?;
+        if response.model_mismatch {
             return Err(EmbeddingModelMismatch);
         }
         if response.data.len() != texts.len() {
