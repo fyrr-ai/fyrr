@@ -1352,7 +1352,10 @@ fn config_show_redacts_inline_secrets() {
             "https://embeddings.example/v1",
             &format!("https://{SENTINEL}@embeddings.example/v1"),
         );
-    let loaded = parse(&format!("{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']] }}")).unwrap();
+    let loaded = parse(&format!(
+        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', path_email='https://jira.example/users/alice@acme.com' }}"
+    ))
+    .unwrap();
     assert!(
         errors(&loaded)
             .iter()
@@ -1363,6 +1366,9 @@ fn config_show_redacts_inline_secrets() {
         "embedding.endpoint",
         "storage.endpoint",
         "sources[0].settings.urls",
+        "sources[0].settings.bad_port",
+        "sources[0].settings.empty_host",
+        "sources[0].settings.spaced_host",
     ] {
         assert!(
             values
@@ -1371,6 +1377,14 @@ fn config_show_redacts_inline_secrets() {
             "{path} was not redacted"
         );
     }
+    assert!(
+        values.iter().all(|value| !value.value.contains(SENTINEL)),
+        "{values:#?}"
+    );
+    assert!(values.iter().any(|value| {
+        value.path == "sources[0].settings.path_email"
+            && value.value == "\"https://jira.example/users/alice@acme.com\""
+    }));
     // Non-secret settings and secret references stay visible.
     let text = format!(
         "{MINIMAL}\n[[sources]]\nid = \"j\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nbase_url = \"https://jira.example\"\napi_token = {{ env = \"FYRR_JIRA\" }}"

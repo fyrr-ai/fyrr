@@ -1,4 +1,3 @@
-use super::secret::HOST_ENV_NAME_MAX;
 use super::*;
 use crate::limits::{Json, VERSION_GRACE, json_len};
 

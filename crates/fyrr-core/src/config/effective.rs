@@ -205,11 +205,25 @@ fn walk_effective(
 
 fn has_url_credentials(value: &toml::Value) -> bool {
     match value {
-        toml::Value::String(text) => url::Url::parse(text)
-            .is_ok_and(|url| !url.username().is_empty() || url.password().is_some()),
+        toml::Value::String(text) => {
+            url::Url::parse(text)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+                || authority_has_userinfo(text)
+        }
         toml::Value::Array(items) => items.iter().any(has_url_credentials),
         _ => false,
     }
+}
+
+fn authority_has_userinfo(text: &str) -> bool {
+    let Some((_, after_scheme)) = text.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or(after_scheme);
+    authority.contains('@')
 }
 
 fn holds_table(value: &toml::Value) -> bool {
