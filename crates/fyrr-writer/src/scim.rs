@@ -610,8 +610,10 @@ pub(crate) async fn mutate(config: &Config, request: Mutation) -> Result<(u16, V
             held.release().await?;
             return Ok((200, body));
         }
+        // An answer the state gave stands only while the lease is held: a
+        // release that fails says it may not be, and the change is refused.
         Err(error) => {
-            let _ = held.release().await;
+            held.release().await?;
             return Err(error);
         }
     };

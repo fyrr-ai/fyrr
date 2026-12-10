@@ -66,13 +66,15 @@ impl Stored {
         !matches!(self, Self::Contract)
     }
 
-    /// The most bytes of one that is held: a directory snapshot within
-    /// `identity.max_snapshot_bytes`, one read over it is read again. A sealed
-    /// input is read and written within its bound already.
+    /// The most bytes of one that is held, counted in its contract form: a
+    /// sealed input within its bound, which seals a more compact form, and a
+    /// directory snapshot within `identity.max_snapshot_bytes`. One read over
+    /// it is read again.
     fn held_max(self, config: &Config) -> u64 {
         match self {
+            Self::Sealed(max) => max,
             Self::Directory => config.identity.max_snapshot_bytes.as_u64(),
-            Self::Sealed(_) | Self::Contract => u64::MAX,
+            Self::Contract => u64::MAX,
         }
     }
 }
@@ -1980,6 +1982,41 @@ mod tests {
                 .err(),
             Some(WriterError::MembershipSnapshotInvalid)
         );
+    }
+
+    /// A sealed input is held within its bound, counted in its contract form,
+    /// which may be larger than the form its bound sealed: one over it is
+    /// not held, and is read again.
+    #[test]
+    fn a_sealed_input_over_its_bound_in_contract_form_is_not_held() {
+        let config = keyed_config("held-bound");
+        let (_, root) = namespace_store(&config).unwrap();
+        let holding = Holding::Leased("bound");
+        let scope = holding.scope(&config, true).unwrap().unwrap();
+        let held = |size: u64| {
+            let object = format!("members/bound-{size}.json");
+            hold_stored(
+                &config,
+                &root,
+                holding,
+                Stored::Sealed(16),
+                &object,
+                "sha256:bound",
+                size,
+                || size,
+            )
+            .unwrap();
+            fyrr_reader::storage::held::<u64>(
+                &config,
+                &root,
+                &scope,
+                &stored_pointer(&object, "sha256:bound"),
+            )
+            .unwrap()
+            .is_some()
+        };
+        assert!(held(16));
+        assert!(!held(17));
     }
 
     /// A held input is scoped to the head's incarnation and to the key that
