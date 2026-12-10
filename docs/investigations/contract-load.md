@@ -42,6 +42,21 @@ The UTF-8 check (3.3–3.9 ms at 100,000 users) is within the spread between run
 
 Before #1159, `validate` took 189–205 ms at 100,000 users. That number comes from an earlier harness built at `opt-level = 3`.
 
+With inline 8-byte key prefixes in `IndexedIdentity`, single-pass principal and two-pointer group validation, and shared index validation (`IndexedIdentity::validate`), two interleaved A/B runs of the same host build (before vs. after, shared build host, fastest and median of 7 runs) measured:
+
+| users | stage | before (fastest / median) | after (fastest / median) |
+|---|---|---|---|
+| 10,000 | `validate` (`IdentityArtifact`) | 6.6–7.0 / 7.5–9.2 ms | 5.1–5.4 / 5.6–5.8 ms |
+| 10,000 | `validate` (`IndexedIdentity`) | 6.6–7.0 / 7.5–9.2 ms | 3.2–3.6 / 3.3–3.9 ms |
+| 10,000 | `index` (`IndexedIdentity::from`) | 6.3–7.6 / 6.6–19.1 ms | 3.4–3.5 / 3.6 ms |
+| 10,000 | `parse_contract::<IndexedIdentity>` | 30.9–57.2 / 36.7–107.0 ms | 16.4–25.7 / 26.2 ms |
+| 100,000 | `validate` (`IdentityArtifact`) | 82.8–94.3 / 98.1–102.8 ms | 60.7 / 62.3–64.8 ms |
+| 100,000 | `validate` (`IndexedIdentity`) | 82.8–94.3 / 98.1–102.8 ms | 43.0–43.1 / 44.6–45.6 ms |
+| 100,000 | `index` (`IndexedIdentity::from`) | 96.6–121.6 / 140.7–161.5 ms | 40.4–40.8 / 42.7–50.2 ms |
+| 100,000 | `parse_contract::<IndexedIdentity>` | 402.5–433.8 / 431.7–510.8 ms | 270.7–276.1 / 283.2–288.0 ms |
+
+Under lighter host load matching the table above (`typed read` 87.1 ms at 100,000 users), `validate` (`IndexedIdentity`) ran in 15.9 ms fastest (16.2 ms median), `index` in 16.5 ms fastest (16.7 ms median, including dropping the artifact), and `parse_contract::<IndexedIdentity>` in 100.8 ms fastest (102.1 ms median).
+
 Not measured here: the GET of the artifact. An identity of 66 MiB is also larger than the 32 MiB a reader process keeps (`ARTIFACT_BYTES_KEPT`), so it is read and parsed again at each open of a generation.
 
 ## Requests and settings

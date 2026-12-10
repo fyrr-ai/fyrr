@@ -2,9 +2,9 @@
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
-use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, is_hashed};
+use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, hashed_bytes, is_hashed};
 use crate::{Contract, SchemaVersion};
 
 /// The directory-snapshot contract version written by this build.
@@ -111,13 +111,17 @@ impl Contract for DirectorySnapshot {
             }
             crate::limits::check_digest("state.digest", &state.digest)?;
         }
-        let mut users = BTreeSet::new();
-        let mut tokens = BTreeSet::new();
+        let mut users = HashSet::with_capacity(self.users.len());
+        let mut tokens = HashSet::with_capacity(self.users.len() + self.groups.len());
         for u in &self.users {
-            if !is_hashed(&u.token, TOKEN_PREFIX)
-                || !tokens.insert(&u.token)
-                || !is_hashed(&u.key, KEY_PREFIX)
-                || !users.insert(&u.key)
+            let Some(token) = hashed_bytes(&u.token, TOKEN_PREFIX) else {
+                return Err("directory user invalid".into());
+            };
+            let Some(key) = hashed_bytes(&u.key, KEY_PREFIX) else {
+                return Err("directory user invalid".into());
+            };
+            if !tokens.insert(token)
+                || !users.insert(key)
                 || u.aliases.len() > 64
                 || u.subjects.len() > 64
                 || u.aliases
@@ -131,8 +135,10 @@ impl Contract for DirectorySnapshot {
         // One token set for users and groups: a repeated group token is refused
         // as any token that repeats.
         for g in &self.groups {
-            if !is_hashed(&g.token, TOKEN_PREFIX)
-                || !tokens.insert(&g.token)
+            let Some(token) = hashed_bytes(&g.token, TOKEN_PREFIX) else {
+                return Err("directory group invalid".into());
+            };
+            if !tokens.insert(token)
                 || g.members.len() > 100_000
                 || g.members
                     .iter()

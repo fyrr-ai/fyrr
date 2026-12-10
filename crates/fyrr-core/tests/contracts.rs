@@ -1207,11 +1207,21 @@ fn identity_duplicates_are_refused_at_the_first_entry_that_fails() {
         }
     };
     let token = &artifact.tokens[0];
+    let other_token = &artifact.tokens[1];
+    assert!(other_token < token);
     for (tokens, expected) in [
         (json!([token, token, "tok:bad"]), "tokens has duplicates"),
         (
+            json!([token, other_token, token, "tok:bad"]),
+            "tokens has duplicates",
+        ),
+        (
             json!([token, "tok:bad", token]),
             "tokens[1] is not a hashed token (tok:<64 hex>)",
+        ),
+        (
+            json!([token, other_token, "tok:bad", other_token]),
+            "tokens[2] is not a hashed token (tok:<64 hex>)",
         ),
     ] {
         let mut value = base.clone();
@@ -1225,13 +1235,71 @@ fn identity_duplicates_are_refused_at_the_first_entry_that_fails() {
     assert_eq!(refusal(&value), "principals[1]: duplicate key");
     value["principals"][0]["tokens"] = json!([99]);
     assert_eq!(refusal(&value), "principals[0]: token index out of range");
+    // Two repeated keys where the earlier-sorting key repeats later in stored
+    // order: the first stored duplicate wins, even if an earlier principal has
+    // invalid group membership.
+    let mut value = base.clone();
+    let k_hi = format!("key:{}", "d".repeat(64));
+    let k_lo = format!("key:{}", "1".repeat(64));
+    let k_mid = format!("key:{}", "7".repeat(64));
+    value["principals"] = json!([
+        {"key": k_lo, "tokens": [0], "groups": [1]},
+        {"key": k_hi, "tokens": [0]},
+        {"key": k_mid, "tokens": [0]},
+        {"key": k_hi, "tokens": [0]},
+        {"key": k_lo, "tokens": [0]},
+    ]);
+    assert_eq!(refusal(&value), "principals[3]: duplicate key");
     let mut value = base.clone();
     let binding = json!({"subject":format!("key:{}", "a".repeat(64)),
         "principal":artifact.principals[1].key});
+    let earlier_binding = json!({"subject":format!("key:{}", "2".repeat(64)),
+        "principal":artifact.principals[0].key});
     value["subjects"] = json!([binding, binding]);
     assert_eq!(refusal(&value), "subject binding invalid");
-    value["subjects"].as_array_mut().unwrap().pop();
+    value["subjects"] = json!([binding, earlier_binding, binding]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"] = json!([{"subject":format!("key:{}", "a".repeat(64)),
+        "principal":format!("key:{}", "f".repeat(64))}]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"] = json!([earlier_binding, binding]);
     assert!(parse::<IdentityArtifact>(&value).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&value).is_ok());
+    value["subjects"] = json!([binding, earlier_binding]);
+    assert!(parse::<IdentityArtifact>(&value).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&value).is_ok());
+    // Multiple subjects mapping to the same principal and colliding 8-byte
+    // principal prefixes both validate via the merge-join and binary-search paths.
+    let shared_a = format!("key:01234567{}", "a".repeat(56));
+    let shared_b = format!("key:01234567{}", "b".repeat(56));
+    let mut multi = base.clone();
+    multi["principals"] = json!([
+        {"key": shared_b, "tokens": [0]},
+        {"key": shared_a, "tokens": [0]},
+        {"key": artifact.principals[0].key, "tokens": [0]},
+    ]);
+    multi["subjects"] = json!([
+        {"subject": format!("key:{}", "c".repeat(64)), "principal": shared_b},
+        {"subject": format!("key:{}", "b".repeat(64)), "principal": shared_b},
+        {"subject": format!("key:{}", "a".repeat(64)), "principal": shared_a},
+    ]);
+    assert!(parse::<IdentityArtifact>(&multi).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&multi).is_ok());
+    // Small subjects list relative to principals exercises the binary-search branch.
+    let mut sparse = base.clone();
+    let extra_principals: Vec<Value> = (0..20)
+        .map(|i| json!({"key": format!("key:{i:064x}"), "tokens": [0]}))
+        .collect();
+    sparse["principals"] = Value::Array(extra_principals);
+    sparse["subjects"] = json!([
+        {"subject": format!("key:{}", "e".repeat(64)), "principal": format!("key:{:064x}", 17)},
+    ]);
+    assert!(parse::<IdentityArtifact>(&sparse).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&sparse).is_ok());
+    sparse["subjects"] = json!([
+        {"subject": format!("key:{}", "e".repeat(64)), "principal": format!("key:{:064x}", 99)},
+    ]);
+    assert_eq!(refusal(&sparse), "subject binding invalid");
 }
 
 #[test]

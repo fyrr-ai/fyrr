@@ -108,17 +108,36 @@ impl Recovery {
             .required
             .iter()
             .filter_map(|entry| entry.split_once(':').map(|(source, _)| source));
-        self.drop
+        let mut withheld: BTreeSet<&str> = self
+            .drop
             .iter()
             .map(String::as_str)
             .chain(required)
-            .filter(|source| {
-                !["permissions", "reconcile"]
-                    .iter()
-                    .all(|kind| self.cleared.contains(&format!("{source}:{kind}")))
-            })
-            .collect()
+            .collect();
+        if !withheld.is_empty() && !self.cleared.is_empty() {
+            withheld.retain(|source| {
+                !(cleared_contains(&self.cleared, source, "permissions")
+                    && cleared_contains(&self.cleared, source, "reconcile"))
+            });
+        }
+        withheld
     }
+}
+
+/// Whether `cleared` contains `"{source}:{kind}"`, built on the stack for
+/// bounded identifiers so recovery queries avoid per-source allocations.
+fn cleared_contains(cleared: &BTreeSet<String>, source: &str, kind: &str) -> bool {
+    let needed = source.len().saturating_add(1).saturating_add(kind.len());
+    let mut stack = [0u8; crate::limits::MAX_ID_BYTES + 16];
+    if needed <= stack.len() {
+        stack[..source.len()].copy_from_slice(source.as_bytes());
+        stack[source.len()] = b':';
+        stack[source.len() + 1..needed].copy_from_slice(kind.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&stack[..needed]) {
+            return cleared.contains(key);
+        }
+    }
+    cleared.contains(&format!("{source}:{kind}"))
 }
 
 /// Keyed hashing of principal keys and tokens.
@@ -235,19 +254,40 @@ impl IdentityArtifact {
     }
 }
 
+/// One entry in a sorted key index: an inline 8-byte prefix of the key (after
+/// `key:` when present) paired with the item's position in the artifact list.
+#[derive(Debug, Clone, Copy)]
+struct IndexEntry {
+    prefix: u64,
+    pos: u32,
+}
+
+/// First 8 bytes after `"key:"` (or of the whole string when unprefixed),
+/// packed big-endian for cache-friendly comparisons.
+fn key_prefix(value: &str) -> u64 {
+    let bytes = value.strip_prefix(KEY_PREFIX).unwrap_or(value).as_bytes();
+    if let Some(head) = bytes.first_chunk::<8>() {
+        u64::from_be_bytes(*head)
+    } else {
+        let mut head = [0u8; 8];
+        head[..bytes.len()].copy_from_slice(bytes);
+        u64::from_be_bytes(head)
+    }
+}
+
 /// An identity artifact with its principals indexed by key and its subject
 /// bindings by subject, built once as the artifact is read. A lookup finds
 /// what the linear one of [`IdentityArtifact`] finds, the first match, without
-/// relying on the stored order. The index holds positions only; a list with
-/// more entries than a `u32` position names is looked up as before, by a
-/// scan.
+/// relying on the stored order. The index holds inline prefixes and positions
+/// only; a list with more entries than a `u32` position names is looked up as
+/// before, by a scan.
 #[derive(Debug)]
 pub struct IndexedIdentity {
     artifact: IdentityArtifact,
-    /// Positions of `principals`, ordered by key and then position.
-    by_key: Option<Vec<u32>>,
-    /// Positions of `subjects`, ordered by subject and then position.
-    by_subject: Option<Vec<u32>>,
+    /// Entries of `principals`, ordered by `(prefix, key, pos)`.
+    by_key: Option<Vec<IndexEntry>>,
+    /// Entries of `subjects`, ordered by `(prefix, subject, pos)`.
+    by_subject: Option<Vec<IndexEntry>>,
 }
 
 impl From<IdentityArtifact> for IndexedIdentity {
@@ -256,20 +296,34 @@ impl From<IdentityArtifact> for IndexedIdentity {
     }
 }
 
+/// Positions of `items` (at most `most` entries) paired with inline 8-byte key
+/// prefixes, sorted by `(prefix, name, pos)`.
+fn positions<T>(items: &[T], most: usize, name: impl Fn(&T) -> &str) -> Option<Vec<IndexEntry>> {
+    if items.len() > most || u32::try_from(items.len().saturating_sub(1)).is_err() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(items.len());
+    for (pos, item) in items.iter().enumerate() {
+        let Ok(pos) = u32::try_from(pos) else {
+            return None;
+        };
+        entries.push(IndexEntry {
+            prefix: key_prefix(name(item)),
+            pos,
+        });
+    }
+    entries.sort_unstable_by(|a, b| {
+        a.prefix
+            .cmp(&b.prefix)
+            .then_with(|| name(&items[a.pos as usize]).cmp(name(&items[b.pos as usize])))
+            .then_with(|| a.pos.cmp(&b.pos))
+    });
+    Some(entries)
+}
+
 impl IndexedIdentity {
     /// The artifact with the lists of at most `most` entries indexed.
     fn indexed(artifact: IdentityArtifact, most: usize) -> Self {
-        fn positions<T>(items: &[T], most: usize, name: impl Fn(&T) -> &str) -> Option<Vec<u32>> {
-            if items.len() > most {
-                return None;
-            }
-            let mut positions = (0..items.len())
-                .map(u32::try_from)
-                .collect::<Result<Vec<u32>, _>>()
-                .ok()?;
-            positions.sort_by(|a, b| name(&items[*a as usize]).cmp(name(&items[*b as usize])));
-            Some(positions)
-        }
         let by_key = positions(&artifact.principals, most, |p| p.key.as_str());
         let by_subject = positions(&artifact.subjects, most, |b| b.subject.as_str());
         Self {
@@ -287,7 +341,7 @@ impl IndexedIdentity {
             &self.artifact.principals,
             self.by_key.as_deref(),
             key,
-            |p| &p.key,
+            |p| p.key.as_str(),
         )
     }
 
@@ -297,27 +351,32 @@ impl IndexedIdentity {
             &self.artifact.subjects,
             self.by_subject.as_deref(),
             subject,
-            |b| &b.subject,
+            |b| b.subject.as_str(),
         )?;
         self.principal(&binding.principal)
     }
 }
 
 /// The first of `items`, in their stored order, whose name is `wanted`;
-/// `order` holds their positions sorted by name and then position (a stable
-/// sort), or is `None` for a list too long to index.
+/// `order` holds entries sorted by `(prefix, name, pos)`, or is `None` for a
+/// list too long to index.
 fn first<'a, T>(
     items: &'a [T],
-    order: Option<&[u32]>,
+    order: Option<&[IndexEntry]>,
     wanted: &str,
-    name: impl Fn(&T) -> &String,
+    name: impl Fn(&T) -> &str,
 ) -> Option<&'a T> {
     let Some(order) = order else {
         return items.iter().find(|item| name(item) == wanted);
     };
-    let at = order.partition_point(|at| name(&items[*at as usize]).as_str() < wanted);
-    let item = &items[*order.get(at)? as usize];
-    (name(item) == wanted).then_some(item)
+    let wanted_prefix = key_prefix(wanted);
+    let at = order.partition_point(|entry| {
+        entry.prefix < wanted_prefix
+            || (entry.prefix == wanted_prefix && name(&items[entry.pos as usize]) < wanted)
+    });
+    let entry = order.get(at)?;
+    let item = &items[entry.pos as usize];
+    (entry.prefix == wanted_prefix && name(item) == wanted).then_some(item)
 }
 
 impl std::ops::Deref for IndexedIdentity {
@@ -349,62 +408,233 @@ impl Contract for IndexedIdentity {
     }
 
     fn validate(&self) -> Result<(), String> {
-        self.artifact.validate()
+        self.artifact.validate_header_and_tokens()?;
+        match (&self.by_key, &self.by_subject) {
+            (Some(by_key), Some(by_subject)) => {
+                self.artifact.validate_with_index(by_key, by_subject)
+            }
+            _ => self.artifact.validate_unindexed(),
+        }
     }
 }
 
-impl Contract for IdentityArtifact {
-    const NAME: &'static str = "identity-artifact";
-    const VERSION: SchemaVersion = IDENTITY_CONTRACT_VERSION;
+fn bytes_prefix(bytes: &[u8; 64]) -> u64 {
+    u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
 
-    fn schema_version(&self) -> SchemaVersion {
-        self.schema_version
-    }
-
-    fn validate(&self) -> Result<(), String> {
+impl IdentityArtifact {
+    fn validate_header_and_tokens(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("hashing.key_id", &self.hashing.key_id)?;
         if self.hashing.algorithm != "hmac-sha256" {
             return Err("hashing.algorithm must be hmac-sha256".into());
         }
-        let mut tokens = HashSet::with_capacity(self.tokens.len());
+        // The writer stores tokens in strictly ascending order; check that in
+        // one pass without allocating, falling back to sorting inline prefixes
+        // when unsorted.
+        let mut prev: Option<&[u8; 64]> = None;
+        let mut unsorted_at = None;
         for (index, token) in self.tokens.iter().enumerate() {
-            if !is_hashed(token, TOKEN_PREFIX) {
+            let Some(bytes) = hashed_bytes(token, TOKEN_PREFIX) else {
                 return Err(format!(
                     "tokens[{index}] is not a hashed token ({TOKEN_PREFIX}<64 hex>)"
                 ));
+            };
+            if let Some(last) = prev {
+                match last.cmp(bytes) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => return Err("tokens has duplicates".into()),
+                    std::cmp::Ordering::Greater => {
+                        unsorted_at = Some(index);
+                        break;
+                    }
+                }
             }
-            if !tokens.insert(token) {
-                return Err("tokens has duplicates".into());
-            }
+            prev = Some(bytes);
         }
-        let mut keys = HashSet::with_capacity(self.principals.len());
+        let Some(split) = unsorted_at else {
+            return Ok(());
+        };
+        // Stop at the first malformed token so a duplicate before it still
+        // wins over the malformed entry.
+        let mut invalid_at = None;
+        let mut entries: Vec<(u64, &[u8; 64])> = Vec::with_capacity(self.tokens.len());
+        for token in &self.tokens[..split] {
+            let bytes: &[u8; 64] = (&token.as_bytes()[TOKEN_PREFIX.len()..])
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("validated as {TOKEN_PREFIX}<64 hex>"));
+            entries.push((bytes_prefix(bytes), bytes));
+        }
+        for (offset, token) in self.tokens[split..].iter().enumerate() {
+            let Some(bytes) = hashed_bytes(token, TOKEN_PREFIX) else {
+                invalid_at = Some(split + offset);
+                break;
+            };
+            entries.push((bytes_prefix(bytes), bytes));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1)
+        {
+            return Err("tokens has duplicates".into());
+        }
+        if let Some(index) = invalid_at {
+            return Err(format!(
+                "tokens[{index}] is not a hashed token ({TOKEN_PREFIX}<64 hex>)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_with_index(
+        &self,
+        by_key: &[IndexEntry],
+        by_subject: &[IndexEntry],
+    ) -> Result<(), String> {
+        // `by_key` groups equal keys in ascending stored order, so the smallest
+        // second position across all adjacent equal pairs is the first
+        // principal whose key repeats.
+        let first_duplicate = by_key
+            .windows(2)
+            .filter(|pair| {
+                pair[0].prefix == pair[1].prefix
+                    && self.principals[pair[0].pos as usize].key
+                        == self.principals[pair[1].pos as usize].key
+            })
+            .map(|pair| pair[1].pos as usize)
+            .min();
+        let token_count = self.tokens.len();
+        let mut groups_invalid = false;
+        let mut scratch_tokens = Vec::new();
+        let mut scratch_groups = Vec::new();
         for (index, principal) in self.principals.iter().enumerate() {
             if !is_hashed(&principal.key, KEY_PREFIX) {
                 return Err(format!(
                     "principals[{index}].key is not a hashed key ({KEY_PREFIX}<64 hex>)"
                 ));
             }
-            if !keys.insert(&principal.key) {
+            if first_duplicate == Some(index) {
                 return Err(format!("principals[{index}]: duplicate key"));
             }
-            if principal
-                .tokens
-                .iter()
-                .any(|token| *token as usize >= self.tokens.len())
-            {
-                return Err(format!("principals[{index}]: token index out of range"));
+            check_principal_tokens(
+                index,
+                principal,
+                token_count,
+                &mut groups_invalid,
+                &mut scratch_tokens,
+                &mut scratch_groups,
+            )?;
+        }
+        if by_subject.windows(2).any(|pair| {
+            pair[0].prefix == pair[1].prefix
+                && self.subjects[pair[0].pos as usize].subject
+                    == self.subjects[pair[1].pos as usize].subject
+        }) {
+            return Err("subject binding invalid".into());
+        }
+        if self.subjects.len().saturating_mul(16) < self.principals.len() {
+            for binding in &self.subjects {
+                if !is_hashed(&binding.subject, KEY_PREFIX)
+                    || first(&self.principals, Some(by_key), &binding.principal, |p| {
+                        p.key.as_str()
+                    })
+                    .is_none()
+                {
+                    return Err("subject binding invalid".into());
+                }
             }
+        } else {
+            let mut by_principal: Vec<(u64, &[u8; 64])> = Vec::with_capacity(self.subjects.len());
+            for binding in &self.subjects {
+                if !is_hashed(&binding.subject, KEY_PREFIX) {
+                    return Err("subject binding invalid".into());
+                }
+                let Some(principal) = binding
+                    .principal
+                    .strip_prefix(KEY_PREFIX)
+                    .and_then(|tail| <&[u8; 64]>::try_from(tail.as_bytes()).ok())
+                else {
+                    return Err("subject binding invalid".into());
+                };
+                by_principal.push((bytes_prefix(principal), principal));
+            }
+            by_principal.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+            let mut k = 0;
+            for (prefix, wanted) in by_principal {
+                while k < by_key.len()
+                    && (by_key[k].prefix < prefix
+                        || (by_key[k].prefix == prefix
+                            && &self.principals[by_key[k].pos as usize].key.as_bytes()
+                                [KEY_PREFIX.len()..]
+                                < wanted.as_slice()))
+                {
+                    k += 1;
+                }
+                if k == by_key.len()
+                    || by_key[k].prefix != prefix
+                    || &self.principals[by_key[k].pos as usize].key.as_bytes()[KEY_PREFIX.len()..]
+                        != wanted.as_slice()
+                {
+                    return Err("subject binding invalid".into());
+                }
+            }
+        }
+        self.validate_recovery()?;
+        if groups_invalid {
+            return Err("principal group membership invalid".into());
+        }
+        Ok(())
+    }
+
+    fn validate_unindexed(&self) -> Result<(), String> {
+        let token_count = self.tokens.len();
+        let mut keys = HashSet::with_capacity(self.principals.len());
+        let mut groups_invalid = false;
+        let mut scratch_tokens = Vec::new();
+        let mut scratch_groups = Vec::new();
+        for (index, principal) in self.principals.iter().enumerate() {
+            let Some(key) = hashed_bytes(&principal.key, KEY_PREFIX) else {
+                return Err(format!(
+                    "principals[{index}].key is not a hashed key ({KEY_PREFIX}<64 hex>)"
+                ));
+            };
+            if !keys.insert(key) {
+                return Err(format!("principals[{index}]: duplicate key"));
+            }
+            check_principal_tokens(
+                index,
+                principal,
+                token_count,
+                &mut groups_invalid,
+                &mut scratch_tokens,
+                &mut scratch_groups,
+            )?;
         }
         let mut subjects = HashSet::with_capacity(self.subjects.len());
         for binding in &self.subjects {
-            if !is_hashed(&binding.subject, KEY_PREFIX)
-                || !keys.contains(&binding.principal)
-                || !subjects.insert(&binding.subject)
-            {
+            let Some(subject) = hashed_bytes(&binding.subject, KEY_PREFIX) else {
+                return Err("subject binding invalid".into());
+            };
+            let principal_known = binding
+                .principal
+                .strip_prefix(KEY_PREFIX)
+                .and_then(|tail| <&[u8; 64]>::try_from(tail.as_bytes()).ok())
+                .is_some_and(|key| keys.contains(key));
+            if !principal_known || !subjects.insert(subject) {
                 return Err("subject binding invalid".into());
             }
         }
+        self.validate_recovery()?;
+        if groups_invalid {
+            return Err("principal group membership invalid".into());
+        }
+        Ok(())
+    }
+
+    fn validate_recovery(&self) -> Result<(), String> {
         if let Some(recovery) = &self.recovery {
             let entry = |entry: &String| {
                 entry == RECOVERY_DIRECTORY
@@ -423,27 +653,116 @@ impl Contract for IdentityArtifact {
                 return Err("recovery invalid".into());
             }
         }
-        for principal in &self.principals {
-            // The writer lists both ascending: then distinct and a subset by a
-            // search. Any other list is checked with sets.
-            let ascending = |list: &[u32]| list.windows(2).all(|pair| pair[0] < pair[1]);
-            let valid = if ascending(&principal.groups) && ascending(&principal.tokens) {
-                principal
-                    .groups
-                    .iter()
-                    .all(|group| principal.tokens.binary_search(group).is_ok())
-            } else {
-                let groups: BTreeSet<_> = principal.groups.iter().collect();
-                let tokens: BTreeSet<_> = principal.tokens.iter().collect();
-                groups.len() == principal.groups.len()
-                    && tokens.len() == principal.tokens.len()
-                    && groups.is_subset(&tokens)
-            };
-            if !valid {
-                return Err("principal group membership invalid".into());
-            }
-        }
         Ok(())
+    }
+}
+
+fn check_principal_tokens(
+    index: usize,
+    principal: &Principal,
+    token_count: usize,
+    groups_invalid: &mut bool,
+    scratch_tokens: &mut Vec<u32>,
+    scratch_groups: &mut Vec<u32>,
+) -> Result<(), String> {
+    let mut tokens_ascending = true;
+    let mut prev: Option<u32> = None;
+    for &token in &principal.tokens {
+        if token as usize >= token_count {
+            return Err(format!("principals[{index}]: token index out of range"));
+        }
+        if prev.is_some_and(|p| p >= token) {
+            tokens_ascending = false;
+        }
+        prev = Some(token);
+    }
+    if !*groups_invalid
+        && !valid_group_membership(
+            &principal.tokens,
+            tokens_ascending,
+            &principal.groups,
+            scratch_tokens,
+            scratch_groups,
+        )
+    {
+        *groups_invalid = true;
+    }
+    Ok(())
+}
+
+/// Whether `groups` is a subset of `tokens` and both lists hold distinct
+/// entries, given whether `tokens` was already observed to be strictly
+/// ascending.
+fn valid_group_membership(
+    tokens: &[u32],
+    tokens_ascending: bool,
+    groups: &[u32],
+    scratch_tokens: &mut Vec<u32>,
+    scratch_groups: &mut Vec<u32>,
+) -> bool {
+    if groups.len() > tokens.len() {
+        return false;
+    }
+    let groups_ascending = groups.windows(2).all(|pair| pair[0] < pair[1]);
+    let sorted_tokens = if tokens_ascending {
+        tokens
+    } else {
+        scratch_tokens.clear();
+        scratch_tokens.extend_from_slice(tokens);
+        scratch_tokens.sort_unstable();
+        if scratch_tokens.windows(2).any(|pair| pair[0] == pair[1]) {
+            return false;
+        }
+        scratch_tokens.as_slice()
+    };
+    let sorted_groups = if groups_ascending {
+        groups
+    } else {
+        scratch_groups.clear();
+        scratch_groups.extend_from_slice(groups);
+        scratch_groups.sort_unstable();
+        if scratch_groups.windows(2).any(|pair| pair[0] == pair[1]) {
+            return false;
+        }
+        scratch_groups.as_slice()
+    };
+    sorted_subset(sorted_groups, sorted_tokens)
+}
+
+/// Whether every element of strictly ascending `needles` appears in strictly
+/// ascending `haystack`.
+fn sorted_subset(needles: &[u32], haystack: &[u32]) -> bool {
+    let mut i = 0;
+    for &needle in needles {
+        while i < haystack.len() && haystack[i] < needle {
+            i += 1;
+        }
+        if i == haystack.len() || haystack[i] != needle {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Contract for IdentityArtifact {
+    const NAME: &'static str = "identity-artifact";
+    const VERSION: SchemaVersion = IDENTITY_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        self.validate_header_and_tokens()?;
+        if let (Some(by_key), Some(by_subject)) = (
+            positions(&self.principals, u32::MAX as usize, |p| p.key.as_str()),
+            positions(&self.subjects, u32::MAX as usize, |b| b.subject.as_str()),
+        ) {
+            self.validate_with_index(&by_key, &by_subject)
+        } else {
+            self.validate_unindexed()
+        }
     }
 }
 
@@ -519,10 +838,21 @@ pub(crate) const TOKEN_PREFIX: &str = "tok:";
 /// Prefix of a hashed principal key.
 pub(crate) const KEY_PREFIX: &str = "key:";
 
+/// Returns the 64 lowercase hex bytes after `prefix`, or `None` if `value` is
+/// not `<prefix><64 lowercase hex>`.
+pub(crate) fn hashed_bytes<'a>(value: &'a str, prefix: &str) -> Option<&'a [u8; 64]> {
+    let bytes: &[u8; 64] = value.strip_prefix(prefix)?.as_bytes().try_into().ok()?;
+    let mut valid = true;
+    for &b in bytes {
+        valid &= b.is_ascii_digit() | matches!(b, b'a'..=b'f');
+    }
+    valid.then_some(bytes)
+}
+
 /// `<prefix><64 lowercase hex>`: the artifact never holds raw identities or
 /// tokens, so `usr:…`, `grp:…` or an e-mail is refused.
 pub(crate) fn is_hashed(value: &str, prefix: &str) -> bool {
-    crate::limits::prefixed_hex(value, prefix, 64)
+    hashed_bytes(value, prefix).is_some()
 }
 
 #[cfg(test)]
@@ -576,28 +906,70 @@ mod tests {
             "../../../fixtures/contracts/identity-artifact/artifact.json"
         ))
         .unwrap();
-        // Not ascending, with a repeated key and a repeated subject.
-        artifact.principals = ["k3", "k1", "k2", "k1", "k0"]
-            .into_iter()
-            .map(principal)
-            .collect();
-        artifact.principals[3].tokens = vec![1];
+        // Not ascending, with repeated keys, repeated subjects, and keys that
+        // share the same 8-byte inline prefix after `"key:"` (plus an
+        // unprefixed string with that same 8-byte prefix).
+        let shared_a = format!("{KEY_PREFIX}01234567{}", "a".repeat(56));
+        let shared_b = format!("{KEY_PREFIX}01234567{}", "b".repeat(56));
+        let subj_a = format!("{KEY_PREFIX}89abcdef{}", "a".repeat(56));
+        let subj_b = format!("{KEY_PREFIX}89abcdef{}", "b".repeat(56));
+        artifact.principals = [
+            "k3",
+            shared_b.as_str(),
+            "k1",
+            "01234567",
+            shared_a.as_str(),
+            "k2",
+            "k1",
+            shared_a.as_str(),
+            "k0",
+        ]
+        .into_iter()
+        .map(principal)
+        .collect();
+        artifact.principals[6].tokens = vec![1];
+        artifact.principals[7].tokens = vec![2];
         artifact.subjects = vec![
             binding("s2", "k2"),
+            binding(&subj_b, &shared_b),
             binding("s1", "k1"),
+            binding(&subj_a, &shared_a),
             binding("s2", "k3"),
+            binding(&subj_a, &shared_b),
             binding("s9", "absent"),
             binding("s0", "k0"),
         ];
         let indexed = IndexedIdentity::from(artifact.clone());
-        for subject in ["s0", "s1", "s2", "s9", "s5", "", "s"] {
+        for subject in [
+            "s0",
+            "s1",
+            "s2",
+            "s9",
+            "s5",
+            "",
+            "s",
+            subj_a.as_str(),
+            subj_b.as_str(),
+            "89abcdef",
+        ] {
             assert_eq!(
                 indexed.principal_for_subject(subject),
                 artifact.principal_for_subject(subject),
                 "{subject}"
             );
         }
-        for key in ["k0", "k1", "k2", "k3", "k4", "absent", ""] {
+        for key in [
+            "k0",
+            "k1",
+            "k2",
+            "k3",
+            "k4",
+            "absent",
+            "",
+            "01234567",
+            shared_a.as_str(),
+            shared_b.as_str(),
+        ] {
             assert_eq!(
                 indexed.principal(key),
                 artifact.principals.iter().find(|p| p.key == key),
@@ -605,11 +977,24 @@ mod tests {
             );
         }
         assert_eq!(indexed.principal("k1").unwrap().tokens, [0], "the first k1");
+        assert_eq!(
+            indexed.principal(&shared_a).unwrap().tokens,
+            [0],
+            "the first colliding-prefix key"
+        );
         // Lists longer than an index may name are looked up by a scan, with
         // the same results.
         let scanned = IndexedIdentity::indexed(artifact.clone(), 2);
         assert!(scanned.by_key.is_none() && scanned.by_subject.is_none());
-        for subject in ["s0", "s1", "s2", "s9", "s5"] {
+        for subject in [
+            "s0",
+            "s1",
+            "s2",
+            "s9",
+            "s5",
+            subj_a.as_str(),
+            subj_b.as_str(),
+        ] {
             assert_eq!(
                 scanned.principal_for_subject(subject),
                 artifact.principal_for_subject(subject),
@@ -617,7 +1002,7 @@ mod tests {
             );
         }
         assert_eq!(scanned.principal("k1").unwrap().tokens, [0]);
-        let exactly = IndexedIdentity::indexed(artifact.clone(), 5);
+        let exactly = IndexedIdentity::indexed(artifact.clone(), artifact.principals.len());
         assert!(
             exactly.by_key.is_some(),
             "a list of exactly the most is indexed"
@@ -663,6 +1048,20 @@ mod tests {
             .cleared
             .extend(set(&["old:permissions", "old:reconcile"]));
         assert!(recovery.withheld().is_empty());
+        // Non-ASCII names and oversized (unvalidated) names clear identically.
+        let oversized = "x".repeat(crate::limits::MAX_ID_BYTES + 32);
+        let mut edge = recovery.clone();
+        edge.drop.insert("zdroj-ž".into());
+        edge.drop.insert(oversized.clone());
+        assert_eq!(
+            edge.withheld(),
+            BTreeSet::from(["zdroj-ž", oversized.as_str()])
+        );
+        edge.cleared.insert("zdroj-ž:permissions".into());
+        edge.cleared.insert("zdroj-ž:reconcile".into());
+        edge.cleared.insert(format!("{oversized}:permissions"));
+        edge.cleared.insert(format!("{oversized}:reconcile"));
+        assert!(edge.withheld().is_empty());
 
         let mut artifact: IdentityArtifact = serde_json::from_str(include_str!(
             "../../../fixtures/contracts/identity-artifact/artifact.json"
@@ -748,9 +1147,14 @@ mod tests {
             (vec![0, 1], vec![1], true),
             (vec![1, 0], vec![1], true),
             (vec![0, 1], vec![0, 1], true),
+            (vec![0, 1], vec![1, 0], true),
             (vec![1, 0], vec![1, 0], true),
+            (vec![0, 1, 2], vec![0, 2], true),
+            (vec![0, 2], vec![1], false),
+            (vec![0, 1], vec![0, 1, 2], false),
             (vec![0, 1], vec![2], false),
             (vec![1, 0], vec![2], false),
+            (vec![0, 0], vec![], false),
             (vec![0, 0], vec![0], false),
             (vec![0, 1], vec![1, 1], false),
             (vec![], vec![0], false),
@@ -762,11 +1166,19 @@ mod tests {
                 valid,
                 "tokens {held:?} groups {groups:?}"
             );
-            // The reader parses the identity as indexed: the same checks hold.
+            // The reader parses the identity as indexed: the same checks hold,
+            // both with the index and on the unindexed fallback.
             assert_eq!(
                 IndexedIdentity::from(artifact.clone()).validate().is_ok(),
                 valid,
                 "indexed, tokens {held:?} groups {groups:?}"
+            );
+            assert_eq!(
+                IndexedIdentity::indexed(artifact.clone(), 0)
+                    .validate()
+                    .is_ok(),
+                valid,
+                "unindexed, tokens {held:?} groups {groups:?}"
             );
         }
     }

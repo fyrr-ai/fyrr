@@ -133,6 +133,14 @@ fn identity(users: usize) {
     report(&format!("identity {users}: validate"), repeat, || {
         artifact.validate().unwrap();
     });
+    let indexed = IndexedIdentity::from(artifact);
+    report(
+        &format!("identity {users}: validate indexed"),
+        repeat,
+        || {
+            indexed.validate().unwrap();
+        },
+    );
     let parsed = || serde_json::from_slice::<IdentityArtifact>(&bytes).unwrap();
     report(&format!("identity {users}: index"), repeat, {
         let mut copies: Vec<_> = (0..repeat).map(|_| parsed()).collect();
