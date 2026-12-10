@@ -1,6 +1,8 @@
 //! The effective values of a configuration for `fyrr config show`, with
 //! their origins and secrets redacted, and the secret references it holds.
 
+use serde_json::Value;
+
 use super::secret::{as_secret_ref, collect_secret_refs, secret_like};
 use super::{Environment, Issue, LoadedConfig};
 
@@ -32,14 +34,14 @@ pub struct EffectiveValue {
 }
 
 impl LoadedConfig {
-    /// Every secret reference in the file whose variable is unset.
+    /// Every secret reference whose variable is unset and needs the environment.
     pub fn missing_secrets(&self, env: &dyn Environment) -> Vec<Issue> {
         let mut found = Vec::new();
         collect_secret_refs("", &toml::Value::Table(self.effective_table()), &mut found);
         let mut issues = Vec::new();
         for (path, secret) in found {
             if self.config.writer.credentials.contains_key(&secret.env)
-                && path != "identity.encryption_key"
+                && uses_writer_credentials(&path)
             {
                 continue;
             }
@@ -51,8 +53,15 @@ impl LoadedConfig {
     }
 
     fn effective_table(&self) -> toml::Table {
-        toml::Table::try_from(&self.config)
-            .unwrap_or_else(|error| unreachable!("config types serialize to TOML: {error}"))
+        if let Ok(table) = toml::Table::try_from(&self.config) {
+            return table;
+        }
+        // A programmatically assembled provider table can hold JSON null.
+        // Keep its siblings and array indexes visible for secret checks.
+        match serde_json::to_value(&self.config).map(effective_toml) {
+            Ok(toml::Value::Table(table)) => table,
+            _ => toml::Table::new(),
+        }
     }
 
     /// Every effective value with its origin, in file order of sections.
@@ -77,6 +86,32 @@ impl LoadedConfig {
             }
         }
         values
+    }
+}
+
+fn uses_writer_credentials(path: &str) -> bool {
+    matches!(
+        path,
+        "identity.directory.credentials" | "writer.serve.admin.operator_token"
+    ) || path
+        .strip_prefix("sources[")
+        .and_then(|path| path.split_once("]."))
+        .is_some_and(|(_, field)| {
+            matches!(field.split(['.', '[']).next(), Some("scope" | "settings"))
+        })
+}
+
+fn effective_toml(value: Value) -> toml::Value {
+    match value {
+        Value::Object(table) => toml::Value::Table(
+            table
+                .into_iter()
+                .map(|(key, value)| (key, effective_toml(value)))
+                .collect(),
+        ),
+        Value::Array(items) => toml::Value::Array(items.into_iter().map(effective_toml).collect()),
+        leaf => toml::Value::try_from(leaf)
+            .unwrap_or_else(|_| toml::Value::String("<invalid: no TOML representation>".into())),
     }
 }
 
@@ -152,7 +187,9 @@ fn walk_effective(
         }
         leaf => out.push(EffectiveValue {
             path: path.to_owned(),
-            value: if context.secret && !matches!(leaf, toml::Value::Boolean(_)) {
+            value: if (context.secret && !matches!(leaf, toml::Value::Boolean(_)))
+                || has_url_credentials(leaf)
+            {
                 REDACTED.to_owned()
             } else {
                 leaf.to_string()
@@ -164,6 +201,29 @@ fn walk_effective(
             },
         }),
     }
+}
+
+fn has_url_credentials(value: &toml::Value) -> bool {
+    match value {
+        toml::Value::String(text) => {
+            url::Url::parse(text)
+                .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+                || authority_has_userinfo(text)
+        }
+        toml::Value::Array(items) => items.iter().any(has_url_credentials),
+        _ => false,
+    }
+}
+
+fn authority_has_userinfo(text: &str) -> bool {
+    let Some((_, after_scheme)) = text.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#', '\\'])
+        .next()
+        .unwrap_or(after_scheme);
+    authority.contains('@')
 }
 
 fn holds_table(value: &toml::Value) -> bool {

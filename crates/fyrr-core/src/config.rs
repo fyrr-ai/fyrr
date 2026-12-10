@@ -38,11 +38,12 @@ pub use api_key::{ApiKeyRole, is_api_key_secret, prefix_allows};
 pub use storage::{StorageBackend, StorageOptions};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::connector::check_readers;
@@ -718,7 +719,7 @@ pub struct WriterAdminConfig {
 }
 
 /// One connector source (`[[sources]]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// Source ID, stable for the life of the source.
@@ -742,11 +743,48 @@ pub struct SourceConfig {
     #[schemars(range(min = 1))]
     pub retention_days: Option<u32>,
     /// Sync scope; validated by the provider's schema.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub scope: Map<String, Value>,
     /// Provider connection settings; secrets as `{ env = "VAR" }`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub settings: Map<String, Value>,
+}
+
+impl fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("permissions", &self.permissions)
+            .field("readers", &self.readers)
+            .field("intervals", &self.intervals)
+            .field("row_error", &self.row_error)
+            .field("retention_days", &self.retention_days)
+            .field("scope", &"<redacted>")
+            .field("settings", &"<redacted>")
+            .finish()
+    }
+}
+
+fn deserialize_opaque_table<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let table = Map::<String, Value>::deserialize(deserializer)?;
+    if table.values().any(contains_null) {
+        return Err(serde::de::Error::custom(
+            "opaque provider tables cannot hold null, NaN or infinite numbers",
+        ));
+    }
+    Ok(table)
+}
+
+fn contains_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(values) => values.iter().any(contains_null),
+        Value::Object(table) => table.values().any(contains_null),
+        _ => false,
+    }
 }
 
 /// Permissions mode of a connection.

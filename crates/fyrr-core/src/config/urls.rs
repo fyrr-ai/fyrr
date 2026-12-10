@@ -1,12 +1,9 @@
 //! The rules for the URLs an operator pins: embedding endpoints and
 //! secure service URLs.
 
-/// Operator-pinned service URLs share one transport boundary rule.
-/// An embedding endpoint as every embedding call reads it: an `http://` (to
-/// any host) or `https://` URL with a host, without a user, a password, a
-/// query or a fragment. `None` for an endpoint no call can use; the
-/// configuration is checked with this at load.
-pub(crate) fn embedding_base(endpoint: &str) -> Option<url::Url> {
+/// An HTTP or HTTPS service endpoint with a host, without credentials,
+/// a query or a fragment.
+pub(super) fn http_endpoint(endpoint: &str) -> Option<url::Url> {
     let url = url::Url::parse(endpoint).ok()?;
     (matches!(url.scheme(), "http" | "https")
         && url.host().is_some()
@@ -21,7 +18,7 @@ pub(crate) fn embedding_base(endpoint: &str) -> Option<url::Url> {
 /// first, so that its host is the one it names, and `path` is joined to its
 /// path.
 pub fn embedding_url(endpoint: &str, path: &str) -> Option<url::Url> {
-    let mut url = embedding_base(endpoint)?;
+    let mut url = http_endpoint(endpoint)?;
     let joined = format!("{}/{path}", url.path().trim_end_matches('/'));
     url.set_path(&joined);
     Some(url)
