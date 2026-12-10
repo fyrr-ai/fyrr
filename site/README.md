@@ -67,6 +67,15 @@ published version fixes it. Fumadocs and tinyglobby use it with
 repository-controlled build-time glob patterns, rather than patterns from
 site visitors. Remove the exception once a patched compatible version is
 available, and reassess it if glob patterns can come from untrusted input.
+
+It also excludes `GHSA-4x64-245j-54h4`, `GHSA-2xp8-p559-r942` and
+`GHSA-9j36-46c5-8qff` in `css-what` (selector injection and stack exhaustion
+on crafted selectors). The fix is `css-what` 8.1.0, but `cheerio-select` 2.1.0,
+the newest release, requires `css-what` ^6. Only `scripts/check-links.ts` uses
+cheerio, with fixed selectors written in the repository, at build time. Remove
+these exceptions once cheerio depends on a fixed `css-what`, and reassess them
+if selectors can come from untrusted input.
+
 Every other advisory remains fatal.
 
 The browser check visits every docs page on desktop and phone, checks for
