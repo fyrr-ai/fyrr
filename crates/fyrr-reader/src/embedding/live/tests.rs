@@ -652,7 +652,7 @@ async fn live_retry_after_waits_before_a_successful_paid_retry() {
     {
         let attempts = server.fake.attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
-        assert!(attempts[1].duration_since(attempts[0]) >= std::time::Duration::from_secs(1));
+        assert!(attempts[1].duration_since(attempts[0]) >= std::time::Duration::from_secs(2));
     }
     assert_eq!(stats.embedding_calls, 2);
     assert_eq!(stats.reserved_microusd, 2);
@@ -1014,6 +1014,21 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         )
         .err(),
         Some(EmbeddingError::EmbeddingResponseInvalid)
+    );
+    // `BoundedF32` preserves exact `serde_json` `f32` rounding (including
+    // `float_roundtrip` when enabled in the dependency graph).
+    let rounded = deserialize_response(
+        br#"{"data":[{"index":0,"embedding":[1.0000000596046448,0.0]}]}"#,
+        "test/model",
+        1,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        rounded.data[0].embedding[0].to_bits(),
+        serde_json::from_str::<f32>("1.0000000596046448")
+            .unwrap()
+            .to_bits()
     );
 }
 

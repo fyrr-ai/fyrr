@@ -197,8 +197,10 @@ impl<'de> DeserializeSeed<'de> for MatchesOptionalStr<'_> {
     }
 }
 
-/// Decodes an `f32` via `deserialize_any` so a JSON string in a numeric slot
-/// never triggers `serde_json::peek_invalid_type`'s `{:?}` string formatting.
+/// Decodes an `f32` from a borrowed `RawValue` slice so rounding matches
+/// `serde_json`'s `deserialize_f32` (including `float_roundtrip`) bit-for-bit
+/// while non-numeric tokens (such as huge strings) fail with a fixed error
+/// without triggering `peek_invalid_type` string formatting.
 struct BoundedF32;
 impl<'de> DeserializeSeed<'de> for BoundedF32 {
     type Value = f32;
@@ -206,27 +208,12 @@ impl<'de> DeserializeSeed<'de> for BoundedF32 {
         self,
         deserializer: D,
     ) -> std::result::Result<f32, D::Error> {
-        struct F32Visitor;
-        impl Visitor<'_> for F32Visitor {
-            type Value = f32;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a float")
-            }
-            #[allow(clippy::cast_possible_truncation)]
-            fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<f32, E> {
-                Ok(value as f32)
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<f32, E> {
-                Ok(value as f32)
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<f32, E> {
-                Ok(value as f32)
-            }
-            fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<f32, E> {
-                Err(de::Error::custom("expected float"))
-            }
+        let raw = <&serde_json::value::RawValue as de::Deserialize>::deserialize(deserializer)?;
+        let text = raw.get();
+        if !matches!(text.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+            return Err(de::Error::custom("expected float"));
         }
-        deserializer.deserialize_any(F32Visitor)
+        serde_json::from_str::<f32>(text).map_err(|_| de::Error::custom("expected float"))
     }
 }
 
