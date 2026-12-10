@@ -77,6 +77,8 @@ every label has a few fixed values.
 | reader | `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room. |
 | reader | `fyrr_reader_open_namespaces` | Namespaces held open: the configured one and those opened by request path. |
 | reader | `fyrr_reader_recall_samples_total{outcome}` | Background recall samples: `completed`, or the reason one was skipped. |
+| reader | `fyrr_reader_query_embedding_cache_total{outcome}` | Query embedding cache lookups: `hit` or `miss`. |
+| reader | `fyrr_reader_query_embedding_calls_total`, `fyrr_reader_query_embedding_retries_total` | Live query embedding HTTP calls sent to the provider (retries included), and the retries among them. |
 | reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
 | reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps: `roots` takes the roots the generation opened at its first binding, `table` reads every partition once per generation, `count` counts a grant's rows from that table, and `partitions` reads and counts by row where the table cannot be used. The counters are the partitions and row IDs read. |
 | reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |

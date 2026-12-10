@@ -3,7 +3,7 @@ use super::*;
 use lance::cache::DeepSizeOf;
 
 type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
-type DenseQuery = Result<(Vec<Candidate>, Option<Vec<f32>>)>;
+type DenseQuery = Result<(Vec<Candidate>, Option<Arc<[f32]>>)>;
 impl PreparedReader {
     /// Runs one search, as `fyrr reader search` and the MCP `search` tool do.
     pub async fn search(&mut self, args: &QueryRequest) -> Result<SearchOutput> {
@@ -459,7 +459,7 @@ impl PreparedReader {
         for (index, sub) in arms {
             self.filter_selection = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
-                Some(key) => Ok(key.into_owned()),
+                Some(key) => Ok(Arc::<[f32]>::from(key.into_owned())),
                 None => embedded
                     .next()
                     .map_or(Err(EmbeddingUnavailable), |vector| {
@@ -897,7 +897,11 @@ impl PreparedReader {
                 // The recall reference searches the built-in vector.
                 && args.search.vector_attribute.is_none()
             {
-                **completion = Some(DenseCompletion::new(vector, &dense, predicate.to_owned()));
+                **completion = Some(DenseCompletion::new(
+                    vector.to_vec(),
+                    &dense,
+                    predicate.to_owned(),
+                ));
             }
             let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
                 .map_or(k, |rerank| k.max(rerank.settings.candidates));
