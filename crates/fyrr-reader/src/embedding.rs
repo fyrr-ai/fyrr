@@ -10,6 +10,7 @@ use fyrr_core::envelope::{
 };
 pub use fyrr_core::limits::digest;
 use fyrr_core::limits::{Json, digest_json};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 mod error;
@@ -25,12 +26,15 @@ pub fn cache_key(config: &EmbeddingConfig, text: &str, role: Role) -> String {
 }
 
 /// The text as the provider receives it for this role.
-pub(crate) fn transform(config: &EmbeddingConfig, text: &str, role: Role) -> String {
+pub(crate) fn transform<'a>(config: &EmbeddingConfig, text: &'a str, role: Role) -> Cow<'a, str> {
     let transform = match role {
         Role::Document => &config.roles.document,
         Role::Query => &config.roles.query,
     };
-    format!("{}{text}", transform.prefix.as_deref().unwrap_or(""))
+    match transform.prefix.as_deref() {
+        Some(prefix) if !prefix.is_empty() => Cow::Owned(format!("{prefix}{text}")),
+        _ => Cow::Borrowed(text),
+    }
 }
 
 /// Profile and role bound key of provider input `transformed`.

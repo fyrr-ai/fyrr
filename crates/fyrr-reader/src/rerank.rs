@@ -126,6 +126,7 @@ impl Reranker {
                     .await
                     .map_err(|error| match error {
                         BodyError::Transport => RerankProviderFailed,
+                        BodyError::Timeout => RerankDeadline,
                         BodyError::TooLarge => RerankResponseInvalid,
                     })?;
                 parse_scores(&bytes, count)

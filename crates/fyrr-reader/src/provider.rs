@@ -153,6 +153,7 @@ impl Spent {
 /// Why an outbound client could not read a bounded response body.
 pub(crate) enum BodyError {
     Transport,
+    Timeout,
     TooLarge,
 }
 
@@ -168,14 +169,63 @@ pub(crate) async fn bounded_body(
     {
         return Err(BodyError::TooLarge);
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| BodyError::Transport)? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
+    let initial = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map_or(0, |length| length.min(maximum));
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            BodyError::Timeout
+        } else {
+            BodyError::Transport
+        }
+    })? {
+        let need = bytes.len().saturating_add(chunk.len());
+        if need > maximum {
             return Err(BodyError::TooLarge);
+        }
+        if need > bytes.capacity() {
+            let target = bytes
+                .capacity()
+                .max(4096)
+                .saturating_mul(2)
+                .min(maximum)
+                .max(need);
+            bytes.reserve_exact(target - bytes.len());
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Drains up to `maximum` bytes of an unused response body before `deadline` so
+/// HTTP/1.1 keep-alive connections can return to the pool without buffering
+/// unbounded error bodies or stalling past the operation deadline.
+pub(crate) async fn drain_body(
+    mut response: reqwest::Response,
+    maximum: usize,
+    deadline: tokio::time::Instant,
+) {
+    if response
+        .content_length()
+        .is_some_and(|length| length > maximum as u64)
+    {
+        return;
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return;
+    }
+    let _ = tokio::time::timeout_at(deadline, async {
+        let mut drained = 0usize;
+        while let Ok(Some(chunk)) = response.chunk().await {
+            drained = drained.saturating_add(chunk.len());
+            if drained > maximum {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// Reserves `cost` against a shared `limit` before a paid call; refuses when the
