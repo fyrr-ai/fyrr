@@ -385,7 +385,7 @@ impl PreparationReservation {
         self.warm.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Whether the reservation's warm estimate is still trusted for warming.
-    fn estimate_valid(&self) -> bool {
+    pub(crate) fn estimate_valid(&self) -> bool {
         self.estimate_valid
             .load(std::sync::atomic::Ordering::Acquire)
     }

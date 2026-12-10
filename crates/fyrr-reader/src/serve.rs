@@ -410,7 +410,7 @@ pub(crate) async fn cache_test_enqueue_for(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
-            queued: Arc::default(),
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + within,
