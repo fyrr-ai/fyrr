@@ -384,13 +384,15 @@ fn small_writer_fixture(provider: &Provider, cap: u64) -> (PathBuf, FixtureRoot)
 #[ignore = "real CLI worker, fake HTTP provider and local storage; scripts/ci"]
 async fn tools_writer_embedding_failures_deadline_spend_and_no_partial_stage_on_storage() {
     let provider = Provider::open().await;
+    // The fixture's 4 texts make 2 batches of 2 (`batch_size=2`), sent
+    // together: each makes its own attempts, the first with its 3 retries.
     for (mode, cap, code, calls) in [
-        (3, 1000, "embedding_provider_unavailable", 4),
-        (4, 1000, "embedding_timeout", 1),
-        (2, 1000, "embedding_invalid", 1),
-        (5, 1000, "embedding_response_invalid", 1),
+        (3, 1000, "embedding_provider_unavailable", 8),
+        (4, 1000, "embedding_timeout", 2),
+        (2, 1000, "embedding_invalid", 2),
+        (5, 1000, "embedding_response_invalid", 2),
         // The namespace stores 16-bit vectors.
-        (6, 1000, "embedding_batch_invalid", 1),
+        (6, 1000, "embedding_batch_invalid", 2),
         (1, 1000, "embedding_model_mismatch", 0),
         (0, 10, "embedding_spend_limit_exceeded", 0),
         (0, 1000, "embedding_spend_limit_required", 0),

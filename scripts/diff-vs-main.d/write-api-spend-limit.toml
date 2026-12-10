@@ -1,34 +1,25 @@
 # #922 (E595-10): the embedding spend limit of the write API is the `writer serve`
 # process's, as the reader's and `writer sync`'s are, not each request's. The
-# process's limit is 40 (`FYRR_WRITER_EMBEDDING_CAP`), a call reserves 10, and a
-# write whose texts are embedded makes two: the model check and the embedding.
-# Main gives every request a limit of its own and accepts every write; the branch
-# refuses the third with `503 embedding_spend_limit_exceeded`, without
-# `Retry-After`, and the next, which adds the attribute `review_field` (an int),
-# too, which publishes nothing: no schema change (review of #977). A write that
-# brings its vector embeds nothing and is accepted, also with a string
-# `review_field`, which main, having published the int, refuses.
+# process's limit is 40 (`FYRR_WRITER_EMBEDDING_CAP`) and a call reserves 10.
+# Main checks the model on every write, so a write whose texts are embedded
+# makes two calls and reserves 20, and main refuses the third write with
+# `503 embedding_spend_limit_exceeded`, without `Retry-After`. #1092: the
+# process keeps its client, so only its first write checks the model: the
+# writes reserve 20, 10 and 10, and the branch accepts the third. Both refuse
+# the next, which adds the attribute `review_field` (an int) and publishes
+# nothing: no schema change (review of #977). A write that brings its vector
+# embeds nothing and is accepted on both, with a string `review_field`.
 
 storage = ["local"]
 
 [[expect]]
-match = '^third write \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
-why = "the process's limit is used up by the first two writes: the third is refused, not retried"
-required = true
-
-[[expect]]
-match = '^a write that adds an attribute \| (status: 200 -> 503|answer\.error: - -> "embedding_spend_limit_exceeded"|answer\.(upserted|deleted): \d+ -> -)$'
-why = "refused as the third; it publishes neither its row nor the attribute it adds"
-required = true
-
-[[expect]]
-match = '^a write with its vector \| (status: 400 -> 200|answer\.error: "attribute_type_mismatch" -> -|answer\.(upserted|deleted): - -> \d+)$'
-why = "main published review_field as an int with the write before; here it is not in the schema, and the string value is taken"
-required = true
-
-[[expect]]
 match = '^(third write|a write that adds an attribute|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
 why = "the refused writes are not published: their documents, rows, publications and attribute fewer, and what the snapshots and requests read of them; the string review_field published here instead"
+
+[[expect]]
+match = '^third write \| (status: 503 -> 200|answer\.error: "embedding_spend_limit_exceeded" -> -|answer\.upserted: - -> 1|answer\.deleted: - -> 0)$'
+why = "#1092: the model is checked once in the process, not per write: the third write fits the limit of 40 (20 + 10 + 10)"
+required = true
 
 [fixture]
 sources = false

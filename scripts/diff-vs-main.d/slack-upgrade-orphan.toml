@@ -28,11 +28,6 @@ include = ["*"]
 """
 
 [[expect]]
-match = '^commit the (first listing after the upgrade|republish) \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: - -> '
-why = "owner decision (6 Dec): the orphan stays until the replacement is published again under FORMAT 2"
-required = true
-
-[[expect]]
 match = '^(reconcile right after the upgrade|commit the first listing after the upgrade|content run of the connector under test|commit the republish|second reconcile|commit the second listing) \| '
 why = "the orphan's later deletion: one publication less after the first listing, its deletion in the second"
 

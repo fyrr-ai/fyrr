@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "fyrr HTTP API",
-    "version": "4.0",
+    "version": "4.1",
     "description": "The /v1/ routes of the reader (query, fetch, aggregate, recall, prewarm, report, list) and of the writer (documents, delete), and `/metrics` of the optional metrics listener. The version is that of the MCP contract the query and fetch bodies follow."
   },
   "tags": [
@@ -548,7 +548,8 @@
             ],
             "description": "Named vector attribute the dense search reads; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "text_hits": {
             "type": [
@@ -631,7 +632,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             },
             "description": "Source IDs.",
             "minItems": 1,
@@ -645,7 +647,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             },
             "description": "Source types.",
             "minItems": 1,
@@ -659,7 +662,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             },
             "description": "Project IDs.",
             "minItems": 1,
@@ -673,7 +677,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 512
+              "maxLength": 512,
+              "x-maxUtf8Bytes": 512
             },
             "description": "Authors.",
             "minItems": 1,
@@ -916,7 +921,8 @@
           "field": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "direction": {
             "$ref": "#/components/schemas/SortDirection"
@@ -947,14 +953,16 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "pattern": "^[a-z0-9._-]+$"
+            "pattern": "^[a-z0-9._-]+$",
+            "x-maxUtf8Bytes": 128
           },
           "values": {
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 384
+              "maxLength": 384,
+              "x-maxUtf8Bytes": 384
             },
             "minItems": 1,
             "maxItems": 64
@@ -973,12 +981,14 @@
           "source_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "root_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           }
         },
         "required": [
@@ -1042,7 +1052,10 @@
         "additionalProperties": false,
         "properties": {
           "field": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "op": {
             "$ref": "#/components/schemas/Op"
@@ -1217,7 +1230,8 @@
             ],
             "description": "The attribute whose value is scored: a string attribute, or the text\nattribute of the namespace. Default the text of the record.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "query": {
             "type": [
@@ -1280,7 +1294,8 @@
             ],
             "description": "Named vector attribute this sub-query searches; default the built-in `vector`. Text needs an attribute with `from`, else send `vector`.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "filter": {
             "anyOf": [
@@ -1342,7 +1357,8 @@
             "type": "string",
             "description": "`searchable_text`, the text of the document, or a `string` or string\narray attribute with a full-text index.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "weight": {
             "type": [
@@ -1368,7 +1384,8 @@
             "type": "string",
             "description": "A string or string array attribute with a full-text index.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "all": {
             "type": [
@@ -1432,12 +1449,15 @@
                 "type": "string",
                 "description": "An `int`, `uint` or `float` attribute.",
                 "minLength": 1,
-                "maxLength": 128
+                "maxLength": 128,
+                "x-maxUtf8Bytes": 128
               },
               "weight": {
                 "type": "number",
                 "format": "double",
-                "description": "0 to 1000000."
+                "description": "0 to 1000000.",
+                "minimum": 0,
+                "maximum": 1000000
               },
               "midpoint": {
                 "type": "number",
@@ -1465,12 +1485,15 @@
                 "type": "string",
                 "description": "A `datetime` attribute, or `updated_at`.",
                 "minLength": 1,
-                "maxLength": 128
+                "maxLength": 128,
+                "x-maxUtf8Bytes": 128
               },
               "weight": {
                 "type": "number",
                 "format": "double",
-                "description": "0 to 1000000."
+                "description": "0 to 1000000.",
+                "minimum": 0,
+                "maximum": 1000000
               },
               "midpoint": {
                 "$ref": "#/components/schemas/Duration",
@@ -1506,7 +1529,8 @@
             "type": "string",
             "description": "`author`, `project`, `source_type` or a declared `string` attribute.",
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           },
           "max": {
             "type": "integer",
@@ -1546,7 +1570,8 @@
             ],
             "description": "Exact canonical source URI, matched byte for byte after trimming whitespace.",
             "minLength": 1,
-            "maxLength": 4096
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096
           },
           "source_id": {
             "type": [
@@ -1554,7 +1579,8 @@
               "null"
             ],
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "root_id": {
             "type": [
@@ -1562,7 +1588,8 @@
               "null"
             ],
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "cursor": {
             "type": [
@@ -1571,7 +1598,8 @@
             ],
             "description": "next_cursor of the previous page.",
             "minLength": 1,
-            "maxLength": 16384
+            "maxLength": 16384,
+            "x-maxUtf8Bytes": 16384
           },
           "window": {
             "anyOf": [
@@ -1614,12 +1642,14 @@
           "source_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "root_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "window": {
             "anyOf": [
@@ -1645,13 +1675,15 @@
           "record_id": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
+            "maxLength": 512,
+            "x-maxUtf8Bytes": 512
           },
           "revision": {
             "type": "string",
             "description": "The hit's revision token; a changed record returns document_changed.",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 256,
+            "x-maxUtf8Bytes": 256
           },
           "start": {
             "type": "integer",
@@ -1705,7 +1737,8 @@
             "items": {
               "type": "string",
               "minLength": 1,
-              "maxLength": 128
+              "maxLength": 128,
+              "x-maxUtf8Bytes": 128
             },
             "description": "Scalar fields to group by; without any, the whole selection is one group.",
             "minItems": 1,
@@ -1761,7 +1794,8 @@
               "null"
             ],
             "minLength": 1,
-            "maxLength": 128
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
           }
         },
         "required": [
@@ -3389,6 +3423,13 @@
           "error": {
             "type": "string",
             "description": "A code that [`docs/http-api.md`](../docs/http-api.md) lists."
+          },
+          "member": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body."
           }
         },
         "required": [

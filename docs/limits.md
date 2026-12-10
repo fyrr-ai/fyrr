@@ -26,6 +26,7 @@ bound; it is what applies when the request names none.
 | Constant | Value | Meaning |
 | --- | --- | --- |
 | `limits::MAX_ID_BYTES` | 512 | Source, root, record, container and listing identifiers. |
+| `limits::MAX_OBJECT_KEY_BYTES` | 1,024 | An object key or file path relative to a namespace root: the `identity` and `policy` objects of a head or manifest, the files of a manifest, the manifest a head names and the snapshot object of a members envelope. |
 | `limits::MAX_URI_BYTES` | 4,096 | Canonical source URIs. |
 | `limits::MAX_METADATA_VALUE_BYTES` | 1,024 | Small metadata strings of a connector document: title, author, team, project, status, labels. |
 | `limits::MAX_LABELS` | 32 | Labels per connector document. |
@@ -50,11 +51,13 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_SEARCH_LIMIT` | 75 | `limit` of a `search` with a `query` or a `vector`, at most. |
 | `limits::mcp::MAX_LISTING_WINDOW` | 1,000 | `offset + limit` of a listing, at most; a deeper page is a scan by the document key. |
 | `limits::mcp::MAX_QUERIES` | 16 | Entries of `queries`. |
+| `limits::mcp::MIN_QUERIES` | 2 | Entries of `queries`, at least: one text is a `query`. |
 | `limits::mcp::MAX_CONTAINS` | 16 | `contains` conditions of one query. |
 | `limits::mcp::MAX_PHRASE_SLOP` | 0 | Tokens `phrase.slop` lets stand between two tokens of the phrase: none, because Lance loses matches for more. |
 | `limits::mcp::MAX_QUERY_ATTRIBUTES` | 8 | Attributes `query_attributes` names in one query. |
 | `limits::mcp::MAX_FUZZY_TERMS` | 32 | Terms `query_fuzziness` allows edits in, a repeated one each time, over all attributes a query ranks by. |
 | `limits::mcp::MAX_FUZZY_TERM_CHARS` | 24 | Characters of a term `query_fuzziness` allows edits in; a longer one matches exactly. |
+| `limits::mcp::MAX_FUZZINESS` | 2 | Edits of a character `query_fuzziness` allows. |
 | `limits::mcp::MIN_QUERY_ATTRIBUTE_WEIGHT` | 0.000001 | The smallest weight of an attribute of `query_attributes`. |
 | `limits::mcp::MAX_QUERY_ATTRIBUTE_WEIGHT` | 100 | The largest weight of an attribute of `query_attributes`. |
 | `limits::mcp::MAX_BOOSTS` | 8 | `boosts` of one query. |
@@ -67,6 +70,8 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_HIGHLIGHTS` | 100 | Match ranges one excerpt reports. |
 | `limits::mcp::MAX_EXCLUSIONS` | 100 | Entries of `exclude`. |
 | `limits::mcp::MAX_FILTER_VALUES` | 64 | Values in one list of a filter or a source, project, author or attribute list. |
+| `limits::mcp::MAX_FILTER_VALUE_BYTES` | 512 | One value of `sources`, `source_types`, `projects` or `authors`. |
+| `limits::mcp::MAX_ATTRIBUTE_FILTER_VALUE_BYTES` | 384 | One value of an entry of the `attributes` filter. |
 | `limits::mcp::MAX_REGEX_BYTES` | 512 | The regular expression of a `matches` filter. |
 | `limits::mcp::MAX_REGEX_PROGRAM_BYTES` | 262,144 | The compiled program of a `matches` filter. |
 | `limits::mcp::MAX_ATTRIBUTE_FILTERS` | 16 | Entries of the `attributes` filter of a search. |
@@ -85,6 +90,7 @@ bound; it is what applies when the request names none.
 | `limits::mcp::MAX_AGGREGATIONS` | 16 | Aggregates one `aggregate` request computes. |
 | `limits::mcp::MAX_GROUP_BY_FIELDS` | 4 | Fields one `aggregate` request groups by. |
 | `limits::mcp::MAX_AGGREGATE_GROUPS` | 1,000 | Groups of one `aggregate` answer; more, and the request fails. |
+| `limits::mcp::MAX_TELEMETRY_STAGES` | 16 | Stages one telemetry map of an answer names. |
 | `limits::mcp::RESPONSE_MIN_HITS_PER_QUERY` | 4 | Hits each query keeps while `reader.max_response_bytes` still drops tail hits. |
 | `limits::write::MAX_FILTER_WRITE_DOCUMENTS` | 10,000 | Documents one `delete_where` or `patch_where` may match; more, and the request is `409 rejected` and changes nothing. |
 | `limits::write::MAX_ROWS` | 50,000 | Upserts, patches and deletes of one write request, together; more is `413 too_many_rows`. |
@@ -106,7 +112,7 @@ These are not constants of `limits.rs`:
   checks each range against `schemas/config.schema.json`.
 - The argument ranges of the MCP tools are in [MCP tools](mcp-tools.md),
   checked against `fixtures/mcp/tools-list.json`.
-- The bounds of the HTTP listener (connections, requests in flight, body and
+- The bounds of the HTTP listener (connections, cancellation notices, body and
   header sizes) are in [HTTP JSON API](http-api.md#limits). The sizes of a
   write request (record text, settings) are in
   [Write documents](http-api.md#write-documents). No script checks these two

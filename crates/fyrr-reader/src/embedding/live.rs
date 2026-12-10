@@ -43,9 +43,11 @@ pub struct ProviderStats {
 /// Writers use one instance per source worker with an invocation-assigned cap.
 pub struct EmbeddingClient {
     config: EmbeddingConfig,
-    http: reqwest::Client,
+    http: Arc<crate::provider::RuntimeHttp>,
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
+    /// Attempts asked again: answered 429 or 5xx, or failed in transport.
+    retried: AtomicU64,
     pool: Option<Arc<Semaphore>>,
 }
 
@@ -93,7 +95,9 @@ fn retry_after_delay(value: &str) -> Option<Duration> {
 
 impl EmbeddingClient {
     pub fn new(config: &EmbeddingConfig, pool: Option<Arc<Semaphore>>) -> Result<Self> {
-        Self::with_http(config, pool, Self::http)
+        Self::with_http(config, pool, |timeout| {
+            crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new)
+        })
     }
     /// The HTTP client of a provider whose attempts time out after `timeout`.
     pub(crate) fn http(timeout: Duration) -> Option<reqwest::Client> {
@@ -103,12 +107,12 @@ impl EmbeddingClient {
             .build()
             .ok()
     }
-    /// [`new`](Self::new) over the HTTP client `http` gives for the timeout of
-    /// `config`, which other clients may share.
+    /// [`new`](Self::new) over the per-runtime HTTP client pool `http` gives
+    /// for the timeout of `config`, which other clients may share.
     pub(crate) fn with_http(
         config: &EmbeddingConfig,
         pool: Option<Arc<Semaphore>>,
-        http: impl FnOnce(Duration) -> Option<reqwest::Client>,
+        http: impl FnOnce(Duration) -> Option<Arc<crate::provider::RuntimeHttp>>,
     ) -> Result<Self> {
         if config.batch_size == 0
             || u64::from(config.batch_size) > fyrr_core::config::BATCH_SIZE_MAX
@@ -130,6 +134,7 @@ impl EmbeddingClient {
             http,
             verified: false.into(),
             reserved: Arc::default(),
+            retried: AtomicU64::new(0),
             pool,
         })
     }
@@ -138,6 +143,11 @@ impl EmbeddingClient {
     pub fn charging(mut self, spent: Arc<AtomicU64>) -> Self {
         self.reserved = spent;
         self
+    }
+    /// The attempts of this client that the provider answered with 429 or
+    /// 5xx, or that failed in transport: those it asks again.
+    pub fn retried(&self) -> u64 {
+        self.retried.load(Ordering::Relaxed)
     }
     /// What every client sharing this one's spend has reserved.
     pub(crate) fn reserved_microusd(&self) -> u64 {
@@ -188,10 +198,11 @@ impl EmbeddingClient {
     ) -> Result<(u16, Vec<u8>, Option<Duration>)> {
         let url = fyrr_core::config::embedding_url(&self.config.endpoint, path)
             .ok_or(EmbeddingConfigurationInvalid)?;
+        let http = self.http.client().ok_or(EmbeddingProviderUnavailable)?;
         let mut request = if let Some(body) = body {
-            self.http.post(url).json(body)
+            http.post(url).json(body)
         } else {
-            self.http.get(url)
+            http.get(url)
         };
         if let Some(key) = &self.config.api_key {
             let secret = key
@@ -249,11 +260,13 @@ impl EmbeddingClient {
             }
             let retry_after = match self.request(path, body, maximum, stats, deadline).await {
                 Ok((status, _, retry_after)) if status == 429 || status >= 500 => {
+                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = EmbeddingProviderUnavailable;
                     retry_after
                 }
                 Ok((status, bytes, _)) => return Ok((status, bytes)),
                 Err(code @ (EmbeddingProviderUnavailable | EmbeddingTimeout)) => {
+                    self.retried.fetch_add(1, Ordering::Relaxed);
                     last = code;
                     None
                 }

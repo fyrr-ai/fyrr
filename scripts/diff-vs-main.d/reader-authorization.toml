@@ -53,6 +53,10 @@ user_requests_per_minute = 1000000
 group_requests_per_minute = 1000000
 """
 
+[[expect]]
+match = '^all fetches windows of r1 and r2 \| metrics\.fyrr_reader_mirror_hits_total: 8\.0 -> 7\.0$'
+why = "one payload take hydrates the records of both windows, not one take per window (#1199)"
+
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]
@@ -164,9 +168,40 @@ requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
+# Revisions are `record_revision("_api", root, "<root>:0", "row N")`.
+[[step]]
+name = "all fetches windows of r1 and r2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, documents = [
+  { source_id = "_api", root_id = "r1", window = { record_id = "r1:0", revision = "sha256:1ecb665c6b3b5fc53327b11165c371f2ee15dccc251ea54b6ec3b3de70ce1f3e", start = 1, end = 3 } },
+  { source_id = "_api", root_id = "r2", window = { record_id = "r2:0", revision = "sha256:5361b58d95936f8f484745b8f26ecebfed4adeed0537559c1c93565b9f730401", start = 1, end = 3 } },
+] }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
+# On S3 the reader's version checks fall between requests by time.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
 [[step]]
 name = "p10 lists its rows"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_P10_KEY" }, body = { limit = 20, deadline_ms = 120000, output = "metadata", order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_admission_", "fyrr_reader_partition_walk_", "fyrr_reader_filter_mask_", "fyrr_reader_mirror_hits"] } }
+# On S3 the reader's version checks fall between requests by time.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "all counts its rows"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, aggregations = [{ op = "count" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_object_store_", "fyrr_reader_mirror_"] } }
+# On S3 the reader's version checks fall between requests by time.
+requests = "local"
+# The reader warms its index files up in the background while the request runs.
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+[[step]]
+name = "all counts its rows per parity"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, group_by = ["parity"], aggregations = [{ op = "count" }] }, metrics = { port = 3, prefixes = ["fyrr_reader_object_store_", "fyrr_reader_mirror_"] } }
 # On S3 the reader's version checks fall between requests by time.
 requests = "local"
 # The reader warms its index files up in the background while the request runs.

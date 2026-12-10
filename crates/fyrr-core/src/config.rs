@@ -12,8 +12,22 @@
 //! quote values from the file.
 
 mod api_key;
+mod bounds;
+mod defaults;
+mod effective;
+mod load;
+mod secret;
+mod settings;
 mod storage;
+mod urls;
 mod validation;
+
+pub use bounds::*;
+pub(crate) use defaults::*;
+pub use effective::*;
+pub use load::*;
+pub use secret::*;
+pub use urls::*;
 
 pub(crate) use validation::{
     namespace_settings as check_namespace, rerank_settings as check_rerank,
@@ -21,15 +35,14 @@ pub(crate) use validation::{
 
 pub use api_key::{API_KEY_PREFIX, ApiKeyConfig, is_namespace_prefix};
 pub use api_key::{ApiKeyRole, is_api_key_secret, prefix_allows};
-pub use storage::StorageBackend;
+pub use storage::{StorageBackend, StorageOptions};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use schemars::JsonSchema;
-use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -39,84 +52,6 @@ use crate::units::{ByteSize, ConfigDuration};
 /// Configuration schema revision: adding a storage backend changes the URI
 /// contract beyond an optional field, so it starts a new major revision.
 pub(crate) const CONFIG_SCHEMA_VERSION: crate::SchemaVersion = crate::SchemaVersion::new(6, 0);
-
-/// Namespace IDs: lowercase letters, digits and `-`, at most 63 bytes.
-pub(crate) const NAMESPACE_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
-/// Storage is S3 (`s3://bucket[/prefix]`) or a local directory
-/// (`file:///absolute/path`). An S3 prefix is one that `object_store::Path`
-/// and Lance's URL parser read as the same key: no `.`, `..` or empty segment
-/// and no character that either of them encodes, decodes or drops.
-pub(crate) const STORAGE_URI_PATTERN: &str = concat!(
-    r"^(s3://[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]",
-    r"(/(\.{0,2}[ !$&'()+,0-9:;=@A-Z_a-z-]|\.{3})[ !$&'()+,.0-9:;=@A-Z_a-z-]*)*/*",
-    r"|file:///[^?#]+)$",
-);
-/// A KMS key by ID, ARN or alias (`alias/name`): the characters those use, at
-/// most 2048 bytes, so the value is a valid request header.
-pub(crate) const KMS_KEY_ID_PATTERN: &str = r"^[A-Za-z0-9:/_.+=@-]{1,2048}$";
-/// Source IDs: lowercase letters, digits, `_` and `-`, at most 63 bytes.
-pub const SOURCE_ID_PATTERN: &str = r"^[a-z0-9][a-z0-9_-]{0,62}$";
-/// The longest source ID [`SOURCE_ID_PATTERN`] allows; none of its characters
-/// is escaped in JSON.
-pub(crate) const SOURCE_ID_MAX_BYTES: usize = 63;
-/// Connector provider names.
-pub const PROVIDER_PATTERN: &str = r"^[a-z0-9][a-z0-9-]{0,62}$";
-/// Bit widths Lance accepts for an IVF_RQ index.
-pub(crate) const DENSE_RQ_BITS_MAX: u64 = 9;
-/// Smallest and largest target rows per IVF_RQ partition. The floor keeps
-/// Lance's partition-join threshold (a quarter of the target) above a few
-/// rows; the ceiling is Lance's own default target for IVF_RQ.
-pub(crate) const DENSE_PARTITION_ROWS_MIN: u64 = 32;
-pub(crate) const DENSE_PARTITION_ROWS_MAX: u64 = 4096;
-pub const DIMENSIONS_MAX: u64 = 8192;
-/// Lance builds an IVF_RQ index only over vectors whose dimension is a multiple
-/// of this (`vector dimension must be divisible by 8 for IVF_RQ`).
-pub const DIMENSIONS_MULTIPLE: u64 = 8;
-pub const BATCH_SIZE_MAX: u64 = 2048;
-/// The HTTP reader tracks the request counts of at most 32,768 users and
-/// groups at once; one subject must fit well within that.
-pub(crate) const MAX_TOKENS_PER_USER_MAX: u64 = 8192;
-/// Reranked documents and documents per source: one MCP search page.
-const RESULT_SLOTS_MAX: u64 = crate::limits::mcp::MAX_SEARCH_LIMIT as u64;
-const MAX_DOCUMENTS_MAX: u64 = 320;
-const RERANK_TEXT_CHARS_MIN: u64 = 200;
-const RERANK_TEXT_CHARS_MAX: u64 = 32768;
-const MODEL_MAX_BYTES: u64 = 512;
-const PREFIX_MAX_BYTES: u64 = 4096;
-const INPUT_TYPE_MAX_BYTES: u64 = 128;
-const URL_MAX_BYTES: u64 = 2048;
-const CONCURRENCY_MAX: u64 = 16;
-const FILTER_COUNT_MAX_ROWS: u64 = 10_000_000;
-const NPROBES_MAX: u64 = 65536;
-const INSTRUCTIONS_MAX_CHARS: u64 = 4096;
-const RESPONSE_BYTES_MIN: u64 = 4096;
-const RESPONSE_BYTES_MAX: u64 = 16 * 1024 * 1024;
-
-/// `pattern`, which is a constant known to compile.
-pub fn compiled(pattern: &str) -> regex::Regex {
-    regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
-}
-
-static NAMESPACE: LazyLock<regex::Regex> = LazyLock::new(|| compiled(NAMESPACE_PATTERN));
-
-/// Whether `text` is a namespace name.
-pub fn is_namespace_name(text: &str) -> bool {
-    NAMESPACE.is_match(text)
-}
-static STORAGE_URI: LazyLock<regex::Regex> = LazyLock::new(|| compiled(STORAGE_URI_PATTERN));
-static KMS_KEY_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(KMS_KEY_ID_PATTERN));
-static SOURCE_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(SOURCE_ID_PATTERN));
-pub static PROVIDER: LazyLock<regex::Regex> = LazyLock::new(|| compiled(PROVIDER_PATTERN));
-
-/// The part of `reader.memory_max_bytes` generation preparation leaves unused
-/// for requests and allocator overhead.
-pub const READER_MEMORY_HEADROOM: ByteSize = ByteSize::mib(128);
-/// Providers whose sources expose no permissions to read, so their
-/// connections always use fixed readers.
-pub(crate) const FIXED_ONLY_PROVIDERS: [&str; 2] = ["local-files", "notion"];
-/// Providers whose `settings.corporate_domains` defaults to
-/// `identity.directory.verified_domains`: the same operator assertion.
-pub(crate) const DIRECTORY_DOMAIN_PROVIDERS: [&str; 2] = ["slack", "jira"];
 
 /// The whole configuration file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -267,9 +202,6 @@ pub struct WriteApiSettings {
     #[serde(default)]
     pub open: bool,
 }
-fn default_text_attribute() -> String {
-    "text".into()
-}
 
 /// Optional reranking after fusion; absent configuration makes no provider calls.
 /// Batch calls run at most four at once and occupy one reader concurrency slot
@@ -277,7 +209,7 @@ fn default_text_attribute() -> String {
 /// Authorization is checked after connecting, immediately before emitting the
 /// body. A revocation between that check and the provider receiving the bytes
 /// remains possible, as with any read that returns data.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RerankConfig {
     /// What of the reranker decides results: recorded in the namespace.
@@ -297,6 +229,27 @@ pub struct RerankConfig {
     /// This amount is reserved before each dispatch; no provider invoice is trusted.
     #[schemars(range(min = 1))]
     pub max_call_cost_microusd: u64,
+}
+
+impl fmt::Debug for RerankConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            settings,
+            endpoint,
+            api_key,
+            deadline,
+            spend_limit_microusd,
+            max_call_cost_microusd,
+        } = self;
+        f.debug_struct("RerankConfig")
+            .field("settings", settings)
+            .field("endpoint", &redacted_url(endpoint))
+            .field("api_key", api_key)
+            .field("deadline", deadline)
+            .field("spend_limit_microusd", spend_limit_microusd)
+            .field("max_call_cost_microusd", max_call_cost_microusd)
+            .finish()
+    }
 }
 
 /// What of a reranker decides results: recorded in the namespace when it is
@@ -344,7 +297,7 @@ impl Default for RetrievalConfig {
 
 /// The durable truth: S3 (or S3-compatible) storage, or a local directory
 /// for single-host use. The other keys configure S3 access only.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     /// Root URI, `s3://bucket[/prefix]` or `file:///absolute/path`.
@@ -375,8 +328,35 @@ pub struct StorageConfig {
     pub kms_key_id: Option<String>,
 }
 
+impl fmt::Debug for StorageConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            uri,
+            region,
+            endpoint,
+            allow_http,
+            virtual_hosted_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            kms_key_id,
+        } = self;
+        f.debug_struct("StorageConfig")
+            .field("uri", &redacted_url(uri))
+            .field("region", region)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("allow_http", allow_http)
+            .field("virtual_hosted_style", virtual_hosted_style)
+            .field("access_key_id", access_key_id)
+            .field("secret_access_key", secret_access_key)
+            .field("session_token", session_token)
+            .field("kms_key_id", kms_key_id)
+            .finish()
+    }
+}
+
 /// Embedding identity, role transformations and bounded provider access.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingConfig {
     /// Base URL of the OpenAI-compatible embeddings API. Empty: no provider,
@@ -413,6 +393,37 @@ pub struct EmbeddingConfig {
     pub batch_size: u32,
     #[serde(default = "default_embedding_timeout")]
     pub timeout: ConfigDuration,
+}
+
+impl fmt::Debug for EmbeddingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint,
+            model,
+            dimensions,
+            roles,
+            send_dimensions,
+            reader_live,
+            local_cache,
+            spend,
+            api_key,
+            batch_size,
+            timeout,
+        } = self;
+        f.debug_struct("EmbeddingConfig")
+            .field("endpoint", &redacted_url(endpoint))
+            .field("model", model)
+            .field("dimensions", dimensions)
+            .field("roles", roles)
+            .field("send_dimensions", send_dimensions)
+            .field("reader_live", reader_live)
+            .field("local_cache", local_cache)
+            .field("spend", spend)
+            .field("api_key", api_key)
+            .field("batch_size", batch_size)
+            .field("timeout", timeout)
+            .finish()
+    }
 }
 
 impl Default for EmbeddingConfig {
@@ -512,7 +523,7 @@ pub struct IdentityConfig {
 }
 
 /// Where canonical users and groups come from.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryConfig {
     #[serde(default)]
@@ -548,6 +559,35 @@ pub struct DirectoryConfig {
     pub max_clock_skew: ConfigDuration,
 }
 
+impl fmt::Debug for DirectoryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            provider,
+            sync_interval,
+            credentials,
+            endpoint,
+            realm,
+            issuer,
+            client_id,
+            verified_domains,
+            snapshot_file,
+            max_clock_skew,
+        } = self;
+        f.debug_struct("DirectoryConfig")
+            .field("provider", provider)
+            .field("sync_interval", sync_interval)
+            .field("credentials", credentials)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("realm", realm)
+            .field("issuer", &redacted_opt_url(issuer))
+            .field("client_id", client_id)
+            .field("verified_domains", verified_domains)
+            .field("snapshot_file", snapshot_file)
+            .field("max_clock_skew", max_clock_skew)
+            .finish()
+    }
+}
+
 /// Directory provider.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -560,7 +600,7 @@ pub enum DirectoryProvider {
 }
 
 /// OIDC resource-server settings for HTTP MCP.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OidcConfig {
     /// Operator-pinned key endpoint; token headers never choose a URL. With
@@ -581,15 +621,27 @@ pub struct OidcConfig {
     pub audience: String,
 }
 
-fn default_mcp_scope() -> String {
-    "fyrr:read".into()
-}
-fn default_requests_per_minute() -> u32 {
-    120
+impl fmt::Debug for OidcConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            jwks_url,
+            scope,
+            keycloak,
+            issuer,
+            audience,
+        } = self;
+        f.debug_struct("OidcConfig")
+            .field("jwks_url", &redacted_url(jwks_url))
+            .field("scope", scope)
+            .field("keycloak", keycloak)
+            .field("issuer", &redacted_url(issuer))
+            .field("audience", audience)
+            .finish()
+    }
 }
 
 /// Operator-controlled HTTP boundary and bounded authorized-state retention.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     pub listen: String,
@@ -609,6 +661,39 @@ pub struct HttpConfig {
     /// and carries no namespace name, identity, query or document text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics_listen: Option<String>,
+}
+
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            listen,
+            public_url,
+            operator_credential,
+            user_requests_per_minute,
+            group_requests_per_minute,
+            metrics_listen,
+        } = self;
+        f.debug_struct("HttpConfig")
+            .field("listen", listen)
+            .field("public_url", &redacted_url(public_url))
+            .field("operator_credential", operator_credential)
+            .field("user_requests_per_minute", user_requests_per_minute)
+            .field("group_requests_per_minute", group_requests_per_minute)
+            .field("metrics_listen", metrics_listen)
+            .finish()
+    }
+}
+
+fn redacted_url(url: &str) -> &str {
+    if effective::has_sensitive_url_part(url) {
+        REDACTED
+    } else {
+        url
+    }
+}
+
+fn redacted_opt_url(url: &Option<String>) -> Option<&str> {
+    url.as_deref().map(redacted_url)
 }
 
 /// Reader settings.
@@ -794,7 +879,7 @@ pub struct WriterAdminConfig {
 }
 
 /// One connector source (`[[sources]]`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceConfig {
     /// Source ID, stable for the life of the source.
@@ -818,11 +903,48 @@ pub struct SourceConfig {
     #[schemars(range(min = 1))]
     pub retention_days: Option<u32>,
     /// Sync scope; validated by the provider's schema.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub scope: Map<String, Value>,
     /// Provider connection settings; secrets as `{ env = "VAR" }`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opaque_table")]
     pub settings: Map<String, Value>,
+}
+
+impl fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("permissions", &self.permissions)
+            .field("readers", &self.readers)
+            .field("intervals", &self.intervals)
+            .field("row_error", &self.row_error)
+            .field("retention_days", &self.retention_days)
+            .field("scope", &"<redacted>")
+            .field("settings", &"<redacted>")
+            .finish()
+    }
+}
+
+fn deserialize_opaque_table<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Map<String, Value>, D::Error> {
+    let table = Map::<String, Value>::deserialize(deserializer)?;
+    if table.values().any(contains_null) {
+        return Err(serde::de::Error::custom(
+            "opaque provider tables cannot hold null, NaN or infinite numbers",
+        ));
+    }
+    Ok(table)
+}
+
+fn contains_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(values) => values.iter().any(contains_null),
+        Value::Object(table) => table.values().any(contains_null),
+        _ => false,
+    }
 }
 
 /// Permissions mode of a connection.
@@ -851,928 +973,6 @@ pub struct SourceIntervals {
     /// Full-ID listing interval.
     #[serde(default = "default_reconcile_interval")]
     pub reconcile: ConfigDuration,
-}
-
-/// A reference to a secret in the environment: `{ env = "VAR_NAME" }`.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct SecretRef {
-    pub env: String,
-}
-
-/// A resolved secret. Its value is never formatted.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Secret(String);
-
-impl Secret {
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-impl fmt::Debug for SecretRef {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SecretRef(env:{})", self.env)
-    }
-}
-
-const SECRET_IN_FILE: &str =
-    "secrets are never stored in the config file; write { env = \"VAR_NAME\" } instead";
-
-/// Environment variable names a secret reference may use.
-const ENV_NAME: &str = "[A-Z_][A-Z0-9_]*";
-
-/// Whether `name` is an environment variable name a secret reference may use.
-pub fn valid_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.as_bytes()[0].is_ascii_digit()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// The longest credential variable name the provider host takes.
-pub(crate) const HOST_ENV_NAME_MAX: usize = 256;
-
-/// Why the provider host refuses a stored credential under `name`, or `None`.
-/// `PATH`, `VIRTUAL_ENV`, `PYTHON*` and `LD_*` would change which interpreter,
-/// modules or libraries the host runs, and a longer name is over its limit.
-pub fn host_env_refusal(name: &str) -> Option<&'static str> {
-    if name.len() > HOST_ENV_NAME_MAX {
-        Some("a name delivered to the provider host is at most 256 bytes")
-    } else if matches!(name, "PATH" | "VIRTUAL_ENV")
-        || name.starts_with("PYTHON")
-        || name.starts_with("LD_")
-    {
-        Some(
-            "PATH, VIRTUAL_ENV and names starting with PYTHON or LD_ cannot be delivered to \
-             the provider host: they would change what it runs",
-        )
-    } else {
-        None
-    }
-}
-
-/// The environment references (`{ env = "NAME" }`) in a provider's `settings`
-/// or `scope`, as (path, name): the one walk that `config check` and the writer
-/// worker, which delivers the stored credentials, both use.
-pub fn env_references(path: &str, value: &Value, found: &mut Vec<(String, String)>) {
-    match value {
-        Value::Object(map) => {
-            if map.len() == 1
-                && let Some(name) = map.get("env").and_then(Value::as_str)
-            {
-                found.push((path.to_owned(), name.to_owned()));
-            } else {
-                for (key, child) in map {
-                    env_references(&format!("{path}.{key}"), child, found);
-                }
-            }
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                env_references(&format!("{path}[{index}]"), child, found);
-            }
-        }
-        _ => {}
-    }
-}
-
-impl<'de> Deserialize<'de> for SecretRef {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SecretVisitor;
-
-        // Every non-table form is refused with the same message, so the
-        // offending value is never echoed.
-        macro_rules! refuse {
-            ($($name:ident: $type:ty),*) => {$(
-                fn $name<E: de::Error>(self, _: $type) -> Result<SecretRef, E> {
-                    Err(E::custom(SECRET_IN_FILE))
-                }
-            )*};
-        }
-
-        impl<'de> Visitor<'de> for SecretVisitor {
-            type Value = SecretRef;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("{ env = \"VAR_NAME\" }")
-            }
-
-            refuse!(visit_str: &str, visit_i64: i64, visit_u64: u64, visit_f64: f64, visit_bool: bool);
-
-            fn visit_seq<A: de::SeqAccess<'de>>(self, _: A) -> Result<SecretRef, A::Error> {
-                Err(de::Error::custom(SECRET_IN_FILE))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SecretRef, A::Error> {
-                let mut env = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key != "env" || env.is_some() {
-                        return Err(de::Error::custom(
-                            "a secret reference has exactly one key: env",
-                        ));
-                    }
-                    // Deserialize the value as raw data so an unexpected type
-                    // is refused without its value in the message.
-                    let value: Value = map.next_value()?;
-                    match value {
-                        Value::String(name) if valid_env_name(&name) => env = Some(name),
-                        _ => {
-                            return Err(de::Error::custom(format!(
-                                "env must name an environment variable ({ENV_NAME})"
-                            )));
-                        }
-                    }
-                }
-                env.map(|env| SecretRef { env })
-                    .ok_or_else(|| de::Error::custom("a secret reference needs env"))
-            }
-        }
-
-        deserializer.deserialize_any(SecretVisitor)
-    }
-}
-
-impl JsonSchema for SecretRef {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "SecretRef".into()
-    }
-
-    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
-            "description": "A secret taken from the environment variable `env`; never the secret itself.",
-            "type": "object",
-            "properties": { "env": { "type": "string", "pattern": format!("^{ENV_NAME}$") } },
-            "required": ["env"],
-            "additionalProperties": false
-        })
-    }
-}
-
-/// Reads environment variables; tests pass a fake.
-pub trait Environment {
-    fn var(&self, name: &str) -> Option<String>;
-}
-
-/// The process environment.
-#[derive(Debug, Clone, Copy)]
-pub struct ProcessEnvironment;
-
-impl Environment for ProcessEnvironment {
-    fn var(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
-    }
-}
-
-impl<F: Fn(&str) -> Option<String>> Environment for F {
-    fn var(&self, name: &str) -> Option<String> {
-        self(name)
-    }
-}
-
-impl SecretRef {
-    /// Resolves the secret; a missing or empty variable is an error naming the
-    /// variable only.
-    pub fn resolve(&self, env: &dyn Environment) -> Result<Secret, Issue> {
-        match env.var(&self.env) {
-            Some(value) if !value.is_empty() => Ok(Secret(value)),
-            _ => Err(Issue::error(
-                format!("env:{}", self.env),
-                format!("environment variable {} is not set", self.env),
-            )),
-        }
-    }
-}
-
-/// Object-store options for Lance, with secrets resolved. `Debug` redacts every
-/// value.
-#[derive(Clone, PartialEq, Eq)]
-pub struct StorageOptions(BTreeMap<String, String>);
-
-impl StorageOptions {
-    pub fn into_map(self) -> BTreeMap<String, String> {
-        self.0
-    }
-}
-
-impl fmt::Debug for StorageOptions {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_map()
-            .entries(self.0.keys().map(|key| (key, "<redacted>")))
-            .finish()
-    }
-}
-
-impl StorageConfig {
-    /// Builds the object-store options (object_store `AmazonS3ConfigKey`
-    /// names) Lance needs to reach this storage.
-    /// A local directory needs none.
-    pub fn object_store_options(&self, env: &dyn Environment) -> Result<StorageOptions, Issue> {
-        let mut options = BTreeMap::new();
-        if matches!(self.backend(), Some(StorageBackend::Local { .. })) {
-            return Ok(StorageOptions(options));
-        }
-        options.insert("aws_region".to_owned(), self.region.clone());
-        if let Some(endpoint) = &self.endpoint {
-            options.insert("aws_endpoint".to_owned(), endpoint.clone());
-        }
-        options.insert("allow_http".to_owned(), self.allow_http.to_string());
-        options.insert(
-            "aws_virtual_hosted_style_request".to_owned(),
-            self.virtual_hosted_style.to_string(),
-        );
-        if let Some(key) = &self.kms_key_id {
-            options.insert(
-                "aws_server_side_encryption".to_owned(),
-                "aws:kms".to_owned(),
-            );
-            options.insert("aws_sse_kms_key_id".to_owned(), key.clone());
-        }
-        for (key, secret) in [
-            ("aws_access_key_id", &self.access_key_id),
-            ("aws_secret_access_key", &self.secret_access_key),
-            ("aws_session_token", &self.session_token),
-        ] {
-            if let Some(secret) = secret {
-                options.insert(key.to_owned(), secret.resolve(env)?.0);
-            }
-        }
-        Ok(StorageOptions(options))
-    }
-}
-
-/// One configuration problem, located by its dotted key path or file position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Issue {
-    pub severity: Severity,
-    pub path: String,
-    pub message: String,
-}
-
-/// Errors fail `fyrr config check`; warnings are printed only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Error,
-    Warning,
-}
-
-impl Issue {
-    pub fn error(path: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Error,
-            path: path.into(),
-            message: message.into(),
-        }
-    }
-
-    pub fn warning(path: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            severity: Severity::Warning,
-            ..Self::error(path, message)
-        }
-    }
-}
-
-impl fmt::Display for Issue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let severity = match self.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        write!(f, "{severity}: {}: {}", self.path, self.message)
-    }
-}
-
-/// A parsed configuration with the raw file table, for value origins.
-#[derive(Debug, Clone)]
-pub struct LoadedConfig {
-    pub config: Config,
-    raw: toml::Table,
-}
-
-/// Where an effective value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Default,
-    File,
-    Env,
-}
-
-impl Origin {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::File => "file",
-            Self::Env => "env",
-        }
-    }
-}
-
-/// One effective configuration value for `fyrr config show`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveValue {
-    pub path: String,
-    /// TOML rendering; a secret shows only `env:NAME (set|unset)`.
-    pub value: String,
-    pub origin: Origin,
-}
-
-/// Reads and parses a configuration file. The error names the file and a
-/// position, never quoting file content.
-pub fn load(path: &Path) -> Result<LoadedConfig, Issue> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        Issue::error(
-            path.display().to_string(),
-            format!("cannot read: {}", error.kind()),
-        )
-    })?;
-    parse(&text).map_err(|issue| Issue {
-        path: format!("{}:{}", path.display(), issue.path),
-        ..issue
-    })
-}
-
-/// Parses configuration text (no cross-field validation; see
-/// [`LoadedConfig::validate`]).
-pub fn parse(text: &str) -> Result<LoadedConfig, Issue> {
-    let raw: toml::Table = toml::from_str(text).map_err(|error| toml_issue(text, &error))?;
-    let mut config: Config = toml::from_str(text).map_err(|error| toml_issue(text, &error))?;
-    derive_defaults(&mut config, &raw);
-    Ok(LoadedConfig { config, raw })
-}
-
-/// Fills defaults that follow from other keys of the same file; explicit
-/// values always win. Every derived URL comes from operator configuration.
-fn derive_defaults(config: &mut Config, raw: &toml::Table) {
-    // A namespace fed by connectors stores their metadata fields as columns,
-    // and a query can rank by the title: it has a full-text index.
-    if config.namespace.settings.write_api.is_none() {
-        for (name, kind) in crate::attributes::CONNECTOR_COLUMNS {
-            config
-                .namespace
-                .settings
-                .attributes
-                .entry(name.into())
-                .or_insert(kind);
-        }
-        config
-            .namespace
-            .settings
-            .attribute_indexes
-            .entry("title".into())
-            .or_insert_with(|| crate::attributes::AttributeIndex {
-                full_text: true,
-                ..Default::default()
-            });
-    }
-    let identity = &mut config.identity;
-    if let Some(oidc) = &mut identity.oidc {
-        if oidc.issuer.is_empty()
-            && identity.directory.provider == DirectoryProvider::Keycloak
-            && let Some(issuer) = identity.directory.subject_issuer()
-        {
-            oidc.issuer = issuer;
-            let keycloak_set = raw
-                .get("identity")
-                .and_then(|identity| identity.get("oidc"))
-                .is_some_and(|oidc| oidc.get("keycloak").is_some());
-            if !keycloak_set {
-                oidc.keycloak = true;
-            }
-        }
-        if oidc.keycloak && oidc.jwks_url.is_empty() && !oidc.issuer.is_empty() {
-            oidc.jwks_url = format!(
-                "{}/protocol/openid-connect/certs",
-                oidc.issuer.trim_end_matches('/')
-            );
-        }
-    }
-    let domains = &identity.directory.verified_domains;
-    if !domains.is_empty() {
-        for source in &mut config.sources {
-            if DIRECTORY_DOMAIN_PROVIDERS.contains(&source.provider.as_str()) {
-                source
-                    .settings
-                    .entry("corporate_domains")
-                    .or_insert_with(|| Value::from(domains.clone()));
-            }
-        }
-    }
-}
-
-impl DirectoryConfig {
-    /// The issuer under which the directory binds OIDC subjects: `issuer`,
-    /// or for Keycloak without it `<endpoint>/realms/<realm>`. `None` for
-    /// directories that bind no single issuer.
-    pub fn subject_issuer(&self) -> Option<String> {
-        match self.provider {
-            DirectoryProvider::Keycloak => self.issuer.clone().or_else(|| {
-                let mut url = url::Url::parse(self.endpoint.as_deref()?).ok()?;
-                let realm = self.realm.as_deref().filter(|realm| !realm.is_empty())?;
-                url.path_segments_mut()
-                    .ok()?
-                    .pop_if_empty()
-                    .extend(["realms", realm]);
-                Some(url.to_string())
-            }),
-            DirectoryProvider::Scim => self.issuer.clone(),
-            DirectoryProvider::Snapshot | DirectoryProvider::None => None,
-        }
-    }
-}
-
-impl Config {
-    /// This configuration with the settings the namespace was created with in
-    /// place of the defaults the file supplies for a new namespace. What stays
-    /// is process configuration: the embedding endpoint, credentials, spend and
-    /// timeouts, the reranker's endpoint, credential, spend and deadline, and
-    /// everything outside `[namespace]` and the embedding profile. `None` when
-    /// the namespace has a reranker and this configuration has no
-    /// `[namespace.rerank]` to reach one with.
-    #[must_use]
-    pub fn with_settings(&self, settings: &crate::publication::NamespaceSettings) -> Option<Self> {
-        let mut config = self.clone();
-        let embedding = &settings.embedding;
-        config.embedding.model.clone_from(&embedding.model);
-        config.embedding.dimensions = embedding.dimensions;
-        config.embedding.send_dimensions = embedding.settings.send_dimensions;
-        let role = |role: &crate::envelope::EmbeddingRole| EmbeddingRole {
-            prefix: role.prefix.clone(),
-            input_type: role.input_type.clone(),
-        };
-        config.embedding.roles = EmbeddingRoles {
-            document: role(&embedding.settings.roles.document),
-            query: role(&embedding.settings.roles.query),
-        };
-        config.namespace.settings.clone_from(&settings.namespace);
-        config.namespace.rerank = match (&settings.rerank, &self.namespace.rerank) {
-            (Some(settings), Some(process)) => Some(RerankConfig {
-                settings: settings.clone(),
-                ..process.clone()
-            }),
-            (Some(_), None) => return None,
-            (None, _) => None,
-        };
-        Some(config)
-    }
-
-    /// The reader's mirror directory: `reader.mirror_path`, or
-    /// `$XDG_CACHE_HOME/fyrr/<namespace>`, else `$HOME/.cache/fyrr/<namespace>`.
-    /// `None` when it is not configured and neither variable is an absolute path.
-    pub fn mirror_directory(&self, env: &dyn Environment) -> Option<PathBuf> {
-        if let Some(path) = &self.reader.mirror_path {
-            return Some(PathBuf::from(path));
-        }
-        let absolute = |name: &str| {
-            env.var(name)
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-        };
-        let cache = absolute("XDG_CACHE_HOME")
-            .or_else(|| absolute("HOME").map(|home| home.join(".cache")))?;
-        Some(cache.join("fyrr").join(&self.namespace.name))
-    }
-}
-
-fn toml_issue(text: &str, error: &toml::de::Error) -> Issue {
-    let position = error.span().map_or_else(
-        || "1:1".to_owned(),
-        |span| {
-            let before = &text[..span.start.min(text.len())];
-            let line = before.matches('\n').count() + 1;
-            let column = before.len() - before.rfind('\n').map_or(0, |at| at + 1) + 1;
-            format!("{line}:{column}")
-        },
-    );
-    // `message()` excludes toml's source snippet, which could quote a secret.
-    Issue::error(position, without_values(error.message().trim()))
-}
-
-/// Removes file values from a deserialization message. Serde and toml
-/// messages read `<what was found>, expected <what the schema wants>`: the
-/// first part can quote the value (`invalid type: string "…"`, `unknown
-/// variant `…``), the expectation comes from the types. A value may itself
-/// contain quotes, backticks or `, expected `, so the message is split at the
-/// last `, expected ` and the found part is cut at its first quote character;
-/// nothing after an opening quote is kept. Key names (`unknown field `x``)
-/// and fyrr's own fixed messages are kept whole.
-fn without_values(message: &str) -> String {
-    let keeps_key = [
-        "unknown field",
-        "missing field",
-        "duplicate field",
-        "duplicate key",
-    ]
-    .iter()
-    .any(|prefix| message.starts_with(prefix));
-    if keeps_key || message == SECRET_IN_FILE {
-        return message.to_owned();
-    }
-    let (found, expected) = match message.rsplit_once(", expected ") {
-        Some((found, expected)) => (found, Some(expected)),
-        None => (message, None),
-    };
-    let found = match found.find(['"', '`', '\'']) {
-        Some(quote) => format!("{}…", &found[..quote]),
-        None => found.to_owned(),
-    };
-    match expected {
-        Some(expected) => format!("{found}, expected {expected}"),
-        None => found,
-    }
-}
-
-/// The schema's `minimum`/`maximum` message for an integer outside `min..=max`.
-fn range_issue(value: u64, min: u64, max: u64) -> Option<String> {
-    if (min..=max).contains(&value) {
-        None
-    } else if max == u64::MAX {
-        Some(format!("must be at least {min}"))
-    } else {
-        Some(format!("must be between {min} and {max}"))
-    }
-}
-
-impl LoadedConfig {
-    /// Every secret reference in the file whose variable is unset.
-    pub fn missing_secrets(&self, env: &dyn Environment) -> Vec<Issue> {
-        let mut found = Vec::new();
-        collect_secret_refs("", &toml::Value::Table(self.effective_table()), &mut found);
-        let mut issues = Vec::new();
-        for (path, secret) in found {
-            if self.config.writer.credentials.contains_key(&secret.env)
-                && path != "identity.encryption_key"
-            {
-                continue;
-            }
-            if let Err(issue) = secret.resolve(env) {
-                issues.push(Issue::error(path, issue.message));
-            }
-        }
-        issues
-    }
-
-    fn effective_table(&self) -> toml::Table {
-        toml::Table::try_from(&self.config)
-            .unwrap_or_else(|error| unreachable!("config types serialize to TOML: {error}"))
-    }
-
-    /// Every effective value with its origin, in file order of sections.
-    pub fn effective_values(&self, env: &dyn Environment) -> Vec<EffectiveValue> {
-        let mut values = Vec::new();
-        let raw = toml::Value::Table(self.raw.clone());
-        walk_effective(
-            "",
-            &toml::Value::Table(self.effective_table()),
-            Some(&raw),
-            Context::default(),
-            env,
-            &mut values,
-        );
-        for value in &mut values {
-            if value.path == "identity.stdio_user"
-                || value.path.starts_with("identity.stdio_readers")
-                || (value.path.starts_with("identity.api_keys[")
-                    && value.path.ends_with(".readers"))
-            {
-                value.value = "<redacted: identity>".into();
-            }
-        }
-        values
-    }
-}
-
-const SECRET_KEY_MARKERS: [&str; 8] = [
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "api_key",
-    "apikey",
-    "private_key",
-    "credential",
-];
-
-fn secret_like(key: &str) -> bool {
-    let lowered = key.to_ascii_lowercase();
-    SECRET_KEY_MARKERS
-        .iter()
-        .any(|marker| lowered.contains(marker))
-}
-
-/// Opaque provider tables must not hold secrets inline: a string or number
-/// under a secret-like key, or anywhere inside a table under one, is refused
-/// (its value is never echoed). `config show` redacts the same paths.
-fn find_inline_secrets(
-    path: &str,
-    value: &Value,
-    inherited: bool,
-    found: &mut Vec<(String, String)>,
-) {
-    match value {
-        Value::Object(object) if is_secret_ref_object(object) => {}
-        Value::Object(object) => {
-            for (key, value) in object {
-                find_inline_secrets(
-                    &format!("{path}.{key}"),
-                    value,
-                    inherited || secret_like(key),
-                    found,
-                );
-            }
-        }
-        Value::Array(items) => {
-            for (index, value) in items.iter().enumerate() {
-                find_inline_secrets(&format!("{path}[{index}]"), value, inherited, found);
-            }
-        }
-        Value::String(_) | Value::Number(_) if inherited => {
-            found.push((path.into(), SECRET_IN_FILE.into()));
-        }
-        _ => {}
-    }
-}
-
-pub fn is_secret_ref_object(object: &Map<String, Value>) -> bool {
-    object.len() == 1
-        && object
-            .get("env")
-            .and_then(Value::as_str)
-            .is_some_and(valid_env_name)
-}
-
-fn as_secret_ref(value: &toml::Value) -> Option<SecretRef> {
-    let table = value.as_table()?;
-    let name = table.get("env")?.as_str()?;
-    (table.len() == 1 && valid_env_name(name)).then(|| SecretRef {
-        env: name.to_owned(),
-    })
-}
-
-fn join(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_owned()
-    } else {
-        format!("{prefix}.{key}")
-    }
-}
-
-fn collect_secret_refs(path: &str, value: &toml::Value, found: &mut Vec<(String, SecretRef)>) {
-    if let Some(secret) = as_secret_ref(value) {
-        found.push((path.to_owned(), secret));
-        return;
-    }
-    match value {
-        toml::Value::Table(table) => {
-            for (key, inner) in table {
-                collect_secret_refs(&join(path, key), inner, found);
-            }
-        }
-        toml::Value::Array(items) => {
-            for (index, inner) in items.iter().enumerate() {
-                collect_secret_refs(&format!("{path}[{index}]"), inner, found);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Where a value sits: inside a source's opaque `scope`/`settings`, and
-/// under a secret-like key there.
-#[derive(Debug, Clone, Copy, Default)]
-struct Context {
-    opaque: bool,
-    secret: bool,
-}
-
-/// Rendering of a value the inline-secret check refuses.
-pub const REDACTED: &str = "<redacted: inline secret>";
-
-fn walk_effective(
-    path: &str,
-    value: &toml::Value,
-    raw: Option<&toml::Value>,
-    context: Context,
-    env: &dyn Environment,
-    out: &mut Vec<EffectiveValue>,
-) {
-    if let Some(secret) = as_secret_ref(value) {
-        let state = if env.var(&secret.env).is_some_and(|value| !value.is_empty()) {
-            "set"
-        } else {
-            "unset"
-        };
-        out.push(EffectiveValue {
-            path: path.to_owned(),
-            value: format!("env:{} ({state})", secret.env),
-            origin: Origin::Env,
-        });
-        return;
-    }
-    let source_entry = path.starts_with("sources[") && path.ends_with(']') && !path.contains('.');
-    match value {
-        toml::Value::Table(table) if !table.is_empty() => {
-            for (key, inner) in table {
-                let opaque =
-                    context.opaque || (source_entry && (key == "scope" || key == "settings"));
-                let child = Context {
-                    opaque,
-                    secret: context.secret || (context.opaque && secret_like(key)),
-                };
-                let raw_inner = raw.and_then(|raw| raw.get(key));
-                walk_effective(&join(path, key), inner, raw_inner, child, env, out);
-            }
-        }
-        // An array holding a table anywhere (also mixed with scalars or nested
-        // in inner arrays) is walked element by element, so a secret-like key
-        // inside it is redacted like any other.
-        toml::Value::Array(items) if items.iter().any(holds_table) => {
-            for (index, inner) in items.iter().enumerate() {
-                let raw_inner = raw.and_then(|raw| raw.get(index));
-                walk_effective(
-                    &format!("{path}[{index}]"),
-                    inner,
-                    raw_inner,
-                    context,
-                    env,
-                    out,
-                );
-            }
-        }
-        leaf => out.push(EffectiveValue {
-            path: path.to_owned(),
-            value: if context.secret && !matches!(leaf, toml::Value::Boolean(_)) {
-                REDACTED.to_owned()
-            } else {
-                leaf.to_string()
-            },
-            origin: if raw.is_some() {
-                Origin::File
-            } else {
-                Origin::Default
-            },
-        }),
-    }
-}
-
-fn holds_table(value: &toml::Value) -> bool {
-    match value {
-        toml::Value::Table(_) => true,
-        toml::Value::Array(items) => items.iter().any(holds_table),
-        _ => false,
-    }
-}
-
-fn default_dense_rq_bits() -> u8 {
-    1
-}
-fn default_dense_partition_rows() -> u32 {
-    550
-}
-fn default_region() -> String {
-    "us-east-1".to_owned()
-}
-fn default_model() -> String {
-    "BAAI/bge-m3".to_owned()
-}
-fn default_dimensions() -> u32 {
-    1024
-}
-fn default_concurrency() -> usize {
-    8
-}
-fn default_filter_rows() -> usize {
-    1_000_000
-}
-fn default_nprobes() -> usize {
-    256
-}
-fn default_reader_memory() -> ByteSize {
-    ByteSize::mib(2304)
-}
-fn default_mirror_bytes() -> u64 {
-    8 * 1024 * 1024 * 1024
-}
-fn default_embedding_batch() -> u32 {
-    32
-}
-fn default_embedding_timeout() -> ConfigDuration {
-    ConfigDuration::from_secs(30)
-}
-fn default_max_tokens_per_user() -> u32 {
-    5000
-}
-fn default_max_state_bytes() -> ByteSize {
-    ByteSize::bytes(crate::directory::DEFAULT_MAX_STATE_BYTES)
-}
-fn default_max_snapshot_bytes() -> ByteSize {
-    ByteSize::bytes(crate::directory::DEFAULT_MAX_SNAPSHOT_BYTES)
-}
-fn default_directory_interval() -> ConfigDuration {
-    ConfigDuration::from_mins(15)
-}
-fn default_max_clock_skew() -> ConfigDuration {
-    ConfigDuration::from_mins(10)
-}
-fn default_version_check_interval() -> ConfigDuration {
-    ConfigDuration::from_secs(30)
-}
-fn default_purge_window() -> ConfigDuration {
-    ConfigDuration::from_hours(24)
-}
-fn default_worker_memory_max_bytes() -> ByteSize {
-    ByteSize::gib(2)
-}
-fn default_document_max_bytes() -> ByteSize {
-    ByteSize::mib(8)
-}
-fn default_group_max_bytes() -> ByteSize {
-    ByteSize::gib(4)
-}
-fn default_coalescing_timer() -> ConfigDuration {
-    ConfigDuration::from_secs(60)
-}
-fn default_step_max_duration() -> ConfigDuration {
-    ConfigDuration::from_mins(5)
-}
-fn default_true() -> bool {
-    true
-}
-fn default_content_interval() -> ConfigDuration {
-    ConfigDuration::from_mins(15)
-}
-fn default_reconcile_interval() -> ConfigDuration {
-    ConfigDuration::from_hours(24)
-}
-
-macro_rules! default_from_serde {
-    ($($type:ty),*) => {$(
-        impl Default for $type {
-            fn default() -> Self {
-                toml::from_str("").unwrap_or_else(|error| {
-                    unreachable!("{} has a default for every field: {error}", stringify!($type))
-                })
-            }
-        }
-    )*};
-}
-
-default_from_serde!(
-    IdentityConfig,
-    DirectoryConfig,
-    ReaderConfig,
-    WriterConfig,
-    CommitConfig,
-    MaintenanceConfig,
-    WriterServeConfig,
-    SourceIntervals
-);
-
-/// Operator-pinned service URLs share one transport boundary rule.
-/// An embedding endpoint as every embedding call reads it: an `http://` (to
-/// any host) or `https://` URL with a host, without a user, a password, a
-/// query or a fragment. `None` for an endpoint no call can use; the
-/// configuration is checked with this at load.
-pub(crate) fn embedding_base(endpoint: &str) -> Option<url::Url> {
-    let url = url::Url::parse(endpoint).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
-}
-
-/// The URL of `path` below an embedding endpoint: the endpoint is parsed
-/// first, so that its host is the one it names, and `path` is joined to its
-/// path.
-pub fn embedding_url(endpoint: &str, path: &str) -> Option<url::Url> {
-    let mut url = embedding_base(endpoint)?;
-    let joined = format!("{}/{path}", url.path().trim_end_matches('/'));
-    url.set_path(&joined);
-    Some(url)
-}
-
-pub fn secure_url(value: &str) -> Option<url::Url> {
-    let url = url::Url::parse(value).ok()?;
-    let loopback = match url.host()? {
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => ip.is_loopback(),
-        url::Host::Domain(_) => false,
-    };
-    (url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && (url.scheme() == "https" || (url.scheme() == "http" && loopback)))
-        .then_some(url)
 }
 
 #[cfg(test)]

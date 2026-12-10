@@ -114,6 +114,8 @@ sibling = "diff-second"       # a `sibling` host: the commit host's configuratio
 match = '^writer maintain \| request GET ok envelopes/'
 why = "the branch reads each envelope once"
 required = true               # and needs: the run fails without it (so main against main fails)
+                              # once the change is on main, its required expectations fail
+                              # main against main: delete them after it merges
 
 [[step]]
 name = "writer maintain"
@@ -132,6 +134,8 @@ snapshot = true               # false skips state.*
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
 want = { base = 1, head = 0 } # the exit code the step must end with (or `want = 0` on both sides)
+                              # once the change is on main, a base exit of its own fails main
+                              # against main: make it one `want` after it merges
 requests = true               # false: requests depend on time; "local": only on local storage.
                               # `stop` and `writer maintain` steps default to false: background
                               # work and maintenance turns run by the clock

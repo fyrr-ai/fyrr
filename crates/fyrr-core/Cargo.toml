@@ -6,29 +6,33 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-# One integration test executable: each one links Lance, Arrow and DataFusion again.
+# One integration test executable: every extra one links the crate and its dev dependencies again.
 autotests = false
 
 [features]
 # Activated only by dev dependencies; shipping builds reject it.
 test-clock = []
+# The seeded inputs of `testgen`, for tests; unlike `test-clock` it builds in
+# release, as `cargo bench` does.
+testgen = []
 
 [dependencies]
 arrow-schema.workspace = true
 base64.workspace = true
-clap.workspace = true
 chrono.workspace = true
 hex.workspace = true
-regex.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+# The integration tests use `testgen`.
+fyrr-core = { workspace = true, features = ["testgen"] }
 jsonschema.workspace = true
 
 [lints]
@@ -40,4 +44,8 @@ path = "tests/integration.rs"
 
 [[bench]]
 name = "manifest_settings"
+harness = false
+
+[[bench]]
+name = "contract_load"
 harness = false

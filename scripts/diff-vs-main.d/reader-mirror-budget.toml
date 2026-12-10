@@ -97,7 +97,7 @@ snapshot = false
 # with one, five and twelve records.
 [[step]]
 name = "list a page of the newest"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { limit = 2, offset = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order = "updated_at", limit = 2, offset = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] }, want = 200 }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false

@@ -146,4 +146,76 @@ fn a_listing_keeps_the_first_row_of_each_document_across_batches() {
         page(&[("e", "e1"), ("a", "a1")])
     );
     assert!(first(&[listed(&[])], 2).is_empty());
+
+    // Doubling path: top document has many records in one batch so `best`
+    // must double past them to find the second distinct document.
+    let doubled: Vec<(i64, &str, &str)> = [
+        (10, "český", "r09"),
+        (10, "český", "r02"),
+        (10, "český", "r05"),
+        (10, "český", "r01"),
+        (10, "český", "r04"),
+        (10, "český", "r03"),
+        (10, "český", "r08"),
+        (10, "český", "r07"),
+        (10, "český", "r06"),
+        (5, "日本語", "r2"),
+        (5, "日本語", "r1"),
+        (1, "ascii", "r1"),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        first(&[listed(&doubled)], 2),
+        page(&[("český", "r01"), ("日本語", "r1")])
+    );
+
+    // Nulls sort first ascending and last descending (matching `ordering()`),
+    // and floats (including signed zeros and NaN) follow Arrow's total float ordering.
+    let typed = RecordBatch::try_from_iter([
+        (
+            "score",
+            Arc::new(arrow_array::Float64Array::from(vec![
+                None,
+                Some(f64::NAN),
+                Some(0.0),
+                Some(-0.0),
+                Some(-1.5),
+            ])) as ArrayRef,
+        ),
+        (
+            "source_id",
+            Arc::new(StringArray::from(vec!["s"; 5])) as ArrayRef,
+        ),
+        (
+            "root_id",
+            Arc::new(StringArray::from(vec![
+                "null", "nan", "pos0", "neg0", "neg",
+            ])) as ArrayRef,
+        ),
+        (
+            "record_id",
+            Arc::new(StringArray::from(vec!["r1"; 5])) as ArrayRef,
+        ),
+        (
+            "_rowid",
+            Arc::new(arrow_array::UInt64Array::from_iter_values(0..5)),
+        ),
+    ])
+    .unwrap();
+    for (asc, want) in [
+        (true, ["null", "neg", "neg0", "pos0", "nan"]),
+        (false, ["nan", "pos0", "neg0", "neg", "null"]),
+    ] {
+        let order = [
+            ordering("score", asc),
+            ordering("source_id", true),
+            ordering("root_id", true),
+            ordering("record_id", true),
+        ];
+        let mut kept = FirstDocuments::new(&order, 5);
+        kept.push(&typed).unwrap();
+        let got: Vec<&str> = kept.kept.values().map(|hit| &*hit.root).collect();
+        assert_eq!(got, want, "asc={asc}");
+    }
 }

@@ -586,16 +586,25 @@ async fn create_new_removes_headless_sidecar_debris_and_checks_again() {
             .put(&Path::from(format!("{ns}/{debris}")), "x".into())
             .await
             .unwrap();
-        if fenced {
-            let fence = ns.clone().join(".namespace-delete.json");
-            crate::commit::namespace_tests::AFTER_DEBRIS
-                .lock()
-                .unwrap()
-                .push((store.clone(), fence));
-        }
+        // With `fenced`, a deletion's fence appears as the creation removes the debris, before
+        // it lists again.
+        let fence = fenced.then(|| ns.clone().join(".namespace-delete.json"));
+        let creating =
+            fyrr_reader::storage::hooked::Hooked::new(store).on_delete(move |inner, path| {
+                let fence = fence.clone();
+                async move {
+                    inner.delete(&path).await?;
+                    if let Some(fence) = fence {
+                        inner.put(&fence, "{}".into()).await?;
+                    }
+                    Ok(path)
+                }
+            });
         let mut config = config;
         config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
-        let result = crate::commit::create(&config).await;
+        let settings = crate::commit::namespace_settings(&config);
+        let result =
+            crate::commit::namespace_tests::create_in(&config, &creating, &ns, settings).await;
         assert_eq!(result.is_ok(), created, "{debris} {fenced}: {result:?}");
         if !created {
             assert_eq!(result, Err(WriterError::NamespaceDeleting));

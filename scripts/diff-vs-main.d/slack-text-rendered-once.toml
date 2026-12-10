@@ -26,13 +26,8 @@ include = ["*"]
 """
 
 [[expect]]
-match = '^commit the (first|second) sync \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
-why = "the window holding typed entities and a typed mention is indexed as typed"
-required = true
-
-[[expect]]
 match = '^commit the listing \| state\.rows\.slack/slack:T001:C001:window:1767225601000000: '
-why = "as above, after the listing"
+why = "the window holding typed entities and a typed mention is indexed as typed, after the listing too"
 
 [[expect]]
 match = '^(first|second) sync \| report\[0\]: '

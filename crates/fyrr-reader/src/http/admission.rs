@@ -43,16 +43,13 @@ impl Admission {
         Ok(())
     }
     /// The identity `pointer` names if this process holds it, for readiness:
-    /// never a read of storage.
+    /// never a read of storage, and never stalled behind an in-flight download.
     pub(super) async fn held_identity(
         &self,
         config: &Config,
         pointer: &GenerationPointer,
     ) -> Option<Arc<IndexedIdentity>> {
-        let identity = match self.cached_identity.lock().await.as_ref() {
-            Some((bound, identity)) if bound == pointer => identity.clone(),
-            _ => return None,
-        };
+        let identity = self.cached_identity.held(pointer)?;
         (identity.namespace == config.namespace.name && identity.generation == pointer.generation)
             .then_some(identity)
     }
@@ -65,7 +62,7 @@ impl Admission {
     }
     /// The head the version checks hold while it is valid; readiness reads no
     /// storage for it.
-    pub(super) async fn held_head(&self) -> Option<ServingHead> {
+    pub(super) async fn held_head(&self) -> Option<Arc<ServingHead>> {
         self.heads.held(self.store.as_ref(), &self.root).await.ok()
     }
     /// The identity `pointer` names; sets `read` when it read storage for it.
@@ -76,31 +73,32 @@ impl Admission {
         pointer: &GenerationPointer,
         read: &mut bool,
     ) -> Result<Arc<IndexedIdentity>, ReaderError> {
-        let mut cached = self.cached_identity.lock().await;
-        if let Some((bound, identity)) = cached.as_ref()
-            && bound == pointer
-        {
-            if identity.namespace != config.namespace.name
-                || identity.generation != pointer.generation
-            {
-                return Err(AuthorizationUnavailable);
-            }
-            return Ok(identity.clone());
-        }
-        *read = true;
-        let identity: Arc<IndexedIdentity> = crate::storage::artifact(
-            config,
-            self.store.as_ref(),
-            &self.root,
-            incarnation,
-            pointer,
-        )
-        .await?;
+        let expected_namespace = config.namespace.name.clone();
+        let expected_generation = pointer.generation;
+        let expected_incarnation = incarnation.to_owned();
+        let heads = self.heads.clone();
+        let identity = self
+            .cached_identity
+            .get_or_load_for(
+                config,
+                self.store.as_ref(),
+                &self.root,
+                incarnation,
+                pointer,
+                read,
+                move |identity| {
+                    identity.namespace == expected_namespace
+                        && identity.generation == expected_generation
+                        && heads
+                            .latest_incarnation()
+                            .is_none_or(|latest| latest == expected_incarnation)
+                },
+            )
+            .await?;
         if identity.namespace != config.namespace.name || identity.generation != pointer.generation
         {
             return Err(AuthorizationUnavailable);
         }
-        *cached = Some((pointer.clone(), identity.clone()));
         Ok(identity)
     }
     /// Whether `subject` may use a route that needs one of `roles` in the
@@ -229,7 +227,7 @@ impl Admission {
                     .ok_or(AuthorizationUnavailable)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok((principal.key.clone(), groups, head.identity, read))
+        Ok((principal.key.clone(), groups, head.identity.clone(), read))
     }
 }
 
@@ -287,7 +285,7 @@ mod tests {
             let admission = Admission::new(
                 mirror.wrap("control", remote.clone()),
                 Path::from("namespace"),
-                Arc::default(),
+                Default::default(),
                 crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
                 crate::storage::HeadCache::with_file(
                     std::time::Duration::from_secs(60),
@@ -384,7 +382,7 @@ mod tests {
         test.admission = Admission::new(
             Arc::new(slow),
             Path::from("namespace"),
-            Arc::default(),
+            Default::default(),
             crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             test.admission.api_keys.clone(),
         );
@@ -667,6 +665,230 @@ mod tests {
                 )
                 .await
                 .is_err()
+        );
+    }
+
+    /// Readiness (`held_identity`) returns immediately without waiting for an
+    /// in-flight identity download and stays fail-closed when the held pointer
+    /// does not match the new head.
+    #[tokio::test]
+    async fn held_identity_does_not_block_on_in_flight_download() {
+        use futures::FutureExt;
+        let mut test = Fixture::new().await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+            let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
+            move |inner, location, options| {
+                let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
+                async move {
+                    if gated.load(std::sync::atomic::Ordering::SeqCst)
+                        && location.as_ref().contains("/identity/")
+                    {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        test.admission = Admission::new(
+            Arc::new(hooked),
+            Path::from("namespace"),
+            Default::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
+            test.admission.api_keys.clone(),
+        );
+
+        let gen1 = test.head.identity.clone();
+        test.admission
+            .identity(&test.config, &test.head.incarnation, &gen1, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            test.admission
+                .held_identity(&test.config, &gen1)
+                .await
+                .is_some()
+        );
+
+        test.identity.generation += 1;
+        test.publish_identity().await;
+        let gen2 = test.head.identity.clone();
+        gated.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut read = false;
+        let (loaded, ()) = tokio::join!(
+            test.admission
+                .identity(&test.config, &test.head.incarnation, &gen2, &mut read),
+            async {
+                entered.notified().await;
+                // Must resolve on the first poll (no lock held across the download),
+                // returning None (fail-closed) for gen2 while still holding gen1.
+                assert!(
+                    test.admission
+                        .held_identity(&test.config, &gen2)
+                        .now_or_never()
+                        .expect("held_identity must not block behind in-flight download")
+                        .is_none()
+                );
+                assert!(
+                    test.admission
+                        .held_identity(&test.config, &gen1)
+                        .now_or_never()
+                        .expect("held_identity must not block behind in-flight download")
+                        .is_some()
+                );
+                release.notify_waiters();
+            }
+        );
+        loaded.unwrap();
+        assert!(
+            test.admission
+                .held_identity(&test.config, &gen2)
+                .now_or_never()
+                .unwrap()
+                .is_some()
+        );
+
+        // Stale-write race: a slow load of `gen1` that completes after `gen2`
+        // is already held must not overwrite `gen2` or send `/readyz` back to 503.
+        let gate_object = Arc::new(std::sync::Mutex::new(Some(gen1.object.clone())));
+        let stale_entered = Arc::new(tokio::sync::Notify::new());
+        let stale_release = Arc::new(tokio::sync::Notify::new());
+        let race_hooked = crate::storage::hooked::Hooked::new(test.remote.clone()).on_get({
+            let (gate_object, stale_entered, stale_release) = (
+                gate_object.clone(),
+                stale_entered.clone(),
+                stale_release.clone(),
+            );
+            move |inner, location, options| {
+                let (gate_object, stale_entered, stale_release) = (
+                    gate_object.clone(),
+                    stale_entered.clone(),
+                    stale_release.clone(),
+                );
+                async move {
+                    let wait = crate::sync::lock(&gate_object)
+                        .as_deref()
+                        .is_some_and(|obj| location.as_ref().ends_with(obj));
+                    if wait {
+                        stale_entered.notify_one();
+                        stale_release.notified().await;
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        let fresh_admission = Admission::new(
+            Arc::new(race_hooked),
+            Path::from("namespace"),
+            Default::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            test.admission.api_keys.clone(),
+        );
+        // Use a fresh incarnation name so `gen1` misses process-wide ARTIFACTS
+        // and hits the gated GET while `gen2` loads unobstructed.
+        let inc1 = format!("{}-race-1", test.head.incarnation);
+        let mut slow_read = false;
+        let (slow_old, ()) = tokio::join!(
+            fresh_admission.identity(&test.config, &inc1, &gen1, &mut slow_read),
+            async {
+                stale_entered.notified().await;
+                fresh_admission
+                    .identity(&test.config, &inc1, &gen2, &mut false)
+                    .await
+                    .unwrap();
+                assert!(
+                    fresh_admission
+                        .held_identity(&test.config, &gen2)
+                        .now_or_never()
+                        .unwrap()
+                        .is_some()
+                );
+                stale_release.notify_waiters();
+            }
+        );
+        slow_old.unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen2)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "stale gen1 load must not overwrite newer gen2"
+        );
+
+        // Recreated namespace incarnation restarting at generation 1 replaces
+        // the older incarnation cleanly, and a delayed request that held the
+        // older head (starting identity load AFTER the new head is in HeadCache)
+        // must not overwrite the new incarnation's identity slot.
+        let inc2 = format!("{}-race-2", test.head.incarnation);
+        *crate::sync::lock(&gate_object) = None;
+        let mut head2 = test.head.clone();
+        head2.incarnation = inc2.clone();
+        head2.identity = gen1.clone();
+        test.remote
+            .put(
+                &Path::from("namespace/head.json"),
+                fyrr_core::write_contract(&head2).into(),
+            )
+            .await
+            .unwrap();
+        fresh_admission
+            .heads
+            .read_fresh(fresh_admission.store.as_ref(), &fresh_admission.root)
+            .await
+            .unwrap();
+        fresh_admission
+            .identity(&test.config, &inc2, &gen1, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "new incarnation gen1 must replace old incarnation gen2"
+        );
+        fresh_admission
+            .identity(&test.config, &inc1, &gen2, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "late request carrying stale incarnation head must not overwrite current incarnation"
+        );
+        // Even after a failed refresh clears `HeadState.held`, the latest known
+        // incarnation still blocks an older incarnation from overwriting `inc2`.
+        test.remote
+            .delete(&Path::from("namespace/head.json"))
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .heads
+                .read_fresh(fresh_admission.store.as_ref(), &fresh_admission.root)
+                .await
+                .is_err()
+        );
+        fresh_admission
+            .identity(&test.config, &inc1, &gen2, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "failed head refresh must not let a stale incarnation overwrite current incarnation"
         );
     }
 }

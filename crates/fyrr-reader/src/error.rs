@@ -120,6 +120,19 @@ impl std::fmt::Display for ReaderError {
     }
 }
 impl std::error::Error for ReaderError {}
+impl ReaderError {
+    /// Logs a failure that a client is answered under another code: the closed
+    /// set of `mcp_code` does not tell a storage blip from a fault that no
+    /// retry fixes, so the operator gets the fixed name of this one beside it.
+    pub(crate) fn log_if_renamed(self, tool: &'static str) {
+        let client = self.mcp_code().as_str();
+        if client != self.as_str() {
+            crate::telemetry::emit(format_args!(
+                "telemetry error=renamed internal={self} client={client} tool={tool}"
+            ));
+        }
+    }
+}
 #[cfg(test)]
 #[path = "error/tests.rs"]
 mod tests;

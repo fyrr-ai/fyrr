@@ -160,6 +160,20 @@ async fn tools_fetch_filters_windows_and_cursors_on_storage() {
         client.call("search", json!({"query":"x","authors":["é".repeat(257)]})),
         "invalid_argument",
     );
+    // A member the schema makes an object is one: the positional array form
+    // of its fields is refused (#1080).
+    error(
+        client.call(
+            "search",
+            json!({"query":"x","attributes":[["test.label",["label4"]]]}),
+        ),
+        "invalid_argument",
+    );
+    // With its optional window spelled out, as serde's positional form needs.
+    error(
+        client.call("fetch", json!({"documents":[["allowed","public",null]]})),
+        "invalid_argument",
+    );
     error(
         client.call("fetch", json!({"source_id":"allowed"})),
         "invalid_argument",
@@ -879,12 +893,16 @@ async fn tools_fetch_refuses_unreadable_locator_index_on_storage() {
     // Armed before the reader opens: it copies the index in the background, which
     // may end before the fetch.
     armed.store(true, Ordering::SeqCst);
-    let mut client = Mcp::open(&proxied);
+    let log = root.join("unreadable-locator.stderr");
+    let mut client = Mcp::open_logged(&proxied, &log);
     let result = client.call("fetch", json!({"source_id":"allowed","root_id":"r0"}));
     // Assert the public outcome first. A skipped lookup must fail here, not at
     // the baseline-only qualification that the intended index was actually read.
     error(result.clone(), "storage_unavailable");
     assert!(!result.to_string().contains("fixture document 0"));
+    // A plain storage failure is the code the client sees: nothing is renamed.
+    let logs = std::fs::read_to_string(&log).unwrap();
+    assert!(!logs.contains("error=renamed"), "{logs}");
     assert!(result["structuredContent"].get("documents").is_none());
     assert!(
         hits.load(Ordering::SeqCst) > 0,

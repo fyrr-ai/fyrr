@@ -150,6 +150,25 @@ fn response_budget_cases() {
         YieldFloor,
         MaximumBatch,
     }
+
+    for (sent, text) in [Sent::Json, Sent::Mcp]
+        .into_iter()
+        .flat_map(|sent| ["", "x"].map(|text| (sent, text)))
+    {
+        let mut full = output(&[2], 1);
+        full.hits[1].content = Some(text.into());
+        let mut expected = full.clone();
+        let excerpt = expected.hits[0].excerpt.take().unwrap();
+        expected.metadata.omitted_bytes += excerpt.text.len() as u64;
+        expected.truncated = Some(Truncation {
+            text_dropped: 1,
+            hits_dropped: 0,
+        });
+        let max = answer_len(&expected, sent).unwrap();
+        fit_response(&mut full, max, sent).unwrap();
+        assert_eq!(full, expected, "{sent:?}, {text:?}");
+    }
+
     let full = output(&[8, 8, 8], 4);
     let size = response_len(&full).unwrap();
     let mut shorter = full.clone();

@@ -384,7 +384,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "field": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "x-maxUtf8Bytes": 128
                   },
                   "op": {
                     "type": "string",
@@ -722,7 +725,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.0"
+        "fyrr/schema_version": "4.1"
       }
     },
     {
@@ -1223,7 +1226,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.0"
+        "fyrr/schema_version": "4.1"
       }
     },
     {
@@ -1494,7 +1497,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.0"
+        "fyrr/schema_version": "4.1"
       }
     },
     {
@@ -1623,7 +1626,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "field": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "x-maxUtf8Bytes": 128
                   },
                   "op": {
                     "type": "string",
@@ -1823,7 +1829,7 @@
         "openWorldHint": false
       },
       "_meta": {
-        "fyrr/schema_version": "4.0"
+        "fyrr/schema_version": "4.1"
       }
     }
   ]

@@ -42,6 +42,7 @@ clap = { version = "4.6", default-features = false, features = ["std", "help", "
 schemars = { version = "1.2", default-features = false, features = ["std", "derive", "chrono04"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+serde_path_to_error = "0.1.20"
 thiserror = "2.0.21"
 tokio = { version = "1.53", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
 toml = { version = "1.2.1", default-features = false, features = ["parse", "display", "serde", "std"] }
@@ -116,3 +117,8 @@ debug = false
 # Portable fat LTO for the native and image release binaries.
 lto = "fat"
 codegen-units = 1
+
+[profile.bench]
+# Benchmarks stay optimized without paying release's fat-LTO, single-CGU compile time.
+lto = "thin"
+codegen-units = 16

@@ -10,7 +10,6 @@ use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::index::DatasetIndexExt;
 use lance::index::vector::VectorIndexParams;
-use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
 use lance_index::{IndexType, scalar::ScalarIndexParams};
@@ -57,20 +56,15 @@ pub(super) async fn build_indexes(
     stage_timings: bool,
 ) -> Result<()> {
     if !first {
-        crate::maintenance::encode_uncovered(config, lease, dataset, lineage).await?;
-        let before = dataset.version().version;
-        native_step(
-            lease,
-            dataset.optimize_indices(&OptimizeOptions::append()),
-            WriterError::IndexBuildFailed,
-        )
-        .await?;
-        record_transaction(dataset, lineage, before).await?;
+        let start = std::time::Instant::now();
+        crate::maintenance::append_indexes(config, lease, dataset, lineage).await?;
+        stage(stage_timings, "index_append", start);
     }
     let fts_changed = previous_manifest.is_none_or(|m| {
         let (built, wanted) = (&m.settings.namespace, &config.namespace.settings);
         built.analyzer != wanted.analyzer || built.fts_positions != wanted.fts_positions
     });
+    let start = std::time::Instant::now();
     let count = if first {
         dataset.count_rows(None).await?
     } else {
@@ -79,6 +73,7 @@ pub(super) async fn build_indexes(
     if first {
         // Boxed: the build's future is already at the compiler's depth limit.
         Box::pin(add_attribute_columns(config, lease, dataset, lineage)).await?;
+        stage(stage_timings, "attribute_columns", start);
     }
     let vector = vector_index_params(
         count,
@@ -113,6 +108,7 @@ pub(super) async fn build_indexes(
         record_transaction(dataset, lineage, before).await?;
         stage(stage_timings, name, start);
     }
+    let start = std::time::Instant::now();
     // Boxed for the same reason.
     Box::pin(build_vector_indexes(config, lease, dataset, lineage)).await?;
     if first {
@@ -126,6 +122,7 @@ pub(super) async fn build_indexes(
         ))
         .await?;
     }
+    stage(stage_timings, "attribute_indexes", start);
     Ok(())
 }
 

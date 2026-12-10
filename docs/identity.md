@@ -71,11 +71,14 @@ configuration of every namespace where it reads. A reader reads the object
 when it starts and at every version check interval (`POST /admin/refresh`
 too), one more `GET` each, and only then: a request never reads it. It
 refuses every key (`503`) while its copy is older than two intervals or
-missing. The [write API](http-api.md#write-documents) answers a request from a
-read of the object that started after the request arrived: it refuses a removed
-key and takes a new one at the next request. One read runs at a time, and the
-requests that arrive meanwhile share the next one. It refuses every key
-(`503 unavailable`) while the object cannot be read.
+missing. The [write API](http-api.md#write-documents) and the namespace routes
+of the writer's administration listener answer a request from a read of the
+object that started after the request arrived: they refuse a removed key and
+take a new one at the next request. One read runs at a time, and the requests
+that arrive meanwhile share the next one. They refuse every key
+(`503 unavailable`) while the object cannot be read. A namespace route judges
+the key before it takes any of the listener's capacity, so a request with a key
+that is not published never holds back SCIM or the operator's routes.
 
 `reader serve` over HTTP needs `[identity.oidc]`, an API key or both, and
 refuses to start without them; `config check` warns about it. The writer does
@@ -131,6 +134,16 @@ pulls publish no directory snapshot.
   (`issuer`, `subject`) in the custom user extension
   `urn:fyrr:params:scim:schemas:extension:identity:2.0:User` and support
   conditional writes.
+  A change has 30 seconds to read what is published and write its state,
+  snapshot and identity; past them it answers `503` and publishes nothing,
+  which a provider retries. The head write that publishes a change is not
+  under that deadline: once sent, it is awaited. When it fails, the release
+  of the lease reads the stored head and writes it back under the version it
+  read, after which the failed write can no longer land: a head with the new
+  identity answers the change as published, one with the identity it read
+  answers `503`. A release that fails answers `500` and logs
+  `writer_service event=scim_failed status=500 code=outcome_unknown`: the
+  change may be published, so check the resource before repeating it.
 - `snapshot`: pulls a complete hashed directory snapshot from `snapshot_file`
   (`schemas/directory-snapshot.schema.json`); subject bindings name issuers.
   `fyrr writer sync --directory` publishes the file at once. A pull publishes

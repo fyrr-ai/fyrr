@@ -81,8 +81,27 @@ impl Language {
     ];
 
     /// The name Lance knows the language by.
-    pub fn lance_name(self) -> String {
-        format!("{self:?}")
+    pub const fn lance_name(self) -> &'static str {
+        match self {
+            Self::Arabic => "Arabic",
+            Self::Danish => "Danish",
+            Self::Dutch => "Dutch",
+            Self::English => "English",
+            Self::Finnish => "Finnish",
+            Self::French => "French",
+            Self::German => "German",
+            Self::Greek => "Greek",
+            Self::Hungarian => "Hungarian",
+            Self::Italian => "Italian",
+            Self::Norwegian => "Norwegian",
+            Self::Portuguese => "Portuguese",
+            Self::Romanian => "Romanian",
+            Self::Russian => "Russian",
+            Self::Spanish => "Spanish",
+            Self::Swedish => "Swedish",
+            Self::Tamil => "Tamil",
+            Self::Turkish => "Turkish",
+        }
     }
 }
 

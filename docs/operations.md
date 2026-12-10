@@ -36,6 +36,25 @@ Setting a deployment up (topology, images, scheduling) is in
   an exact search: measured by the reader in the background, and on request.
 - Every successful MCP tool response carries stage timings and S3 request counts in
   `metadata.telemetry`.
+- A tool call or JSON route answered under a code other than its internal one
+  (most often `storage_unavailable` for a failed embedding of an exact search,
+  a publication or a configuration fault) logs one line on stderr with both
+  fixed names and the tool, for example
+  `telemetry error=renamed internal=embedding_timeout client=storage_unavailable tool=search`.
+  `tool` is `search`, `fetch`, `list_filters`, `aggregate`, `recall` or
+  `report`. Many of these internal codes do not heal by retrying.
+- `fyrr writer serve` logs a failed sync worker as
+  `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
+  `code` is the closed code the worker's report names, or `timed_out` or
+  `worker_failure` when it has none it may name.
+- A `storage_unavailable` the writer logs (`event=commit_failed`,
+  `directory_pull_failed`, `sweep_failed` and `scim_failed`) carries
+  `cause=CATEGORY` where the storage or dataset error behind it is known:
+  `precondition`, `already_exists`, `not_found`, `permission_denied` or
+  `unauthenticated`, the categories of `telemetry head_write=failed` but its
+  generic `storage_unavailable`, which logs no `cause`. No path, object or library message is
+  logged. The code sent to a client or printed by a command stays
+  `storage_unavailable`.
 
 ## Metrics
 
@@ -58,6 +77,8 @@ every label has a few fixed values.
 | reader | `fyrr_reader_mirror_evictions_total` | Mirror files removed to make room. |
 | reader | `fyrr_reader_open_namespaces` | Namespaces held open: the configured one and those opened by request path. |
 | reader | `fyrr_reader_recall_samples_total{outcome}` | Background recall samples: `completed`, or the reason one was skipped. |
+| reader | `fyrr_reader_query_embedding_cache_total{outcome}` | Query embedding cache lookups per query position in `prepare()` (`hit` or `miss`; duplicate queries in a batch count per position, and late hits resolved in `schedule()` remain counted as misses). |
+| reader | `fyrr_reader_query_embedding_calls_total`, `fyrr_reader_query_embedding_retries_total` | Live query embedding HTTP request attempts made by the reader (including retries and attempts that fail during connect), and the retries among them. |
 | reader | `fyrr_reader_admission_build_seconds{retired}`, `fyrr_reader_admission_rows_total{retired}` | Histogram of the row mask builds of a grant (once per subject and version), and the rows they admitted; `retired` is `1` when a source is retired. |
 | reader | `fyrr_reader_partition_walk_seconds{phase}`, `fyrr_reader_partition_walk_partitions_total`, `fyrr_reader_partition_walk_rows_total` | Histogram of the walks of the vector index for a grant's partition maps: `roots` takes the roots the generation opened at its first binding, `table` reads every partition once per generation, `count` counts a grant's rows from that table, and `partitions` reads and counts by row where the table cannot be used. The counters are the partitions and row IDs read. |
 | reader | `fyrr_reader_filter_mask_seconds{kind}`, `fyrr_reader_filter_mask_rows_total{kind}` | Histogram of the row masks of a request (`filter`, `contains`, `fetch`), and their rows that the caller's grant admits. |
@@ -466,6 +487,86 @@ of a shared build host. The time includes the command's fixed costs, which domin
 a copy this small, so it is a floor for local storage and says nothing about S3,
 where the object count and the round trip decide; measure a copy of your own
 namespace with the `bytes` and `seconds` it prints.
+
+### Recovering synchronized rights
+
+A copy of a namespace whose rights are synchronized (`permissions = "sync"`
+sources or a directory) holds the rights as the source last read them, as of
+`rights_as_of`, and serves none of them until the reads they came from are made
+again after the copy. A reader removed upstream after the backup therefore reads
+nothing it lost, and the copy serves the current authority, not the backup's.
+A backup is such a copy, and so is the copy made from it to recover: it keeps
+the backup's `rights_as_of` and waits for the same reads.
+
+What the recovery needs, besides the two configuration files:
+
+- `identity.hashing_key`: the same in both files.
+- `identity.encryption_key`, when the copy carries sealed snapshots (the
+  members a source read, or a directory): the source's opens them and the
+  destination's seals them again. Grants alone need no key. Without a key,
+  a destination configuration with a `permissions = "sync"` source, a snapshot
+  or Keycloak directory, or `[writer.serve.admin]` is refused when it is
+  loaded, with a configuration error naming `identity.encryption_key`. One
+  that loads without a key fails the copy with `encryption_key_missing` when
+  the copy carries sealed snapshots. Either way nothing is written.
+- Each synchronized source's upstream access. No copy holds stored credentials:
+  `credentials_not_copied` counts the ones a copy left, and a copy of a backup
+  prints `0`, because the backup had none. Store every credential that
+  `[writer.credentials]` of `restored.toml` maps, whatever the count, with
+  `writer credential --name NAME --from-env VARIABLE`, before the first read.
+- The directory: for Keycloak, the pull's client credentials; for a snapshot
+  file, a file built more than `identity.directory.max_clock_skew` after the
+  copy (see above); for SCIM, the identity
+  provider provisioning the copy again.
+
+The sequence, with the backup's configuration `backup.toml` and the copy's
+`restored.toml`:
+
+1. `fyrr --config backup.toml writer namespace copy --to-config restored.toml`.
+   Its `recovery` names the reads the gate requires. A copy that stopped leaves
+   no namespace: run the same command again.
+2. `fyrr --config restored.toml writer status` lists each read still pending
+   under `recovery.pending`, with the reason it waits (table below).
+3. Make each read from `restored.toml`:
+   `writer sync SOURCE --kind permissions --kind reconcile` (and
+   `--kind members` where the source reads members), and `writer sync
+   --directory` for a Keycloak or snapshot directory. For SCIM, once the
+   provider has provisioned the copy, run
+   `writer namespace recovery confirm --directory`: it checks where the
+   directory the identity holds came from before it clears the entry.
+4. `writer commit`.
+5. `writer status` again: the gate is open once its output has no `recovery`
+   key (or, after `accept-backup-rights` below, a `recovery` with
+   `accepted_at` and an empty `pending`). `reader check` passes while the gate
+   is still closed, so it does not tell. Otherwise go back to step 2.
+6. Check with `reader check`, then point readers and writers at the copy. Its
+   writer builds the next identity generations from its own reads.
+
+| Reason | What it waits for |
+|---|---|
+| `awaiting_read` | The read has not been made since the copy, or it has and the `writer commit` that publishes it has not run yet. |
+| `awaiting_confirmation` | A SCIM directory: `writer namespace recovery confirm --directory` once the provider has provisioned it again. |
+| `kind_not_configured` | `restored.toml` has no `members` interval for the source, so the read never runs: add it. |
+| `not_configured`, `not_sync` | `restored.toml` lacks the source or the directory, or fixes the source's permissions: the read never comes. |
+| `provider_unavailable`, `provider_lacks:KIND` | The source's provider is not installed on this host, or does not make that kind of read. |
+| `stale_snapshot` | The snapshot file's `built_at` is not later than `built_after`: the latest of the copy, its `rights_as_of` and the directory it carried, plus `identity.directory.max_clock_skew`. A file built after the copy but within that skew is stale too; build it again after `built_after` and pull it. |
+| `snapshot_unverified` | The snapshot file cannot be checked without reading it as a pull would; `cause` says why. |
+
+While the gate is closed, only the readers that `restored.toml` names literally
+to its stdio subject and API keys are served, less those scoped to a source the
+copy carried; a subject that only the carried rights knew is no subject of the
+copy yet.
+
+When a source's or the directory's reads will not come, as when the upstream
+system is gone, `writer namespace recovery accept-backup-rights` opens the gate
+with the rights the copy carried instead. It opens it for every read still
+pending, not only for the one that will not come. Make every read that can
+still come first; accept only for the rest. A read that followed the copy keeps
+what it read. For every input not read since the copy, a reader whose access
+was revoked upstream after `rights_as_of` keeps the access the copy carried
+until that source's or the directory's next read; if the source or the
+directory is gone for good, it keeps it for good. The gate keeps `rights_as_of` and `accepted_at`, and
+`writer status` shows them under `recovery`, so the choice stays visible.
 
 ## Retiring and purging sources
 

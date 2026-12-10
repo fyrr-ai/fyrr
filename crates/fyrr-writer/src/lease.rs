@@ -278,8 +278,14 @@ impl Held {
     }
 
     pub(crate) async fn release(self) -> Result<()> {
+        self.release_head().await.map(drop)
+    }
+
+    /// [`release`](Self::release), and the head it wrote back: see
+    /// [`LeaseGuard::release_head`].
+    pub(crate) async fn release_head(self) -> Result<Option<ServingHead>> {
         self.keepalive.stop().await?;
-        self.lease.release().await
+        self.lease.release_head().await
     }
 
     pub(crate) async fn with<T, E, F, Fut>(self, body: F) -> Result<T, E>
@@ -497,9 +503,16 @@ impl LeaseGuard {
     }
 
     pub async fn release(&self) -> Result<()> {
+        self.release_head().await.map(drop)
+    }
+
+    /// [`release`](Self::release), and the head it wrote back: the stored head
+    /// while it names this lease, written under the version it was read at.
+    /// None when this holder deleted the head.
+    pub(crate) async fn release_head(&self) -> Result<Option<ServingHead>> {
         let mut state = self.state.lock().await;
         if state.status == HeadStatus::Deleted {
-            return Ok(());
+            return Ok(None);
         }
         // A publication response may have been lost. Read the S3 authority
         // before release and preserve every pointer it actually published.
@@ -511,7 +524,9 @@ impl LeaseGuard {
         if let Some(lease) = &mut head.lease {
             lease.expires_at = DateTime::UNIX_EPOCH;
         }
-        self.write(&mut state, head, HeadWriteStage::Release).await
+        self.write(&mut state, head.clone(), HeadWriteStage::Release)
+            .await?;
+        Ok(Some(head))
     }
 }
 

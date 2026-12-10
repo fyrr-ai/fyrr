@@ -17,7 +17,7 @@ use budget::REWRITE_BYTES_PER_SECOND;
 pub(crate) use budget::age;
 use budget::{
     Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
-    rows_within, step_budget, step_cost, test_env, within_step,
+    rows_within, step_budget, step_cost, within_step,
 };
 use cleanup::{
     cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
@@ -37,7 +37,7 @@ use purge::purged;
 use purge::{PURGE_ROOTS, purge_denied};
 pub(crate) use restore::{restore, restore_missing_head};
 use text::text_step;
-pub(crate) use vector::encode_uncovered;
+pub(crate) use vector::append_indexes;
 use vector::vector_step;
 pub(crate) use verify::verify;
 
@@ -48,6 +48,7 @@ use crate::prepare;
 use crate::{commit, lease::LeaseGuard};
 use chrono::Utc;
 use fyrr_core::config::Config;
+use fyrr_core::knobs::Knob;
 use fyrr_core::limits::VERSION_GRACE;
 use fyrr_core::publication::{CommitLineage, ContentManifest, GenerationPointer, ServingHead};
 use fyrr_reader::storage::{namespace_store, pinned};
@@ -335,8 +336,9 @@ pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
             Ok(Outcome::Ended | Outcome::Completed) => break,
             Err(WriterError::CommitterBusy) if !run.incarnation.is_empty() => {}
             // Deleted meanwhile, and maybe not created again yet.
-            Err(WriterError::StorageUnavailable)
-                if !run.incarnation.is_empty()
+            Err(error)
+                if error.is_storage_unavailable()
+                    && !run.incarnation.is_empty()
                     && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
             {
                 break;
@@ -611,7 +613,8 @@ async fn turn_held(
                     return Ok(Outcome::GoesOn);
                 }
                 if kind == "skip"
-                    || test_env::<usize>("FYRR_TEST_VECTOR_STEPS")
+                    || Knob::VectorSteps
+                        .value::<usize>()
                         .is_some_and(|most| run.vector_steps >= most)
                 {
                     break;
@@ -851,10 +854,8 @@ mod purge_tests {
             .await
             .unwrap();
             let left = steps.finish(&config).await.unwrap();
-            let rows: u64 = (left.iter())
-                .map(|f| f["physical_rows"].as_u64().unwrap())
-                .sum();
-            assert_eq!(rows, kept as u64, "{readable:?}");
+            let rows: usize = (left.iter()).map(|f| f.physical_rows.unwrap()).sum();
+            assert_eq!(rows, kept, "{readable:?}");
         }
         std::fs::remove_dir_all(&directory).unwrap();
     }

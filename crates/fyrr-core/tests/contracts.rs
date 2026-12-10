@@ -918,6 +918,11 @@ fn semantic_violations_are_refused_without_echoing_values() {
                 v["body"]["changes"][1]["sections"] = json!([{ "text": "x" }]);
             }),
         ),
+        (
+            // 1e47 is beyond `f32` and reads as an infinity.
+            "non-finite section vector",
+            Box::new(|v| v["body"]["changes"][0]["sections"][0]["vector"][1] = json!(1e47)),
+        ),
     ];
     for (case, mutate) in cases {
         let mut document = base.clone();
@@ -1007,6 +1012,41 @@ fn semantic_violations_are_refused_without_echoing_values() {
     });
     assert!(parse::<PreparedEnvelope>(&by_filter).is_ok());
 
+    // A patch vector is finite, like a section's, and its readers are hashed.
+    let mut patched = common::read_json("fixtures/contracts/prepared-envelope/content.json");
+    let hashed_token = format!("tok:{}", "a".repeat(64));
+    patched["payload"]["documents"][0]["intent"] = json!("patch");
+    patched["payload"]["documents"][0]["records"] = json!(0);
+    patched["payload"]["documents"][0]["patch"] = json!({
+        "readers": [hashed_token],
+        "text": "x",
+        "vector": [0.5, 1.0],
+        "attributes": {},
+    });
+    parse::<PreparedEnvelope>(&patched).expect("a finite patch vector and hashed reader");
+    patched["payload"]["documents"][0]["patch"]["vector"][1] = json!(1e47);
+    let error = parse::<PreparedEnvelope>(&patched).unwrap_err();
+    assert!(error.to_string().contains("non-finite"), "{error}");
+
+    patched["payload"]["documents"][0]["patch"]["vector"][1] = json!(1.0);
+    patched["payload"]["documents"][0]["patch"]["readers"] = json!(["usr:alice"]);
+    let error = parse::<PreparedEnvelope>(&patched).unwrap_err();
+    assert!(error.to_string().contains("hashed"), "{error}");
+    assert!(!error.to_string().contains("alice"), "{error}");
+
+    let mut filter_patch = common::read_json("fixtures/contracts/prepared-envelope/content.json");
+    filter_patch["payload"]["filter_writes"] = json!({
+        "source_revision": "rev-1",
+        "revision_order": 1,
+        "patch": {
+            "filter": {"field": "price", "op": "lt", "value": 1},
+            "values": {"readers": ["grp:secret-team"], "attributes": {}},
+        },
+    });
+    let error = parse::<PreparedEnvelope>(&filter_patch).unwrap_err();
+    assert!(error.to_string().contains("hashed"), "{error}");
+    assert!(!error.to_string().contains("secret-team"), "{error}");
+
     let base_artifact = common::read_json("fixtures/contracts/identity-artifact/artifact.json");
     let mut artifact = base_artifact.clone();
     artifact["principals"][0]["tokens"] = json!([0, 99]);
@@ -1053,6 +1093,122 @@ fn semantic_violations_are_refused_without_echoing_values() {
     assert!(!error.to_string().contains(sentinel), "{error}");
 }
 
+/// A stored head, manifest and prepared envelope bound the references they
+/// carry: no empty or oversized one, no object key outside its root, no
+/// position of zero. Their golden fixtures stay valid.
+#[test]
+fn stored_references_are_bounded() {
+    use fyrr_core::connector::SyncKind;
+    use fyrr_core::envelope::leased_envelope_id;
+    use fyrr_core::publication::ServingHead;
+
+    let (head, manifest) = ("serving-head/head", "content-manifest/manifest");
+    let (permissions, members, content) = (
+        "prepared-envelope/permissions",
+        "prepared-envelope/members",
+        "prepared-envelope/content",
+    );
+    let long = "x".repeat(513);
+    let id = leased_envelope_id("ns", "docs", SyncKind::Content, 1, 0, None, 0);
+    let cases = [
+        (head, "/content/publication_id", json!("")),
+        (head, "/content/manifest", json!("/publications/p.json")),
+        (head, "/content/manifest", json!("publications/../p.json")),
+        (head, "/content/sequence", json!(0)),
+        (head, "/policy/object", json!("")),
+        (head, "/policy/object", json!("/policy/g.json")),
+        (head, "/identity/object", json!("identity/../g.json")),
+        (head, "/identity/object", json!("a/".repeat(513))),
+        (head, "/lease/holder", json!("")),
+        (head, "/lease/epoch", json!(0)),
+        (head, "/rejected_envelope_ids", json!(["not-an-envelope"])),
+        (head, "/rejected_envelope_ids", json!([id, id])),
+        (manifest, "/sequence", json!(0)),
+        (manifest, "/identity/digest", json!("sha256:é")),
+        (manifest, "/policy/digest", json!("")),
+        (manifest, "/policy/object", json!("")),
+        (manifest, "/policy/object", json!("policy//g.json")),
+        (manifest, "/identity/object", json!("/identity/g.json")),
+        (manifest, "/identity/object", json!("x".repeat(1025))),
+        (manifest, "/files/0/path", json!("x".repeat(1025))),
+        (manifest, "/files/0/path", json!("")),
+        (manifest, "/files/0/path", json!("data//x.lance")),
+        (manifest, "/files/0/path", json!("data/../x.lance")),
+        (manifest, "/files/0/path", json!("data/\u{0}.lance")),
+        (permissions, "/payload/documents/0/root_id", json!("")),
+        (
+            permissions,
+            "/payload/documents/0/permission_revision",
+            json!(long),
+        ),
+        (permissions, "/payload/documents/0/containers", json!([""])),
+        (
+            permissions,
+            "/payload/container_grants/0/container_id",
+            json!(""),
+        ),
+        (
+            permissions,
+            "/payload/container_grants/0/container_kind",
+            json!(long),
+        ),
+        (
+            permissions,
+            "/payload/container_grants/0/permission_revision",
+            json!(""),
+        ),
+        (members, "/payload/snapshot_id", json!("")),
+        (
+            members,
+            "/payload/snapshot_object",
+            json!("/members/a.json"),
+        ),
+        (
+            members,
+            "/payload/snapshot_object",
+            json!("members/./a.json"),
+        ),
+        (content, "/payload/fragments/0/files/0/path", json!("")),
+        (
+            content,
+            "/payload/fragments/0/files/0/path",
+            json!("data/../x.lance"),
+        ),
+        (
+            content,
+            "/payload/fragments/0/files/0/path",
+            json!("x".repeat(1025)),
+        ),
+    ];
+    let refused = |file: &str, value: &Value| match file {
+        f if f == head => parse::<ServingHead>(value).is_err(),
+        f if f == manifest => parse::<ContentManifest>(value).is_err(),
+        _ => parse::<PreparedEnvelope>(value).is_err(),
+    };
+    for (file, pointer, bad) in cases {
+        let mut value = common::read_json(&format!("{FIXTURES}/{file}.json"));
+        assert!(!refused(file, &value), "{file}");
+        match value.pointer_mut(pointer) {
+            Some(field) => *field = bad,
+            None => value[pointer.trim_start_matches('/')] = bad,
+        }
+        assert!(refused(file, &value), "{file}{pointer}");
+    }
+    // Non-ASCII names and multi-segment paths longer than MAX_ID_BYTES are valid keys.
+    let mut value = common::read_json(&format!("{FIXTURES}/{manifest}.json"));
+    value["files"][0]["path"] = json!("data/é😀.lance");
+    assert!(!refused(manifest, &value));
+    let seg = "a".repeat(170);
+    let long_path = format!("data/{seg}/{seg}/{seg}");
+    assert!(long_path.len() > 512);
+    value["files"][0]["path"] = json!(long_path);
+    assert!(!refused(manifest, &value));
+    // The key limit is MAX_OBJECT_KEY_BYTES, itself accepted.
+    value["files"][0]["path"] = json!("x".repeat(fyrr_core::limits::MAX_OBJECT_KEY_BYTES));
+    value["identity"]["object"] = value["files"][0]["path"].clone();
+    assert!(!refused(manifest, &value));
+}
+
 /// A contract is read from its stored bytes, so a key written twice is
 /// refused rather than resolved to one of its values.
 #[test]
@@ -1086,6 +1242,25 @@ fn unreadable_settings_report_why() {
             message: "settings cannot be read: number out of range".into(),
         }
     );
+    // A JSON object using serde_json's internal RawValue marker inside settings
+    // is refused without echoing the marker's value.
+    let sentinel = "987654321012345";
+    let marker = text.replacen(
+        "\"dimensions\": 1024",
+        &format!("\"dimensions\": {{\"$serde_json::private::RawValue\": {sentinel}}}"),
+        1,
+    );
+    let error = parse_contract::<PolicyArtifact>(marker.as_bytes()).expect_err("RawValue marker");
+    assert!(!error.to_string().contains(sentinel), "{error}");
+    // Even if settings itself is a RawValue marker with an invalid numeric
+    // value, check_complete refuses it without echoing the number.
+    let top_marker = format!(
+        "{{\"schema_version\":\"{}\",\"namespace\":\"acme\",\"generation\":1,\"settings\":{{\"$serde_json::private::RawValue\":{sentinel}}},\"fixed_grants\":{{}}}}",
+        PolicyArtifact::VERSION
+    );
+    let error =
+        parse_contract::<PolicyArtifact>(top_marker.as_bytes()).expect_err("top RawValue marker");
+    assert!(!error.to_string().contains(sentinel), "{error}");
 }
 
 /// A field of the wrong type is reported at its line and column in the
@@ -1102,6 +1277,21 @@ fn a_data_error_reports_its_position() {
             contract: ServingHead::NAME,
             line: 6,
             column: 20,
+            category: "unexpected field type or value",
+        }
+    );
+    // A type error inside stored settings also reports its absolute position in
+    // the document rather than a position relative to the settings object.
+    let policy = common::read("fixtures/contracts/policy-artifact/valid.json");
+    let wrong_dimensions = policy.replacen("\"dimensions\": 1024,", "\"dimensions\": \"1024\",", 1);
+    let error =
+        parse_contract::<PolicyArtifact>(wrong_dimensions.as_bytes()).expect_err("dimensions type");
+    assert_eq!(
+        error,
+        ContractError::Malformed {
+            contract: PolicyArtifact::NAME,
+            line: 8,
+            column: 26,
             category: "unexpected field type or value",
         }
     );
@@ -1184,6 +1374,122 @@ fn identity_groups_and_subject_bindings_fail_closed() {
     let duplicate = value["subjects"][0].clone();
     value["subjects"].as_array_mut().unwrap().push(duplicate);
     assert!(parse::<IdentityArtifact>(&value).is_err());
+}
+
+/// A repeated token, principal key or subject is refused with the error of
+/// the first entry that fails, as its list is read in order.
+#[test]
+fn identity_duplicates_are_refused_at_the_first_entry_that_fails() {
+    let base = common::read_json("fixtures/contracts/identity-artifact/artifact.json");
+    let artifact = parse::<IdentityArtifact>(&base).unwrap();
+    let refusal = |value: &Value| {
+        let parsed = parse::<IdentityArtifact>(value);
+        let indexed = parse::<fyrr_core::identity::IndexedIdentity>(value);
+        match (parsed, indexed) {
+            (
+                Err(ContractError::Invalid { message, .. }),
+                Err(ContractError::Invalid { message: same, .. }),
+            ) => {
+                assert_eq!(message, same);
+                message
+            }
+            (parsed, indexed) => panic!("not refused as invalid: {parsed:?} {indexed:?}"),
+        }
+    };
+    let token = &artifact.tokens[0];
+    let other_token = &artifact.tokens[1];
+    assert!(other_token < token);
+    for (tokens, expected) in [
+        (json!([token, token, "tok:bad"]), "tokens has duplicates"),
+        (
+            json!([token, other_token, token, "tok:bad"]),
+            "tokens has duplicates",
+        ),
+        (
+            json!([token, "tok:bad", token]),
+            "tokens[1] is not a hashed token (tok:<64 hex>)",
+        ),
+        (
+            json!([token, other_token, "tok:bad", other_token]),
+            "tokens[2] is not a hashed token (tok:<64 hex>)",
+        ),
+    ] {
+        let mut value = base.clone();
+        value["tokens"] = tokens;
+        value["principals"][0]["tokens"] = json!([0]);
+        value["principals"][1]["tokens"] = json!([0]);
+        assert_eq!(refusal(&value), expected);
+    }
+    let mut value = base.clone();
+    value["principals"][1]["key"] = base["principals"][0]["key"].clone();
+    assert_eq!(refusal(&value), "principals[1]: duplicate key");
+    value["principals"][0]["tokens"] = json!([99]);
+    assert_eq!(refusal(&value), "principals[0]: token index out of range");
+    // Two repeated keys where the earlier-sorting key repeats later in stored
+    // order: the first stored duplicate wins, even if an earlier principal has
+    // invalid group membership.
+    let mut value = base.clone();
+    let k_hi = format!("key:{}", "d".repeat(64));
+    let k_lo = format!("key:{}", "1".repeat(64));
+    let k_mid = format!("key:{}", "7".repeat(64));
+    value["principals"] = json!([
+        {"key": k_lo, "tokens": [0], "groups": [1]},
+        {"key": k_hi, "tokens": [0]},
+        {"key": k_mid, "tokens": [0]},
+        {"key": k_hi, "tokens": [0]},
+        {"key": k_lo, "tokens": [0]},
+    ]);
+    assert_eq!(refusal(&value), "principals[3]: duplicate key");
+    let mut value = base.clone();
+    let binding = json!({"subject":format!("key:{}", "a".repeat(64)),
+        "principal":artifact.principals[1].key});
+    let earlier_binding = json!({"subject":format!("key:{}", "2".repeat(64)),
+        "principal":artifact.principals[0].key});
+    value["subjects"] = json!([binding, binding]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"] = json!([binding, earlier_binding, binding]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"] = json!([{"subject":format!("key:{}", "a".repeat(64)),
+        "principal":format!("key:{}", "f".repeat(64))}]);
+    assert_eq!(refusal(&value), "subject binding invalid");
+    value["subjects"] = json!([earlier_binding, binding]);
+    assert!(parse::<IdentityArtifact>(&value).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&value).is_ok());
+    value["subjects"] = json!([binding, earlier_binding]);
+    assert!(parse::<IdentityArtifact>(&value).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&value).is_ok());
+    // Multiple subjects mapping to the same principal and colliding 8-byte
+    // principal prefixes both validate via the merge-join and binary-search paths.
+    let shared_a = format!("key:01234567{}", "a".repeat(56));
+    let shared_b = format!("key:01234567{}", "b".repeat(56));
+    let mut multi = base.clone();
+    multi["principals"] = json!([
+        {"key": shared_b, "tokens": [0]},
+        {"key": shared_a, "tokens": [0]},
+        {"key": artifact.principals[0].key, "tokens": [0]},
+    ]);
+    multi["subjects"] = json!([
+        {"subject": format!("key:{}", "c".repeat(64)), "principal": shared_b},
+        {"subject": format!("key:{}", "b".repeat(64)), "principal": shared_b},
+        {"subject": format!("key:{}", "a".repeat(64)), "principal": shared_a},
+    ]);
+    assert!(parse::<IdentityArtifact>(&multi).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&multi).is_ok());
+    // Small subjects list relative to principals exercises the binary-search branch.
+    let mut sparse = base.clone();
+    let extra_principals: Vec<Value> = (0..20)
+        .map(|i| json!({"key": format!("key:{i:064x}"), "tokens": [0]}))
+        .collect();
+    sparse["principals"] = Value::Array(extra_principals);
+    sparse["subjects"] = json!([
+        {"subject": format!("key:{}", "e".repeat(64)), "principal": format!("key:{:064x}", 17)},
+    ]);
+    assert!(parse::<IdentityArtifact>(&sparse).is_ok());
+    assert!(parse::<fyrr_core::identity::IndexedIdentity>(&sparse).is_ok());
+    sparse["subjects"] = json!([
+        {"subject": format!("key:{}", "e".repeat(64)), "principal": format!("key:{:064x}", 99)},
+    ]);
+    assert_eq!(refusal(&sparse), "subject binding invalid");
 }
 
 #[test]
@@ -1358,5 +1664,26 @@ fn directory_snapshot_refuses_repeated_tokens_with_the_message_of_their_kind() {
         ),
     ] {
         assert_eq!(snapshot(users, groups).validate(), Err(message.into()));
+    }
+    // The state is a name of its own under `directory/state-`, not a path.
+    let state = |object: &str| {
+        let mut with = valid.clone();
+        with.state = Some(fyrr_core::directory::DirectoryStatePointer {
+            object: object.into(),
+            digest: format!("sha256:{}", "0".repeat(64)),
+        });
+        with.validate()
+    };
+    assert_eq!(state("directory/state-1-é.json"), Ok(()));
+    for object in [
+        "directory/state-",
+        "directory/state-/x.json",
+        "directory/state-1/../x",
+        "directory/state-1..json",
+        "directory/state-1\u{0}.json",
+        "other/state-1.json",
+        &format!("directory/state-{}", "x".repeat(512)),
+    ] {
+        assert!(state(object).is_err(), "{object:?}");
     }
 }

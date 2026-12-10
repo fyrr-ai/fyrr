@@ -207,3 +207,45 @@ fn diagnostic_sink_refuses_symlinks_and_public_files() {
     std::fs::remove_file(link).unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn chained_native_wrapper_reuses_same_arc_per_inner() {
+    #[derive(Debug)]
+    struct Passthrough;
+    impl lance_io::object_store::WrappingObjectStore for Passthrough {
+        fn wrap(&self, _prefix: &str, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+            inner
+        }
+        fn wrap_paginated(
+            &self,
+            _prefix: &str,
+            _inner: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            None
+        }
+    }
+
+    let bare_a = chained_native_wrapper(None);
+    let bare_b = chained_native_wrapper(None);
+    assert!(Arc::ptr_eq(&bare_a, &bare_b));
+
+    let inner: Arc<dyn lance_io::object_store::WrappingObjectStore> = Arc::new(Passthrough);
+    let first = chained_native_wrapper(Some(Arc::clone(&inner)));
+    let second = chained_native_wrapper(Some(Arc::clone(&inner)));
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "repeated calls with the same inner wrapper must keep one stable Arc address"
+    );
+
+    let other: Arc<dyn lance_io::object_store::WrappingObjectStore> = Arc::new(Passthrough);
+    let other_wrapped = chained_native_wrapper(Some(other));
+    assert!(!Arc::ptr_eq(&first, &other_wrapped));
+
+    let weak = Arc::downgrade(&first);
+    drop(first);
+    drop(second);
+    assert!(
+        weak.upgrade().is_none(),
+        "wrapper cache must not retain a strong reference after callers drop it"
+    );
+}

@@ -25,11 +25,6 @@ api_endpoint = "{endpoint}"
 owners = ["owner@example.test"]
 """
 
-[[expect]]
-match = '^commit the members \| state\.status\.directory\.(principals: 7 -> 3|tokens: 11 -> 7)$'
-why = "the four users whose primary address is not given plainly give no corporate evidence"
-required = true
-
 [[step]]
 name = "a directory"
 snapshot = false

@@ -19,6 +19,7 @@ use fyrr_core::attributes::{
     AttributeIndex, AttributeIndexes, AttributeSchema, IndexOption, possible_indexes,
 };
 use fyrr_core::config::{Config, ProcessEnvironment};
+use fyrr_core::http_api::QueryRequest;
 use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::mcp::*;
 use fyrr_core::publication::*;
@@ -72,8 +73,10 @@ impl lance_index::prefilter::FilterLoader for RowAdmission {
     }
 }
 
-// Shared host resources: one session/cache envelope, mirror and process caches.
+// Shared host resources: the namespace's control store and root, one
+// session/cache envelope, mirror and process caches.
 type SharedReaderResources = (
+    (Arc<dyn object_store::ObjectStore>, Path),
     std::sync::Weak<NativeSession>,
     Arc<MirrorStore>,
     Arc<std::sync::Mutex<AuthorizationCache>>,
@@ -109,6 +112,9 @@ pub struct PreparedReader {
     /// The process configuration they were laid over; every reopen starts from it.
     pub(crate) process_config: Arc<Config>,
     pub(crate) dataset: Arc<Dataset>,
+    /// The generation's dataset without the mirror, whose Lance store every
+    /// worker of the namespace's session shares.
+    pub(crate) unmirrored: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
     pub(crate) head: ServingHead,
     pub(crate) head_cache: crate::storage::HeadCache,
@@ -179,6 +185,9 @@ pub(crate) struct VectorRoots {
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
+    /// Excess warm permit held while degraded unreserved roots are still alive
+    /// on sibling workers; released automatically when the last owner drops them.
+    pub(crate) degraded_permit: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
 }
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;
@@ -216,6 +225,7 @@ mod authorization;
 mod dense;
 #[path = "reader/hydrate.rs"]
 mod hydrate;
+pub(crate) use hydrate::ConnectorColumns;
 #[path = "reader/lexical.rs"]
 mod lexical;
 use lexical::{FUZZY_CHECKS, FuzzyRights, TextMatch};

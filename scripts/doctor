@@ -7,35 +7,43 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 cd "$ROOT"
 
 LOCAL=0
-case "${1:-}" in
-  "") ;;
-  --local) LOCAL=1 ;;
-  *) die "usage: scripts/doctor [--local]" ;;
-esac
-(($# <= 1)) || die "usage: scripts/doctor [--local]"
+PREBUILT=0
+for arg in "$@"; do
+  case "$arg" in
+    --local) LOCAL=1 ;;
+    --prebuilt) PREBUILT=1 ;;
+    *) die "usage: scripts/doctor [--local] [--prebuilt]" ;;
+  esac
+done
 
 failures=0
 ok() { printf 'ok    %s\n' "$*"; }
 bad() { printf 'FAIL  %s\n' "$*"; failures=$((failures + 1)); }
 warn() { printf 'warn  %s\n' "$*"; }
 
-for tool in git curl sha256sum openssl python3 rustup uv cc jq; do
+tools=(git curl sha256sum openssl python3 uv jq)
+if ((!PREBUILT)); then
+  tools+=(rustup cc)
+fi
+for tool in "${tools[@]}"; do
   if command -v "$tool" >/dev/null; then ok "$tool: $(command -v "$tool")"; else bad "$tool is not installed"; fi
 done
 
-channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-if rustc_version="$(rustc --version 2>/dev/null)" && [[ "$rustc_version" == "rustc $channel "* ]]; then
-  ok "Rust toolchain $channel (rust-toolchain.toml): $rustc_version"
-else
-  bad "Rust $channel is not active; run: rustup toolchain install $channel --component rustfmt,clippy"
-fi
-for component in rustfmt clippy; do
-  if rustup component list --installed --toolchain "$channel" 2>/dev/null | grep -q "^$component"; then
-    ok "Rust component $component"
+if ((!PREBUILT)); then
+  channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+  if rustc_version="$(rustc --version 2>/dev/null)" && [[ "$rustc_version" == "rustc $channel "* ]]; then
+    ok "Rust toolchain $channel (rust-toolchain.toml): $rustc_version"
   else
-    bad "Rust component $component missing; run: rustup component add $component --toolchain $channel"
+    bad "Rust $channel is not active; run: rustup toolchain install $channel --component rustfmt,clippy"
   fi
-done
+  for component in rustfmt clippy; do
+    if rustup component list --installed --toolchain "$channel" 2>/dev/null | grep -q "^$component"; then
+      ok "Rust component $component"
+    else
+      bad "Rust component $component missing; run: rustup component add $component --toolchain $channel"
+    fi
+  done
+fi
 
 mbx="$(sed -n 's/^mr-boxington = "\(.*\)"/\1/p' mise.toml)"
 if [[ "$(mbx --version 2>/dev/null)" == "mbx $mbx" ]]; then
@@ -44,9 +52,11 @@ else
   if ((LOCAL)); then warn "mr-boxington $mbx missing (required for CI)"; else bad "mr-boxington $mbx missing; run: mise install"; fi
 fi
 
-if ensure_tool cargo-deny; then ok "cargo-deny (pinned, checksum verified): ${TOOLS_DIR#"$ROOT"/}/cargo-deny"
-elif ((LOCAL)); then warn "cargo-deny $CARGO_DENY_VERSION missing (required for CI)"
-else bad "cargo-deny could not be prepared"; fi
+if ((!PREBUILT)); then
+  if ensure_tool cargo-deny; then ok "cargo-deny (pinned, checksum verified): ${TOOLS_DIR#"$ROOT"/}/cargo-deny"
+  elif ((LOCAL)); then warn "cargo-deny $CARGO_DENY_VERSION missing (required for CI)"
+  else bad "cargo-deny could not be prepared"; fi
+fi
 
 python_version="$(cat connectors/.python-version)"
 if uv python find "$python_version" >/dev/null 2>&1 || uv python install "$python_version" >/dev/null 2>&1; then

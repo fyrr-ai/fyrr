@@ -99,6 +99,11 @@ struct ParkedEmbedding {
 }
 impl ParkedEmbedding {
     async fn open(timeout: &str) -> Self {
+        Self::open_with(timeout, false).await
+    }
+    /// With `held_tick`, the scheduler passes only when something wakes it,
+    /// and its version checks come every 30 s.
+    async fn open_with(timeout: &str, held_tick: bool) -> Self {
         async fn embed(
             axum::extract::State(gate): axum::extract::State<Arc<TestGate>>,
             axum::Json(request): axum::Json<Value>,
@@ -115,7 +120,16 @@ impl ParkedEmbedding {
                 .unwrap()
                 .iter()
                 .enumerate()
-                .map(|(index, _)| json!({"index":index,"embedding":vector}))
+                .map(|(index, text)| {
+                    if text
+                        .as_str()
+                        .is_some_and(|text| text.ends_with("invalid-f16"))
+                    {
+                        json!({"index":index,"embedding":vec![1e-8_f32; 1024]})
+                    } else {
+                        json!({"index":index,"embedding":vector})
+                    }
+                })
                 .collect();
             Ok(axum::Json(json!({"model":"BAAI/bge-m3","data":data})))
         }
@@ -142,6 +156,9 @@ impl ParkedEmbedding {
             max_call_microusd: 10,
         });
         config.reader.concurrency = 1;
+        if held_tick {
+            config.reader.version_check_interval = serde_json::from_value(json!("30s")).unwrap();
+        }
         let server = tokio::spawn(async move {
             axum::serve(socket, app).await.unwrap();
         });
@@ -156,6 +173,7 @@ impl ParkedEmbedding {
             .unwrap()
             .into();
         let hooks = reader.test_hooks.clone();
+        hooks.held_tick.store(held_tick, Ordering::SeqCst);
         let memory = reader.preparation_budget.permits.clone();
         let pin = reader.mirror_pin.clone();
         let head = reader.head.clone();
@@ -321,7 +339,26 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
     let returned: usize = page.documents.iter().map(|doc| doc.records.len()).sum();
     assert_eq!(returned, 6);
     assert_eq!(take_counts("searchable_text"), [returned]);
-    let mut args: SearchInput =
+    // A list of windows reads the one record of each, in one take.
+    let windows: Vec<_> = page.documents[1..]
+        .iter()
+        .map(|doc| {
+            let record = &doc.records[0];
+            json!({"source_id":doc.source_id,"root_id":doc.root_id,"window":{
+                "record_id":record.record_id,"revision":record.revision,"start":1,"end":3}})
+        })
+        .collect();
+    let windowed = reader
+        .fetch(&ask(json!({ "documents": windows })))
+        .await
+        .unwrap();
+    for (served, doc) in windowed.documents.iter().zip(&page.documents[1..]) {
+        let text: String = doc.records[0].text.chars().skip(1).take(2).collect();
+        assert_eq!(served.records[0].text, text);
+    }
+    assert_eq!(windowed.documents.len(), 2);
+    assert_eq!(take_counts("searchable_text"), [2]);
+    let mut args: QueryRequest =
         serde_json::from_value(json!({"query":"exactneedle","output":"metadata"})).unwrap();
     args.members = serde_json::from_value(json!({
         "boosts":[{"function":"recency","attribute":"updated_at","weight":2,
@@ -357,7 +394,7 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
 #[ignore = "real publication, native scheduler and a provider that fails on request"]
 async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
     let fixture = ParkedEmbedding::open("10s").await;
-    let mut args: SearchInput = serde_json::from_value(json!({
+    let mut args: QueryRequest = serde_json::from_value(json!({
         "query": "exactneedle", "limit": 4, "output": "metadata"
     }))
     .unwrap();
@@ -462,7 +499,7 @@ async fn a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
 async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage() {
     // Two sub-queries of texts no cache holds.
     fn sub_queries(id: u32) -> ToolCall {
-        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries": [
             {"query": format!("exactneedle sub{id}a"), "limit": 2},
             {"query": format!("exactneedle sub{id}b"), "limit": 2},
@@ -501,7 +538,7 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
         "filter":{"field":"root_id", "op":"eq", "value":"no-such-root"}});
     let mut previous = None;
     for (subs, vector_index) in [([&empty, &supplied], 1), ([&supplied, &empty], 0)] {
-        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
         let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
         let (failed, result) = answer(reply).await;
@@ -543,6 +580,50 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
         "{answered}"
     );
     // The cache keeps the vectors of both texts.
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // A fetch that waits for the slot runs as soon as the sub-queries give it
+    // up for the provider, not at the scheduler's next pass (#1060).
+    let mut fixture = ParkedEmbedding::open_with("10s", true).await;
+    fixture
+        .hooks
+        .native_work
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let held = submit(
+        &fixture.service,
+        sub_queries(7),
+        Duration::from_secs(10),
+        &token,
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.hooks.native_work.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let fetch = ToolCall::parse("fetch", json!({"uri": "test://shared"})).unwrap();
+    let fetched = enqueue(&fixture.service, fetch, false).await;
+    // The scheduler takes the fetch while the sub-queries hold the slot: then
+    // only the release can wake it.
+    let sender = &fixture.service.sender;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while sender.capacity() < sender.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the scheduler takes the fetch");
+    fixture.hooks.native_work.release.add_permits(1);
+    let (failed, fetched) = answer(fetched).await;
+    assert!(!failed, "{fetched}");
+    fixture.provider.release.add_permits(1);
+    let (failed, answered) = answer(held).await;
+    assert!(!failed, "{answered}");
     fixture.embedded += 2;
     fixture.settled(0, 1, 2).await;
     fixture.close().await;
@@ -648,7 +729,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         json!([active, empty]),
         json!([empty, active]),
     ] {
-        let mut args: SearchInput = serde_json::from_value(json!({"output":"metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
         assert_eq!(reader.search(&args).await.unwrap().hits.len(), 1);
         pages.push(reader.response_claim.take().unwrap().num_permits());
@@ -673,7 +754,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
                 json!({"vector": vec![1.0; dimensions], "vector_attribute": attribute, "limit": 1})
             })
             .collect();
-        let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+        let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries": subs})).unwrap();
         // No row holds `small` or `large`: the claim comes before the search.
         let _ = reader.search(&args).await;
@@ -707,7 +788,7 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
     let sub = json!({"vectors": [vec![1.0; 128]], "vector_attribute": "tokens", "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let answer = reader.search(&args).await;
     let Some(claim) = reader.response_claim.take() else {
@@ -751,7 +832,7 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
     *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;
-    let args: SearchInput = serde_json::from_value(json!({
+    let args: QueryRequest = serde_json::from_value(json!({
         "vector": vector, "exact": true, "limit": 1, "output": "metadata",
     }))
     .unwrap();
@@ -810,7 +891,7 @@ async fn an_index_search_batch_claims_no_flat_scan_on_storage() {
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;
     let sub = json!({"vector": vector, "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let _held = leave_free(&reader, 40 << 20);
     let answer = reader.search(&args).await.unwrap();
@@ -834,7 +915,7 @@ async fn a_wide_multi_vector_batch_is_admitted_on_storage() {
     let mut vector = vec![0.0; 8192];
     vector[1] = 1.0;
     let sub = json!({"vectors": [vector], "vector_attribute": "wide", "limit": 1});
-    let mut args: SearchInput = serde_json::from_value(json!({"output": "metadata"})).unwrap();
+    let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let _held = leave_free(&reader, 230 << 20);
     let answer = reader.search(&args).await.unwrap();
@@ -1491,6 +1572,8 @@ async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication and shared embedding cache over MCP"]
 async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
+    use fyrr_core::config::DenseElement;
+
     let mut fixture = ParkedEmbedding::open("10s").await;
     fixture.parked(1).await;
     fixture.provider.release.add_permits(1);
@@ -1551,6 +1634,40 @@ async fn empty_selection_metadata_does_not_reveal_query_cache_on_storage() {
         assert!(telemetry.get("rerank_us").is_none());
         assert_eq!(telemetry["queue_wait_ms"], 0);
     }
+
+    // The process cache can serve readers of either dense element type.
+    let mut reader = PreparedReader::open(&fixture.config).await.unwrap();
+    assert_eq!(
+        reader.config.namespace.settings.dense_element,
+        DenseElement::F16
+    );
+    let query = "exactneedle invalid-f16";
+    let runtime = reader.query_embeddings.clone();
+    let mut work = runtime.prepare(&[query]).unwrap();
+    fixture.provider.release.add_permits(1);
+    runtime
+        .complete(
+            &mut work,
+            &[query],
+            true,
+            std::time::Instant::now() + Duration::from_secs(5),
+            DenseElement::F32,
+        )
+        .await;
+    assert!(runtime.prepare(&[query]).unwrap().vectors[0].is_ok());
+    for body in [
+        json!({"query":query}),
+        json!({"sub_queries":[{"query":query,"limit":5}]}),
+    ] {
+        let output = reader
+            .search(&serde_json::from_value(body).unwrap())
+            .await
+            .unwrap();
+        assert!(!output.hits.is_empty());
+        assert_eq!(output.metadata.degraded, [fyrr_core::mcp::Lane::Dense]);
+    }
+    let exact = serde_json::from_value(json!({"query":query,"exact":true})).unwrap();
+    assert_eq!(reader.search(&exact).await, Err(EmbeddingInvalid));
     fixture.close().await;
 }
 

@@ -22,11 +22,7 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     use lance_index::scalar::ScalarIndexParams;
 
     let recorder = Recorder::default();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "written-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("written");
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("text", DataType::Utf8, false),
@@ -92,7 +88,7 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     );
 
     let mut files = Vec::new();
-    let mut pending = vec![root.clone()];
+    let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
@@ -105,7 +101,7 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
     }
     let classes: std::collections::BTreeSet<_> = files
         .iter()
-        .filter_map(|file| file.strip_prefix(&root).ok()?.iter().next())
+        .filter_map(|file| file.strip_prefix(&*root).ok()?.iter().next())
         .map(|class| class.to_string_lossy().into_owned())
         .collect();
     for class in [
@@ -131,7 +127,6 @@ async fn every_file_lance_writes_through_the_recorder_has_its_digest() {
             "{key}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A multipart upload is digested across its parts, cut anywhere, as one put

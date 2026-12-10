@@ -165,7 +165,7 @@ as the index of `vector` is: the namespace's `dense_metric`, `dense_element`,
 ([`MAX_VECTOR_ATTRIBUTES`](limits.md)) can be declared. A reader opens an
 attribute's index when it first searches it, which costs 2 storage requests (2.00
 measured with 16 attributes; the storage request budget test holds it), so the
-first search of every attribute costs 32, within the 36 requests of opening a
+first search of every attribute costs 32, within the 37 requests of opening a
 namespace and answering its first search. Each index is also built and updated
 with every publication. The name follows the rules of an attribute's, and no
 attribute, no built-in column and no `text_attribute` has it. The declaration is

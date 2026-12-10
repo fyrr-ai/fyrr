@@ -31,13 +31,8 @@ root_pages = ["7c26efed-680e-5524-a21f-39014aecde94"]
 """
 
 [[expect]]
-match = '^commit the first sync \| state\.rows\.notion/(2d64da0f-b82d-531f-a614-f286bbff0f67|59216dcb-6edc-55d6-9221-0ec8ea593361|4c672ca7-8c34-5ab6-98bc-310193846670): - -> '
-why = "in-column, in-toggle and deep, beneath plan's synced original, are published by the first content sync; main publishes them in no sync"
-required = true
-
-[[expect]]
 match = '^(second sync|commit the second sync|listing|commit the listing) \| state\.(rows\.notion/(2d64da0f-b82d-531f-a614-f286bbff0f67|59216dcb-6edc-55d6-9221-0ec8ea593361|4c672ca7-8c34-5ab6-98bc-310193846670)|history): '
-why = "carried over: those three pages stay published, in publication #2 (three more rows); no later sync here publishes them on main"
+why = "carried over: in-column, in-toggle and deep, beneath plan's synced original, stay published, in publication #2 (three more rows); no later sync here publishes them on main"
 
 [[expect]]
 match = '^(second sync|commit the second sync|listing|commit the listing) \| (state\.objects: |state\.status\.(envelopes|fragments): |report\[0\]: .*env:notion/content/2/0|request GET ok dataset\.lance/data/|requests by kind GET dataset\.lance: )'
@@ -45,7 +40,7 @@ why = "carried over: the three pages come in a batch of their own after the run'
 
 [[expect]]
 match = '^(first sync|commit the first sync) \| '
-why = "the first sync reads, emits and the commit publishes those three pages too: their requests, rows, envelope sizes and the history"
+why = "the first sync reads, emits and the commit publishes in-column, in-toggle and deep, beneath plan's synced original: their requests, rows, envelope sizes and the history"
 
 [[step]]
 name = "a workspace with a synced copy before its original"

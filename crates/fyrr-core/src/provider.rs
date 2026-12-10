@@ -15,13 +15,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{PROVIDER_PATTERN, PermissionsMode, compiled};
+use crate::config::{PROVIDER_PATTERN, PermissionsMode, is_provider_name};
 use crate::connector::SyncKind;
 use crate::limits::check_text;
 use crate::version::{Contract, SchemaVersion};
@@ -42,7 +41,19 @@ pub(crate) const SDK_VERSION_PATTERN: &str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 /// Longest provider description.
 pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1024;
 
-static CONNECTOR: LazyLock<regex::Regex> = LazyLock::new(|| compiled(CONNECTOR_PATTERN));
+/// Whether `text` matches [`CONNECTOR_PATTERN`]: two dotted paths of
+/// identifiers, joined by `:`.
+fn is_connector(text: &str) -> bool {
+    let identifier = |part: &str| {
+        part.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    text.split_once(':').is_some_and(|(module, class)| {
+        module.split('.').all(identifier) && class.split('.').all(identifier)
+    })
+}
 
 /// What a provider's metadata callable returns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -99,9 +110,13 @@ impl Contract for ProviderInfo {
     const NAME: &'static str = "connector-provider";
     const VERSION: SchemaVersion = PROVIDER_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     /// Messages name fields, never values.
     fn validate(&self) -> Result<(), String> {
-        if !crate::config::PROVIDER.is_match(&self.name) {
+        if !is_provider_name(&self.name) {
             return Err(format!("name does not match {PROVIDER_PATTERN}"));
         }
         if let Some(description) = &self.description {
@@ -115,7 +130,7 @@ impl Contract for ProviderInfo {
         if !self.sync_kinds.contains(&SyncKind::Content) {
             return Err("sync_kinds must include content".into());
         }
-        if !CONNECTOR.is_match(&self.connector) {
+        if !is_connector(&self.connector) {
             return Err("connector must be module.path:Class".into());
         }
         for (field, schema) in [
@@ -197,27 +212,15 @@ impl SdkVersion {
     /// The release part of an installed distribution version (`1.2`,
     /// `1.2.3`, `1.2.3rc1`, `1.2.3.post1`).
     pub fn parse_installed(text: &str) -> Result<Self, MalformedSdkVersion> {
-        let numbers: Vec<u64> = text
-            .split('.')
-            .map_while(|part| {
-                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-                (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
-            })
-            .take(3)
-            .collect();
-        match numbers.as_slice() {
-            [major, minor] => Ok(Self {
-                major: *major,
-                minor: *minor,
-                patch: 0,
-            }),
-            [major, minor, patch] => Ok(Self {
-                major: *major,
-                minor: *minor,
-                patch: *patch,
-            }),
-            _ => Err(MalformedSdkVersion),
-        }
+        let mut numbers = text.split('.').map_while(|part| {
+            let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+            part[..digits].parse().ok()
+        });
+        Ok(Self {
+            major: numbers.next().ok_or(MalformedSdkVersion)?,
+            minor: numbers.next().ok_or(MalformedSdkVersion)?,
+            patch: numbers.next().unwrap_or(0),
+        })
     }
 }
 

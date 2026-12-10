@@ -29,11 +29,7 @@ impl PreparedReader {
         authorization_bytes: usize,
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let mut reader = Self::open_shared(config, None, budget, mirror).await?;
-        // Nothing has used the cache yet: an HTTP reader builds no admission at open.
-        reader.admission_cache = Arc::new(std::sync::Mutex::new(
-            AuthorizationCache::with_max_bytes(authorization_bytes),
-        ));
+        let reader = Self::open_shared(config, None, budget, authorization_bytes, mirror).await?;
         reader.report_cache_degradation(false);
         Ok(reader)
     }
@@ -55,14 +51,15 @@ impl PreparedReader {
         config: &Config,
         shared: Option<SharedReaderResources>,
         preparation_budget: MemoryPool,
+        authorization_bytes: usize,
         mirror_directory: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let (store, root) = namespace_store(config)?;
         let options = config
             .storage
             .object_store_options(&ProcessEnvironment)
             .map_err(|_| StorageConfigurationInvalid)?;
         let (
+            (control_backend, root),
             shared_session,
             mirror,
             admission_cache,
@@ -71,10 +68,20 @@ impl PreparedReader {
             identity_cache,
             head_cache,
             head,
-        ) = if let Some((session, mirror, cache, queries, policies, identities, heads, head)) =
-            shared
+        ) = if let Some((
+            control,
+            session,
+            mirror,
+            cache,
+            queries,
+            policies,
+            identities,
+            heads,
+            head,
+        )) = shared
         {
             (
+                control,
                 session.upgrade(),
                 mirror,
                 cache,
@@ -86,6 +93,7 @@ impl PreparedReader {
             )
         } else {
             (
+                namespace_store(config)?,
                 None,
                 Arc::new(MirrorStore::new(
                     match mirror_directory {
@@ -102,23 +110,24 @@ impl PreparedReader {
                     },
                     config.reader.mirror_max_bytes,
                 )?),
-                Arc::new(std::sync::Mutex::new(AuthorizationCache::default())),
+                Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
+                    authorization_bytes,
+                ))),
                 None,
-                Arc::default(),
-                Arc::default(),
+                Default::default(),
+                Default::default(),
                 crate::storage::HeadCache::new(config),
                 None,
             )
         };
         mirror.bind_dataset(&dataset_uri(config))?;
-        let control_backend = store;
         let store = mirror.wrap("control", control_backend.clone());
         // The generation's own head: requests of it never check an older one.
         // A version check passes the head it decided on, so the open cannot
         // read a namespace that replaced it since.
         let head: ServingHead = match head {
             Some(head) => head,
-            None => head_cache.read_fresh(store.as_ref(), &root).await?,
+            None => Arc::unwrap_or_clone(head_cache.read_fresh(store.as_ref(), &root).await?),
         };
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);
@@ -184,13 +193,18 @@ impl PreparedReader {
                 &mirror,
                 shared_session,
                 &preparation_budget,
-                options,
+                options.clone(),
             )
             .await
             {
                 Ok(opened) => opened,
                 Err(code) => return Err(superseded(code).await),
             };
+        let unmirrored = Arc::new(
+            crate::storage::unmirrored(&dataset, options)
+                .await
+                .map_err(|_| StorageUnavailable)?,
+        );
         let indexes = match verify_indices(&dataset, &manifest, &config).await {
             Ok(indexes) => indexes,
             Err(code) => return Err(superseded(code.into()).await),
@@ -209,6 +223,7 @@ impl PreparedReader {
             config: config.clone(),
             process_config,
             dataset,
+            unmirrored,
             manifest: Arc::new(manifest),
             head,
             policy,
@@ -289,51 +304,23 @@ impl PreparedReader {
         ),
     ) -> Result<(ContentManifest, Arc<PolicyArtifact>, Arc<IndexedIdentity>)> {
         let manifest_path = object_store::path::Path::from(format!("{root}/{}", pointer.manifest));
+        let map_artifact_error = |error| match error {
+            crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
+            _ => AuthorizationUnavailable,
+        };
         let (manifest, policy, identity) = tokio::join!(
             read_contract::<ContentManifest>(store, &manifest_path),
             async {
-                let mut cached = policy_cache.lock().await;
-                if cached
-                    .as_ref()
-                    .is_none_or(|(pointer, _)| pointer != &head.policy)
-                {
-                    let policy = artifact::<PolicyArtifact>(
-                        config,
-                        store,
-                        root,
-                        &head.incarnation,
-                        &head.policy,
-                    )
+                policy_cache
+                    .get_or_load(config, store, root, &head.incarnation, &head.policy)
                     .await
-                    .map_err(|error| match error {
-                        crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
-                        _ => AuthorizationUnavailable,
-                    })?;
-                    *cached = Some((head.policy.clone(), policy));
-                }
-                Ok::<_, ReaderError>(cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone())
+                    .map_err(map_artifact_error)
             },
             async {
-                let mut cached = identity_cache.lock().await;
-                if cached
-                    .as_ref()
-                    .is_none_or(|(pointer, _)| pointer != &head.identity)
-                {
-                    let identity = artifact::<IndexedIdentity>(
-                        config,
-                        store,
-                        root,
-                        &head.incarnation,
-                        &head.identity,
-                    )
+                identity_cache
+                    .get_or_load(config, store, root, &head.incarnation, &head.identity)
                     .await
-                    .map_err(|error| match error {
-                        crate::storage::StorageError::NamespaceLayoutOld => NamespaceLayoutOld,
-                        _ => AuthorizationUnavailable,
-                    })?;
-                    *cached = Some((head.identity.clone(), identity));
-                }
-                Ok::<_, ReaderError>(cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone())
+                    .map_err(map_artifact_error)
             },
         );
         let manifest = manifest?;
@@ -360,10 +347,7 @@ impl PreparedReader {
         Arc<NativeSession>,
         Arc<PreparationReservation>,
     )> {
-        let mirror_pin = mirror
-            .pin(&manifest.files)
-            .await
-            .map_err(|_| StorageUnavailable)?;
+        let mirror_pin = mirror.pin().await.map_err(|_| StorageUnavailable)?;
         let needed = PreparationReservation::cache_bytes(manifest);
         // Read the pinned manifest's row count without constructing index roots
         // or charging a native cache before serving-generation admission.
@@ -467,8 +451,13 @@ impl PreparedReader {
         let preparation_reservation = self.preparation_reservation.clone();
         let control_backend = self.control_backend.clone();
         let control_root = self.control_root.clone();
-        let generation = self.dataset.clone();
         let mirror = Arc::new(self.mirror.worker());
+        // The generation's one opened version and store, with this worker's I/O counters.
+        let dataset = Arc::new(
+            self.unmirrored
+                .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
+        );
+        let unmirrored = self.unmirrored.clone();
         let generation_state = self.generation_state;
         let fallback_probes = self.fallback_probes;
         let reranker = self.reranker.clone();
@@ -476,16 +465,6 @@ impl PreparedReader {
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         async move {
-            let options = config
-                .storage
-                .object_store_options(&ProcessEnvironment)
-                .map_err(|_| StorageUnavailable)?;
-            // The generation's one opened version, with this worker's I/O counters.
-            let dataset = Arc::new(
-                crate::storage::read_through(&generation, options, mirror.clone())
-                    .await
-                    .map_err(|_| StorageUnavailable)?,
-            );
             let control_store = mirror.wrap("control", control_backend.clone());
             let mut worker = Self {
                 #[cfg(test)]
@@ -495,6 +474,7 @@ impl PreparedReader {
                 config,
                 process_config,
                 dataset,
+                unmirrored,
                 manifest,
                 head,
                 policy_cache,

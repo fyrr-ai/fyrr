@@ -2,10 +2,10 @@
 //! hybrid ranking, sub-queries, boosts, caps, reranking, excerpts and named
 //! and multi-vector attributes.
 use super::mcp::{Mcp, body, error};
-use super::write_service::ask;
 use super::write_service::{
     READ_KEY, WRITE_KEY, Writer, configure, embed, secret, started, vector,
 };
+use super::write_service::{ask, invalid, paired};
 use super::*;
 
 /// A reader of vectors of `dimensions` numbers that probes every partition. It
@@ -277,7 +277,10 @@ async fn identity_write_api_highlights_the_tokens_an_excerpt_matches_on_storage(
     assert_eq!(metadata.1["hits"][0]["excerpt"], Value::Null);
     assert_eq!(
         ask("alpha", json!({"highlights": "yes"})).await,
-        (400, json!({"error": "invalid_argument"}))
+        (
+            400,
+            json!({"error": "invalid_argument", "member": "fields.highlights"})
+        )
     );
     reader.stop().await;
 }
@@ -371,7 +374,9 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         .enumerate()
         .map(|(n, text)| {
             let id = ["a", "b", "c", "d", "e", "f"][n];
-            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": ["grp:allow"]})
+            // `usr:x` is the read key of the JSON routes.
+            let readers = ["grp:allow", "usr:x"];
+            json!({"id": id, "text": text, "vector": vector(n, 1024), "readers": readers})
         })
         .collect();
     // As close to the query as a row can be, but nobody may read it.
@@ -382,7 +387,8 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
             .await,
         (200, json!({"upserted": 7, "deleted": 0}))
     );
-    let mut client = Mcp::open(&config);
+    let log = root.join("exact.stderr");
+    let mut client = Mcp::open_logged(&config, &log);
     let mut listed = |arguments: Value| -> Vec<String> {
         let mut arguments = arguments;
         arguments["output"] = json!("metadata");
@@ -433,6 +439,40 @@ async fn identity_write_api_searches_by_a_query_vector_exact_or_approximate_on_s
         client.call("search", json!({"query": "alpha", "exact": true})),
         "storage_unavailable",
     );
+    // The client sees the closed code; the operator's log names the internal
+    // one: the provider's `502` is `embedding_provider_unavailable`.
+    let logs = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_provider_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
+    );
+    // The JSON route answers and logs alike.
+    let mut reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let refused = ask(&reader, json!({"query": "alpha", "exact": true})).await;
+    assert_eq!(refused.0, 503, "{}", refused.1);
+    assert_eq!(refused.1["error"], "storage_unavailable");
+    let logs = reader.stderr_text();
+    assert_eq!(
+        logs.matches("telemetry error=renamed internal=").count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains(
+            "telemetry error=renamed internal=embedding_provider_unavailable \
+             client=storage_unavailable tool=search\n"
+        ),
+        "{logs}"
+    );
+    reader.stop().await;
 
     // A cached text with no lexical match must still contribute its dense hit
     // when the provider refuses a sibling. Exact queries still fail as a whole.
@@ -575,36 +615,48 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
 
     // Fusion is for `queries`, one weight each, no negative ones, a positive
     // rank constant and the one method.
-    for (body, fusion) in [
-        (
-            json!({"query": "alpha", "output": "metadata"}),
-            json!({"method": "rrf"}),
-        ),
-        (
-            search(Value::Null),
-            json!({"method": "rrf", "weights": [1.0]}),
-        ),
-        (
-            search(Value::Null),
-            json!({"method": "rrf", "weights": [1.0, -1.0]}),
-        ),
-        (
-            search(Value::Null),
-            json!({"method": "rrf", "weights": [1.0, 1.0000001e6]}),
-        ),
-        (
-            search(Value::Null),
-            json!({"method": "rrf", "rank_constant": 0}),
-        ),
-        (search(Value::Null), json!({"method": "borda"})),
-        (search(Value::Null), json!({"weights": [1.0, 1.0]})),
-        (search(Value::Null), json!({"method": "rrf", "k": 60})),
-    ] {
+    for ((body, fusion), member) in paired(
+        [
+            (
+                json!({"query": "alpha", "output": "metadata"}),
+                json!({"method": "rrf"}),
+            ),
+            (
+                search(Value::Null),
+                json!({"method": "rrf", "weights": [1.0]}),
+            ),
+            (
+                search(Value::Null),
+                json!({"method": "rrf", "weights": [1.0, -1.0]}),
+            ),
+            (
+                search(Value::Null),
+                json!({"method": "rrf", "weights": [1.0, 1.0000001e6]}),
+            ),
+            (
+                search(Value::Null),
+                json!({"method": "rrf", "rank_constant": 0}),
+            ),
+            (search(Value::Null), json!({"method": "borda"})),
+            (search(Value::Null), json!({"weights": [1.0, 1.0]})),
+            (search(Value::Null), json!({"method": "rrf", "k": 60})),
+        ],
+        [
+            Some("fusion"),
+            Some("fusion.weights"),
+            Some("fusion.weights[1]"),
+            Some("fusion.weights[1]"),
+            Some("fusion.rank_constant"),
+            Some("fusion.method"),
+            Some("fusion.method"),
+            None,
+        ],
+    ) {
         let mut body = body;
         body["fusion"] = fusion.clone();
         assert_eq!(
-            ask(&reader, body).await,
-            (400, json!({"error": "invalid_argument"})),
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
             "{fusion}"
         );
     }
@@ -618,8 +670,8 @@ async fn identity_write_api_fuses_the_sub_queries_of_a_query_as_it_asks_on_stora
         let mut body = search(Value::Null);
         body["rerank"] = rerank.clone();
         assert_eq!(
-            ask(&reader, body).await,
-            (400, json!({"error": "invalid_argument"})),
+            ask(&reader, body.clone()).await,
+            (400, invalid(None)),
             "{rerank}"
         );
     }
@@ -804,54 +856,74 @@ async fn identity_write_api_answers_sub_queries_with_their_own_filters_limits_an
     // do not take.
     let one = || sub("alpha", Value::Null, 1);
     let many: Vec<Value> = (0..17).map(|_| one()).collect();
-    for body in [
-        search(vec![]),
-        search(many),
-        search(vec![json!({"limit": 1})]),
-        search(vec![json!({"query": "alpha", "limit": 0})]),
-        search(vec![json!({"query": "alpha", "limit": 76})]),
-        search(vec![json!({"query": "alpha"})]),
-        search(vec![json!({"query": "alpha", "limit": 1, "exact": true})]),
-        search(vec![json!({"query": " ", "limit": 1})]),
-        search(vec![json!({"vector": [1.0], "limit": 1})]),
-        search(vec![sub(
-            "alpha",
-            json!({"field": "nope", "op": "eq", "value": 1}),
-            1,
-        )]),
-        search(vec![
-            sub("alpha", Value::Null, 3),
-            sub("bravo", Value::Null, 2),
-        ]),
-        {
-            let mut body = search(vec![one()]);
-            body["query"] = json!("alpha");
-            body
-        },
-        {
-            let mut body = search(vec![one()]);
-            body["queries"] = json!(["alpha", "bravo"]);
-            body
-        },
-        {
-            let mut body = search(vec![one()]);
-            body["exact"] = json!(true);
-            body
-        },
-        {
-            let mut body = search(vec![one()]);
-            body["limit"] = json!(2);
-            body
-        },
-        {
-            let mut body = search(vec![one(), one()]);
-            body["fusion"] = json!({"method": "rrf", "weights": [1.0]});
-            body
-        },
-    ] {
+    for (body, member) in paired(
+        [
+            search(vec![]),
+            search(many),
+            search(vec![json!({"limit": 1})]),
+            search(vec![json!({"query": "alpha", "limit": 0})]),
+            search(vec![json!({"query": "alpha", "limit": 76})]),
+            search(vec![json!({"query": "alpha"})]),
+            search(vec![json!({"query": "alpha", "limit": 1, "exact": true})]),
+            search(vec![json!({"query": " ", "limit": 1})]),
+            search(vec![json!({"vector": [1.0], "limit": 1})]),
+            search(vec![sub(
+                "alpha",
+                json!({"field": "nope", "op": "eq", "value": 1}),
+                1,
+            )]),
+            search(vec![
+                sub("alpha", Value::Null, 3),
+                sub("bravo", Value::Null, 2),
+            ]),
+            {
+                let mut body = search(vec![one()]);
+                body["query"] = json!("alpha");
+                body
+            },
+            {
+                let mut body = search(vec![one()]);
+                body["queries"] = json!(["alpha", "bravo"]);
+                body
+            },
+            {
+                let mut body = search(vec![one()]);
+                body["exact"] = json!(true);
+                body
+            },
+            {
+                let mut body = search(vec![one()]);
+                body["limit"] = json!(2);
+                body
+            },
+            {
+                let mut body = search(vec![one(), one()]);
+                body["fusion"] = json!({"method": "rrf", "weights": [1.0]});
+                body
+            },
+        ],
+        [
+            Some("sub_queries"),
+            Some("sub_queries"),
+            Some("sub_queries[0].query"),
+            Some("sub_queries[0].limit"),
+            Some("sub_queries[0].limit"),
+            Some("sub_queries[0].limit"),
+            None,
+            Some("sub_queries[0].query"),
+            None,
+            None,
+            None,
+            Some("sub_queries"),
+            Some("sub_queries"),
+            Some("exact"),
+            Some("limit"),
+            Some("fusion.weights"),
+        ],
+    ) {
         assert_eq!(
             ask(&reader, body.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{body}"
         );
     }
@@ -916,10 +988,12 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
         found.sort();
         found
     };
-    let refused = async |body: Value, contains: Value| {
+    let refused = async |body: Value, contains: Value, member: Option<&str>| {
+        let body = with(body, contains);
         assert_eq!(
-            ask(&reader, with(body, contains)).await,
-            (400, json!({"error": "invalid_argument"})),
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
+            "{body}"
         );
     };
     let text = json!({"query": "alpha"});
@@ -996,36 +1070,53 @@ async fn identity_write_api_narrows_a_query_by_the_tokens_of_a_full_text_attribu
     assert_eq!(found(text.clone(), cut).await, ["a", "b"]);
     // There is no `prefix` member. The attribute needs a full-text index, and a
     // condition has one text.
-    for contains in [
-        json!([{"attribute": "note", "all": "red sh", "prefix": true}]),
-        json!([{"attribute": "price", "all": "red"}]),
-        json!([{"attribute": "missing", "all": "red"}]),
-        json!([{"attribute": "note"}]),
-        json!([{"attribute": "note", "all": "red", "any": "blue"}]),
-        json!([{"attribute": "note", "all": " "}]),
-        json!([]),
-    ] {
-        refused(text.clone(), contains).await;
+    for (contains, member) in paired(
+        [
+            json!([{"attribute": "note", "all": "red sh", "prefix": true}]),
+            json!([{"attribute": "price", "all": "red"}]),
+            json!([{"attribute": "missing", "all": "red"}]),
+            json!([{"attribute": "note"}]),
+            json!([{"attribute": "note", "all": "red", "any": "blue"}]),
+            json!([{"attribute": "note", "all": " "}]),
+            json!([]),
+        ],
+        [
+            None,
+            None,
+            None,
+            Some("contains[0]"),
+            Some("contains[0]"),
+            Some("contains[0].all"),
+            Some("contains"),
+        ],
+    ) {
+        refused(text.clone(), contains, member).await;
     }
     // A listing has no ranking to narrow, `query_match` needs a text query, and
     // a sub-query has a ranking of its own.
     refused(
         json!({"order_by": [{"field": "root_id", "direction": "asc"}]}),
         json!([{"attribute": "note", "all": "red"}]),
+        Some("contains"),
     )
     .await;
     refused(
         json!({"sub_queries": [{"query": "alpha", "limit": 3}]}),
         json!([{"attribute": "note", "all": "red"}]),
+        Some("contains"),
     )
     .await;
-    for body in [
-        json!({"vector": vector(7, 1024), "output": "metadata", "query_match": "all"}),
-        json!({"sub_queries": [{"query": "alpha", "limit": 3}], "query_match": "all"}),
-    ] {
+    for (body, member) in paired(
+        [
+            json!({"vector": vector(7, 1024), "output": "metadata", "query_match": "all"}),
+            json!({"sub_queries": [{"query": "alpha", "limit": 3}], "query_match": "all"}),
+        ],
+        [Some("query_match"), Some("query_match")],
+    ) {
         assert_eq!(
-            ask(&reader, body).await,
-            (400, json!({"error": "invalid_argument"}))
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
+            "{body}"
         );
     }
 }
@@ -1212,42 +1303,63 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     let nine: Vec<Value> = (0..9)
         .map(|n| json!({"attribute": format!("a{n}")}))
         .collect();
-    for attributes in [
-        json!([{"attribute": "plain"}]),
-        json!([{"attribute": "price"}]),
-        json!([{"attribute": "missing"}]),
-        json!([{"attribute": "tags"}, {"attribute": "subject"}]),
-        json!([{"attribute": "subject"}, {"attribute": "subject"}]),
-        json!([by("subject", 0.0)]),
-        json!([by("subject", -1.0)]),
-        json!([by("subject", 1e-100)]),
-        json!([by("subject", 1e-7)]),
-        json!([by("subject", 100.5)]),
-        json!([]),
-        json!(nine),
-    ] {
+    for (attributes, member) in paired(
+        [
+            json!([{"attribute": "plain"}]),
+            json!([{"attribute": "price"}]),
+            json!([{"attribute": "missing"}]),
+            json!([{"attribute": "tags"}, {"attribute": "subject"}]),
+            json!([{"attribute": "subject"}, {"attribute": "subject"}]),
+            json!([by("subject", 0.0)]),
+            json!([by("subject", -1.0)]),
+            json!([by("subject", 1e-100)]),
+            json!([by("subject", 1e-7)]),
+            json!([by("subject", 100.5)]),
+            json!([]),
+            json!(nine),
+        ],
+        [
+            None,
+            None,
+            None,
+            None,
+            Some("query_attributes[1].attribute"),
+            Some("query_attributes[0].weight"),
+            Some("query_attributes[0].weight"),
+            Some("query_attributes[0].weight"),
+            Some("query_attributes[0].weight"),
+            Some("query_attributes[0].weight"),
+            Some("query_attributes"),
+            Some("query_attributes"),
+        ],
+    ) {
+        let body = json!({"query": "alpha", "output": "metadata", "query_attributes": attributes});
         assert_eq!(
-            ask(
-                &reader,
-                json!({"query": "alpha", "output": "metadata", "query_attributes": attributes})
-            )
-            .await,
-            (400, json!({"error": "invalid_argument"})),
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
             "{attributes}"
         );
     }
     // A ranking by attributes needs a text query, and a sub-query has its own.
-    for body in [
-        json!({"vector": vector(7, 1024), "output": "metadata",
+    for (body, member) in paired(
+        [
+            json!({"vector": vector(7, 1024), "output": "metadata",
                "query_attributes": [{"attribute": "subject"}]}),
-        json!({"order_by": [{"field": "root_id", "direction": "asc"}],
+            json!({"order_by": [{"field": "root_id", "direction": "asc"}],
                "query_attributes": [{"attribute": "subject"}]}),
-        json!({"sub_queries": [{"query": "alpha", "limit": 3}],
+            json!({"sub_queries": [{"query": "alpha", "limit": 3}],
                "query_attributes": [{"attribute": "subject"}]}),
-    ] {
+        ],
+        [
+            Some("query_attributes"),
+            Some("query_attributes"),
+            Some("query_attributes"),
+        ],
+    ) {
         assert_eq!(
-            ask(&reader, body).await,
-            (400, json!({"error": "invalid_argument"}))
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
+            "{body}"
         );
     }
 }
@@ -1325,10 +1437,10 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
     let body = json!({"settings": settings, "upserts": upserts});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &body).await.0, 200);
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
-    let refused = async |body: Value| {
+    let refused = async |body: Value, member: Option<&str>| {
         assert_eq!(
             ask(&reader, body.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{body}"
         );
     };
@@ -1440,23 +1552,40 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
     // Refused: other values, no text ranking, a sub-query, an n-gram index, every term
     // required, and more terms than the limit, whatever the number of attributes.
     for fuzziness in [json!(3), json!(-1), json!(1.5), json!("2"), json!("fuzzy")] {
-        refused(json!({"query": "retrieval", "query_fuzziness": fuzziness})).await;
+        refused(
+            json!({"query": "retrieval", "query_fuzziness": fuzziness}),
+            Some("query_fuzziness"),
+        )
+        .await;
     }
-    for body in [
-        json!({"vector": vector(7, 1024), "query_fuzziness": 1}),
-        json!({"order_by": [{"field": "root_id", "direction": "asc"}], "query_fuzziness": 1}),
-        json!({"sub_queries": [{"query": "retrieval", "limit": 3}], "query_fuzziness": 1}),
-        json!({"query": "retrieval", "query_fuzziness": 1,
+    for (body, member) in paired(
+        [
+            json!({"vector": vector(7, 1024), "query_fuzziness": 1}),
+            json!({"order_by": [{"field": "root_id", "direction": "asc"}], "query_fuzziness": 1}),
+            json!({"sub_queries": [{"query": "retrieval", "limit": 3}], "query_fuzziness": 1}),
+            json!({"query": "retrieval", "query_fuzziness": 1,
                "query_attributes": [{"attribute": "code"}]}),
-        json!({"query": "retrieval", "query_fuzziness": 1, "query_match": "all"}),
-        json!({"query": "retrieval", "query_fuzziness": 0, "query_match": "all"}),
-        json!({"query": "retrieval", "query_fuzziness": 0,
+            json!({"query": "retrieval", "query_fuzziness": 1, "query_match": "all"}),
+            json!({"query": "retrieval", "query_fuzziness": 0, "query_match": "all"}),
+            json!({"query": "retrieval", "query_fuzziness": 0,
                "query_attributes": [{"attribute": "code"}]}),
-        json!({"query": "retrieval", "phrase": {"text": "retrieval", "query_fuzziness": 1}}),
-        json!({"query": "retrieval",
+            json!({"query": "retrieval", "phrase": {"text": "retrieval", "query_fuzziness": 1}}),
+            json!({"query": "retrieval",
                "contains": [{"attribute": "title", "all": "retrieval", "query_fuzziness": 1}]}),
-    ] {
-        refused(body).await;
+        ],
+        [
+            Some("query_fuzziness"),
+            Some("query_fuzziness"),
+            Some("query_fuzziness"),
+            None,
+            Some("query_fuzziness"),
+            Some("query_fuzziness"),
+            None,
+            None,
+            None,
+        ],
+    ) {
+        refused(body, member).await;
     }
     let words = |count: usize| {
         let word = |n: usize| format!("word{}", char::from(b'a' + u8::try_from(n).unwrap() % 26));
@@ -1466,11 +1595,18 @@ async fn identity_write_api_finds_the_near_spellings_of_a_text_query_on_storage(
             .join(" ")
     };
     assert!(found(&words(32), json!(1), json!({})).await.is_empty());
-    refused(json!({"query": words(33), "query_fuzziness": 1})).await;
-    refused(json!({"query": words(17), "query_fuzziness": 1,
-                   "query_attributes": [{"attribute": "title"}, {"attribute": "searchable_text"}]}))
+    refused(json!({"query": words(33), "query_fuzziness": 1}), None).await;
+    refused(
+        json!({"query": words(17), "query_fuzziness": 1,
+                   "query_attributes": [{"attribute": "title"}, {"attribute": "searchable_text"}]}),
+        None,
+    )
     .await;
-    refused(json!({"queries": ["retrieval", words(33)], "query_fuzziness": "auto"})).await;
+    refused(
+        json!({"queries": ["retrieval", words(33)], "query_fuzziness": "auto"}),
+        None,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1518,13 +1654,14 @@ async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_s
         200
     );
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
-    let ask_with = async |mut body: Value, boosts: Value| {
+    let with = |mut body: Value, boosts: Value| {
         body["output"] = json!("metadata");
         if !boosts.is_null() {
             body["boosts"] = boosts;
         }
-        ask(&reader, body).await
+        body
     };
+    let ask_with = async |body: Value, boosts: Value| ask(&reader, with(body, boosts)).await;
     let views = json!({"function": "attribute", "attribute": "views", "weight": 2.0,
                        "midpoint": 100.0});
     let recent = json!({"function": "recency", "attribute": "seen", "weight": 2.0,
@@ -1583,46 +1720,71 @@ async fn identity_write_api_boosts_a_ranking_by_an_attribute_and_by_recency_on_s
     // 1000000, a midpoint above 0, an origin, and at most 8 of them. It does
     // not go with a listing, which has no ranking, or with sub-queries or a
     // fusion, which rank by their own rules.
-    let refused = [
-        json!([{"function": "recency", "attribute": "views", "weight": 1.0,
+    let refused = paired(
+        [
+            json!([{"function": "recency", "attribute": "views", "weight": 1.0,
                 "midpoint": "7d", "origin": "2026-11-23T00:00:00Z"}]),
-        json!([{"function": "attribute", "attribute": "seen", "weight": 1.0, "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "title", "weight": 1.0, "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "missing", "weight": 1.0, "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": -1.0, "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": 1000001.0,
+            json!([{"function": "attribute", "attribute": "seen", "weight": 1.0, "midpoint": 1.0}]),
+            json!([{"function": "attribute", "attribute": "title", "weight": 1.0, "midpoint": 1.0}]),
+            json!([{"function": "attribute", "attribute": "missing", "weight": 1.0, "midpoint": 1.0}]),
+            json!([{"function": "attribute", "attribute": "views", "weight": -1.0, "midpoint": 1.0}]),
+            json!([{"function": "attribute", "attribute": "views", "weight": 1000001.0,
                 "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": 0.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": -1.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": 1.0}]),
-        json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "0s",
+            json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": 0.0}]),
+            json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": -1.0}]),
+            json!([{"function": "attribute", "attribute": "views", "weight": 1.0}]),
+            json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "0s",
                 "origin": "2026-11-23T00:00:00Z"}]),
-        json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7",
+            json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7",
                 "origin": "2026-11-23T00:00:00Z"}]),
-        json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7d"}]),
-        json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7d",
+            json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7d"}]),
+            json!([{"function": "recency", "attribute": "seen", "weight": 1.0, "midpoint": "7d",
                 "origin": "yesterday"}]),
-        json!([{"function": "log", "attribute": "views", "weight": 1.0, "midpoint": 1.0}]),
-        json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": 1.0,
+            json!([{"function": "log", "attribute": "views", "weight": 1.0, "midpoint": 1.0}]),
+            json!([{"function": "attribute", "attribute": "views", "weight": 1.0, "midpoint": 1.0,
                 "extra": true}]),
-        json!([]),
-        Value::Array(vec![views.clone(); 9]),
-    ];
-    for boosts in refused {
+            json!([]),
+            Value::Array(vec![views.clone(); 9]),
+        ],
+        [
+            None,
+            None,
+            None,
+            None,
+            Some("boosts[0].weight"),
+            Some("boosts[0].weight"),
+            Some("boosts[0].midpoint"),
+            Some("boosts[0].midpoint"),
+            Some("boosts[0].midpoint"),
+            Some("boosts[0].midpoint"),
+            Some("boosts[0]"),
+            Some("boosts[0].origin"),
+            Some("boosts[0]"),
+            Some("boosts[0].function"),
+            None,
+            Some("boosts"),
+            Some("boosts"),
+        ],
+    );
+    for (boosts, member) in refused {
         assert_eq!(
             ask_with(text.clone(), boosts.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{boosts}"
         );
     }
-    for body in [
-        json!({"order": "updated_at"}),
-        json!({"sub_queries": [{"query": "alpha", "limit": 3}]}),
-        json!({"queries": ["alpha", "bravo"], "fusion": {"method": "rrf"}}),
-    ] {
+    for (body, member) in paired(
+        [
+            json!({"order": "updated_at"}),
+            json!({"sub_queries": [{"query": "alpha", "limit": 3}]}),
+            json!({"queries": ["alpha", "bravo"], "fusion": {"method": "rrf"}}),
+        ],
+        [Some("boosts"), Some("boosts"), Some("boosts")],
+    ) {
         assert_eq!(
-            ask_with(body, json!([views])).await,
-            (400, json!({"error": "invalid_argument"}))
+            ask_with(body.clone(), json!([views])).await,
+            (400, invalid(member)),
+            "{body}"
         );
     }
 }
@@ -1668,13 +1830,14 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
         200
     );
     let reader = super::http_reader::Reader::start_http(&config, &root).await;
-    let ask_with = async |mut body: Value, members: Value| {
+    let with = |mut body: Value, members: Value| {
         body["output"] = json!("metadata");
         for (name, member) in members.as_object().into_iter().flatten() {
             body[name] = member.clone();
         }
-        ask(&reader, body).await
+        body
     };
+    let ask_with = async |body: Value, members: Value| ask(&reader, with(body, members)).await;
     let by_kind = json!([{"attribute": "kind", "max": 2}]);
     let by_lang = json!([{"attribute": "lang", "max": 2}]);
     let both = json!([{"attribute": "kind", "max": 2}, {"attribute": "lang", "max": 2}]);
@@ -1727,36 +1890,55 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
     // members go with neither a listing nor `queries` nor `sub_queries`.
     let text = json!({"query": "alpha", "limit": 5});
     let cap = |attribute: &str, max: Value| json!([{"attribute": attribute, "max": max}]);
-    let refused = [
-        cap("views", json!(1)),
-        cap("missing", json!(1)),
-        cap("updated_at", json!(1)),
-        cap("kind", json!(0)),
-        cap("kind", json!(76)),
-        cap("kind", json!(-1)),
-        cap("kind", json!("2")),
-        json!([{"attribute": "kind"}]),
-        json!([{"attribute": "kind", "max": 1, "extra": true}]),
-        json!([{"attribute": "kind", "max": 1}, {"attribute": "kind", "max": 2}]),
-        json!([]),
-        json!([{"attribute": "kind", "max": 1}, {"attribute": "lang", "max": 1},
+    let refused = paired(
+        [
+            cap("views", json!(1)),
+            cap("missing", json!(1)),
+            cap("updated_at", json!(1)),
+            cap("kind", json!(0)),
+            cap("kind", json!(76)),
+            cap("kind", json!(-1)),
+            cap("kind", json!("2")),
+            json!([{"attribute": "kind"}]),
+            json!([{"attribute": "kind", "max": 1, "extra": true}]),
+            json!([{"attribute": "kind", "max": 1}, {"attribute": "kind", "max": 2}]),
+            json!([]),
+            json!([{"attribute": "kind", "max": 1}, {"attribute": "lang", "max": 1},
                {"attribute": "author", "max": 1}, {"attribute": "project", "max": 1},
                {"attribute": "source_type", "max": 1}]),
-    ];
-    for caps in refused {
+        ],
+        [
+            None,
+            None,
+            None,
+            Some("caps[0].max"),
+            Some("caps[0].max"),
+            Some("caps[0].max"),
+            Some("caps[0].max"),
+            Some("caps[0].max"),
+            None,
+            Some("caps[1].attribute"),
+            Some("caps"),
+            Some("caps"),
+        ],
+    );
+    for (caps, member) in refused {
         assert_eq!(
             ask_with(text.clone(), json!({"caps": caps})).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{caps}"
         );
     }
-    for members in [
-        json!({"group_documents": "no"}),
-        json!({"group_documents": 1}),
-    ] {
+    for (members, member) in paired(
+        [
+            json!({"group_documents": "no"}),
+            json!({"group_documents": 1}),
+        ],
+        [Some("group_documents"), Some("group_documents")],
+    ) {
         assert_eq!(
             ask_with(text.clone(), members.clone()).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{members}"
         );
     }
@@ -1776,10 +1958,13 @@ async fn identity_write_api_caps_the_hits_per_attribute_value_on_storage() {
         json!({"queries": ["alpha", "bravo"], "fusion": {"method": "rrf"}}),
         json!({"sub_queries": [{"query": "alpha", "limit": 3}]}),
     ] {
-        for members in [json!({"caps": by_kind}), json!({"group_documents": false})] {
+        for (members, member) in paired(
+            [json!({"caps": by_kind}), json!({"group_documents": false})],
+            [Some("caps"), Some("group_documents")],
+        ) {
             assert_eq!(
                 ask_with(body.clone(), members.clone()).await,
-                (400, json!({"error": "invalid_argument"})),
+                (400, invalid(member)),
                 "{body} {members}"
             );
         }
@@ -1896,16 +2081,25 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     assert_eq!(documents(&last_request()), texts);
 
     // Anything else is refused, before any call.
-    for rerank in [
-        json!({"attribute": "price"}),
-        json!({"attribute": "nope"}),
-        json!({"query": ""}),
-        json!({"enabled": "yes"}),
-        json!({"other": 1}),
-    ] {
+    for (rerank, member) in paired(
+        [
+            json!({"attribute": "price"}),
+            json!({"attribute": "nope"}),
+            json!({"query": ""}),
+            json!({"enabled": "yes"}),
+            json!({"other": 1}),
+        ],
+        [
+            None,
+            None,
+            Some("rerank.query"),
+            Some("rerank.enabled"),
+            None,
+        ],
+    ) {
         assert_eq!(
             ask(&reader, search(rerank.clone())).await,
-            (400, json!({"error": "invalid_argument"})),
+            (400, invalid(member)),
             "{rerank}"
         );
     }
@@ -2488,10 +2682,12 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
         found.sort();
         found
     };
-    let refused = async |body: Value, phrase: Value| {
+    let refused = async |body: Value, phrase: Value, member: Option<&str>| {
+        let body = with(body, phrase);
         assert_eq!(
-            ask(&reader, with(body, phrase)).await,
-            (400, json!({"error": "invalid_argument"})),
+            ask(&reader, body.clone()).await,
+            (400, invalid(member)),
+            "{body}"
         );
     };
     let text = json!({"query": "alpha"});
@@ -2517,25 +2713,38 @@ async fn identity_write_api_requires_a_phrase_of_the_text_on_storage() {
     // A phrase has a text of at most 4096 bytes and a slop of 0, and it names
     // nothing else; there is no ranking in a listing to narrow, and a
     // sub-query has its own.
-    for phrase in [
-        json!({"text": ""}),
-        json!({"text": " "}),
-        json!({"text": "alpha beta", "slop": 1}),
-        json!({"text": "alpha beta", "slop": 17}),
-        json!({"text": "alpha beta", "slop": -1}),
-        json!({"text": "alpha beta", "attribute": "title"}),
-        json!({"slop": 1}),
-    ] {
-        refused(text.clone(), phrase).await;
+    for (phrase, member) in paired(
+        [
+            json!({"text": ""}),
+            json!({"text": " "}),
+            json!({"text": "alpha beta", "slop": 1}),
+            json!({"text": "alpha beta", "slop": 17}),
+            json!({"text": "alpha beta", "slop": -1}),
+            json!({"text": "alpha beta", "attribute": "title"}),
+            json!({"slop": 1}),
+        ],
+        [
+            Some("phrase.text"),
+            Some("phrase.text"),
+            Some("phrase.slop"),
+            Some("phrase.slop"),
+            Some("phrase.slop"),
+            None,
+            Some("phrase.text"),
+        ],
+    ) {
+        refused(text.clone(), phrase, member).await;
     }
     refused(
         json!({"order_by": [{"field": "root_id", "direction": "asc"}]}),
         json!({"text": "alpha beta"}),
+        Some("phrase"),
     )
     .await;
     refused(
         json!({"sub_queries": [{"query": "alpha", "limit": 3}]}),
         json!({"text": "alpha beta"}),
+        Some("phrase"),
     )
     .await;
 }
@@ -2568,8 +2777,9 @@ async fn identity_write_api_refuses_a_phrase_on_a_namespace_without_positions_on
         let mut phrase = ranking.clone();
         phrase["phrase"] = json!({"text": "alpha beta"});
         assert_eq!(
-            ask(&reader, phrase).await,
-            (400, json!({"error": "invalid_argument"}))
+            ask(&reader, phrase.clone()).await,
+            (400, invalid(None)),
+            "{phrase}"
         );
     }
 }
