@@ -32,9 +32,9 @@ impl std::fmt::Debug for AdminState {
         f.write_str("AdminState(<redacted>)")
     }
 }
-/// The longest bearer token the administration takes: a longer one is refused
-/// before it takes capacity or reads the published keys.
-const MAX_BEARER_BYTES: usize = 8192;
+/// The longest bearer token the writer's routes take, as the reader's: a longer
+/// one is refused before it takes capacity or reads the published keys.
+pub(crate) const MAX_BEARER_BYTES: usize = 16 * 1024;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
 }
@@ -50,9 +50,10 @@ fn token_tag(value: &str) -> Result<hmac::Tag> {
 #[allow(clippy::print_stderr)]
 fn failed(resource: Option<&str>, error: ScimError) -> Response {
     eprintln!(
-        "writer_service event=scim_failed status={} code={}{}",
+        "writer_service event=scim_failed status={} code={}{}{}",
         error.status,
         error.code.unwrap_or(error.kind),
+        crate::StorageCause::field(error.cause),
         resource.map_or(String::new(), |r| format!(" resource={r}"))
     );
     self::error(error)
@@ -161,7 +162,7 @@ fn namespace_config(state: &AdminState, name: &str) -> std::result::Result<Confi
 
 /// Admits the request of a namespace route: an API key with the `admin` role
 /// in `config`'s namespace, and the body, bounded. The permit is the request's
-/// capacity, held until its work is done.
+/// capacity, held until its work is done, and taken only for an admitted key.
 async fn admitted(
     state: &AdminState,
     request: Request,
@@ -171,10 +172,10 @@ async fn admitted(
     else {
         return Err(ApiError::UNAUTHORIZED);
     };
+    admin_key(&state.keys, config, &secret).await?;
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return Err(ApiError::BUSY);
     };
-    admin_key(&state.keys, config, &secret).await?;
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         axum::body::to_bytes(request.into_body(), 4096),
@@ -197,7 +198,7 @@ async fn delete_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = fyrr_core::mcp::decode_bytes::<fyrr_core::http_api::DeleteNamespaceRequest>(&bytes)
-        .ok_or(ApiError::BODY_INVALID)?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
         return Err(ApiError::NOT_FOUND);
     }
@@ -226,7 +227,7 @@ async fn patch_namespace(
     let config = namespace_config(&state, &name)?;
     let (permit, bytes) = admitted(&state, request, &config).await?;
     let body = fyrr_core::mcp::decode_bytes::<fyrr_core::http_api::PatchNamespaceRequest>(&bytes)
-        .ok_or(ApiError::BODY_INVALID)?;
+        .map_err(|_| ApiError::BODY_INVALID)?;
     if name != config.namespace.name {
         return Err(ApiError::NOT_FOUND);
     }

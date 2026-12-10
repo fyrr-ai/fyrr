@@ -254,8 +254,9 @@ pub(super) fn storage(config: &Path) -> PathBuf {
 }
 
 /// A debug build's writer that refuses to read a file back to take its digest:
-/// a publication that needs one fails `file_inventory_unavailable`.
-pub(super) const NO_READ_BACK: (&str, &str) = ("FYRR_TEST_NO_READ_BACK", "1");
+/// a publication that needs one fails, and its writes are not published. Each
+/// try logs `event=commit_failed code=file_inventory_unavailable` on stderr.
+pub(super) const NO_READ_BACK: (&str, &str) = (fyrr_core::knobs::Knob::NoReadBack.variable(), "1");
 
 /// Every file the served publication lists has the size and digest of its bytes
 /// in storage ([`fyrr_core::pages`]), on local storage, and each one above the
@@ -413,6 +414,24 @@ pub(super) fn vector(n: usize, dimensions: usize) -> Vec<f32> {
     (0..dimensions)
         .map(|d| (((n + 3000) * (d + 5)) as f32).sin())
         .collect()
+}
+
+/// The answer of a JSON route that refuses its body as `invalid_argument`,
+/// naming `member` when the arguments name one; none when the namespace
+/// refuses them.
+pub(super) fn invalid(member: Option<&str>) -> Value {
+    match member {
+        Some(member) => json!({"error": "invalid_argument", "member": member}),
+        None => json!({"error": "invalid_argument"}),
+    }
+}
+
+/// Each of `items` with the member its refusal names, one for one.
+pub(super) fn paired<T, const N: usize>(
+    items: [T; N],
+    members: [Option<&'static str>; N],
+) -> impl Iterator<Item = (T, Option<&'static str>)> {
+    items.into_iter().zip(members)
 }
 
 /// `POST /v1/namespaces/dense-fixture/query` as the read key.

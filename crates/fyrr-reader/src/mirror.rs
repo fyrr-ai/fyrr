@@ -66,32 +66,33 @@ fn directory_claims(directory: &std::path::Path) -> Arc<Claims> {
 static PIN_CONFLICTS_LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
+/// Test-only hooks and counters shared by every handle on one mirror.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct MirrorTestHooks {
+    sample_read: Arc<crate::serve::TestGate>,
+    verified_read: Arc<crate::serve::TestGate>,
+    sweep_runs: Arc<AtomicU64>,
+    room_probes: Arc<RoomProbes>,
+    /// Holds the next write of a download until released, for tests.
+    write_hold: Arc<WriteHold>,
+    /// Holds the next sweep or eviction walk of the directory, for tests.
+    walk_hold: Arc<WriteHold>,
+    /// Makes reading a checksum proof fail, for tests.
+    checksum_read_fails: Arc<AtomicBool>,
+    /// Interrupts the next read of a file being verified once, after its first bytes, for tests.
+    data_read_interrupted: Arc<AtomicBool>,
+    /// The digests of files that verification computed, for tests.
+    digests: Arc<AtomicU64>,
+    /// Times the host lock was found held and polled again, for tests.
+    host_polls: Arc<AtomicU64>,
+}
+
 /// The state every handle on one mirror shares.
 #[derive(Debug)]
 struct Shared {
     #[cfg(test)]
-    sample_read: Arc<crate::serve::TestGate>,
-    #[cfg(test)]
-    verified_read: Arc<crate::serve::TestGate>,
-    #[cfg(test)]
-    sweep_runs: Arc<AtomicU64>,
-    #[cfg(test)]
-    room_probes: Arc<RoomProbes>,
-    /// Holds the next write of a download until released, for tests.
-    #[cfg(test)]
-    write_hold: Arc<WriteHold>,
-    /// Holds the next sweep or eviction walk of the directory, for tests.
-    #[cfg(test)]
-    walk_hold: Arc<WriteHold>,
-    /// Makes reading a checksum proof fail, for tests.
-    #[cfg(test)]
-    checksum_read_fails: Arc<AtomicBool>,
-    /// Interrupts the next read of a file being verified once, after its first bytes, for tests.
-    #[cfg(test)]
-    data_read_interrupted: Arc<AtomicBool>,
-    /// The digests of files that verification computed, for tests.
-    #[cfg(test)]
-    digests: Arc<AtomicU64>,
+    test: MirrorTestHooks,
     directory: PathBuf,
     max_bytes: u64,
     /// A data file up to this size is downloaded whole on its first read.
@@ -101,9 +102,6 @@ struct Shared {
     /// there and taken before the host lock: tasks of one process queue here,
     /// and only processes poll the `flock`.
     lock: Arc<tokio::sync::Mutex<()>>,
-    /// Times the host lock was found held and polled again, for tests.
-    #[cfg(test)]
-    host_polls: Arc<AtomicU64>,
     totals: IoCounters,
     reported: Arc<ReportedBytes>,
     verified: std::sync::Mutex<BTreeMap<PathBuf, CachedFile>>,
@@ -618,30 +616,12 @@ impl MirrorStore {
         Ok(Self {
             shared: Arc::new(Shared {
                 #[cfg(test)]
-                sample_read: Arc::default(),
-                #[cfg(test)]
-                verified_read: Arc::default(),
-                #[cfg(test)]
-                sweep_runs: Arc::default(),
-                #[cfg(test)]
-                room_probes: Arc::default(),
-                #[cfg(test)]
-                write_hold: Arc::default(),
-                #[cfg(test)]
-                walk_hold: Arc::default(),
-                #[cfg(test)]
-                checksum_read_fails: Arc::default(),
-                #[cfg(test)]
-                data_read_interrupted: Arc::default(),
-                #[cfg(test)]
-                digests: Arc::default(),
+                test: MirrorTestHooks::default(),
                 directory,
                 max_bytes,
                 whole_bytes: range::WHOLE_FILE_BYTES,
                 oversized: std::sync::Mutex::default(),
                 lock,
-                #[cfg(test)]
-                host_polls: Arc::default(),
                 totals: IoCounters::default(),
                 reported,
                 verified: std::sync::Mutex::default(),
@@ -776,7 +756,7 @@ impl MirrorStore {
                 Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     #[cfg(test)]
-                    self.shared.host_polls.fetch_add(1, Ordering::SeqCst);
+                    self.shared.test.host_polls.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
                 Err(std::fs::TryLockError::Error(error)) => return Err(error),
@@ -930,7 +910,7 @@ impl MirrorStore {
     }
     async fn sweep(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
-        self.shared.sweep_runs.fetch_add(1, Ordering::SeqCst);
+        self.shared.test.sweep_runs.fetch_add(1, Ordering::SeqCst);
         let locked = self.locked().await?;
         self.under(locked, move |mirror| {
             mirror.sweep_locked(preserve_last_cache)
@@ -941,7 +921,7 @@ impl MirrorStore {
     /// The body of [`Self::sweep`]; the caller holds the global locks.
     fn sweep_locked(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
-        self.shared.walk_hold.wait(false);
+        self.shared.test.walk_hold.wait(false);
         let allowed = self.live_files()?;
         crate::sync::lock(&self.shared.claims).retain(|name, _| allowed.contains(name));
         if preserve_last_cache && allowed.is_empty() {
@@ -1040,7 +1020,7 @@ impl MirrorStore {
     /// The gate a test holds a sampled read at.
     #[cfg(test)]
     pub(crate) fn sample_read(&self) -> Arc<crate::serve::TestGate> {
-        self.shared.sample_read.clone()
+        self.shared.test.sample_read.clone()
     }
     /// Separate a worker's counters while sharing the immutable-file miss lock.
     pub fn worker(&self) -> Self {
@@ -1110,7 +1090,7 @@ impl MirrorStore {
             }
         }
         #[cfg(test)]
-        self.shared.verified_read.wait_once().await;
+        self.shared.test.verified_read.wait_once().await;
         Ok(Some((file, metadata)))
     }
 
@@ -1173,7 +1153,7 @@ impl MirrorStore {
                 let mut text = Vec::new();
                 let read = proof.read_to_end(&mut text);
                 #[cfg(test)]
-                let read = if self.shared.checksum_read_fails.load(Ordering::Relaxed) {
+                let read = if self.shared.test.checksum_read_fails.load(Ordering::Relaxed) {
                     Err(std::io::Error::other("injected read error"))
                 } else {
                     read
@@ -1185,12 +1165,13 @@ impl MirrorStore {
             Err(error) => return Err(error),
         };
         #[cfg(test)]
-        self.shared.digests.fetch_add(1, Ordering::SeqCst);
+        self.shared.test.digests.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         let digest = crate::file_digest::sha256(&mut InterruptedOnce {
             file: &mut file,
             pending: self
                 .shared
+                .test
                 .data_read_interrupted
                 .swap(false, Ordering::SeqCst),
             read: false,

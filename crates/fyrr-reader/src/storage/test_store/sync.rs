@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 
 fn record(mut value: serde_json::Value) -> std::io::Result<()> {
-    let Some(log) = std::env::var_os("FYRR_TEST_SYNC_LOG") else {
+    let Some(log) = std::env::var_os(fyrr_core::knobs::Knob::SyncLog.variable()) else {
         return Ok(());
     };
     // Which process flushed matters: a publisher must persist what it
@@ -49,7 +49,7 @@ pub(crate) fn publishing(
     staged: &Path,
     payload: &object_store::PutPayload,
 ) -> std::io::Result<()> {
-    if std::env::var_os("FYRR_TEST_SYNC_LOG").is_none() {
+    if std::env::var_os(fyrr_core::knobs::Knob::SyncLog.variable()).is_none() {
         return Ok(());
     }
     let bytes: Vec<_> = payload

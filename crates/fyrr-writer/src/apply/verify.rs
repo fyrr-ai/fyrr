@@ -19,10 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const PAGE_ROOTS: usize = 10_000;
 /// The roots a page takes whatever their rows: a page of [`verify_publication`]
 /// holds what it found of each, the IDs of its rows too.
-const PAGE_MIN_ROOTS: usize = 1_000;
+pub(super) const PAGE_MIN_ROOTS: usize = 1_000;
 /// The rows past which a page of more than [`PAGE_MIN_ROOTS`] roots ends: those of
 /// 1,000 documents of 50 rows each.
-const PAGE_ROWS: u64 = 50_000;
+pub(super) const PAGE_ROWS: u64 = 50_000;
 
 /// `roots` in the pages that one scan each reads: at most [`PAGE_ROOTS`] roots,
 /// and past [`PAGE_MIN_ROOTS`] no more than [`PAGE_ROWS`] by the `rows` of each.

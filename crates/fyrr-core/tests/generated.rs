@@ -124,7 +124,9 @@ fn contract_fixtures() -> Vec<GeneratedFile> {
 }
 
 fn mcp_examples() -> Vec<GeneratedFile> {
-    use fyrr_core::mcp::{FetchOutput, ListFiltersOutput, MCP_CONTRACT_VERSION, SearchOutput};
+    use fyrr_core::mcp::{
+        AggregateOutput, FetchOutput, ListFiltersOutput, MCP_CONTRACT_VERSION, SearchOutput,
+    };
     macro_rules! example {
         ($type:ty, $path:literal) => {{
             let mut value: serde_json::Value =
@@ -147,6 +149,10 @@ fn mcp_examples() -> Vec<GeneratedFile> {
         example!(
             ListFiltersOutput,
             "fixtures/mcp/examples/list-filters-output.json"
+        ),
+        example!(
+            AggregateOutput,
+            "fixtures/mcp/examples/aggregate-output.json"
         ),
     ]
 }

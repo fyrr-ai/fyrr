@@ -1,18 +1,21 @@
 use super::*;
 
-pub(super) fn tool_error(code: ReaderError) -> CallToolResult {
+/// The tool error of `code`, and of the member of the arguments that failed
+/// when `invalid_argument` names one.
+pub(super) fn tool_error(code: ReaderError, member: Option<&Member>) -> CallToolResult {
     let code = code.mcp_code();
     CallToolResult::structured_error(json!(ToolError {
         code,
         message: code.meaning().into(),
         retryable: code.retryable(),
+        member: member.map(|member| member.as_str().to_owned()),
     }))
 }
 /// The MCP tool result of an answer of the scheduler.
 pub(super) fn tool_result(answer: Result<Value>) -> CallToolResult {
     match answer {
         Ok(value) => CallToolResult::structured(value),
-        Err(code) => tool_error(code),
+        Err(code) => tool_error(code, None),
     }
 }
 /// A typed answer as JSON.
@@ -27,59 +30,43 @@ enum Answer {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum ToolCall {
-    Search(Box<SearchInput>),
+    /// The `search` tool, with no member besides its arguments, or the JSON
+    /// `query` route.
+    Search(Box<QueryRequest>),
     Fetch(FetchInput),
     ListFilters(ListFiltersInput),
     Aggregate(Box<AggregateInput>),
     /// `POST /v1/namespaces/{namespace}/recall`: no MCP tool, so `parse` never
-    /// makes it; `recall` does.
+    /// makes it.
     Recall(Box<RecallInput>),
     /// `GET /v1/namespaces/{namespace}`: no MCP tool, so `parse` never makes it.
     Report,
 }
 
 impl ToolCall {
-    pub(crate) fn parse(name: &str, args: Value) -> Result<Self> {
+    /// The call of the MCP tool `name`, validated.
+    pub(crate) fn parse(name: &str, args: Value) -> Result<Self, Refused> {
+        use fyrr_core::mcp::decode;
         let call = match name {
-            "search" => Self::Search(Box::new(
-                fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?,
-            )),
-            "fetch" => Self::Fetch(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?),
-            "list_filters" => {
-                Self::ListFilters(fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?)
-            }
-            "aggregate" => Self::Aggregate(Box::new(
-                fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?,
-            )),
-            _ => return Err(InvalidArgument),
+            "search" => Self::Search(Box::new(QueryRequest::from(decode::<SearchInput>(args)?))),
+            "fetch" => Self::Fetch(decode(args)?),
+            "list_filters" => Self::ListFilters(decode(args)?),
+            "aggregate" => Self::Aggregate(Box::new(decode(args)?)),
+            _ => return Err(Refused::default()),
         };
-        match &call {
-            Self::Search(args) => args.validate().map_err(|_| InvalidArgument)?,
-            Self::Fetch(args) => args.validate().map_err(|_| InvalidArgument)?,
-            Self::ListFilters(args) => args.validate().map_err(|_| InvalidArgument)?,
-            Self::Aggregate(args) => args.validate().map_err(|_| InvalidArgument)?,
-            // `recall` validated its own arguments.
-            Self::Recall(_) | Self::Report => {}
-        }
-        Ok(call)
+        call.validated()
     }
-    /// The call of the JSON `query` route: the `search` arguments and the
-    /// members that are no tool arguments, validated together.
-    pub(crate) fn query(args: Value) -> Result<Self> {
-        if !fyrr_core::mcp::arrays_fit::<fyrr_core::http_api::QueryRequest>(&args) {
-            return Err(InvalidArgument);
-        }
-        let (members, args) = fyrr_core::mcp::QueryMembers::split(args).ok_or(InvalidArgument)?;
-        let mut search: SearchInput = serde_json::from_value(args).map_err(|_| InvalidArgument)?;
-        search.members = members;
-        search.validate().map_err(|_| InvalidArgument)?;
-        Ok(Self::Search(Box::new(search)))
-    }
-    /// The call of the JSON `recall` route.
-    pub(crate) fn recall(args: Value) -> Result<Self> {
-        let args: RecallInput = fyrr_core::mcp::decode(args).ok_or(InvalidArgument)?;
-        args.validate().map_err(|_| InvalidArgument)?;
-        Ok(Self::Recall(Box::new(args)))
+    /// The call, when its arguments are valid.
+    pub(crate) fn validated(self) -> Result<Self, Refused> {
+        match &self {
+            Self::Search(args) => args.validate(),
+            Self::Fetch(args) => args.validate(),
+            Self::ListFilters(args) => args.validate(),
+            Self::Aggregate(args) => args.validate(),
+            Self::Recall(args) => args.validate(),
+            Self::Report => Ok(()),
+        }?;
+        Ok(self)
     }
     /// The fixed name of the tool or route, for the operator's log.
     pub(crate) const fn name(&self) -> &'static str {
@@ -94,7 +81,7 @@ impl ToolCall {
     }
     pub(crate) fn deadline_ms(&self) -> u32 {
         match self {
-            Self::Search(args) => args.deadline_ms,
+            Self::Search(args) => args.search.deadline_ms,
             Self::Fetch(args) => args.deadline_ms,
             Self::ListFilters(args) => args.deadline_ms,
             Self::Aggregate(args) => args.deadline_ms,
@@ -235,6 +222,10 @@ impl McpService {
     pub(crate) async fn closed(&self) {
         self.sender.closed().await;
     }
+    /// Whether the scheduler has stopped taking requests.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
     pub(crate) fn cancel(&self, subject: &str, id: &RequestId) {
         if let Ok(registry) = self.cancellations.lock()
             && let Some(token) = registry.get(&(subject.to_owned(), id.clone()))
@@ -338,7 +329,7 @@ impl McpService {
     }
     pub(crate) async fn publication(&self) -> Value {
         let mut readiness = self.publication.read().await.clone();
-        if self.sender.is_closed() {
+        if self.is_closed() {
             readiness.ready = false;
         }
         readiness.into_wire()
@@ -421,16 +412,16 @@ impl ServerHandler for McpService {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let subject = from_http::<crate::auth::AuthenticatedSubject>(&context.extensions);
         if self.http && subject.is_none() {
-            return tool_response(tool_error(AuthorizationUnavailable));
+            return tool_response(tool_error(AuthorizationUnavailable, None));
         }
         let arrived = from_http::<Instant>(&context.extensions)
             .or_else(|| context.extensions.get::<Instant>().copied())
             .unwrap_or_else(Instant::now);
         let parsed = context
             .extensions
-            .get::<Result<ToolCall>>()
+            .get::<Result<ToolCall, Refused>>()
             .cloned()
-            .or_else(|| from_http::<Result<ToolCall>>(&context.extensions));
+            .or_else(|| from_http::<Result<ToolCall, Refused>>(&context.extensions));
         let call = match parsed.unwrap_or_else(|| {
             ToolCall::parse(
                 &request.name,
@@ -438,20 +429,22 @@ impl ServerHandler for McpService {
             )
         }) {
             Ok(call) => call,
-            Err(code) => return tool_response(tool_error(code)),
+            Err(refused) => {
+                return tool_response(tool_error(InvalidArgument, refused.member.as_ref()));
+            }
         };
         let permit = if let Some(slot) = context.extensions.get::<StdioAdmissionSlot>() {
             match &slot.permit {
                 Some(p) => p.clone(),
                 None => {
-                    return tool_response(tool_error(Busy));
+                    return tool_response(tool_error(Busy, None));
                 }
             }
         } else {
             match self.slots.clone().try_acquire_owned() {
                 Ok(p) => Arc::new(p),
                 Err(_) => {
-                    return tool_response(tool_error(Busy));
+                    return tool_response(tool_error(Busy, None));
                 }
             }
         };
@@ -478,7 +471,7 @@ impl ServerHandler for McpService {
                     rmcp::ErrorData::internal_error("authorization_unavailable", None)
                 })?;
                 if registry.contains_key(&key) {
-                    return tool_response(tool_error(InvalidArgument));
+                    return tool_response(tool_error(InvalidArgument, None));
                 }
                 registry.insert(key.clone(), context.ct.clone());
                 let registration = CancellationRegistration {

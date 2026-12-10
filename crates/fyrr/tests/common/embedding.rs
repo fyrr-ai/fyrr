@@ -22,6 +22,8 @@ pub struct State {
     rejected: Mutex<BTreeSet<String>>,
     /// Texts the provider refuses with `401`, as for a key it does not take.
     refused: Mutex<BTreeSet<String>>,
+    /// The client ends of the connections that sent a request.
+    peers: Mutex<BTreeSet<std::net::SocketAddr>>,
 }
 
 #[derive(Debug)]
@@ -54,12 +56,14 @@ impl Provider {
                 let app = axum::Router::new()
                     .route("/v1/embeddings/models", axum::routing::get(models))
                     .route("/v1/embeddings", axum::routing::post(embeddings))
+                    .layer(axum::middleware::from_fn_with_state(shared.clone(), peer))
                     .with_state(Arc::new(Service {
                         state: shared,
                         model,
                         registered_only,
                     }));
                 let socket = tokio::net::TcpListener::from_std(socket).unwrap();
+                let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
                 tokio::select! {
                     result = axum::serve(socket, app).into_future() => result.unwrap(),
                     _ = stopped => {},
@@ -72,6 +76,16 @@ impl Provider {
             stop: Some(stop),
             thread: Some(thread),
         }
+    }
+
+    /// The model catalog calls.
+    pub fn catalog_calls(&self) -> usize {
+        self.state.models.load(Ordering::SeqCst)
+    }
+
+    /// The connections that sent a request.
+    pub fn connections(&self) -> usize {
+        self.state.peers.lock().unwrap().len()
     }
 
     pub fn calls(&self) -> usize {
@@ -127,6 +141,17 @@ impl Drop for Provider {
         let _ = self.stop.take().unwrap().send(());
         self.thread.take().unwrap().join().unwrap();
     }
+}
+
+/// Keeps the client end of the connection of each request.
+async fn peer(
+    axum::extract::State(state): axum::extract::State<Arc<State>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    state.peers.lock().unwrap().insert(peer);
+    next.run(request).await
 }
 
 struct Service {

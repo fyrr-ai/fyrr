@@ -8,9 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES};
+use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES, embedding_role_fits};
 use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
-use crate::limits::{Json, MAX_REVISION_BYTES, check_digest, check_id, check_text, digest_json};
+use crate::limits::{
+    Json, MAX_REVISION_BYTES, check_digest, check_id, check_object_key, check_text, digest_json,
+};
 use crate::version::{Contract, SchemaVersion};
 
 /// The envelope contract version written by this build.
@@ -250,7 +252,9 @@ pub struct PreparedFragment {
     pub rows: u64,
     /// Data files, relative to the namespace dataset root.
     pub files: Vec<FileRef>,
-    /// Lance's own fragment description, opaque to fyrr.
+    /// Lance's own fragment description. The committer refuses one that reads
+    /// any file but `files`, in their order, or has a base path, a deletion file
+    /// or an overlay.
     pub lance_fragment: serde_json::Value,
     /// SHA-256 of the files' digests, in order.
     pub digest: String,
@@ -319,7 +323,7 @@ impl EmbeddingSettings {
     /// A tuple avoids JSON object-order differences between feature graphs.
     pub fn fingerprint(&self, model: &str, dimensions: u32) -> String {
         digest_json(
-            &serde_json::json!([
+            &(
                 "embedding-profile-v1",
                 model,
                 dimensions,
@@ -327,13 +331,13 @@ impl EmbeddingSettings {
                 // The prefix both roles shared, which is gone: every other
                 // profile keeps its fingerprint, and the vectors cached under it.
                 "",
-                self.roles.document.prefix,
-                self.roles.document.input_type,
-                self.roles.query.prefix,
-                self.roles.query.input_type,
+                self.roles.document.prefix.as_deref(),
+                self.roles.document.input_type.as_deref(),
+                self.roles.query.prefix.as_deref(),
+                self.roles.query.input_type.as_deref(),
                 self.send_dimensions,
-                "exact-utf8"
-            ]),
+                "exact-utf8",
+            ),
             Json::Compact,
         )
     }
@@ -343,7 +347,7 @@ impl EmbeddingIdentity {
     pub fn validate_profile(&self) -> Result<(), String> {
         check_digest("embedding.fingerprint", &self.fingerprint)?;
         if self.model.is_empty()
-            || self.model.len() > 512
+            || self.model.len() as u64 > crate::config::MODEL_MAX_BYTES
             || self.dimensions == 0
             || u64::from(self.dimensions) > crate::config::DIMENSIONS_MAX
         {
@@ -352,16 +356,7 @@ impl EmbeddingIdentity {
         let settings = &self.settings;
         if [&settings.roles.document, &settings.roles.query]
             .iter()
-            .any(|role| {
-                role.prefix
-                    .as_ref()
-                    .is_some_and(|prefix| prefix.len() as u64 > PREFIX_MAX_BYTES)
-                    || role.input_type.as_ref().is_some_and(|kind| {
-                        kind.is_empty()
-                            || kind.len() as u64 > INPUT_TYPE_MAX_BYTES
-                            || kind.chars().any(char::is_control)
-                    })
-            })
+            .any(|role| !embedding_role_fits(role.prefix.as_deref(), role.input_type.as_deref()))
         {
             return Err("embedding role invalid".into());
         }
@@ -425,6 +420,10 @@ impl Contract for PreparedEnvelope {
     const NAME: &'static str = "prepared-envelope";
     const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
 
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
+
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         check_id("source_id", &self.source_id)?;
@@ -450,6 +449,7 @@ impl Contract for PreparedEnvelope {
                 for fragment in &content.fragments {
                     check_digest("fragments[].digest", &fragment.digest)?;
                     for file in &fragment.files {
+                        check_object_key("fragments[].files[].path", &file.path)?;
                         check_digest("fragments[].files[].digest", &file.digest)?;
                     }
                 }
@@ -466,12 +466,11 @@ impl Contract for PreparedEnvelope {
                         &writes.source_revision,
                         MAX_REVISION_BYTES,
                     )?;
-                    if writes
-                        .patch
-                        .as_ref()
-                        .is_some_and(|p| p.values.text.is_some() || p.values.vector.is_some())
-                    {
-                        return Err("a patch by filter writes no text".into());
+                    if let Some(patch) = &writes.patch {
+                        if patch.values.text.is_some() || patch.values.vector.is_some() {
+                            return Err("a patch by filter writes no text".into());
+                        }
+                        check_patch_readers(&patch.values)?;
                     }
                 }
                 for document in &content.documents {
@@ -495,17 +494,31 @@ impl Contract for PreparedEnvelope {
                     if (document.intent == DocumentIntent::Patch) != document.patch.is_some() {
                         return Err("a patch, and only a patch, carries patch values".into());
                     }
-                    if document
-                        .patch
-                        .as_ref()
-                        .is_some_and(|patch| patch.vector.is_some() != patch.text.is_some())
-                    {
-                        return Err("a patch carries a vector with its text, and only so".into());
+                    if let Some(patch) = &document.patch {
+                        if patch.vector.is_some() != patch.text.is_some() {
+                            return Err(
+                                "a patch carries a vector with its text, and only so".into()
+                            );
+                        }
+                        if patch
+                            .vector
+                            .as_ref()
+                            .is_some_and(|vector| vector.iter().any(|v| !v.is_finite()))
+                        {
+                            return Err("patch vector contains a non-finite number".into());
+                        }
+                        check_patch_readers(patch)?;
                     }
                 }
                 SyncKind::Content
             }
             EnvelopePayload::Permissions(p) => {
+                for document in &p.documents {
+                    document.check_identity()?;
+                }
+                for grant in &p.container_grants {
+                    grant.check_identity()?;
+                }
                 for token in p
                     .documents
                     .iter()
@@ -519,6 +532,8 @@ impl Contract for PreparedEnvelope {
                 SyncKind::Permissions
             }
             EnvelopePayload::Members(members) => {
+                check_id("payload.snapshot_id", &members.snapshot_id)?;
+                check_object_key("payload.snapshot_object", &members.snapshot_object)?;
                 check_digest("payload.snapshot_digest", &members.snapshot_digest)?;
                 SyncKind::Members
             }
@@ -534,6 +549,17 @@ impl Contract for PreparedEnvelope {
         }
         Ok(())
     }
+}
+
+fn check_patch_readers(patch: &DocumentPatch) -> Result<(), String> {
+    if patch.readers.as_ref().is_some_and(|readers| {
+        readers
+            .iter()
+            .any(|token| !crate::identity::is_hashed(token, crate::identity::TOKEN_PREFIX))
+    }) {
+        return Err("patch reader token must be hashed".into());
+    }
+    Ok(())
 }
 
 /// Where an envelope is on its chain, as its ID states it.
@@ -602,11 +628,14 @@ pub fn leased_envelope_id(
         part(b"lease");
         part(&lease_generation.to_le_bytes());
     }
-    let digest = hasher.finalize();
+    let mut suffix = [0; 32];
+    hex::encode_to_slice(&hasher.finalize()[..16], &mut suffix)
+        .unwrap_or_else(|_| unreachable!("the suffix uses 32 hexadecimal digits"));
+    let suffix =
+        str::from_utf8(&suffix).unwrap_or_else(|_| unreachable!("hexadecimal digits are ASCII"));
     format!(
-        "env-{source_id}-{}-{sequence:016x}-{rejection_generation:08x}-{}",
-        kind.as_str(),
-        hex::encode(&digest[..16])
+        "env-{source_id}-{}-{sequence:016x}-{rejection_generation:08x}-{suffix}",
+        kind.as_str()
     )
 }
 
@@ -625,6 +654,10 @@ pub struct RejectionMarker {
 impl Contract for RejectionMarker {
     const NAME: &'static str = "envelope-rejection";
     const VERSION: SchemaVersion = ENVELOPE_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         check_id("envelope_id", &self.envelope_id)?;
         check_id("source_id", &self.source_id)?;

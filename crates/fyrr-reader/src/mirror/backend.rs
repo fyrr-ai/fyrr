@@ -200,7 +200,7 @@ impl MirrorStore {
         // Test-only gate on a real native data-file read, including mirror hits.
         #[cfg(test)]
         if !options.head && location.as_ref().contains("/data/") {
-            self.shared.sample_read.wait_once().await;
+            self.shared.test.sample_read.wait_once().await;
         }
         let counters = self.counters.read().expect("counter scope lock").clone();
         if !self.immutable(location)
@@ -468,7 +468,7 @@ impl MirrorStore {
             #[cfg(test)]
             tests::pause("proof");
             #[cfg(test)]
-            mirror.shared.write_hold.wait(true);
+            mirror.shared.test.write_hold.wait(true);
             std::fs::rename(&temporary, &blob)?;
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
@@ -502,7 +502,7 @@ impl MirrorStore {
         chunks: Vec<axum::body::Bytes>,
     ) -> Result<(std::fs::File, Sha256)> {
         #[cfg(test)]
-        let hold = self.shared.write_hold.clone();
+        let hold = self.shared.test.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
             #[cfg(test)]
             hold.wait(false);
@@ -564,7 +564,7 @@ impl MirrorStore {
                     mirror.make_room(incoming)
                 } else {
                     #[cfg(test)]
-                    mirror.shared.walk_hold.wait(false);
+                    mirror.shared.test.walk_hold.wait(false);
                     Ok(mirror.used_bytes()?.saturating_add(incoming) <= mirror.shared.max_bytes)
                 }
             })
@@ -627,7 +627,11 @@ impl MirrorStore {
     /// partial is removed, as a listing removes it.
     fn examine(&self, name: &str, sizes: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
-        self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .test
+            .room_probes
+            .stats
+            .fetch_add(1, Ordering::SeqCst);
         let path = self.shared.directory.join(name);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
@@ -664,6 +668,7 @@ impl MirrorStore {
     fn list(&self, known: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
         self.shared
+            .test
             .room_probes
             .listings
             .fetch_add(1, Ordering::SeqCst);
@@ -683,7 +688,11 @@ impl MirrorStore {
                 continue;
             }
             #[cfg(test)]
-            self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+            self.shared
+                .test
+                .room_probes
+                .stats
+                .fetch_add(1, Ordering::SeqCst);
             let path = entry.path();
             if partial {
                 let lock = Self::private_file(&path.with_extension("download"), true)
@@ -718,9 +727,13 @@ impl MirrorStore {
     // evicted oldest first until the incoming bytes fit.
     fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
         #[cfg(test)]
-        self.shared.room_probes.scans.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .test
+            .room_probes
+            .scans
+            .fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
-        self.shared.walk_hold.wait(false);
+        self.shared.test.walk_hold.wait(false);
         let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
         let mut used = 0;

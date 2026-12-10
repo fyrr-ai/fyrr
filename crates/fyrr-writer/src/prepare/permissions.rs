@@ -63,7 +63,13 @@ impl PermissionRepeats {
         unknown.sort();
         unknown.dedup();
         if !unknown.is_empty() {
-            let states = crate::apply::states(&self.dataset, source, &unknown).await?;
+            let (states, _) = crate::apply::content_state(
+                &self.dataset,
+                source,
+                &unknown,
+                &std::collections::BTreeSet::new(),
+            )
+            .await?;
             for root in unknown {
                 let revision = states
                     .get(&root)
@@ -83,13 +89,15 @@ impl PermissionRepeats {
             }
             !repeat
         });
+        let hasher = fyrr_reader::storage::Hasher::new(config);
+        let source_tokens = crate::apply::SourceTokens::new(config, &hasher, source);
         let mut kept = Vec::new();
         for grant in std::mem::take(container_grants) {
             let mut tokens = grant.clone();
             tokens.readers = grant
                 .readers
                 .iter()
-                .map(|t| crate::apply::reader_token(config, source, t))
+                .map(|t| source_tokens.token(t))
                 .collect::<Result<_>>()?;
             // Readers are a set: their order and repeats change no right.
             tokens.readers.sort();
@@ -174,11 +182,10 @@ impl HeldPermissions {
         else {
             return Err(WriterError::BatchInvalid);
         };
+        let hasher = fyrr_reader::storage::Hasher::new(config);
+        let source_tokens = crate::apply::SourceTokens::new(config, &hasher, source);
         let tokens = |readers: &[String]| -> Result<Vec<String>> {
-            readers
-                .iter()
-                .map(|t| crate::apply::reader_token(config, source, t))
-                .collect()
+            readers.iter().map(|t| source_tokens.token(t)).collect()
         };
         let largest = self.largest_header(config, source, state, base)?;
         for mut document in documents {

@@ -647,6 +647,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
+  `recall` body names the member that failed when it can, in a new optional `member`: a
+  path in the published input schema such as `caps[1].max`, never a value of the request.
+  MCP contract and HTTP API document 4.1 (#1085).
+
 - The writer writes a sidecar for each file above 1 MiB that it publishes,
   `pages/<path>.<digest>` under the namespace: the levels of the file's page tree,
   so that a later reader can check a single page. It is written in the background
@@ -1251,6 +1256,10 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   (`400 body_invalid`), as the documentation states: the body is one object. Before,
   a list was read as the fields of the request in their order, so `[null,[],["a"]]`
   deleted `a` and `[]` was `400 empty_request`.
+- The write API refuses a body in which an object, at any depth, names a member
+  twice (`400 body_invalid`), as the reader's JSON routes refuse one. Before, a
+  row or the settings kept the last of the repeated members, so
+  `{"id":"a","text":"t","text":"u"}` was written with the text `u`.
 - A content batch whose Arrow schema names a field twice, at the top or inside
   `sections`, is refused (`batch_rejected`, `field … appears twice`). Before, the writer
   read the first column of that name and ignored the other, which another reader of the

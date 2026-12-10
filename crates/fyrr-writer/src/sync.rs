@@ -57,29 +57,142 @@ pub(crate) fn source_json(source: &SourceConfig, limits: Limits) -> String {
     .to_string()
 }
 
-/// The report fields shared by reads that made no embedding calls.
-pub(crate) enum ReportDefaults {
-    Source,
-    Kind { kind: SyncKind, stats: KindStats },
-    NotDue(SyncKind),
+/// A prepared sync's report of one source: what its worker sends and the
+/// parent reads ([`prepared_report`]) and prints ([`PreparedReport::printed`]).
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct PreparedReport {
+    #[serde(default)]
+    pub source_id: String,
+    /// `None` when the source failed before any kind ran, with `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<KindOutcome>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<WriterError>,
+    /// The earliest time a kind of the source is due again (`serve` reads it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-pub(crate) fn default_report(defaults: ReportDefaults) -> serde_json::Value {
-    let (kind, skipped, stats) = match defaults {
-        ReportDefaults::Source => (None, false, KindStats::default()),
-        ReportDefaults::Kind { kind, stats } => (Some(kind), false, stats),
-        ReportDefaults::NotDue(kind) => (Some(kind), true, KindStats::default()),
-    };
-    let mut report = serde_json::json!({
-        "stats": stats, "cache_hits": 0, "cache_misses": 0, "paid_calls": 0
-    });
-    if let Some(kind) = kind {
-        report["kind"] = serde_json::json!(kind);
+/// What one kind of a prepared sync did: its error, or its statistics and the
+/// embedding cache's; the calls it paid for either way.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct KindOutcome {
+    pub kind: SyncKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<WriterError>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<KindStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_hits: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_misses: Option<u64>,
+    pub paid_calls: u64,
+    pub provider_calls: u64,
+    pub reserved_microusd: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Skipped>,
+    /// When the kind is due again; the report carries the earliest.
+    #[serde(skip)]
+    pub next_due: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Skipped {
+    IntervalNotDue,
+}
+
+impl KindOutcome {
+    /// A read that made no embedding calls.
+    pub(crate) fn read(kind: SyncKind, stats: KindStats) -> Self {
+        Self {
+            kind,
+            error: None,
+            stats: Some(stats),
+            cache_hits: Some(0),
+            cache_misses: Some(0),
+            paid_calls: 0,
+            provider_calls: 0,
+            reserved_microusd: 0,
+            skipped: None,
+            next_due: None,
+        }
     }
-    if skipped {
-        report["skipped"] = "interval_not_due".into();
+
+    pub(crate) fn failed(kind: SyncKind, error: WriterError) -> Self {
+        Self {
+            error: Some(error),
+            stats: None,
+            cache_hits: None,
+            cache_misses: None,
+            ..Self::read(kind, KindStats::default())
+        }
     }
-    report
+}
+
+impl PreparedReport {
+    pub(crate) fn failed(&self) -> bool {
+        self.kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind.error.is_some()))
+    }
+
+    /// What `writer sync` prints: the content kind's fields first (zeros
+    /// without one), the source, whether a kind failed and each kind.
+    fn printed(&self) -> String {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Head<'a> {
+            Content(&'a KindOutcome),
+            Zeros {
+                stats: KindStats,
+                cache_hits: u64,
+                cache_misses: u64,
+                paid_calls: u64,
+            },
+        }
+        #[derive(Serialize)]
+        struct Printed<'a> {
+            #[serde(flatten)]
+            head: Head<'a>,
+            source_id: &'a str,
+            failed: bool,
+            kinds: &'a [KindOutcome],
+        }
+        #[derive(Serialize)]
+        struct Refused<'a> {
+            source_id: &'a str,
+            error: Option<WriterError>,
+            failed: bool,
+            paid_calls: u64,
+        }
+        let printed = match &self.kinds {
+            Some(kinds) => serde_json::to_string(&Printed {
+                head: kinds
+                    .iter()
+                    .find(|kind| kind.kind == SyncKind::Content)
+                    .map_or(
+                        Head::Zeros {
+                            stats: KindStats::default(),
+                            cache_hits: 0,
+                            cache_misses: 0,
+                            paid_calls: 0,
+                        },
+                        Head::Content,
+                    ),
+                source_id: &self.source_id,
+                failed: self.failed(),
+                kinds,
+            }),
+            None => serde_json::to_string(&Refused {
+                source_id: &self.source_id,
+                error: self.error,
+                failed: true,
+                paid_calls: 0,
+            }),
+        };
+        printed.unwrap_or_else(|error| unreachable!("{error}"))
+    }
 }
 
 impl SourceReport {
@@ -556,14 +669,7 @@ fn sync_source(
     // The discovery host ends with this call, before any kind starts its own:
     // at most one Python process per worker runs at a time.
     let checked = python::with_host(credentials, |host| {
-        let discovery = providers::parse_discovery(
-            python::discover_provider(host, &source.provider)?.as_bytes(),
-        )?;
-        let issues = providers::check_source(index, source, &discovery);
-        if issues.iter().any(|issue| issue.severity == Severity::Error) {
-            return Err("the source does not match its provider; run `fyrr config check`".into());
-        }
-        Ok(())
+        python::checked_provider(host, index, source).map(drop)
     });
     if checked.is_err() {
         return SourceReport {
@@ -646,11 +752,10 @@ pub(crate) fn prepared(
             failed |= outcome.failure().is_some();
             if let Some(report) = outcome
                 .result_line()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-                .and_then(|value| prepared_report(&sources[index].id, &value))
+                .and_then(|line| prepared_report(&sources[index].id, line))
             {
-                failed |= report["failed"] == true;
-                println!("{report}");
+                failed |= report.failed();
+                println!("{}", report.printed());
             } else {
                 failed = true;
                 eprintln!("error: worker_failure");
@@ -665,51 +770,27 @@ pub(crate) fn prepared(
 }
 
 // The provider shares its worker process. Treat the result channel as untrusted:
-// print only configured identifiers, closed codes and parsed numeric statistics.
-fn prepared_report(source: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
-    if input.get("kinds").is_none() {
-        let error = worker::closed_code(&input["error"])?;
-        return Some(
-            serde_json::json!({"source_id":source,"error":error,"failed":true,"paid_calls":0}),
-        );
-    }
-    let mut kinds = Vec::new();
+// keep only the configured source, closed codes and parsed numeric statistics.
+pub(crate) fn prepared_report(source: &str, line: &[u8]) -> Option<PreparedReport> {
+    let mut report: PreparedReport = serde_json::from_slice(line).ok()?;
+    source.clone_into(&mut report.source_id);
+    let Some(kinds) = &mut report.kinds else {
+        report.error?;
+        return Some(report);
+    };
+    report.error = None;
     let mut seen = std::collections::BTreeSet::new();
-    for item in input["kinds"].as_array()? {
-        let kind: SyncKind = serde_json::from_value(item["kind"].clone()).ok()?;
-        if !seen.insert(kind.as_str()) {
+    for kind in kinds {
+        if !seen.insert(kind.kind.as_str()) {
             return None;
         }
-        let value = if item.get("error").is_some() {
-            serde_json::json!({"kind":kind,"error":worker::closed_code(&item["error"])?,
-                "paid_calls":item["paid_calls"].as_u64().unwrap_or(0),
-                "provider_calls":item["provider_calls"].as_u64().unwrap_or(0),
-                "reserved_microusd":item["reserved_microusd"].as_u64().unwrap_or(0)})
-        } else {
-            let stats: KindStats = serde_json::from_value(item["stats"].clone()).ok()?;
-            let mut value = serde_json::json!({"kind":kind,"stats":stats,"cache_hits":item["cache_hits"].as_u64()?,"cache_misses":item["cache_misses"].as_u64()?,"paid_calls":item["paid_calls"].as_u64()?,"provider_calls":item["provider_calls"].as_u64().unwrap_or(0),"reserved_microusd":item["reserved_microusd"].as_u64().unwrap_or(0)});
-            if let Some(skipped) = item.get("skipped") {
-                if skipped != "interval_not_due" {
-                    return None;
-                }
-                value["skipped"] = serde_json::json!("interval_not_due");
-            }
-            value
-        };
-        kinds.push(value);
+        if kind.error.is_some() {
+            (kind.stats, kind.cache_hits, kind.cache_misses, kind.skipped) =
+                (None, None, None, None);
+        } else if kind.stats.is_none() || kind.cache_hits.is_none() || kind.cache_misses.is_none() {
+            return None;
+        }
     }
-    let failed = kinds.iter().any(|k| k.get("error").is_some());
-    let mut report = kinds
-        .iter()
-        .find(|k| k["kind"] == serde_json::json!(SyncKind::Content))
-        .cloned()
-        .unwrap_or_else(|| default_report(ReportDefaults::Source));
-    if report.get("paid_calls").is_none() {
-        report["paid_calls"] = serde_json::json!(0);
-    }
-    report["source_id"] = serde_json::json!(source);
-    report["failed"] = serde_json::json!(failed);
-    report["kinds"] = serde_json::json!(kinds);
     Some(report)
 }
 
@@ -717,6 +798,88 @@ fn prepared_report(source: &str, input: &serde_json::Value) -> Option<serde_json
 mod report_tests {
     use super::*;
     use serde_json::json;
+
+    /// What `writer sync` prints of a worker's report.
+    fn report(input: serde_json::Value) -> Option<String> {
+        prepared_report("fixture", &serde_json::to_vec(&input).unwrap()).map(|r| r.printed())
+    }
+
+    fn value(printed: String) -> serde_json::Value {
+        serde_json::from_str(&printed).unwrap()
+    }
+
+    /// What `writer sync` prints of a worker's report, byte for byte: the
+    /// content kind's fields first (or zeros without one), the configured
+    /// source, whether a kind failed and each kind, without `next_due`.
+    #[test]
+    fn a_prepared_report_prints_its_fields_in_order() {
+        let stats = KindStats {
+            upserts: 7,
+            ..Default::default()
+        };
+        let s = serde_json::to_string(&stats).unwrap();
+        let zero = serde_json::to_string(&KindStats::default()).unwrap();
+        let printed = |input: serde_json::Value| report(input).unwrap();
+        let content = format!(
+            r#"{{"kind":"content","stats":{s},"cache_hits":1,"cache_misses":2,"paid_calls":3,"provider_calls":4,"reserved_microusd":5}}"#
+        );
+        assert_eq!(
+            printed(
+                json!({"source_id":"other","failed":true,"next_due":"2026-01-01T00:00:00Z",
+                "kinds":[
+                    {"kind":"content","stats":stats,"cache_hits":1,"cache_misses":2,"paid_calls":3,
+                        "provider_calls":4,"reserved_microusd":5,"next_due":"2026-01-01T00:00:00Z"},
+                    {"stats":KindStats::default(),"cache_hits":0,"cache_misses":0,"paid_calls":0,
+                        "provider_calls":0,"reserved_microusd":0,"kind":"permissions"}
+                ]})
+            ),
+            format!(
+                r#"{},"source_id":"fixture","failed":false,"kinds":[{content},{{"kind":"permissions","stats":{zero},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]}}"#,
+                content.trim_end_matches('}')
+            )
+        );
+        assert_eq!(
+            printed(
+                json!({"kinds":[{"stats":KindStats::default(),"cache_hits":0,"cache_misses":0,
+                "paid_calls":0,"provider_calls":0,"reserved_microusd":0,"kind":"reconcile",
+                "skipped":"interval_not_due"}]})
+            ),
+            format!(
+                r#"{{"stats":{zero},"cache_hits":0,"cache_misses":0,"paid_calls":0,"source_id":"fixture","failed":false,"kinds":[{{"kind":"reconcile","stats":{zero},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0,"skipped":"interval_not_due"}}]}}"#
+            )
+        );
+        let failed = r#"{"kind":"content","error":"storage_unavailable","paid_calls":0,"provider_calls":0,"reserved_microusd":0}"#;
+        assert_eq!(
+            printed(
+                json!({"kinds":[{"kind":"content","error":"storage_unavailable","paid_calls":0,
+                "provider_calls":0,"reserved_microusd":0,"stats":stats,"cache_hits":1,
+                "cache_misses":2,"skipped":"interval_not_due"}]})
+            ),
+            format!(
+                r#"{},"source_id":"fixture","failed":true,"kinds":[{failed}]}}"#,
+                failed.trim_end_matches('}')
+            )
+        );
+        let not_due = format!(
+            r#"{{"kind":"content","stats":{zero},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0,"skipped":"interval_not_due"}}"#
+        );
+        assert_eq!(
+            printed(
+                json!({"next_due":"2026-01-01T00:00:00Z","kinds":[{"kind":"content",
+                "stats":KindStats::default(),"cache_hits":0,"cache_misses":0,"paid_calls":0,
+                "provider_calls":0,"reserved_microusd":0,"skipped":"interval_not_due",
+                "next_due":"2026-01-01T00:00:00Z"}]})
+            ),
+            format!(
+                r#"{},"source_id":"fixture","failed":false,"kinds":[{not_due}]}}"#,
+                not_due.trim_end_matches('}')
+            )
+        );
+        assert_eq!(
+            printed(json!({"error":"provider_invalid","paid_calls":0})),
+            r#"{"source_id":"fixture","error":"provider_invalid","failed":true,"paid_calls":0}"#
+        );
+    }
 
     #[test]
     fn every_closed_code_survives_reports_with_other_kind_statistics() {
@@ -734,26 +897,46 @@ mod report_tests {
         };
         for code in codes {
             assert!(WriterError::parse(code).is_some(), "{code}");
-            let top = prepared_report("fixture", &json!({"error":code})).unwrap();
+            let top = value(report(json!({"error":code})).unwrap());
             assert_eq!(top["error"], code);
-            let report = prepared_report("fixture", &json!({"kinds":[
+            let read = value(report(json!({"kinds":[
                 {"kind":"content","error":code,"paid_calls":2,"provider_calls":3,"reserved_microusd":4},
-                {"kind":"permissions","stats":stats,"cache_hits":0,"cache_misses":0,"paid_calls":0}
-            ]})).unwrap();
-            assert_eq!(report["failed"], true);
-            assert_eq!(report["error"], code);
-            assert_eq!(report["kinds"][0]["error"], code);
-            assert_eq!(report["kinds"][0]["paid_calls"], 2);
-            assert_eq!(report["kinds"][0]["provider_calls"], 3);
-            assert_eq!(report["kinds"][0]["reserved_microusd"], 4);
-            assert_eq!(report["kinds"][1]["stats"]["permission_documents"], 17);
+                {"kind":"permissions","stats":stats,"cache_hits":0,"cache_misses":0,"paid_calls":0,
+                    "provider_calls":0,"reserved_microusd":0}
+            ]})).unwrap());
+            assert_eq!(read["failed"], true);
+            assert_eq!(read["error"], code);
+            assert_eq!(read["kinds"][0]["error"], code);
+            assert_eq!(read["kinds"][0]["paid_calls"], 2);
+            assert_eq!(read["kinds"][0]["provider_calls"], 3);
+            assert_eq!(read["kinds"][0]["reserved_microusd"], 4);
+            assert_eq!(read["kinds"][1]["stats"]["permission_documents"], 17);
         }
+        let read = json!({"kind":"content","stats":KindStats::default(),"cache_hits":0,
+            "cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0});
+        let without = |field: &str| {
+            let mut kind = read.clone();
+            kind.as_object_mut().unwrap().remove(field);
+            json!({"kinds":[kind]})
+        };
+        assert!(report(json!({"kinds":[read]})).is_some());
+        let mut skipped = read.clone();
+        skipped["skipped"] = json!("other");
         for value in [
+            json!({}),
             json!({"error":"private_exception"}),
             json!({"error":4}),
             json!({"kinds":[{"kind":"content","error":"private_exception"}]}),
+            without("paid_calls"),
+            without("provider_calls"),
+            without("reserved_microusd"),
+            without("stats"),
+            without("cache_hits"),
+            without("cache_misses"),
+            json!({"kinds":[read, read]}),
+            json!({"kinds":[skipped]}),
         ] {
-            assert!(prepared_report("fixture", &value).is_none());
+            assert!(report(value.clone()).is_none(), "{value}");
         }
     }
 }

@@ -359,6 +359,20 @@ def replaced_info() -> dict:
     return provider_info(name="sentinel-replaced", connector=DocsConnector, min_sdk_version="0.1.0")
 
 
+def reshaped_info() -> dict:
+    """Passes where the providers are checked and, in its source's sync worker,
+    supports only `sync` sources, as a provider replaced in between by one that
+    no longer matches its `fixed` source does."""
+    arguments = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().split(b"\0")
+    types = ("sync",) if b"sync" in arguments else ("sync", "fixed")
+    return provider_info(
+        name="sentinel-reshaped",
+        connector=DocsConnector,
+        min_sdk_version="0.1.0",
+        connection_types=types,
+    )
+
+
 def _worker_result_name() -> str:
     """The name of the worker's result channel. The worker keeps it in its own
     environment, which its provider host does not inherit; a hostile provider

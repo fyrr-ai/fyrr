@@ -4,11 +4,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Filter, ResponseMetadata, bounded_text, valid_deadline};
+use super::{Filter, Member, Refused, ResponseMetadata, bounded_text, check, check_deadline};
 use crate::limits::mcp::*;
 
 /// `aggregate` arguments, of the MCP tool and the JSON route alike.
-#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AggregateInput {
     /// The aggregates to compute, in the order of every group's `values`.
@@ -25,7 +25,7 @@ pub struct AggregateInput {
 }
 
 /// One aggregate: `count` takes an optional field, the others need one.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Aggregation {
     pub op: AggregateOp,
@@ -33,7 +33,7 @@ pub struct Aggregation {
     pub field: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AggregateOp {
     Count,
@@ -44,7 +44,7 @@ pub enum AggregateOp {
 }
 
 /// The `aggregate` result: groups in key order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AggregateOutput {
     pub groups: Vec<AggregateGroup>,
     pub metadata: ResponseMetadata,
@@ -52,36 +52,35 @@ pub struct AggregateOutput {
 
 /// One group: its values of the `group_by` fields and its aggregates, both in
 /// request order. A `null` aggregate is one over no value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AggregateGroup {
     pub key: Vec<Value>,
     pub values: Vec<Value>,
 }
 
 impl AggregateInput {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let group_by = self.group_by.as_deref().unwrap_or_default();
-        if (1..=MAX_AGGREGATIONS).contains(&self.aggregations.len())
-            && group_by.len() <= MAX_GROUP_BY_FIELDS
-            && self
-                .group_by
-                .as_ref()
-                .is_none_or(|fields| !fields.is_empty())
-            && group_by
-                .iter()
-                .all(|field| bounded_text(field, MAX_NAME_BYTES))
-            && self.aggregations.iter().all(|aggregation| {
-                aggregation
-                    .field
-                    .as_ref()
-                    .is_some_and(|field| bounded_text(field, MAX_NAME_BYTES))
-                    || (aggregation.field.is_none() && aggregation.op == AggregateOp::Count)
-            })
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
+    pub fn validate(&self) -> Result<(), Refused> {
+        check(
+            (1..=MAX_AGGREGATIONS).contains(&self.aggregations.len()),
+            || Member::named("aggregations"),
+        )?;
+        if let Some(group_by) = &self.group_by {
+            check((1..=MAX_GROUP_BY_FIELDS).contains(&group_by.len()), || {
+                Member::named("group_by")
+            })?;
+            for (at, field) in group_by.iter().enumerate() {
+                check(bounded_text(field, MAX_NAME_BYTES), || {
+                    Member::named("group_by").at(at)
+                })?;
+            }
         }
+        for (at, aggregation) in self.aggregations.iter().enumerate() {
+            let valid = match &aggregation.field {
+                Some(field) => bounded_text(field, MAX_NAME_BYTES),
+                None => aggregation.op == AggregateOp::Count,
+            };
+            check(valid, || Member::named("aggregations").at(at).then("field"))?;
+        }
+        check_deadline(self.deadline_ms)
     }
 }

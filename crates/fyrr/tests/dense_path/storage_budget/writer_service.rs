@@ -235,13 +235,14 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// the reads are upper bounds, for the first of the writes that are counted, which
 /// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 51 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
-/// served manifest were kept by digest; what a write changes still reads its
-/// policy from storage.
+/// served manifest were kept by digest, 54 before the prepare of a write took
+/// the digest of its staged file from what it wrote (#1095); what a write
+/// changes still reads its policy from storage.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 29),
     ("GET head.json", 3),
-    ("GET other", 54),
+    ("GET other", 53),
     ("HEAD other", 22),
 ];
 
@@ -307,7 +308,8 @@ async fn api_write_stays_within_its_budget(conditional: bool) {
 
 /// Requests to the write API, without a published key too, read the published
 /// keys once each when sent one after the other, and share a read when sent
-/// together, also when their callers do not wait for the answer. A changed set
+/// together, also when their callers do not wait for the answer. A token past
+/// 16 KiB is refused before any read, here and on an admin route. A changed set
 /// is taken at the next request, also while a read runs, and keys that cannot
 /// be read refuse every request until they can.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -354,6 +356,41 @@ async fn requests_to_the_write_api_read_the_published_keys_one_read_at_a_time() 
         assert_eq!(writer.post(READ_KEY, "any", &row).await, forbidden);
     }
     assert_eq!(reads(mark), 20, "one read per request");
+
+    // A token of 16 KiB is judged against a read of the keys; a longer one is
+    // refused without a request to storage, on the write API and on an admin
+    // route alike.
+    let longest = format!("fyrr_key_{}", "a".repeat(16 * 1024 - "fyrr_key_".len()));
+    let longer = format!("{longest}a");
+    for route in ["write", "admin"] {
+        let send = |token: &str| {
+            let request = if route == "write" {
+                writer.documents("dense-fixture").json(&row)
+            } else {
+                let url = format!("{}/v1/namespaces/dense-fixture", writer.base);
+                let body = json!({"namespace": "dense-fixture"});
+                writer.client.delete(url).json(&body)
+            };
+            request.bearer_auth(token).send()
+        };
+        let mark = seen.len();
+        assert_eq!(send(&longest).await.unwrap().status(), 401, "{route}");
+        let keys: Vec<_> = seen
+            .all(mark)
+            .into_iter()
+            .filter(|request| request.ends_with("/api-keys.json"))
+            .collect();
+        assert!(
+            matches!(&keys[..], [read] if read.starts_with("GET ")),
+            "{route}: one read of the keys: {keys:?}"
+        );
+        let mark = seen.len();
+        let answer = send(&longer).await.unwrap();
+        assert_eq!(answer.status(), 401, "{route}");
+        assert_eq!(answer.headers()["www-authenticate"], "Bearer", "{route}");
+        assert_eq!(answer.json::<Value>().await.unwrap(), refused.1, "{route}");
+        assert_eq!(seen.all(mark), Vec::<String>::new(), "{route}: no request");
+    }
 
     // Slow reads: callers that went away start no more of them, and those that
     // wait share one. Two are needed, and a stalled host may take some more.

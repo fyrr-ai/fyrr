@@ -56,10 +56,11 @@ use lance_steps::INDEXES;
 pub(crate) use lance_steps::{apply_staged, native_step, record_transaction};
 use log::pending_of;
 pub(crate) use log::{
-    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with,
+    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with, read_run,
+    run_of,
 };
 #[cfg(test)]
-use log::{Kept, READ_BYTES_MAX, read_run};
+use log::{Kept, READ_BYTES_MAX};
 pub use log::{envelope_objects, pending};
 pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
@@ -1184,51 +1185,5 @@ mod chain_tests {
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod staged_tests {
-    use super::*;
-
-    /// A prepared fragment that is not a Lance fragment is not committed.
-    #[tokio::test]
-    async fn a_fragment_that_is_not_one_is_not_committed() {
-        let (config, root) = crate::lease::tests::created("staged-fragment").await;
-        let lease = LeaseGuard::acquire(&config).await.unwrap();
-        let head = lease.head().await.unwrap();
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "n",
-            arrow_schema::DataType::Int32,
-            false,
-        )]));
-        let rows = arrow_array::RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(arrow_array::Int32Array::from(vec![1]))],
-        )
-        .unwrap();
-        let table = root.with_extension("rows");
-        let mut dataset = Dataset::write(
-            arrow_array::RecordBatchIterator::new([Ok(rows)], schema),
-            table.to_str().unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-        let mut lineage = crate::maintenance::lineage(&lease, &head);
-        let fragments = vec![serde_json::json!({"not": "a fragment"})];
-        let staged = apply_staged(
-            &config,
-            &mut dataset,
-            &lease,
-            &mut lineage,
-            Vec::new(),
-            fragments,
-        )
-        .await;
-        assert_eq!(staged.err(), Some(WriterError::PreparedFragmentInvalid));
-        lease.release().await.unwrap();
-        std::fs::remove_dir_all(table).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

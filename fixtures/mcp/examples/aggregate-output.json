@@ -1,0 +1,37 @@
+{
+  "groups": [
+    {
+      "key": [
+        "ENG"
+      ],
+      "values": [
+        412,
+        3.5
+      ]
+    },
+    {
+      "key": [
+        "OPS"
+      ],
+      "values": [
+        37,
+        null
+      ]
+    }
+  ],
+  "metadata": {
+    "schema_version": "4.1",
+    "publication_id": "pub-000042",
+    "committed_at": "2026-09-30T10:01:30Z",
+    "degraded": [],
+    "stale_version": false,
+    "omitted_bytes": 0,
+    "telemetry": {
+      "cache": "warm",
+      "queue_wait_ms": 0,
+      "unindexed_rows_scanned": 128,
+      "s3_requests": 3,
+      "s3_bytes": 40960
+    }
+  }
+}

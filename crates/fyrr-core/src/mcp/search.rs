@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Boost, Comparison, Contains, DocumentKey, Filter, McpTime, Op, Phrase, QueryMembers, SubQuery,
-    TermMatch, bounded_text, bounded_values, valid_deadline, valid_query_text,
+    Comparison, DocumentKey, Filter, McpTime, Member, Op, Phrase, QueryMembers, Refused, SubQuery,
+    TermMatch, bounded_text, check, check_deadline, check_values, valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
+use crate::connector::is_attribute_key;
+use crate::http_api::QueryRequest;
 use crate::limits::mcp::*;
 
 fn query_item_byte_limit(schema: &mut schemars::Schema) {
@@ -95,9 +97,6 @@ pub struct SearchInput {
     /// Deadline in milliseconds; default 10000.
     #[schemars(range(min = 1, max = MAX_DEADLINE_MS))]
     pub deadline_ms: Option<u32>,
-    /// The members of the HTTP `query` route that are no tool arguments; set by that route.
-    #[serde(skip)]
-    pub members: QueryMembers,
 }
 
 /// How much text a hit carries.
@@ -212,212 +211,280 @@ impl SearchInput {
             _ => Some(Filter::And { and: terms }),
         }
     }
-    /// Whether the request searches by query text or by sub-queries, not by a vector alone or as a listing.
-    pub fn has_text(&self) -> bool {
-        self.query.is_some() || self.queries.is_some() || self.members.sub_queries.is_some()
-    }
-    /// Whether the request has no ranking: it orders by scalar fields alone.
-    pub fn is_listing(&self) -> bool {
-        !self.has_text() && !self.has_dense()
-    }
-    pub fn effective_limit(&self) -> u32 {
-        self.limit.unwrap_or(
-            if self.queries.is_some() || self.members.sub_queries.is_some() {
+    /// The `limit` of the request, or its default: one for several queries,
+    /// or sub-queries, and one for a single search.
+    fn limit_or_default(&self, sub_queries: bool) -> u32 {
+        self.limit
+            .unwrap_or(if self.queries.is_some() || sub_queries {
                 MULTI_QUERY_LIMIT
             } else {
                 DEFAULT_SEARCH_LIMIT
-            },
-        )
-    }
-    pub fn validate(&self) -> Result<(), &'static str> {
-        use SearchMode::*;
-        let mode = match (
-            self.query.as_deref(),
-            self.queries.as_deref(),
-            self.members.sub_queries.as_deref(),
-            self.has_dense(),
-        ) {
-            (None, None, None, false) => Listing,
-            (text, None, None, _) => Single(text),
-            (None, Some(queries), None, false) => Queries(queries),
-            (None, None, Some(subs), false) => SubQueries(subs),
-            _ => return Err("invalid_argument"),
-        };
-        if self.valid_input(mode)
-            && self.valid_ranking(mode)
-            && self.valid_output(mode)
-            && self.valid_filters()
-            && valid_deadline(self.deadline_ms)
-        {
-            Ok(())
-        } else {
-            Err("invalid_argument")
-        }
+            })
     }
 
-    fn valid_input(&self, mode: SearchMode<'_>) -> bool {
+    fn check_input(&self, mode: SearchMode<'_>, members: &QueryMembers) -> Result<(), Refused> {
         use SearchMode::*;
-        let valid = match mode {
+        let named = Member::named;
+        match mode {
             Listing => {
-                self.exact.is_none()
-                    && self.vector_attribute.is_none()
-                    && match &self.order_by {
-                        Some(keys) => {
-                            self.order.is_none()
-                                && (1..=MAX_ORDER_KEYS).contains(&keys.len())
-                                && keys
-                                    .iter()
-                                    .all(|key| bounded_text(&key.field, MAX_NAME_BYTES))
+                check(self.exact.is_none(), || named("exact"))?;
+                check(self.vector_attribute.is_none(), || {
+                    named("vector_attribute")
+                })?;
+                match &self.order_by {
+                    Some(keys) => {
+                        check(self.order.is_none(), || named("order"))?;
+                        check((1..=MAX_ORDER_KEYS).contains(&keys.len()), || {
+                            named("order_by")
+                        })?;
+                        for (at, key) in keys.iter().enumerate() {
+                            check(bounded_text(&key.field, MAX_NAME_BYTES), || {
+                                named("order_by").at(at).then("field")
+                            })?;
                         }
-                        None => self.order == Some(SearchOrder::UpdatedAt),
                     }
+                    None => check(self.order == Some(SearchOrder::UpdatedAt), || {
+                        named("order")
+                    })?,
+                }
             }
-            Single(text) => self.order_by.is_none() && text.is_none_or(valid_query_text),
+            Single(text) => {
+                check(self.order_by.is_none(), || named("order_by"))?;
+                check(text.is_none_or(valid_query_text), || named("query"))?;
+            }
             Queries(queries) => {
-                self.order_by.is_none()
-                    && self.order != Some(SearchOrder::UpdatedAt)
-                    && (MIN_QUERIES..=MAX_QUERIES).contains(&queries.len())
-                    && queries.iter().all(|q| valid_query_text(q))
+                check(self.order_by.is_none(), || named("order_by"))?;
+                check(self.order != Some(SearchOrder::UpdatedAt), || {
+                    named("order")
+                })?;
+                check((MIN_QUERIES..=MAX_QUERIES).contains(&queries.len()), || {
+                    named("queries")
+                })?;
+                for (at, query) in queries.iter().enumerate() {
+                    check(valid_query_text(query), || named("queries").at(at))?;
+                }
             }
             SubQueries(subs) => {
+                check(self.order.is_none(), || named("order"))?;
+                check(self.order_by.is_none(), || named("order_by"))?;
+                check(self.exact.is_none(), || named("exact"))?;
+                check(self.vector_attribute.is_none(), || {
+                    named("vector_attribute")
+                })?;
+                check((1..=MAX_QUERIES).contains(&subs.len()), || {
+                    named("sub_queries")
+                })?;
+                for (at, sub) in subs.iter().enumerate() {
+                    sub.check()
+                        .map_err(|member| member.within(named("sub_queries").at(at)))?;
+                }
                 // Only a fused answer has a shared limit.
-                self.order.is_none()
-                    && self.order_by.is_none()
-                    && self.exact.is_none()
-                    && self.vector_attribute.is_none()
-                    && (1..=MAX_QUERIES).contains(&subs.len())
-                    && subs.iter().all(SubQuery::valid)
-                    && (self.members.fusion.is_some() || self.limit.is_none())
+                check(members.fusion.is_some() || self.limit.is_none(), || {
+                    named("limit")
+                })?;
             }
-        };
-        valid
-            && valid_dense_key(&self.vector, &self.vectors, &self.vector_attribute)
-            && self
-                .vector_attribute
+        }
+        check_dense_key(&self.vector, &self.vectors, &self.vector_attribute)?;
+        check(
+            self.vector_attribute
                 .as_ref()
-                .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES))
+                .is_none_or(|name| bounded_text(name, MAX_NAME_BYTES)),
+            || named("vector_attribute"),
+        )
     }
 
-    fn valid_ranking(&self, mode: SearchMode<'_>) -> bool {
+    fn check_ranking(&self, mode: SearchMode<'_>, members: &QueryMembers) -> Result<(), Refused> {
         use SearchMode::*;
-        let members = &self.members;
+        let named = Member::named;
         let text = matches!(mode, Single(Some(_)) | Queries(_));
         let request_ranking = matches!(mode, Single(_) | Queries(_));
         if let Some(fusion) = &members.fusion {
             let count = match mode {
                 Queries(queries) => queries.len(),
                 SubQueries(subs) => subs.len(),
-                _ => return false,
+                _ => return Err(named("fusion").into()),
             };
-            if !fusion.valid_for(count) {
-                return false;
+            fusion
+                .check_for(count)
+                .map_err(|member| member.within(named("fusion")))?;
+        }
+        if let Some(rerank) = &members.rerank {
+            rerank
+                .check()
+                .map_err(|member| member.within(named("rerank")))?;
+            check(!matches!(mode, Listing) || !rerank.on(), || named("rerank"))?;
+        }
+        check(members.query_match.is_none() || text, || {
+            named("query_match")
+        })?;
+        // Lance scores a fuzzy conjunction using all postings of each term.
+        check(
+            members.query_fuzziness.is_none_or(|fuzziness| {
+                text && fuzziness.is_valid() && members.query_match != Some(TermMatch::All)
+            }),
+            || named("query_fuzziness"),
+        )?;
+        if let Some(attributes) = &members.query_attributes {
+            check(
+                text && (1..=MAX_QUERY_ATTRIBUTES).contains(&attributes.len()),
+                || named("query_attributes"),
+            )?;
+            for (at, attribute) in attributes.iter().enumerate() {
+                let here = || named("query_attributes").at(at);
+                attribute.check().map_err(|member| member.within(here()))?;
+                check(
+                    attributes[..at]
+                        .iter()
+                        .all(|before| before.attribute != attribute.attribute),
+                    || here().then("attribute"),
+                )?;
             }
         }
-        // Lance scores a fuzzy conjunction using all postings of each term.
-        members
-            .rerank
-            .as_ref()
-            .is_none_or(|r| r.validate().is_ok() && (!matches!(mode, Listing) || !r.on()))
-            && (members.query_match.is_none() || text)
-            && members
-                .query_fuzziness
-                .is_none_or(|f| text && f.is_valid() && members.query_match != Some(TermMatch::All))
-            && members.query_attributes.as_ref().is_none_or(|attributes| {
-                text && (1..=MAX_QUERY_ATTRIBUTES).contains(&attributes.len())
-                    && attributes.iter().enumerate().all(|(i, a)| {
-                        a.is_valid() && attributes[..i].iter().all(|b| b.attribute != a.attribute)
-                    })
-            })
-            && self
-                .phrase
-                .as_ref()
-                .is_none_or(|phrase| request_ranking && phrase.is_valid())
-            && members.contains.as_ref().is_none_or(|conditions| {
-                request_ranking
-                    && (1..=MAX_CONTAINS).contains(&conditions.len())
-                    && conditions.iter().all(Contains::is_valid)
-            })
-            && members.boosts.as_ref().is_none_or(|boosts| {
+        if let Some(phrase) = &self.phrase {
+            check(request_ranking, || named("phrase"))?;
+            phrase
+                .check()
+                .map_err(|member| member.within(named("phrase")))?;
+        }
+        if let Some(conditions) = &members.contains {
+            check(
+                request_ranking && (1..=MAX_CONTAINS).contains(&conditions.len()),
+                || named("contains"),
+            )?;
+            for (at, condition) in conditions.iter().enumerate() {
+                let here = || named("contains").at(at);
+                condition.check().map_err(|member| Refused {
+                    member: Some(member.map_or_else(here, |member| member.within(here()))),
+                })?;
+            }
+        }
+        if let Some(boosts) = &members.boosts {
+            check(
                 request_ranking
                     && members.fusion.is_none()
-                    && (1..=MAX_BOOSTS).contains(&boosts.len())
-                    && boosts.iter().all(Boost::is_valid)
-            })
-            && (members.group_documents != Some(false) || matches!(mode, Single(_)))
-            && members.caps.as_ref().is_none_or(|caps| {
-                matches!(mode, Single(_))
-                    && (1..=MAX_CAPS).contains(&caps.len())
-                    && caps.iter().enumerate().all(|(i, cap)| {
-                        bounded_text(&cap.attribute, MAX_NAME_BYTES)
-                            && (1..=MAX_SEARCH_LIMIT).contains(&cap.max)
-                            && caps[..i].iter().all(|c| c.attribute != cap.attribute)
-                    })
-            })
+                    && (1..=MAX_BOOSTS).contains(&boosts.len()),
+                || named("boosts"),
+            )?;
+            for (at, boost) in boosts.iter().enumerate() {
+                boost
+                    .check()
+                    .map_err(|member| member.within(named("boosts").at(at)))?;
+            }
+        }
+        check(
+            members.group_documents != Some(false) || matches!(mode, Single(_)),
+            || named("group_documents"),
+        )?;
+        if let Some(caps) = &members.caps {
+            check(
+                matches!(mode, Single(_)) && (1..=MAX_CAPS).contains(&caps.len()),
+                || named("caps"),
+            )?;
+            for (at, cap) in caps.iter().enumerate() {
+                let here = || named("caps").at(at);
+                check(
+                    bounded_text(&cap.attribute, MAX_NAME_BYTES)
+                        && caps[..at].iter().all(|c| c.attribute != cap.attribute),
+                    || here().then("attribute"),
+                )?;
+                check((1..=MAX_SEARCH_LIMIT).contains(&cap.max), || {
+                    here().then("max")
+                })?;
+            }
+        }
+        Ok(())
     }
 
-    fn valid_output(&self, mode: SearchMode<'_>) -> bool {
+    fn check_output(&self, mode: SearchMode<'_>, members: &QueryMembers) -> Result<(), Refused> {
         use SearchMode::*;
+        let named = Member::named;
         let max_limit = match mode {
             Listing => MAX_LISTING_WINDOW,
             Queries(_) => MULTI_QUERY_LIMIT,
             Single(_) | SubQueries(_) => MAX_SEARCH_LIMIT,
         };
-        self.members
-            .fields
-            .as_ref()
-            .is_none_or(super::ReturnFields::is_valid)
-            && self.limit.is_none_or(|v| (1..=max_limit).contains(&v))
-            && self.text_hits.is_none_or(|v| {
+        let effective_limit = self.limit_or_default(members.sub_queries.is_some());
+        if let Some(fields) = &members.fields {
+            fields
+                .check()
+                .map_err(|member| member.within(named("fields")))?;
+        }
+        check(
+            self.limit.is_none_or(|v| (1..=max_limit).contains(&v)),
+            || named("limit"),
+        )?;
+        check(
+            self.text_hits.is_none_or(|v| {
                 self.output != Some(OutputMode::Metadata)
-                    && (matches!(mode, SubQueries(_)) || v <= self.effective_limit())
-            })
-            && self.excerpt_chars.is_none_or(|v| {
+                    && (matches!(mode, SubQueries(_)) || v <= effective_limit)
+            }),
+            || named("text_hits"),
+        )?;
+        check(
+            self.excerpt_chars.is_none_or(|v| {
                 (1..=EXCERPT_CODEPOINTS).contains(&v)
                     && self.output.unwrap_or(OutputMode::Excerpt) == OutputMode::Excerpt
-            })
-            && match mode {
-                Listing => {
-                    self.offset
-                        .unwrap_or(0)
-                        .saturating_add(self.effective_limit())
-                        <= MAX_LISTING_WINDOW
-                }
-                _ => self.offset.is_none(),
+            }),
+            || named("excerpt_chars"),
+        )?;
+        let offset = match mode {
+            Listing => {
+                self.offset.unwrap_or(0).saturating_add(effective_limit) <= MAX_LISTING_WINDOW
             }
+            _ => self.offset.is_none(),
+        };
+        check(offset, || named("offset"))
     }
 
-    fn valid_filters(&self) -> bool {
-        [
-            &self.sources,
-            &self.source_types,
-            &self.projects,
-            &self.authors,
-        ]
-        .into_iter()
-        .all(bounded_values)
-            && !matches!((self.updated_after,self.updated_before), (Some(a),Some(b)) if a >= b)
-            && self.exclude.as_ref().is_none_or(|v| {
-                (1..=MAX_EXCLUSIONS).contains(&v.len())
-                    && v.iter().all(|k| {
-                        bounded_text(&k.source_id, MAX_ID_BYTES)
-                            && bounded_text(&k.root_id, MAX_ID_BYTES)
-                    })
-            })
-            && self.attributes.as_ref().is_none_or(|v| {
-                (1..=MAX_ATTRIBUTE_FILTERS).contains(&v.len())
-                    && v.iter().all(|a| {
-                        bounded_text(&a.key, MAX_ATTRIBUTE_KEY_BYTES)
-                            && a.key.bytes().all(|b| {
-                                b.is_ascii_lowercase()
-                                    || b.is_ascii_digit()
-                                    || matches!(b, b'.' | b'_' | b'-')
-                            })
-                            && (1..=MAX_FILTER_VALUES).contains(&a.values.len())
-                            && a.values
-                                .iter()
-                                .all(|s| bounded_text(s, MAX_ATTRIBUTE_FILTER_VALUE_BYTES))
-                    })
-            })
+    fn check_filters(&self) -> Result<(), Refused> {
+        let named = Member::named;
+        for (name, values) in [
+            ("sources", &self.sources),
+            ("source_types", &self.source_types),
+            ("projects", &self.projects),
+            ("authors", &self.authors),
+        ] {
+            check_values(values, name)?;
+        }
+        check(
+            !matches!((self.updated_after, self.updated_before), (Some(a), Some(b)) if a >= b),
+            || named("updated_before"),
+        )?;
+        if let Some(excluded) = &self.exclude {
+            check((1..=MAX_EXCLUSIONS).contains(&excluded.len()), || {
+                named("exclude")
+            })?;
+            for (at, key) in excluded.iter().enumerate() {
+                let here = || named("exclude").at(at);
+                check(bounded_text(&key.source_id, MAX_ID_BYTES), || {
+                    here().then("source_id")
+                })?;
+                check(bounded_text(&key.root_id, MAX_ID_BYTES), || {
+                    here().then("root_id")
+                })?;
+            }
+        }
+        if let Some(attributes) = &self.attributes {
+            check(
+                (1..=MAX_ATTRIBUTE_FILTERS).contains(&attributes.len()),
+                || named("attributes"),
+            )?;
+            for (at, attribute) in attributes.iter().enumerate() {
+                let here = || named("attributes").at(at);
+                check(is_attribute_key(&attribute.key), || here().then("key"))?;
+                check(
+                    (1..=MAX_FILTER_VALUES).contains(&attribute.values.len()),
+                    || here().then("values"),
+                )?;
+                for (each, value) in attribute.values.iter().enumerate() {
+                    check(
+                        bounded_text(value, MAX_ATTRIBUTE_FILTER_VALUE_BYTES),
+                        || here().then("values").at(each),
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -434,27 +501,84 @@ pub(super) fn dense_key<'a>(
     }
 }
 
-/// Whether `vector` or `vectors` is shaped as a query: `vectors` name a
-/// `vector_attribute`, come without `vector`, and hold 1 to
+/// Whether `vector` or `vectors` is shaped as a query: every number is finite,
+/// `vectors` name a `vector_attribute`, come without `vector`, and hold 1 to
 /// [`MAX_QUERY_VECTORS`] vectors of one length. Whether the attribute is
 /// multi-vector, and of what length its vectors are, is the reader's to check.
-pub(super) fn valid_dense_key(
+/// A refusal names the member that fails.
+pub(super) fn check_dense_key(
     vector: &Option<Vec<f32>>,
     vectors: &Option<Vec<Vec<f32>>>,
     attribute: &Option<String>,
-) -> bool {
-    let length = |vector: &Vec<f32>| {
+) -> Result<(), Member> {
+    let named = Member::named;
+    let shaped = |vector: &Vec<f32>| {
         u64::try_from(vector.len()).is_ok_and(|n| (1..=DIMENSIONS_MAX).contains(&n))
+            && vector.iter().all(|x| x.is_finite())
     };
-    vector.as_ref().is_none_or(length)
-        && vectors.as_ref().is_none_or(|vectors| {
-            vector.is_none()
-                && attribute.is_some()
-                && (1..=MAX_QUERY_VECTORS).contains(&vectors.len())
-                && vectors
-                    .iter()
-                    .all(|each| length(each) && each.len() == vectors[0].len())
-        })
+    if !vector.as_ref().is_none_or(shaped) {
+        return Err(named("vector"));
+    }
+    if let Some(vectors) = vectors {
+        if vector.is_some() || !(1..=MAX_QUERY_VECTORS).contains(&vectors.len()) {
+            return Err(named("vectors"));
+        }
+        if attribute.is_none() {
+            return Err(named("vector_attribute"));
+        }
+        for (at, each) in vectors.iter().enumerate() {
+            if !(shaped(each) && each.len() == vectors[0].len()) {
+                return Err(named("vectors").at(at));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl QueryRequest {
+    /// Whether the request searches by query text or by sub-queries, not by a vector alone or as a listing.
+    pub fn has_text(&self) -> bool {
+        self.search.query.is_some()
+            || self.search.queries.is_some()
+            || self.members.sub_queries.is_some()
+    }
+    /// Whether the request has no ranking: it orders by scalar fields alone.
+    pub fn is_listing(&self) -> bool {
+        !self.has_text() && !self.search.has_dense()
+    }
+    pub fn effective_limit(&self) -> u32 {
+        self.search
+            .limit_or_default(self.members.sub_queries.is_some())
+    }
+    pub fn validate(&self) -> Result<(), Refused> {
+        use SearchMode::*;
+        let (search, members) = (&self.search, &self.members);
+        let mode = match (
+            search.query.as_deref(),
+            search.queries.as_deref(),
+            members.sub_queries.as_deref(),
+            search.has_dense(),
+        ) {
+            (None, None, None, false) => Listing,
+            (text, None, None, _) => Single(text),
+            (None, Some(queries), None, false) => Queries(queries),
+            (None, None, Some(subs), false) => SubQueries(subs),
+            // `sub_queries` or `queries` beside another search.
+            _ => {
+                return Err(Member::named(if members.sub_queries.is_some() {
+                    "sub_queries"
+                } else {
+                    "queries"
+                })
+                .into());
+            }
+        };
+        search.check_input(mode, members)?;
+        search.check_ranking(mode, members)?;
+        search.check_output(mode, members)?;
+        search.check_filters()?;
+        check_deadline(search.deadline_ms)
+    }
 }
 
 impl SearchInput {

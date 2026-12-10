@@ -2,7 +2,10 @@
 //! contract fixes the MCP request limits; the remaining bounds are initial defaults that keep every
 //! contract field bounded (they can only grow in a minor version).
 
+use std::io::{self, Write};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 /// Source, root, record, container and listing identifiers.
 pub const MAX_ID_BYTES: usize = 512;
@@ -191,7 +194,7 @@ pub mod schema {
     /// and vector index. A reader opens an index when it first searches it,
     /// and that costs 2 storage requests (measured by
     /// `a_vector_attribute_costs_a_reader_a_bounded_number_of_storage_requests`).
-    /// 16 of them cost 32, within the 36 requests a reader makes to open a
+    /// 16 of them cost 32, within the 37 requests a reader makes to open a
     /// namespace without any and answer its first search; that test holds the
     /// two together.
     pub const MAX_VECTOR_ATTRIBUTES: usize = 16;
@@ -204,6 +207,27 @@ pub fn check_id(field: &str, value: &str) -> Result<(), String> {
     check_text(field, value, MAX_ID_BYTES)
 }
 
+/// An object key or file path relative to a namespace root: the S3 key limit,
+/// which leaves room for multi-segment Lance inventory paths. Declared after
+/// [`mcp`] because the Python connector SDK mirrors only the connector-batch
+/// bounds above it.
+pub const MAX_OBJECT_KEY_BYTES: usize = 1024;
+
+/// An object key or file path relative to a root: non-empty, trimmed, without
+/// control characters, and composed of non-empty segments, none of them `.` or
+/// `..`, so it names nothing outside the root without capping valid
+/// multi-segment paths at [`MAX_ID_BYTES`]; at most [`MAX_OBJECT_KEY_BYTES`].
+pub(crate) fn check_object_key(field: &str, value: &str) -> Result<(), String> {
+    check_text(field, value, MAX_OBJECT_KEY_BYTES)?;
+    if value
+        .split('/')
+        .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(format!("{field} is not a relative path"));
+    }
+    Ok(())
+}
+
 /// Checks bounded single-line text: non-empty, trimmed, no control characters.
 pub(crate) fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(), String> {
     if value.is_empty() {
@@ -212,10 +236,15 @@ pub(crate) fn check_text(field: &str, value: &str, max_bytes: usize) -> Result<(
     if value.len() > max_bytes {
         return Err(format!("{field} exceeds {max_bytes} bytes"));
     }
-    if value.trim() != value {
+    if value.trim().len() != value.len() {
         return Err(format!("{field} has surrounding whitespace"));
     }
-    if value.chars().any(char::is_control) {
+    let has_control = if value.is_ascii() {
+        value.as_bytes().iter().any(u8::is_ascii_control)
+    } else {
+        value.chars().any(char::is_control)
+    };
+    if has_control {
         return Err(format!("{field} contains control characters"));
     }
     Ok(())
@@ -231,8 +260,17 @@ pub(crate) fn check_count(field: &str, count: usize, max: usize) -> Result<(), S
 
 /// A `sha256:<64 lowercase hex>` digest.
 pub fn digest(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+    format_digest(&Sha256::digest(bytes).into())
+}
+
+pub(crate) fn format_digest(digest: &[u8; 32]) -> String {
+    let mut text = [0; 71];
+    text[..7].copy_from_slice(b"sha256:");
+    hex::encode_to_slice(digest, &mut text[7..])
+        .unwrap_or_else(|_| unreachable!("SHA-256 uses 64 hexadecimal digits"));
+    str::from_utf8(&text)
+        .unwrap_or_else(|_| unreachable!("the digest representation is ASCII"))
+        .to_owned()
 }
 
 /// Exact record-text revision, independent of document revisions and siblings:
@@ -257,60 +295,56 @@ pub enum Json {
 /// Panics if `value` does not serialize, as [`crate::write_contract`] does:
 /// for a value whose maps have string keys it always does.
 pub fn digest_json<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> String {
-    use sha2::{Digest, Sha256};
-    let sink = written(
-        value,
-        form,
-        Sink {
-            hash: Some(Sha256::new()),
-            len: 0,
-        },
-    );
-    let hash = sink.hash.unwrap_or_else(|| unreachable!("the sink hashes"));
-    format!("sha256:{}", hex::encode(hash.finalize()))
+    let sink = written(value, form, HashSink(Sha256::new()));
+    format_digest(&sink.0.finalize().into())
 }
 
 /// The length of `value` written as `form`, counted as it is written, with
 /// no copy of the JSON. Panics as [`digest_json`] does.
 pub fn json_len<T: serde::Serialize + ?Sized>(value: &T, form: Json) -> usize {
-    written(value, form, Sink { hash: None, len: 0 }).len
+    written(value, form, LenSink(0)).0
 }
 
 /// The length of `value` as compact JSON, counted as it is written, with no
 /// copy of the JSON; the error of a value that does not serialize.
 pub fn try_json_len<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<usize> {
-    let mut sink = Sink { hash: None, len: 0 };
+    let mut sink = LenSink(0);
     serde_json::to_writer(&mut sink, value)?;
-    Ok(sink.len)
+    Ok(sink.0)
 }
 
-/// Counts what is written to it and hashes it if asked; keeps none of it.
-struct Sink {
-    hash: Option<sha2::Sha256>,
-    len: usize,
-}
+struct HashSink(Sha256);
 
-impl std::io::Write for Sink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if let Some(hash) = &mut self.hash {
-            sha2::Digest::update(hash, bytes);
-        }
-        self.len += bytes.len();
+impl Write for HashSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.update(bytes);
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
-fn written<T: serde::Serialize + ?Sized>(value: &T, form: Json, mut sink: Sink) -> Sink {
+struct LenSink(usize);
+
+impl Write for LenSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn written<T: serde::Serialize + ?Sized, W: Write>(value: &T, form: Json, mut sink: W) -> W {
     match form {
         Json::Compact => serde_json::to_writer(&mut sink, value),
         Json::Contract => serde_json::to_writer_pretty(&mut sink, value),
     }
     .unwrap_or_else(|error| unreachable!("the value serializes to JSON: {error}"));
     if form == Json::Contract {
-        std::io::Write::write_all(&mut sink, b"\n")
+        sink.write_all(b"\n")
             .unwrap_or_else(|_| unreachable!("the sink takes every byte"));
     }
     sink
@@ -391,7 +425,12 @@ mod tests {
             let max_bytes = *rng.pick(&[1, 4, 64, super::MAX_ID_BYTES]);
             // Mostly letters, so that a long value can be valid and reach the bound.
             let chars = rng.size(max_bytes);
-            let value = rng.text_from(&['a', 'é', '中', '😀', ' '], chars);
+            let value = rng.text_from(
+                &[
+                    'a', 'é', '中', '😀', ' ', '\u{1}', '\u{7f}', '\u{85}', '\u{9f}', '\u{2003}',
+                ],
+                chars,
+            );
             let accepted = super::check_text("field", &value, max_bytes).is_ok();
             assert_eq!(
                 accepted,

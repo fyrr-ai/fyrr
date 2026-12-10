@@ -2,7 +2,9 @@
 
 import importlib.machinery
 import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -124,3 +126,73 @@ def test_every_error_code_is_named_by_a_test_or_listed(tmp_path):
     listed.write_text("ReaderError::gamma_failed\nWriterError::alpha_failed\n")
     with pytest.raises(ValueError, match=r"remove them.*WriterError::alpha_failed"):
         ci_cases.check_error_codes(tmp_path, listed)
+
+
+@pytest.mark.parametrize("override,expected", [(None, "0"), ("1", "1")])
+def test_build_helpers_default_mbx_cache_links_off(override, expected):
+    root = Path(__file__).parents[2]
+    env = {k: v for k, v in os.environ.items() if k != "MBX_CACHE_LINKS"}
+    if override is not None:
+        env["MBX_CACHE_LINKS"] = override
+    shell = subprocess.run(
+        ["bash", "-c", 'source scripts/lib.sh && printf %s "${MBX_CACHE_LINKS:-}"'],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert shell.stdout == expected
+    py = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.machinery as im, importlib.util as iu, os; "
+                "l = im.SourceFileLoader('ci_cases', 'scripts/ci-cases'); "
+                "m = iu.module_from_spec(iu.spec_from_loader('ci_cases', l)); "
+                "l.exec_module(m); "
+                "print(os.environ.get('MBX_CACHE_LINKS', ''), end='')"
+            ),
+        ],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert py.stdout == expected
+
+
+def test_shard_rows_partitions_every_row_once_and_balances_load():
+    expanded = {
+        "a": {"cases": {"c1": {"tier": "quick", "seconds": 100.0}}},
+        "b": {"cases": {"c2": {"tier": "quick", "seconds": 90.0}}},
+        "c": {"cases": {"c3": {"tier": "quick", "seconds": 80.0}}},
+        "d": {"cases": {"c4": {"tier": "quick", "seconds": 30.0}}},
+        "e": {"cases": {"c5": {"tier": "quick", "seconds": 20.0}}},
+    }
+    rows = ["a", "b", "c", "d", "e"]
+    parts = [ci_cases.shard_rows(expanded, rows, idx, 3) for idx in (1, 2, 3)]
+    flat = [row for part in parts for row in part]
+    assert sorted(flat) == rows
+    assert len(flat) == len(set(flat))
+    loads = [
+        sum(d["seconds"] for r in part for d in expanded[r]["cases"].values()) for part in parts
+    ]
+    assert max(loads) - min(loads) <= 20.0
+    with pytest.raises(ValueError, match="shard"):
+        ci_cases.shard_rows(expanded, rows, 4, 3)
+
+
+def test_doctor_prebuilt_accepts_flag_without_rustup():
+    root = Path(__file__).parents[2]
+    result = subprocess.run(
+        ["bash", "scripts/doctor", "--local", "--prebuilt"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Rust toolchain" not in result.stdout
+    assert "doctor: OK" in result.stdout

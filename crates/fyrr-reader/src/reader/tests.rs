@@ -3,7 +3,7 @@ use super::*;
 struct LexicalFixture {
     dataset: Dataset,
     schema: Arc<arrow_schema::Schema>,
-    root: std::path::PathBuf,
+    root: crate::test_support::TempDir,
 }
 async fn lexical_mask_fixture() -> LexicalFixture {
     use arrow_array::RecordBatchIterator;
@@ -38,11 +38,7 @@ async fn lexical_mask_fixture() -> LexicalFixture {
         ],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "lexical-mask-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("lexical-mask");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
         root.to_str().unwrap(),
@@ -72,7 +68,11 @@ async fn lexical_mask_fixture() -> LexicalFixture {
 /// the other indexes cover.
 #[tokio::test]
 async fn the_sql_prefilter_stays_unless_every_index_the_query_reads_covers_every_fragment() {
-    let LexicalFixture { dataset, .. } = lexical_mask_fixture().await;
+    let LexicalFixture {
+        dataset,
+        root: _root,
+        ..
+    } = lexical_mask_fixture().await;
     let indexes = dataset.load_indices().await.unwrap();
     let reads = |attributes: &[&str]| TextMatch {
         all_terms: false,
@@ -139,11 +139,7 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
         )
         .unwrap()
     };
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "lexical-tail-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("lexical-tail");
     let write = async |mode: WriteMode, rows: &[(&str, &[&str], &str)]| {
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch(rows))], schema.clone()),
@@ -301,11 +297,7 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         ],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "lexical-keys-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("lexical-keys");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         root.to_str().unwrap(),
@@ -399,7 +391,6 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         assert_eq!(read.read_iops == 0, query == "absent");
         assert_eq!((searched, bound), (fetched, bound_hits), "{query}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// An array indexed per element returns a row once for each element that
@@ -448,11 +439,7 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
             ],
         )
         .unwrap();
-        let root = crate::repo().join("target/lance-pin").join(format!(
-            "lexical-bound-{elements}-{}-{}",
-            std::process::id(),
-            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-        ));
+        let root = crate::test_support::TempDir::lance_pin(&format!("lexical-bound-{elements}"));
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
             root.to_str().unwrap(),
@@ -683,7 +670,6 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         observed(&unfiltered),
         "the mask alone admits the same row, with the same score"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -717,11 +703,7 @@ async fn recall_at_10_accepts_authorized_boundary_ties_in_opposite_lane_order() 
             .collect::<Vec<_>>(),
     ));
     let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
-    let path = crate::repo().join("target/lance-pin").join(format!(
-        "recall-ties-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let path = crate::test_support::TempDir::lance_pin("recall-ties");
     let dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         path.to_str().unwrap(),
@@ -1656,11 +1638,7 @@ async fn a_contains_of_many_matching_elements_claims_for_each_match() {
         ))],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "contains-elements-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("contains-elements");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         root.to_str().unwrap(),
@@ -1779,11 +1757,7 @@ async fn a_contains_claims_for_each_segment_of_its_index() {
         ))],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "contains-segments-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("contains-segments");
     let write = async |mode: WriteMode| {
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
@@ -1884,11 +1858,7 @@ async fn a_contains_of_many_segments_claims_their_documents() {
         ))],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "contains-many-segments-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("contains-many-segments");
     let write = async |mode: WriteMode| {
         Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone()),
@@ -1971,11 +1941,7 @@ async fn a_contains_claims_for_each_term_of_its_query() {
         ]))],
     )
     .unwrap();
-    let root = crate::repo().join("target/lance-pin").join(format!(
-        "contains-terms-{}-{}",
-        std::process::id(),
-        fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
-    ));
+    let root = crate::test_support::TempDir::lance_pin("contains-terms");
     let mut dataset = Dataset::write(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         root.to_str().unwrap(),
@@ -2097,4 +2063,218 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
         "{workers} admissions hold {resident} bytes; the allowance is {allowance}"
     );
     drop(std::hint::black_box(held));
+}
+
+#[test]
+fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
+    use arrow_schema::{DataType, Field, Schema};
+    let missing = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "root_id",
+            DataType::Utf8,
+            false,
+        )])),
+        vec![Arc::new(StringArray::from(vec!["doc-0"]))],
+    )
+    .unwrap();
+    assert_eq!(ids(&missing).unwrap_err(), ReaderError::IndexRowsInvalid);
+    assert_eq!(
+        PreparedReader::lane_rows(&missing, "_score", false, &RowAddrMask::all_rows()).unwrap_err(),
+        ReaderError::SearchResultInvalid
+    );
+
+    let score_without_rowid = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "_score",
+            DataType::Float32,
+            false,
+        )])),
+        vec![Arc::new(Float32Array::from(vec![1.0]))],
+    )
+    .unwrap();
+    assert_eq!(
+        PreparedReader::lane_rows(
+            &score_without_rowid,
+            "_score",
+            false,
+            &RowAddrMask::all_rows()
+        )
+        .unwrap_err(),
+        ReaderError::IndexRowsInvalid
+    );
+}
+
+#[tokio::test]
+async fn unavailable_partition_maps_return_partition_map_unavailable() {
+    use arrow_array::{Int64Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+
+    fn parse<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        serde_json::from_str(json).unwrap()
+    }
+
+    let scratch = crate::test_support::TempDir::lance_pin("partition-map-unavailable");
+    let config = Arc::new(
+        fyrr_core::config::parse(
+            "[namespace]\nname='acme'\n[storage]\nuri='s3://bucket'\n[embedding]\n\
+             endpoint='https://cache.invalid'\n",
+        )
+        .unwrap()
+        .config,
+    );
+    let manifest: Arc<ContentManifest> = Arc::new(parse(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    )));
+    let head: ServingHead = parse(include_str!(
+        "../../../../fixtures/contracts/serving-head/head.json"
+    ));
+    let policy: Arc<PolicyArtifact> = Arc::new(parse(include_str!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    )));
+    let identity = Arc::new(IndexedIdentity::from(parse::<
+        fyrr_core::identity::IdentityArtifact,
+    >(include_str!(
+        "../../../../fixtures/contracts/identity-artifact/artifact.json"
+    ))));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values([0]))],
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &format!("memory://partition-map-unavailable-{}", std::process::id()),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let mirror = MirrorStore::new(scratch.join("mirror"), 1024 * 1024).unwrap();
+    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    let mirror = Arc::new(mirror.for_publication(&manifest));
+    let mirror_pin = mirror.pin().await.unwrap();
+    let pool = Arc::new(tokio::sync::Semaphore::new(128 * 1024));
+    let preparation_budget = crate::generation::MemoryPool {
+        cap: 128 * 1024 * 4096,
+        permits: pool.clone(),
+        spent: Default::default(),
+    };
+    let preparation_reservation =
+        PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
+    let native_session =
+        NativeSession::acquire(preparation_budget.clone(), (0, 0), 0, None, "").unwrap();
+    let query_embeddings = embedding::QueryEmbeddings::new(&config.embedding, pool).unwrap();
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let empty_roots = || {
+        let cell = tokio::sync::OnceCell::new();
+        cell.set(VectorRoots {
+            segments: Vec::new(),
+            table: tokio::sync::OnceCell::new(),
+            degraded_permit: std::sync::OnceLock::new(),
+        })
+        .unwrap();
+        Arc::new(cell)
+    };
+    let mut reader = PreparedReader {
+        test_hooks: Arc::default(),
+        stage_trace: None,
+        config: config.clone(),
+        process_config: config.clone(),
+        unmirrored: Arc::clone(&dataset),
+        dataset,
+        manifest,
+        head,
+        head_cache: crate::storage::HeadCache::new(&config),
+        policy,
+        policy_cache: Default::default(),
+        identity,
+        identity_cache: Default::default(),
+        scope: scope::RequestScope::new(false),
+        admission_cache: Arc::default(),
+        admission_build_us: 0,
+        admission: Arc::new(Admission {
+            maps: Some(Vec::new()),
+            ..Admission::nothing()
+        }),
+        rows_admitted: true,
+        maps_enabled: false,
+        indexes: Arc::default(),
+        fallback_probes: 0,
+        vector_roots: empty_roots(),
+        content_rows: Default::default(),
+        tokenizers: Arc::default(),
+        mirror,
+        mirror_pin,
+        generation_state: GenerationState::WarmReady,
+        generation_id: Arc::new(()),
+        native_session,
+        preparation_budget,
+        preparation_reservation,
+        reranker: None,
+        query_embeddings,
+        control_store: store.clone(),
+        control_backend: store,
+        control_root: Path::default(),
+        filter_selection: None,
+        response_claim: None,
+        execution_slot: None,
+    };
+    let plan =
+        super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
+
+    // Maps and matching roots are present, but `maps_enabled` is false.
+    assert_eq!(
+        reader
+            .candidates(&[1.0; 8], 10, 40, &plan)
+            .await
+            .unwrap_err(),
+        ReaderError::PartitionMapUnavailable
+    );
+    // Enabling maps with the same matching roots succeeds (control).
+    reader.maps_enabled = true;
+    assert!(reader.candidates(&[1.0; 8], 10, 40, &plan).await.is_ok());
+
+    // `maps` is missing while `maps_enabled` and roots are ready.
+    reader.admission = Arc::new(Admission::nothing());
+    assert_eq!(
+        reader
+            .candidates(&[1.0; 8], 10, 40, &plan)
+            .await
+            .unwrap_err(),
+        ReaderError::PartitionMapUnavailable
+    );
+
+    // Vector roots opened, but segment count disagrees with maps.
+    reader.admission = Arc::new(Admission {
+        maps: Some(vec![PartitionMap {
+            segment: "missing".into(),
+            admitted: vec![1],
+            indexed_rows: 1,
+            foreign: false,
+        }]),
+        ..Admission::nothing()
+    });
+    assert_eq!(
+        reader
+            .candidates(&[1.0; 8], 10, 40, &plan)
+            .await
+            .unwrap_err(),
+        ReaderError::PartitionMapUnavailable
+    );
+
+    // Maps present, but vector roots are not opened yet.
+    reader.admission = Arc::new(Admission {
+        maps: Some(Vec::new()),
+        ..Admission::nothing()
+    });
+    reader.vector_roots = Arc::new(tokio::sync::OnceCell::new());
+    assert_eq!(
+        reader
+            .candidates(&[1.0; 8], 10, 40, &plan)
+            .await
+            .unwrap_err(),
+        ReaderError::PartitionMapUnavailable
+    );
 }

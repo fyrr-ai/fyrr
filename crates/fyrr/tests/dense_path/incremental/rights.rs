@@ -176,6 +176,92 @@ async fn incremental_a_removal_after_cleanup_publishes_on_storage() {
     );
 }
 
+/// Publishes the one-document content `envelopes`, which one commit step
+/// takes, and tells whether the publication fences the sessions pinned before
+/// it (a new policy generation): whether the step narrowed who reads a row.
+async fn step_fences(
+    worker: &Path,
+    commit: &Path,
+    root: &Path,
+    epoch: u64,
+    envelopes: Value,
+) -> bool {
+    input(root, json!({"epoch": epoch, "content": envelopes}));
+    worker_sync(worker, &["incremental", "--kind", "content"]);
+    let (before, _) = publication(commit).await;
+    publish(commit);
+    let (after, _) = publication(commit).await;
+    after.policy.generation > before.policy.generation
+}
+
+/// The envelopes of one commit step are each applied to the stored state of
+/// their own document (#1096). Of three, the one that narrows its document's
+/// readers in content narrows that document alone, and the publication fences
+/// the sessions pinned before it; so does one that drops a stored record. A
+/// step whose envelopes narrow nothing fences nothing.
+#[tokio::test]
+#[ignore = "real CLI and local storage; scripts/ci"]
+async fn incremental_one_envelope_of_a_step_narrows_only_its_own_document_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let granted = row_readers(&rows(&worker).await, "b");
+    assert!(!granted.is_empty());
+    let mut narrowing = doc("a", "r2", "fixture document 0");
+    narrowing["readers"] = json!(["grp:child"]);
+    let new = |id: &str, text: &str| json!([doc(id, "r1", text)]);
+    // A section with readers of its own is a record of its own.
+    let b = |revision: &str, texts: &[&str]| {
+        let sections: Vec<_> = (0..texts.len())
+            .map(|at| (at > 0).then(|| json!(["grp:group"])))
+            .collect();
+        json!([{"id": "b", "revision": revision, "texts": texts, "section_readers": sections}])
+    };
+    let fences = step_fences(
+        &worker,
+        &commit,
+        &root,
+        2,
+        json!([
+            new("c", "fixture document 2"),
+            [narrowing],
+            b("r2", &["fixture document 1"]),
+        ]),
+    );
+    assert!(fences.await, "a narrowed in content");
+    let published = rows(&worker).await;
+    assert!(row_readers(&published, "a").is_empty());
+    assert_eq!(row_readers(&published, "b"), granted);
+    let fences = step_fences(
+        &worker,
+        &commit,
+        &root,
+        3,
+        json!([
+            new("d", "fixture document 3"),
+            b("r3", &["fixture document 1", "fixture document 4"]),
+        ]),
+    );
+    assert!(!fences.await, "b keeps its readers and gains a record");
+    let records = roots(&rows(&worker).await)
+        .iter()
+        .filter(|r| *r == "b")
+        .count();
+    assert_eq!(records, 2);
+    let fences = step_fences(
+        &worker,
+        &commit,
+        &root,
+        4,
+        json!([
+            new("e", "fixture document 5"),
+            b("r4", &["fixture document 1"]),
+            new("f", "fixture document 6"),
+        ]),
+    );
+    assert!(fences.await, "b dropped a record its readers read");
+    assert_eq!(row_readers(&rows(&worker).await, "b"), granted);
+}
+
 /// Content that narrows the readers of a document leaves it without a
 /// permission revision: a permission read that sends the same revision again
 /// restores its rights.
@@ -241,9 +327,9 @@ fn section_readers(batch: &arrow_array::RecordBatch, id: &str) -> [BTreeSet<Stri
 async fn incremental_section_readers_survive_a_later_permission_state_on_storage() {
     let (worker, commit, root) = fixture_host(768, false);
     let loaded = fyrr_core::config::load(&worker).unwrap();
-    let token = |reader: &str| {
-        fyrr_writer::apply::reader_token(&loaded.config, "incremental", reader).unwrap()
-    };
+    let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+    let tokens = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
+    let token = |reader: &str| tokens.token(reader).unwrap();
     let (group, other) = (token("grp:group"), token("grp:other"));
     let set = |tokens: &[&String]| tokens.iter().map(|t| (*t).clone()).collect::<BTreeSet<_>>();
     let content = |id: &str, revision: &str, prior: Option<&str>| {
@@ -518,11 +604,11 @@ async fn incremental_permissions_of_many_roots_read_their_rows_in_pages_on_stora
             let tokens: std::collections::BTreeSet<String> = (0..tokens.len())
                 .map(|t| tokens.value(t).to_owned())
                 .collect();
+            let hasher = fyrr_reader::storage::Hasher::new(&loaded);
+            let source = fyrr_writer::apply::SourceTokens::new(&loaded, &hasher, "incremental");
             let expected: std::collections::BTreeSet<String> = granted(epoch, at)
                 .into_iter()
-                .map(|reader| {
-                    fyrr_writer::apply::reader_token(&loaded, "incremental", reader).unwrap()
-                })
+                .map(|reader| source.token(reader).unwrap())
                 .collect();
             assert_eq!(tokens, expected, "p{at} at {epoch}");
             *records.entry(at).or_default() += 1;

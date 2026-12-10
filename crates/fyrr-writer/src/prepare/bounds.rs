@@ -6,8 +6,32 @@ use fyrr_core::config::{Config, PermissionsMode};
 use fyrr_core::connector::{ChangeOp, DocumentChange};
 use fyrr_core::envelope::*;
 
-/// One document-level decision shared by quota admission and fragment preparation.
-pub(crate) fn quarantine_reason(
+/// A change with the verdict it is written by: why it is quarantined, if it is.
+/// It is judged once, when it is made, and every later step reads the verdict:
+/// the quota of its source, what a read stages, what it sends to embed and the
+/// rows it writes.
+#[derive(Debug)]
+pub struct Judged {
+    pub(crate) change: Box<DocumentChange>,
+    pub(crate) verdict: Option<&'static str>,
+}
+
+impl Judged {
+    pub fn new(
+        config: &Config,
+        source: &fyrr_core::config::SourceConfig,
+        change: DocumentChange,
+    ) -> Self {
+        let verdict = quarantine_reason(config, source, &change);
+        Self {
+            change: Box::new(change),
+            verdict,
+        }
+    }
+}
+
+/// Why `change` is quarantined, if it is: what [`Judged::new`] judges it by.
+pub(super) fn quarantine_reason(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
     change: &DocumentChange,
@@ -65,7 +89,7 @@ pub(crate) fn quarantine_reason(
 /// pending presence of a replacement without rewriting the same revision.
 pub enum ContentChange {
     /// A replacement or a delete, with the condition the stored document must meet.
-    Write(Box<DocumentChange>, Option<fyrr_core::mcp::Filter>),
+    Write(Judged, Option<fyrr_core::mcp::Filter>),
     Present(EnvelopeDocument),
     /// Deletes and patches of the documents that match a filter, which the
     /// committer finds when it applies the envelope.
@@ -90,8 +114,8 @@ pub(super) fn weigh(
     change: &ContentChange,
 ) -> Result<(u64, u64, u64)> {
     match change {
-        ContentChange::Write(change, condition) => {
-            let (work, estimate, column) = weigh_change(config, source, change)?;
+        ContentChange::Write(judged, condition) => {
+            let (work, estimate, column) = weigh_change(config, source, &judged.change)?;
             let condition = match condition {
                 Some(condition) => json_bytes(condition)?,
                 None => 0,

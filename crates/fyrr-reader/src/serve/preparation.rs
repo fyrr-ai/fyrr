@@ -130,12 +130,9 @@ pub(super) fn prepare_version(
                     // head names in the one place a request holds it, read once
                     // when it changes, so readiness follows it and the next
                     // request uses it.
-                    let mut cached = context.identity_cache.lock().await;
-                    if cached
-                        .as_ref()
-                        .is_none_or(|(pointer, _)| *pointer != head.identity)
-                    {
-                        let identity = crate::storage::artifact(
+                    context
+                        .identity_cache
+                        .get_or_load(
                             config,
                             store.as_ref(),
                             &root,
@@ -143,9 +140,6 @@ pub(super) fn prepare_version(
                             &head.identity,
                         )
                         .await?;
-                        *cached = Some((head.identity.clone(), identity));
-                    }
-                    drop(cached);
                     // Collection must not queue the head check behind a large
                     // cache fill in this or another reader process.
                     if trigger == Trigger::Collect
@@ -215,6 +209,7 @@ pub(super) fn prepare_version(
                     Arc::unwrap_or_clone(head),
                 )),
                 context.budget.clone(),
+                crate::search::AUTHORIZATION_CACHE_MAX_BYTES,
                 None,
             )
             .await?;

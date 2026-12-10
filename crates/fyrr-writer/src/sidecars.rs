@@ -39,6 +39,7 @@ use crate::{Result, WriterError};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::FileRef;
+use fyrr_core::knobs::Knob;
 use fyrr_core::pages::{
     ENTRY_BYTES, PAGE_BYTES, SIDECAR_MIN_BYTES, Table, levels, sidecar_key, sidecar_len,
     sidecar_of, trailer,
@@ -71,16 +72,14 @@ pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 /// queue one again; past it, it forgets them all and queues again at worst.
 const WRITTEN_MAX: usize = 1 << 16;
 
-/// `SIDECAR_RETRY`; debug builds take `FYRR_TEST_SIDECAR_RETRY_MS` instead.
+/// `SIDECAR_RETRY`; debug builds take [`Knob::SidecarRetryMs`] instead.
 fn retry() -> Duration {
     #[cfg(test)]
     if let Some(retry) = *tests::RETRY.lock().unwrap() {
         return retry;
     }
-    cfg!(debug_assertions)
-        .then(|| std::env::var("FYRR_TEST_SIDECAR_RETRY_MS").ok())
-        .flatten()
-        .and_then(|ms| ms.parse().ok())
+    Knob::SidecarRetryMs
+        .value()
         .map_or(SIDECAR_RETRY, Duration::from_millis)
 }
 

@@ -9,10 +9,11 @@ mod permissions;
 mod table;
 pub use crate::sync_lease::initial_cursor;
 use bounds::pages;
-pub(crate) use bounds::quarantine_reason;
+#[cfg(test)]
+use bounds::quarantine_reason;
 #[cfg(test)]
 use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
-pub use bounds::{ContentChange, check_atomic};
+pub use bounds::{ContentChange, Judged, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
 pub(crate) use envelope::non_content;
 use envelope::{build_envelope, link, next_id, put_envelope, record};
@@ -288,13 +289,15 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(
-                bind_files(store.as_ref(), &root, &paths).await.unwrap(),
+                bind_files(store.as_ref(), &root, &paths, None)
+                    .await
+                    .unwrap(),
                 expected
             );
             // Another order binds otherwise.
             let reversed: Vec<_> = paths.iter().rev().cloned().collect();
             assert_ne!(
-                bind_files(store.as_ref(), &root, &reversed)
+                bind_files(store.as_ref(), &root, &reversed, None)
                     .await
                     .unwrap()
                     .1,
@@ -303,7 +306,7 @@ mod tests {
             // A missing file.
             let missing = [String::from("data/missing.lance")];
             assert!(matches!(
-                bind_files(store.as_ref(), &root, &missing).await,
+                bind_files(store.as_ref(), &root, &missing, None).await,
                 Err(object_store::Error::NotFound { .. })
             ));
             // A changed byte.
@@ -316,7 +319,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (files, binding) = bind_files(store.as_ref(), &root, &paths).await.unwrap();
+            let (files, binding) = bind_files(store.as_ref(), &root, &paths, None)
+                .await
+                .unwrap();
             let mut changed_files = expected.0.clone();
             changed_files[3].digest = fyrr_core::pages::digest(&changed);
             assert_ne!(changed_files[3].digest, expected.0[3].digest);
@@ -334,7 +339,7 @@ mod tests {
             .unwrap();
             let cut_paths = [String::from("data/cut.lance")];
             assert!(
-                bind_files(&cut, &root, &cut_paths).await.is_err(),
+                bind_files(&cut, &root, &cut_paths, None).await.is_err(),
                 "fail {fail}"
             );
         }
@@ -458,11 +463,12 @@ mod tests {
             }))
             .unwrap()
         };
+        let source = &with_sources(&["sync"]).sources[0];
         let pages = pages(
             &config,
-            &with_sources(&["sync"]).sources[0],
+            source,
             (0..64)
-                .map(|n| ContentChange::Write(Box::new(change(n)), None))
+                .map(|n| ContentChange::Write(Judged::new(&config, source, change(n)), None))
                 .collect(),
         )
         .unwrap();
@@ -658,7 +664,7 @@ mod tests {
         assert_eq!(quarantine_reason(&config, &own, &change("a", 100)), None);
         let over = quarantine_reason(&config, &own, &change("a", 200));
         assert_eq!(over, Some("document_oversized"));
-        let write = |id| ContentChange::Write(Box::new(change(id, 100)), None);
+        let write = |id| ContentChange::Write(Judged::new(&config, &own, change(id, 100)), None);
         assert!(check_atomic(&config, &own, &[write("a")], &[]).is_ok());
         assert!(check_atomic(&config, &own, &[write("a"), write("b")], &[]).is_err());
         let pages = pages(&config, &own, vec![write("a"), write("b")]).unwrap();
@@ -680,9 +686,10 @@ mod tests {
             quarantine_reason(&config, fixed, &plain(1385, 0)),
             Some("document_oversized")
         );
-        let write = || ContentChange::Write(Box::new(plain(1000, 0)), None);
+        let write =
+            |source| ContentChange::Write(Judged::new(&config, source, plain(1000, 0)), None);
         let of = |source| {
-            super::pages(&config, source, vec![write(), write()])
+            super::pages(&config, source, vec![write(source), write(source)])
                 .unwrap()
                 .len()
         };

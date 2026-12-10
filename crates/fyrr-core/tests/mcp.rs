@@ -6,13 +6,15 @@
 use crate::common;
 
 use fyrr_core::config::DIMENSIONS_MAX;
+use fyrr_core::http_api::RecallRequest;
+use fyrr_core::http_api::{Consistency, QueryRequest};
 use fyrr_core::limits::mcp::{
     MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_FILTER_VALUES, MAX_LISTING_WINDOW, MAX_ORDER_KEYS,
 };
 use fyrr_core::mcp::{
-    Comparison, ErrorCode, FetchInput, FetchOutput, Filter, ListFiltersInput, ListFiltersOutput,
-    MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op, QueryMembers, SearchInput, SearchOutput,
-    TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
+    AggregateInput, AggregateOutput, Comparison, ErrorCode, FetchInput, FetchOutput, Filter,
+    ListFiltersInput, ListFiltersOutput, MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op,
+    SearchInput, SearchOutput, TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,7 +32,7 @@ fn tool(name: &str) -> Value {
 
 #[test]
 fn truncation_is_optional_additive_and_has_bounded_numeric_counts() {
-    assert_eq!(MCP_CONTRACT_VERSION.to_string(), "4.0");
+    assert_eq!(MCP_CONTRACT_VERSION.to_string(), "4.1");
     let schema = tool("search")["outputSchema"].clone();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let legacy = common::read_json("fixtures/mcp/examples/search-output.json");
@@ -55,36 +57,163 @@ fn truncation_is_optional_additive_and_has_bounded_numeric_counts() {
 /// The route of the JSON `query` splits the members that are no tool arguments off
 /// the body, whichever they are, and leaves exactly the arguments of the tool.
 #[test]
-fn query_members_split_off_the_arguments_of_the_search_tool() {
-    let (members, rest) = QueryMembers::split(json!({
+fn the_query_body_holds_the_search_arguments_its_members_and_consistency() {
+    let request: QueryRequest = serde_json::from_value(json!({
         "query": "text",
         "limit": 3,
         "query_match": "all",
         "group_documents": false,
         "fusion": null,
+        "consistency": "strong",
     }))
-    .expect("members decode");
-    assert_eq!(rest, json!({"query": "text", "limit": 3}));
-    assert_eq!(members.group_documents, Some(false));
-    assert!(members.query_match.is_some() && members.fusion.is_none());
-    assert!(serde_json::from_value::<SearchInput>(rest).is_ok());
-    // A member that does not decode is refused; a member of the tool is not one.
-    assert!(QueryMembers::split(json!({"query": "t", "query_match": "some"})).is_none());
-    assert!(QueryMembers::split(json!({"group_documents": "no"})).is_none());
+    .expect("the body decodes");
+    let search: SearchInput = serde_json::from_value(json!({"query": "text", "limit": 3})).unwrap();
+    assert_eq!(request.search, search);
+    assert_eq!(request.members.group_documents, Some(false));
+    assert!(request.members.query_match.is_some() && request.members.fusion.is_none());
+    assert_eq!(request.consistency, Some(Consistency::Strong));
+    // A member that does not decode is refused, and so is one of no part.
+    let mut refused = vec![
+        json!({"query": "t", "query_match": "some"}),
+        json!({"group_documents": "no"}),
+        json!({"consistency": "eventual"}),
+        json!({"nope": 1}),
+        json!({"query": "t", "members": {}}),
+        json!({"query": "t", "search": {}}),
+    ];
     for fuzziness in [json!("exact"), json!(1.5), json!(-1), json!("1")] {
-        assert!(QueryMembers::split(json!({"query_fuzziness": fuzziness})).is_none());
+        refused.push(json!({"query_fuzziness": fuzziness}));
     }
-    let (members, rest) = QueryMembers::split(json!({"nope": 1})).expect("splits");
-    assert_eq!(members, QueryMembers::default());
-    // What is left is refused by the tool's own arguments, and so is a member of the
-    // route: the `search` tool takes none of them.
-    assert!(serde_json::from_value::<SearchInput>(rest).is_err());
+    for body in refused {
+        assert!(
+            serde_json::from_value::<QueryRequest>(body.clone()).is_err(),
+            "{body}"
+        );
+    }
+    // The `search` tool takes none of the route's members.
     for arguments in [
         json!({"query": "t", "fusion": {"method": "rrf"}}),
-        json!({"query": "t", "members": {}}),
+        json!({"query": "t", "consistency": "cached"}),
     ] {
         assert!(serde_json::from_value::<SearchInput>(arguments).is_err());
     }
+}
+
+/// A body whose object repeats a member, at any depth, is refused; with each
+/// member once it decodes (#1082).
+#[test]
+fn a_repeated_member_is_refused_at_any_depth() {
+    use fyrr_core::http_api::{
+        AggregateRequest, DeleteNamespaceRequest, FetchRequest, PatchNamespaceRequest,
+        RecallRequest,
+    };
+    use fyrr_core::mcp::{decode_bytes, parse_unique};
+    let filter = r#"{"field":"f","op":"eq","value":"x"}"#;
+    let repeated_filter = r#"{"field":"f","field":"g","op":"eq","value":"x"}"#;
+    for (once, twice) in [
+        (r#"{"limit":1}"#, r#"{"limit":1,"limit":1000}"#),
+        (
+            r#"{"query":"a","consistency":"strong"}"#,
+            r#"{"query":"a","consistency":"cached","consistency":"strong"}"#,
+        ),
+        (
+            &format!(r#"{{"query":"a","filter":{filter}}}"#),
+            &format!(r#"{{"query":"a","filter":{repeated_filter}}}"#),
+        ),
+        (
+            r#"{"sub_queries":[{"query":"a","limit":1}]}"#,
+            r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#,
+        ),
+        (
+            r#"{"query":"a","fields":{"include":["t"]}}"#,
+            r#"{"query":"a","fields":{"include":["t"],"include":["u"]}}"#,
+        ),
+    ] {
+        assert!(
+            decode_bytes::<QueryRequest>(once.as_bytes()).is_ok(),
+            "{once}"
+        );
+        assert!(
+            decode_bytes::<QueryRequest>(twice.as_bytes()).is_err(),
+            "{twice}"
+        );
+        assert!(parse_unique(twice.as_bytes()).is_none(), "{twice}");
+    }
+    for (once, twice) in [
+        (&br#"{"uri":"u"}"#[..], &br#"{"uri":"u","uri":"u"}"#[..]),
+        (
+            br#"{"documents":[{"source_id":"s","root_id":"r"}]}"#,
+            br#"{"documents":[{"source_id":"s","root_id":"r","root_id":"r"}]}"#,
+        ),
+    ] {
+        assert!(decode_bytes::<FetchRequest>(once).is_ok());
+        assert!(decode_bytes::<FetchRequest>(twice).is_err());
+    }
+    assert!(decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count"}]}"#).is_ok());
+    assert!(
+        decode_bytes::<AggregateRequest>(br#"{"aggregations":[{"op":"count","op":"count"}]}"#)
+            .is_err()
+    );
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1}"#).is_ok());
+    assert!(decode_bytes::<RecallRequest>(br#"{"count":1,"count":1}"#).is_err());
+    assert!(decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true}"#).is_ok());
+    assert!(
+        decode_bytes::<PatchNamespaceRequest>(br#"{"read_only":true,"read_only":false}"#).is_err()
+    );
+    assert!(decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n"}"#).is_ok());
+    assert!(
+        decode_bytes::<DeleteNamespaceRequest>(br#"{"namespace":"n","namespace":"n"}"#).is_err()
+    );
+    // Members of two objects are no repeat; a name and its escape are one.
+    assert!(parse_unique(br#"{"a":{"b":1},"b":{"a":1}}"#).is_some());
+    assert!(parse_unique(br#"{"a":1,"\u0061":1}"#).is_none());
+    // `serde_json::Value` reads a member of this name as the text of a JSON
+    // value, whose repeated members it would keep unseen: it is refused.
+    let raw = r#"{"$serde_json::private::RawValue":"{\"query\":\"a\",\"query\":\"b\"}"}"#;
+    assert!(parse_unique(raw.as_bytes()).is_none());
+    assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_err());
+}
+
+/// The walk that builds no tree finds a repeat where the tree does, and
+/// nothing in JSON it cannot read through (#1082).
+#[test]
+fn the_walk_for_repeats_finds_what_the_tree_refuses_as_a_repeat() {
+    use fyrr_core::mcp::{NotUnique, repeats_a_member, unique};
+    let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+    let wide = (0..20)
+        .map(|n| format!(r#""k{n}":{n}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let bodies = [
+        r#"{"limit":1}"#.to_owned(),
+        r#"{"limit":1,"limit":1000}"#.to_owned(),
+        r#"{"query":"a","consistency":"cached","consistency":"strong"}"#.to_owned(),
+        r#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":"x"}}"#.to_owned(),
+        r#"{"sub_queries":[{"query":"a","limit":1,"limit":2}]}"#.to_owned(),
+        r#"{"query":"a","fields":{"include":["t"],"include":["u"]}}"#.to_owned(),
+        r#"{"documents":[{"source_id":"s","root_id":"r","root_id":"r"}]}"#.to_owned(),
+        r#"{"aggregations":[{"op":"count","op":"count"}]}"#.to_owned(),
+        r#"{"a":{"b":1},"b":{"a":1}}"#.to_owned(),
+        r#"{"a":1,"\u0061":1}"#.to_owned(),
+        r#"{"é":1,"\u00e9":2}"#.to_owned(),
+        format!(r#"{{"é":1,{wide}}}"#),
+        format!(r#"{{"é":1,{wide},"\u00e9":2}}"#),
+        format!(r#"{{{wide},"k19":20}}"#),
+        r#"{"$serde_json::private::RawValue":"{\"query\":\"a\"}"}"#.to_owned(),
+        r#"{"a":[{"b":1},{"b":2}]}"#.to_owned(),
+        r#"{"a":1e400}"#.to_owned(),
+        format!(r#"{{"a":{deep}}}"#),
+        "{".to_owned(),
+    ];
+    for body in &bodies {
+        assert_eq!(
+            repeats_a_member(body.as_bytes()),
+            unique(body.as_bytes()) == Err(NotUnique::Repeat),
+            "{body}"
+        );
+    }
+    assert!(!repeats_a_member(br#"{"a":1e400}"#));
+    assert!(!repeats_a_member(format!(r#"{{"a":{deep}}}"#).as_bytes()));
 }
 
 #[test]
@@ -95,10 +224,9 @@ fn search_validates_its_return_fields() {
         (json!({"include":[]}), false),
         (json!({"include":["a"],"exclude":["b"]}), false),
     ] {
-        let (members, rest) = QueryMembers::split(json!({"query":"text","fields":fields})).unwrap();
-        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
-        search.members = members;
-        assert_eq!(search.validate().is_ok(), valid, "{fields}");
+        let request: QueryRequest =
+            serde_json::from_value(json!({"query":"text","fields":fields})).unwrap();
+        assert_eq!(request.validate().is_ok(), valid, "{fields}");
     }
 }
 
@@ -118,13 +246,8 @@ fn single_and_batch_queries_publish_and_enforce_the_utf8_limit() {
     for text in ["a".repeat(4096), "ž".repeat(2048)] {
         for (text, valid) in [(text.clone(), true), (text + "a", false)] {
             for body in [json!({"query":text}), json!({"queries":["test",text]})] {
-                assert_eq!(
-                    serde_json::from_value::<SearchInput>(body)
-                        .unwrap()
-                        .validate()
-                        .is_ok(),
-                    valid
-                );
+                let search: SearchInput = serde_json::from_value(body).unwrap();
+                assert_eq!(QueryRequest::from(search).validate().is_ok(), valid);
             }
         }
     }
@@ -141,10 +264,8 @@ fn sub_query_count_matches_the_http_schema() {
     for (count, valid) in [(0, false), (1, true), (16, true), (17, false)] {
         let body = json!({ "sub_queries": vec![json!({"query": "text", "limit": 1}); count] });
         assert_eq!(validator.is_valid(&body), valid, "schema: {count}");
-        let (members, rest) = QueryMembers::split(body).unwrap();
-        let mut search: SearchInput = serde_json::from_value(rest).unwrap();
-        search.members = members;
-        assert_eq!(search.validate().is_ok(), valid, "reader: {count}");
+        let request: QueryRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.validate().is_ok(), valid, "reader: {count}");
     }
 }
 
@@ -303,6 +424,16 @@ fn examples_round_trip_and_match_tool_schemas() {
         "tool-error.json",
         &common::read_json("schemas/mcp-tool-error.schema.json"),
     );
+    let aggregate = tool("aggregate");
+    round_trip::<AggregateInput>("aggregate-input.json", &aggregate["inputSchema"]);
+    round_trip::<AggregateOutput>("aggregate-output.json", &aggregate["outputSchema"]);
+    round_trip::<QueryRequest>("query-body.json", &published("query"));
+    round_trip::<RecallRequest>("recall-body.json", &published("recall"));
+    // Each example input is a call the reader serves.
+    for (name, file) in INPUT_EXAMPLES {
+        let text = common::read(&format!("fixtures/mcp/examples/{file}"));
+        assert_eq!(answer(name, text.as_bytes()), Ok(()), "{file}");
+    }
 
     let mut over_limit = common::read_json("fixtures/mcp/examples/search-input.json");
     over_limit["limit"] = json!(MAX_LISTING_WINDOW + 1);
@@ -317,9 +448,7 @@ fn examples_round_trip_and_match_tool_schemas() {
 fn validation_enforces_bytes_relations_and_bounds() {
     let dimensions_max = usize::try_from(DIMENSIONS_MAX).unwrap();
     let search = |value: Value| {
-        serde_json::from_value::<SearchInput>(value)
-            .unwrap()
-            .validate()
+        QueryRequest::from(serde_json::from_value::<SearchInput>(value).unwrap()).validate()
     };
     assert!(search(json!({"query":"é".repeat(2048)})).is_ok());
     assert!(search(json!({"query":"é".repeat(2049)})).is_err());
@@ -364,6 +493,17 @@ fn validation_enforces_bytes_relations_and_bounds() {
         json!({"queries":["a","b"],"exact":true}),
     ] {
         assert!(search(value).is_ok());
+    }
+    // JSON cannot carry a non-finite number, a Rust caller can.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut single: SearchInput = serde_json::from_value(json!({"vector":[1.0, 1.0]})).unwrap();
+        single.vector = Some(vec![1.0, bad]);
+        let mut multi: SearchInput =
+            serde_json::from_value(json!({"vectors":[[1.0, 1.0]],"vector_attribute":"v"})).unwrap();
+        multi.vectors = Some(vec![vec![1.0, 1.0], vec![1.0, bad]]);
+        for input in [single, multi] {
+            assert!(QueryRequest::from(input).validate().is_err());
+        }
     }
     assert!(
         search(json!({"order_by":vec![json!({"field":"p","direction":"asc"}); MAX_ORDER_KEYS]}))
@@ -506,7 +646,7 @@ fn agent_tool_parameter_validation_and_limits() {
     ];
     for value in valid_search {
         let input: SearchInput = serde_json::from_value(value).unwrap();
-        assert!(input.validate().is_ok());
+        assert!(QueryRequest::from(input).validate().is_ok());
     }
     for value in [
         json!({"queries":["x"]}),
@@ -523,7 +663,7 @@ fn agent_tool_parameter_validation_and_limits() {
         json!({"query":"x","excerpt_chars":1,"output":"content"}),
     ] {
         let input: SearchInput = serde_json::from_value(value).unwrap();
-        assert!(input.validate().is_err());
+        assert!(QueryRequest::from(input).validate().is_err());
     }
     let documents = json!([{"source_id":"a","root_id":"1","window":{"record_id":"r","revision":"v","start":0,"end":1}},{"source_id":"a","root_id":"2"}]);
     assert!(
@@ -550,29 +690,34 @@ fn agent_tool_parameter_validation_and_limits() {
     }
 }
 
-/// Whether the tool or JSON route `name` decodes and accepts `arguments`.
-fn accepted(name: &str, arguments: &Value) -> bool {
-    use fyrr_core::mcp::{AggregateInput, RecallInput};
-    fn check<T: DeserializeOwned>(
-        arguments: &Value,
-        validate: impl Fn(&T) -> Result<(), &'static str>,
-    ) -> bool {
-        serde_json::from_value::<T>(arguments.clone()).is_ok_and(|input| validate(&input).is_ok())
+/// What the reader answers to the text of a call of the tool or JSON route
+/// `name`: the text is read once, as the reader reads it, and then checked.
+/// A refusal is a code, which holds no value of the input.
+fn answer(name: &str, text: &[u8]) -> Result<(), &'static str> {
+    use fyrr_core::mcp::{Body, Refused, decode_bytes};
+    fn read<T: Body>(
+        text: &[u8],
+        check: impl Fn(&T) -> Result<(), Refused>,
+    ) -> Result<(), &'static str> {
+        let input = decode_bytes::<T>(text).map_err(|_| "invalid_argument")?;
+        check(&input).map_err(|_| "invalid_argument")
     }
     match name {
-        "search" => check(arguments, SearchInput::validate),
-        "fetch" => check(arguments, FetchInput::validate),
-        "list_filters" => check(arguments, ListFiltersInput::validate),
-        "aggregate" => check(arguments, AggregateInput::validate),
-        "recall" => check(arguments, RecallInput::validate),
-        "query" => QueryMembers::split(arguments.clone()).is_some_and(|(members, rest)| {
-            serde_json::from_value::<SearchInput>(rest).is_ok_and(|mut search| {
-                search.members = members;
-                search.validate().is_ok()
-            })
+        "search" => read(text, |input: &SearchInput| {
+            QueryRequest::from(input.clone()).validate()
         }),
+        "fetch" => read(text, FetchInput::validate),
+        "list_filters" => read(text, ListFiltersInput::validate),
+        "aggregate" => read(text, AggregateInput::validate),
+        "query" => read(text, QueryRequest::validate),
+        "recall" => read(text, |request: &RecallRequest| request.recall.validate()),
         other => panic!("{other}: no check of its arguments"),
     }
+}
+
+/// Whether the tool or JSON route `name` decodes and accepts `arguments`.
+fn accepted(name: &str, arguments: &Value) -> bool {
+    answer(name, &serde_json::to_vec(arguments).unwrap()).is_ok()
 }
 
 /// Requests of the tool or JSON route `name` that together hold every bounded
@@ -732,6 +877,17 @@ fn probes(
     Some((inside, outside))
 }
 
+/// The keywords of a bound that a request can be probed at.
+const BOUND_KEYWORDS: [&str; 7] = [
+    "minimum",
+    "maximum",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "x-maxUtf8Bytes",
+];
+
 /// Every bound that `tools/list` and the reader's JSON request bodies publish
 /// is the bound the check enforces: some request at the bound passes, and the
 /// same request one past it fails (#1081). The bounds come from the generated
@@ -741,15 +897,6 @@ fn probes(
 /// must pass too: a bound the check counts in bytes fails here.
 #[test]
 fn every_published_bound_is_enforced() {
-    const KEYWORDS: [&str; 7] = [
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "minItems",
-        "maxItems",
-        "x-maxUtf8Bytes",
-    ];
     let openapi = common::read_json("schemas/openapi.json");
     let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]
         .as_array()
@@ -783,7 +930,9 @@ fn every_published_bound_is_enforced() {
                 "{name}: example {example} is refused"
             );
         }
-        for (path, keyword, bound, node) in common::collect_constraints(root, schema, &KEYWORDS) {
+        for (path, keyword, bound, node) in
+            common::collect_constraints(root, schema, &BOUND_KEYWORDS)
+        {
             let at = format!("{name} {} {keyword} {bound}", common::render(&path));
             let in_characters = keyword == "maxLength" && node.get("x-maxUtf8Bytes").is_none();
             let mut reached = false;
@@ -839,7 +988,9 @@ fn the_envelope_states_its_string_bounds_in_bytes() {
 }
 
 /// Values that put an array where `schema` says object: in its place, in each
-/// member, and in each element of a list, `depth` levels down.
+/// member, and in each element of a list, `depth` levels down. The array holds
+/// a `null` for each declared member, so serde would read it as the object
+/// where each member is optional.
 fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
     let schema = match schema["$ref"].as_str() {
         Some(path) => root.pointer(&path[1..]).expect("a defined reference"),
@@ -864,7 +1015,10 @@ fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
     };
     let mut found = Vec::new();
     if object(schema) || (!branches.is_empty() && branches.iter().all(|b| object(b))) {
-        found.push(json!([]));
+        let width = schema["properties"]
+            .as_object()
+            .map_or(0, |members| members.len());
+        found.push(Value::Array(vec![Value::Null; width]));
     }
     if depth == 0 {
         return found;
@@ -890,17 +1044,21 @@ fn positional(schema: &Value, root: &Value, depth: usize) -> Vec<Value> {
 /// That each route calls it is the reader's and the writer's tests' to show.
 #[test]
 fn arguments_refuse_an_array_where_the_schema_says_object() {
-    use fyrr_core::mcp::{AggregateInput, RecallInput, arrays_fit};
-    let fits = |name: &str, value: &Value| match name {
-        "search" => arrays_fit::<SearchInput>(value),
-        "fetch" => arrays_fit::<FetchInput>(value),
-        "list_filters" => arrays_fit::<ListFiltersInput>(value),
-        "aggregate" => arrays_fit::<AggregateInput>(value),
-        "recall" => arrays_fit::<RecallInput>(value),
-        "query" => arrays_fit::<fyrr_core::http_api::QueryRequest>(value),
-        "patch" => arrays_fit::<fyrr_core::http_api::PatchNamespaceRequest>(value),
-        "delete" => arrays_fit::<fyrr_core::http_api::DeleteNamespaceRequest>(value),
-        other => panic!("{other}: no check of its arguments"),
+    use fyrr_core::http_api::{DeleteNamespaceRequest, PatchNamespaceRequest};
+    use fyrr_core::mcp::{AggregateInput, RecallInput, decode};
+    let fits = |name: &str, value: &Value| {
+        let value = value.clone();
+        match name {
+            "search" => decode::<SearchInput>(value).is_ok(),
+            "fetch" => decode::<FetchInput>(value).is_ok(),
+            "list_filters" => decode::<ListFiltersInput>(value).is_ok(),
+            "aggregate" => decode::<AggregateInput>(value).is_ok(),
+            "recall" => decode::<RecallInput>(value).is_ok(),
+            "query" => decode::<QueryRequest>(value).is_ok(),
+            "patch" => decode::<PatchNamespaceRequest>(value).is_ok(),
+            "delete" => decode::<DeleteNamespaceRequest>(value).is_ok(),
+            other => panic!("{other}: no check of its arguments"),
+        }
     };
     let openapi = common::read_json("schemas/openapi.json");
     let mut inputs: Vec<(String, Value, Value)> = tools_list()["tools"]
@@ -949,4 +1107,267 @@ fn arguments_refuse_an_array_where_the_schema_says_object() {
     }
     // A unit variant is a string: its map form is an object, which main served.
     assert!(!fits("search", &json!({"output": {"content": null}})));
+}
+
+/// The example inputs of `fixtures/mcp/examples`, by tool or JSON route.
+const INPUT_EXAMPLES: [(&str, &str); 7] = [
+    ("search", "search-input.json"),
+    ("search", "search-input-filter-only.json"),
+    ("fetch", "fetch-input-window.json"),
+    ("list_filters", "list-filters-input.json"),
+    ("aggregate", "aggregate-input.json"),
+    ("query", "query-body.json"),
+    ("recall", "recall-body.json"),
+];
+
+/// The schema that a call of the tool or JSON route `name` is published with;
+/// its references resolve in itself.
+fn published(name: &str) -> Value {
+    let body = match name {
+        "query" => "QueryRequest",
+        "recall" => "RecallRequest",
+        tool_name => return tool(tool_name)["inputSchema"].clone(),
+    };
+    let api = common::read_json("schemas/openapi.json");
+    json!({"$ref": format!("#/components/schemas/{body}"), "components": api["components"]})
+}
+
+/// Every path into `value`, the root first.
+fn paths(value: &Value) -> Vec<Vec<common::Step>> {
+    use common::Step;
+    let children: Vec<(Step, &Value)> = match value {
+        Value::Object(members) => members
+            .iter()
+            .map(|(key, member)| (Step::Key(key.clone()), member))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (Step::Index(index), item))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut found = vec![Vec::new()];
+    for (step, child) in children {
+        for mut path in paths(child) {
+            path.insert(0, step.clone());
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The node of `value` at `path`.
+fn node<'a>(value: &'a Value, path: &[common::Step]) -> &'a Value {
+    path.iter().fold(value, |node, step| match step {
+        common::Step::Key(key) => &node[key.as_str()],
+        common::Step::Index(index) => &node[*index],
+    })
+}
+
+/// `example` with `value` at `path`, which may be the root.
+fn with_at(example: &Value, path: &[common::Step], value: Value) -> Value {
+    if path.is_empty() {
+        value
+    } else {
+        replaced(example, path, value).expect("a path of the example")
+    }
+}
+
+/// Planted in keys and strings, as the contract pass plants it in a stored
+/// document. The refusal cannot carry it: [`answer`] refuses with a
+/// `&'static str`. It marks the planted text in a failure message.
+const MARKER: &str = "QXZJWKVY";
+
+/// Stands for the text of an object that names a member twice, which no
+/// `Value` holds.
+const PLACE: &str = "\u{1}repeat\u{1}";
+
+/// The JSON type of `value`, as a number.
+fn kind(value: &Value) -> u8 {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Number(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+    }
+}
+
+/// The text of a mutation of `example`, whether an object of it names a
+/// member twice, and the kind of the mutation: a key or a string replaced by
+/// one that carries the marker, and some bytes broken, as the contract pass
+/// mutates a stored document; a member given as an array; a member named
+/// twice; a value one past a bound of `bounds`; a value of another type. A
+/// bound that no value can pass is `null`, of no kind.
+fn mutated(
+    rng: &mut fyrr_core::testgen::Rng,
+    example: &Value,
+    bounds: &[(Vec<common::Step>, &'static str, Value, &Value)],
+) -> (Vec<u8>, bool, Option<&'static str>) {
+    let text = |value: &Value| serde_json::to_vec(value).unwrap();
+    let paths = paths(example);
+    let path = rng.pick(&paths).clone();
+    let objects: Vec<&Vec<common::Step>> = paths
+        .iter()
+        .filter(|path| {
+            node(example, path)
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        })
+        .collect();
+    let others = [
+        json!(null),
+        json!(true),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("x"),
+        json!([]),
+        json!({}),
+    ];
+    match rng.below(5) {
+        0 => {
+            let mut document = example.clone();
+            let planted = rng.carrying(MARKER, 5_000);
+            rng.plant(&mut document, &planted);
+            let mut bytes = text(&document);
+            rng.damage(&mut bytes);
+            (bytes, false, Some("planted"))
+        }
+        1 => {
+            let positional = match node(example, &path) {
+                Value::Object(members) => Value::Array(members.values().cloned().collect()),
+                other => json!([other]),
+            };
+            (
+                text(&with_at(example, &path, positional)),
+                false,
+                Some("positional"),
+            )
+        }
+        2 if !objects.is_empty() => {
+            let path = rng.pick(&objects).to_vec();
+            let members = node(example, &path).as_object().unwrap();
+            let (key, value) = members.iter().nth(rng.index(members.len())).unwrap();
+            let again = if rng.chance(0.5) {
+                value.clone()
+            } else {
+                rng.pick(&others).clone()
+            };
+            let mut object = serde_json::to_string(members).unwrap();
+            object.pop();
+            object.push_str(&format!(",{}:{again}}}", Value::String(key.clone())));
+            let placed = serde_json::to_string(&with_at(example, &path, json!(PLACE))).unwrap();
+            let quoted = serde_json::to_string(PLACE).unwrap();
+            (
+                placed.replacen(&quoted, &object, 1).into_bytes(),
+                true,
+                Some("repeated"),
+            )
+        }
+        3 if !bounds.is_empty() => {
+            let (path, keyword, bound, _) = rng.pick(bounds);
+            match probes(example, path, keyword, bound) {
+                Some((_, outside)) => (text(rng.pick(&outside)), false, Some("past a bound")),
+                None => (text(&Value::Null), false, None),
+            }
+        }
+        _ => {
+            let here = node(example, &path);
+            let choices: Vec<&Value> = others.iter().filter(|v| kind(v) != kind(here)).collect();
+            let other = (*rng.pick(&choices)).clone();
+            (
+                text(&with_at(example, &path, other)),
+                false,
+                Some("another type"),
+            )
+        }
+    }
+}
+
+/// Mutations of each example input and of the requests that hold every
+/// bounded argument, as text, so that a member can be named twice. What the
+/// reader accepts is valid against the published schema; a member named twice
+/// is refused; a refusal is the code `invalid_argument` (#1091). It holds no
+/// value of the input by its type: [`answer`] refuses with a `&'static str`.
+/// Each kind of mutation is made. The pass found #1080 (an array read as an object's members)
+/// and #1082 (a repeated member) when it ran before them.
+#[test]
+fn mutated_tool_inputs_are_refused_or_valid_against_their_schema() {
+    let mut rng = fyrr_core::testgen::Rng::new(1091);
+    let mut found = Vec::new();
+    let mut kinds = std::collections::BTreeMap::<&str, u32>::new();
+    for name in [
+        "search",
+        "fetch",
+        "list_filters",
+        "aggregate",
+        "query",
+        "recall",
+    ] {
+        let schema = published(name);
+        let validator = jsonschema::validator_for(&schema).expect("the schema compiles");
+        let bounds = common::collect_constraints(&schema, &schema, &BOUND_KEYWORDS);
+        let mut examples: Vec<Value> = INPUT_EXAMPLES
+            .iter()
+            .filter(|(of, _)| *of == name)
+            .map(|(_, file)| common::read_json(&format!("fixtures/mcp/examples/{file}")))
+            .collect();
+        examples.extend(bound_examples(name));
+        let (mut served, mut refused) = (0, 0);
+        for example in &examples {
+            for case in 0..300 {
+                let (text, repeats, made) = mutated(&mut rng, example, &bounds);
+                if let Some(made) = made {
+                    *kinds.entry(made).or_default() += 1;
+                }
+                let shown: String = String::from_utf8_lossy(&text).chars().take(400).collect();
+                match answer(name, &text) {
+                    Err(code) => {
+                        assert_eq!(code, "invalid_argument", "{name} case {case}: {shown}");
+                        refused += 1;
+                    }
+                    Ok(()) => {
+                        served += 1;
+                        if repeats {
+                            found.push(format!("{name}: a repeated member is served: {shown}"));
+                            continue;
+                        }
+                        let value: Value =
+                            serde_json::from_slice(&text).expect("served text is JSON");
+                        let errors: Vec<String> = validator
+                            .iter_errors(&value)
+                            .map(|error| format!("{error} at {}", error.instance_path()))
+                            .collect();
+                        if !errors.is_empty() {
+                            found.push(format!(
+                                "{name}: served outside the schema ({errors:?}): {shown}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            served > 0 && refused > 0,
+            "{name}: {served} served, {refused} refused"
+        );
+    }
+    for made in [
+        "planted",
+        "positional",
+        "repeated",
+        "past a bound",
+        "another type",
+    ] {
+        assert!(kinds.get(made).is_some_and(|n| *n > 0), "{made}: {kinds:?}");
+    }
+    assert!(
+        found.is_empty(),
+        "{} found:\n{}",
+        found.len(),
+        found.join("\n")
+    );
 }

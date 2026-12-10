@@ -16,9 +16,9 @@ pub(crate) async fn apply_staged(
     lease: &LeaseGuard,
     lineage: &mut CommitLineage,
     keys: Vec<String>,
-    fragments: Vec<serde_json::Value>,
+    new_fragments: Vec<lance::table::format::Fragment>,
 ) -> Result<()> {
-    if keys.is_empty() && fragments.is_empty() {
+    if keys.is_empty() && new_fragments.is_empty() {
         return Ok(());
     }
     lease.head().await?;
@@ -41,11 +41,6 @@ pub(crate) async fn apply_staged(
         };
         (updated_fragments, deleted_fragment_ids)
     };
-    let new_fragments = fragments
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| WriterError::PreparedFragmentInvalid)?;
     // Vertical Update: existing physical fields are unchanged; only delete vectors move.
     // New row values live in new_fragments, whose indexes are built as deltas.
     let fields_modified = Vec::new();

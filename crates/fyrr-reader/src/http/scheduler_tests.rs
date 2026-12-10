@@ -37,6 +37,7 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
                 config: Arc::new(config.clone()),
                 admission: admission.clone(),
                 service: service.clone(),
+                room_reply: None,
             }),
             tokio::sync::mpsc::unbounded_channel().0,
         )),
@@ -357,6 +358,7 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
             config: Arc::new(config),
             admission,
             service,
+            room_reply: None,
         }),
         tokio::sync::mpsc::unbounded_channel().0,
     );

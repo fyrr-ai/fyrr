@@ -103,7 +103,15 @@ fn any_split_of_the_bytes_has_the_same_root() {
         }
     }
     // The real shape at the page edges, cut where a multipart upload would be.
-    for len in [4095, 4096, 4097, (1 << 20) - 1, 1 << 20, (1 << 20) + 1] {
+    for len in [
+        4095,
+        4096,
+        4097,
+        (1 << 20) - 1,
+        1 << 20,
+        (1 << 20) + 1,
+        (1 << 20) + 3 * PAGE_BYTES + 17,
+    ] {
         let bytes = sample(len);
         let expected = reference(&bytes, PAGE_BYTES, CHUNK_ENTRIES);
         for cut in [0, 1, 4095, 4096, 4097, len / 2, len] {
@@ -196,7 +204,14 @@ fn a_sidecar_holds_every_level_and_its_trailer() {
         assert_eq!(sidecar.len() as u64, sidecar_len(len as u64));
         assert!(sidecar_holds(&sidecar, len as u64, &digest));
         // A changed byte anywhere, a wrong length or root, does not hold.
-        for at in [0, tree.len() - 1, sidecar.len() - 40, sidecar.len() - 1] {
+        for at in [
+            0,
+            expected[0].len(),
+            tree.len() - 1,
+            tree.len(),
+            sidecar.len() - 40,
+            sidecar.len() - 1,
+        ] {
             let mut changed = sidecar.clone();
             changed[at] ^= 1;
             assert!(
@@ -238,6 +253,8 @@ fn a_sidecar_key_is_its_path_and_root_and_nothing_else() {
         "pages/x".to_owned(),
         format!("pages/.{hex}"),
         format!("pages/data/a.lance.{}", hex.to_uppercase()),
+        format!("pages/data/a.lance.{}g", &hex[1..]),
+        format!("pages/data/a.lance.{}é", &hex[2..]),
         format!("pages/data/a.lance.{}", &hex[1..]),
         format!("pages/data/a.lance.{hex}0"),
         format!("data/a.lance.{hex}"),
@@ -258,7 +275,7 @@ fn authenticated(
     page_bytes: usize,
     chunk_entries: usize,
 ) -> bool {
-    let levels = levels_in(bytes.len() as u64, page_bytes, chunk_entries);
+    let levels: Vec<_> = levels_in(bytes.len() as u64, page_bytes, chunk_entries).collect();
     // A file of no page has no level: its top is empty.
     if levels.is_empty() {
         return authentic(&[], Parent::Root(digest));
@@ -270,7 +287,7 @@ fn authenticated(
         .all(|(page, bytes)| authentic(bytes, Parent::Entry(entry(page as u64 * 16))));
     let chunks = levels.iter().enumerate().all(|(level, &entries)| {
         (0..entries).step_by(chunk_entries).all(|index| {
-            let chunk = chunk_in(&levels, chunk_entries, level, index).unwrap();
+            let chunk = chunk_in(levels.iter().copied(), chunk_entries, level, index).unwrap();
             let parent = chunk
                 .parent
                 .map_or(Parent::Root(digest), |at| Parent::Entry(entry(at)));
@@ -299,29 +316,29 @@ fn a_page_authenticates_up_to_the_digest_and_a_changed_chunk_does_not() {
     table.update(&bytes);
     let (digest, kept) = table.finish_levels();
     assert_eq!(digest, reference(&bytes, page_bytes, chunk_entries));
-    let shape = levels_in(70, page_bytes, chunk_entries);
+    let shape: Vec<_> = levels_in(70, page_bytes, chunk_entries).collect();
     assert_eq!(shape, [35, 9, 3]);
     let lens: Vec<u64> = kept.iter().map(|level| level.len() as u64 / 16).collect();
     assert_eq!(lens, shape);
     let nodes = kept.concat();
-    let at = offsets(&shape);
+    let at: Vec<_> = offsets(shape.iter().copied()).collect();
     assert_eq!(at, [0, 35 * 16, 44 * 16]);
     assert_eq!(
-        chunk_in(&shape, chunk_entries, 0, 34),
+        chunk_in(shape.iter().copied(), chunk_entries, 0, 34),
         Some(Chunk {
             bytes: 32 * 16..35 * 16,
             parent: Some(at[1] + 8 * 16),
         })
     );
     assert_eq!(
-        chunk_in(&shape, chunk_entries, 2, 1),
+        chunk_in(shape.iter().copied(), chunk_entries, 2, 1),
         Some(Chunk {
             bytes: at[2]..at[2] + 3 * 16,
             parent: None,
         })
     );
-    assert_eq!(chunk_in(&shape, chunk_entries, 0, 35), None);
-    assert_eq!(chunk_in(&shape, chunk_entries, 3, 0), None);
+    assert_eq!(chunk_in(shape.iter().copied(), chunk_entries, 0, 35), None);
+    assert_eq!(chunk_in(shape.iter().copied(), chunk_entries, 3, 0), None);
     assert!(authenticated(
         &bytes,
         &nodes,
@@ -392,11 +409,17 @@ fn only_the_chunk_its_entry_names_checks() {
     };
     table.update(&bytes);
     let nodes = table.finish_levels().1.concat();
-    let shape = levels_in(70, page_bytes, chunk_entries);
+    let shape: Vec<_> = levels_in(70, page_bytes, chunk_entries).collect();
     let span = |chunk: &Chunk| chunk.bytes.start as usize..chunk.bytes.end as usize;
     for level in 0..shape.len() - 1 {
-        let chunk = chunk_in(&shape, chunk_entries, level, 0).unwrap();
-        let next = chunk_in(&shape, chunk_entries, level, chunk_entries as u64).unwrap();
+        let chunk = chunk_in(shape.iter().copied(), chunk_entries, level, 0).unwrap();
+        let next = chunk_in(
+            shape.iter().copied(),
+            chunk_entries,
+            level,
+            chunk_entries as u64,
+        )
+        .unwrap();
         let at = chunk.parent.unwrap() as usize;
         let entry: &Entry = nodes[at..][..ENTRY_BYTES].try_into().unwrap();
         let valid = &nodes[span(&chunk)];
@@ -459,7 +482,39 @@ fn the_nodes_of_a_file_are_laid_out_as_its_sidecar() {
         }
     }
     assert_eq!(chunk_of(0, 0, 0), None);
+    for (len, height) in [(1 << 60, 6), ((1 << 60) + 1, 7), (u64::MAX, 7)] {
+        let offsets = level_offsets(len);
+        assert_eq!(offsets.len(), height, "{len}");
+        let mut start = 0;
+        for (level, offset) in offsets.into_iter().enumerate() {
+            let entries = len.div_ceil((PAGE_BYTES as u64) << (8 * level));
+            let last = entries - 1;
+            let chunk = last / CHUNK_ENTRIES as u64;
+            let end = start + entries * ENTRY_BYTES as u64;
+            assert_eq!(offset, start, "{len} level {level}");
+            assert_eq!(
+                chunk_of(len, level, last),
+                Some(Chunk {
+                    bytes: start + chunk * PAGE_BYTES as u64..end,
+                    parent: (level + 1 < height).then_some(end + chunk * ENTRY_BYTES as u64),
+                }),
+                "{len} level {level}"
+            );
+            assert_eq!(chunk_of(len, level, entries), None);
+            start = end;
+        }
+        assert_eq!(chunk_of(len, height, 0), None);
+        assert_eq!(sidecar_len(len), start + TRAILER_BYTES as u64);
+    }
     // The empty top of a file of no page checks against its digest only.
     let other = digest(b"x");
     assert!(!authenticated(&[], &[], &other, PAGE_BYTES, CHUNK_ENTRIES));
+}
+
+#[test]
+fn a_length_no_allocator_grants_is_not_reserved() {
+    let mut table = Table::keeping();
+    let past_isize = (isize::MAX as u64 / ENTRY_BYTES as u64) + 1;
+    table.reserve_kept(&[u64::MAX, past_isize, 1]);
+    assert!(table.is_keeping());
 }

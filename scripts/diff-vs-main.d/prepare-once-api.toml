@@ -72,3 +72,7 @@ name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows"]
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|upserts with readers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 18 -> 17|conditions, patches and a delete \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 29|filter writes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 21 -> 20)$'
+why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"

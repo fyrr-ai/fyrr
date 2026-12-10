@@ -1027,7 +1027,11 @@ mod tests {
                 futures::stream::iter(objects),
                 &mut deleted,
             );
-            assert_eq!(done.await, Err(WriterError::StorageUnavailable), "{before}");
+            assert_eq!(
+                done.await.map_err(WriterError::as_str),
+                Err("storage_unavailable"),
+                "{before}"
+            );
             assert_eq!(deleted, before + sent, "{before}");
             let left: Vec<_> = store.list(None).try_collect().await.unwrap();
             assert_eq!(left.len(), count - sent, "{before}");

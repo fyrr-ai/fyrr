@@ -21,15 +21,6 @@ Each target asserts a property, not only that nothing panics:
 Private parsers are reached through `fuzzing` modules that exist only under
 `--cfg fuzzing`, which `cargo fuzz` sets; no other build compiles them.
 
-## Known findings
-
-- `connector_batch`: a section vector element beyond the `f32` range (such as
-  `1e47`) parses to an infinity, which `DocumentChange::validate` accepts
-  although the field documents finite elements, and `write_contract` writes it
-  as `null`, which no longer parses. A content batch's header carries no
-  changes in production (its rows travel as Arrow), so the target skips such
-  documents until the contract refuses them.
-
 ## Install
 
 ```sh

@@ -233,6 +233,7 @@ impl PreparedReader {
                 Ok::<_, ReaderError>(VectorRoots {
                     segments: roots,
                     table: tokio::sync::OnceCell::new(),
+                    degraded_permit: std::sync::OnceLock::new(),
                 })
             })
             .await?;
@@ -244,8 +245,11 @@ impl PreparedReader {
             self.partition_table_bytes()?
         };
         let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
-        let warm = self.preparation_reservation.settle(bytes, table)?;
+        let (warm, excess) = self.preparation_reservation.settle(bytes, table)?;
         if !warm {
+            if let Some(permit) = excess {
+                let _ = roots.degraded_permit.set(permit);
+            }
             self.vector_roots = Arc::default();
             self.generation_state = GenerationState::Cold;
         }
@@ -964,12 +968,9 @@ impl PreparedReader {
             return Err(AuthorizationUnavailable);
         }
         if policy_changed {
-            let mut cached = self.policy_cache.lock().await;
-            if cached
-                .as_ref()
-                .is_none_or(|(pointer, _)| pointer != &current.policy)
-            {
-                let policy = artifact(
+            self.policy = self
+                .policy_cache
+                .get_or_load(
                     &self.config,
                     store.as_ref(),
                     root,
@@ -978,9 +979,6 @@ impl PreparedReader {
                 )
                 .await
                 .map_err(|_| AuthorizationUnavailable)?;
-                *cached = Some((current.policy.clone(), policy));
-            }
-            self.policy = cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone();
         }
         let identity_changed = current.identity != self.head.identity;
         let refuse_binding = identity_changed
@@ -999,12 +997,9 @@ impl PreparedReader {
                 cache.entries.retain(|(key, _)| &key.subject != subject);
                 cache.entries.shrink_to_fit();
             }
-            let mut cached = self.identity_cache.lock().await;
-            if cached
-                .as_ref()
-                .is_none_or(|(pointer, _)| pointer != &current.identity)
-            {
-                let identity = artifact(
+            self.identity = self
+                .identity_cache
+                .get_or_load(
                     &self.config,
                     store.as_ref(),
                     root,
@@ -1013,9 +1008,6 @@ impl PreparedReader {
                 )
                 .await
                 .map_err(|_| AuthorizationUnavailable)?;
-                *cached = Some((current.identity.clone(), identity));
-            }
-            self.identity = cached.as_ref().ok_or(AuthorizationUnavailable)?.1.clone();
         }
         // Changed inputs cannot certify the old mask if validation fails.
         if changed {
