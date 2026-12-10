@@ -416,6 +416,24 @@ pub(super) fn vector(n: usize, dimensions: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The answer of a JSON route that refuses its body as `invalid_argument`,
+/// naming `member` when the arguments name one; none when the namespace
+/// refuses them.
+pub(super) fn invalid(member: Option<&str>) -> Value {
+    match member {
+        Some(member) => json!({"error": "invalid_argument", "member": member}),
+        None => json!({"error": "invalid_argument"}),
+    }
+}
+
+/// Each of `items` with the member its refusal names, one for one.
+pub(super) fn paired<T, const N: usize>(
+    items: [T; N],
+    members: [Option<&'static str>; N],
+) -> impl Iterator<Item = (T, Option<&'static str>)> {
+    items.into_iter().zip(members)
+}
+
 /// `POST /v1/namespaces/dense-fixture/query` as the read key.
 pub(super) async fn ask(reader: &super::http_reader::Reader, body: Value) -> (u16, Value) {
     reader

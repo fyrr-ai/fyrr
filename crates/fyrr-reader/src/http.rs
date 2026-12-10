@@ -11,7 +11,7 @@ use axum::{
 use fyrr_core::config::{
     ApiKeyRole, Config, ProcessEnvironment, is_namespace_name, is_namespace_prefix,
 };
-use fyrr_core::mcp::ErrorCode;
+use fyrr_core::mcp::{ErrorCode, Refused};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -73,7 +73,20 @@ impl HttpState {
 fn error_body(code: &str) -> axum::Json<fyrr_core::http_api::ErrorBody> {
     axum::Json(fyrr_core::http_api::ErrorBody {
         error: code.to_owned(),
+        member: None,
     })
+}
+/// The answer to refused arguments: `400 invalid_argument`, and the member
+/// that failed when it is named.
+fn refused(refused: &Refused) -> Response {
+    let body = fyrr_core::http_api::ErrorBody {
+        error: InvalidArgument.as_str().to_owned(),
+        member: refused
+            .member
+            .as_ref()
+            .map(|member| member.as_str().to_owned()),
+    };
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
 }
 fn error(status: StatusCode, code: ReaderError) -> Response {
     retry_after((status, error_body(code.as_str())).into_response())
@@ -193,7 +206,7 @@ impl JsonRoute {
         self,
         bytes: &[u8],
         parts: &mut axum::http::request::Parts,
-    ) -> Option<Result<crate::serve::ToolCall, ReaderError>> {
+    ) -> Option<Result<crate::serve::ToolCall, Refused>> {
         use crate::serve::ToolCall;
         use fyrr_core::http_api::{
             AggregateRequest, Consistency, FetchRequest, QueryRequest, RecallRequest,
@@ -206,30 +219,24 @@ impl JsonRoute {
         let call = match self {
             Self::List | Self::Prewarm => return None,
             Self::Report => return Some(Ok(ToolCall::Report)),
-            Self::Search => fyrr_core::mcp::decode_bytes::<QueryRequest>(bytes)
-                .ok_or(InvalidArgument)
-                .map(|request| {
-                    read(request.consistency);
-                    ToolCall::Search(Box::new(request))
-                }),
-            Self::Fetch => fyrr_core::mcp::decode_bytes::<FetchRequest>(bytes)
-                .ok_or(InvalidArgument)
-                .map(|request| {
-                    read(request.consistency);
-                    ToolCall::Fetch(request.fetch)
-                }),
-            Self::Aggregate => fyrr_core::mcp::decode_bytes::<AggregateRequest>(bytes)
-                .ok_or(InvalidArgument)
-                .map(|request| {
+            Self::Search => fyrr_core::mcp::decode_bytes::<QueryRequest>(bytes).map(|request| {
+                read(request.consistency);
+                ToolCall::Search(Box::new(request))
+            }),
+            Self::Fetch => fyrr_core::mcp::decode_bytes::<FetchRequest>(bytes).map(|request| {
+                read(request.consistency);
+                ToolCall::Fetch(request.fetch)
+            }),
+            Self::Aggregate => {
+                fyrr_core::mcp::decode_bytes::<AggregateRequest>(bytes).map(|request| {
                     read(request.consistency);
                     ToolCall::Aggregate(Box::new(request.aggregate))
-                }),
-            Self::Recall => fyrr_core::mcp::decode_bytes::<RecallRequest>(bytes)
-                .ok_or(InvalidArgument)
-                .map(|request| {
-                    read(request.consistency);
-                    ToolCall::Recall(Box::new(request.recall))
-                }),
+                })
+            }
+            Self::Recall => fyrr_core::mcp::decode_bytes::<RecallRequest>(bytes).map(|request| {
+                read(request.consistency);
+                ToolCall::Recall(Box::new(request.recall))
+            }),
         };
         Some(call.and_then(ToolCall::validated))
     }
@@ -466,7 +473,7 @@ fn full_parse<T>(parsed: T) -> T {
     parsed
 }
 /// The deadline that the tool call `parsed` asks for, or the default one.
-fn deadline_ms(parsed: &Option<Result<crate::serve::ToolCall, ReaderError>>) -> u32 {
+fn deadline_ms(parsed: &Option<Result<crate::serve::ToolCall, Refused>>) -> u32 {
     parsed
         .as_ref()
         .and_then(|result| result.as_ref().ok())
@@ -480,7 +487,7 @@ struct McpRead {
     /// The MCP message, which the boundary reads a cancellation from.
     message: Option<rmcp::model::ClientJsonRpcMessage>,
     /// The tool call of the message, or its refusal.
-    parsed: Option<Result<crate::serve::ToolCall, ReaderError>>,
+    parsed: Option<Result<crate::serve::ToolCall, Refused>>,
     /// The bytes to forward to rmcp in place of the body, if any.
     forward: Option<Vec<u8>>,
     /// The message names one of its own members twice: the reader answers
@@ -537,7 +544,7 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
                 return McpRead {
                     forward: serde_json::to_vec(&call).ok(),
                     message,
-                    parsed: Some(Err(InvalidArgument)),
+                    parsed: Some(Err(Refused::default())),
                     invalid: false,
                     deadline_ms,
                 };
@@ -545,7 +552,7 @@ fn mcp_call(bytes: &[u8]) -> McpRead {
             // Any other message, or no JSON: rmcp answers.
             return McpRead {
                 message,
-                parsed: before.map(|_| Err(InvalidArgument)),
+                parsed: before.map(|_| Err(Refused::default())),
                 forward: None,
                 invalid: false,
                 deadline_ms,
@@ -583,7 +590,7 @@ fn as_before(
     bytes: &[u8],
 ) -> (
     Option<rmcp::model::ClientJsonRpcMessage>,
-    Option<Result<crate::serve::ToolCall, ReaderError>>,
+    Option<Result<crate::serve::ToolCall, Refused>>,
 ) {
     use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
     let message = full_parse(serde_json::from_slice::<ClientJsonRpcMessage>(bytes).ok());
@@ -1034,7 +1041,9 @@ async fn tool_json(request: Request) -> Response {
     let extensions = request.extensions();
     let (Some(arrived), Some(parsed), Some(claims), Some(Named::Served(served))) = (
         extensions.get::<tokio::time::Instant>().copied(),
-        extensions.get::<Result<crate::serve::ToolCall>>().cloned(),
+        extensions
+            .get::<Result<crate::serve::ToolCall, Refused>>()
+            .cloned(),
         extensions
             .get::<Arc<crate::serve::ResponseClaims>>()
             .cloned(),
@@ -1047,7 +1056,7 @@ async fn tool_json(request: Request) -> Response {
         .cloned();
     let call = match parsed {
         Ok(call) => call,
-        Err(code) => return error(StatusCode::BAD_REQUEST, code),
+        Err(refusal) => return refused(&refusal),
     };
     let strong = extensions.get::<StrongRead>().is_some();
     let tool = call.name();
@@ -1511,12 +1520,12 @@ pub mod fuzz {
                 let arguments = serde_json::from_slice(bytes).map_err(|_| "not_json")?;
                 return crate::serve::ToolCall::parse(name, arguments)
                     .map(drop)
-                    .map_err(ReaderError::as_str);
+                    .map_err(|_| InvalidArgument.as_str());
             }
         };
         match route.call(bytes, &mut parts) {
             None => Ok(()),
-            Some(call) => call.map(drop).map_err(ReaderError::as_str),
+            Some(call) => call.map(drop).map_err(|_| InvalidArgument.as_str()),
         }
     }
 }

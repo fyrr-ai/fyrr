@@ -92,6 +92,10 @@
       "shard": 3,
       "seconds": 12.3
     },
+    "full:fyrr:test:integration/dense_path::http_json::identity_http_refusals_keep_the_values_of_the_request_private_on_storage": {
+      "shard": 2,
+      "seconds": 6.0
+    },
     "full:fyrr:test:integration/dense_path::http_mcp::identity_http_authentication_isolation_rate_limits_drain_and_refresh_on_storage": {
       "shard": 1,
       "seconds": 46.5
