@@ -996,12 +996,8 @@ async fn authorization_cache_budget_on_storage() {
     let config_path = std::path::PathBuf::from(std::env::var_os("FYRR_TEST_CACHE_CONFIG").unwrap());
     let config = fyrr_core::config::load(&config_path).unwrap().config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
-    // Workers clone the generation's opened version: creating one reads
-    // nothing, and a read on the empty mirror counts for its worker alone.
-    // The first worker builds the stdio subject's admission into the cache
-    // (`open` leaves it empty); the next ones bind the cached one. Opening
-    // counts the content rows (#780), which reads the data files, so this
-    // reader keeps nothing in its mirror and every read is a cold one.
+    // The first worker reuses the stdio subject's admission and opened version.
+    // Without a mirror, a subsequent cold read counts for its worker alone.
     {
         let mut unmirrored = config.clone();
         unmirrored.reader.mirror_max_bytes = 0;
@@ -1011,13 +1007,13 @@ async fn authorization_cache_budget_on_storage() {
         // The stdio subject's maps are ready before any request, in the opened
         // reader and in its workers.
         assert!(reader.maps_enabled && reader.admission.maps.is_some());
-        let builds_admission = reader.worker().await.unwrap();
-        assert!(builds_admission.maps_enabled);
         let before = reader.mirror.totals();
         let (first, second) = (
             reader.worker().await.unwrap(),
             reader.worker().await.unwrap(),
         );
+        assert!(first.maps_enabled);
+        assert!(Arc::ptr_eq(&reader.admission, &first.admission));
         assert_eq!(reader.mirror.totals(), before, "a worker opens no version");
         assert_eq!(first.mirror.counters(), Default::default());
         let mut scan = first.dataset.scan();
@@ -1278,6 +1274,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
             head,
         )),
         old.preparation_budget.clone(),
+        AUTHORIZATION_CACHE_MAX_BYTES,
         None,
     )
     .await

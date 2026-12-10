@@ -215,6 +215,7 @@ pub(super) fn prepare_version(
                     Arc::unwrap_or_clone(head),
                 )),
                 context.budget.clone(),
+                crate::search::AUTHORIZATION_CACHE_MAX_BYTES,
                 None,
             )
             .await?;

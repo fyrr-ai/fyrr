@@ -29,7 +29,7 @@ pub(crate) enum Sent {
     /// An MCP tool result: the structured JSON and its text copy, an escaped
     /// JSON string of the same answer.
     Mcp,
-    /// The JSON body of an HTTP route: the structured JSON alone.
+    /// An HTTP or CLI JSON answer: the structured JSON alone.
     Json,
 }
 
@@ -145,8 +145,16 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
         if hit.excerpt.is_none() && hit.content.is_none() {
             continue;
         }
-        let bytes = hit.excerpt.take().map_or(0, |e| e.text.len())
-            + hit.content.take().map_or(0, |c| c.len());
+        let excerpt = hit.excerpt.take();
+        let content = hit.content.take();
+        let size = hit_size(hit, sent)?;
+        // Short content can cost as much as or less than the JSON null.
+        if size.sent >= sizes[index].sent {
+            hit.excerpt = excerpt;
+            hit.content = content;
+            continue;
+        }
+        let bytes = excerpt.map_or(0, |e| e.text.len()) + content.map_or(0, |c| c.len());
         output.metadata.omitted_bytes = output.metadata.omitted_bytes.saturating_add(bytes as u64);
         let count = &mut output
             .truncated
@@ -154,8 +162,7 @@ pub(crate) fn fit_response(output: &mut SearchOutput, max: usize, sent: Sent) ->
             .ok_or(StorageUnavailable)?
             .text_dropped;
         *count = count.saturating_add(1);
-        let size = hit_size(&output.hits[index], sent)?;
-        hit_bytes -= sizes[index].sent - size.sent;
+        hit_bytes = hit_bytes - sizes[index].sent + size.sent;
         sizes[index] = size;
         envelope = envelope_len(output, sent)?;
     }

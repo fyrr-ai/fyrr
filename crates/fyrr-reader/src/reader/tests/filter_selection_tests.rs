@@ -1140,10 +1140,9 @@ async fn a_predicate_lance_refuses_is_an_incompatible_index() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A time is compiled when its year in UTC has four digits, the years Lance
-/// plans, and refused as `invalid_argument` otherwise, also where only its
-/// offset moves it out of them (#399 N129). The edges select the rows Lance
-/// finds for them.
+/// A time must have a four-digit year in UTC and no leap second for Lance to
+/// plan it. Out-of-range years, including those reached by applying the offset
+/// (#399 N129), and leap seconds are refused as `invalid_argument`.
 #[tokio::test]
 async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
     let attributes = attributes();
@@ -1157,6 +1156,7 @@ async fn a_time_of_a_year_lance_cannot_plan_is_invalid_argument() {
         "0000-01-01T00:00:00+01:00",
         "9999-12-31T23:59:59-00:01",
         "9999-12-31T23:59:59-01:00",
+        "2016-12-31T23:59:60Z",
     ] {
         for field in ["seen", "updated_at"] {
             assert_eq!(sql(field, value), Err(InvalidArgument), "{field} {value}");
