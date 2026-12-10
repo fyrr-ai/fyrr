@@ -32,6 +32,7 @@ from urllib.parse import quote, unquote
 ROOT = Path(__file__).resolve().parent.parent
 os.environ["PATH"] = f"{Path.home() / '.cargo/bin'}:{os.environ['PATH']}"
 os.environ["MBX_TARGET_VIEWS"] = "0"
+os.environ.setdefault("MBX_CACHE_LINKS", "0")
 os.environ.setdefault("MBX_GC_MAX_SIZE", "40GiB")
 os.environ.setdefault("MBX_GC_MIN_FREE_SIZE", "12GiB")
 os.environ.setdefault("CARGO_INCREMENTAL", "0")
