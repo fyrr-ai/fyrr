@@ -203,6 +203,13 @@ fn report_open_count(opened: usize) {
         i64::try_from(opened + 1).unwrap_or(i64::MAX),
     );
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseOutcome {
+    Closed,
+    EvictedDead,
+    None,
+}
+
 impl Namespaces {
     pub(super) fn new(
         process: Arc<Config>,
@@ -250,10 +257,29 @@ impl Namespaces {
         drop(evicted);
         cell
     }
+    fn finish_close(
+        closed: Option<OpenEntry<Served>>,
+        evicted: Vec<OpenEntry<Served>>,
+        reason: &str,
+    ) -> CloseOutcome {
+        let evicted_any = !evicted.is_empty();
+        drop(evicted);
+        let Some((name, cell)) = closed else {
+            return if evicted_any {
+                CloseOutcome::EvictedDead
+            } else {
+                CloseOutcome::None
+            };
+        };
+        drop(cell);
+        crate::telemetry::emit(format_args!(
+            "telemetry namespace=closed reason={reason} name={name}"
+        ));
+        CloseOutcome::Closed
+    }
     /// Closes the least recently used namespace that serves nothing, except
-    /// `except`, logged with `reason`. Whether any namespace was evicted or
-    /// closed.
-    fn close_idle(&self, except: Option<&str>, reason: &str) -> bool {
+    /// `except`, logged with `reason`.
+    fn close_idle(&self, except: Option<&str>, reason: &str) -> CloseOutcome {
         let (closed, evicted) = {
             let mut open = crate::sync::lock(&self.open);
             let before = open_count(&open);
@@ -271,53 +297,67 @@ impl Namespaces {
             }
             (closed, evicted)
         };
-        let evicted_any = !evicted.is_empty();
-        drop(evicted);
-        let Some((name, cell)) = closed else {
-            return evicted_any;
-        };
-        drop(cell);
-        crate::telemetry::emit(format_args!(
-            "telemetry namespace=closed reason={reason} name={name}"
-        ));
-        true
+        Self::finish_close(closed, evicted, reason)
     }
     /// Makes the room that `requester` asked for in the mirror: closes the
     /// least recently used namespace but it that serves nothing and, once a
     /// namespace has ended, lets the requester warm again. A requester that
     /// has been closed since it asked gets nothing.
     pub(super) async fn make_room(&self, requester: &str, reply: &Arc<crate::serve::RoomReply>) {
-        let matches_requester = |served: &Served| {
-            served.is_live()
-                && served
-                    .room_reply
-                    .as_ref()
-                    .is_some_and(|own| Arc::ptr_eq(own, reply))
+        let closed_notify = self.closed.notified();
+        tokio::pin!(closed_notify);
+        closed_notify.as_mut().enable();
+        let outcome = {
+            let mut open = crate::sync::lock(&self.open);
+            let matches_requester = |served: &Served| {
+                served.is_live()
+                    && served
+                        .room_reply
+                        .as_ref()
+                        .is_some_and(|own| Arc::ptr_eq(own, reply))
+            };
+            let requester_open = (requester == self.configured.config.namespace.name
+                && matches_requester(&self.configured))
+                || open.iter().any(|(name, cell)| {
+                    name == requester
+                        && cell
+                            .get()
+                            .is_some_and(|served| matches_requester(served.as_ref()))
+                });
+            if !requester_open {
+                // Setting `denied` is harmless for a dead requester and allows
+                // a still-opening scheduler to retry once its cell is populated.
+                reply
+                    .denied
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let before = open_count(&open);
+            let evicted = evict_closed(&mut open, &Served::is_live);
+            let closed = if evicted.is_empty() {
+                close_idle(&mut open, Some(requester), Served::is_live)
+            } else {
+                None
+            };
+            let after = open_count(&open);
+            if after != before {
+                report_open_count(after);
+            }
+            (closed, evicted)
         };
-        let open = (requester == self.configured.config.namespace.name
-            && matches_requester(&self.configured))
-            || crate::sync::lock(&self.open).iter().any(|(name, cell)| {
-                name == requester
-                    && cell
-                        .get()
-                        .is_some_and(|served| matches_requester(served.as_ref()))
-            });
-        if !open {
-            return;
-        }
-        let closed = self.closed.notified();
-        tokio::pin!(closed);
-        closed.as_mut().enable();
-        if self.close_idle(Some(requester), "mirror_capacity") {
-            // shortcut: any close or the timeout wakes the requester, which may
-            // warm before the victim's pins are gone and then close one more
-            // namespace than needed; wait for that victim itself if it shows.
-            let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
-            reply.made.notify_one();
-        } else {
-            reply
-                .denied
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        match Self::finish_close(outcome.0, outcome.1, "mirror_capacity") {
+            CloseOutcome::Closed => {
+                // shortcut: any close or the timeout wakes the requester, which may
+                // warm before the victim's pins are gone and then close one more
+                // namespace than needed; wait for that victim itself if it shows.
+                let _ = tokio::time::timeout(IO_TIMEOUT, closed_notify).await;
+                reply.made.notify_one();
+            }
+            CloseOutcome::EvictedDead | CloseOutcome::None => {
+                reply
+                    .denied
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     /// The namespace `name`, if it is open.
@@ -386,11 +426,16 @@ impl Namespaces {
                         let closed = this.closed.notified();
                         tokio::pin!(closed);
                         closed.as_mut().enable();
-                        if !this.close_idle(None, "memory_budget") {
-                            break reader;
+                        match this.close_idle(None, "memory_budget") {
+                            CloseOutcome::Closed => {
+                                drop(reader);
+                                let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
+                            }
+                            CloseOutcome::EvictedDead => {
+                                drop(reader);
+                            }
+                            CloseOutcome::None => break reader,
                         }
-                        drop(reader);
-                        let _ = tokio::time::timeout(IO_TIMEOUT, closed).await;
                     };
                     let config = reader.config.clone();
                     let admission = Served::admission_of(&reader, this.api_keys.clone());
