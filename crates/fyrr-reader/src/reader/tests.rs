@@ -822,7 +822,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
     drop(session);
     assert_eq!(pool.available_permits(), capacity);
     cache.retain_content(2);
-    assert_eq!(cache.entries.capacity(), 0);
+    assert_eq!(cache.backing_capacity(), 0);
     assert_eq!(
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES - 4096

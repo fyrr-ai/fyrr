@@ -58,6 +58,40 @@ fn authorization_cache_budget_oversized_leaves_allowance() {
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES
     );
+
+    // Non-wiping reserve: pinned entries whose permits cannot be reclaimed
+    // prevent an oversized newcomer from evicting existing entries.
+    let mut small = AuthorizationCache::with_max_bytes(100);
+    let pinned_claim = small.reserve(&key("pinned"), 60).unwrap();
+    small.insert(
+        key("pinned"),
+        CachedAdmission {
+            _cache_claim: pinned_claim,
+            admission: Arc::new(Admission::nothing()),
+        },
+    );
+    let _held = small.get(&key("pinned")).unwrap();
+    let free_claim = small.reserve(&key("free"), 30).unwrap();
+    small.insert(
+        key("free"),
+        CachedAdmission {
+            _cache_claim: free_claim,
+            admission: Arc::new(Admission::nothing()),
+        },
+    );
+    let before_estimated = small.total_estimated_bytes();
+    // 10 available + 30 reclaimable = 40 < 50: must fail without wiping `free` or `pinned`.
+    assert!(small.reserve(&key("too-big"), 50).is_none());
+    assert_eq!(small.subjects(), vec!["pinned", "free"]);
+    assert_eq!(small.total_estimated_bytes(), before_estimated);
+    // Replacing an existing key with an unsatisfiable size keeps the old entry intact.
+    assert!(small.reserve(&key("free"), 50).is_none());
+    assert_eq!(small.subjects(), vec!["pinned", "free"]);
+    // When evicting the unpinned entry DOES suffice, only `free` is evicted and `pinned` stays.
+    let fits = small.reserve(&key("fits"), 40).unwrap();
+    assert_eq!(small.subjects(), vec!["pinned"]);
+    drop(fits);
+    drop(_held);
 }
 /// A late binding has the maps of the worker that walked meanwhile.
 #[test]
@@ -84,6 +118,262 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     assert!(Arc::ptr_eq(&cache.keep(key("one"), later.clone()), &later));
     assert!(Arc::ptr_eq(&kept(&mut cache), &later));
     assert!(Arc::ptr_eq(&cache.keep(key("two"), rows.clone()), &rows));
+    assert_eq!(cache.subjects(), vec!["one", "two"]);
+    let recomputed = |cache: &AuthorizationCache| -> usize {
+        cache
+            .iter()
+            .into_iter()
+            .map(|(k, e)| k.memory_bound() + e.estimated_private_bytes())
+            .sum()
+    };
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+
+    // O(1) LRU order and running `total_estimated_bytes` across touch, replace,
+    // subject invalidation, and `retain_content`.
+    let mut k3 = key("three");
+    k3.content = 2;
+    let routed_with_map = admission(Some(vec![PartitionMap {
+        segment: "seg".into(),
+        admitted: vec![1, 2, 3],
+        indexed_rows: 6,
+        foreign: false,
+    }]));
+    cache.keep(k3.clone(), routed_with_map);
+    assert_eq!(cache.subjects(), vec!["one", "two", "three"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Touching LRU `one` moves it to MRU without changing estimated bytes.
+    assert!(cache.get(&key("one")).is_some());
+    assert_eq!(cache.subjects(), vec!["two", "three", "one"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Replacing `two` with a routed entry moves it to MRU and updates the running total.
+    cache.keep(
+        key("two"),
+        admission(Some(vec![PartitionMap {
+            segment: "seg-two".into(),
+            admitted: vec![4, 5],
+            indexed_rows: 9,
+            foreign: false,
+        }])),
+    );
+    assert_eq!(cache.subjects(), vec!["three", "one", "two"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Subject invalidation removes only that subject and updates the running total.
+    assert_eq!(cache.remove_subject("one").len(), 1);
+    assert_eq!(cache.subjects(), vec!["three", "two"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // `retain_content` keeps only matching versions and releases storage when emptied.
+    cache.retain_content(2);
+    assert_eq!(cache.subjects(), vec!["three"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    cache.retain_content(99);
+    assert!(cache.is_empty());
+    assert_eq!(cache.total_estimated_bytes(), 0);
+    assert_eq!(cache.backing_capacity(), 0);
+}
+
+#[tokio::test]
+async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
+    use super::authorization::{FlightGuard, FlightKind, RouteResult};
+    use futures::FutureExt;
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = Arc::new(std::sync::Mutex::new(AuthorizationCache::default()));
+    let k = key("flight");
+
+    // 1. N concurrent cold callers for the same admission key run only 1 build.
+    let builds = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let start_admission = |fail: bool| {
+        let (flight_cache, flight_key, builds, entered, mut gate) = (
+            cache.clone(),
+            k.clone(),
+            builds.clone(),
+            entered.clone(),
+            gate_rx.clone(),
+        );
+        let mut stale = None;
+        let shared = cache.lock().unwrap().admission_flights.join_or_start(
+            &k,
+            Result::is_err,
+            &mut stale,
+            move |id| {
+                async move {
+                    let mut guard = FlightGuard::new(
+                        flight_cache.clone(),
+                        flight_key.clone(),
+                        id,
+                        FlightKind::Admission,
+                    );
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    let _ = gate.wait_for(|open| *open).await;
+                    if fail {
+                        return Err(StorageUnavailable);
+                    }
+                    let admission = Arc::new(Admission::nothing());
+                    flight_cache.lock().unwrap().remove_flight(
+                        FlightKind::Admission,
+                        &flight_key,
+                        id,
+                    );
+                    guard.disarm();
+                    Ok(admission)
+                }
+                .boxed()
+            },
+        );
+        drop(stale);
+        shared
+    };
+
+    let (f0, f1, f2, f3) = (
+        start_admission(false),
+        start_admission(false),
+        start_admission(false),
+        start_admission(false),
+    );
+    let j0 = tokio::spawn(f0);
+    entered.notified().await;
+    let (j1, j2, j3) = (tokio::spawn(f1), tokio::spawn(f2), tokio::spawn(f3));
+    gate_tx.send_replace(true);
+    let results = [
+        j0.await.unwrap().unwrap(),
+        j1.await.unwrap().unwrap(),
+        j2.await.unwrap().unwrap(),
+        j3.await.unwrap().unwrap(),
+    ];
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(results.iter().all(|a| Arc::ptr_eq(a, &results[0])));
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    // 2. Cancelling the leader leaves sibling waiter completing; cancelling the
+    //    sole waiter removes the in-flight entry immediately.
+    gate_tx.send_replace(false);
+    builds.store(0, Ordering::SeqCst);
+    let mut leader = Box::pin(start_admission(false));
+    let sibling = start_admission(false);
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut leader => panic!("leader finished before release"),
+    }
+    drop(leader);
+    gate_tx.send_replace(true);
+    assert!(sibling.await.is_ok());
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    gate_tx.send_replace(false);
+    let mut sole = Box::pin(start_admission(false));
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut sole => panic!("sole finished before release"),
+    }
+    drop(sole);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    // 3. Errors are NOT cached: concurrent callers see the error, then retry succeeds.
+    gate_tx.send_replace(false);
+    builds.store(0, Ordering::SeqCst);
+    let e0 = tokio::spawn(start_admission(true));
+    entered.notified().await;
+    let e1 = tokio::spawn(start_admission(true));
+    gate_tx.send_replace(true);
+    assert_eq!(e0.await.unwrap().unwrap_err(), StorageUnavailable);
+    assert_eq!(e1.await.unwrap().unwrap_err(), StorageUnavailable);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+    gate_tx.send_replace(false);
+    let retry = tokio::spawn(start_admission(false));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    assert!(retry.await.unwrap().is_ok());
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+    // 4. Route single-flight: coalesces, survives leader cancel, and retries errors.
+    let walks = Arc::new(AtomicUsize::new(0));
+    let start_route = |fail: bool| {
+        let (flight_cache, flight_key, walks, entered, mut gate) = (
+            cache.clone(),
+            k.clone(),
+            walks.clone(),
+            entered.clone(),
+            gate_rx.clone(),
+        );
+        let mut stale = None;
+        let shared = cache.lock().unwrap().route_flights.join_or_start(
+            &k,
+            |result| result.outcome.is_err(),
+            &mut stale,
+            move |id| {
+                async move {
+                    let mut guard = FlightGuard::new(
+                        flight_cache.clone(),
+                        flight_key.clone(),
+                        id,
+                        FlightKind::Route,
+                    );
+                    walks.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    let _ = gate.wait_for(|open| *open).await;
+                    if fail {
+                        return RouteResult {
+                            outcome: Err(PartitionMapUnavailable),
+                            fallback_probes: 16,
+                            cache_unavailable: false,
+                        };
+                    }
+                    let routed = Arc::new(Admission {
+                        maps: Some(Vec::new()),
+                        fallback_probes: 32,
+                        ..Admission::nothing()
+                    });
+                    flight_cache
+                        .lock()
+                        .unwrap()
+                        .remove_flight(FlightKind::Route, &flight_key, id);
+                    guard.disarm();
+                    RouteResult {
+                        outcome: Ok(Some(routed)),
+                        fallback_probes: 32,
+                        cache_unavailable: false,
+                    }
+                }
+                .boxed()
+            },
+        );
+        drop(stale);
+        shared
+    };
+    gate_tx.send_replace(false);
+    let mut r_leader = Box::pin(start_route(false));
+    let r_sibling = start_route(false);
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut r_leader => panic!("route leader finished before release"),
+    }
+    drop(r_leader);
+    gate_tx.send_replace(true);
+    let res = r_sibling.await;
+    assert_eq!(res.fallback_probes, 32);
+    assert!(res.outcome.unwrap().is_some());
+    assert_eq!(walks.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    gate_tx.send_replace(false);
+    let r_err = tokio::spawn(start_route(true));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    let failed = r_err.await.unwrap();
+    assert_eq!(failed.outcome.unwrap_err(), PartitionMapUnavailable);
+    assert_eq!(failed.fallback_probes, 16);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+    gate_tx.send_replace(false);
+    let r_ok = tokio::spawn(start_route(false));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    assert!(r_ok.await.unwrap().outcome.unwrap().is_some());
+    assert_eq!(walks.load(Ordering::SeqCst), 3);
 }
 
 /// Binds `count` subjects in turn, each charged `bytes` more than its smallest
@@ -104,7 +394,7 @@ fn fill(count: usize, bytes: usize) -> (usize, usize) {
         );
     }
     let accounted = AUTHORIZATION_CACHE_MAX_BYTES - cache.budget.available_permits();
-    (cache.entries.len(), accounted)
+    (cache.len(), accounted)
 }
 #[test]
 fn authorization_cache_holds_1024_subjects_inside_the_byte_budget() {
@@ -199,8 +489,10 @@ fn cached(
     subject: &crate::auth::AuthenticatedSubject,
 ) -> Arc<Admission> {
     let cache = cache.lock().unwrap();
-    let mut entries = cache.entries.iter();
-    let entry = entries.find(|(key, _)| key.subject == subject.key);
+    let entries = cache.iter();
+    let entry = entries
+        .into_iter()
+        .find(|(key, _)| key.subject == subject.key);
     entry.unwrap().1.admission.clone()
 }
 
@@ -392,7 +684,7 @@ async fn maps_come_with_the_first_dense_search(
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap(),
     ]);
     for lane in [&dense, &sub_queries] {
-        cache.lock().unwrap().entries.clear();
+        cache.lock().unwrap().clear();
         let mut worker = reader.worker().await.unwrap();
         worker.vector_roots = fresh.clone();
         worker.preparation_reservation = room.clone();
@@ -414,7 +706,7 @@ async fn maps_come_with_the_first_dense_search(
     }
     // A generation whose settlement kept no room for the partition table has
     // none: every grant walks by row, as on main, with the same maps and hits.
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let mut walker = reader.worker().await.unwrap();
     walker.vector_roots = Arc::default();
     walker.preparation_reservation = reader.preparation_reservation.settled_for_test(false);
@@ -466,7 +758,7 @@ async fn maps_come_with_the_first_dense_search(
     assert_eq!(found, expected);
     // A mask build counts the rows it admits, not those its scan returned: with
     // the subject's source retired, the scan returns its rows and none counts.
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let mut retiring = reader.worker().await.unwrap();
     let mut policy = (*retiring.policy).clone();
     policy.retired_sources.insert(
@@ -490,32 +782,162 @@ async fn maps_come_with_the_first_dense_search(
     retiring.bind_subject(subject, true).await.unwrap();
     assert_eq!(retiring.admission.admitted, Some(0));
     assert_eq!((value(admitted), value(built)), (before.0, before.1 + 1.0));
-    cache.lock().unwrap().entries.clear();
-    // A binding that ends after the walk of another worker keeps its maps.
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
+    // Concurrent cold bindings for one key coalesce into a single scan, and
+    // cancelling the leader leaves its sibling waiter completing cleanly.
     let (mut slow, mut quick) = (
         reader.worker().await.unwrap(),
         reader.worker().await.unwrap(),
     );
+    let built_key = r#"fyrr_reader_admission_build_seconds_count{retired="0"}"#;
     let scan = &reader.test_hooks.admission_scan;
+    let builds_before = value(built_key);
     scan.enabled.store(true, Ordering::SeqCst);
-    let mut build = Box::pin(slow.bind_subject(subject, true));
+    let mut slow_build = Box::pin(slow.bind_subject(subject, true));
     tokio::select! {
         () = scan.entered.notified() => {},
-        result = &mut build => panic!("bound before it was held: {result:?}"),
+        result = &mut slow_build => panic!("bound before it was held: {result:?}"),
     }
-    quick.bind_subject(subject, true).await.unwrap();
-    quick.search(&dense).await.unwrap();
+    let mut quick_build = Box::pin(quick.bind_subject(subject, true));
+    tokio::select! {
+        biased;
+        result = &mut quick_build => panic!("sibling did not coalesce: {result:?}"),
+        () = tokio::task::yield_now() => {},
+    }
     scan.release.add_permits(1);
-    build.await.unwrap();
+    let (slow_res, quick_res) = tokio::join!(slow_build, quick_build);
+    slow_res.unwrap();
+    quick_res.unwrap();
+    assert_eq!(
+        value(built_key),
+        builds_before + 1.0,
+        "one scan for two cold bindings"
+    );
+    assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
-    assert!(slow.maps_enabled && Arc::ptr_eq(&slow.admission, &quick.admission));
-    // An entry does not lower the probes of the fallback search.
-    quick.fallback_probes = 4096;
-    quick.bind_subject(subject, true).await.unwrap();
-    assert_eq!(quick.fallback_probes, 4096);
 
-    cache.lock().unwrap().entries.clear();
+    // Leader cancel during cold admission build and cold route walk still
+    // completes for the sibling, starts only one flight each, performs real
+    // storage I/O after the leader resets, and never credits the cancelled
+    // worker's next request.
+    let mut cold_cfg = over_http(&reader.config);
+    cold_cfg.reader.mirror_max_bytes = 0;
+    cold_cfg.reader.mirror_path = cold_cfg
+        .reader
+        .mirror_path
+        .map(|path| format!("{path}-flight-cancel"));
+    let cold_reader = PreparedReader::open(&cold_cfg).await.unwrap();
+    let cold_cache = &cold_reader.admission_cache;
+    let cold_scan = &cold_reader.test_hooks.admission_scan;
+    let cold_walk = &cold_reader.test_hooks.partition_walk;
+    let (mut cold_slow, mut cold_quick) = (
+        cold_reader.worker().await.unwrap(),
+        cold_reader.worker().await.unwrap(),
+    );
+    let builds_before = value(built_key);
+    let ((adm_starts_before, adm_joins_before), _) = cold_cache.lock().unwrap().flight_metrics();
+    cold_scan.enabled.store(true, Ordering::SeqCst);
+    let mut leader = Box::pin(cold_slow.bind_subject(subject, true));
+    tokio::select! {
+        () = cold_scan.entered.notified() => {},
+        result = &mut leader => panic!("leader bound before it was held: {result:?}"),
+    }
+    let mut waiter = Box::pin(cold_quick.bind_subject(subject, true));
+    while cold_cache.lock().unwrap().flight_metrics().0.1 == adm_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut waiter => panic!("waiter did not join flight: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
+    }
+    drop(leader);
+    // Simulate `cold_slow` moving on to serve another request after cancellation.
+    cold_slow.mirror.start_request(false);
+    let adm_totals_before = cold_slow.mirror.totals();
+    cold_scan.release.add_permits(1);
+    waiter.await.unwrap();
+    let adm_totals_after = cold_slow.mirror.totals();
+    assert!(
+        adm_totals_after.requests > adm_totals_before.requests,
+        "detached admission flight must read storage after leader reset ({adm_totals_before:?} -> {adm_totals_after:?})"
+    );
+    assert_eq!(
+        cold_slow.mirror.counters(),
+        Default::default(),
+        "detached flight I/O must not credit the cancelled worker's next request"
+    );
+    assert_eq!(value(built_key), builds_before + 1.0);
+    assert_eq!(
+        cold_cache.lock().unwrap().flight_metrics().0.0,
+        adm_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second admission flight"
+    );
+    assert!(Arc::ptr_eq(
+        &cold_quick.admission,
+        &cached(cold_cache, subject)
+    ));
+
+    // Concurrent cold dense searches for one key coalesce into one partition walk,
+    // and cancelling the leader does not cancel the sibling's walk or credit the
+    // leader's next request with the remaining partition reads.
+    let route_room = cold_reader.preparation_reservation.settled_for_test(true);
+    for worker in [&mut cold_slow, &mut cold_quick] {
+        worker.preparation_reservation = route_room.clone();
+        worker.bind_subject(subject, true).await.unwrap();
+        assert!(!worker.maps_enabled);
+    }
+    let walk_counts_key = r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#;
+    let walks_before = value(walk_counts_key);
+    let (_, (route_starts_before, route_joins_before)) =
+        cold_cache.lock().unwrap().flight_metrics();
+    cold_walk.enabled.store(true, Ordering::SeqCst);
+    let mut route_leader = Box::pin(cold_slow.search(&dense));
+    tokio::select! {
+        () = cold_walk.entered.notified() => {},
+        result = &mut route_leader => panic!("routed before held walk: {result:?}"),
+    }
+    let mut route_waiter = Box::pin(cold_quick.search(&dense));
+    while cold_cache.lock().unwrap().flight_metrics().1.1 == route_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut route_waiter => panic!("sibling did not coalesce route: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
+    }
+    drop(route_leader);
+    cold_slow.mirror.start_request(false);
+    let route_totals_before = cold_slow.mirror.totals();
+    cold_walk.release.add_permits(1);
+    route_waiter.await.unwrap();
+    let route_totals_after = cold_slow.mirror.totals();
+    assert!(
+        route_totals_after.requests > route_totals_before.requests,
+        "detached route flight must read storage after leader reset ({route_totals_before:?} -> {route_totals_after:?})"
+    );
+    assert_eq!(
+        cold_slow.mirror.counters(),
+        Default::default(),
+        "detached route flight I/O must not credit the cancelled worker's next request"
+    );
+    assert_eq!(
+        value(walk_counts_key),
+        walks_before + 1.0,
+        "one walk after leader cancel"
+    );
+    assert_eq!(
+        cold_cache.lock().unwrap().flight_metrics().1.0,
+        route_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second route flight"
+    );
+    assert!(
+        cold_quick.maps_enabled && Arc::ptr_eq(&cold_quick.admission, &cached(cold_cache, subject))
+    );
+    // An entry does not lower the probes of the fallback search.
+    cold_quick.fallback_probes = 4096;
+    cold_quick.bind_subject(subject, true).await.unwrap();
+    assert_eq!(cold_quick.fallback_probes, 4096);
+
+    cache.lock().unwrap().clear();
     let mut worker = reader.worker().await.unwrap();
     worker.bind_subject(subject, true).await.unwrap();
     let recall = serde_json::from_value(serde_json::json!({"count": 1})).unwrap();
@@ -937,12 +1359,12 @@ async fn hold_cache_budget(
     let (budget, largest) = {
         let mut cache = cache.lock().unwrap();
         let largest = cache
-            .entries
             .iter()
+            .into_iter()
             .map(|(_, entry)| entry._cache_claim.num_permits())
             .max()
             .unwrap();
-        cache.entries.clear();
+        cache.clear();
         (cache.budget.clone(), largest)
     };
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
@@ -957,12 +1379,14 @@ async fn hold_cache_budget(
     }
     let held = {
         let cache = cache.lock().unwrap();
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.entries[0].0.subject, subjects[0].key);
-        assert_eq!(cache.entries[1].0.subject, subjects[2].key);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.subjects(),
+            vec![subjects[0].key.clone(), subjects[2].key.clone()]
+        );
         cache
-            .entries
             .iter()
+            .into_iter()
             .map(|(_, entry)| entry.clone())
             .collect::<Vec<_>>()
     };
@@ -972,9 +1396,10 @@ async fn hold_cache_budget(
         .unwrap();
     assert_eq!(request(service, &subjects[1], args).await["hits"], exact[1]);
     assert_eq!(filters(service, &subjects[1]).await, exact_filters[1]);
-    assert!(
-        cache.lock().unwrap().entries.is_empty(),
-        "held evicted entries cannot pay for another copy"
+    assert_eq!(
+        cache.lock().unwrap().subjects(),
+        vec![subjects[0].key.clone(), subjects[2].key.clone()],
+        "held entries cannot pay for another copy, and failed reserve must not wipe them"
     );
     assert_eq!(budget.available_permits(), 0);
     assert_eq!(
@@ -1044,15 +1469,15 @@ async fn authorization_cache_budget_on_storage() {
     a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
     a_lexical_failure_answers_before_a_stalled_walk(&config, &subjects[0]).await;
     sub_query_stages_count_each_request_once(&config, &subjects[0]).await;
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
     assert!(
         cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .all(|(key, _)| key.subject != subjects[0].key),
         "a count builds no row mask"
     );
@@ -1092,7 +1517,10 @@ async fn authorization_cache_budget_on_storage() {
     .await;
     held_boundary(&hooks.completion, &mut second).await;
     assert_eq!(budget.available_permits(), 0);
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert_eq!(
+        cache.lock().unwrap().subjects(),
+        vec![subjects[2].key.clone(), subjects[0].key.clone()]
+    );
 
     // Publish an actual native increment while old requests and cache entries remain held.
     let root = config_path.parent().unwrap();
@@ -1140,7 +1568,7 @@ async fn authorization_cache_budget_on_storage() {
         current["metadata"]["publication_id"],
         manifest.publication_id
     );
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert!(cache.lock().unwrap().is_empty());
     drop(remainder);
     drop(held);
     drop(pressure);
@@ -1153,8 +1581,8 @@ async fn authorization_cache_budget_on_storage() {
         cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .any(|(key, _)| key.subject == subjects[0].key
                 && key.content == manifest.lance_version)
     );
@@ -1165,7 +1593,7 @@ async fn authorization_cache_budget_on_storage() {
         .authorization_output
         .enabled
         .store(true, Ordering::SeqCst);
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let mut revoked = cache_test_enqueue(
         &service,
         ToolCall::Search(Box::new(args)),
@@ -1200,7 +1628,7 @@ async fn authorization_cache_budget_on_storage() {
             "authorization_unavailable"
         );
     }
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert!(cache.lock().unwrap().is_empty());
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
     hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
     hooks.cache_warming.release.add_permits(1);
@@ -1296,8 +1724,8 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         old.admission_cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .any(|(key, _)| key.subject == subject.key),
         "the held build cached its mask"
     );

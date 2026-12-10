@@ -1129,6 +1129,14 @@ impl MirrorStore {
         worker.counters = Arc::default();
         worker
     }
+    /// Pin a clone to the current request's counter snapshot so a shared flight
+    /// that outlives its initiator never credits a later request on that worker.
+    pub(crate) fn for_current_request(&self) -> Self {
+        let mut pinned = self.clone();
+        let current = self.counters.read().expect("counter scope lock").clone();
+        pinned.counters = Arc::new(std::sync::RwLock::new(current));
+        pinned
+    }
     /// Keep completions of earlier reads out of the next request's receipt.
     /// The receipt begins with a request if admitting it `read_storage`.
     pub(crate) fn start_request(&self, read_storage: bool) {
