@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use fyrr_core::config::{
-    Config, Issue, PROVIDER, PROVIDER_PATTERN, PermissionsMode, SourceConfig, compiled,
+    Config, Issue, PROVIDER_PATTERN, PermissionsMode, SourceConfig, is_provider_name,
 };
 use fyrr_core::connector::SyncKind;
 use fyrr_core::parse_contract;
@@ -24,6 +24,11 @@ use jsonschema::Validator;
 use jsonschema::paths::LocationSegment;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+
+/// `pattern`, which is a constant known to compile.
+fn compiled(pattern: &str) -> regex::Regex {
+    regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
+}
 
 /// Distribution names shown in listings.
 static DISPLAYABLE: LazyLock<regex::Regex> =
@@ -100,7 +105,7 @@ pub(crate) struct Schemas {
 
 impl Provider {
     pub(crate) fn display_name(&self) -> &str {
-        if PROVIDER.is_match(&self.name) {
+        if is_provider_name(&self.name) {
             &self.name
         } else {
             "<invalid name>"
@@ -166,7 +171,7 @@ fn validate(entry: RawEntry, installed: &Result<SdkVersion, String>, duplicate: 
         status: Err(String::new()),
     };
     provider.status = (|| {
-        if !PROVIDER.is_match(&provider.name) {
+        if !is_provider_name(&provider.name) {
             return Err(format!(
                 "the entry point name does not match {PROVIDER_PATTERN}"
             ));

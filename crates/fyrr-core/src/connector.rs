@@ -584,6 +584,16 @@ pub fn check_readers(field: &str, values: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `key` is an attribute key: 1 to [`MAX_ATTRIBUTE_KEY_BYTES`] bytes of
+/// lowercase letters, digits, `.`, `_` and `-`.
+pub(crate) fn is_attribute_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_ATTRIBUTE_KEY_BYTES
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
 /// Filterable attributes: `key=value`, key of lowercase letters, digits, `.`, `_`
 /// or `-`, value non-empty.
 fn check_attributes(values: &[String]) -> Result<(), String> {
@@ -593,12 +603,7 @@ fn check_attributes(values: &[String]) -> Result<(), String> {
         let (key, rest) = value
             .split_once('=')
             .ok_or("attributes entries must be key=value")?;
-        let key_ok = !key.is_empty()
-            && key.len() <= MAX_ATTRIBUTE_KEY_BYTES
-            && key.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-            });
-        if !key_ok || rest.is_empty() {
+        if !is_attribute_key(key) || rest.is_empty() {
             return Err("attributes entries must be key=value with a [a-z0-9._-] key".into());
         }
     }

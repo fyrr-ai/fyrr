@@ -15,13 +15,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::LazyLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{PROVIDER_PATTERN, PermissionsMode, compiled};
+use crate::config::{PROVIDER_PATTERN, PermissionsMode, is_provider_name};
 use crate::connector::SyncKind;
 use crate::limits::check_text;
 use crate::version::{Contract, SchemaVersion};
@@ -42,7 +41,19 @@ pub(crate) const SDK_VERSION_PATTERN: &str = r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 /// Longest provider description.
 pub(crate) const MAX_DESCRIPTION_BYTES: usize = 1024;
 
-static CONNECTOR: LazyLock<regex::Regex> = LazyLock::new(|| compiled(CONNECTOR_PATTERN));
+/// Whether `text` matches [`CONNECTOR_PATTERN`]: two dotted paths of
+/// identifiers, joined by `:`.
+fn is_connector(text: &str) -> bool {
+    let identifier = |part: &str| {
+        part.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    text.split_once(':').is_some_and(|(module, class)| {
+        module.split('.').all(identifier) && class.split('.').all(identifier)
+    })
+}
 
 /// What a provider's metadata callable returns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -105,7 +116,7 @@ impl Contract for ProviderInfo {
 
     /// Messages name fields, never values.
     fn validate(&self) -> Result<(), String> {
-        if !crate::config::PROVIDER.is_match(&self.name) {
+        if !is_provider_name(&self.name) {
             return Err(format!("name does not match {PROVIDER_PATTERN}"));
         }
         if let Some(description) = &self.description {
@@ -119,7 +130,7 @@ impl Contract for ProviderInfo {
         if !self.sync_kinds.contains(&SyncKind::Content) {
             return Err("sync_kinds must include content".into());
         }
-        if !CONNECTOR.is_match(&self.connector) {
+        if !is_connector(&self.connector) {
             return Err("connector must be module.path:Class".into());
         }
         for (field, schema) in [

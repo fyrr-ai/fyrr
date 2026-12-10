@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES};
+use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES, embedding_role_fits};
 use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
 use crate::limits::{Json, MAX_REVISION_BYTES, check_digest, check_id, check_text, digest_json};
 use crate::version::{Contract, SchemaVersion};
@@ -354,16 +354,7 @@ impl EmbeddingIdentity {
         let settings = &self.settings;
         if [&settings.roles.document, &settings.roles.query]
             .iter()
-            .any(|role| {
-                role.prefix
-                    .as_ref()
-                    .is_some_and(|prefix| prefix.len() as u64 > PREFIX_MAX_BYTES)
-                    || role.input_type.as_ref().is_some_and(|kind| {
-                        kind.is_empty()
-                            || kind.len() as u64 > INPUT_TYPE_MAX_BYTES
-                            || kind.chars().any(char::is_control)
-                    })
-            })
+            .any(|role| !embedding_role_fits(role.prefix.as_deref(), role.input_type.as_deref()))
         {
             return Err("embedding role invalid".into());
         }

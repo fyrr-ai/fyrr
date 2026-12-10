@@ -1,8 +1,6 @@
 //! The patterns and bounds the configuration schema states and
 //! [`super::LoadedConfig::validate`] enforces, from the same constants.
 
-use std::sync::LazyLock;
-
 use crate::units::ByteSize;
 
 /// Namespace IDs: lowercase letters, digits and `-`, at most 63 bytes.
@@ -57,23 +55,79 @@ pub(super) const INSTRUCTIONS_MAX_CHARS: u64 = 4096;
 pub(super) const RESPONSE_BYTES_MIN: u64 = 4096;
 pub(super) const RESPONSE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
-/// `pattern`, which is a constant known to compile.
-pub fn compiled(pattern: &str) -> regex::Regex {
-    regex::Regex::new(pattern).unwrap_or_else(|error| unreachable!("valid pattern: {error}"))
+/// Whether an embedding role's `prefix` and `input_type` are within their
+/// bounds. Configuration and the persisted settings state the same ones.
+pub(crate) fn embedding_role_fits(prefix: Option<&str>, input_type: Option<&str>) -> bool {
+    prefix.is_none_or(|prefix| prefix.len() as u64 <= PREFIX_MAX_BYTES)
+        && input_type.is_none_or(|kind| {
+            !kind.is_empty()
+                && kind.len() as u64 <= INPUT_TYPE_MAX_BYTES
+                && !kind.chars().any(char::is_control)
+        })
 }
 
-pub(super) static NAMESPACE: LazyLock<regex::Regex> = LazyLock::new(|| compiled(NAMESPACE_PATTERN));
+/// Whether `text` is 1–63 ASCII bytes: a lowercase letter or digit, then
+/// lowercase letters, digits, `-` and the `extra` byte if any.
+fn is_lowercase_id(text: &str, extra: Option<u8>) -> bool {
+    let bytes = text.as_bytes();
+    (1..=SOURCE_ID_MAX_BYTES).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || Some(b) == extra)
+}
 
-/// Whether `text` is a namespace name.
+/// Whether `text` is a namespace name ([`NAMESPACE_PATTERN`]).
 pub fn is_namespace_name(text: &str) -> bool {
-    NAMESPACE.is_match(text)
+    is_lowercase_id(text, None)
 }
-pub(super) static STORAGE_URI: LazyLock<regex::Regex> =
-    LazyLock::new(|| compiled(STORAGE_URI_PATTERN));
-pub(super) static KMS_KEY_ID: LazyLock<regex::Regex> =
-    LazyLock::new(|| compiled(KMS_KEY_ID_PATTERN));
-pub(super) static SOURCE_ID: LazyLock<regex::Regex> = LazyLock::new(|| compiled(SOURCE_ID_PATTERN));
-pub static PROVIDER: LazyLock<regex::Regex> = LazyLock::new(|| compiled(PROVIDER_PATTERN));
+
+/// Whether `text` is a connector provider name ([`PROVIDER_PATTERN`]).
+pub fn is_provider_name(text: &str) -> bool {
+    is_lowercase_id(text, None)
+}
+
+/// Whether `text` is a source ID ([`SOURCE_ID_PATTERN`]).
+pub(super) fn is_source_id(text: &str) -> bool {
+    is_lowercase_id(text, Some(b'_'))
+}
+
+/// Whether `text` is a KMS key ID ([`KMS_KEY_ID_PATTERN`]).
+pub(super) fn is_kms_key_id(text: &str) -> bool {
+    (1..=2048).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/_.+=@-".contains(&b))
+}
+
+/// Whether `uri` is the `s3://` branch of [`STORAGE_URI_PATTERN`]: a bucket
+/// name, then no or slash-separated segments of the allowed characters, none
+/// empty, `.` or `..`, and trailing slashes.
+pub(super) fn is_s3_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("s3://") else {
+        return false;
+    };
+    let (bucket, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let bucket = bucket.as_bytes();
+    let ends = [bucket.first(), bucket.last()];
+    (3..=63).contains(&bucket.len())
+        && ends
+            .iter()
+            .all(|b| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        && bucket
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
+        && path
+            .trim_end_matches('/')
+            .split('/')
+            .skip(1)
+            .all(|segment| {
+                !matches!(segment, "" | "." | "..")
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" !$&'()+,.:;=@_-".contains(&b))
+            })
+}
 
 /// The part of `reader.memory_max_bytes` generation preparation leaves unused
 /// for requests and allocator overhead.

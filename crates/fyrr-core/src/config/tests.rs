@@ -1,11 +1,30 @@
 //! Properties of [`super::parse`] on generated files, each against an oracle
 //! written apart from the code.
-use super::{Severity, is_namespace_name, parse};
+use super::{
+    CommitConfig, DirectoryConfig, IdentityConfig, MaintenanceConfig, ReaderConfig, Severity,
+    SourceIntervals, WriterConfig, WriterServeConfig, is_namespace_name, parse,
+};
 use crate::testgen::Rng;
 use serde_json::Value as Json;
 
 const EXAMPLE: &str = include_str!("../../../../config/fyrr.example.toml");
 const SCHEMA: &str = include_str!("../../../../schemas/config.schema.json");
+
+/// What a file leaves out of a table is what `Default` gives for the table.
+#[test]
+fn default_is_what_an_empty_table_reads_as() {
+    fn same<T: Default + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>() {
+        assert_eq!(T::default(), toml::from_str::<T>("").unwrap());
+    }
+    same::<IdentityConfig>();
+    same::<DirectoryConfig>();
+    same::<ReaderConfig>();
+    same::<WriterConfig>();
+    same::<CommitConfig>();
+    same::<MaintenanceConfig>();
+    same::<WriterServeConfig>();
+    same::<SourceIntervals>();
+}
 
 /// The example file with one table of it changed by `change`, as TOML text.
 fn example_with(change: impl FnOnce(&mut toml::Table)) -> String {

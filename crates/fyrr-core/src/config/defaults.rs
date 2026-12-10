@@ -199,25 +199,107 @@ pub(super) fn default_reconcile_interval() -> ConfigDuration {
     ConfigDuration::from_hours(24)
 }
 
-macro_rules! default_from_serde {
-    ($($type:ty),*) => {$(
-        impl Default for $type {
-            fn default() -> Self {
-                toml::from_str("").unwrap_or_else(|error| {
-                    unreachable!("{} has a default for every field: {error}", stringify!($type))
-                })
-            }
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            encryption_key: None,
+            stdio_readers: Vec::new(),
+            hashing_key: None,
+            max_tokens_per_user: default_max_tokens_per_user(),
+            max_state_bytes: default_max_state_bytes(),
+            max_snapshot_bytes: default_max_snapshot_bytes(),
+            stdio_user: None,
+            directory: DirectoryConfig::default(),
+            oidc: None,
+            api_keys: Vec::new(),
         }
-    )*};
+    }
 }
 
-default_from_serde!(
-    IdentityConfig,
-    DirectoryConfig,
-    ReaderConfig,
-    WriterConfig,
-    CommitConfig,
-    MaintenanceConfig,
-    WriterServeConfig,
-    SourceIntervals
-);
+impl Default for DirectoryConfig {
+    fn default() -> Self {
+        Self {
+            provider: DirectoryProvider::default(),
+            sync_interval: default_directory_interval(),
+            credentials: None,
+            endpoint: None,
+            realm: None,
+            issuer: None,
+            client_id: None,
+            verified_domains: Vec::new(),
+            snapshot_file: None,
+            max_clock_skew: default_max_clock_skew(),
+        }
+    }
+}
+
+impl Default for ReaderConfig {
+    fn default() -> Self {
+        Self {
+            http: None,
+            concurrency: default_concurrency(),
+            filter_count_max_rows: default_filter_rows(),
+            nprobes: default_nprobes(),
+            mirror_path: None,
+            mirror_max_bytes: default_mirror_bytes(),
+            memory_max_bytes: default_reader_memory(),
+            version_check_interval: default_version_check_interval(),
+            max_response_bytes: None,
+            instructions: None,
+        }
+    }
+}
+
+impl Default for WriterConfig {
+    fn default() -> Self {
+        Self {
+            credentials: BTreeMap::new(),
+            worker_memory_max_bytes: default_worker_memory_max_bytes(),
+            threads: None,
+            purge_window: default_purge_window(),
+            document_max_bytes: default_document_max_bytes(),
+            commit: CommitConfig::default(),
+            maintenance: MaintenanceConfig::default(),
+            serve: WriterServeConfig::default(),
+        }
+    }
+}
+
+impl Default for CommitConfig {
+    fn default() -> Self {
+        Self {
+            group_max_bytes: default_group_max_bytes(),
+            coalescing_timer: default_coalescing_timer(),
+        }
+    }
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            step_max_duration: default_step_max_duration(),
+        }
+    }
+}
+
+impl Default for WriterServeConfig {
+    fn default() -> Self {
+        Self {
+            committer: default_true(),
+            maintenance: default_true(),
+            admin: None,
+            metrics_listen: None,
+        }
+    }
+}
+
+impl Default for SourceIntervals {
+    fn default() -> Self {
+        Self {
+            content: default_content_interval(),
+            permissions: None,
+            members: None,
+            reconcile: default_reconcile_interval(),
+        }
+    }
+}
