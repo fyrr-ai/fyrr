@@ -26,6 +26,8 @@ pub(crate) struct ScimError {
     /// The closed code of the writer error it answers, if any: logged, never
     /// sent.
     pub code: Option<&'static str>,
+    /// The cause of a storage failure it answers, if known: logged, never sent.
+    pub cause: Option<crate::StorageCause>,
 }
 impl ScimError {
     pub(crate) fn new(status: u16, kind: &'static str) -> Self {
@@ -33,6 +35,7 @@ impl ScimError {
             status,
             kind,
             code: None,
+            cause: None,
         }
     }
 }
@@ -49,6 +52,7 @@ impl From<WriterError> for ScimError {
     fn from(error: WriterError) -> Self {
         Self {
             code: Some(error.as_str()),
+            cause: error.cause(),
             ..Self::new(503, "temporarilyUnavailable")
         }
     }
@@ -522,6 +526,7 @@ const OUTCOME_UNKNOWN: ScimError = ScimError {
     status: 500,
     kind: "outcomeUnknown",
     code: Some("outcome_unknown"),
+    cause: None,
 };
 /// What a mutation publishes, read and written within [`DEADLINE`].
 enum Built {

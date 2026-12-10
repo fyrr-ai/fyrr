@@ -504,7 +504,7 @@ pub(crate) async fn direct(
                 false => error.into(),
             });
         }
-        if error == WriterError::StorageUnavailable
+        if error.is_storage_unavailable()
             && let Ok(None) = fyrr_reader::storage::optional_head(config).await
         {
             refuse_all(&|_| WriterError::NamespaceChanged.into());

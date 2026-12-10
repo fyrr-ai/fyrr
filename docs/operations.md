@@ -43,6 +43,18 @@ Setting a deployment up (topology, images, scheduling) is in
   `telemetry error=renamed internal=embedding_timeout client=storage_unavailable tool=search`.
   `tool` is `search`, `fetch`, `list_filters`, `aggregate`, `recall` or
   `report`. Many of these internal codes do not heal by retrying.
+- `fyrr writer serve` logs a failed sync worker as
+  `writer_service event=worker_failed at=TIME retry_at=TIME source=SOURCE_ID code=CODE`:
+  `code` is the closed code the worker's report names, or `timed_out` or
+  `worker_failure` when it has none it may name.
+- A `storage_unavailable` the writer logs (`event=commit_failed`,
+  `directory_pull_failed`, `sweep_failed` and `scim_failed`) carries
+  `cause=CATEGORY` where the storage or dataset error behind it is known:
+  `precondition`, `already_exists`, `not_found`, `permission_denied` or
+  `unauthenticated`, the categories of `telemetry head_write=failed` but its
+  generic `storage_unavailable`, which logs no `cause`. No path, object or library message is
+  logged. The code sent to a client or printed by a command stays
+  `storage_unavailable`.
 
 ## Metrics
 

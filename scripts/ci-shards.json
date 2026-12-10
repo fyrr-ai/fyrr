@@ -1740,6 +1740,10 @@
       "shard": 2,
       "seconds": 21.0
     },
+    "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_of_a_namespace_deleted_between_two_turns_ends_on_storage": {
+      "shard": 3,
+      "seconds": 20.0
+    },
     "full:fyrr:test:integration/dense_path::maintenance::turns::maintenance_of_a_replaced_namespace_has_its_own_age_on_storage": {
       "shard": 2,
       "seconds": 19.6

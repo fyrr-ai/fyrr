@@ -42,6 +42,20 @@ pub(crate) enum Diagnostic {
     InvalidReport,
 }
 
+impl Diagnostic {
+    /// The closed code, as the report spells it.
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::ProviderFailure => "provider_failure",
+            Self::BatchRejected => "batch_rejected",
+            Self::InvalidSource => "invalid_source",
+            Self::WorkerFailure => "worker_failure",
+            Self::TimedOut => "timed_out",
+            Self::InvalidReport => "invalid_report",
+        }
+    }
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

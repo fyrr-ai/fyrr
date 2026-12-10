@@ -198,7 +198,7 @@ pub(crate) async fn put_plaintext(
                 Err(WriterError::ImmutableObjectConflict)
             }
         }
-        Err(_) => Err(WriterError::StorageUnavailable),
+        Err(error) => Err(error.into()),
     }
 }
 /// What the stored credential at `path` is, against `secret`.

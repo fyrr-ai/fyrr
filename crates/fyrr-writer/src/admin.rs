@@ -50,9 +50,10 @@ fn token_tag(value: &str) -> Result<hmac::Tag> {
 #[allow(clippy::print_stderr)]
 fn failed(resource: Option<&str>, error: ScimError) -> Response {
     eprintln!(
-        "writer_service event=scim_failed status={} code={}{}",
+        "writer_service event=scim_failed status={} code={}{}{}",
         error.status,
         error.code.unwrap_or(error.kind),
+        crate::StorageCause::field(error.cause),
         resource.map_or(String::new(), |r| format!(" resource={r}"))
     );
     self::error(error)

@@ -748,6 +748,36 @@ async fn maintenance_of_a_namespace_created_again_between_two_turns_starts_over_
     );
 }
 
+/// `writer maintain` of a namespace deleted between two of its turns ends without a failure and
+/// leaves it deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executables on local storage; scripts/ci"]
+async fn maintenance_of_a_namespace_deleted_between_two_turns_ends_on_storage() {
+    let fixture = Fixture::new().await;
+    // A deletion waits for the lease to run out, twice.
+    fixture.configure(
+        "coalescing_timer",
+        "# fyrr-test-lease-ttl = 5s\ncoalescing_timer",
+    );
+    let watch = Watch::new(0);
+    // The first turn ends after its first step and waits at the release of its lease.
+    watch.stop.store(fixture.pending, Ordering::SeqCst);
+    let (proxied, _guard) = watch.proxied(&fixture.config);
+    let resume = Arc::new(AtomicBool::new(false));
+    let maintain = CommitProcess::spawn_command(&proxied, &["writer", "maintain"], resume);
+    watch.held().await;
+    tokio::time::sleep(TURN).await;
+    watch.go();
+    reached(&watch.stopped).await;
+    let delete = ["writer", "namespace", "delete", "--delete-data", NAMESPACE];
+    success(&fixture.config, &delete);
+    watch.resume.store(true, Ordering::SeqCst);
+    let output = maintain.finish_bounded();
+    assert!(output.status.success(), "{}", report(&output));
+    let head = storage_of(&fixture.config, NAMESPACE).join("head.json");
+    assert!(!head.exists());
+}
+
 /// Of two writes that wait behind a merge of a crowded index, and that do not fit one group, the
 /// second does not wait behind another merge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
