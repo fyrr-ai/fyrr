@@ -569,8 +569,7 @@ async fn authorize(
     namespace: &str,
     headers: &HeaderMap,
 ) -> Result<bool, ApiError> {
-    // No length bound of its own: a published key of any length is taken.
-    let token = fyrr_reader::bearer(headers, usize::MAX)
+    let token = fyrr_reader::bearer(headers, crate::admin::MAX_BEARER_BYTES)
         .filter(|token| is_api_key_secret(token))
         .ok_or(ApiError::UNAUTHORIZED)?;
     let hash = fyrr_reader::storage::api_key_deployment_hash(config, token)?;

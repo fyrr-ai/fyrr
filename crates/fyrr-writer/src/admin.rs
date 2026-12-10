@@ -32,9 +32,9 @@ impl std::fmt::Debug for AdminState {
         f.write_str("AdminState(<redacted>)")
     }
 }
-/// The longest bearer token the administration takes: a longer one is refused
-/// before it takes capacity or reads the published keys.
-const MAX_BEARER_BYTES: usize = 8192;
+/// The longest bearer token the writer's routes take, as the reader's: a longer
+/// one is refused before it takes capacity or reads the published keys.
+pub(crate) const MAX_BEARER_BYTES: usize = 16 * 1024;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
 }
@@ -161,7 +161,7 @@ fn namespace_config(state: &AdminState, name: &str) -> std::result::Result<Confi
 
 /// Admits the request of a namespace route: an API key with the `admin` role
 /// in `config`'s namespace, and the body, bounded. The permit is the request's
-/// capacity, held until its work is done.
+/// capacity, held until its work is done, and taken only for an admitted key.
 async fn admitted(
     state: &AdminState,
     request: Request,
@@ -171,10 +171,10 @@ async fn admitted(
     else {
         return Err(ApiError::UNAUTHORIZED);
     };
+    admin_key(&state.keys, config, &secret).await?;
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return Err(ApiError::BUSY);
     };
-    admin_key(&state.keys, config, &secret).await?;
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         axum::body::to_bytes(request.into_body(), 4096),
