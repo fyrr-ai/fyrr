@@ -9,10 +9,11 @@ mod permissions;
 mod table;
 pub use crate::sync_lease::initial_cursor;
 use bounds::pages;
-pub(crate) use bounds::quarantine_reason;
+#[cfg(test)]
+use bounds::quarantine_reason;
 #[cfg(test)]
 use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
-pub use bounds::{ContentChange, check_atomic};
+pub use bounds::{ContentChange, Judged, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
 pub(crate) use envelope::non_content;
 use envelope::{build_envelope, link, next_id, put_envelope, record};
@@ -462,11 +463,12 @@ mod tests {
             }))
             .unwrap()
         };
+        let source = &with_sources(&["sync"]).sources[0];
         let pages = pages(
             &config,
-            &with_sources(&["sync"]).sources[0],
+            source,
             (0..64)
-                .map(|n| ContentChange::Write(Box::new(change(n)), None))
+                .map(|n| ContentChange::Write(Judged::new(&config, source, change(n)), None))
                 .collect(),
         )
         .unwrap();
@@ -662,7 +664,7 @@ mod tests {
         assert_eq!(quarantine_reason(&config, &own, &change("a", 100)), None);
         let over = quarantine_reason(&config, &own, &change("a", 200));
         assert_eq!(over, Some("document_oversized"));
-        let write = |id| ContentChange::Write(Box::new(change(id, 100)), None);
+        let write = |id| ContentChange::Write(Judged::new(&config, &own, change(id, 100)), None);
         assert!(check_atomic(&config, &own, &[write("a")], &[]).is_ok());
         assert!(check_atomic(&config, &own, &[write("a"), write("b")], &[]).is_err());
         let pages = pages(&config, &own, vec![write("a"), write("b")]).unwrap();
@@ -684,9 +686,10 @@ mod tests {
             quarantine_reason(&config, fixed, &plain(1385, 0)),
             Some("document_oversized")
         );
-        let write = || ContentChange::Write(Box::new(plain(1000, 0)), None);
+        let write =
+            |source| ContentChange::Write(Judged::new(&config, source, plain(1000, 0)), None);
         let of = |source| {
-            super::pages(&config, source, vec![write(), write()])
+            super::pages(&config, source, vec![write(source), write(source)])
                 .unwrap()
                 .len()
         };

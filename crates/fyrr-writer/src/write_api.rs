@@ -3,7 +3,7 @@
 //! once; the answer is sent when the served head holds it or has refused it.
 use crate::commit::Write;
 use crate::embedding::{SharedEmbedding, WriterEmbedding};
-use crate::prepare::{ContentChange, Staged};
+use crate::prepare::{ContentChange, Judged, Staged};
 use crate::{Result, WriterError};
 use arrow_array::ArrayRef;
 use axum::{
