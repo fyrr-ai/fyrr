@@ -53,6 +53,25 @@ pub(crate) async fn delete_all(
     Ok(gone)
 }
 
+/// [`delete_all`] of `paths`, [`DELETE_CHUNK`] at a time, each chunk after a check
+/// of `lease`. Returns how many are gone.
+pub(crate) async fn delete_held(
+    lease: &crate::lease::LeaseGuard,
+    store: &dyn ObjectStore,
+    paths: Vec<Path>,
+) -> Result<usize> {
+    let mut paths = paths.into_iter();
+    let mut gone = 0;
+    loop {
+        let chunk: Vec<_> = paths.by_ref().take(DELETE_CHUNK).collect();
+        if chunk.is_empty() {
+            return Ok(gone);
+        }
+        lease.check().await?;
+        gone += delete_all(store, chunk).await?;
+    }
+}
+
 pub(crate) async fn bounded<I, F, Fut, T>(items: I, mut operation: F) -> Result<Vec<T>>
 where
     I: IntoIterator,

@@ -88,3 +88,7 @@ host = "commit"
 storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
 run = ["writer", "commit"]
 snapshot_parts = ["history","rows"]
+
+[[expect]]
+match = '^sync permissions across a purge > writer source purge incremental --confirm \| (request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 8 -> 3$'
+why = "a purge deletes up to 64 objects per request, each request after a check of the lease, instead of one object per request (#1110)"
