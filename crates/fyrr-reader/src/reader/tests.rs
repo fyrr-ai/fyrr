@@ -2649,16 +2649,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
     assert_eq!(warm_pages, cold_pages + 1);
     assert_eq!(pool.available_permits(), total - warm_pages);
 
-    // Sibling shares the same `vector_roots` cell and reservation (HTTP mode
-    // skips `prepare_admission` inside `worker()`).
-    let mut http_config = (*reader.config).clone();
-    http_config.reader.http = Some(
-        serde_json::from_value(serde_json::json!({
-            "listen": "127.0.0.1:0", "public_url": "http://127.0.0.1:1/mcp"
-        }))
-        .unwrap(),
-    );
-    reader.config = Arc::new(http_config);
+    // Sibling shares the same `vector_roots` cell and reservation.
     let mut sibling = reader.request();
     sibling.maps_enabled = true;
     assert!(Arc::ptr_eq(&reader.vector_roots, &sibling.vector_roots));
