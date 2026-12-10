@@ -2172,6 +2172,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         cell.set(VectorRoots {
             segments: Vec::new(),
             table: tokio::sync::OnceCell::new(),
+            degraded_permit: std::sync::OnceLock::new(),
         })
         .unwrap();
         Arc::new(cell)

@@ -1319,10 +1319,11 @@ pub(crate) async fn serve(
     }
     // The namespaces of this reader ask here for room in the mirror.
     let (asks, mut wants) = tokio::sync::mpsc::unbounded_channel();
+    let configured_reply: Arc<crate::serve::RoomReply> = Arc::default();
     let room = crate::serve::Room {
         name: config.namespace.name.clone(),
         asks: asks.clone(),
-        reply: Arc::default(),
+        reply: configured_reply.clone(),
     };
     let service = crate::serve::start_guarded(reader, (), false, Some(room)).await?;
     let namespaces = Arc::new(Namespaces::new(
@@ -1333,6 +1334,7 @@ pub(crate) async fn serve(
             config: config.clone(),
             admission: admission.clone(),
             service: service.clone(),
+            room_reply: Some(configured_reply),
         }),
         asks,
     ));

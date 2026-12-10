@@ -222,6 +222,10 @@ impl McpService {
     pub(crate) async fn closed(&self) {
         self.sender.closed().await;
     }
+    /// Whether the scheduler has stopped taking requests.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
     pub(crate) fn cancel(&self, subject: &str, id: &RequestId) {
         if let Ok(registry) = self.cancellations.lock()
             && let Some(token) = registry.get(&(subject.to_owned(), id.clone()))
@@ -325,7 +329,7 @@ impl McpService {
     }
     pub(crate) async fn publication(&self) -> Value {
         let mut readiness = self.publication.read().await.clone();
-        if self.sender.is_closed() {
+        if self.is_closed() {
             readiness.ready = false;
         }
         readiness.into_wire()

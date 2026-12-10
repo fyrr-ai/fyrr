@@ -281,15 +281,17 @@ impl QueryEmbeddings {
         memory: Arc<Semaphore>,
         spent: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Arc<Self>> {
-        Self::charging_with(config, memory, spent, EmbeddingClient::http)
+        Self::charging_with(config, memory, spent, |timeout| {
+            crate::provider::RuntimeHttp::new_embedding(timeout).map(Arc::new)
+        })
     }
-    /// [`charging`](Self::charging) over the HTTP client `http` gives, which
-    /// other caches may share.
+    /// [`charging`](Self::charging) over the per-runtime HTTP client pool
+    /// `http` gives, which other caches may share.
     pub(crate) fn charging_with(
         config: &EmbeddingConfig,
         memory: Arc<Semaphore>,
         spent: Arc<std::sync::atomic::AtomicU64>,
-        http: impl FnOnce(std::time::Duration) -> Option<reqwest::Client>,
+        http: impl FnOnce(std::time::Duration) -> Option<Arc<crate::provider::RuntimeHttp>>,
     ) -> Result<Arc<Self>> {
         if config.reader_live && config.spend.is_none() {
             return Err(EmbeddingSpendLimitRequired);

@@ -21,7 +21,7 @@ const MAX_IN_FLIGHT: usize = 4;
 
 #[derive(Debug)]
 pub(crate) struct Reranker {
-    client: reqwest::Client,
+    client: crate::provider::RuntimeHttp,
     spent: Arc<AtomicU64>,
 }
 impl Reranker {
@@ -29,15 +29,18 @@ impl Reranker {
     pub(crate) fn new() -> Result<Self> {
         Self::charging(Arc::default())
     }
+    pub(crate) fn http() -> Option<reqwest::Client> {
+        reqwest::Client::builder()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .ok()
+    }
     /// A client whose calls are charged to `spent`, shared with other clients.
     pub(crate) fn charging(spent: Arc<AtomicU64>) -> Result<Self> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .map_err(|_| RerankProviderFailed)?,
+            client: crate::provider::RuntimeHttp::new_rerank().ok_or(RerankProviderFailed)?,
             spent,
         })
     }
@@ -52,7 +55,7 @@ impl Reranker {
         .ok_or(RerankSpendExhausted)
     }
 
-    fn scores<A>(
+    pub(crate) fn scores<A>(
         &self,
         config: &RerankConfig,
         query: &str,
@@ -89,6 +92,8 @@ impl Reranker {
             }));
             let mut request = self
                 .client
+                .client()
+                .ok_or(RerankProviderFailed)?
                 .post(&config.endpoint)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
