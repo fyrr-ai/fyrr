@@ -9,6 +9,7 @@ use super::{
     TermMatch, bounded_text, check, check_deadline, check_values, valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
+use crate::connector::is_attribute_key;
 use crate::http_api::QueryRequest;
 use crate::limits::mcp::*;
 
@@ -470,15 +471,7 @@ impl SearchInput {
             )?;
             for (at, attribute) in attributes.iter().enumerate() {
                 let here = || named("attributes").at(at);
-                check(
-                    bounded_text(&attribute.key, MAX_ATTRIBUTE_KEY_BYTES)
-                        && attribute.key.bytes().all(|b| {
-                            b.is_ascii_lowercase()
-                                || b.is_ascii_digit()
-                                || matches!(b, b'.' | b'_' | b'-')
-                        }),
-                    || here().then("key"),
-                )?;
+                check(is_attribute_key(&attribute.key), || here().then("key"))?;
                 check(
                     (1..=MAX_FILTER_VALUES).contains(&attribute.values.len()),
                     || here().then("values"),

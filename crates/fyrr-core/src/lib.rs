@@ -27,12 +27,14 @@ pub mod envelope;
 pub mod http_api;
 pub mod identity;
 pub mod knobs;
+pub mod layout;
 pub mod limits;
 pub mod mcp;
 pub mod pages;
 pub mod provider;
 pub mod publication;
 pub mod schemas;
+pub mod secret;
 #[cfg(any(test, feature = "test-clock", feature = "testgen"))]
 pub mod testgen;
 pub mod units;
@@ -53,7 +55,3 @@ pub mod exit {
     /// The configuration is invalid.
     pub const CONFIG: u8 = 78;
 }
-
-pub mod secret;
-
-pub mod layout;

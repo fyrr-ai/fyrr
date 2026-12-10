@@ -2562,7 +2562,6 @@ dependencies = [
  "fyrr-core",
  "hex",
  "jsonschema",
- "regex",
  "schemars 1.2.3",
  "serde",
  "serde_json",

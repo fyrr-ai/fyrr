@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Component, PathBuf};
 
-use super::{Config, Environment, Issue, STORAGE_URI, StorageConfig};
+use super::{Config, Environment, Issue, StorageConfig, is_s3_uri};
 
 /// Where a namespace lives, parsed from `storage.uri`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +19,7 @@ impl StorageConfig {
     /// The backend this URI names; `None` for a URI `config check` refuses.
     pub fn backend(&self) -> Option<StorageBackend<'_>> {
         if let Some(rest) = self.uri.strip_prefix("s3://") {
-            if !STORAGE_URI.is_match(&self.uri) {
+            if !is_s3_uri(&self.uri) {
                 return None;
             }
             let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));

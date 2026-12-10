@@ -214,32 +214,33 @@ fn identity_urls_and_http(config: &Config, error: &mut impl FnMut(&str, String))
 
 fn patterns(config: &Config, error: &mut impl FnMut(&str, String)) {
     // The schema's patterns and ranges (same constants as the attributes).
-    let mut patterns = vec![(
+    let mut checks = vec![(
         "namespace.name".to_owned(),
-        config.namespace.name.as_str(),
-        &*NAMESPACE,
+        is_namespace_name(&config.namespace.name),
+        NAMESPACE_PATTERN,
     )];
     if let Some(key) = &config.storage.kms_key_id {
-        patterns.push(("storage.kms_key_id".to_owned(), key.as_str(), &*KMS_KEY_ID));
+        checks.push((
+            "storage.kms_key_id".to_owned(),
+            is_kms_key_id(key),
+            KMS_KEY_ID_PATTERN,
+        ));
     }
     for (index, source) in config.sources.iter().enumerate() {
-        patterns.push((
+        checks.push((
             format!("sources[{index}].id"),
-            source.id.as_str(),
-            &*SOURCE_ID,
+            is_source_id(&source.id),
+            SOURCE_ID_PATTERN,
         ));
-        patterns.push((
+        checks.push((
             format!("sources[{index}].type"),
-            source.provider.as_str(),
-            &*PROVIDER,
+            is_provider_name(&source.provider),
+            PROVIDER_PATTERN,
         ));
     }
-    for (path, value, pattern) in patterns {
-        if !pattern.is_match(value) {
-            error(
-                &path,
-                format!("does not match the pattern {}", pattern.as_str()),
-            );
+    for (path, valid, pattern) in checks {
+        if !valid {
+            error(&path, format!("does not match the pattern {pattern}"));
         }
     }
 }
@@ -287,13 +288,11 @@ pub(crate) fn namespace_settings(
         }
     }
     if namespace.write_api.is_none() {
-        for (name, kind) in crate::attributes::CONNECTOR_COLUMNS {
-            if namespace.attributes.get(name) != Some(&kind) {
-                error(
-                    "namespace.attributes",
-                    format!("the connector column {name} is missing or has another type"),
-                );
-            }
+        for name in crate::attributes::missing_connector_columns(&namespace.attributes) {
+            error(
+                "namespace.attributes",
+                format!("the connector column {name} is missing or has another type"),
+            );
         }
     }
     if let Some(api) = &namespace.write_api {
@@ -345,16 +344,7 @@ fn embedding(config: &Config, error: &mut impl FnMut(&str, String)) {
         ("document", &config.embedding.roles.document),
         ("query", &config.embedding.roles.query),
     ] {
-        if transform
-            .prefix
-            .as_ref()
-            .is_some_and(|prefix| prefix.len() as u64 > PREFIX_MAX_BYTES)
-            || transform.input_type.as_ref().is_some_and(|kind| {
-                kind.is_empty()
-                    || kind.len() as u64 > INPUT_TYPE_MAX_BYTES
-                    || kind.chars().any(char::is_control)
-            })
-        {
+        if !embedding_role_fits(transform.prefix.as_deref(), transform.input_type.as_deref()) {
             error(
                 &format!("embedding.roles.{role}"),
                 "invalid role transformation".into(),

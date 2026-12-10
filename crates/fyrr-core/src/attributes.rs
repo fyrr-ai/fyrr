@@ -54,6 +54,15 @@ pub const CONNECTOR_COLUMNS: [(&str, AttributeType); 5] = [
     ("created_at", AttributeType::Datetime),
 ];
 
+/// Connector columns absent from `attributes` or declared with another type.
+pub(crate) fn missing_connector_columns(
+    attributes: &BTreeMap<String, AttributeType>,
+) -> impl Iterator<Item = &'static str> + '_ {
+    CONNECTOR_COLUMNS
+        .into_iter()
+        .filter_map(|(name, kind)| (attributes.get(name) != Some(&kind)).then_some(name))
+}
+
 /// The type of an attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

@@ -82,8 +82,9 @@ fn names_only(
     };
     if let Some(Value::String(reference)) = schema.get("$ref") {
         return reference
-            .strip_prefix("#/")
-            .and_then(|path| root.pointer(&format!("/{path}")))
+            .strip_prefix('#')
+            .filter(|pointer| pointer.starts_with('/'))
+            .and_then(|pointer| root.pointer(pointer))
             .is_some_and(|target| names_only(request, target, root));
     }
     for union in ["anyOf", "oneOf"] {
@@ -253,9 +254,9 @@ impl Contract for PolicyArtifact {
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
         if self.settings.namespace.write_api.is_none()
-            && crate::attributes::CONNECTOR_COLUMNS
-                .iter()
-                .any(|(name, kind)| self.settings.namespace.attributes.get(*name) != Some(kind))
+            && crate::attributes::missing_connector_columns(&self.settings.namespace.attributes)
+                .next()
+                .is_some()
         {
             return Err("a connector namespace needs its typed connector columns".into());
         }

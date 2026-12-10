@@ -117,7 +117,7 @@ pub(super) fn validate(config: &Config, error: &mut impl FnMut(&str, String)) {
     let mut names = BTreeSet::new();
     for (index, key) in config.identity.api_keys.iter().enumerate() {
         let at = |field: &str| format!("identity.api_keys[{index}].{field}");
-        if !SOURCE_ID.is_match(&key.name) {
+        if !is_source_id(&key.name) {
             error(
                 &at("name"),
                 format!("does not match the pattern {SOURCE_ID_PATTERN}"),
