@@ -366,6 +366,18 @@ pub(crate) static RECALL_SAMPLES: Metric = Metric::counter(
     "fyrr_reader_recall_samples_total",
     "Background recall samples by outcome: completed or the reason it was skipped.",
 );
+pub(crate) static QUERY_EMBEDDING_CACHE: Metric = Metric::counter(
+    "fyrr_reader_query_embedding_cache_total",
+    "Query embedding cache lookups, by outcome: `hit` or `miss`.",
+);
+pub(crate) static QUERY_EMBEDDING_CALLS: Metric = Metric::counter(
+    "fyrr_reader_query_embedding_calls_total",
+    "Live query embedding HTTP calls sent to the provider, retries included.",
+);
+pub(crate) static QUERY_EMBEDDING_RETRIES: Metric = Metric::counter(
+    "fyrr_reader_query_embedding_retries_total",
+    "Live query embedding HTTP calls retried after a transient failure.",
+);
 
 #[cfg(test)]
 mod tests {
