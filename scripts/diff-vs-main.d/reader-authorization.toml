@@ -12,6 +12,10 @@ finds = [
   { match = '^p10 fetches denied r7 \| metrics\.fyrr_reader_filter_mask_rows_total', why = "a metric moves for a document the caller may not read" },
 ]
 
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: "authorization_cache subjects=(\d+) estimated_private_bytes=\d+ (accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+)" -> "authorization_cache subjects=\1 estimated_private_bytes=\d+ \2"$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical"
+
 [fixture]
 sources = false
 env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_ALL_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_P10_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000052", FYRR_TEST_NONE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000053", FYRR_TEST_OPERATOR = "diff-operator-token" }

@@ -526,7 +526,7 @@ async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
     let granted = reader.admission.clone();
     let rest = granted.eligible.allow_list().unwrap().clone() - &located;
     reader.admission = Arc::new(Admission {
-        eligible: RowAddrMask::from_allowed(rest),
+        eligible: Arc::new(RowAddrMask::from_allowed(rest)),
         ..Admission::nothing()
     });
     let rows = || series("fyrr_reader_filter_mask_rows_total");
@@ -605,10 +605,18 @@ async fn maps_come_with_the_first_dense_search(
     // roots take what the claim holds beyond them, so the reader itself has
     // none): the first walk reads the table and every later grant counts its
     // maps from it without a read.
-    let table_of = |roots: &Arc<tokio::sync::OnceCell<VectorRoots>>| {
-        roots.get().unwrap().table.get().cloned().flatten().unwrap()
+    let table_of = |roots: &Arc<tokio::sync::OnceCell<Option<VectorRoots>>>| {
+        roots
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap()
+            .table
+            .get()
+            .cloned()
+            .flatten()
+            .unwrap()
     };
-    let fresh = Arc::<tokio::sync::OnceCell<VectorRoots>>::default();
+    let fresh = Arc::<tokio::sync::OnceCell<Option<VectorRoots>>>::default();
     let room = reader.preparation_reservation.settled_for_test(true);
     for worker in [&mut first, &mut second] {
         worker.vector_roots = fresh.clone();
@@ -625,7 +633,15 @@ async fn maps_come_with_the_first_dense_search(
     }
     assert!(Arc::ptr_eq(&rows, &first.admission) && !first.maps_enabled);
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
-    assert!(fresh.get().unwrap().table.get().is_none());
+    assert!(
+        fresh
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap()
+            .table
+            .get()
+            .is_none()
+    );
 
     // The next dense search walks, and shares what it found with a worker that
     // was bound before it.
@@ -720,6 +736,7 @@ async fn maps_come_with_the_first_dense_search(
         walker
             .vector_roots
             .get()
+            .and_then(Option::as_ref)
             .unwrap()
             .table
             .get()

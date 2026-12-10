@@ -65,11 +65,11 @@ impl DenseCompletion {
 }
 
 /// Required adapter for Lance's native prefilter ABI; no authorization logic lives here.
-struct RowAdmission(RowAddrMask);
+struct RowAdmission(Arc<RowAddrMask>);
 #[async_trait::async_trait]
 impl lance_index::prefilter::FilterLoader for RowAdmission {
     async fn load(self: Box<Self>) -> lance::Result<Arc<RowAddrMask>> {
-        Ok(Arc::new(self.0))
+        Ok(self.0)
     }
 }
 
@@ -136,7 +136,8 @@ pub struct PreparedReader {
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
-    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
+    // `Some(None)` records an over-budget settlement so siblings never pin roots.
+    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
     /// The content rows of this publication's version, counted once for all its
     /// workers (see `AuthorizationCache::content_rows`): a cache that drops its
     /// cell for a newer version does not make another query of this one count
@@ -188,9 +189,6 @@ pub(crate) struct VectorRoots {
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
-    /// Excess warm permit held while degraded unreserved roots are still alive
-    /// on sibling workers; released automatically when the last owner drops them.
-    pub(crate) degraded_permit: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
 }
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;
