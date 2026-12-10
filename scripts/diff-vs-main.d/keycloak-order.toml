@@ -1,7 +1,9 @@
 # From the review of #859 (Fable's probe): users answered out of order. A user
 # that fails earlier in user order but is answered later must still give the
 # pull's error, which `buffer_unordered` would not; a pull that fails drops the
-# reads still waiting. Events of users main never reaches are optional.
+# reads still waiting. Events of users main never reaches are optional. A user
+# ends incomplete with a group listed twice on its page, and a failure lasts
+# through the retries of its request (`times = 4`).
 [fixture]
 documents = 8
 keycloak = { users = 40, groups = 5, delay_ms = 30 }
@@ -9,6 +11,11 @@ keycloak = { users = 40, groups = 5, delay_ms = 30 }
 [[expect]]
 match = '^(earlier|cancel)[^|]* \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one"
+
+# #1105: a user's groups are one page followed by one count (40 instead of 80).
+[[expect]]
+match = '^(first pull|slow first user|pull after) \| keycloak\.GET user groups count: 80 -> 40$'
+why = "one membership page followed by one count per user instead of two counts (#1105)"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
@@ -31,15 +38,16 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [{ path = "/users/u00000/groups$", do = "delay", seconds = 1.0 }]
 
-# u3 (earlier) ends incomplete late; u10 (later) fails early. Main: incomplete.
+# u3 (earlier) ends incomplete late (2.5 s > u10's 1.75 s retry backoff);
+# u10 (later) fails early. Main: incomplete.
 [[step]]
 name = "earlier incomplete late, later failed early"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
-  { path = "/users/u00003/groups$", do = "delay", seconds = 1.5 },
-  { path = "/users/u00003/groups/count$", nth = 2, do = "remove", user = "u00003", group = "g003" },
-  { path = "/users/u00010/groups$", do = "fail", optional = true },
+  { path = "/users/u00003/groups$", do = "delay", seconds = 2.5 },
+  { path = "/users/u00003/groups$", do = "duplicate" },
+  { path = "/users/u00010/groups$", do = "fail", times = 4, optional = true },
 ]
 
 # u3 (earlier) fails late; u10 (later) ends incomplete early. Main: failed.
@@ -49,20 +57,20 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
   { path = "/users/u00003/groups$", do = "delay", seconds = 1.5 },
-  { path = "/users/u00003/groups/count$", nth = 2, do = "fail" },
-  { path = "/users/u00010/groups/count$", nth = 2, do = "remove", user = "u00010", group = "g000", optional = true },
+  { path = "/users/u00003/groups$", do = "fail", times = 4 },
+  { path = "/users/u00010/groups$", do = "duplicate", optional = true },
 ]
 
-# u5's first count fails late; u6 ends incomplete early. Main: failed.
+# u5's first read fails late; u6 ends incomplete early. Main: failed.
 [[step]]
 name = "earlier first count failed late, later incomplete early"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
   { path = "/groups$", do = "remove", user = "u00010", group = "g000" },
-  { path = "/users/u00005/groups/count$", nth = 1, do = "delay", seconds = 1.5 },
-  { path = "/users/u00005/groups/count$", nth = 1, do = "fail" },
-  { path = "/users/u00006/groups/count$", nth = 2, do = "remove", user = "u00006", group = "g001", optional = true },
+  { path = "/users/u00005/groups(/count)?$", do = "delay", seconds = 1.5 },
+  { path = "/users/u00005/groups(/count)?$", do = "fail", times = 4 },
+  { path = "/users/u00006/groups$", do = "duplicate", optional = true },
 ]
 
 # u20 fails at once while u21's pages hang for 8 s: the pull must not wait.
@@ -72,7 +80,7 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
   { path = "/groups$", do = "remove", user = "u00006", group = "g001" },
-  { path = "/users/u00020/groups$", do = "fail" },
+  { path = "/users/u00020/groups$", do = "fail", times = 4 },
   { path = "/users/u00021/groups$", do = "delay", seconds = 8.0, optional = true },
 ]
 
