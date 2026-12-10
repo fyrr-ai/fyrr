@@ -501,8 +501,8 @@ pub(super) fn dense_key<'a>(
     }
 }
 
-/// Whether `vector` or `vectors` is shaped as a query: `vectors` name a
-/// `vector_attribute`, come without `vector`, and hold 1 to
+/// Whether `vector` or `vectors` is shaped as a query: every number is finite,
+/// `vectors` name a `vector_attribute`, come without `vector`, and hold 1 to
 /// [`MAX_QUERY_VECTORS`] vectors of one length. Whether the attribute is
 /// multi-vector, and of what length its vectors are, is the reader's to check.
 /// A refusal names the member that fails.
@@ -512,10 +512,11 @@ pub(super) fn check_dense_key(
     attribute: &Option<String>,
 ) -> Result<(), Member> {
     let named = Member::named;
-    let length = |vector: &Vec<f32>| {
+    let shaped = |vector: &Vec<f32>| {
         u64::try_from(vector.len()).is_ok_and(|n| (1..=DIMENSIONS_MAX).contains(&n))
+            && vector.iter().all(|x| x.is_finite())
     };
-    if !vector.as_ref().is_none_or(length) {
+    if !vector.as_ref().is_none_or(shaped) {
         return Err(named("vector"));
     }
     if let Some(vectors) = vectors {
@@ -526,7 +527,7 @@ pub(super) fn check_dense_key(
             return Err(named("vector_attribute"));
         }
         for (at, each) in vectors.iter().enumerate() {
-            if !(length(each) && each.len() == vectors[0].len()) {
+            if !(shaped(each) && each.len() == vectors[0].len()) {
                 return Err(named("vectors").at(at));
             }
         }

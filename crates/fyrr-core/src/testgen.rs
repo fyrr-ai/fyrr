@@ -39,7 +39,7 @@ impl Rng {
 
     /// True with probability `p`.
     pub fn chance(&mut self, p: f64) -> bool {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 * 100.0 < p * 100.0
+        ((self.next_u64() >> 11) as f64 / (1u64 << 53) as f64) < p
     }
 
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
@@ -99,10 +99,11 @@ impl Rng {
     }
 
     /// A string that carries `marker`: repeated past [`Self::size`] around
-    /// `edge` bytes, between drawn text, or after one character.
+    /// `edge` bytes, between drawn text, or after one character. An empty
+    /// marker is carried by any string.
     pub fn carrying(&mut self, marker: &str, edge: usize) -> String {
         match self.below(4) {
-            0 => marker.repeat(1 + self.size(edge) / marker.len()),
+            0 => marker.repeat(1 + self.size(edge) / marker.len().max(1)),
             1 => format!("{}{marker}{}", self.text(3), self.text(3)),
             _ => format!("x{marker}"),
         }
@@ -155,18 +156,21 @@ fn replace_string(value: &mut serde_json::Value, n: &mut usize, with: &str) -> b
             return items.iter_mut().any(|item| replace_string(item, n, with));
         }
         Value::Object(members) => {
-            let keys: Vec<String> = members.keys().cloned().collect();
-            for key in keys {
+            let mut renamed = None;
+            for (key, member) in members.iter_mut() {
                 if *n == 0 {
-                    let member = members.remove(&key).unwrap_or(Value::Null);
-                    members.insert(with.to_owned(), member);
-                    return true;
+                    renamed = Some(key.clone());
+                    break;
                 }
                 *n -= 1;
-                let member = members.get_mut(&key).unwrap_or_else(|| unreachable!());
                 if replace_string(member, n, with) {
                     return true;
                 }
+            }
+            if let Some(key) = renamed {
+                let member = members.remove(&key).unwrap_or(Value::Null);
+                members.insert(with.to_owned(), member);
+                return true;
             }
         }
         _ => {}
@@ -201,3 +205,32 @@ const MULTIBYTE: &[char] = &[
     '１',
 ];
 const ASCII: &[char] = &['a', 'z', 'A', 'Z', '0', '9', 'f', 'F', 'g'];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edges_of_the_generators() {
+        let mut rng = Rng::new(7);
+        // An empty marker is carried without a division by zero.
+        for _ in 0..64 {
+            rng.carrying("", 5);
+        }
+        assert!((0..64).all(|_| rng.chance(1.0)) && !(0..64).any(|_| rng.chance(0.0)));
+        // The nth string of a walk is replaced, an object key or a value.
+        use serde_json::json;
+        let document = json!({"a": "é", "b": {"c": ["d"]}});
+        let planted = |n| {
+            let mut copy = document.clone();
+            assert!(replace_string(&mut copy, &mut { n }, "X"));
+            copy
+        };
+        assert_eq!(planted(0), json!({"X": "é", "b": {"c": ["d"]}}));
+        assert_eq!(planted(1), json!({"a": "X", "b": {"c": ["d"]}}));
+        assert_eq!(planted(2), json!({"a": "é", "X": {"c": ["d"]}}));
+        assert_eq!(planted(3), json!({"a": "é", "b": {"X": ["d"]}}));
+        assert_eq!(planted(4), json!({"a": "é", "b": {"c": ["X"]}}));
+        assert!(!replace_string(&mut document.clone(), &mut 5, "X"));
+    }
+}

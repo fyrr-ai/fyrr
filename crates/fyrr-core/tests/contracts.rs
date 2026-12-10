@@ -1053,6 +1053,94 @@ fn semantic_violations_are_refused_without_echoing_values() {
     assert!(!error.to_string().contains(sentinel), "{error}");
 }
 
+/// A stored head, manifest and prepared envelope bound the references they
+/// carry: no empty or oversized one, no object key outside its root, no
+/// position of zero. Their golden fixtures stay valid.
+#[test]
+fn stored_references_are_bounded() {
+    use fyrr_core::connector::SyncKind;
+    use fyrr_core::envelope::leased_envelope_id;
+    use fyrr_core::publication::ServingHead;
+
+    let (head, manifest) = ("serving-head/head", "content-manifest/manifest");
+    let (permissions, members) = ("prepared-envelope/permissions", "prepared-envelope/members");
+    let long = "x".repeat(513);
+    let id = leased_envelope_id("ns", "docs", SyncKind::Content, 1, 0, None, 0);
+    let cases = [
+        (head, "/content/publication_id", json!("")),
+        (head, "/content/manifest", json!("/publications/p.json")),
+        (head, "/content/manifest", json!("publications/../p.json")),
+        (head, "/content/sequence", json!(0)),
+        (head, "/lease/holder", json!("")),
+        (head, "/lease/epoch", json!(0)),
+        (head, "/rejected_envelope_ids", json!(["not-an-envelope"])),
+        (head, "/rejected_envelope_ids", json!([id, id])),
+        (manifest, "/sequence", json!(0)),
+        (manifest, "/identity/digest", json!("sha256:é")),
+        (manifest, "/policy/digest", json!("")),
+        (manifest, "/files/0/path", json!("")),
+        (manifest, "/files/0/path", json!("data//x.lance")),
+        (manifest, "/files/0/path", json!("data/../x.lance")),
+        (manifest, "/files/0/path", json!("data/\u{0}.lance")),
+        (permissions, "/payload/documents/0/root_id", json!("")),
+        (
+            permissions,
+            "/payload/documents/0/permission_revision",
+            json!(long),
+        ),
+        (permissions, "/payload/documents/0/containers", json!([""])),
+        (
+            permissions,
+            "/payload/container_grants/0/container_id",
+            json!(""),
+        ),
+        (
+            permissions,
+            "/payload/container_grants/0/container_kind",
+            json!(long),
+        ),
+        (
+            permissions,
+            "/payload/container_grants/0/permission_revision",
+            json!(""),
+        ),
+        (members, "/payload/snapshot_id", json!("")),
+        (
+            members,
+            "/payload/snapshot_object",
+            json!("/members/a.json"),
+        ),
+        (
+            members,
+            "/payload/snapshot_object",
+            json!("members/./a.json"),
+        ),
+    ];
+    let refused = |file: &str, value: &Value| match file {
+        f if f == head => parse::<ServingHead>(value).is_err(),
+        f if f == manifest => parse::<ContentManifest>(value).is_err(),
+        _ => parse::<PreparedEnvelope>(value).is_err(),
+    };
+    for (file, pointer, bad) in cases {
+        let mut value = common::read_json(&format!("{FIXTURES}/{file}.json"));
+        assert!(!refused(file, &value), "{file}");
+        match value.pointer_mut(pointer) {
+            Some(field) => *field = bad,
+            None => value[pointer.trim_start_matches('/')] = bad,
+        }
+        assert!(refused(file, &value), "{file}{pointer}");
+    }
+    // Non-ASCII names and multi-segment paths longer than MAX_ID_BYTES are valid keys.
+    let mut value = common::read_json(&format!("{FIXTURES}/{manifest}.json"));
+    value["files"][0]["path"] = json!("data/é😀.lance");
+    assert!(!refused(manifest, &value));
+    let seg = "a".repeat(170);
+    let long_path = format!("data/{seg}/{seg}/{seg}");
+    assert!(long_path.len() > 512);
+    value["files"][0]["path"] = json!(long_path);
+    assert!(!refused(manifest, &value));
+}
+
 /// A contract is read from its stored bytes, so a key written twice is
 /// refused rather than resolved to one of its values.
 #[test]
@@ -1508,5 +1596,26 @@ fn directory_snapshot_refuses_repeated_tokens_with_the_message_of_their_kind() {
         ),
     ] {
         assert_eq!(snapshot(users, groups).validate(), Err(message.into()));
+    }
+    // The state is a name of its own under `directory/state-`, not a path.
+    let state = |object: &str| {
+        let mut with = valid.clone();
+        with.state = Some(fyrr_core::directory::DirectoryStatePointer {
+            object: object.into(),
+            digest: format!("sha256:{}", "0".repeat(64)),
+        });
+        with.validate()
+    };
+    assert_eq!(state("directory/state-1-é.json"), Ok(()));
+    for object in [
+        "directory/state-",
+        "directory/state-/x.json",
+        "directory/state-1/../x",
+        "directory/state-1..json",
+        "directory/state-1\u{0}.json",
+        "other/state-1.json",
+        &format!("directory/state-{}", "x".repeat(512)),
+    ] {
+        assert!(state(object).is_err(), "{object:?}");
     }
 }

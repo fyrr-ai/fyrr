@@ -494,6 +494,17 @@ fn validation_enforces_bytes_relations_and_bounds() {
     ] {
         assert!(search(value).is_ok());
     }
+    // JSON cannot carry a non-finite number, a Rust caller can.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut single: SearchInput = serde_json::from_value(json!({"vector":[1.0, 1.0]})).unwrap();
+        single.vector = Some(vec![1.0, bad]);
+        let mut multi: SearchInput =
+            serde_json::from_value(json!({"vectors":[[1.0, 1.0]],"vector_attribute":"v"})).unwrap();
+        multi.vectors = Some(vec![vec![1.0, 1.0], vec![1.0, bad]]);
+        for input in [single, multi] {
+            assert!(QueryRequest::from(input).validate().is_err());
+        }
+    }
     assert!(
         search(json!({"order_by":vec![json!({"field":"p","direction":"asc"}); MAX_ORDER_KEYS]}))
             .is_ok()

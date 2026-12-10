@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES, embedding_role_fits};
 use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
-use crate::limits::{Json, MAX_REVISION_BYTES, check_digest, check_id, check_text, digest_json};
+use crate::limits::{
+    Json, MAX_REVISION_BYTES, check_digest, check_id, check_object_key, check_text, digest_json,
+};
 use crate::version::{Contract, SchemaVersion};
 
 /// The envelope contract version written by this build.
@@ -503,6 +505,12 @@ impl Contract for PreparedEnvelope {
                 SyncKind::Content
             }
             EnvelopePayload::Permissions(p) => {
+                for document in &p.documents {
+                    document.check_identity()?;
+                }
+                for grant in &p.container_grants {
+                    grant.check_identity()?;
+                }
                 for token in p
                     .documents
                     .iter()
@@ -516,6 +524,8 @@ impl Contract for PreparedEnvelope {
                 SyncKind::Permissions
             }
             EnvelopePayload::Members(members) => {
+                check_id("payload.snapshot_id", &members.snapshot_id)?;
+                check_object_key("payload.snapshot_object", &members.snapshot_object)?;
                 check_digest("payload.snapshot_digest", &members.snapshot_digest)?;
                 SyncKind::Members
             }

@@ -106,9 +106,13 @@ impl Contract for DirectorySnapshot {
             return Err("directory bounds or hashing invalid".into());
         }
         if let Some(state) = &self.state {
-            if !state.object.starts_with("directory/state-") || state.object.contains("..") {
+            // `directory/state-<epoch>-<digest>.json`: a name of its own, not a path.
+            let name = state.object.strip_prefix("directory/state-");
+            if name.is_none_or(|name| name.is_empty() || name.contains('/') || name.contains(".."))
+            {
                 return Err("directory state path invalid".into());
             }
+            crate::limits::check_id("state.object", &state.object)?;
             crate::limits::check_digest("state.digest", &state.digest)?;
         }
         let mut users = HashSet::with_capacity(self.users.len());
