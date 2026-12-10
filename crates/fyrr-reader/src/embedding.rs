@@ -94,32 +94,42 @@ pub(crate) const VECTOR_MAGNITUDE_MAX: f32 = 1e6;
 /// a 16-bit one must also stay finite and nonzero once its numbers are rounded
 /// to 16 bits.
 pub fn validate(vector: &[f32], dimensions: u32, element: DenseElement) -> Result<()> {
-    if vector.len() != dimensions as usize
-        || vector
-            .iter()
-            .any(|value| !value.is_finite() || value.abs() > VECTOR_MAGNITUDE_MAX)
-    {
+    if vector.len() != dimensions as usize {
         return Err(EmbeddingInvalid);
     }
     // Lance measures the norm in 32 bits.
-    let norm: f32 = vector.iter().map(|v| v * v).sum();
-    if !norm.is_normal() {
-        return Err(EmbeddingInvalid);
-    }
-    if element == DenseElement::F16 {
-        // One pass over the rounded numbers: each finite, at least one nonzero
-        // (a negative zero is zero).
-        let mut nonzero = false;
-        for value in vector {
-            let half = half::f16::from_f32(*value);
-            if !half.is_finite() {
+    let mut norm = 0.0_f32;
+    match element {
+        DenseElement::F32 => {
+            for &value in vector {
+                if !value.is_finite() || value.abs() > VECTOR_MAGNITUDE_MAX {
+                    return Err(EmbeddingInvalid);
+                }
+                norm += value * value;
+            }
+        }
+        DenseElement::F16 => {
+            // One pass checks 32-bit bounds, norm and 16-bit rounding: each
+            // rounded number finite, at least one nonzero (-0.0 is zero).
+            let mut nonzero = false;
+            for &value in vector {
+                if !value.is_finite() || value.abs() > VECTOR_MAGNITUDE_MAX {
+                    return Err(EmbeddingInvalid);
+                }
+                let half = half::f16::from_f32(value);
+                if !half.is_finite() {
+                    return Err(EmbeddingInvalid);
+                }
+                nonzero |= half != half::f16::ZERO;
+                norm += value * value;
+            }
+            if !nonzero {
                 return Err(EmbeddingInvalid);
             }
-            nonzero |= half != half::f16::ZERO;
         }
-        if !nonzero {
-            return Err(EmbeddingInvalid);
-        }
+    }
+    if !norm.is_normal() {
+        return Err(EmbeddingInvalid);
     }
     Ok(())
 }

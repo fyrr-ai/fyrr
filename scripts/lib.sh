@@ -68,9 +68,10 @@ fixture_port_range() {
 # Keep output paths inside this checkout while sharing compiler actions across
 # worktrees. Never let an unrelated build collect a running test's executables.
 export MBX_TARGET_VIEWS=0
-# One build stores 2-4 GiB of test executables. A store smaller than a few
-# branches' worth evicts the Lance dependency graph, and the next build of any
-# checkout recompiles it.
+# Do not store ~500 MiB linked executables in the 40 GiB action store: they
+# rarely hit across branches and evict the shared Lance/Arrow/DataFusion rlibs.
+# Shared binaries for scripts/diff-vs-main use DIFF_VS_MAIN_BIN_CACHE instead.
+export MBX_CACHE_LINKS="${MBX_CACHE_LINKS:-0}"
 export MBX_GC_MAX_SIZE="${MBX_GC_MAX_SIZE:-40GiB}"
 export MBX_GC_MIN_FREE_SIZE="${MBX_GC_MIN_FREE_SIZE:-12GiB}"
 export MBX_SUMMARY="${MBX_SUMMARY:-short}"

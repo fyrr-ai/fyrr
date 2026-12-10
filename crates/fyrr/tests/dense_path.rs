@@ -90,6 +90,8 @@ mod mirror;
 mod namespaces;
 #[path = "dense_path/harness/rerank_provider.rs"]
 mod rerank_provider;
+#[path = "dense_path/harness/scim.rs"]
+mod scim;
 #[path = "dense_path/harness/sweep.rs"]
 mod sweep;
 #[path = "dense_path/harness/synthetic.rs"]

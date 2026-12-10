@@ -13,6 +13,72 @@ pub(super) fn text_size(metadata: &str) -> Option<usize> {
     serde_json::from_str::<RecordSize>(metadata).ok()?.bytes
 }
 
+/// The rows after `position`, whose record has the order `order`, in the order
+/// of [`PreparedReader::locator_scan`]. A record cut short is read again from
+/// its offset, so it is included.
+pub(super) fn cursor_boundary(position: &CursorPosition, order: u64) -> String {
+    let (source, root, record) = &position.after;
+    let op = if position.offset > 0 { ">=" } else { ">" };
+    format!(
+        " AND (source_id>{s} OR (source_id={s} AND root_id>{r}) OR (source_id={s} AND \
+            root_id={r} AND (record_order>{order} OR (record_order={order} AND \
+            record_id{op}{rec}))))",
+        s = sql(source),
+        r = sql(root),
+        rec = sql(record),
+    )
+}
+
+/// The characters of `text`, and the byte offsets of its characters `begin`
+/// and `end` (its length past the last), in one pass.
+pub(super) fn char_bounds(text: &str, begin: usize, end: usize) -> (usize, usize, usize) {
+    let (mut length, mut begin_byte, mut end_byte) = (0, text.len(), text.len());
+    for (byte, _) in text.char_indices() {
+        if length == begin {
+            begin_byte = byte;
+        }
+        if length == end {
+            end_byte = byte;
+        }
+        length += 1;
+    }
+    (length, begin_byte, end_byte)
+}
+
+/// Looks up `record_order` for `position.after` using only the selective
+/// `root_id` and `record_id` indexes, matching `source_id` in Rust so the broad
+/// `source_id` bitmap is not loaded.
+pub(super) async fn cursor_order(
+    dataset: &lance::Dataset,
+    position: &CursorPosition,
+) -> Result<u64> {
+    let (source, root, record) = &position.after;
+    let mut lookup = dataset.scan();
+    lookup
+        .project(&["source_id", "record_order"])
+        .map_err(|_| IncompatibleIndex)?;
+    lookup
+        .filter(&format!(
+            "root_id={} AND record_id={}",
+            sql(root),
+            sql(record)
+        ))
+        .map_err(|_| IncompatibleIndex)?;
+    let keys = lookup
+        .try_into_batch()
+        .await
+        .map_err(|_| PreparedReader::scan_failed(&lookup))?;
+    let sources = strings(&keys, "source_id")?;
+    let positions = column::<UInt64Array>(&keys, "record_order", IncompatibleIndex)?;
+    let row = (0..keys.num_rows())
+        .find(|row| sources.is_valid(*row) && sources.value(*row) == source)
+        .ok_or(StaleCursor)?;
+    if positions.is_null(row) {
+        return Err(StaleCursor);
+    }
+    Ok(positions.value(row))
+}
+
 impl PreparedReader {
     /// The keys of the rows among the `lookup` locators that meet `predicate`,
     /// in document order.
@@ -54,18 +120,24 @@ impl PreparedReader {
         Ok(scan)
     }
 
+    /// A page of the document `selector` names, from `position` on, and the
+    /// position the next page starts at when one follows.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_page(
         &self,
-        args: &FetchInput,
-        cursor: LookupCursor,
+        selector: &FetchSelector,
+        window: Option<&FetchWindow>,
+        position: &CursorPosition,
         mut telemetry: Telemetry,
         limits: FetchPageLimits,
         lookup: &RowAddrMask,
         shared: Option<&SharedFetch>,
-    ) -> Result<FetchOutput> {
+    ) -> Result<(FetchOutput, Option<CursorPosition>)> {
+        let continues = !position.after.0.is_empty();
         let (keys, stage, counters) = {
             let mut predicate = self.request_predicate()?;
-            match &cursor.selector {
+            match selector {
+                FetchSelector::Documents { .. } => return Err(StaleCursor),
                 FetchSelector::Uri(uri) => {
                     let _ = write!(predicate, " AND source_uri={}", sql(uri));
                 }
@@ -78,23 +150,24 @@ impl PreparedReader {
                     );
                 }
             }
-            if let Some(window) = &args.window {
+            if let Some(window) = window {
                 let _ = write!(predicate, " AND record_id={}", sql(&window.record_id));
             }
             let stage = Instant::now();
             let counters = self.mirror.counters();
-            if args.cursor.is_some() {
-                self.append_cursor_boundary(&cursor, &mut predicate).await?;
+            if continues {
+                self.append_cursor_boundary(position, &mut predicate)
+                    .await?;
             }
 
             let keys = if let Some(SharedFetch { keys, .. }) = shared {
-                if args.cursor.is_some() {
+                if continues {
                     return Err(StaleCursor);
                 }
                 let sources = strings(keys, "source_id")?;
                 let roots = strings(keys, "root_id")?;
                 let records = strings(keys, "record_id")?;
-                let FetchSelector::SourceRoot { source, root } = &cursor.selector else {
+                let FetchSelector::SourceRoot { source, root } = selector else {
                     return Err(StaleCursor);
                 };
                 // The lookup sorted each document's records together. A slice
@@ -102,10 +175,7 @@ impl PreparedReader {
                 let matches = |row: usize| {
                     sources.value(row) == source
                         && roots.value(row) == root
-                        && args
-                            .window
-                            .as_ref()
-                            .is_none_or(|window| records.value(row) == window.record_id)
+                        && window.is_none_or(|window| records.value(row) == window.record_id)
                 };
                 let mut selected = (0..keys.num_rows()).skip_while(|row| !matches(*row));
                 let start = selected.next().unwrap_or(keys.num_rows());
@@ -142,6 +212,7 @@ impl PreparedReader {
         let sources = strings(&keys, "source_id")?;
         let roots_column = strings(&keys, "root_id")?;
         let records = strings(&keys, "record_id")?;
+        let key_ids = ids(&keys)?;
         let mut remaining = limits.bytes;
         for row in 0..keys.num_rows() {
             let key = (sources.value(row), roots_column.value(row));
@@ -151,13 +222,13 @@ impl PreparedReader {
                 break;
             }
             let size = meta.and_then(|m| text_size(m.value(row)));
-            let after = &cursor.position.after;
+            let after = &position.after;
             let resumed = (after.0.as_str(), after.1.as_str(), after.2.as_str())
                 == (key.0, key.1, records.value(row));
             // Offsets count characters. Four bytes per skipped character
             // underestimates the remaining text, so the page can still fill.
             let skipped = if resumed {
-                cursor.position.offset.saturating_mul(4)
+                position.offset.saturating_mul(4)
             } else {
                 0
             };
@@ -167,7 +238,7 @@ impl PreparedReader {
             }
             remaining = remaining.saturating_sub(min_bytes);
             roots.insert(key);
-            let id = ids(&keys)?.value(row);
+            let id = key_ids.value(row);
             if !self.selected_rows().selected(id) {
                 return Err(AuthorizationUnavailable);
             }
@@ -182,7 +253,7 @@ impl PreparedReader {
             metadata: self.metadata(telemetry),
         };
         if row_ids.is_empty() {
-            return Ok(result);
+            return Ok((result, None));
         }
         let batch = match shared.and_then(|page| page.payload.as_ref()) {
             Some(batch) => batch.clone(),
@@ -191,8 +262,13 @@ impl PreparedReader {
                     .await?
             }
         };
-        self.format_fetch_page(args, cursor, limits, (keys, batch, row_ids), result)
-            .await
+        self.format_fetch_page(
+            window,
+            position.clone(),
+            limits,
+            (keys, batch, row_ids),
+            result,
+        )
     }
 
     pub(super) async fn fetch_payload(
@@ -215,59 +291,26 @@ impl PreparedReader {
 
     async fn append_cursor_boundary(
         &self,
-        cursor: &LookupCursor,
+        position: &CursorPosition,
         predicate: &mut String,
     ) -> Result<()> {
-        let (source, root, record) = &cursor.position.after;
         // The authenticated cursor names a record already returned to this subject.
         // Resolve only its internal order, even if that record is now denied. This
         // permits continuation under new grants without exposing sibling ordinals.
-        let mut lookup = self.dataset.scan();
-        lookup
-            .project(&["record_order"])
-            .map_err(|_| IncompatibleIndex)?;
-        lookup
-            .filter(&format!(
-                "source_id={} AND root_id={} AND record_id={}",
-                sql(source),
-                sql(root),
-                sql(record)
-            ))
-            .map_err(|_| IncompatibleIndex)?;
-        lookup.limit(Some(1), None).map_err(|_| IncompatibleIndex)?;
-        let key = lookup
-            .try_into_batch()
-            .await
-            .map_err(|_| Self::scan_failed(&lookup))?;
-        let positions = column::<UInt64Array>(&key, "record_order", IncompatibleIndex)?;
-        if positions.len() != 1 || positions.is_null(0) {
-            return Err(StaleCursor);
-        }
-        let op = if cursor.position.offset > 0 {
-            ">="
-        } else {
-            ">"
-        };
-        let _ = write!(
-            predicate,
-            " AND (source_id>{s} OR (source_id={s} AND root_id>{r}) OR (source_id={s} AND \
-                root_id={r} AND record_order{op}{i}))",
-            s = sql(source),
-            r = sql(root),
-            i = positions.value(0)
-        );
-
+        let order = cursor_order(&self.dataset, position).await?;
+        predicate.push_str(&cursor_boundary(position, order));
         Ok(())
     }
 
-    async fn format_fetch_page(
+    /// The page of `row_ids`, and the position after it when more follows.
+    fn format_fetch_page(
         &self,
-        args: &FetchInput,
-        mut cursor: LookupCursor,
+        window: Option<&FetchWindow>,
+        mut position: CursorPosition,
         limits: FetchPageLimits,
         (keys, batch, row_ids): (RecordBatch, RecordBatch, Vec<u64>),
         mut result: FetchOutput,
-    ) -> Result<FetchOutput> {
+    ) -> Result<(FetchOutput, Option<CursorPosition>)> {
         let rows: BTreeMap<_, _> = ids(&batch)?
             .values()
             .iter()
@@ -278,59 +321,69 @@ impl PreparedReader {
         let format_counters = self.mirror.counters();
         let mut used = 0;
         let mut more = keys.num_rows() > row_ids.len();
+        // Identities came from the authorized lookup at the same immutable
+        // pin. Do not read their columns a second time during payload take.
+        let sources = strings(&keys, "source_id")?;
+        let roots = strings(&keys, "root_id")?;
+        let records = strings(&keys, "record_id")?;
+        let texts = strings(&batch, "searchable_text")?;
+        let (metadata, by_key) = match keys.column_by_name("metadata_json") {
+            Some(_) => (strings(&keys, "metadata_json")?, true),
+            None => (strings(&batch, "metadata_json")?, false),
+        };
+        let connectors = (
+            self.connector_arrays(&batch)?,
+            column::<arrow_array::LargeBinaryArray>(
+                &batch,
+                "connector_map",
+                PublicationRowsInvalid,
+            )?,
+        );
         for (key, id) in row_ids.into_iter().enumerate() {
             let row = *rows.get(&id).ok_or(StorageUnavailable)?;
-            // Identities came from the authorized lookup at the same immutable
-            // pin. Do not read their columns a second time during payload take.
-            let source = strings(&keys, "source_id")?.value(key);
-            let root = strings(&keys, "root_id")?.value(key);
-            let record = strings(&keys, "record_id")?.value(key);
-            let full = strings(&batch, "searchable_text")?.value(row);
+            let source = sources.value(key);
+            let root = roots.value(key);
+            let record = records.value(key);
+            let full = texts.value(row);
             let token = revision(source, root, record, full);
-            let (text, span_start) = if let Some(window) = &args.window {
+            let (text, span_start) = if let Some(window) = window {
                 if token.as_str() != window.revision.as_str() {
                     result.document_changed = true;
                     if !limits.list {
-                        return Ok(result);
+                        return Ok((result, None));
                     }
                 }
-                let length = full.chars().count();
-                if !result.document_changed
-                    && (window.start as usize > length
-                        || window.end.is_some_and(|end| end as usize > length))
-                {
-                    return Err(InvalidArgument);
-                }
-                let (begin, end) = if result.document_changed {
-                    (0, 0)
+                if result.document_changed {
+                    ("", 0)
                 } else {
-                    match (window.end, window.context) {
+                    // A context end past the text ends at the text.
+                    let (begin, end) = match (window.end, window.context) {
                         (Some(end), None) => (window.start as usize, end as usize),
                         (None, Some(context)) => (
                             (window.start as usize).saturating_sub(context as usize),
-                            (window.start as usize + context as usize).min(length),
+                            (window.start as usize).saturating_add(context as usize),
                         ),
                         _ => return Err(InvalidArgument),
+                    };
+                    let begin = if limits.list && !position.after.0.is_empty() {
+                        begin.max(position.offset)
+                    } else {
+                        begin
+                    };
+                    let (length, begin_byte, end_byte) = char_bounds(full, begin, end);
+                    if window.start as usize > length
+                        || window.end.is_some_and(|end| end as usize > length)
+                    {
+                        return Err(InvalidArgument);
                     }
-                };
-                let begin = if limits.list
-                    && !result.document_changed
-                    && !cursor.position.after.0.is_empty()
-                {
-                    begin.max(cursor.position.offset)
-                } else {
-                    begin
-                };
-                let begin_byte = full
-                    .char_indices()
-                    .nth(begin)
-                    .map_or(full.len(), |(i, _)| i);
-                let end_byte = full.char_indices().nth(end).map_or(full.len(), |(i, _)| i);
-                (&full[begin_byte..end_byte], begin)
+                    (&full[begin_byte..end_byte], begin)
+                }
             } else {
-                let offset = if cursor.position.after == (source.into(), root.into(), record.into())
+                let after = &position.after;
+                let offset = if (after.0.as_str(), after.1.as_str(), after.2.as_str())
+                    == (source, root, record)
                 {
-                    cursor.position.offset
+                    position.offset
                 } else {
                     0
                 };
@@ -349,13 +402,9 @@ impl PreparedReader {
             self.append_fetch_document(
                 source,
                 root,
-                if keys.column_by_name("metadata_json").is_some() {
-                    strings(&keys, "metadata_json")?.value(key)
-                } else {
-                    strings(&batch, "metadata_json")?.value(row)
-                },
+                metadata.value(if by_key { key } else { row }),
                 row,
-                &batch,
+                &connectors,
                 &mut result,
             )?;
             if !result.document_changed {
@@ -371,40 +420,37 @@ impl PreparedReader {
                     });
             }
             used += served.len();
-            cursor.position.after = (source.into(), root.into(), record.into());
-            cursor.position.offset = if served.len() < text.len() {
+            let cut = served.len() < text.len();
+            // Only a cut record or a window needs the served characters counted.
+            let served_end = if cut || window.is_some() {
                 span_start + served.chars().count()
             } else {
                 0
             };
+            position.after = (source.into(), root.into(), record.into());
+            position.offset = if cut { served_end } else { 0 };
             result.metadata.omitted_bytes += (text.len() - served.len()) as u64;
-            if args.window.is_some() {
+            if window.is_some() {
                 if !result.document_changed {
                     result.window = Some(ServedWindow {
                         record_id: record.into(),
                         start: u32::try_from(span_start).map_err(|_| StorageUnavailable)?,
-                        end: u32::try_from(span_start + served.chars().count())
-                            .map_err(|_| StorageUnavailable)?,
+                        end: u32::try_from(served_end).map_err(|_| StorageUnavailable)?,
                     });
                 }
-                if limits.list && served.len() < text.len() {
-                    result.next_cursor = Some(self.encode_cursor(&cursor)?);
-                }
+                let next = (limits.list && served.len() < text.len()).then_some(position);
                 self.stage(
                     &mut result.metadata.telemetry,
                     "fetch_records",
                     format_start,
                     format_counters,
                 );
-                return Ok(result);
+                return Ok((result, next));
             }
             if served.len() < text.len() {
                 more = true;
                 break;
             }
-        }
-        if more {
-            result.next_cursor = Some(self.encode_cursor(&cursor)?);
         }
         self.stage(
             &mut result.metadata.telemetry,
@@ -412,7 +458,7 @@ impl PreparedReader {
             format_start,
             format_counters,
         );
-        Ok(result)
+        Ok((result, more.then_some(position)))
     }
 
     fn append_fetch_document(
@@ -421,20 +467,22 @@ impl PreparedReader {
         root: &str,
         metadata: &str,
         row: usize,
-        batch: &RecordBatch,
+        (connectors, maps): &(
+            crate::search::ConnectorColumns<'_>,
+            &arrow_array::LargeBinaryArray,
+        ),
         result: &mut FetchOutput,
     ) -> Result<()> {
-        let common: Option<DocumentMetadata> =
-            serde_json::from_str(metadata).map_err(|_| StorageUnavailable)?;
-        let mut common = common.ok_or(StorageUnavailable)?;
-        self.connector_arrays(batch)?.apply(row, &mut common)?;
+        // The metadata of a document is that of its first record.
         if result
             .documents
             .last()
             .is_none_or(|d| d.source_id != source || d.root_id != root)
         {
-            let maps: &arrow_array::LargeBinaryArray =
-                column(batch, "connector_map", PublicationRowsInvalid)?;
+            let common: Option<DocumentMetadata> =
+                serde_json::from_str(metadata).map_err(|_| StorageUnavailable)?;
+            let mut common = common.ok_or(StorageUnavailable)?;
+            connectors.apply(row, &mut common)?;
             let connector_map = if maps.is_null(row) {
                 None
             } else {

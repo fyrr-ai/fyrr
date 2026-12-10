@@ -17,7 +17,7 @@ and pin are defined in [How fyrr works](architecture.md#terms).
 
 Every tool definition carries the MCP contract version in
 `_meta["fyrr/schema_version"]`; every successful response carries it in
-`metadata.schema_version` (currently `4.0`). Returned text is data, not instructions.
+`metadata.schema_version` (currently `4.1`). Returned text is data, not instructions.
 
 ## Transport
 
@@ -52,7 +52,15 @@ instructions.
 ```
 
 Unknown tools and arguments outside the schema return a tool error without
-ending the process. Byte limits (`x-maxUtf8Bytes`) are enforced on every
+ending the process. Over Streamable HTTP, a `tools/call` request in which an
+object inside its `params`, at any depth, names a member twice returns the
+tool error `invalid_argument`, as the JSON routes refuse such a body. A
+message that names one of its own members twice, such as `id` or one it does
+not know, is no valid request: it is answered with HTTP 400 and the JSON-RPC
+error `-32600`. Over stdio rmcp parses the message before the reader sees it:
+of a member repeated inside `arguments` the last one counts, and a call whose
+params name one of their own members twice, such as `name`, is answered with
+a JSON-RPC error (`-32601` for `name`), not with a tool error. Byte limits (`x-maxUtf8Bytes`) are enforced on every
 string before admission, next to the character limits.
 
 ## `search`
@@ -70,7 +78,7 @@ empty result is not an error. Scores only order results.
 | `vectors` | 1–32 query vectors of the dimensions of a `multi` `vector_attribute`, searched as one multi-vector query (see [`namespace.vectors`](tuning.md#namespacevectors)); instead of `vector`, which a `multi` attribute refuses as `vectors` refuses any other attribute. Needs `vector_attribute`. |
 | `vector_attribute` | 1–128 characters: the named vector attribute the dense search reads, as declared in [`namespace.vectors`](tuning.md#namespacevectors); default the built-in `vector`. A text is embedded by the namespace's model only for an attribute that names a `string` attribute it is embedded from: for another, send `vector`, or the request is `invalid_argument`, as it is for a name the namespace does not declare and for a `vector` of another dimension than the attribute's. Needs `query`, `queries` or `vector`. A row with no vector in the attribute is not returned. |
 | `limit` | 1–1000 documents, default 50. With `query` at most 75, and with `queries` it is per query, default and maximum 20. Only a listing (without `query` and `queries`) goes beyond 75, and `offset + limit` stays within 1000. |
-| `offset` | 0–1000: documents a listing (without `query` and `queries`) skips. See [Paging and scanning](#paging-and-scanning). |
+| `offset` | 0–999: documents a listing (without `query` and `queries`) skips. See [Paging and scanning](#paging-and-scanning). |
 | `output` | `metadata`, `excerpt` (default) or `content`: what text each hit carries. |
 | `order` | `relevance` (default) or `updated_at`. |
 | `order_by` | 1–4 sort keys `{ field, direction }`, `direction` being `asc` or `desc`, the first key most significant. Only without `query` and `queries`, and not with `order`: it lists the documents that pass the filters. See [Ordering a listing](#ordering-a-listing). |
@@ -301,7 +309,9 @@ to the namespace, the subject, and the pinned content version, and expire
 after 15 minutes. Tampering, another subject or namespace (one deleted and
 created again is another), expiry or a changed content version yields
 `stale_cursor`. Policy and identity changes alone do not invalidate a cursor:
-its page is filtered under the new admission.
+its page is filtered under the new admission. A cursor issued by another
+release of the reader, before an upgrade, also yields `stale_cursor`: fetch
+again without it.
 
 ## `list_filters`
 
@@ -346,8 +356,26 @@ answers `{"groups": [{"key": [], "values": [12]}], "metadata": {...}}`.
 ## Errors
 
 A failed tool call returns `isError: true` with a structured error
-(`schemas/mcp-tool-error.schema.json`) that holds only `code`, `message` and
-`retryable`. The table includes the HTTP-only `rate_limited` code.
+(`schemas/mcp-tool-error.schema.json`) that holds only `code`, `message`,
+`retryable` and, with `invalid_argument`, `member` when the failed member can be
+named: its path in the tool's input schema, such as `limit` or
+`exclude[0].root_id`. A `member` is built from the names of the published schema
+and array indexes, never from a value or a key of the arguments.
+
+- A name the schema does not declare, anywhere in the arguments, leaves `member`
+  out of the whole refusal, whatever else fails.
+- When several members fail, `member` is the first of them in the order the
+  arguments give them: `{"limit":"x","offset":"x"}` names `limit`, and
+  `{"offset":"x","limit":"x"}` names `offset`.
+- An array or an object where the schema has none is named where it is, such as
+  `exclude[0]`; at the top of the arguments nothing is named.
+- Inside `filter`, the member a condition lacks is named, such as `filter.value`;
+  any other fault of the filter tree names `filter`.
+- `member` is also left out for a `fetch` with none of its lookups, an unknown
+  tool, and, over Streamable HTTP, a member named twice. Over stdio rmcp keeps
+  the last of repeated members, and the call is checked with that one.
+
+The table includes the HTTP-only `rate_limited` code.
 
 | Code | Retryable | Meaning |
 | --- | --- | --- |
@@ -357,7 +385,7 @@ A failed tool call returns `isError: true` with a structured error
 | `incompatible_index` | no | The published index does not match this reader. |
 | `deadline_exceeded` | no | The request deadline passed. |
 | `cancelled` | no | The request was cancelled. |
-| `stale_cursor` | no | The cursor is expired, belongs to another subject or its content version changed. |
+| `stale_cursor` | no | The cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
 | `busy` | yes | The namespace concurrency cap, queue or per-call work budget is exhausted. |
 | `rate_limited` | yes | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | no | The scan of the request reads more rows than the reader's bound. |

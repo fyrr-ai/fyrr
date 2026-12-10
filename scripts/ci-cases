@@ -32,6 +32,7 @@ from urllib.parse import quote, unquote
 ROOT = Path(__file__).resolve().parent.parent
 os.environ["PATH"] = f"{Path.home() / '.cargo/bin'}:{os.environ['PATH']}"
 os.environ["MBX_TARGET_VIEWS"] = "0"
+os.environ.setdefault("MBX_CACHE_LINKS", "0")
 os.environ.setdefault("MBX_GC_MAX_SIZE", "40GiB")
 os.environ.setdefault("MBX_GC_MIN_FREE_SIZE", "12GiB")
 os.environ.setdefault("CARGO_INCREMENTAL", "0")
@@ -553,6 +554,28 @@ def rebalance(manifest, shards, row, count, measurements):
     print(f"{row}: {len(table)} cases; seconds per shard: {[round(load) for load in loads]}")
 
 
+def shard_rows(expanded, rows, index, count):
+    """Partition `rows` into `count` load-balanced shards and return shard `index` (1..count)."""
+    if count < 1 or index < 1 or index > count:
+        raise ValueError(f"invalid row shard {index}/{count}")
+    if count == 1:
+        return list(rows)
+
+    def weight(row):
+        chosen = selected_cases(expanded[row]["cases"])
+        total = sum(case_seconds(details) for details in chosen.values())
+        return total if total > 0 else float(len(chosen))
+
+    order = sorted(rows, key=lambda row: (-weight(row), row))
+    loads = [0.0] * count
+    buckets = [[] for _ in range(count)]
+    for row in order:
+        target = min(range(count), key=lambda i: (loads[i], i))
+        loads[target] += weight(row)
+        buckets[target].append(row)
+    return buckets[index - 1]
+
+
 def outcomes(directory, cases):
     """Each Rust case's (status, passed, failed, ignored, reason), from libtest's `--logfile`.
 
@@ -972,6 +995,10 @@ def main():
     elif mode == "pool":
         rows = expand(manifest, rust_inventory(artifacts()))[0]
         asyncio.run(pool(rows, Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]))
+    elif mode == "shard-rows":
+        rows = expand(manifest, rust_inventory(artifacts()))[0]
+        for row in shard_rows(rows, sys.argv[4:], int(sys.argv[2]), int(sys.argv[3])):
+            print(row)
     elif mode == "run":
         row = sys.argv[2]
         spec = manifest[row]

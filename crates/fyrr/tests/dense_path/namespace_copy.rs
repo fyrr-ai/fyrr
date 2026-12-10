@@ -726,14 +726,19 @@ async fn a_copy_is_refused_when_it_could_not_read_the_rights_again_or_a_file_cha
 }
 
 /// `writer status` of `config` run as a worker, which discovers the
-/// providers: the recovery gate it reports, or null when there is none.
-fn recovery(config: &Path) -> Value {
+/// providers.
+fn status(config: &Path) -> Value {
     let output = super::hosts::worker_command(config)
         .args(["writer", "status"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", report(&output));
-    serde_json::from_slice::<Value>(&output.stdout).unwrap()["recovery"].clone()
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// The recovery gate `writer status` reports, or null when there is none.
+fn recovery(config: &Path) -> Value {
+    status(config)["recovery"].clone()
 }
 
 /// The objects a copy carried, as its identity names them.
@@ -1174,8 +1179,269 @@ async fn a_withheld_source_and_its_scoped_readers_wait_for_its_reads_over_http_o
         ([0, 0, 1], BTreeSet::from(["usr/b".to_owned()]))
     );
     assert_eq!(reads(&to, &carol).await, staff);
+
+    // A separate copy of the same backup, whose operator accepts the rights
+    // it carried (r8): the keys read as the backup granted, while the first
+    // copy keeps what its fresh reads granted.
+    let forced = elsewhere(&config, "forced-http", None);
+    edited(&forced, &[(fixed, sync)]);
+    keyed(
+        &config,
+        &keys,
+        &[
+            "writer",
+            "namespace",
+            "copy",
+            "--to-config",
+            forced.to_str().unwrap(),
+        ],
+    );
+    keyed(&forced, &keys, &["writer", "keys"]);
+    keyed(&forced, &keys, &["writer", "commit"]);
+    assert_eq!(reads(&forced, &alice).await, none);
+    keyed(
+        &forced,
+        &keys,
+        &["writer", "namespace", "recovery", "accept-backup-rights"],
+    );
+    assert_eq!(served(&forced).0.get("recovering"), None);
+    assert_eq!(
+        reads(&forced, &alice).await,
+        (
+            [1, 1, 1],
+            BTreeSet::from(["t/x".to_owned(), "usr/a".to_owned(), "usr/b".to_owned()])
+        )
+    );
+    assert_eq!(reads(&forced, &bob).await, none);
+    assert_eq!(reads(&forced, &carol).await, staff);
+    assert_eq!(reads(&to, &alice).await.0, [1, 1, 0]);
+    std::fs::remove_dir_all(storage_of(&forced)).unwrap();
     std::fs::remove_dir_all(storage_of(&to)).unwrap();
     std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The roots of `incremental` that the stdio subject of `config` finds.
+fn found(config: &Path) -> BTreeSet<String> {
+    let search = success(
+        config,
+        &["reader", "search", "fixture query", "--limit", "20"],
+    );
+    search["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["source_id"] == "incremental")
+        .map(|hit| hit["root_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The recovery #312 asks for, end to end. A namespace whose permissions and
+/// members are synchronized holds a document `a` its staff group reads and a
+/// record `b` only its secret group reads; alice is in staff, bob in both. A
+/// destination without an encryption key is refused before anything is
+/// written. The backup is a copy; one that stopped before its head is no
+/// namespace, and the command run again completes it. Then the original
+/// storage is gone, upstream bob leaves the secret group, and the backup is
+/// copied into storage of its own, behind the same gate. Until its reads
+/// follow it, alice, whom its configuration names, reads neither, and bob,
+/// whom only the carried members knew, is no subject of it. Once they have,
+/// each reads by search and by fetch what the current authority grants, not
+/// what the backup held: bob no longer reads `b`, and `writer status` has no
+/// `recovery` key. The copy's writer then builds the next identity generation
+/// from its own reads, and a grant made upstream after the recovery reaches
+/// alice.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn a_backup_of_synchronized_rights_recovers_into_independent_storage_on_local_storage() {
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    // Members by email: alice is the stdio subject of the fixture, bob that
+    // of a second configuration of the same storage.
+    let members = |secret: &[&str]| {
+        json!([{"users":[
+                {"id":"alice","email":"fixture@example.test","email_verification":"verified_corporate","active":true},
+                {"id":"bob","email":"bob@example.test","email_verification":"verified_corporate","active":true}],
+            "groups":[{"id":"staff","members":["usr:alice","usr:bob"]},{"id":"secret","members":secret}]}])
+    };
+    let permissions = json!([[{"id":"a","revision":"p1","readers":["grp:staff"]},
+        {"id":"b","revision":"p1","readers":["grp:secret"]}]]);
+    incremental_source::input(
+        &root,
+        json!({"epoch":1,
+            "content":[[incremental_source::doc("a","r1","fixture document 0"),
+                incremental_source::doc("b","r1","fixture document 1")]],
+            "permissions":permissions,
+            "members":members(&["usr:bob"])}),
+    );
+    super::hosts::worker_sync(
+        &worker,
+        &[
+            "incremental",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+            "--kind",
+            "members",
+        ],
+    );
+    success(&commit, &["writer", "commit"]);
+    let bob_of = |config: &Path| {
+        let bob = config.with_file_name(format!(
+            "{}-bob.toml",
+            config.file_stem().unwrap().to_str().unwrap()
+        ));
+        let text = std::fs::read_to_string(config).unwrap().replace_exactly(
+            "stdio_user = \"fixture@example.test\"",
+            "stdio_user = \"bob@example.test\"",
+            1,
+        );
+        std::fs::write(&bob, text).unwrap();
+        bob
+    };
+    // What alice and bob fetch of `a` and `b`.
+    let reads = |alice: &Path, bob: &Path| {
+        let count = |config: &Path, root_id: &str| {
+            fetch(config, "incremental", root_id)
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        [
+            [count(alice, "a"), count(alice, "b")],
+            [count(bob, "a"), count(bob, "b")],
+        ]
+    };
+    assert_eq!(reads(&commit, &bob_of(&commit)), [[1, 0], [1, 1]]);
+
+    // A destination without the key that seals the carried snapshots.
+    let text = std::fs::read_to_string(&commit).unwrap();
+    let unkeyed = elsewhere(&commit, "unkeyed", None);
+    let source = text.find("\n[[sources]]\nid='incremental'").unwrap();
+    std::fs::write(
+        &unkeyed,
+        text[..source]
+            .replace_exactly(
+                &storage_of(&commit).display().to_string(),
+                &storage_of(&unkeyed).display().to_string(),
+                1,
+            )
+            .replace_exactly(
+                "encryption_key = { env = \"FYRR_TEST_ENCRYPTION_KEY\" }\n",
+                "",
+                1,
+            ),
+    )
+    .unwrap();
+    refused(&copy(&commit, &unkeyed), "encryption_key_missing");
+    assert!(!storage_of(&unkeyed).exists());
+
+    // The gate a copy requires and carries.
+    let gated = |done: &Value| {
+        assert_eq!(
+            done["recovery"]["carried"], 1,
+            "the members snapshot: {done}"
+        );
+        let required = done["recovery"]["required"].as_array().unwrap();
+        for entry in [
+            "incremental:members",
+            "incremental:permissions",
+            "incremental:reconcile",
+        ] {
+            assert!(required.contains(&json!(entry)), "{done}");
+        }
+    };
+    // The backup. A copy that stopped before its head is no namespace: no
+    // reader opens it. Run again, the command completes it.
+    let backup = elsewhere(&commit, "backup", None);
+    copied(&commit, &backup);
+    std::fs::remove_file(storage_of(&backup).join("namespaces/dense-fixture/head.json")).unwrap();
+    for args in [
+        &["reader", "check"][..],
+        &["reader", "search", "fixture query"],
+    ] {
+        refused(&run(&backup, args), "storage_unavailable");
+    }
+    let backed_up = copied(&commit, &backup);
+    gated(&backed_up);
+
+    // The original storage is gone; upstream, bob leaves the secret group
+    // after the backup.
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":permissions,
+            "listing":[{"last":true,"complete":true,"roots":["a","b"]}],
+            "members":members(&[])}),
+    );
+    // The recovery: a copy of the backup, which was itself behind a gate,
+    // into storage of its own. It keeps the backup's `rights_as_of`.
+    let to = elsewhere(&backup, "recovered", None);
+    let done = copied(&backup, &to);
+    gated(&done);
+    assert_eq!(
+        done["recovery"]["rights_as_of"], backed_up["recovery"]["rights_as_of"],
+        "{done}"
+    );
+    let to_bob = bob_of(&to);
+    success(&to, &["writer", "commit"]);
+    assert_eq!(served(&to).0["recovering"], true);
+    // Closed: alice, whom the copy's configuration names, reads neither, and
+    // bob, a subject only the carried members knew, is no subject of it.
+    assert_eq!(fetch(&to, "incremental", "a"), json!([]), "closed");
+    assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
+    refused(
+        &run(&to_bob, &["reader", "search", "fixture query"]),
+        "authorization_unavailable",
+    );
+
+    // The reads follow the copy, from the copy's own configuration.
+    super::hosts::worker_sync(
+        &to,
+        &[
+            "incremental",
+            "--kind",
+            "permissions",
+            "--kind",
+            "reconcile",
+            "--kind",
+            "members",
+        ],
+    );
+    success(&to, &["writer", "commit"]);
+    let (head, identity) = served(&to);
+    assert_eq!(head.get("recovering"), None, "{head}");
+    assert_eq!(identity.get("recovery"), None, "{identity}");
+    // An open gate is no key of `writer status`, not a null one.
+    let open = status(&to);
+    assert_eq!(open.get("recovery"), None, "{open}");
+    // The current authority: bob reads `a`, which staff still grants, and no
+    // longer `b`, by fetch or by search.
+    assert_eq!(reads(&to, &to_bob), [[1, 0], [1, 0]]);
+    assert_eq!(found(&to), BTreeSet::from(["a".to_owned()]));
+    assert_eq!(found(&to_bob), BTreeSet::from(["a".to_owned()]));
+    success(&to, &["reader", "check"]);
+
+    // The copy's writer builds the next identity generation from its own
+    // reads: a grant made upstream since reaches alice.
+    let generation = identity["generation"].as_u64().unwrap();
+    incremental_source::input(&root, json!({"epoch":3, "members":members(&["usr:alice"])}));
+    super::hosts::worker_sync(&to, &["incremental", "--kind", "members"]);
+    success(&to, &["writer", "commit"]);
+    let (_, next) = served(&to);
+    assert!(next["generation"].as_u64().unwrap() > generation, "{next}");
+    assert!(!next["inputs"].as_array().unwrap().is_empty(), "{next}");
+    assert_eq!(next.get("recovery"), None, "{next}");
+    assert_eq!(reads(&to, &to_bob), [[1, 1], [1, 0]]);
+    assert_eq!(found(&to), BTreeSet::from(["a".to_owned(), "b".to_owned()]));
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&backup)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1289,5 +1555,512 @@ async fn a_snapshot_file_built_before_the_copy_clears_no_directory_on_local_stor
     assert_eq!(directory(&to), (true, None));
     std::fs::remove_dir_all(storage_of(&to)).ok();
     std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The identities of the inputs the serving identity of `config` holds.
+fn input_ids(config: &Path) -> BTreeSet<String> {
+    served(config).1["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|input| input["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+const ACCEPT: [&str; 4] = ["writer", "namespace", "recovery", "accept-backup-rights"];
+const CONFIRM: [&str; 5] = ["writer", "namespace", "recovery", "confirm", "--directory"];
+
+/// The operator accepts the rights a copy carried (#312, design r4 R3-5, r5
+/// R4-4, r2 §G4). What a read that followed the copy confirmed stays: a
+/// permissions read that granted a folder to no one leaves it granted to no
+/// one, and the members read again are the fresh ones. A separate copy of the
+/// same source, accepted at once, serves the folder as the backup granted it.
+/// An accepted gate leaves nothing pending, so a members read that repeats
+/// the published snapshot writes no envelope and a content commit publishes
+/// no identity; a copy of it keeps when the rights it carried were read.
+#[tokio::test]
+#[ignore = "real executable and local storage; scripts/ci"]
+async fn accepted_backup_rights_keep_what_reads_confirmed_and_their_date_on_local_storage() {
+    use fyrr_core::connector::SyncKind;
+    let (worker, commit, root) = incremental_source::fixture_host_at(
+        8,
+        false,
+        "dense-fixture",
+        setup_sized(Backend::Local, 8),
+    );
+    incremental_source::publish_initial(&worker, &commit, &root);
+    // `a` is read through a folder's grant alone.
+    let folder = json!({"id":"a","revision":"p2","readers":[],"containers":["folder"]});
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,"permissions":[[folder]],
+            "container_grants":[[{"container_id":"folder","container_kind":"folder",
+                "permission_revision":"c1","readers":["grp:group"]}]]}),
+    );
+    super::hosts::worker_sync(&worker, &["incremental", "--kind", "permissions"]);
+    incremental_source::publish(&commit);
+    assert_eq!(
+        fetch(&commit, "incremental", "a").as_array().unwrap().len(),
+        1
+    );
+
+    let to = elsewhere(&commit, "accepted", None);
+    let kept = elsewhere(&commit, "kept", None);
+    let done = copied(&commit, &to);
+    copied(&commit, &kept);
+    assert_eq!(done["recovery"]["carried"], 2, "{done}");
+    let rights_as_of = done["recovery"]["rights_as_of"].clone();
+    // Only a SCIM directory is confirmed.
+    refused(&run(&to, &CONFIRM), "recovery_not_pending");
+
+    // After the copy, the members are read again, and a complete permissions
+    // read grants the folder to no one; the listing never comes.
+    fyrr_core::clock::advance(std::time::Duration::from_secs(60)).unwrap();
+    let members = json!([{"users":[{"id":"u","email":"fixture@example.test",
+            "email_verification":"verified_corporate","active":true}],
+        "groups":[{"id":"child","members":["usr:u"]},{"id":"group","members":["grp:child"]}]}]);
+    incremental_source::input(
+        &root,
+        json!({"epoch":3,"permissions":[[folder]],"members":members}),
+    );
+    super::hosts::worker_sync(
+        &to,
+        &["incremental", "--kind", "permissions", "--kind", "members"],
+    );
+    success(&to, &["writer", "commit"]);
+    let gate = recovery(&to);
+    assert_eq!(
+        gate["cleared"],
+        json!(["incremental:members", "incremental:permissions"]),
+        "{gate}"
+    );
+    assert_eq!(
+        gate["pending"],
+        json!([{"entry":"incremental:reconcile","reason":"awaiting_read"}]),
+        "{gate}"
+    );
+    assert_eq!(fetch(&to, "incremental", "b"), json!([]), "closed");
+
+    let accepted = success(&to, &ACCEPT);
+    assert_eq!(accepted["rights_as_of"], rights_as_of, "{accepted}");
+    let (head, identity) = served(&to);
+    assert_eq!(head.get("recovering"), None, "{head}");
+    let fields: BTreeSet<&str> = identity["recovery"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        fields,
+        BTreeSet::from(["accepted_at", "copied_at", "rights_as_of"]),
+        "{identity}"
+    );
+    // The fresh members, and no grant: the read confirmed none.
+    assert_eq!(input_ids(&to), BTreeSet::from(["incremental".to_owned()]));
+    assert_eq!(fetch(&to, "incremental", "a"), json!([]));
+    assert_eq!(fetch(&to, "incremental", "b").as_array().unwrap().len(), 1);
+    let gate = recovery(&to);
+    assert_eq!(gate["pending"], json!([]), "{gate}");
+    assert_eq!(gate["rights_as_of"], rights_as_of, "{gate}");
+    assert!(gate["accepted_at"].is_string(), "{gate}");
+    refused(&run(&to, &ACCEPT), "recovery_not_pending");
+
+    // Nothing is pending: a members read that repeats what is published
+    // writes no envelope, and a content commit no identity.
+    let members_envelopes = async |config: &Path| {
+        incremental_source::envelopes(config)
+            .await
+            .into_iter()
+            .filter(|(_, envelope)| envelope.kind == SyncKind::Members)
+            .count()
+    };
+    let staged = members_envelopes(&to).await;
+    incremental_source::input(
+        &root,
+        json!({"epoch":4,"content":[[incremental_source::doc("c","r1","fixture document 2")]],
+            "members":members}),
+    );
+    super::hosts::worker_sync(
+        &to,
+        &["incremental", "--kind", "content", "--kind", "members"],
+    );
+    assert_eq!(members_envelopes(&to).await, staged, "no members envelope");
+    let before = served(&to).0;
+    success(&to, &["writer", "commit"]);
+    let after = served(&to).0;
+    assert_ne!(after["content"], before["content"], "{after}");
+    assert_eq!(after["identity"], before["identity"], "{after}");
+
+    // The copy accepted at once serves what the backup granted.
+    success(&kept, &ACCEPT);
+    assert_eq!(
+        input_ids(&kept),
+        BTreeSet::from([
+            "incremental".to_owned(),
+            "permissions:incremental".to_owned()
+        ])
+    );
+    assert_eq!(
+        fetch(&kept, "incremental", "a").as_array().unwrap().len(),
+        1
+    );
+
+    // A copy of the accepted copy keeps when its rights were read.
+    let again = elsewhere(&to, "again", None);
+    let done = copied(&to, &again);
+    assert_eq!(done["recovery"]["rights_as_of"], rights_as_of, "{done}");
+    assert_eq!(recovery(&again)["rights_as_of"], rights_as_of);
+    for config in [&to, &kept, &again] {
+        std::fs::remove_dir_all(storage_of(config)).unwrap();
+    }
+    std::fs::remove_dir_all(storage_of(&commit)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Confirming the SCIM directory clears only `directory` (#312): a source
+/// whose reads have not followed the copy keeps the gate closed, `writer
+/// status` still names its reads, and a key scoped to it reads nothing of it
+/// until they do. The identity holds what a confirm that stopped after its
+/// first write leaves, an empty directory naming SCIM published since the
+/// copy: confirming again finishes it.
+#[tokio::test]
+#[ignore = "real HTTP executable and local storage; scripts/ci"]
+async fn confirming_the_directory_leaves_a_source_s_reads_pending_on_local_storage() {
+    use super::api_key::{Key, key_http};
+    use super::http_reader::Reader;
+    use super::scim::{OP_TOKEN, SCIM_TOKEN};
+    let (config, root) = setup_sized(Backend::Local, 8);
+    let alice = Key::new(
+        "rc-alice-m1x",
+        "FYRR_TEST_CONFIRM_ALICE",
+        45,
+        "usr:usr:alice",
+    );
+    let scim = "\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={env='SCIM_TOKEN'}\nsync_interval='5m'\n";
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[sources]]\nid='usr'\ntype='incremental-test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n[sources.scope]\nfixture='{}'\n{}{scim}\
+             [writer.serve.admin]\nlisten='{}'\noperator_token={{env='OP_TOKEN'}}\n",
+            root.join("input.json").display(),
+            alice.table(),
+            free_address(),
+        ),
+    )
+    .unwrap();
+    let succeeds = |config: &Path, args: &[&str]| -> Value {
+        let output = super::hosts::worker_command(config)
+            .args(args)
+            .env(alice.variable, &alice.secret)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+        serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<Value>()
+            .last()
+            .unwrap()
+            .unwrap()
+    };
+    incremental_source::input(
+        &root,
+        json!({"epoch":1,
+            "content":[[incremental_source::doc("a","r1","fixture document 0")]],
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]}]]}),
+    );
+    succeeds(&config, &["writer", "namespace", "create"]);
+    succeeds(
+        &config,
+        &[
+            "writer",
+            "sync",
+            "usr",
+            "--kind",
+            "content",
+            "--kind",
+            "permissions",
+        ],
+    );
+    succeeds(&config, &["writer", "commit"]);
+    let to = elsewhere(&config, "confirmed-pending", None);
+    let done = succeeds(
+        &config,
+        &[
+            "writer",
+            "namespace",
+            "copy",
+            "--to-config",
+            to.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        done["recovery"]["required"],
+        json!(["directory", "usr:permissions", "usr:reconcile"]),
+        "{done}"
+    );
+    succeeds(&to, &["writer", "keys"]);
+    let reads = async || {
+        let mut reader = Reader::start_appended(&to, &root, key_http).await;
+        let fetched = fetched_by(&reader, &alice, "usr", "a").await;
+        reader.stop().await;
+        fetched
+    };
+
+    // A confirm stopped after its first write: an empty directory naming
+    // SCIM, published since the copy, and `directory` still pending.
+    let loaded = fyrr_core::config::load(&to).unwrap();
+    let mut file = super::directory::snapshot(&loaded.config, "scim");
+    file.hashing = super::directory::artifact(&to).await.1.hashing;
+    file.built_at = fyrr_core::clock::now() - chrono::TimeDelta::hours(1);
+    let snapshot_file = to.with_file_name("confirmed-pending-directory.json");
+    std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
+    let pulling = to.with_file_name("confirmed-pending-pull.toml");
+    std::fs::write(
+        &pulling,
+        std::fs::read_to_string(&to).unwrap().replace_exactly(
+            scim,
+            &format!(
+                "\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
+                snapshot_file.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    succeeds(&pulling, &["writer", "sync", "--directory"]);
+    let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
+    assert_eq!(gate["cleared"], json!([]), "{gate}");
+
+    let confirmed = succeeds(&to, &CONFIRM);
+    assert_eq!(confirmed["recovering"], true, "{confirmed}");
+    assert_eq!(served(&to).0["recovering"], true);
+    let gate = succeeds(&to, &["writer", "status"])["recovery"].clone();
+    assert_eq!(gate["cleared"], json!(["directory"]), "{gate}");
+    assert_eq!(
+        gate["pending"],
+        json!([{"entry":"usr:permissions","reason":"awaiting_read"},
+            {"entry":"usr:reconcile","reason":"awaiting_read"}]),
+        "{gate}"
+    );
+    assert_eq!(reads().await, 0);
+
+    // Once the source has read both, the gate opens and the key reads it.
+    incremental_source::input(
+        &root,
+        json!({"epoch":2,
+            "permissions":[[{"id":"a","revision":"p1","readers":["usr:alice"]}]],
+            "listing":[{"last":true,"complete":true,"roots":["a"]}]}),
+    );
+    succeeds(
+        &to,
+        &[
+            "writer",
+            "sync",
+            "usr",
+            "--kind",
+            "permissions",
+            "--kind",
+            "reconcile",
+        ],
+    );
+    succeeds(&to, &["writer", "commit"]);
+    assert_eq!(served(&to).0.get("recovering"), None);
+    assert_eq!(reads().await, 1);
+    std::fs::remove_dir_all(storage_of(&to)).unwrap();
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A copy whose directory is SCIM (#312, design r2 §G4): the copy starts from
+/// an empty directory, so the SCIM API lists no user of the backup, and no SCIM
+/// change clears the gate's `directory` entry, since none tells that the
+/// identity provider provisioned everything again. The operator confirms the
+/// directory once it has: a user removed after the backup stays absent. With
+/// no change at all, confirming publishes an empty directory, so that the
+/// readers configured with it serve the operator's keys. Only a directory
+/// that SCIM wrote since the copy is confirmed.
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn a_scim_directory_is_confirmed_after_its_provider_provisions_it_again_on_local_storage() {
+    use super::api_key::{Key, key_http};
+    use super::http_reader::Reader;
+    use super::scim::{OP_TOKEN, SCIM_TOKEN, Service, user};
+    use reqwest::Method;
+    let (config, root) = setup_sized(Backend::Local, 8);
+    let carol = Key::new("rc-carol-s4x", "FYRR_TEST_SCIM_CAROL", 44, "grp:allow");
+    let address = free_address().to_string();
+    let scim = "\n[identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\ncredentials={env='SCIM_TOKEN'}\nsync_interval='5m'\n";
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}{}{scim}[writer.serve.admin]\nlisten='{address}'\noperator_token={{env='OP_TOKEN'}}\n",
+            carol.table()
+        ),
+    )
+    .unwrap();
+    let writer = |config: &Path, args: &[&str]| -> Output {
+        super::hosts::worker_command(config)
+            .args(args)
+            .env(carol.variable, &carol.secret)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
+            .env("OP_TOKEN", OP_TOKEN)
+            .output()
+            .unwrap()
+    };
+    let succeeds = |config: &Path, args: &[&str]| -> Value {
+        let output = writer(config, args);
+        assert!(output.status.success(), "{args:?}: {}", report(&output));
+        // `writer sync` prints a line for each source: the last is kept.
+        serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<Value>()
+            .last()
+            .unwrap()
+            .unwrap()
+    };
+    succeeds(&config, &["writer", "namespace", "create"]);
+    succeeds(&config, &["writer", "sync", "allowed", "denied", "--full"]);
+    succeeds(&config, &["writer", "commit"]);
+    succeeds(&config, &["writer", "keys"]);
+    let users = async |service: &Service| {
+        service
+            .request(Method::GET, "/scim/v2/Users", Value::Null, None, 200)
+            .await["totalResults"]
+            .clone()
+    };
+    let service = Service::spawn(&config, &root, &address).await;
+    for email in ["kept@example.test", "gone@example.test"] {
+        service
+            .request(Method::POST, "/scim/v2/Users", user(email), None, 201)
+            .await;
+    }
+    assert_eq!(users(&service).await, 2);
+    drop(service);
+
+    let to = elsewhere(&config, "scim-confirmed", None);
+    let empty = elsewhere(&config, "scim-empty", None);
+    let stale = elsewhere(&config, "scim-stale", None);
+    for destination in [&to, &empty, &stale] {
+        let done = succeeds(
+            &config,
+            &[
+                "writer",
+                "namespace",
+                "copy",
+                "--to-config",
+                destination.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(done["recovery"]["required"], json!(["directory"]), "{done}");
+        succeeds(destination, &["writer", "keys"]);
+    }
+
+    // The copy's SCIM API starts empty; the provider provisions again the
+    // user it still has, which keeps the gate closed.
+    let service = Service::spawn(&to, &root, &address).await;
+    assert_eq!(users(&service).await, 0);
+    service
+        .request(
+            Method::POST,
+            "/scim/v2/Users",
+            user("kept@example.test"),
+            None,
+            201,
+        )
+        .await;
+    assert_eq!(users(&service).await, 1);
+    drop(service);
+    assert_eq!(served(&to).0["recovering"], true);
+    let confirmed = succeeds(&to, &CONFIRM);
+    let (head, identity) = served(&to);
+    let directory = identity["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|input| input["kind"] == "directory")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        confirmed,
+        json!({"confirmed":"directory","object":directory["object"],
+            "digest":directory["digest"],"recovering":false})
+    );
+    assert_eq!(head.get("recovering"), None, "{head}");
+    assert_eq!(identity.get("recovery"), None, "{identity}");
+    assert_eq!(super::directory::published(&to).await.users.len(), 1);
+    refused(&writer(&to, &CONFIRM), "recovery_not_pending");
+
+    // No change since the copy: an empty directory is published, and the
+    // readers serve the operator's key.
+    let confirmed = succeeds(&empty, &CONFIRM);
+    assert_eq!(confirmed["recovering"], false, "{confirmed}");
+    let (head, identity) = served(&empty);
+    assert_eq!(head.get("recovering"), None, "{head}");
+    assert_eq!(identity["directory"], true, "{identity}");
+    assert!(super::directory::published(&empty).await.users.is_empty());
+    refused(&writer(&empty, &ACCEPT), "recovery_not_pending");
+    let mut reader = Reader::start_appended(&empty, &root, key_http).await;
+    assert_eq!(fetched_by(&reader, &carol, "allowed", "0.txt").await, 1);
+    reader.stop().await;
+
+    // A directory pulled from a file made before the copy, under another
+    // provider, keeps the entry pending; confirming it as SCIM is refused,
+    // and no user of that file is a principal: whether the file names SCIM
+    // or the provider it was pulled under.
+    let loaded = fyrr_core::config::load(&stale).unwrap();
+    let gone = super::directory::user(&loaded.config, "gone@example.test");
+    let mut file = super::directory::snapshot(&loaded.config, "scim");
+    file.hashing = super::directory::artifact(&stale).await.1.hashing;
+    file.built_at = fyrr_core::clock::now() - chrono::TimeDelta::hours(1);
+    file.users.push(gone.clone());
+    let pulling = stale.with_file_name("scim-stale-pull.toml");
+    let snapshot_file = stale.with_file_name("scim-stale-directory.json");
+    std::fs::write(
+        &pulling,
+        std::fs::read_to_string(&stale).unwrap().replace_exactly(
+            scim,
+            &format!(
+                "\n[identity.directory]\nprovider='snapshot'\nsnapshot_file='{}'\n",
+                snapshot_file.display()
+            ),
+            1,
+        ),
+    )
+    .unwrap();
+    for provider in ["scim", "snapshot"] {
+        file.provider = provider.to_owned();
+        std::fs::write(&snapshot_file, write_contract(&file)).unwrap();
+        succeeds(&pulling, &["writer", "sync", "--directory"]);
+        let identity = served(&stale).1;
+        let pulled = identity["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|input| input["kind"] == "directory")
+            .unwrap()
+            .clone();
+        assert_eq!(pulled["id"], provider, "{identity}");
+        assert_eq!(served(&stale).0["recovering"], true);
+        refused(&writer(&stale, &CONFIRM), "recovery_not_pending");
+        let (head, identity) = served(&stale);
+        assert_eq!(head["recovering"], true, "{head}");
+        assert!(
+            identity["principals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|principal| principal["key"] != gone.key.as_str()),
+            "{identity}"
+        );
+    }
+    for path in [&to, &empty, &stale] {
+        std::fs::remove_dir_all(storage_of(path)).unwrap();
+    }
+    std::fs::remove_dir_all(storage_of(&config)).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

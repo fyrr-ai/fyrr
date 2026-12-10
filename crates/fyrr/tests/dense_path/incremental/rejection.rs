@@ -3,6 +3,68 @@
 //! none of its grants.
 use super::*;
 
+/// Points the first file of `payload` at a copy of its bytes, its digests kept:
+/// in Lance's fragment alone (`another-file`), or in both lists under a name the
+/// committer does not take: with a `/` (`nested-file`), with a character object
+/// storage encodes (`percent-file`, `tilde-file`), with `..` (`dots-file`), or
+/// under a regular file (`parent-file`). The name is copied where the bound path
+/// puts it and where Lance joins it to `data/` as one segment; for `parent-file`
+/// the bound path's parent is the copy itself.
+async fn point_at_copy(
+    store: &dyn object_store::ObjectStore,
+    ns: &object_store::path::Path,
+    payload: &mut fyrr_core::envelope::ContentPayload,
+    case: &str,
+    copy: &str,
+) {
+    let data = object_store::path::Path::from(format!("{ns}/dataset.lance/data"));
+    let file = &mut payload.fragments[0].files[0].path;
+    let bytes = (store.get(&object_store::path::Path::from(format!(
+        "{ns}/dataset.lance/{file}"
+    ))))
+    .await
+    .unwrap()
+    .bytes()
+    .await
+    .unwrap();
+    let name = match case {
+        "nested-file" => format!("nested/{copy}"),
+        "percent-file" => format!("a%2F{copy}"),
+        "tilde-file" => format!("a~{copy}"),
+        "dots-file" => format!("a..{copy}"),
+        "parent-file" => format!("{copy}/x.lance"),
+        _ => copy.to_owned(),
+    };
+    if case != "another-file" {
+        *file = format!("data/{name}");
+    }
+    let bound = match case {
+        "parent-file" => copy,
+        _ => name.as_str(),
+    };
+    for at in [
+        data.clone().join(name.as_str()),
+        object_store::path::Path::from(format!("{data}/{bound}")),
+    ] {
+        store.put(&at, bytes.clone().into()).await.unwrap();
+    }
+    payload.fragments[0].lance_fragment["files"][0]["path"] = json!(name);
+}
+
+/// The reason of the rejection marker of `id`.
+async fn rejected_for(
+    store: &dyn object_store::ObjectStore,
+    ns: &object_store::path::Path,
+    id: &str,
+) -> String {
+    let path = ns.clone().join("rejections").join(format!("{id}.json"));
+    let marker: fyrr_core::envelope::RejectionMarker =
+        fyrr_reader::storage::read_contract(store, &path)
+            .await
+            .unwrap();
+    marker.reason
+}
+
 async fn rejected_authorization(kind: SyncKind) {
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -371,6 +433,7 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     let loaded = fyrr_core::config::load(&worker).unwrap();
     let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+    let mut refused = None;
     let entries = envelopes(&worker).await;
     let (_, pending) = entries
         .iter()
@@ -405,7 +468,17 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
     );
     worker_sync(&worker, &["incremental", "--kind", "content"]);
     publish(&commit);
-    for (case, revision) in [("declared-count", "r3"), ("duplicate-records", "r4")] {
+    for (case, revision) in [
+        ("declared-count", "r3"),
+        ("duplicate-records", "r4"),
+        ("another-file", "r5"),
+        ("not-a-fragment", "r6"),
+        ("nested-file", "r7"),
+        ("percent-file", "r8"),
+        ("tilde-file", "r9"),
+        ("dots-file", "r10"),
+        ("parent-file", "r11"),
+    ] {
         input(
             &root,
             json!({"epoch":case,"content":[[doc("a",revision,"fixture document 2")]]}),
@@ -420,7 +493,13 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         let EnvelopePayload::Content(payload) = &mut envelope.payload else {
             unreachable!()
         };
-        payload.documents[0].records += 1;
+        if case == "not-a-fragment" {
+            payload.fragments[0].lance_fragment = json!({"not": "a fragment"});
+        } else if case.ends_with("-file") {
+            point_at_copy(store.as_ref(), &ns, payload, case, &format!("{case}.lance")).await;
+        } else {
+            payload.documents[0].records += 1;
+        }
         if case == "duplicate-records" {
             payload.fragments.push(payload.fragments[0].clone());
         }
@@ -434,6 +513,13 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
             (false, true),
             "{case}"
         );
+        if case.ends_with("-file") || case == "not-a-fragment" {
+            let reason = rejected_for(store.as_ref(), &ns, &envelope.envelope_id).await;
+            assert_eq!(reason, "changed_rows_invalid", "{case}");
+        }
+        if case.ends_with("-file") {
+            refused = Some((path, envelope));
+        }
         assert_eq!(rows(&worker).await.num_rows(), 2);
         input(
             &root,
@@ -442,52 +528,122 @@ async fn incremental_damaged_rows_rejected_and_cleanup_retains_log_authority_on_
         worker_sync(&worker, &["incremental", "--kind", "content"]);
         publish(&commit);
     }
+    // Purge reads the refused envelopes too. A name commit refuses never stops it
+    // and is left in place: `a~tilde-file.lance` is the key a version that reads
+    // the name would read. A name it takes that no file can be at, too long or a
+    // directory, is a delete of nothing.
+    let (path, mut envelope) = refused.unwrap();
+    let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+        unreachable!()
+    };
+    let named = payload.fragments[0].files[0].clone();
+    for name in [
+        format!("data/{}", "l".repeat(256)),
+        "data/nested".to_owned(),
+    ] {
+        let mut file = named.clone();
+        file.path = name;
+        payload.fragments[0].files.push(file);
+    }
+    store
+        .put(&path, fyrr_core::write_contract(&envelope).into())
+        .await
+        .unwrap();
+    command(&commit, &["writer", "source", "retire", "incremental"]);
+    publish(&commit);
+    command(
+        &commit,
+        &["writer", "source", "purge", "incremental", "--confirm"],
+    );
+    let left = envelopes(&commit).await;
+    assert!(left.iter().all(|(_, e)| e.source_id != "incremental"));
+    for name in [
+        "a~tilde-file.lance",
+        "nested/nested-file.lance",
+        "a%2Fpercent-file.lance",
+        "a..dots-file.lance",
+        "parent-file.lance",
+    ] {
+        let kept = object_store::path::Path::from(format!("{ns}/dataset.lance/data/{name}"));
+        store
+            .head(&kept)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
 }
 
 #[tokio::test]
 #[ignore = "real CLI and local storage; scripts/ci"]
-async fn incremental_delta_genesis_undeclared_row_rejected_on_storage() {
-    let (worker, commit, root) = fixture_host(768, false);
-    initial(&root);
-    worker_sync(&worker, &["incremental", "--kind", "content"]);
-    let loaded = fyrr_core::config::load(&worker).unwrap();
-    let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
-    let head = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
-    let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|object| object.location);
-    for path in paths {
-        let mut envelope: PreparedEnvelope =
-            fyrr_reader::storage::read_contract(store.as_ref(), &path)
+async fn incremental_delta_genesis_damaged_envelope_rejected_on_storage() {
+    for case in [
+        "undeclared-row",
+        "another-file",
+        "nested-file",
+        "percent-file",
+        "tilde-file",
+        "dots-file",
+    ] {
+        let (worker, commit, root) = fixture_host(768, false);
+        initial(&root);
+        worker_sync(&worker, &["incremental", "--kind", "content"]);
+        let loaded = fyrr_core::config::load(&worker).unwrap();
+        let (store, ns) = fyrr_reader::storage::namespace_store(&loaded.config).unwrap();
+        let head = fyrr_reader::storage::optional_head(&loaded.config)
+            .await
+            .unwrap()
+            .unwrap();
+        let paths = fyrr_writer::commit::envelope_objects(&loaded.config)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|object| object.location);
+        let mut damaged = Vec::new();
+        for path in paths {
+            let mut envelope: PreparedEnvelope =
+                fyrr_reader::storage::read_contract(store.as_ref(), &path)
+                    .await
+                    .unwrap();
+            if envelope.source_id != "incremental" {
+                continue;
+            }
+            let copy = format!("copy-{}.lance", envelope.sequence);
+            let EnvelopePayload::Content(payload) = &mut envelope.payload else {
+                continue;
+            };
+            assert_eq!(payload.documents.len(), 2);
+            if case.ends_with("-file") {
+                point_at_copy(store.as_ref(), &ns, payload, case, &copy).await;
+            } else {
+                payload.documents.retain(|d| d.root_id == "a");
+            }
+            store
+                .put(&path, write_contract(&envelope).into())
                 .await
                 .unwrap();
-        if envelope.source_id != "incremental" {
-            continue;
+            damaged.push(envelope.envelope_id);
         }
-        let EnvelopePayload::Content(payload) = &mut envelope.payload else {
-            continue;
-        };
-        assert_eq!(payload.documents.len(), 2);
-        payload.documents.retain(|d| d.root_id == "a");
-        store
-            .put(&path, write_contract(&envelope).into())
+        let result = publish(&commit);
+        let after = fyrr_reader::storage::optional_head(&loaded.config)
             .await
+            .unwrap()
             .unwrap();
+        assert!(!damaged.is_empty());
+        if case.ends_with("-file") {
+            // Refused on its own: the other sources publish, it adds no row.
+            assert!(result["publication_id"].is_string(), "{case}: {result}");
+            for id in &damaged {
+                assert_eq!(resolved(&commit, id).await, (false, true), "{case}: {id}");
+                let reason = rejected_for(store.as_ref(), &ns, id).await;
+                assert_eq!(reason, "changed_rows_invalid", "{case}: {id}");
+            }
+            assert_eq!(rows(&commit).await.num_rows(), 0);
+        } else {
+            // A failed bulk rejects every envelope of the first publication.
+            assert!(result["publication_id"].is_null(), "{result}");
+            assert_eq!(head.content, after.content, "no staged row becomes visible");
+            assert!(!after.rejected_envelope_ids.is_empty());
+        }
     }
-    let _ = ns;
-    let result = publish(&commit);
-    assert!(result["publication_id"].is_null());
-    let after = fyrr_reader::storage::optional_head(&loaded.config)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(head.content, after.content, "no staged row becomes visible");
-    assert!(!after.rejected_envelope_ids.is_empty());
 }
 
 /// An empty read that replaces a rejection keeps the connector cursor.

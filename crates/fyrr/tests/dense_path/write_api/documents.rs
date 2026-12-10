@@ -140,6 +140,43 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
             (400, json!({"error": code}))
         );
     }
+    // A row that names a member twice is refused, not written with the last,
+    // also after a row that cannot be read, where the walk for repeats stops.
+    // Settings that cannot be read keep their own code.
+    let deep = format!("{}1{}", "[".repeat(130), "]".repeat(130));
+    for (text, code) in [
+        (
+            r#"{"upserts":[{"id":"x","text":"green coat","text":"red hat"}]}"#.to_owned(),
+            "body_invalid",
+        ),
+        (
+            r#"{"upserts":[{"id":"x","text":"t","price":1e400},{"id":"y","text":"green coat","text":"red hat"}]}"#.to_owned(),
+            "body_invalid",
+        ),
+        (
+            r#"{"settings":{"attributes":{"price":1e400}}}"#.to_owned(),
+            "settings_invalid",
+        ),
+        (
+            format!(r#"{{"settings":{{"attributes":{deep}}}}}"#),
+            "settings_invalid",
+        ),
+    ] {
+        let response = writer
+            .documents(namespace)
+            .bearer_auth(secret(WRITE_KEY))
+            .header("Content-Type", "application/json")
+            .body(text.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{text}");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({ "error": code }),
+            "{text}"
+        );
+    }
     let oversized = json!({"upserts": [{"id": "x", "text": "a".repeat(16385)}]});
     assert_eq!(writer.post(WRITE_KEY, namespace, &oversized).await.0, 413);
     let rows: Vec<_> = (0..50_001).map(|n| format!("d{n}")).collect();
@@ -652,7 +689,8 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
             .unwrap();
     let mut loaded = fyrr_core::config::load(&config).unwrap().config;
     let admitted = |config: &fyrr_core::config::Config, revision| {
-        let change = fyrr_writer::prepare::ContentChange::Write(Box::new(delete(revision)), None);
+        let judged = fyrr_writer::prepare::Judged::new(config, &source, delete(revision));
+        let change = fyrr_writer::prepare::ContentChange::Write(judged, None);
         fyrr_writer::prepare::check_atomic(config, &source, &[change], &[]).is_ok()
     };
     // The least group that holds the request as it is checked.
@@ -709,7 +747,13 @@ async fn identity_write_api_a_delete_is_never_quarantined_for_its_size_on_storag
 
 /// An upsert as the write API checks it: the request's revision is
 /// `rev-` and 16 hex digits of its envelope ID, 20 bytes.
-fn api_upsert(id: &str, text: &str, revision: &str) -> fyrr_writer::prepare::ContentChange {
+fn api_upsert(
+    config: &fyrr_core::config::Config,
+    source: &fyrr_core::config::SourceConfig,
+    id: &str,
+    text: &str,
+    revision: &str,
+) -> fyrr_writer::prepare::ContentChange {
     let change = fyrr_core::connector::DocumentChange {
         op: fyrr_core::connector::ChangeOp::Upsert,
         root_id: id.into(),
@@ -740,7 +784,8 @@ fn api_upsert(id: &str, text: &str, revision: &str) -> fyrr_writer::prepare::Con
             vector: None,
         }],
     };
-    fyrr_writer::prepare::ContentChange::Write(Box::new(change), None)
+    let judged = fyrr_writer::prepare::Judged::new(config, source, change);
+    fyrr_writer::prepare::ContentChange::Write(judged, None)
 }
 
 /// A request is weighed with the revision its documents are written with, not
@@ -779,7 +824,7 @@ async fn identity_write_api_weighs_a_request_with_the_revision_it_writes_on_stor
         loaded.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(limit);
         let changes: Vec<_> = rows
             .iter()
-            .map(|(id, text)| api_upsert(id, text, revision))
+            .map(|(id, text)| api_upsert(&loaded, &source, id, text, revision))
             .collect();
         fyrr_writer::prepare::check_atomic(&loaded, &source, &changes, &[]).is_ok()
     };

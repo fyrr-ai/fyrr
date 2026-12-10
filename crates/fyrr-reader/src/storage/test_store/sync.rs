@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 
 fn record(mut value: serde_json::Value) -> std::io::Result<()> {
-    let Some(log) = std::env::var_os("FYRR_TEST_SYNC_LOG") else {
+    let Some(log) = std::env::var_os(fyrr_core::knobs::Knob::SyncLog.variable()) else {
         return Ok(());
     };
     // Which process flushed matters: a publisher must persist what it
@@ -32,20 +32,15 @@ pub(crate) fn locked(path: &Path) -> std::io::Result<()> {
 pub(crate) fn unlocked(path: &Path) -> std::io::Result<()> {
     record(serde_json::json!({"event":"unlock","path":path}))
 }
-/// The published inode still carries its writer's staging lock, which locks
-/// the object until the writer drops it.
 pub(crate) fn stage_locked(path: &Path) -> std::io::Result<()> {
     record(serde_json::json!({"event":"stage-lock","path":path}))
 }
 pub(crate) fn stage_unlocked(path: &Path) -> std::io::Result<()> {
     record(serde_json::json!({"event":"stage-unlock","path":path}))
 }
-/// A create is about to report that its object already exists.
 pub(crate) fn existing(path: &Path) -> std::io::Result<()> {
     record(serde_json::json!({"event":"exists","path":path}))
 }
-/// A mutation is about to report success: `put`, `delete`, a `deferred`
-/// delete of a cleanup batch, or the `cleanup` batch itself.
 pub(crate) fn acknowledged(operation: &str, path: &Path) -> std::io::Result<()> {
     record(serde_json::json!({"event":"ack","operation":operation,"path":path}))
 }
@@ -54,7 +49,7 @@ pub(crate) fn publishing(
     staged: &Path,
     payload: &object_store::PutPayload,
 ) -> std::io::Result<()> {
-    if std::env::var_os("FYRR_TEST_SYNC_LOG").is_none() {
+    if std::env::var_os(fyrr_core::knobs::Knob::SyncLog.variable()).is_none() {
         return Ok(());
     }
     let bytes: Vec<_> = payload

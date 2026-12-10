@@ -1,6 +1,6 @@
 use super::*;
 use crate::search::FilterSelection;
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance_index::scalar::{
@@ -263,9 +263,8 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
         (AttributeType::Datetime, Value::String(text)) => {
             let time = DateTime::parse_from_rfc3339(text).map_err(|_| InvalidArgument)?;
             let time = time.with_timezone(&Utc);
-            // Lance plans a time of a four-digit year only: another one would
-            // fail the scan as an unplannable predicate (#399 N129).
-            if !(0..=9999).contains(&time.year()) {
+            // Lance plans neither leap seconds nor years outside 0000..=9999.
+            if time.nanosecond() >= 1_000_000_000 || !(0..=9999).contains(&time.year()) {
                 return Err(InvalidArgument);
             }
             Ok(format!(
@@ -781,12 +780,12 @@ impl PreparedReader {
     }
     pub(crate) async fn listing(
         &mut self,
-        args: &SearchInput,
+        args: &QueryRequest,
         telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         // No row mask: Lance selects the rows from the scalar indexes of the
         // predicate, which alone bounds them.
-        let predicate = self.filtered_predicate(args.filter_tree().as_ref())?;
+        let predicate = self.filtered_predicate(args.search.filter_tree().as_ref())?;
         let mut scan = self.dataset.scan();
         scan.project(&["source_id", "root_id", "record_id"])
             .map_err(|_| IncompatibleIndex)?;
@@ -796,7 +795,7 @@ impl PreparedReader {
         // `order_by` names scalar fields only: the labels, an array attribute
         // and a `bytes` attribute are not orderable here. The document key
         // makes the order total.
-        let mut order = match &args.order_by {
+        let mut order = match &args.search.order_by {
             Some(keys) => keys
                 .iter()
                 .map(|key| {
@@ -819,7 +818,7 @@ impl PreparedReader {
         let mut selected = Vec::new();
         let mut roots = BTreeSet::new();
         let limit = args.effective_limit() as usize;
-        let offset = args.offset.unwrap_or(0) as usize;
+        let offset = args.search.offset.unwrap_or(0) as usize;
         'scan: while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             for row in 0..batch.num_rows() {
                 let source = strings(&batch, "source_id")?.value(row);
@@ -852,12 +851,15 @@ impl PreparedReader {
                     candidate,
                     query: "",
                     query_index: None,
-                    output: if rank < args.text_hits.unwrap_or(args.effective_limit()) as usize {
-                        args.output.unwrap_or(OutputMode::Excerpt)
+                    output: if rank
+                        < args.search.text_hits.unwrap_or(args.effective_limit()) as usize
+                    {
+                        args.search.output.unwrap_or(OutputMode::Excerpt)
                     } else {
                         OutputMode::Metadata
                     },
                     excerpt_chars: args
+                        .search
                         .excerpt_chars
                         .unwrap_or(fyrr_core::limits::mcp::EXCERPT_CODEPOINTS),
                 })
@@ -871,8 +873,10 @@ impl PreparedReader {
     }
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with each batch and the rows in it that are the first row
-    /// of a document, which hold `columns`. A document has several rows; the
-    /// document key is `source_id` and `root_id`. Counts are of documents, and the scan stops at
+    /// of a document, which hold `columns`. A connector document has several
+    /// rows; the document key is `source_id` and `root_id`. A document written
+    /// through the API is one row: there the key is not read and every row is
+    /// a document. Counts are of documents, and the scan stops at
     /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
     /// rows match. The permission predicate alone bounds the scan, so `visit`
     /// never sees a hidden row and the caller's row mask is not built.
@@ -887,10 +891,13 @@ impl PreparedReader {
             let stage = Instant::now();
             let counters = self.mirror.counters();
             let predicate = self.filtered_predicate(filter)?;
-            let projection: BTreeSet<&str> = ["source_id", "root_id"]
-                .into_iter()
-                .chain(columns.iter().copied())
-                .collect();
+            let one_row = self.manifest.settings.namespace.write_api.is_some();
+            let key: &[&str] = if one_row {
+                &[]
+            } else {
+                &["source_id", "root_id"]
+            };
+            let projection: BTreeSet<&str> = key.iter().chain(columns).copied().collect();
             #[cfg(test)]
             self.test_hooks.filter_scan.wait_once().await;
             let mut scan = self.dataset.scan();
@@ -914,7 +921,12 @@ impl PreparedReader {
                 if cost > self.config.reader.filter_count_max_rows {
                     return Err(ScanLimitExceeded);
                 }
-                new_documents(&batch, &mut seen, &mut rows)?;
+                if one_row {
+                    rows.clear();
+                    rows.extend(0..batch.num_rows());
+                } else {
+                    new_documents(&batch, &mut seen, &mut rows)?;
+                }
                 if !rows.is_empty() {
                     visit(&batch, &rows)?;
                 }

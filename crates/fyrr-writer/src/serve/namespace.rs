@@ -28,14 +28,42 @@ pub(super) struct Shared {
     pub(super) stop: Arc<AtomicBool>,
     pub(super) stop_admin: CancellationToken,
     /// A task holds it for reading through each round, turn and pull: a test that parks the
-    /// service holds it for writing, so that no task is in one.
-    pub(super) park: Arc<tokio::sync::RwLock<()>>,
+    /// service holds it for writing, so that no task is in one. Only builds whose tests park the
+    /// service have it ([`fyrr_core::clock::PARKS`]).
+    pub(super) park: Option<Arc<tokio::sync::RwLock<()>>>,
+    /// Whoever started the tasks watches them through it; `writer serve` has none.
+    pub(super) observer: Option<Arc<dyn Observer>>,
     /// Each round of the configured namespace's timer: it is one of every run's, as when one loop
     /// served them all.
     pub(super) ticks: watch::Receiver<u64>,
     pub(super) reports: mpsc::UnboundedSender<Report>,
     /// The deadline of a directory pull's read.
     pub(super) timeout: Duration,
+}
+
+impl Shared {
+    /// Held through a round, turn or pull: see `park`.
+    async fn between_rounds(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        match &self.park {
+            Some(park) => Some(park.clone().read_owned().await),
+            None => None,
+        }
+    }
+}
+
+/// What a task shows whoever started it, and where it lets that one hold it.
+pub(super) trait Observer: std::fmt::Debug + Send + Sync {
+    /// The task chose `event`: `true` drops it unserved.
+    fn chose(&self, _event: &Event) -> bool {
+        false
+    }
+    /// A round of the task's writes begins.
+    fn writes_round(&self) {}
+    /// The task has looked at its queue for the last time and asks the router to end once this
+    /// is done.
+    fn leaving(&self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 /// What the router tells a task.
@@ -104,7 +132,7 @@ async fn tick(timer: Option<&mut Interval>) {
     }
 }
 
-enum Event {
+pub(super) enum Event {
     Stop,
     Granted(Maintaining),
     Publish(Publishing),
@@ -209,8 +237,9 @@ pub(super) async fn serve(
                 }
             } => event,
         };
-        #[cfg(test)]
-        if tests::chosen(&task.name, &event) {
+        if let Some(observer) = &shared.observer
+            && observer.chose(&event)
+        {
             continue;
         }
         match event {
@@ -233,8 +262,9 @@ pub(super) async fn serve(
                 // A write of the API waits for its place among the namespaces. A round that only
                 // gives back a lease asked for publishes nothing and waits for no place: it has
                 // no write, so none would come before it.
-                #[cfg(test)]
-                tests::writes_round(&task.name);
+                if let Some(observer) = &shared.observer {
+                    observer.writes_round();
+                }
                 if task.give_back().await {
                     task.boundary();
                 } else {
@@ -248,8 +278,7 @@ pub(super) async fn serve(
                 task.boundary();
             }
             Event::Tick => {
-                let park = task.shared.park.clone();
-                let _round = park.read().await;
+                let _round = task.shared.between_rounds().await;
                 task.maintain(false).await;
                 if task.shared.stop.load(Ordering::Acquire) {
                     break;
@@ -408,8 +437,7 @@ impl Task {
             }
             return self.shared.stop.load(Ordering::Acquire);
         }
-        let park = self.shared.park.clone();
-        let _turn = park.read().await;
+        let _turn = self.shared.between_rounds().await;
         self.turn(permit, false).await;
         self.shared.stop.load(Ordering::Acquire)
     }
@@ -439,8 +467,9 @@ impl Task {
                     self.run = Some(run);
                 }
             }
-            Err(WriterError::StorageUnavailable)
-                if run.is_idle()
+            Err(error)
+                if error.is_storage_unavailable()
+                    && run.is_idle()
                     && matches!(
                         fyrr_reader::storage::optional_head(&namespace).await,
                         Ok(None)
@@ -487,7 +516,7 @@ impl Task {
         timers: Option<&Timers>,
     ) -> bool {
         let shared = self.shared.clone();
-        let _round = shared.park.read().await;
+        let _round = shared.between_rounds().await;
         let stop = &shared.stop;
         let namespaces = match round {
             Round::Timer => vec![shared.config.clone()],
@@ -540,7 +569,11 @@ impl Task {
                     "busy"
                 }
                 Err(error) => {
-                    eprintln!("writer_service event=commit_failed code={}", error.as_str());
+                    eprintln!(
+                        "writer_service event=commit_failed code={}{}",
+                        error.as_str(),
+                        error.cause_field()
+                    );
                     "failed"
                 }
             };
@@ -578,7 +611,7 @@ impl Task {
     #[allow(clippy::print_stderr)]
     async fn give_back(&mut self) -> bool {
         let shared = self.shared.clone();
-        let _round = shared.park.read().await;
+        let _round = shared.between_rounds().await;
         let failed = match self.queue.give_back(&self.name).await {
             Ok(false) => return false,
             Ok(true) => {
@@ -586,7 +619,11 @@ impl Task {
                 false
             }
             Err(error) => {
-                eprintln!("writer_service event=commit_failed code={}", error.as_str());
+                eprintln!(
+                    "writer_service event=commit_failed code={}{}",
+                    error.as_str(),
+                    error.cause_field()
+                );
                 true
             }
         };
@@ -611,8 +648,9 @@ impl Task {
             );
             if let Err(error) = pulled.await {
                 eprintln!(
-                    "writer_service event=directory_pull_failed code={}",
-                    error.as_str()
+                    "writer_service event=directory_pull_failed code={}{}",
+                    error.as_str(),
+                    error.cause_field()
                 );
             }
         };
@@ -626,7 +664,7 @@ impl Task {
             shared.scheduler.ready(&self.name, Readiness::Pulling);
         }
         {
-            let _pull = shared.park.read().await;
+            let _pull = shared.between_rounds().await;
             pull.await;
         }
         if self.place.is_some() {
@@ -664,10 +702,8 @@ impl Task {
 
     /// Asks the router to end. It does unless something was sent meanwhile.
     async fn leaves(&mut self, generation: u64) -> bool {
-        #[cfg(test)]
-        if self.name == "retiring" {
-            tests::REACHED.notify_one();
-            tests::RESUME.notified().await;
+        if let Some(observer) = &self.shared.observer {
+            observer.leaving().await;
         }
         let received = self.queue.received() + self.received;
         // A write taken in with the count, after the last look, is published first: the router
@@ -702,12 +738,21 @@ pub(super) mod tests {
         config: &Config,
         reports: mpsc::UnboundedSender<Report>,
     ) -> Arc<Shared> {
+        observed(config, reports, None)
+    }
+
+    fn observed(
+        config: &Config,
+        reports: mpsc::UnboundedSender<Report>,
+        observer: Option<Arc<dyn Observer>>,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
             config: config.clone(),
             scheduler: Scheduler::new(&config.namespace.name),
             stop: Arc::default(),
             stop_admin: CancellationToken::new(),
-            park: Arc::default(),
+            park: Some(Arc::default()),
+            observer,
             ticks: watch::channel(0).1,
             reports,
             timeout: Duration::from_secs(1),
@@ -917,10 +962,22 @@ pub(super) mod tests {
         (config, root)
     }
 
-    /// The task of the namespace `retiring` asks to end: it waits for `RESUME` before it counts
-    /// what it took in.
-    pub(super) static REACHED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-    pub(super) static RESUME: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    /// A task that asks to end tells `reached`, and waits for `resume` before it counts what it
+    /// took in.
+    #[derive(Debug, Default)]
+    struct Leaving {
+        reached: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    impl Observer for Leaving {
+        fn leaving(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.reached.notify_one();
+                self.resume.notified().await;
+            })
+        }
+    }
 
     /// A write that comes after the task's last look at its queue, while it asks the router to end, is
     /// published: the task takes it in with its count and stays (Astra on #983).
@@ -929,7 +986,8 @@ pub(super) mod tests {
         let (target, root) = api_namespace("retiring").await;
         let config = crate::write_api::named(&target, "configured");
         let (reports, reported) = mpsc::unbounded_channel();
-        let shared = shared_with(&config, reports);
+        let leaving = Arc::new(Leaving::default());
+        let shared = observed(&config, reports, Some(leaving.clone()));
         let (intake, writes) = mpsc::unbounded_channel();
         let (_found, finds) = mpsc::channel(1);
         let state = shared.clone();
@@ -955,7 +1013,7 @@ pub(super) mod tests {
         let (seed, gone) = crate::commit::direct::tests::write(&target, "");
         drop(gone);
         assert!(intake.send(seed).is_ok());
-        REACHED.notified().await;
+        leaving.reached.notified().await;
         assert!(!shared.scheduler.contended("configured"));
         // The owner passed its last emptiness check. Wait until the real router has
         // accepted the second write, then release the owner to send its exit request.
@@ -969,14 +1027,14 @@ pub(super) mod tests {
         while !shared.scheduler.contended("configured") {
             tokio::task::yield_now().await;
         }
-        RESUME.notify_one();
+        leaving.resume.notify_one();
         // A write that is dropped is answered at once; the bound only ends a hang. The first
         // publication to a new namespace takes seconds on a busy disk.
         let result = tokio::time::timeout(Duration::from_secs(60), reply).await;
         let stopping = shared.stop_admin.is_cancelled();
         shared.stop.store(true, Ordering::Release);
         shared.stop_admin.cancel();
-        RESUME.notify_one();
+        leaving.resume.notify_one();
         router.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
         assert!(!stopping);
@@ -987,35 +1045,33 @@ pub(super) mod tests {
         );
     }
 
-    /// The task of the namespace `settling` begins a round of its writes.
-    pub(super) static SETTLING: tokio::sync::Notify = tokio::sync::Notify::const_new();
-    /// The task of the namespace `orphan` begins a round of its writes.
-    pub(super) static ORPHAN: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    /// A task tells it as it begins a round of its writes.
+    #[derive(Debug, Default)]
+    struct WritesRound(tokio::sync::Notify);
 
-    pub(super) fn writes_round(name: &str) {
-        match name {
-            "settling" => SETTLING.notify_one(),
-            "orphan" => ORPHAN.notify_one(),
-            _ => {}
+    impl Observer for WritesRound {
+        fn writes_round(&self) {
+            self.0.notify_one();
         }
     }
 
-    /// The pulls and the timer rounds that the task of the namespace `choosing` chose. It counts
-    /// them and does neither.
-    static PULLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    /// The pulls and the timer rounds that a task chose. It counts them and does neither.
+    #[derive(Debug, Default)]
+    struct Choices {
+        pulls: std::sync::atomic::AtomicU32,
+        rounds: std::sync::atomic::AtomicU32,
+    }
 
-    pub(super) fn chosen(name: &str, event: &Event) -> bool {
-        let chosen = match event {
-            Event::Pull => &PULLS,
-            Event::Round(Round::Timer) => &ROUNDS,
-            _ => return false,
-        };
-        if name != "choosing" {
-            return false;
+    impl Observer for Choices {
+        fn chose(&self, event: &Event) -> bool {
+            let chosen = match event {
+                Event::Pull => &self.pulls,
+                Event::Round(Round::Timer) => &self.rounds,
+                _ => return false,
+            };
+            chosen.fetch_add(1, Ordering::Relaxed);
+            true
         }
-        chosen.fetch_add(1, Ordering::Relaxed);
-        true
     }
 
     /// With a pull and a timer round both ready at every choice, the task chooses either about as
@@ -1027,7 +1083,8 @@ pub(super) mod tests {
         config.identity.directory.provider = DirectoryProvider::Snapshot;
         config.writer.serve.committer = true;
         let (reports, _reported) = mpsc::unbounded_channel();
-        let shared = shared_with(&config, reports);
+        let choices = Arc::new(Choices::default());
+        let shared = observed(&config, reports, Some(choices.clone()));
         let (_writes, queue) = Queue::new();
         let (_control, control) = mpsc::unbounded_channel();
         let owner = Owner {
@@ -1044,7 +1101,8 @@ pub(super) mod tests {
             ticks: watch::channel(0).0,
         };
         let worker = tokio::spawn(serve(shared.clone(), owner, Some(timers)));
-        let count = || PULLS.load(Ordering::Relaxed) + ROUNDS.load(Ordering::Relaxed);
+        let count =
+            || choices.pulls.load(Ordering::Relaxed) + choices.rounds.load(Ordering::Relaxed);
         let counted = tokio::time::timeout(Duration::from_secs(30), async {
             while count() < 400 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1055,7 +1113,7 @@ pub(super) mod tests {
         worker.await.unwrap();
         let _ = std::fs::remove_dir_all(root);
         assert!(counted.is_ok(), "{} choices in 30 s", count());
-        let (rounds, all) = (ROUNDS.load(Ordering::Relaxed), count());
+        let (rounds, all) = (choices.rounds.load(Ordering::Relaxed), count());
         // Expected one half; at 400 choices or more the standard deviation is at most 2.5 %.
         let share = f64::from(rounds) / f64::from(all);
         assert!(
@@ -1075,7 +1133,8 @@ pub(super) mod tests {
         let config = crate::write_api::named(&target, "configured");
         let (reports, reported) = mpsc::unbounded_channel();
         drop(reported);
-        let shared = shared_with(&config, reports);
+        let round = Arc::new(WritesRound::default());
+        let shared = observed(&config, reports, Some(round.clone()));
         let (writes, mut queue) = Queue::new();
         let (seed, gone) = crate::commit::direct::tests::write(&target, "");
         assert!(writes.send(seed).is_ok());
@@ -1100,7 +1159,7 @@ pub(super) mod tests {
         };
         let worker = tokio::spawn(serve(shared.clone(), owner, None));
         // The lease asked for is held by this process: its round is due.
-        tokio::time::timeout(Duration::from_secs(8), ORPHAN.notified())
+        tokio::time::timeout(Duration::from_secs(8), round.0.notified())
             .await
             .unwrap();
         // Below the 10 s for which the lease asked for is held once it is ready.
@@ -1138,7 +1197,8 @@ pub(super) mod tests {
         let config = crate::write_api::named(&target, "configured");
         let (reports, _reported) = mpsc::unbounded_channel();
         drop(_reported);
-        let shared = shared_with(&config, reports);
+        let round = Arc::new(WritesRound::default());
+        let shared = observed(&config, reports, Some(round.clone()));
         let (writes, mut queue) = Queue::new();
         let (seed, gone) = crate::commit::direct::tests::write(&target, "");
         assert!(writes.send(seed).is_ok());
@@ -1154,7 +1214,7 @@ pub(super) mod tests {
             .publication("other", &shared.stop_admin)
             .await
             .unwrap();
-        let between_rounds = shared.park.write().await;
+        let between_rounds = shared.park.as_ref().unwrap().write().await;
         let (_control, control) = mpsc::unbounded_channel();
         let owner = Owner {
             namespace: name.to_owned(),
@@ -1163,7 +1223,7 @@ pub(super) mod tests {
             control,
         };
         let worker = tokio::spawn(serve(shared.clone(), owner, None));
-        tokio::time::timeout(Duration::from_secs(8), SETTLING.notified())
+        tokio::time::timeout(Duration::from_secs(8), round.0.notified())
             .await
             .unwrap();
         // The orphan Asked is ready. The empty-write guard has passed, but the

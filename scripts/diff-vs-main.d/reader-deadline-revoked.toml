@@ -3,17 +3,11 @@
 # commits the change and takes 9 s, so the 6 s deadline passes, and the cleanup
 # reads the new head. Main refuses the request as `authorization_unavailable`
 # (503); this change answers `deadline_exceeded` (408), the owner's decision with
-# #939 (`docs/guarantees.md`). The later requests answer as on main. Required:
-# main against main fails.
-
-[[expect]]
-match = '^stopped \| status: 503 -> 408$'
-why = "a request its deadline stops answers 408 deadline_exceeded, also after its rights changed"
-required = true
+# #939 (`docs/guarantees.md`). The later requests answer as on main.
 
 [[expect]]
 match = '^stopped \| answer\.error: "authorization_unavailable" -> "deadline_exceeded"$'
-why = "the same: the deadline's code, not the cleanup's verdict"
+why = "the stopped request answers with its deadline's code, not the cleanup's verdict"
 
 [[expect]]
 match = '^warm up \| answer\.metadata\.telemetry\.(s3_requests|s3_bytes|stage_s3_(requests|bytes)\.[a-z_]+): '

@@ -3,7 +3,7 @@ mod namespace;
 mod router;
 pub(crate) mod scheduler;
 
-use crate::worker::{Job, Running};
+use crate::worker::{Diagnostic, Job, Outcome, Running};
 use crate::{Result, WriterError};
 use fyrr_core::config::LoadedConfig;
 use std::path::Path;
@@ -14,14 +14,19 @@ use std::sync::{
 use std::time::Duration;
 
 /// Logs a failed worker with the service's time of the failure and the time
-/// its source is retried, both RFC 3339 in UTC.
+/// its source is retried, both RFC 3339 in UTC, its source and its closed code.
 #[allow(clippy::print_stderr)]
-fn failed_worker(at: chrono::DateTime<chrono::Utc>, retry_at: chrono::DateTime<chrono::Utc>) {
+fn failed_worker(
+    at: chrono::DateTime<chrono::Utc>,
+    retry_at: chrono::DateTime<chrono::Utc>,
+    source: &str,
+    code: &str,
+) {
     let format = |time: chrono::DateTime<chrono::Utc>| {
         time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
     };
     let line = format!(
-        "writer_service event=worker_failed at={} retry_at={}\n",
+        "writer_service event=worker_failed at={} retry_at={} source={source} code={code}\n",
         format(at),
         format(retry_at)
     );
@@ -165,7 +170,8 @@ pub(crate) async fn run(
                             due[i] = now;
                         }
                         if failed {
-                            failed_worker(now, due[i]);
+                            let source = &config.sources[i].id;
+                            failed_worker(now, due[i], source, failure_code(source, &result));
                         }
                     }
                 }
@@ -209,7 +215,7 @@ pub(crate) async fn run(
                     Ok(worker) => running.push((i, worker)),
                     Err(_) => {
                         due[i] = now + chrono::TimeDelta::seconds(1);
-                        failed_worker(now, due[i]);
+                        failed_worker(now, due[i], &source.id, Diagnostic::WorkerFailure.code());
                     }
                 }
                 first = (i + 1) % config.sources.len();
@@ -230,21 +236,22 @@ pub(crate) async fn run(
     directory.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (ticks, ticked) = tokio::sync::watch::channel(0);
     let (reports, reported) = tokio::sync::mpsc::unbounded_channel();
-    let park = Arc::new(tokio::sync::RwLock::new(()));
+    // Between two rounds no turn or commit of a task holds a lease (admin paths and sync workers
+    // take theirs outside them): a test moves the clock only while every task is between two
+    // (`fyrr_core::clock::park`, test builds only).
+    let park = fyrr_core::clock::PARKS.then(Arc::default);
     let shared = Arc::new(namespace::Shared {
         config: loaded.config.clone(),
         scheduler: scheduler::Scheduler::new(&loaded.config.namespace.name),
         stop: stop.clone(),
         stop_admin: stop_admin.clone(),
         park: park.clone(),
+        observer: None,
         ticks: ticked,
         reports,
         timeout,
     });
-    // Between two rounds no turn or commit of a task holds a lease (admin paths and sync workers
-    // take theirs outside them): a test moves the clock only while every task is between two
-    // (`fyrr_core::clock::park`, test builds only).
-    let parks = fyrr_core::clock::PARKS.then(|| tokio::spawn(park_between_rounds(park)));
+    let parks = park.map(|park| tokio::spawn(park_between_rounds(park)));
     let mut timers = Some(namespace::Timers {
         timer,
         directory,
@@ -325,16 +332,79 @@ fn retry_delay(interval: Duration, failures: u32) -> Duration {
         .min(interval)
 }
 
+/// The closed code a failed worker of `source` reported, or else why it failed.
+fn failure_code(source: &str, result: &std::io::Result<Option<Outcome>>) -> &'static str {
+    let Ok(Some(outcome)) = result else {
+        return Diagnostic::WorkerFailure.code();
+    };
+    let reported = outcome
+        .result_line()
+        .and_then(|line| crate::sync::prepared_report(source, line))
+        .and_then(|report| {
+            (report.kinds.iter().flatten())
+                .find_map(|kind| kind.error)
+                .or(report.error)
+        });
+    reported.map_or_else(
+        || {
+            outcome
+                .failure()
+                .unwrap_or(Diagnostic::WorkerFailure)
+                .code()
+        },
+        WriterError::as_str,
+    )
+}
+
 /// When the source's kinds are next due, as its worker reported it.
-fn next_due(outcome: &crate::worker::Outcome) -> Option<chrono::DateTime<chrono::Utc>> {
-    let report: serde_json::Value = serde_json::from_slice(outcome.result_line()?).ok()?;
-    serde_json::from_value(report["next_due"].clone()).ok()
+fn next_due(outcome: &Outcome) -> Option<chrono::DateTime<chrono::Utc>> {
+    #[derive(serde::Deserialize)]
+    struct Due {
+        next_due: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    serde_json::from_slice::<Due>(outcome.result_line()?)
+        .ok()?
+        .next_due
 }
 
 #[cfg(test)]
 mod tests {
-    use super::retry_delay;
+    use super::{Outcome, failure_code, retry_delay};
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
     use std::time::Duration;
+
+    #[test]
+    fn a_failed_worker_is_logged_with_the_code_its_report_names() {
+        let exited = |report: &str| {
+            Ok(Some(Outcome::Exited {
+                status: ExitStatus::from_raw(1 << 8),
+                result: report.as_bytes().to_vec(),
+            }))
+        };
+        let top = r#"{"error":"provider_invalid"}"#;
+        let stats = serde_json::to_string(&crate::batch::KindStats::default()).unwrap();
+        let read = format!(
+            r#"{{"error":"provider_invalid","kinds":[{{"kind":"content","stats":{stats},"cache_hits":0,"cache_misses":0,"paid_calls":0,"provider_calls":0,"reserved_microusd":0}}]}}"#
+        );
+        let kinds = r#"{"kinds":[{"kind":"content","error":"provider_failure","paid_calls":0,"provider_calls":0,"reserved_microusd":0}]}"#;
+        for (result, code) in [
+            (exited(top), "provider_invalid"),
+            (exited(kinds), "provider_failure"),
+            (exited(r#"{"error":"private-exception"}"#), "worker_failure"),
+            // A top-level code next to kinds that all read is not the source's failure.
+            (exited(&read), "worker_failure"),
+            (exited("not json"), "worker_failure"),
+            (
+                Ok(Some(Outcome::TimedOut(Duration::from_secs(1)))),
+                "timed_out",
+            ),
+            (Ok(None), "worker_failure"),
+            (Err(std::io::Error::other("spawn")), "worker_failure"),
+        ] {
+            assert_eq!(failure_code("fixture", &result), code);
+        }
+    }
 
     #[test]
     fn the_retry_delay_doubles_from_the_base_up_to_the_interval() {

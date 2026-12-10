@@ -3,15 +3,15 @@
 use super::steps::STEP_ROWS;
 use super::steps::{Steps, in_steps};
 use super::{
-    PermissionState, container_token, deleted, effective_readers, keys_filter, marker_row,
-    own_readers, state_source, states, strings, with_state,
+    PermissionState, SourceTokens, content_state, deleted, effective_readers, keys_filter,
+    marker_row, own_readers, state_source, strings, with_state,
 };
 use crate::{Result, WriterError};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{EnvelopePayload, PreparedEnvelope};
 use lance::Dataset;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-row permissions are reapplied from their separate revision before content,
 /// in the publication `sequence`.
@@ -24,7 +24,7 @@ pub(crate) async fn permissions(
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     sequence: u64,
-) -> Result<(Vec<String>, Vec<serde_json::Value>)> {
+) -> Result<(Vec<String>, Vec<lance::table::format::Fragment>)> {
     let EnvelopePayload::Permissions(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -33,8 +33,12 @@ pub(crate) async fn permissions(
         .iter()
         .map(|d| d.root_id.clone())
         .collect::<Vec<_>>();
-    let previous = states(dataset, &envelope.source_id, &roots).await?;
+    let previous = content_state(dataset, &envelope.source_id, &roots, &BTreeSet::new())
+        .await?
+        .0;
     let mut steps = Steps::default();
+    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let tokens = SourceTokens::new(config, &hasher, &envelope.source_id);
     // Each changed document, with its state and permission.
     let mut writes = Vec::new();
     for document in &payload.documents {
@@ -56,7 +60,7 @@ pub(crate) async fn permissions(
             readers: {
                 let mut readers = document.readers.clone();
                 for id in &document.containers {
-                    readers.push(container_token(config, &envelope.source_id, id)?);
+                    readers.push(tokens.container(id)?);
                 }
                 readers.sort();
                 readers.dedup();

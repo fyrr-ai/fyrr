@@ -336,7 +336,29 @@ async fn incremental_a_listing_takes_its_parts_from_its_chain_on_storage() {
     assert_eq!(documents(&worker).await, ["a", "b"], "a partial listing");
     listing(&root, 2, parts(&["b"], &["a"]));
     read_ok(&worker);
-    publish(&commit);
+    // A part still pending is taken from what the commit read, not read again
+    // for the listing (#1097): the read of the pending envelopes reads each of
+    // them the same number of times, and the part is read no more often.
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let seen = read.clone();
+    let (_, output) = counted_with(&commit, commit_at, move |name, line| {
+        if name == "GET envelopes" {
+            seen.lock()
+                .unwrap()
+                .push(line.split(' ').nth(1).unwrap().to_owned());
+        }
+    });
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let mut reads = std::collections::BTreeMap::<String, usize>::new();
+    for key in read.lock().unwrap().iter() {
+        *reads.entry(key.clone()).or_default() += 1;
+    }
+    let counts: std::collections::BTreeSet<_> = reads.values().collect();
+    assert!(reads.len() > 1 && counts.len() == 1, "{reads:?}");
     assert_eq!(documents(&worker).await, ["a", "b"]);
     settled(&commit, json!([]));
     // A part that is published before the last one is read is still a part.

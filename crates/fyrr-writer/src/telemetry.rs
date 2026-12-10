@@ -88,15 +88,24 @@ pub(crate) fn head_write_failed(stage: HeadWriteStage, error: &Error) {
         HeadWriteStage::Renew => "renew",
         HeadWriteStage::Release => "release",
     };
-    let category = match error {
-        Error::Precondition { .. } => "precondition",
-        Error::AlreadyExists { .. } => "already_exists",
-        Error::NotFound { .. } => "not_found",
-        Error::PermissionDenied { .. } => "permission_denied",
-        Error::Unauthenticated { .. } => "unauthenticated",
-        _ => "storage_unavailable",
-    };
+    let category = crate::StorageCause::of(error).as_str();
     eprintln!("telemetry head_write=failed stage={stage} category={category}");
+}
+
+/// A recovery gate's SCIM directory, confirmed by the operator as the one
+/// object and digest the identity held.
+#[allow(clippy::print_stderr)]
+pub(crate) fn recovery_confirmed(object: &str, digest: &str) {
+    eprintln!("telemetry recovery=confirmed entry=directory object={object} digest={digest}");
+}
+
+/// The rights a recovery gate carried, accepted by the operator.
+#[allow(clippy::print_stderr)]
+pub(crate) fn recovery_accepted(rights_as_of: chrono::DateTime<chrono::Utc>) {
+    eprintln!(
+        "telemetry recovery=accepted rights_as_of={}",
+        rights_as_of.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
 }
 
 /// An envelope in the log that does not parse. Its source, which no field of

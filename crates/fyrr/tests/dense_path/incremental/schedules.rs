@@ -304,15 +304,11 @@ impl Run {
                     .push("envelope_of_0.1_without_its_lease_generation".into());
                 let cursor = cursor_or_blank(&self.worker).await;
                 let loaded = fyrr_core::config::load(&self.worker).unwrap();
+                let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+                let source =
+                    fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
                 let readers = (0..9)
-                    .map(|n| {
-                        fyrr_writer::apply::reader_token(
-                            &loaded.config,
-                            "incremental",
-                            &format!("grp:debris{n}"),
-                        )
-                        .unwrap()
-                    })
+                    .map(|n| source.token(&format!("grp:debris{n}")).unwrap())
                     .collect();
                 put_envelope_of(
                     &self.worker,
@@ -673,15 +669,10 @@ impl Run {
     /// An envelope no cursor confirmed, that grants `a` nine readers.
     async fn unconfirmed(&mut self, sequence: u64, previous: Option<String>, generation: u64) {
         let loaded = fyrr_core::config::load(&self.worker).unwrap();
+        let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+        let source = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
         let readers = (0..9)
-            .map(|n| {
-                fyrr_writer::apply::reader_token(
-                    &loaded.config,
-                    "incremental",
-                    &format!("grp:unconfirmed{n}"),
-                )
-                .unwrap()
-            })
+            .map(|n| source.token(&format!("grp:unconfirmed{n}")).unwrap())
             .collect();
         put_envelope_of(
             &self.worker,
@@ -702,15 +693,10 @@ impl Run {
     /// oracle expects a reader to see, whatever the writer wrote.
     fn tokens(&self, tag: &str, count: usize) -> Vec<String> {
         let loaded = fyrr_core::config::load(&self.worker).unwrap();
+        let hasher = fyrr_reader::storage::Hasher::new(&loaded.config);
+        let source = fyrr_writer::apply::SourceTokens::new(&loaded.config, &hasher, "incremental");
         let mut tokens: Vec<String> = (0..count)
-            .map(|n| {
-                fyrr_writer::apply::reader_token(
-                    &loaded.config,
-                    "incremental",
-                    &format!("grp:{tag}{n}"),
-                )
-                .unwrap()
-            })
+            .map(|n| source.token(&format!("grp:{tag}{n}")).unwrap())
             .collect();
         tokens.sort();
         tokens

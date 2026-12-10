@@ -204,8 +204,7 @@ async fn files_present(
     let kept: Vec<_> = indexes.iter().filter(|index| kept(&index.name)).collect();
     // Debug builds only: a test takes the file lists as unknown, as a listing
     // that failed at commit leaves them, to drive this refusal through a command.
-    let unknown =
-        cfg!(debug_assertions) && std::env::var_os("FYRR_TEST_INDEX_FILES_UNKNOWN").is_some();
+    let unknown = fyrr_core::knobs::Knob::IndexFilesUnknown.set();
     let Some(named) = kept
         .iter()
         .map(|index| index.files.as_ref().filter(|_| !unknown))

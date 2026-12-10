@@ -97,6 +97,13 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             let next_check = started + first_check.map_or(interval, |d| d.min(interval));
             let warm_cancel = CancellationToken::new();
             let next_warm = Instant::now();
+            #[cfg(test)]
+            let held_tick = context
+                .test_hooks
+                .held_tick
+                .load(std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(test))]
+            let held_tick = false;
             let warm_loss = if template
                 .as_ref()
                 .is_some_and(|r| !r.preparation_reservation.warm())
@@ -141,7 +148,12 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                     .unwrap_or_else(|error| panic!("signal: {error:?}")),
                 tick: {
-                    let mut tick = tokio::time::interval(TICK);
+                    let mut tick = if held_tick {
+                        let period = Duration::from_secs(3600);
+                        tokio::time::interval_at(Instant::now() + period, period)
+                    } else {
+                        tokio::time::interval(TICK)
+                    };
                     // A process that did not run passes once, not once per missed tick.
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     tick
@@ -151,6 +163,7 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 reload_reply: None,
                 reload_force: false,
                 native_slots,
+                released: Arc::default(),
                 idle,
                 template,
                 input,
@@ -271,6 +284,8 @@ struct Scheduler {
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
     native_slots: Arc<tokio::sync::Semaphore>,
+    /// A request gave its native permit up (for a provider wait or on drop).
+    released: Arc<tokio::sync::Notify>,
     idle: VecDeque<PreparedReader>,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
@@ -422,6 +437,7 @@ impl Scheduler {
             self.asleep = (!busy).then_some(timer);
             tokio::select! {
                 _ = self.tick.tick(), if busy => {},
+                () = self.released.notified() => {},
                 () = tokio::time::sleep_until(timer.unwrap_or(now)),
                     if timer.is_some() => {},
                 () = async {
@@ -602,7 +618,8 @@ impl Scheduler {
             // Keep the sampling counter's wrapping policy.
             let query_index = match &job.request {
                 ToolCall::Search(args) => {
-                    self.selected_samples as usize % args.queries.as_ref().map_or(1, Vec::len)
+                    self.selected_samples as usize
+                        % args.search.queries.as_ref().map_or(1, Vec::len)
                 }
                 _ => 0,
             };
@@ -610,7 +627,11 @@ impl Scheduler {
             let Some(mut reader) = self.idle.pop_front() else {
                 unreachable!("dispatch requires an idle worker");
             };
-            reader.execution_slot = Some(ExecutionSlot::new(self.native_slots.clone(), permit));
+            reader.execution_slot = Some(ExecutionSlot::new(
+                self.native_slots.clone(),
+                self.released.clone(),
+                permit,
+            ));
             let mut timing = RequestTiming {
                 arrived: job.timing.arrived,
                 deadline: job.timing.deadline,
@@ -619,10 +640,11 @@ impl Scheduler {
             };
             job.timing.cancelled = CancellationToken::new();
             let pin = reader.mirror_pin.request();
-            // Keep CPU work off the scheduler's poll loop. Each admitted
-            // reader stays on one blocking worker, including its SQLite
-            // handle and Lance futures. The existing permit and pin move
-            // with it; completion still returns the reader here.
+            // A request does CPU work (decoding, scoring, excerpts) between
+            // its awaits. Polled on a blocking thread of its own, which
+            // `blocking_thread_limit` reserves, it keeps that work off the
+            // runtime workers that run this loop and drive I/O. The permit
+            // and pin move with it; completion returns the reader here.
             self.running.push(tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current().block_on(async move {
                     let _pin = pin;
@@ -1037,8 +1059,8 @@ impl Scheduler {
             self.eof = true;
             return;
         };
-        // Taken as on main also when its caller already answered it: it then
-        // leaves at the next sweep, as it would have.
+        // Taken also when its caller already answered it: it then leaves at
+        // the next sweep.
         job.queued
             .store(false, std::sync::atomic::Ordering::Release);
         self.wake();
@@ -1085,56 +1107,5 @@ mod accounting_tests {
         assert!(!accounting_due(Some(now), now));
         assert!(!accounting_due(Some(now), now + ACCOUNTING_INTERVAL / 2));
         assert!(accounting_due(Some(now), now + ACCOUNTING_INTERVAL));
-    }
-}
-
-#[cfg(test)]
-mod blocking_tests {
-    #[test]
-    fn reads_progress_while_drivers_and_hashes_are_blocked() {
-        fn probe(limit: usize) -> bool {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .max_blocking_threads(limit)
-                .build()
-                .unwrap();
-            let gate =
-                std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-            let (started, ready) = std::sync::mpsc::channel();
-            for _ in 0..6 {
-                let gate = gate.clone();
-                let started = started.clone();
-                runtime.spawn_blocking(move || {
-                    let (lock, condition) = &*gate;
-                    let mut released = lock.lock().unwrap();
-                    started.send(()).unwrap();
-                    while !*released {
-                        released = condition.wait(released).unwrap();
-                    }
-                });
-            }
-            for _ in 0..6 {
-                ready
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
-            }
-            let (done, completion) = std::sync::mpsc::channel();
-            runtime.spawn_blocking(move || {
-                let _ = done.send(());
-            });
-            let progressed = completion
-                .recv_timeout(std::time::Duration::from_millis(500))
-                .is_ok();
-            let (lock, condition) = &*gate;
-            *lock.lock().unwrap() = true;
-            condition.notify_all();
-            drop(runtime);
-            progressed
-        }
-        assert!(!probe(4 + 2), "baseline exhausts I/O workers");
-        assert!(
-            probe(super::blocking_thread_limit(4, 2)),
-            "reserved I/O workers progress"
-        );
     }
 }

@@ -1,11 +1,30 @@
 //! Properties of [`super::parse`] on generated files, each against an oracle
 //! written apart from the code.
-use super::{Severity, is_namespace_name, parse};
+use super::{
+    CommitConfig, DirectoryConfig, IdentityConfig, MaintenanceConfig, ReaderConfig, Severity,
+    SourceIntervals, WriterConfig, WriterServeConfig, is_namespace_name, parse,
+};
 use crate::testgen::Rng;
 use serde_json::Value as Json;
 
 const EXAMPLE: &str = include_str!("../../../../config/fyrr.example.toml");
 const SCHEMA: &str = include_str!("../../../../schemas/config.schema.json");
+
+/// What a file leaves out of a table is what `Default` gives for the table.
+#[test]
+fn default_is_what_an_empty_table_reads_as() {
+    fn same<T: Default + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>() {
+        assert_eq!(T::default(), toml::from_str::<T>("").unwrap());
+    }
+    same::<IdentityConfig>();
+    same::<DirectoryConfig>();
+    same::<ReaderConfig>();
+    same::<WriterConfig>();
+    same::<CommitConfig>();
+    same::<MaintenanceConfig>();
+    same::<WriterServeConfig>();
+    same::<SourceIntervals>();
+}
 
 /// The example file with one table of it changed by `change`, as TOML text.
 fn example_with(change: impl FnOnce(&mut toml::Table)) -> String {
@@ -286,6 +305,23 @@ fn names_are_accepted_exactly_by_the_documented_rule() {
         accepted += usize::from(!refused);
     }
     assert!((100..900).contains(&accepted), "{accepted} accepted");
+
+    // Even an invalid namespace keeps the diagnostic's exact byte bound.
+    let mut loaded = parse(EXAMPLE).unwrap();
+    loaded.config.writer.commit.group_max_bytes = crate::units::ByteSize::bytes(1);
+    for namespace in ["", "acme-12", "café😀", "a\"b\\c\n\t\r\u{1}"] {
+        loaded.config.namespace.name = namespace.into();
+        let size = crate::write_contract(&crate::envelope::largest_permission_end(namespace)).len();
+        let issues = loaded.validate();
+        let bound = issues
+            .iter()
+            .find(|issue| issue.path == "writer.commit.group_max_bytes")
+            .unwrap();
+        assert!(
+            bound.message.ends_with(&format!(": {size}B")),
+            "{namespace:?}: {bound}"
+        );
+    }
 }
 
 fn lower(c: char) -> bool {

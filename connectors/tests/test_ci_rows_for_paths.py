@@ -23,11 +23,14 @@ EVERY = [
     "local: tools",
     "local: identity",
     *STORAGE_READER,
+    "local: error-codes",
     *WRITER,
     "local: maintenance",
     "local: incremental",
     "external: keycloak",
+    "local: publication-lifecycle",
 ]
+LIFECYCLE = ["local: publication-lifecycle"]
 SCRIPT = ROOT / "scripts/ci-rows-for-paths"
 loader = importlib.machinery.SourceFileLoader("ci_rows_for_paths", str(SCRIPT))
 rows = importlib.util.module_from_spec(importlib.util.spec_from_loader("ci_rows_for_paths", loader))
@@ -57,7 +60,23 @@ loader.exec_module(rows)
             [*READ, "local: identity", *STORAGE_READER],
         ),
         (["crates/fyrr/tests/dense_path/storage_budget.rs"], STORAGE_READER + WRITER),
+        # The documents a count scans: the write API's one-row documents and
+        # the scan's requests.
+        (
+            ["crates/fyrr-reader/src/tools/filters.rs"],
+            [*READ, "local: identity", "local storage: reader requests"],
+        ),
         (["crates/fyrr-reader/src/mirror/range.rs"], READ + STORAGE_READER),
+        # A fetch and its cursor: the reader's `local storage` rows and the
+        # identity row, which fetch with a cursor across keys and roles.
+        (
+            ["crates/fyrr-reader/src/tools/fetch.rs"],
+            [*READ, "local: identity", *STORAGE_READER],
+        ),
+        (["crates/fyrr-reader/src/tools.rs"], [*READ, "local: identity", *STORAGE_READER]),
+        (["crates/fyrr-reader/src/tools/page.rs"], [*READ, "local: identity", *STORAGE_READER]),
+        # Other tools code: the reader's rows only.
+        (["crates/fyrr-reader/src/tools/aggregate.rs"], READ),
         (
             ["crates/fyrr-reader/src/serve/preparation.rs"],
             [*READ, "local: identity", *STORAGE_READER],
@@ -65,13 +84,13 @@ loader.exec_module(rows)
         # The storage requests and the local store: every `local storage` row.
         (["crates/fyrr-reader/src/storage.rs"], READ + STORAGE_READER + WRITER),
         (["crates/fyrr-reader/src/storage/local.rs"], READ + STORAGE_READER + WRITER),
-        # Left out for wall time: other storage modules and opening a namespace.
+        # Left out for wall time: other storage modules.
+        (["crates/fyrr-reader/src/storage/conditional.rs"], READ),
+        # A generation's open and its Lance dataset: the reader's `local storage`
+        # rows, whose prewarm and request budgets count what they read.
         (
-            [
-                "crates/fyrr-reader/src/storage/conditional.rs",
-                "crates/fyrr-reader/src/reader/open.rs",
-            ],
-            ["local: retrieval-publication", "local: tools"],
+            ["crates/fyrr-reader/src/reader/open.rs", "crates/fyrr-reader/src/storage/dataset.rs"],
+            READ + STORAGE_READER,
         ),
         (
             ["crates/fyrr-writer/src/maintenance.rs", "crates/fyrr-writer/src/apply/row_state.rs"],
@@ -84,8 +103,22 @@ loader.exec_module(rows)
         (["crates/fyrr-writer/src/serve.rs"], ["local storage: reader requests", *WRITER]),
         # Group commit runs on every `writer commit`, which every reader row
         # runs (`commit_one`, `native::ContentWork::open`).
-        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER),
-        (["crates/fyrr-writer/src/commit/group/native.rs"], STORAGE_READER + WRITER),
+        # It and the commit's indexes time the stages `publication_lifecycle`
+        # checks.
+        (["crates/fyrr-writer/src/commit/group.rs"], STORAGE_READER + WRITER + LIFECYCLE),
+        (["crates/fyrr-writer/src/commit/indexes.rs"], LIFECYCLE),
+        # The step loop of a commit: `incremental::rights` judges each envelope
+        # of a step.
+        (
+            ["crates/fyrr-writer/src/commit/group/native.rs"],
+            [*STORAGE_READER, *WRITER, "local: incremental"],
+        ),
+        # What a commit step reads of the stored state, which
+        # `storage_budget::writer_commands` counts.
+        (
+            ["crates/fyrr-writer/src/apply/content_apply.rs"],
+            ["local storage: writer", "local: incremental"],
+        ),
         # Syncing a source: every reader row syncs one too (`reader requests`
         # in `publish_kept` of `storage_budget`).
         (["crates/fyrr-writer/src/prepare.rs"], STORAGE_READER + WRITER),
@@ -98,7 +131,7 @@ loader.exec_module(rows)
         # `writer commit`, its lease and namespace create and delete: every
         # reader row runs them; `reader version checks` replaces a namespace
         # under a running reader (`mirror_identity`).
-        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER),
+        (["crates/fyrr-writer/src/commit.rs"], STORAGE_READER + WRITER + LIFECYCLE),
         (["crates/fyrr-writer/src/lease.rs"], STORAGE_READER + WRITER),
         (["crates/fyrr-writer/src/commit/namespace.rs"], STORAGE_READER + WRITER),
         (
@@ -155,6 +188,8 @@ loader.exec_module(rows)
         (["crates/fyrr/tests/dense_path.rs"], EVERY),
         # A helper that more than one module uses lives in the harness.
         (["crates/fyrr/tests/dense_path/harness/hosts.rs"], EVERY),
+        # The tool argument decoder is what `local: error-codes` exercises.
+        (["crates/fyrr-core/src/mcp.rs"], ["local: error-codes"]),
         (["docs/connectors/jira.md", "CHANGELOG.md", "site/index.html"], []),
         (["connectors/src/fyrr_connectors/jira/connector.py"], []),
         (["crates/fyrr-writer/src/sync.rs", "crates/fyrr-core/src/config.rs"], []),
@@ -166,16 +201,24 @@ loader.exec_module(rows)
         "reader-mirror",
         "reader-serve",
         "storage-tests",
+        "reader-document-scan",
         "reader-mirror-module",
+        "reader-fetch",
+        "reader-fetch-types",
+        "reader-fetch-page",
+        "reader-tools-other",
         "reader-preparation",
         "reader-storage",
         "reader-storage-local",
         "reader-storage-other",
+        "reader-open-and-dataset",
         "writer",
         "writer-copy",
         "writer-service",
         "writer-group-commit",
+        "writer-commit-indexes",
         "writer-native-commit",
+        "writer-content-apply",
         "writer-prepare",
         "writer-prepare-page",
         "writer-prepared",
@@ -205,6 +248,7 @@ loader.exec_module(rows)
         "unmapped-tests",
         "harness",
         "harness-module",
+        "core-mcp",
         "docs",
         "connector",
         "other",

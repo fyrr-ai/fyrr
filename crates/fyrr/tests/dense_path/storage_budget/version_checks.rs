@@ -406,7 +406,13 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     let first = publication(&body);
     // A value that is no level is refused before anything is read.
     let (status, body, _) = ask(Some("eventual")).await;
-    assert_eq!((status, body), (400, json!({"error":"invalid_argument"})));
+    assert_eq!(
+        (status, body),
+        (
+            400,
+            json!({"error":"invalid_argument","member":"consistency"})
+        )
+    );
     seen.settle();
     // The first strong read starts the check that the next ones follow.
     let (status, body, _) = ask(Some("strong")).await;

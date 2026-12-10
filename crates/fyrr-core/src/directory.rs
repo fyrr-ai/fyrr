@@ -2,10 +2,13 @@
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
-use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, is_hashed};
+use crate::identity::{HashingScheme, KEY_PREFIX, TOKEN_PREFIX, hashed_bytes, is_hashed};
 use crate::{Contract, SchemaVersion};
+
+/// The directory-snapshot contract version written by this build.
+pub(crate) const DIRECTORY_CONTRACT_VERSION: SchemaVersion = SchemaVersion::new(1, 1);
 
 /// The default bound of the sealed SCIM state, as JSON; `identity.max_state_bytes`
 /// sets it. Every SCIM change writes the whole state again.
@@ -16,6 +19,12 @@ pub(crate) const DEFAULT_MAX_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024;
 /// The range either bound may be set to.
 pub(crate) const MIN_DIRECTORY_BYTES: u64 = 1024 * 1024;
 pub const MAX_DIRECTORY_BYTES: u64 = 256 * 1024 * 1024;
+/// Users, groups, links, and the members of one group, in one snapshot.
+const MAX_DIRECTORY_ENTRIES: usize = 100_000;
+/// Group members, and user aliases and subjects, summed over a snapshot.
+const MAX_DIRECTORY_EDGES: usize = 1_000_000;
+/// Aliases, and subjects, of one user.
+const MAX_USER_IDENTIFIERS: usize = 64;
 
 /// Full canonical input, independently versioned from the serving artifact.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -25,13 +34,13 @@ pub struct DirectorySnapshot {
     pub provider: String,
     pub built_at: DateTime<Utc>,
     pub hashing: HashingScheme,
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub users: Vec<DirectoryUser>,
     /// Provider and operator groups use the same membership expansion.
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub groups: Vec<DirectoryGroup>,
     #[serde(default)]
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub links: Vec<AccountLink>,
     /// Encrypted provisioning resources, published atomically with this snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,10 +62,10 @@ pub struct DirectoryUser {
     pub token: String,
     pub active: bool,
     #[serde(default)]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = MAX_USER_IDENTIFIERS))]
     pub aliases: Vec<String>,
     #[serde(default)]
-    #[schemars(length(max = 64))]
+    #[schemars(length(max = MAX_USER_IDENTIFIERS))]
     pub subjects: Vec<String>,
 }
 
@@ -64,7 +73,7 @@ pub struct DirectoryUser {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DirectoryGroup {
     pub token: String,
-    #[schemars(length(max = 100_000))]
+    #[schemars(length(max = MAX_DIRECTORY_ENTRIES))]
     pub members: Vec<String>,
 }
 
@@ -79,40 +88,52 @@ pub struct AccountLink {
 
 impl Contract for DirectorySnapshot {
     const NAME: &'static str = "directory-snapshot";
-    const VERSION: SchemaVersion = SchemaVersion::new(1, 1);
+    const VERSION: SchemaVersion = DIRECTORY_CONTRACT_VERSION;
+
+    fn schema_version(&self) -> SchemaVersion {
+        self.schema_version
+    }
     fn validate(&self) -> Result<(), String> {
         crate::limits::check_id("namespace", &self.namespace)?;
         crate::limits::check_id("provider", &self.provider)?;
         crate::limits::check_id("hashing.key_id", &self.hashing.key_id)?;
         if self.hashing.algorithm != "hmac-sha256"
-            || self.users.len() > 100_000
-            || self.groups.len() > 100_000
-            || self.links.len() > 100_000
-            || self.groups.iter().map(|g| g.members.len()).sum::<usize>() > 1_000_000
+            || self.users.len() > MAX_DIRECTORY_ENTRIES
+            || self.groups.len() > MAX_DIRECTORY_ENTRIES
+            || self.links.len() > MAX_DIRECTORY_ENTRIES
+            || self.groups.iter().map(|g| g.members.len()).sum::<usize>() > MAX_DIRECTORY_EDGES
             || self
                 .users
                 .iter()
                 .map(|u| u.aliases.len() + u.subjects.len())
                 .sum::<usize>()
-                > 1_000_000
+                > MAX_DIRECTORY_EDGES
         {
             return Err("directory bounds or hashing invalid".into());
         }
         if let Some(state) = &self.state {
-            if !state.object.starts_with("directory/state-") || state.object.contains("..") {
+            // `directory/state-<epoch>-<digest>.json`: a name of its own, not a path.
+            let name = state.object.strip_prefix("directory/state-");
+            if name.is_none_or(|name| name.is_empty() || name.contains('/') || name.contains(".."))
+            {
                 return Err("directory state path invalid".into());
             }
+            crate::limits::check_id("state.object", &state.object)?;
             crate::limits::check_digest("state.digest", &state.digest)?;
         }
-        let mut users = BTreeSet::new();
-        let mut tokens = BTreeSet::new();
+        let mut users = HashSet::with_capacity(self.users.len());
+        let mut tokens = HashSet::with_capacity(self.users.len() + self.groups.len());
         for u in &self.users {
-            if !is_hashed(&u.token, TOKEN_PREFIX)
-                || !tokens.insert(&u.token)
-                || !is_hashed(&u.key, KEY_PREFIX)
-                || !users.insert(&u.key)
-                || u.aliases.len() > 64
-                || u.subjects.len() > 64
+            let Some(token) = hashed_bytes(&u.token, TOKEN_PREFIX) else {
+                return Err("directory user invalid".into());
+            };
+            let Some(key) = hashed_bytes(&u.key, KEY_PREFIX) else {
+                return Err("directory user invalid".into());
+            };
+            if !tokens.insert(token)
+                || !users.insert(key)
+                || u.aliases.len() > MAX_USER_IDENTIFIERS
+                || u.subjects.len() > MAX_USER_IDENTIFIERS
                 || u.aliases
                     .iter()
                     .chain(&u.subjects)
@@ -124,9 +145,11 @@ impl Contract for DirectorySnapshot {
         // One token set for users and groups: a repeated group token is refused
         // as any token that repeats.
         for g in &self.groups {
-            if !is_hashed(&g.token, TOKEN_PREFIX)
-                || !tokens.insert(&g.token)
-                || g.members.len() > 100_000
+            let Some(token) = hashed_bytes(&g.token, TOKEN_PREFIX) else {
+                return Err("directory group invalid".into());
+            };
+            if !tokens.insert(token)
+                || g.members.len() > MAX_DIRECTORY_ENTRIES
                 || g.members
                     .iter()
                     .any(|m| !is_hashed(m, KEY_PREFIX) && !is_hashed(m, TOKEN_PREFIX))

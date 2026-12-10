@@ -56,10 +56,11 @@ use lance_steps::INDEXES;
 pub(crate) use lance_steps::{apply_staged, native_step, record_transaction};
 use log::pending_of;
 pub(crate) use log::{
-    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with,
+    ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with, read_run,
+    run_of,
 };
 #[cfg(test)]
-use log::{Kept, READ_BYTES_MAX, read_run};
+use log::{Kept, READ_BYTES_MAX};
 pub use log::{envelope_objects, pending};
 pub(crate) use namespace::namespace_settings;
 pub(crate) use namespace::sources_allowed;
@@ -227,6 +228,8 @@ async fn tick(
     stop: Option<&std::sync::atomic::AtomicBool>,
     pins: Option<&Pins>,
 ) -> Result<(CommitReceipt, Tick)> {
+    // The head, the settings and every waiting envelope read before the lease.
+    let idle_start = std::time::Instant::now();
     let head = crate::lease::LeaseGuard::peek(config).await?;
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
@@ -250,8 +253,13 @@ async fn tick(
     }
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();
-    if group::idle(config, &head, &policy, &mut read, pins).await? {
-        let (receipt, maintenance) = served_receipt(config, &head).await?;
+    let idle = group::idle(config, &head, &policy, &mut read, pins).await?;
+    stage(stage_timings, "idle_check", idle_start);
+    if idle {
+        let receipt_start = std::time::Instant::now();
+        let receipt = served_receipt(config, &head).await;
+        stage(stage_timings, "receipt", receipt_start);
+        let (receipt, maintenance) = receipt?;
         let tick = Tick {
             published: false,
             maintenance,
@@ -366,6 +374,8 @@ async fn drain(
 ) -> Result<(CommitReceipt, Due)> {
     let known = |head: &ServingHead| (head.policy == pointer).then_some(&policy);
     let mut next = None;
+    // The reads around each group: what it commits, and whether another follows.
+    let mut reads_start = std::time::Instant::now();
     loop {
         let current = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
@@ -380,9 +390,11 @@ async fn drain(
             commit_group(config, envelopes, &head, &current).await?
         };
         let empty = group.is_empty();
+        stage(stage_timings, "pending", reads_start);
         if !stopped {
             commit_one(config, stage_timings, lease, group, &mut Default::default()).await?;
         }
+        reads_start = std::time::Instant::now();
         if stopped
             || stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
             || empty
@@ -393,7 +405,9 @@ async fn drain(
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
-            return served_receipt(config, &lease.head().await?).await;
+            let receipt = served_receipt(config, &lease.head().await?).await;
+            stage(stage_timings, "receipt", reads_start);
+            return receipt;
         }
     }
 }
@@ -1171,51 +1185,5 @@ mod chain_tests {
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod staged_tests {
-    use super::*;
-
-    /// A prepared fragment that is not a Lance fragment is not committed.
-    #[tokio::test]
-    async fn a_fragment_that_is_not_one_is_not_committed() {
-        let (config, root) = crate::lease::tests::created("staged-fragment").await;
-        let lease = LeaseGuard::acquire(&config).await.unwrap();
-        let head = lease.head().await.unwrap();
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "n",
-            arrow_schema::DataType::Int32,
-            false,
-        )]));
-        let rows = arrow_array::RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(arrow_array::Int32Array::from(vec![1]))],
-        )
-        .unwrap();
-        let table = root.with_extension("rows");
-        let mut dataset = Dataset::write(
-            arrow_array::RecordBatchIterator::new([Ok(rows)], schema),
-            table.to_str().unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-        let mut lineage = crate::maintenance::lineage(&lease, &head);
-        let fragments = vec![serde_json::json!({"not": "a fragment"})];
-        let staged = apply_staged(
-            &config,
-            &mut dataset,
-            &lease,
-            &mut lineage,
-            Vec::new(),
-            fragments,
-        )
-        .await;
-        assert_eq!(staged.err(), Some(WriterError::PreparedFragmentInvalid));
-        lease.release().await.unwrap();
-        std::fs::remove_dir_all(table).unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

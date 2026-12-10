@@ -2,7 +2,7 @@
 //! rejected, cross-field validation, secrets only as environment references
 //! (never echoed), the generated JSON Schema, and value origins.
 
-use crate::common;
+use crate::common::{self, Step, collect_constraints, render};
 
 use std::collections::HashMap;
 
@@ -622,16 +622,34 @@ fn cross_field_rules_are_enforced() {
 
 #[test]
 fn storage_rules_and_options() {
-    let text = MINIMAL.replace(
-        "uri = \"s3://fyrr-data/acme\"",
-        "uri = \"s3://fyrr-data/acme\"\nendpoint = \"http://127.0.0.1:9000\"",
+    let with_endpoint = |endpoint: &str| {
+        parse(&MINIMAL.replace("[storage]", &format!("[storage]\nendpoint = '{endpoint}'")))
+            .expect("parse")
+    };
+    assert_eq!(
+        errors(&with_endpoint("http://127.0.0.1:9000")),
+        ["error: storage.endpoint: a plain-HTTP endpoint needs storage.allow_http = true"]
     );
-    let loaded = parse(&text).expect("parse");
-    assert!(
-        errors(&loaded)
-            .iter()
-            .any(|error| error.contains("storage.endpoint"))
-    );
+    let base = "https://s3.example.com/";
+    let max = format!("{base}{}", "x".repeat(2048 - base.len()));
+    assert!(errors(&with_endpoint("https://s3.example.com")).is_empty());
+    assert!(errors(&with_endpoint(&max)).is_empty());
+    for endpoint in [
+        "https://user:pass@host",
+        "https://host?q=1",
+        "https://host#f",
+        "https://",
+        "ftp://host",
+        &format!("{max}é"),
+    ] {
+        let issues = errors(&with_endpoint(endpoint));
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.contains("storage.endpoint")),
+            "{endpoint}"
+        );
+    }
 
     let text = MINIMAL.replace(
         "uri = \"s3://fyrr-data/acme\"",
@@ -897,6 +915,57 @@ fn missing_secrets_are_reported_by_variable_name() {
         ("FYRR_ENCRYPTION_KEY", SENTINEL),
     ]);
     assert!(example.missing_secrets(&all_set).is_empty());
+
+    let text = with_identity("encryption_key = { env = 'FYRR_IDENTITY_KEY' }")
+        .replace("[storage]", "[storage]\naccess_key_id = { env = 'FYRR_IDENTITY_KEY' }\nsecret_access_key = { env = 'FYRR_IDENTITY_KEY' }\nsession_token = { env = 'FYRR_IDENTITY_KEY' }")
+        .replace("[embedding]", "[embedding]\napi_key = { env = 'FYRR_IDENTITY_KEY' }");
+    let rerank = RERANK.replace(
+        "[namespace.rerank]",
+        "[namespace.rerank]\napi_key = { env = 'FYRR_IDENTITY_KEY' }",
+    );
+    let api_key = api_key("agents", "FYRR_IDENTITY_KEY", "['grp:engineering']");
+    let loaded = parse(&format!(
+        "{text}{rerank}{api_key}{}",
+        r#"
+[identity.directory]
+credentials = { env = 'FYRR_IDENTITY_KEY' }
+[reader.http]
+listen = '127.0.0.1:9000'
+public_url = 'http://127.0.0.1:9000'
+operator_credential = { env = 'FYRR_IDENTITY_KEY' }
+[writer.credentials]
+FYRR_IDENTITY_KEY = 'stored-key'
+[writer.serve.admin]
+listen = '127.0.0.1:9001'
+operator_token = { env = 'FYRR_IDENTITY_KEY' }
+[[sources]]
+id = 'j'
+type = 'jira'
+scope = { lists = [{ env = 'FYRR_IDENTITY_KEY' }] }
+settings = { token = { env = 'FYRR_IDENTITY_KEY' } }
+"#
+    ))
+    .unwrap();
+    let mut paths: Vec<_> = loaded
+        .missing_secrets(&env(&[]))
+        .into_iter()
+        .map(|issue| issue.path)
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "embedding.api_key",
+            "identity.api_keys[0].key",
+            "identity.encryption_key",
+            "identity.hashing_key",
+            "namespace.rerank.api_key",
+            "reader.http.operator_credential",
+            "storage.access_key_id",
+            "storage.secret_access_key",
+            "storage.session_token",
+        ]
+    );
 }
 
 const KEY_A: &str = "fyrr_key_aB3_Zk9Qm7aB3_Zk9Qm7aB3_Zk9Qm7aB3_Zk9Qm7aB3";
@@ -1019,81 +1088,6 @@ fn http_without_a_login_method_stays_valid_for_the_writer_and_the_check_warns() 
     assert!(!parse(MINIMAL).unwrap().config.http_authentication_missing());
 }
 
-/// One step of a path into the configuration.
-#[derive(Debug, Clone)]
-enum Step {
-    Key(String),
-    Index(usize),
-}
-
-fn render(path: &[Step]) -> String {
-    let mut text = String::new();
-    for step in path {
-        match step {
-            Step::Key(key) if text.is_empty() => text.push_str(key),
-            Step::Key(key) => {
-                text.push('.');
-                text.push_str(key);
-            }
-            Step::Index(index) => text.push_str(&format!("[{index}]")),
-        }
-    }
-    text
-}
-
-/// Collects every (path, keyword, bound) constraint of the schema, following
-/// `$ref`, `anyOf`/`oneOf`, object properties and array items.
-fn collect_constraints(
-    root: &serde_json::Value,
-    node: &serde_json::Value,
-    path: &mut Vec<Step>,
-    found: &mut Vec<(Vec<Step>, &'static str, serde_json::Value)>,
-) {
-    if let Some(reference) = node.get("$ref").and_then(serde_json::Value::as_str) {
-        let target = root
-            .pointer(reference.trim_start_matches('#'))
-            .unwrap_or_else(|| panic!("unresolved {reference}"));
-        collect_constraints(root, target, path, found);
-    }
-    for keyword in [
-        "pattern",
-        "minimum",
-        "maximum",
-        "minLength",
-        "maxLength",
-        "enum",
-    ] {
-        if let Some(bound) = node.get(keyword) {
-            found.push((path.clone(), keyword, bound.clone()));
-        }
-    }
-    for combinator in ["anyOf", "oneOf", "allOf"] {
-        for branch in node
-            .get(combinator)
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            collect_constraints(root, branch, path, found);
-        }
-    }
-    if let Some(properties) = node
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-    {
-        for (key, property) in properties {
-            path.push(Step::Key(key.clone()));
-            collect_constraints(root, property, path, found);
-            path.pop();
-        }
-    }
-    if let Some(items) = node.get("items") {
-        path.push(Step::Index(0));
-        collect_constraints(root, items, path, found);
-        path.pop();
-    }
-}
-
 /// An ASCII string `offset` bytes longer than a length bound.
 fn text(bound: &serde_json::Value, offset: i64) -> toml::Value {
     let length = bound.as_i64().expect("integer bound") + offset;
@@ -1145,11 +1139,21 @@ fn check(table: &toml::Table) -> Vec<String> {
 #[test]
 fn every_schema_constraint_is_enforced() {
     let schema = common::read_json("schemas/config.schema.json");
-    let mut constraints = Vec::new();
-    collect_constraints(&schema, &schema, &mut Vec::new(), &mut constraints);
+    let constraints = collect_constraints(
+        &schema,
+        &schema,
+        &[
+            "pattern",
+            "minimum",
+            "maximum",
+            "minLength",
+            "maxLength",
+            "enum",
+        ],
+    );
     let rendered: Vec<String> = constraints
         .iter()
-        .map(|(path, keyword, _)| format!("{} {keyword}", render(path)))
+        .map(|(path, keyword, ..)| format!("{} {keyword}", render(path)))
         .collect();
     for expected in [
         "namespace.name pattern",
@@ -1188,7 +1192,7 @@ fn every_schema_constraint_is_enforced() {
         .expect("identity table")
         .insert("api_keys".into(), toml::Value::Array(vec![key.into()]));
     const BAD: &str = "!bad value!";
-    for (path, keyword, bound) in &constraints {
+    for (path, keyword, bound, _) in &constraints {
         let at = render(path);
         let mut outside = base.clone();
         let violation = match *keyword {
@@ -1292,12 +1296,22 @@ fn type_errors_never_echo_values() {
             "keeps the expectation: {issue}"
         );
     }
+    for (field, invalid) in [("scope", "nan"), ("settings", "inf"), ("settings", "-inf")] {
+        let text = format!(
+            "{MINIMAL}\n[[sources]]\nid='j'\ntype='jira'\n{field}={{ list=[{{ value={invalid}, password='{SENTINEL}' }}] }}"
+        );
+        let issue = parse(&text).expect_err("non-finite provider table value");
+        assert_eq!(
+            issue.message,
+            "opaque provider tables cannot hold null, NaN or infinite numbers"
+        );
+    }
 }
 
 #[test]
 fn config_show_redacts_inline_secrets() {
     for settings in [
-        format!("api_token = \"{SENTINEL}\""),
+        format!("password = \"{SENTINEL}\""),
         format!("[sources.settings.oauth_token]\nvalue = \"{SENTINEL}\""),
         format!("client_secrets = [\"{SENTINEL}\"]"),
         // Arrays that mix tables and scalars, or nest tables in arrays, are
@@ -1307,9 +1321,12 @@ fn config_show_redacts_inline_secrets() {
         format!("list = [[[{{ nested = {{ password = \"{SENTINEL}\" }} }}]]]"),
     ] {
         let text = format!(
-            "{MINIMAL}\n[[sources]]\nid = \"j\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\n{settings}"
+            "{MINIMAL}\n[[sources]]\nid = \"j\"\ntype = \"jira\"\nscope = {{ secret = '{SENTINEL}' }}\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\n{settings}"
         );
         let loaded = parse(&text).expect("parse");
+        assert!(!format!("{loaded:?}").contains(SENTINEL));
+        let config = &loaded.config;
+        assert!(!format!("{config:?}").contains(SENTINEL));
         assert!(
             !errors(&loaded).is_empty(),
             "inline secret accepted: {settings}"
@@ -1326,11 +1343,136 @@ fn config_show_redacts_inline_secrets() {
             "{values:#?}"
         );
     }
+    let text = MINIMAL
+        .replace(
+            "[storage]",
+            &format!("[storage]\nendpoint = 'https://:{SENTINEL}@s3.example.com'"),
+        )
+        .replace(
+            "https://embeddings.example/v1",
+            &format!("https://{SENTINEL}@embeddings.example/v1"),
+        );
+    let loaded = parse(&format!(
+        "{text}\n[[sources]]\nid='j'\ntype='jira'\nsettings={{ urls=[['https://user:{SENTINEL}@jira.example']], bad_port='https://user:{SENTINEL}@host:port', empty_host='https://user:{SENTINEL}@', spaced_host='https://user:{SENTINEL}@my host', scheme_rel='//user:{SENTINEL}@jira.example/v1', scheme_rel_next='//jira.example/cb?token={SENTINEL}&next=https://docs.example', path_email='https://jira.example/users/alice@acme.com', signed='https://jira.example/doc?access_token={SENTINEL}', encoded_key='https://jira.example/doc?access%5Ftoken={SENTINEL}', bad_encoded='https://jira.example:bad/doc?%74oken={SENTINEL}', semi='https://jira.example/doc?a=1;authorization={SENTINEL}', frag_secret='https://jira.example/cb#access_token={SENTINEL}&token_type=bearer', frag_q='https://jira.example/help#faq?auth=overview', frag_anchor='https://jira.example/docs#api-tokens', search='https://jira.example/search?project=ENG' }}"
+    ))
+    .unwrap();
+    assert!(!format!("{loaded:?}").contains(SENTINEL));
+    assert!(!format!("{:?}", loaded.config).contains(SENTINEL));
+    assert!(
+        errors(&loaded)
+            .iter()
+            .any(|issue| issue.contains("storage.endpoint"))
+    );
+    let values = loaded.effective_values(&env(&[]));
+    for path in [
+        "embedding.endpoint",
+        "storage.endpoint",
+        "sources[0].settings.urls",
+        "sources[0].settings.bad_port",
+        "sources[0].settings.empty_host",
+        "sources[0].settings.spaced_host",
+        "sources[0].settings.scheme_rel",
+        "sources[0].settings.scheme_rel_next",
+        "sources[0].settings.signed",
+        "sources[0].settings.encoded_key",
+        "sources[0].settings.bad_encoded",
+        "sources[0].settings.semi",
+        "sources[0].settings.frag_secret",
+    ] {
+        assert!(
+            values
+                .iter()
+                .any(|value| value.path == path && value.value == fyrr_core::config::REDACTED),
+            "{path} was not redacted"
+        );
+    }
+    assert!(
+        values.iter().all(|value| !value.value.contains(SENTINEL)),
+        "{values:#?}"
+    );
+    for (path, expected) in [
+        (
+            "sources[0].settings.path_email",
+            "\"https://jira.example/users/alice@acme.com\"",
+        ),
+        (
+            "sources[0].settings.frag_q",
+            "\"https://jira.example/help#faq?auth=overview\"",
+        ),
+        (
+            "sources[0].settings.frag_anchor",
+            "\"https://jira.example/docs#api-tokens\"",
+        ),
+        (
+            "sources[0].settings.search",
+            "\"https://jira.example/search?project=ENG\"",
+        ),
+    ] {
+        assert!(
+            values
+                .iter()
+                .any(|value| value.path == path && value.value == expected),
+            "{path} was unexpectedly redacted"
+        );
+    }
+    // Operator endpoint URLs with query, fragment or userinfo secrets are
+    // redacted in both `config show` and `Debug` output, even when schemeless
+    // or malformed.
+    let query_urls = format!(
+        "{MINIMAL}{RERANK}\n[identity.directory]\nprovider = 'keycloak'\nendpoint = 'https://kc.example/?sig={SENTINEL}'\nissuer = 'https://kc.example/realms/a#{SENTINEL}'\n[identity.oidc]\njwks_url = 'https://kc.example/certs?token={SENTINEL}'\nissuer = 'https://user:{SENTINEL}@kc.example'\naudience = 'fyrr'\n[reader.http]\nlisten = '127.0.0.1:9000'\npublic_url = 'user:{SENTINEL}@fyrr.example/v1'"
+    )
+    .replace(
+        "[storage]",
+        &format!("[storage]\nendpoint = 'storage.example/?access_token={SENTINEL}'"),
+    )
+    .replace(
+        "https://embeddings.example/v1",
+        &format!("embeddings.example/v1#{SENTINEL}"),
+    )
+    .replace(
+        "http://127.0.0.1:1234/rerank",
+        &format!("//user:{SENTINEL}@127.0.0.1:1234/rerank"),
+    );
+    let loaded = parse(&query_urls).unwrap();
+    assert!(!format!("{loaded:?}").contains(SENTINEL));
+    assert!(!format!("{:?}", loaded.config).contains(SENTINEL));
+    let values = loaded.effective_values(&env(&[]));
+    for path in [
+        "storage.endpoint",
+        "embedding.endpoint",
+        "namespace.rerank.endpoint",
+        "identity.directory.endpoint",
+        "identity.directory.issuer",
+        "identity.oidc.jwks_url",
+        "identity.oidc.issuer",
+        "reader.http.public_url",
+    ] {
+        assert!(
+            values
+                .iter()
+                .any(|value| value.path == path && value.value == fyrr_core::config::REDACTED),
+            "{path} was not redacted"
+        );
+    }
+    assert!(
+        values.iter().all(|value| !value.value.contains(SENTINEL)),
+        "{values:#?}"
+    );
     // Non-secret settings and secret references stay visible.
     let text = format!(
         "{MINIMAL}\n[[sources]]\nid = \"j\"\ntype = \"jira\"\n[sources.intervals]\npermissions = \"30m\"\n[sources.settings]\nbase_url = \"https://jira.example\"\napi_token = {{ env = \"FYRR_JIRA\" }}"
     );
-    let values = parse(&text).expect("parse").effective_values(&env(&[]));
+    let mut loaded = parse(&text).expect("parse");
+    loaded.config.sources[0]
+        .scope
+        .insert("nested".into(), serde_json::json!([{"invalid": null}]));
+    assert!(
+        loaded
+            .missing_secrets(&env(&[]))
+            .iter()
+            .any(|issue| issue.path == "sources[0].settings.api_token")
+    );
+    let values = loaded.effective_values(&env(&[]));
     let shown = |path: &str| {
         values
             .iter()
@@ -1805,6 +1947,14 @@ fn config_unit_roundtrip_cases() {
     for bad in ["", "MiB", "1.5MiB", "1MB", "1 MiB", "-1"] {
         assert!(bad.parse::<ByteSize>().is_err(), "{bad}");
     }
+    assert_eq!(
+        serde_json::from_str::<ConfigDuration>(r#""30\u0073""#).unwrap(),
+        ConfigDuration::from_secs(30)
+    );
+    assert_eq!(
+        serde_json::from_str::<ByteSize>(r#""64\u004biB""#).unwrap(),
+        ByteSize::kib(64)
+    );
 }
 
 /// A snapshot file's builder's clock is taken to run ahead by at most a day.

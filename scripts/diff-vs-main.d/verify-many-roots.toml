@@ -2290,6 +2290,15 @@ run = ["writer", "status"]
 want = 0
 snapshot = false
 
+# The second commit's eleven envelopes read their stored state in one scan of
+# 1,100 roots, where main scanned 100 roots for each (#1096). That scan reads
+# each of the 11 data files of the first publication 10 times instead of 6, 4
+# more: as many as the columns the state projects (`root_id`, `record_id`,
+# `readers`, `metadata_json`). The other data files are read as on main.
+[[expect]]
+match = '^commit the second read \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 407 -> 451|requests by kind GET dataset\.lance: 460 -> 504)$'
+why = "one state scan of 1,100 roots reads each data file of the first publication 4 times more than 11 scans of 100 roots (#1096)"
+
 # One scan of each page reads the data files that no index covers yet: two
 # pages of the verification and five of the state on main, one each here.
 [[expect]]

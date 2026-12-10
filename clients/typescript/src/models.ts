@@ -991,4 +991,6 @@ export interface WriteResponse {
 export interface ErrorBody {
   /** A code that [`docs/http-api.md`](../docs/http-api.md) lists. */
   error: string;
+  /** With `invalid_argument`, when it can be named: the member of the body that failed, as a path in the route's request schema such as `caps[1].max`. Never a value of the body. */
+  member?: string | null;
 }

@@ -9,10 +9,11 @@ mod permissions;
 mod table;
 pub use crate::sync_lease::initial_cursor;
 use bounds::pages;
-pub(crate) use bounds::quarantine_reason;
+#[cfg(test)]
+use bounds::quarantine_reason;
 #[cfg(test)]
 use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
-pub use bounds::{ContentChange, check_atomic};
+pub use bounds::{ContentChange, Judged, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
 pub(crate) use envelope::non_content;
 use envelope::{build_envelope, link, next_id, put_envelope, record};
@@ -54,8 +55,6 @@ use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::progress::WriteFragmentProgress;
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_table::format::Fragment;
-#[cfg(test)]
-use object_store::PutOptions;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::sync::Arc;
 
@@ -204,43 +203,16 @@ mod tests {
     use super::*;
 
     /// A store whose reads of `data/cut.lance` end early or fail part way.
-    #[derive(Debug)]
-    struct Cut {
-        inner: Arc<dyn ObjectStore>,
-        fail: bool,
-    }
-    impl std::fmt::Display for Cut {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("cut store")
-        }
-    }
-    #[async_trait::async_trait]
-    impl ObjectStore for Cut {
-        async fn put_opts(
-            &self,
-            path: &Path,
-            payload: object_store::PutPayload,
-            options: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
-            self.inner.put_opts(path, payload, options).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            path: &Path,
-            options: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-            self.inner.put_multipart_opts(path, options).await
-        }
-        async fn get_opts(
-            &self,
-            path: &Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
-            let mut read = self.inner.get_opts(path, options).await?;
-            if path.as_ref().ends_with("cut.lance") {
+    fn cut_store(inner: Arc<dyn ObjectStore>, fail: bool) -> fyrr_reader::storage::hooked::Hooked {
+        fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+            move |inner, path, options| async move {
+                let read = inner.get_opts(&path, options).await?;
+                if !path.as_ref().ends_with("cut.lance") {
+                    return Ok(read);
+                }
                 let bytes = read.bytes().await?;
                 let half = bytes.slice(..bytes.len() / 2);
-                let rest = if self.fail {
+                let rest = if fail {
                     Err(object_store::Error::Generic {
                         store: "cut",
                         source: "the read failed part way".into(),
@@ -248,49 +220,14 @@ mod tests {
                 } else {
                     Ok(half.slice(..0))
                 };
-                read = object_store::GetResult {
+                Ok(object_store::GetResult {
                     payload: object_store::GetResultPayload::Stream(Box::pin(
                         futures::stream::iter([Ok(half), rest]),
                     )),
-                    ..read_meta(self.inner.as_ref(), path).await?
-                };
-            }
-            Ok(read)
-        }
-        fn delete_stream(
-            &self,
-            paths: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(paths)
-        }
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
-            self.inner.list(prefix)
-        }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<object_store::ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
-            self.inner.copy_opts(from, to, options).await
-        }
-    }
-    /// A fresh `GET` of `path`, for its metadata and range.
-    async fn read_meta(
-        store: &dyn ObjectStore,
-        path: &Path,
-    ) -> object_store::Result<object_store::GetResult> {
-        store.get(path).await
+                    ..inner.get(&path).await?
+                })
+            },
+        )
     }
 
     /// The binding of staged files is computed as it was over each whole file:
@@ -352,13 +289,15 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(
-                bind_files(store.as_ref(), &root, &paths).await.unwrap(),
+                bind_files(store.as_ref(), &root, &paths, None)
+                    .await
+                    .unwrap(),
                 expected
             );
             // Another order binds otherwise.
             let reversed: Vec<_> = paths.iter().rev().cloned().collect();
             assert_ne!(
-                bind_files(store.as_ref(), &root, &reversed)
+                bind_files(store.as_ref(), &root, &reversed, None)
                     .await
                     .unwrap()
                     .1,
@@ -367,7 +306,7 @@ mod tests {
             // A missing file.
             let missing = [String::from("data/missing.lance")];
             assert!(matches!(
-                bind_files(store.as_ref(), &root, &missing).await,
+                bind_files(store.as_ref(), &root, &missing, None).await,
                 Err(object_store::Error::NotFound { .. })
             ));
             // A changed byte.
@@ -380,7 +319,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let (files, binding) = bind_files(store.as_ref(), &root, &paths).await.unwrap();
+            let (files, binding) = bind_files(store.as_ref(), &root, &paths, None)
+                .await
+                .unwrap();
             let mut changed_files = expected.0.clone();
             changed_files[3].digest = fyrr_core::pages::digest(&changed);
             assert_ne!(changed_files[3].digest, expected.0[3].digest);
@@ -389,10 +330,7 @@ mod tests {
         }
         // A read that ends early, or fails part way, binds nothing.
         for fail in [false, true] {
-            let cut = Cut {
-                inner: memory.clone(),
-                fail,
-            };
+            let cut = cut_store(memory.clone(), fail);
             cut.put(
                 &Path::from(format!("{root}/dataset.lance/data/cut.lance")),
                 contents[3].clone().into(),
@@ -401,7 +339,7 @@ mod tests {
             .unwrap();
             let cut_paths = [String::from("data/cut.lance")];
             assert!(
-                bind_files(&cut, &root, &cut_paths).await.is_err(),
+                bind_files(&cut, &root, &cut_paths, None).await.is_err(),
                 "fail {fail}"
             );
         }
@@ -525,11 +463,12 @@ mod tests {
             }))
             .unwrap()
         };
+        let source = &with_sources(&["sync"]).sources[0];
         let pages = pages(
             &config,
-            &with_sources(&["sync"]).sources[0],
+            source,
             (0..64)
-                .map(|n| ContentChange::Write(Box::new(change(n)), None))
+                .map(|n| ContentChange::Write(Judged::new(&config, source, change(n)), None))
                 .collect(),
         )
         .unwrap();
@@ -725,7 +664,7 @@ mod tests {
         assert_eq!(quarantine_reason(&config, &own, &change("a", 100)), None);
         let over = quarantine_reason(&config, &own, &change("a", 200));
         assert_eq!(over, Some("document_oversized"));
-        let write = |id| ContentChange::Write(Box::new(change(id, 100)), None);
+        let write = |id| ContentChange::Write(Judged::new(&config, &own, change(id, 100)), None);
         assert!(check_atomic(&config, &own, &[write("a")], &[]).is_ok());
         assert!(check_atomic(&config, &own, &[write("a"), write("b")], &[]).is_err());
         let pages = pages(&config, &own, vec![write("a"), write("b")]).unwrap();
@@ -747,9 +686,10 @@ mod tests {
             quarantine_reason(&config, fixed, &plain(1385, 0)),
             Some("document_oversized")
         );
-        let write = || ContentChange::Write(Box::new(plain(1000, 0)), None);
+        let write =
+            |source| ContentChange::Write(Judged::new(&config, source, plain(1000, 0)), None);
         let of = |source| {
-            super::pages(&config, source, vec![write(), write()])
+            super::pages(&config, source, vec![write(source), write(source)])
                 .unwrap()
                 .len()
         };

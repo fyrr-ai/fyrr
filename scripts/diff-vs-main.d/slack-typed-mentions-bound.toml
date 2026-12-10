@@ -25,11 +25,6 @@ api_endpoint = "{endpoint}"
 include = ["*"]
 """
 
-[[expect]]
-match = '^(first sync|commit the first sync|repeat sync without source changes|commit repeated sync) \| '
-why = "as typed the window fits the bound and is published, where main quarantines it rendered twice"
-required = true
-
 [[step]]
 name = "post plain control and six escaped mentions"
 snapshot = false

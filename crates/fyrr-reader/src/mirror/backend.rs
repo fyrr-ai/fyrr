@@ -200,7 +200,7 @@ impl MirrorStore {
         // Test-only gate on a real native data-file read, including mirror hits.
         #[cfg(test)]
         if !options.head && location.as_ref().contains("/data/") {
-            self.shared.sample_read.wait_once().await;
+            self.shared.test.sample_read.wait_once().await;
         }
         let counters = self.counters.read().expect("counter scope lock").clone();
         if !self.immutable(location)
@@ -309,8 +309,7 @@ impl MirrorStore {
         // pinned manifest does.
         let expected = fill.map(|f| f.size).or(stated);
         let temporary = file.with_extension("partial");
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+        let mut locked = self.locked().await.map_err(|_| Self::failure())?;
         if let Some((opened, metadata)) = self
             .open_verified_blob(&file)
             .await
@@ -353,17 +352,16 @@ impl MirrorStore {
                 false
             } else if paged_room {
                 true
-            } else if evict {
-                self.make_room(size)?
             } else {
-                self.used_bytes()?.saturating_add(size) <= self.shared.max_bytes
+                let room;
+                (locked, room) = self.room(locked, size, evict).await?;
+                room
             };
             if !room {
                 if fill.is_some() {
                     return Ok(Self::head_result(location, &file, size));
                 }
-                drop(_host);
-                drop(_lock);
+                drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
             if !paged_room {
@@ -379,8 +377,7 @@ impl MirrorStore {
                 reserved = Some(output);
             }
         }
-        drop(_host);
-        drop(_lock);
+        drop(locked);
         self.record(counters, Io::Request, 1);
         let download = self.target().get(location).await?;
         let metadata = download.meta.clone();
@@ -395,15 +392,14 @@ impl MirrorStore {
         let mut output = if let Some(reserved) = reserved {
             reserved
         } else {
-            let _lock = self.shared.lock.lock().await;
-            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+            let locked = self.locked().await.map_err(|_| Self::failure())?;
             Self::remove_partial(&temporary).map_err(|_| Self::failure())?;
             // The complete file supersedes any pages of the same object; their
             // room is released before the complete file reserves its own.
             self.remove_pages(&file).map_err(|_| Self::failure())?;
-            if !self.make_room(metadata.size)? {
-                drop(_host);
-                drop(_lock);
+            let (locked, room) = self.room(locked, metadata.size, true).await?;
+            if !room {
+                drop(locked);
                 return self.pass_through(location, options, counters).await;
             }
             let output = std::fs::OpenOptions::new()
@@ -458,7 +454,10 @@ impl MirrorStore {
         // caller that gives up meanwhile does not release them before the
         // blob is published.
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let (_lock, _host) = (lock, host);
+            // Dropped in reverse: the host lock goes first, so a task of this
+            // process that takes the in-process lock next finds it free.
+            let _lock = lock;
+            let _host = host;
             let checksum = blob.with_extension("checksum");
             // Readers never trust a checksum until it matches the complete immutable blob.
             let mut proof = Self::private_file(&checksum, true)?;
@@ -469,7 +468,7 @@ impl MirrorStore {
             #[cfg(test)]
             tests::pause("proof");
             #[cfg(test)]
-            mirror.shared.write_hold.wait(true);
+            mirror.shared.test.write_hold.wait(true);
             std::fs::rename(&temporary, &blob)?;
             // Pages a concurrent read kept meanwhile are superseded too.
             mirror.remove_pages(&blob)?;
@@ -503,7 +502,7 @@ impl MirrorStore {
         chunks: Vec<axum::body::Bytes>,
     ) -> Result<(std::fs::File, Sha256)> {
         #[cfg(test)]
-        let hold = self.shared.write_hold.clone();
+        let hold = self.shared.test.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
             #[cfg(test)]
             hold.wait(false);
@@ -551,6 +550,28 @@ impl MirrorStore {
     // reported unchanged keeps its size. Only the evicting path below scans
     // the directory and the leases, and not again while nothing it found has
     // changed.
+    /// Whether `incoming` bytes fit, evicting unpinned files for them when
+    /// `evict`, on the blocking pool under `locked`, which it hands back.
+    pub(super) async fn room(
+        &self,
+        locked: Locked,
+        incoming: u64,
+        evict: bool,
+    ) -> Result<(Locked, bool)> {
+        let (locked, room) = self
+            .under(locked, move |mirror| {
+                if evict {
+                    mirror.make_room(incoming)
+                } else {
+                    #[cfg(test)]
+                    mirror.shared.test.walk_hold.wait(false);
+                    Ok(mirror.used_bytes()?.saturating_add(incoming) <= mirror.shared.max_bytes)
+                }
+            })
+            .await
+            .map_err(|_| Self::failure())?;
+        Ok((locked, room?))
+    }
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
         if self.used_bytes()?.saturating_add(incoming) <= self.shared.max_bytes {
             return Ok(true);
@@ -574,9 +595,8 @@ impl MirrorStore {
             return Ok(false);
         }
         // `used_bytes` records sizes and removes dead partials: global locks.
-        let _lock = self.shared.lock.lock().await;
-        let _host = self.host_lock().await.map_err(|_| Self::failure())?;
-        Ok(self.used_bytes()?.saturating_add(size) <= self.shared.max_bytes)
+        let locked = self.locked().await.map_err(|_| Self::failure())?;
+        Ok(self.room(locked, size, false).await?.1)
     }
     // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
     // `.map`). A dead partial stays counted until the eviction path or a sweep
@@ -607,7 +627,11 @@ impl MirrorStore {
     /// partial is removed, as a listing removes it.
     fn examine(&self, name: &str, sizes: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
-        self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .test
+            .room_probes
+            .stats
+            .fetch_add(1, Ordering::SeqCst);
         let path = self.shared.directory.join(name);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
@@ -644,6 +668,7 @@ impl MirrorStore {
     fn list(&self, known: &mut BTreeMap<String, (u64, u64)>) -> Result<()> {
         #[cfg(test)]
         self.shared
+            .test
             .room_probes
             .listings
             .fetch_add(1, Ordering::SeqCst);
@@ -663,7 +688,11 @@ impl MirrorStore {
                 continue;
             }
             #[cfg(test)]
-            self.shared.room_probes.stats.fetch_add(1, Ordering::SeqCst);
+            self.shared
+                .test
+                .room_probes
+                .stats
+                .fetch_add(1, Ordering::SeqCst);
             let path = entry.path();
             if partial {
                 let lock = Self::private_file(&path.with_extension("download"), true)
@@ -698,7 +727,13 @@ impl MirrorStore {
     // evicted oldest first until the incoming bytes fit.
     fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
         #[cfg(test)]
-        self.shared.room_probes.scans.fetch_add(1, Ordering::SeqCst);
+        self.shared
+            .test
+            .room_probes
+            .scans
+            .fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        self.shared.test.walk_hold.wait(false);
         let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
         let mut used = 0;

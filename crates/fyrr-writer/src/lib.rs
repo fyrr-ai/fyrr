@@ -31,7 +31,7 @@ mod error;
 mod io;
 #[cfg(test)]
 mod io_probe;
-pub use error::{Result, WriterError};
+pub use error::{Result, StorageCause, WriterError};
 
 pub mod apply;
 mod batch;
@@ -48,6 +48,7 @@ mod membership;
 pub mod prepare;
 mod providers;
 mod python;
+mod recovery;
 mod scratch;
 mod serve;
 mod sidecars;

@@ -4,6 +4,7 @@ use fyrr_core::config::Config;
 use fyrr_core::directory::DirectorySnapshot;
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, SubjectBinding};
 use fyrr_core::limits::{Json, json_len};
+use fyrr_core::publication::ServingHead;
 use fyrr_core::{Contract, write_contract};
 use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{Hasher, namespace_store};
@@ -232,6 +233,23 @@ pub(crate) async fn publish_read(
     prior: Option<Prior>,
     made_at: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Published> {
+    let (published, head) = prepare(config, snapshot, lease, prior, made_at).await?;
+    if let Some(head) = head {
+        lease.publish(head).await?;
+    }
+    Ok(published)
+}
+
+/// Everything [`publish_read`] does before its head write: the snapshot and
+/// the identity are written, and the head that publishes them is returned,
+/// none when the snapshot is the one published.
+pub(crate) async fn prepare(
+    config: &Config,
+    snapshot: &DirectorySnapshot,
+    lease: &crate::lease::LeaseGuard,
+    prior: Option<Prior>,
+    made_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(Published, Option<ServingHead>)> {
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
@@ -276,9 +294,8 @@ pub(crate) async fn publish_read(
             if snapshot.built_at < prior_at {
                 return Err(WriterError::DirectorySnapshotStale);
             }
-            return Ok(Published::Unchanged {
-                generation: head.identity.generation,
-            });
+            let generation = head.identity.generation;
+            return Ok((Published::Unchanged { generation }, None));
         }
     }
     let bytes = write_contract(snapshot);
@@ -346,11 +363,14 @@ pub(crate) async fn publish_read(
             .await?;
     head.recovering = next.closed().is_some();
     head.updated_at = fyrr_core::clock::now();
-    lease.publish(head).await?;
-    Ok(Published::Changed {
-        generation,
-        identity: Box::new(next),
-    })
+    let identity = Box::new(next);
+    Ok((
+        Published::Changed {
+            generation,
+            identity,
+        },
+        Some(head),
+    ))
 }
 
 #[cfg(test)]

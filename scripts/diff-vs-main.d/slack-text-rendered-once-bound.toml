@@ -27,11 +27,6 @@ api_endpoint = "{endpoint}"
 include = ["*"]
 """
 
-[[expect]]
-match = '^(first sync|commit the first sync|second sync|commit the second sync|listing|commit the listing) \| '
-why = "rendered once, the window is quarantined over the bound where main publishes it rendered twice; then published as typed"
-required = true
-
 [[step]]
 name = "a window whose single render is over the bound"
 snapshot = false

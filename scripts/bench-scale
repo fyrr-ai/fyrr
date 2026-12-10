@@ -35,7 +35,9 @@ tokens name: `all` every row, `p10` 10% of them, `p1` 1%. It then times:
              reader, for the lanes dense (`vector`), full-text (`query`) and
              hybrid (both). Warm means a warmed reader: the queries start once
              `/readyz` reports `warm_ready`, whose state is recorded again
-             after them;
+             after them. Per lane also the reader's storage counters around
+             its queries, and its mirror hits per query: the object reads a
+             warm query makes, each one `get_opts` served from the mirror;
   isolated   `isolated_admission`, a diagnosis and not an admission time: on
              one cold reader the first query of one subject loads the files,
              then the first query of each other subject is compared with
@@ -73,6 +75,15 @@ means a fresh process and an empty reader mirror.
   scripts/bench-scale --reuse DIR --maintain --maintain-step 1h
   scripts/bench-scale --reuse DIR --authorization
 
+`--clients N` sends the warm queries of each lane from N clients at once, each
+query on its own connection, so their latencies include waiting for the
+reader's capacity. `--provider-delay MS` serves the query embeddings from a
+provider in this script that answers after MS ms, with `embedding.reader_live`
+on: the `fts` lane then embeds its text and runs as a hybrid query, the way a
+text query does with a provider.
+
+  scripts/bench-scale --reuse DIR --memory 8589934592 --clients 16 --provider-delay 300
+
 `--keep` leaves the namespace under `--dir` (about 6 GB at 3,000,000 rows) and
 prints its directory on stderr first. Delete it when done. The script writes a
 `.bench-scale` marker into every directory it creates and deletes only inside
@@ -83,7 +94,9 @@ numpy.
 """
 
 import argparse
+import concurrent.futures
 import http.client
+import http.server
 import json
 import os
 import secrets
@@ -94,6 +107,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -359,6 +373,52 @@ def subject_keys():
             yield name, key, "FYRR_BENCH_KEY_" + key.upper().replace("-", "_")
 
 
+class Provider(http.server.ThreadingHTTPServer):
+    """An embedding provider that answers every call after `delay` seconds with
+    a vector seeded by the text."""
+
+    daemon_threads = True
+
+    def __init__(self, delay, dimensions):
+        super().__init__(("127.0.0.1", 0), ProviderHandler)
+        self.delay, self.dimensions = delay, dimensions
+        self.calls, self.lock = 0, threading.Lock()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    @property
+    def endpoint(self):
+        return "http://127.0.0.1:%d/v1" % self.server_address[1]
+
+
+class ProviderHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, value):
+        body = json.dumps(value).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply({"data": [{"id": "caller-supplied"}]})
+
+    def do_POST(self):
+        with self.server.lock:
+            self.server.calls += 1
+        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(self.server.delay)
+        data = []
+        for n, text in enumerate(call["input"]):
+            seed = int.from_bytes(text.encode()[:8].ljust(8, b"\0"), "little")
+            vector = np.random.default_rng(seed).standard_normal(self.server.dimensions)
+            embedding = [round(float(v), 6) for v in vector]
+            data.append({"index": n, "embedding": embedding})
+        self.reply({"model": call["model"], "data": data})
+
+
 def write_config(
     work,
     writer_address,
@@ -367,6 +427,7 @@ def write_config(
     memory_max_bytes,
     keys,
     step_max_duration,
+    provider,
 ):
     config = work / "fyrr.toml"
     maintenance = (
@@ -382,11 +443,15 @@ def write_config(
         for name, key, env in subject_keys()
         if env in keys["env"]
     )
+    live = ""
+    if provider:
+        live = "reader_live = true\n"
+        live += "spend = { limit_microusd = 1000000000, max_call_microusd = 1 }\n"
     config.write_text(
         '[namespace]\nname = "%s"\n[namespace.attributes]\nparity = "string"\n'
         '[storage]\nuri = "file://%s"\n'
-        '[embedding]\nendpoint = "http://127.0.0.1:9/v1"\nmodel = "caller-supplied"\n'
-        "dimensions = %d\n"
+        '[embedding]\nendpoint = "%s"\nmodel = "caller-supplied"\n'
+        "dimensions = %d\n%s"
         '[identity]\nhashing_key = { env = "FYRR_BENCH_HASHING_KEY" }\n'
         'encryption_key = { env = "FYRR_BENCH_ENCRYPTION_KEY" }\n'
         "[namespace.write_api]\nopen = false\n"
@@ -402,7 +467,9 @@ def write_config(
         % (
             NAMESPACE,
             work / "storage",
+            provider.endpoint if provider else "http://127.0.0.1:9/v1",
             keys["dimensions"],
+            live,
             subjects,
             admin,
             maintenance,
@@ -428,6 +495,9 @@ class Run:
         self.reader_address = free_address()
         self.metrics_address = free_address()
         self.children = []  # every process started and not yet reaped
+        self.provider = None
+        if args.provider_delay is not None:
+            self.provider = Provider(args.provider_delay / 1000, secrets_["dimensions"])
 
     def base(self, memory_max_bytes):
         config = write_config(
@@ -438,6 +508,7 @@ class Run:
             memory_max_bytes,
             self.secrets,
             self.args.maintain_step,
+            self.provider,
         )
         return [self.binary, "--config", str(config)]
 
@@ -706,6 +777,8 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                     entry["error"] = error
                 else:
                     entry["telemetry"] = answer["metadata"]["telemetry"]
+                    if answer["metadata"].get("degraded"):
+                        entry["degraded"] = answer["metadata"]["degraded"]
                 now = storage_counters(run.metrics_address)
                 entry["storage_requests_and_bytes"] = {
                     k: now[k] - counters[k] for k in now
@@ -770,9 +843,20 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                     "native_cache_degraded": out["warming"]["native_cache_degraded"],
                 }
             for lane in LANES if warmed else ():
-                times, telemetry, failed = [], [], 0
-                for n in range(1, args.queries + 1):
-                    answer, took, error = search(lane, n)
+                times, telemetry, failed, degraded = [], [], 0, 0
+                before = storage_counters(run.metrics_address)
+                with concurrent.futures.ThreadPoolExecutor(args.clients) as clients:
+                    sent = [
+                        clients.submit(search, lane, n)
+                        for n in range(1, args.queries + 1)
+                    ]
+                for n, done in enumerate(sent, 1):
+                    try:
+                        answer, took, error = done.result()
+                    except Exception as crash:
+                        raise SystemExit(
+                            "%s %s query %d: client failed: %r" % (subject, lane, n, crash)
+                        ) from crash
                     if error:
                         failed += 1
                         errors.append(
@@ -781,12 +865,30 @@ def arm(run, corpus, memory_max_bytes, vectors, texts, stored, arms):
                         continue
                     times.append(took)
                     telemetry.append(answer["metadata"]["telemetry"])
+                    # A lexical answer in place of a hybrid one: the provider
+                    # failed or timed out, or the query had no slot back in time.
+                    # Without --provider-delay, live embedding is off and every
+                    # `fts` answer is marked degraded: its count is the queries.
+                    if answer["metadata"].get("degraded"):
+                        degraded += 1
                     if lane == "dense":
                         answers[(subject, n)] = ids(answer)
-                case = {"lane": lane, "errors": failed}
+                # Only this lane's queries run meanwhile, so the change of the
+                # reader's counters is theirs: a mirror hit is one read
+                # (`get_opts`) served from the mirror (#1072).
+                after = storage_counters(run.metrics_address)
+                case = {"lane": lane, "errors": failed, "degraded": degraded}
+                case["storage_requests_and_bytes"] = {
+                    k: after[k] - before[k] for k in after
+                }
                 if times:
                     case.update(summary(times))
                     case["telemetry_median"] = telemetry_medians(telemetry)
+                    case["mirror_hits_per_query"] = round(
+                        case["storage_requests_and_bytes"]["mirror_hits_total"]
+                        / (len(times) + failed),
+                        1,
+                    )
                 out["warm"].append(case)
                 print(
                     "warm %s %s %s" % (subject, lane, case.get("p50_ms")),
@@ -1267,8 +1369,68 @@ def exact_top(stored, unit, every):
     return best_row.tolist()
 
 
+def at_least(minimum):
+    """An argparse type: an integer not below `minimum`."""
+
+    def parse(text):
+        value = int(text)
+        if value < minimum:
+            raise argparse.ArgumentTypeError("must be at least %d" % minimum)
+        return value
+
+    parse.__name__ = "int"
+    return parse
+
+
+def incomplete(arms, provider):
+    """Each subject of each arm without an answer to every query: not run, not
+    served (`ready_error`), not warm (`warm_skipped`), a first query that
+    failed, or warm queries that failed. With a `provider`, an answer marked
+    degraded is missing too: it is the lexical answer, not the hybrid one."""
+    missing = []
+    for arm_ in arms:
+        memory = arm_["memory_max_bytes"]
+        seen = {out["subject"] for out in arm_["subjects"]}
+        missing += [
+            "%s at %d: not run" % (subject, memory)
+            for subject, _ in SUBJECTS
+            if subject not in seen
+        ]
+        for out in arm_["subjects"]:
+            reasons = [key for key in ("ready_error", "warm_skipped") if key in out]
+            reasons += [
+                "first %s failed" % entry["lane"]
+                for entry in out.get("first", ())
+                if "error" in entry
+            ]
+            if provider:
+                reasons += [
+                    "first %s degraded" % entry["lane"]
+                    for entry in out.get("first", ())
+                    if entry.get("degraded")
+                ]
+            reasons += [
+                "%s errors" % case["lane"] for case in out.get("warm", ()) if case["errors"]
+            ]
+            if provider:
+                reasons += [
+                    "%s degraded answers" % case["lane"]
+                    for case in out.get("warm", ())
+                    if case["degraded"]
+                ]
+            if reasons:
+                missing.append(
+                    "%s at %d: %s" % (out["subject"], memory, ", ".join(reasons))
+                )
+    return missing
+
+
 def table(report):
-    print("\nwarm latency (ms), %d queries each" % report["queries"], file=sys.stderr)
+    print(
+        "\nwarm latency (ms), %d queries each, %d at once, provider delay %s ms"
+        % (report["queries"], report["clients"], report["provider_delay_ms"]),
+        file=sys.stderr,
+    )
     for arm_ in report["arms"]:
         print("memory_max_bytes %d" % arm_["memory_max_bytes"], file=sys.stderr)
         for out in arm_["subjects"]:
@@ -1303,13 +1465,14 @@ def table(report):
                 print("  warm skipped: %s" % out["warm_skipped"], file=sys.stderr)
             for case in out["warm"]:
                 print(
-                    "  %-7s p50 %8s p95 %8s p99 %8s errors %d"
+                    "  %-7s p50 %8s p95 %8s p99 %8s errors %d degraded %d"
                     % (
                         case["lane"],
                         case.get("p50_ms"),
                         case.get("p95_ms"),
                         case.get("p99_ms"),
                         case["errors"],
+                        case["degraded"],
                     ),
                     file=sys.stderr,
                 )
@@ -1321,7 +1484,7 @@ def main():
     parser.add_argument("--rows", type=int, default=3000000)
     parser.add_argument("--dimensions", type=int, default=128)
     parser.add_argument(
-        "--queries", type=int, default=100, help="warm queries per case"
+        "--queries", type=at_least(1), default=100, help="warm queries per case"
     )
     parser.add_argument(
         "--memory",
@@ -1348,6 +1511,14 @@ def main():
     )
     parser.add_argument("--reuse", help="a kept namespace: skip the load")
     parser.add_argument(
+        "--clients", type=at_least(1), default=1, help="warm queries sent at once"
+    )
+    parser.add_argument(
+        "--provider-delay",
+        type=at_least(0),
+        help="serve query embeddings after this many ms, with embedding.reader_live",
+    )
+    parser.add_argument(
         "--authorization",
         action="store_true",
         help="measure the authorization work of #750 instead of the arms",
@@ -1364,6 +1535,11 @@ def main():
         help="with --authorization: filtered dense and hybrid queries per subject",
     )
     args = parser.parse_args()
+    if args.authorization and args.clients != 1:
+        parser.error("--authorization sends its queries one at a time: --clients 1")
+    if args.authorization and args.provider_delay is not None:
+        # Its first text query measures the mask build alone, with no provider.
+        parser.error("--authorization measures no provider: no --provider-delay")
     if args.rows % WRITE_ROWS and args.rows > WRITE_ROWS:
         raise SystemExit("--rows must be a multiple of %d" % WRITE_ROWS)
 
@@ -1444,6 +1620,9 @@ def main():
             "rows": args.rows,
             "dimensions": args.dimensions,
             "queries": args.queries,
+            "clients": args.clients,
+            "provider_delay_ms": args.provider_delay,
+            "provider_calls": run.provider.calls if run.provider else None,
             "version": version,
             "commit": commit,
             "machine": {
@@ -1458,6 +1637,15 @@ def main():
         authorization_table(report["authorization"])
     else:
         table(report)
+    # A missing sample is a busy or late answer, or a subject not measured: the
+    # measurement of concurrent clients or of a slow provider is void without it.
+    missing = []
+    if not args.authorization and (args.clients > 1 or args.provider_delay is not None):
+        missing = incomplete(report["arms"], run.provider is not None)
+    if run.provider and not run.provider.calls:
+        missing.append("the provider was never called")
+    if missing:
+        raise SystemExit("samples missing: " + "; ".join(missing))
 
 
 if __name__ == "__main__":

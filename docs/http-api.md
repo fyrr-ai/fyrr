@@ -22,7 +22,8 @@
 
 [`schemas/openapi.json`](../schemas/openapi.json) describes these routes and the
 [write route](#write-documents) as OpenAPI 3.1; it ships in the release as
-`fyrr-openapi-<version>.json`.
+`fyrr-openapi-<version>.json`. A string bound of a request body is enforced
+in UTF-8 bytes: the `x-maxUtf8Bytes` beside each `maxLength`.
 
 The [API reference](api-reference.md) lists every route with the process that
 serves it, the role it needs, and its body and answer. This page describes the
@@ -83,9 +84,10 @@ curl https://fyrr.example.com/v1/namespaces/main/query \
 The body is one JSON object, at most 1 MiB, with the arguments of the tool
 and no wrapper. Arguments outside the tool's schema or limits, and bodies
 that are not such an object, answer `400 invalid_argument`; nothing is
-clamped. A `200` body is the tool's `structuredContent`, with the same
-`metadata` as over MCP. A request that the caller drops before the answer
-is cancelled like a cancelled MCP call.
+clamped. So does a body in which an object, at any depth, names a member
+twice, such as `{"limit": 1, "limit": 1000}`. A `200` body is the tool's
+`structuredContent`, with the same `metadata` as over MCP. A request that
+the caller drops before the answer is cancelled like a cancelled MCP call.
 
 A request is checked in this order: `Host` and `Origin`, the
 [limits](#limits), the bearer token, the role and `namespace_prefix` of an
@@ -787,18 +789,29 @@ other errors are those of [`query`](#errors).
 ## Errors
 
 The ten tool error codes of [MCP tools](mcp-tools.md#errors) map to these
-statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` and nothing else.
+statuses, and the boundary adds `forbidden`. The body is `{"error":"<code>"}` and nothing else,
+except that a `400 invalid_argument` to a JSON body of `query`, `fetch`, `aggregate` or
+`recall` carries `member` when the failed member can be named, as the
+[MCP tool error](mcp-tools.md#errors) does: its path in the route's request schema, such as
+`{"error":"invalid_argument","member":"caps[1].max"}`. It is never a value of the body.
+When several members fail, the first of them in the body is named:
+`{"limit":"x","offset":"x"}` names `limit`, and `{"offset":"x","limit":"x"}` names `offset`.
+When a `boosts` term does not decode, only the term, such as `boosts[0]`, its unknown
+`function`, as `boosts[0].function`, or a member its `function` lacks, such as
+`boosts[0].origin`, is named. A term that decodes but holds a value
+out of range names that member, such as `boosts[0].weight` or `boosts[0].midpoint`, and a
+wrong number of terms names `boosts`. A body that is not JSON names nothing.
 
 | Code | Status | When |
 | --- | --- | --- |
 | `invalid_argument` | `400` | The body or its arguments are invalid. `404` when `{namespace}` is not a namespace name. |
 | `authorization_unavailable` | `503` | The caller's identity or policy cannot be decided. |
-| `storage_unavailable` | `503` | Storage could not be read, or the head check of a [`strong`](#consistency) request failed. |
+| `storage_unavailable` | `503` | Storage could not be read, the head check of a [`strong`](#consistency) request failed, or another internal failure that no code here names, such as an embedding provider or a publication fault. The reader's log names that failure ([Monitoring](operations.md#monitoring)). |
 | `incompatible_index` | `503` | The published index does not match this reader. |
 | `deadline_exceeded` | `408` | The deadline passed, in the queue or while executing. |
 | `cancelled` | `499` | The request was cancelled; the caller has normally gone. |
-| `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject or its content version changed. |
-| `busy` | `503` | The in-flight limit, the concurrency cap or the queue is exhausted. |
+| `stale_cursor` | `409` | The `fetch` cursor is expired, belongs to another subject, its content version changed, or was issued by another release of the reader. |
+| `busy` | `503` | The limit of cancellation notices, the concurrency cap or the queue is exhausted. |
 | `rate_limited` | `429` | A per-user or per-group request limit was reached. |
 | `scan_limit_exceeded` | `400` | An `aggregate` matches more than `reader.filter_count_max_rows` readable rows. The same request fails again: narrow its filter. |
 | `embedding_provider_refused` | `424` | An `exact` query whose text the embedding provider refused (`400`, `401`, `403`, `404` or `422`): its endpoint, model or key in `[embedding]` is wrong, and the same request fails again until it is fixed. Without `exact` the query answers from the lexical lane, with `degraded: ["dense"]`. |
@@ -817,8 +830,8 @@ The listener bounds every route, `/mcp` included:
 
 | Limit | Value | Beyond it |
 | --- | --- | --- |
-| Open connections | 64 | The connection is closed at accept. |
-| Requests in flight | 64 | `503 busy`. Cancellation notices to `/mcp` have their own 8. |
+| Open connections, each serving one request at a time (HTTP/1) | 64 | The connection is closed at accept. |
+| Cancellation notices to `/mcp` in flight | 8 | `503 busy`. |
 | Concurrently executing requests | `reader.concurrency` (default 8), with an equal queue | `503 busy`. |
 | Body | 1 MiB | `413 invalid_argument`. |
 | Headers | 64 fields, 32 KiB | `431` (see below). |
@@ -887,7 +900,10 @@ curl https://writer.example.com/v1/namespaces/main/documents \
        "deletes":["a0"]}'
 ```
 
-The body is one JSON object (`application/json`, no `Content-Encoding`):
+The body is one JSON object (`application/json`, no `Content-Encoding`).
+A body in which an object, at any depth, names a member twice, such as a row
+`{"id": "a", "text": "t", "text": "u"}`, answers `400 body_invalid`; no
+value of the two is written.
 
 | Key | Meaning |
 | --- | --- |
@@ -1095,7 +1111,7 @@ request was accepted does not cancel it.
 | `request_timeout` | `408` | The body of the request stopped arriving: the idle limit of the write route, 5 seconds for the body of `PATCH` and `DELETE` of a namespace. |
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |
-| `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `readers_not_enforced`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_name_invalid`, `attribute_name_reserved`, `attribute_limit_exceeded` (the name of an [inferred](tuning.md#inferred-attributes) attribute, or one too many), `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | The body or a row is invalid, or the settings of a namespace to be created are (a schema that is too large or has a bad name, and a `rerank` where the process has no `[namespace.rerank]`, included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings, `null` included; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid`. `readers_not_enforced` is a list of strings in an open namespace, also an empty one: every subject reads every row there, so leave `readers` out or create the namespace with `"write_api": {"open": false}`. |
+| `schema_change_with_rows`, `body_invalid`, `empty_request`, `id_missing`, `duplicate_id`, `text_missing`, `readers_invalid`, `readers_not_enforced`, `vector_invalid`, `vector_not_patchable`, `text_not_patchable`, `embedding_not_configured`, `document_invalid`, `condition_invalid`, `filter_invalid`, `settings_invalid`, `attribute_name_invalid`, `attribute_name_reserved`, `attribute_limit_exceeded` (the name of an [inferred](tuning.md#inferred-attributes) attribute, or one too many), `attribute_undeclared` (a value that infers no type, or a namespace with no publication yet, [inference](tuning.md#inferred-attributes)) and the value codes of [tuning](tuning.md#namespaceattributes) (`attribute_type_mismatch`, `attribute_value_invalid`, `attribute_value_too_large`) | `400` | The body or a row is invalid (an object that names a member twice, at any depth, included: `body_invalid`), or the settings of a namespace to be created are (a schema that is too large or has a bad name, and a `rerank` where the process has no `[namespace.rerank]`, included: `settings_invalid`). `readers_invalid` is a `readers` that is not a list of strings, `null` included; a list with a token that is not a valid `usr:<id>` or `grp:<id>` is `document_invalid`. `readers_not_enforced` is a list of strings in an open namespace, also an empty one: every subject reads every row there, so leave `readers` out or create the namespace with `"write_api": {"open": false}`. |
 | `namespace_read_only`, `namespace_settings_fixed`, `namespace_not_writable`, `namespace_not_empty`, `namespace_changed`, `rejected` | `409` | The namespace is [frozen](#freezing-a-namespace), has other settings, takes its documents from connectors, is to be created over objects that a deleted namespace left ([delete it](#deleting-a-namespace) again; while a deletion runs, the answer is `503 unavailable`), was replaced by another while the request was prepared, or the committer refused the request (nothing of it is applied). |
 | `conditional_delete_unsupported`, `namespace_not_empty` | `409` | Of the `DELETE` of a namespace: the store has no conditional delete, and nothing is deleted; or a listed object is not removed by a delete ([failures](cli.md#namespace-deletion-failures)). |
 | `namespace_layout_old`, `storage_root_old` | `409` | The namespace or the local storage root was written under an older contract major; recreate it ([compatibility](operations.md#compatibility)). Not retried: no `Retry-After`. |

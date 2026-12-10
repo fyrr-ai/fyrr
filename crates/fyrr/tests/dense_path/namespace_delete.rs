@@ -562,7 +562,10 @@ async fn delete_ends_when_a_listed_key_is_not_removed_on_local_storage() {
 #[tokio::test]
 #[ignore = "real writer HTTP namespace deletion on local storage"]
 async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage() {
+    use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
+    use super::scim::{OP_TOKEN, SCIM_TOKEN, user};
     use futures::TryStreamExt;
+    use std::sync::atomic::Ordering::SeqCst;
     use std::time::Duration;
     let (_, commit, root) = without_sources();
     let config = fyrr_core::config::load(&commit).unwrap().config;
@@ -577,34 +580,65 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         format!(
             "{text}\n[[identity.api_keys]]\nname='delete-admin-q7x'\nkey={{env='FYRR_TEST_DELETE_ADMIN'}}\nroles=['admin']\n\
              [[identity.api_keys]]\nname='delete-read-q7x'\nkey={{env='FYRR_TEST_DELETE_READ'}}\nreaders=['usr:u0']\n\
+             [identity.directory]\nprovider='scim'\nissuer='https://issuer.one'\nverified_domains=['example.test']\n\
+             credentials={{env='SCIM_TOKEN'}}\nsync_interval='5m'\n\
              [writer.commit]\ncoalescing_timer='10m'\n# fyrr-test-lease-ttl = 3s\n[writer.serve.admin]\nlisten='{address}'\n\
              operator_token={{env='FYRR_TEST_DELETE_OPERATOR'}}\n"
         ),
     )
     .unwrap();
-    let keys = |command: &mut Command| {
-        command
+    let keys = |config: &Path| {
+        let published = hosts::host_command(config)
+            .args(["writer", "keys"])
             .env("FYRR_TEST_DELETE_ADMIN", &admin)
             .env("FYRR_TEST_DELETE_READ", &reader)
-            .env(
-                "FYRR_TEST_DELETE_OPERATOR",
-                "owned-fixture-operator-token-only",
-            )
+            .env("FYRR_TEST_DELETE_OPERATOR", OP_TOKEN)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(published.status.success(), "{}", report(&published));
     };
-    let published = keys(hosts::host_command(&commit).args(["writer", "keys"]));
-    assert!(published.status.success(), "{}", report(&published));
+    keys(&commit);
+    // While `hold` is set, the service's reads of the published keys are
+    // counted, and each is answered only once `release` is set.
+    let (hold, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let held = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (holding, released, counted) = (hold.clone(), release.clone(), held.clone());
+    let hook: BoundaryHook = Arc::new(move |request, _, after| {
+        if after
+            && request.starts_with("GET ")
+            && request.contains("/api-keys.json ")
+            && holding.load(SeqCst)
+        {
+            counted.fetch_add(1, SeqCst);
+            while !released.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        false
+    });
+    let endpoint = std::env::var("FYRR_TEST_S3_ENDPOINT").unwrap();
+    let (proxy, _proxy) = proxy_at_boundary(endpoint, Arc::new(AtomicBool::new(false)), hook);
+    // A held read is let go before the proxy's workers are joined, also on failure.
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    let _release = Release(release.clone());
+    let served = proxied(&commit, &proxy);
     let stderr = root.join("service.stderr");
     let mut service = Service(
-        hosts::worker_command(&commit)
+        hosts::worker_command(&served)
             .args(["writer", "serve", "--jobs", "1"])
             .env("FYRR_TEST_DELETE_ADMIN", &admin)
             .env("FYRR_TEST_DELETE_READ", &reader)
-            .env(
-                "FYRR_TEST_DELETE_OPERATOR",
-                "owned-fixture-operator-token-only",
-            )
+            .env("FYRR_TEST_DELETE_OPERATOR", OP_TOKEN)
+            .env("SCIM_TOKEN", SCIM_TOKEN)
             .stdout(std::fs::File::create(root.join("service.stdout")).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap())
             .spawn()
@@ -622,7 +656,7 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         async || {
             let probe = client
                 .get(format!("http://{address}/admin/status"))
-                .bearer_auth("owned-fixture-operator-token-only");
+                .bearer_auth(OP_TOKEN);
             let status = ready_request(&mut service.0, &stderr, probe).await;
             status.filter(|status| status.is_success()).ok_or(status)
         },
@@ -651,6 +685,112 @@ async fn http_delete_needs_an_admin_key_and_the_repeated_name_on_local_storage()
         refused(client.delete(&url).bearer_auth(&reader).json(&body)).await,
         (403, json!({"error": "forbidden"}))
     );
+    // A key that is not published takes none of the listener's capacity, which
+    // SCIM and the operator's routes share: while more requests with one than
+    // the listener has capacity wait for a read of the keys, a SCIM write and
+    // an operator request are served, and each of them is unauthorized.
+    let unknown = format!("fyrr_key_{:064}", 3);
+    // Each request goes over a connection of its own, and `written` counts it
+    // once all of it is written to the socket; its answer is read after that.
+    let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let delete = || {
+        let content = body.to_string();
+        let request = format!(
+            "DELETE /v1/namespaces/{name} HTTP/1.1\r\nhost: {address}\r\n\
+             authorization: Bearer {unknown}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{content}",
+            content.len()
+        );
+        let written = written.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            written.fetch_add(1, SeqCst);
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).await.unwrap();
+            let status = answer.split(' ').nth(1).unwrap().parse::<u16>().unwrap();
+            let json = &answer[answer.find('{').unwrap()..=answer.rfind('}').unwrap()];
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(json).unwrap(),
+            )
+        })
+    };
+    hold.store(true, SeqCst);
+    let mut waiting = vec![delete()];
+    wait_until_async(
+        "a read of the keys is held",
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        async || match held.load(SeqCst) {
+            0 => Err(0),
+            reads => Ok(reads),
+        },
+    )
+    .await;
+    waiting.extend((1..16).map(|_| delete()));
+    wait_until_async(
+        "the 16 requests are written to their sockets",
+        Duration::from_secs(10),
+        Duration::from_millis(10),
+        async || match written.load(SeqCst) {
+            16 => Ok(()),
+            count => Err(count),
+        },
+    )
+    .await;
+    let scim = async {
+        let answer = client
+            .post(format!("http://{address}/scim/v2/Users"))
+            .bearer_auth(SCIM_TOKEN)
+            .json(&user("held@example.test"))
+            .send()
+            .await
+            .unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    };
+    let operator = status(
+        client
+            .get(format!("http://{address}/admin/status"))
+            .bearer_auth(OP_TOKEN),
+    );
+    let (scim, operator) = tokio::join!(scim, operator);
+    assert_eq!(held.load(SeqCst), 1, "the read of the keys is still held");
+    release.store(true, SeqCst);
+    let mut answers = Vec::new();
+    for answer in waiting {
+        answers.push(answer.await.unwrap());
+    }
+    hold.store(false, SeqCst);
+    assert_eq!(scim.0, 201, "{}", scim.1);
+    assert_eq!(operator, 200);
+    let unauthorized = (401, json!({"error": "unauthorized"}));
+    assert!(
+        answers.iter().all(|answer| *answer == unauthorized),
+        "{answers:?}"
+    );
+    // The held read answered the first request, and the 15 others, all
+    // written while it was held, shared the one read after it.
+    assert_eq!(held.load(SeqCst), 2, "reads of the keys");
+    // A key published keys no longer hold is refused at the next request.
+    let without_admin = commit.with_file_name("without-admin.toml");
+    std::fs::write(
+        &without_admin,
+        std::fs::read_to_string(&commit).unwrap().replace_exactly(
+            "[[identity.api_keys]]\nname='delete-admin-q7x'\nkey={env='FYRR_TEST_DELETE_ADMIN'}\nroles=['admin']\n",
+            "",
+            1,
+        ),
+    )
+    .unwrap();
+    keys(&without_admin);
+    let another = json!({"namespace": "another"});
+    assert_eq!(
+        refused(client.delete(&url).bearer_auth(&admin).json(&another)).await,
+        unauthorized
+    );
+    keys(&commit);
     assert_eq!(
         refused(client.delete(&url).bearer_auth(&admin)).await,
         (400, json!({"error": "body_invalid"})),

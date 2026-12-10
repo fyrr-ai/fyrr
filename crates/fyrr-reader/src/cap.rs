@@ -4,7 +4,8 @@ use crate::error::*;
 use crate::retrieval::{Bonus, Candidate, Selection, ValueCap as Cap, lane_row_ids};
 use crate::search::{PreparedReader, ids, strings};
 use fyrr_core::attributes::AttributeType;
-use fyrr_core::mcp::{SearchInput, ValueCap};
+use fyrr_core::http_api::QueryRequest;
+use fyrr_core::mcp::ValueCap;
 
 // shortcut: only text values can be capped; cap a number or a flag when a request needs it.
 /// The columns of a document, besides the declared `string` attributes, that a
@@ -36,7 +37,7 @@ pub(crate) fn check(reader: &PreparedReader, caps: Option<&[ValueCap]>) -> Resul
 /// may read: `rows_by_id` refuses any other row.
 pub(crate) async fn ranking_inputs(
     reader: &PreparedReader,
-    args: &SearchInput,
+    args: &QueryRequest,
     lanes: [&[Candidate]; 2],
 ) -> Result<(Bonus, Selection)> {
     let mut selection = Selection {

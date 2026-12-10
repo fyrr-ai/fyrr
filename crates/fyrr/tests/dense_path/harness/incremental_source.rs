@@ -145,9 +145,15 @@ pub(super) async fn envelopes(config: &Path) -> Vec<(object_store::path::Path, P
         .map(|object| object.location);
     let mut out = Vec::new();
     for path in paths {
-        let envelope = fyrr_reader::storage::read_contract(store.as_ref(), &path)
-            .await
-            .unwrap();
+        let envelope = match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
+            Ok(envelope) => envelope,
+            // A writer service running beside the test deletes the envelopes it
+            // is done with: one listed a moment ago may be gone.
+            Err(error) => match store.head(&path).await {
+                Err(object_store::Error::NotFound { .. }) => continue,
+                _ => panic!("{path}: {error:?}"),
+            },
+        };
         out.push((path, envelope));
     }
     out

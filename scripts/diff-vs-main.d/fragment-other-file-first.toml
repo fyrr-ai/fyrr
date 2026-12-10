@@ -1,0 +1,29 @@
+# #1115: the same in a first publication of connectors. Main's bulk check reads
+# the named file (gone) and fails the commit (`changed_row_scan_failed`), and
+# every later commit the same way: the first publication never happens. The
+# branch rejects the one envelope on its own, and the others publish.
+
+[[expect]]
+match = '^first publication with a fragment naming another file \| '
+why = "main exits 1 with changed_row_scan_failed and publishes nothing; the branch rejects env:allowed/content/1/0 (a rejection marker) and publishes the other three envelopes"
+required = true
+
+[[expect]]
+match = '^commit after \| '
+why = "main fails again the same way; the branch's namespace is published and the commit is idle"
+required = true
+
+[fixture]
+documents = 1
+publish = false
+
+[[step]]
+name = "first publication with a fragment naming another file"
+host = "commit"
+run = ["writer", "commit"]
+storage = [{ do = "replace", target = "envelopes/env:allowed/content/", set = { "payload.fragments.*.lance_fragment.files.*.path" = "missing.lance" } }]
+
+[[step]]
+name = "commit after"
+host = "commit"
+run = ["writer", "commit"]

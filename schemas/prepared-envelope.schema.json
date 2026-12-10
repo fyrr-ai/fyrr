@@ -510,7 +510,10 @@
       "additionalProperties": false,
       "properties": {
         "field": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-maxUtf8Bytes": 128
         },
         "op": {
           "$ref": "#/$defs/Op"
@@ -563,7 +566,7 @@
           "description": "Data files, relative to the namespace dataset root."
         },
         "lance_fragment": {
-          "description": "Lance's own fragment description, opaque to fyrr."
+          "description": "Lance's own fragment description. The committer refuses one that reads\nany file but `files`, in their order, or has a base path, a deletion file\nor an overlay."
         },
         "digest": {
           "type": "string",

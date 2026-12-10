@@ -1,15 +1,98 @@
 //! Outbound provider calls (OIDC keys, embeddings, reranking): bounded
 //! response bodies and fail-closed spend reservations.
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
+/// Maximum per-runtime HTTP clients held for one provider configuration.
+/// Exceeds the configured namespace plus dynamic open namespaces so active
+/// runtimes do not evict each other while closed runtimes age out.
+const MAX_RUNTIME_CLIENTS: usize = 16;
+
+fn current_runtime() -> Option<tokio::runtime::Id> {
+    tokio::runtime::Handle::try_current()
+        .ok()
+        .map(|handle| handle.id())
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ClientKind {
+    Embedding(std::time::Duration),
+    Rerank,
+}
+impl ClientKind {
+    fn build(self) -> Option<reqwest::Client> {
+        match self {
+            Self::Embedding(timeout) => crate::embedding::EmbeddingClient::http(timeout),
+            Self::Rerank => crate::rerank::Reranker::http(),
+        }
+    }
+}
+
+/// Outbound `reqwest::Client` pool scoped by Tokio runtime.
+///
+/// Hyper drives each pooled keep-alive connection on the runtime that opened
+/// it; sharing one `reqwest::Client` across namespace scheduler runtimes lets
+/// an evicted namespace's runtime shutdown break another namespace's pooled
+/// connection. Keeping one client per runtime preserves connection reuse
+/// within a runtime while isolating independent scheduler runtimes.
+#[derive(Debug)]
+pub(crate) struct RuntimeHttp {
+    kind: ClientKind,
+    clients: std::sync::Mutex<VecDeque<(Option<tokio::runtime::Id>, reqwest::Client)>>,
+}
+impl RuntimeHttp {
+    pub(crate) fn new_embedding(timeout: std::time::Duration) -> Option<Self> {
+        Self::new(ClientKind::Embedding(timeout))
+    }
+    pub(crate) fn new_rerank() -> Option<Self> {
+        Self::new(ClientKind::Rerank)
+    }
+    fn new(kind: ClientKind) -> Option<Self> {
+        let initial = kind.build()?;
+        let mut clients = VecDeque::with_capacity(1);
+        clients.push_back((current_runtime(), initial));
+        Some(Self {
+            kind,
+            clients: std::sync::Mutex::new(clients),
+        })
+    }
+    pub(crate) fn client(&self) -> Option<reqwest::Client> {
+        let runtime = current_runtime();
+        let mut clients = crate::sync::lock(&self.clients);
+        if let Some(index) = clients.iter().position(|(id, _)| *id == runtime) {
+            let entry = clients.remove(index)?;
+            let client = entry.1.clone();
+            clients.push_back(entry);
+            return Some(client);
+        }
+        drop(clients);
+        let built = self.kind.build()?;
+        let mut clients = crate::sync::lock(&self.clients);
+        if let Some(index) = clients.iter().position(|(id, _)| *id == runtime) {
+            let entry = clients.remove(index)?;
+            let client = entry.1.clone();
+            clients.push_back(entry);
+            return Some(client);
+        }
+        let evicted = (clients.len() >= MAX_RUNTIME_CLIENTS)
+            .then(|| clients.pop_front())
+            .flatten();
+        clients.push_back((runtime, built.clone()));
+        drop(clients);
+        drop(evicted);
+        Some(built)
+    }
+}
+
 /// The paid calls a reader process has reserved, whichever namespace makes them:
-/// the spend limits are per process. So are the HTTP clients that make them: the
-/// namespaces of a process share their connections to the embedding provider and
-/// one reranker (#922). Each namespace still checks the model and caches its
-/// queries itself.
+/// the spend limits and reranker handle are per process, while outbound HTTP
+/// connection pools are scoped per Tokio runtime (`RuntimeHttp`) so shutting
+/// down one namespace's scheduler runtime cannot break another runtime's pooled
+/// keep-alive connections (#922, #1197). Each namespace caches its queries
+/// itself; no query checks the model (see `EmbeddingClient::embed`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Spent {
     pub(crate) embedding: Arc<AtomicU64>,
@@ -19,16 +102,16 @@ pub(crate) struct Spent {
 
 #[derive(Debug, Default)]
 struct Clients {
-    /// The embedding provider's HTTP clients, by the one setting they are built
-    /// with: the timeout of an attempt.
-    embedding: std::sync::Mutex<Vec<(std::time::Duration, reqwest::Client)>>,
+    /// The embedding provider's per-runtime HTTP client pools, by the one
+    /// setting they are built with: the timeout of an attempt.
+    embedding: std::sync::Mutex<Vec<(std::time::Duration, Arc<RuntimeHttp>)>>,
     /// The live reranker; one that no publication holds any more is built again.
     reranker: std::sync::Mutex<std::sync::Weak<crate::rerank::Reranker>>,
 }
 
 impl Spent {
     /// A namespace's query embeddings, charged to `memory` and this process's
-    /// spend, over the process's HTTP client of their timeout.
+    /// spend, over the process's per-runtime HTTP client pool of their timeout.
     pub(crate) fn query_embeddings(
         &self,
         config: &fyrr_core::config::EmbeddingConfig,
@@ -39,13 +122,19 @@ impl Spent {
             memory,
             self.embedding.clone(),
             |timeout| {
+                {
+                    let clients = crate::sync::lock(&self.clients.embedding);
+                    if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
+                        return Some(client.clone());
+                    }
+                }
+                let built = Arc::new(RuntimeHttp::new_embedding(timeout)?);
                 let mut clients = crate::sync::lock(&self.clients.embedding);
                 if let Some((_, client)) = clients.iter().find(|(each, _)| *each == timeout) {
                     return Some(client.clone());
                 }
-                let client = crate::embedding::EmbeddingClient::http(timeout)?;
-                clients.push((timeout, client.clone()));
-                Some(client)
+                clients.push((timeout, built.clone()));
+                Some(built)
             },
         )
     }

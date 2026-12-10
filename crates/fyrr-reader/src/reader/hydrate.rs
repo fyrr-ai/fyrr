@@ -27,6 +27,8 @@ struct RenderedHits {
     hits: Vec<SearchHit>,
     omitted_bytes: u64,
     excerpt_jobs: Vec<ExcerptJob>,
+    /// The query terms of each hit with an excerpt, which its highlights mark.
+    terms: Vec<Option<Arc<crate::excerpt::Terms>>>,
 }
 
 /// A row's stored metadata as a hit reads it, in one pass: the record revision
@@ -261,10 +263,7 @@ impl PreparedReader {
             self.stage(&mut telemetry, "hydration", start, before);
             let (start, before) = (Instant::now(), self.mirror.counters());
             let scores = fields.is_some_and(|fields| fields.scores);
-            let queries: Vec<(&str, u64)> = selected
-                .iter()
-                .map(|hit| (hit.query, hit.candidate.row_id))
-                .collect();
+            let row_ids: Vec<u64> = selected.iter().map(|hit| hit.candidate.row_id).collect();
             let mut rendered = self.render_hits(selected, &mut rows, scores)?;
             if !rendered.excerpt_jobs.is_empty() {
                 let text = strings(
@@ -315,27 +314,19 @@ impl PreparedReader {
                 }
             }
             if fields.is_some_and(|fields| fields.highlights) {
-                let mut tokenizer = self
-                    .tokenizers
-                    .get(&self.config.namespace.settings.analyzer)
-                    .map_err(|_| ConfigurationInvalid)?
-                    .box_clone();
-                for (hit, (query, row_id)) in rendered.hits.iter_mut().zip(queries) {
+                for ((hit, terms), row_id) in
+                    rendered.hits.iter_mut().zip(&rendered.terms).zip(row_ids)
+                {
                     // A hit of another output has no text to read.
-                    if let Some(excerpt) = &mut hit.excerpt {
+                    if let (Some(excerpt), Some(terms)) = (&mut hit.excerpt, terms) {
                         let records = strings(
                             rows.text_batch.as_ref().ok_or(StorageUnavailable)?,
                             "searchable_text",
                         )?;
                         let row = rows.text_rows.get(&row_id).ok_or(StorageUnavailable)?;
-                        crate::excerpt::highlight(
-                            tokenizer.as_mut(),
-                            self.config.namespace.settings.analyzer.tokenizer,
-                            query,
-                            records.value(*row),
-                            excerpt,
-                        )
-                        .map_err(|_| ConfigurationInvalid)?;
+                        terms
+                            .highlight(records.value(*row), excerpt)
+                            .map_err(|_| ConfigurationInvalid)?;
                     }
                 }
             }
@@ -508,7 +499,7 @@ impl PreparedReader {
         } = rows;
         let mut hits = Vec::new();
         let mut omitted_bytes = 0u64;
-        let mut excerpt_terms = BTreeMap::new();
+        let mut excerpt_terms: BTreeMap<&str, Arc<crate::excerpt::Terms>> = BTreeMap::new();
         let excerpts = selected
             .iter()
             .filter(|hit| hit.output == OutputMode::Excerpt)
@@ -523,6 +514,7 @@ impl PreparedReader {
             })
             .transpose()?;
         let mut excerpt_jobs = Vec::new();
+        let mut hit_terms = Vec::new();
         for hit in selected {
             let candidate = hit.candidate;
             let (metadata, private) = metadata
@@ -553,18 +545,24 @@ impl PreparedReader {
             {
                 return Err(PublicationRowsInvalid);
             }
-            let excerpt = if hit.output == OutputMode::Excerpt {
-                let terms = match excerpt_terms.entry(hit.query) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Arc::new(
-                        crate::excerpt::Terms::new(
-                            tokenizer.as_deref().ok_or(ConfigurationInvalid)?,
-                            self.config.namespace.settings.analyzer.tokenizer,
-                            hit.query,
-                        )
-                        .map_err(|_| ConfigurationInvalid)?,
-                    )),
-                };
+            let terms = if hit.output == OutputMode::Excerpt {
+                Some(match excerpt_terms.entry(hit.query) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry
+                        .insert(Arc::new(
+                            crate::excerpt::Terms::new(
+                                tokenizer.as_deref().ok_or(ConfigurationInvalid)?,
+                                self.config.namespace.settings.analyzer.tokenizer,
+                                hit.query,
+                            )
+                            .map_err(|_| ConfigurationInvalid)?,
+                        ))
+                        .clone(),
+                })
+            } else {
+                None
+            };
+            let excerpt = if let Some(terms) = &terms {
                 if parallel_excerpts {
                     let row = *text_rows.get(&candidate.row_id).ok_or(StorageUnavailable)?;
                     excerpt_jobs.push((hits.len(), row, terms.clone(), hit.excerpt_chars));
@@ -614,11 +612,13 @@ impl PreparedReader {
                 lexical_score: candidate.lexical.filter(|_| scores),
                 distance: candidate.distance.filter(|_| scores),
             });
+            hit_terms.push(terms);
         }
         Ok(RenderedHits {
             hits,
             omitted_bytes,
             excerpt_jobs,
+            terms: hit_terms,
         })
     }
 }

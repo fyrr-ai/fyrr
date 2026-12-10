@@ -6,7 +6,7 @@ mod embedding;
 #[path = "tests/generations.rs"]
 mod generations;
 
-async fn reader() -> (PreparedReader, SearchInput, Vec<f32>) {
+async fn reader() -> (PreparedReader, QueryRequest, Vec<f32>) {
     let config = fyrr_core::config::load(std::path::Path::new(
         &std::env::var("FYRR_TEST_RECALL_CONFIG").unwrap(),
     ))
@@ -24,7 +24,7 @@ async fn reader() -> (PreparedReader, SearchInput, Vec<f32>) {
 }
 /// The search of `query` for one hit, and its vector as the namespace's
 /// provider embeds it.
-async fn query_of(config: &fyrr_core::config::Config, query: &str) -> (SearchInput, Vec<f32>) {
+async fn query_of(config: &fyrr_core::config::Config, query: &str) -> (QueryRequest, Vec<f32>) {
     let client = crate::embedding::EmbeddingClient::new(&config.embedding, None).unwrap();
     let vector = client
         .embed(
@@ -85,7 +85,7 @@ async fn submit(
         .unwrap();
     tool_results(receiver)
 }
-async fn search(service: &McpService, args: &SearchInput) {
+async fn search(service: &McpService, args: &QueryRequest) {
     let reply = enqueue(service, ToolCall::Search(Box::new(args.clone())), false)
         .await
         .await
@@ -100,7 +100,7 @@ async fn search(service: &McpService, args: &SearchInput) {
             .map_or(Value::Null, |value| value["code"].clone())
     );
 }
-async fn hundred(service: &McpService, args: &SearchInput) {
+async fn hundred(service: &McpService, args: &QueryRequest) {
     for _ in 0..100 {
         search(service, args).await;
     }
@@ -118,7 +118,7 @@ async fn event(events: &mut tokio::sync::broadcast::Receiver<Value>, key: &str) 
     }
 }
 /// Root ids of the dense candidates `search` ranks, nearest first.
-async fn dense_roots(reader: &mut PreparedReader, args: &SearchInput) -> Vec<String> {
+async fn dense_roots(reader: &mut PreparedReader, args: &QueryRequest) -> Vec<String> {
     reader.record_stages();
     reader.search(args).await.unwrap();
     let stages = reader.take_stages().unwrap();
@@ -193,7 +193,7 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
     // proves something if it is not trivially 1. The index is trained anew
     // with each fixture, so one query may find all its rows (#399 N128): the
     // first of eight queries that does not is the one measured.
-    let base = args.query.clone().unwrap();
+    let base = args.search.query.clone().unwrap();
     let mut found = Vec::new();
     let mut measured = None;
     for n in 0..8 {
@@ -225,8 +225,8 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
         .iter()
         .map(|(root, _)| json!({"source_id":"allowed","root_id":root}))
         .collect();
-    let filtered: SearchInput = serde_json::from_value(
-        json!({"query":args.query,"limit":1,"sources":["allowed"],"exclude":excluded}),
+    let filtered: QueryRequest = serde_json::from_value(
+        json!({"query":args.search.query,"limit":1,"sources":["allowed"],"exclude":excluded}),
     )
     .unwrap();
     let filtered_approximate = dense_roots(&mut reader, &filtered).await;
@@ -246,10 +246,10 @@ async fn recall_sampler_cadence_poor_ann_and_same_filtered_reference() {
         .await
         .unwrap();
     assert_eq!(cancelled.structured_content.unwrap()["code"], "cancelled");
-    let lexical: SearchInput =
+    let lexical: QueryRequest =
         serde_json::from_value(json!({"query":"uncached-lexical-only","limit":1})).unwrap();
     search(&service, &lexical).await;
-    let listing: SearchInput =
+    let listing: QueryRequest =
         serde_json::from_value(json!({"sources":["allowed"],"order":"updated_at","limit":1}))
             .unwrap();
     search(&service, &listing).await;
@@ -304,7 +304,7 @@ async fn recall_sampler_cancellation_during_native_scan_reuses_worker() {
         .unwrap();
     // The native flat scan is held at a data read, before it can finish.
     // Keep that read held while the same worker completes foreground work.
-    let listing: SearchInput =
+    let listing: QueryRequest =
         serde_json::from_value(json!({"sources":["allowed"],"order":"updated_at","limit":1}))
             .unwrap();
     let foreground = enqueue(&service, ToolCall::Search(Box::new(listing)), false).await;
@@ -418,7 +418,13 @@ async fn warming_keeps_a_failed_check() {
 #[tokio::test]
 async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
     let pool = Arc::new(tokio::sync::Semaphore::new(1));
-    let slot = || ExecutionSlot::new(pool.clone(), pool.clone().try_acquire_owned().unwrap());
+    let slot = || {
+        ExecutionSlot::new(
+            pool.clone(),
+            Arc::default(),
+            pool.clone().try_acquire_owned().unwrap(),
+        )
+    };
     let early = slot();
     assert!(!early.provider_answered(), "nothing answered yet");
     early.begin_provider_wait();

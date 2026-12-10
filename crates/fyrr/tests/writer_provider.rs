@@ -189,21 +189,27 @@ async fn prepared_timeout_names_flag_and_rerun_preserves_durable_work_on_storage
 }
 
 /// A failed worker as the service logged it: the service's clock at the
-/// failure, and when the service retries the source.
+/// failure, when the service retries the source, the source and the closed
+/// code its worker reported.
 struct Failure {
     at: chrono::DateTime<chrono::Utc>,
     retry_at: chrono::DateTime<chrono::Utc>,
+    source: String,
+    code: String,
 }
 
 /// The service's failed workers so far, in the order it logged them. A line
 /// without its end is still being written.
 fn failures(log: &Path) -> Vec<Failure> {
-    let time = |line: &str, key: &str| {
+    let field = |line: &str, key: &str| {
         let value = line
             .split_whitespace()
             .find_map(|field| field.strip_prefix(key))
             .unwrap_or_else(|| panic!("no {key} in {line:?}"));
-        chrono::DateTime::parse_from_rfc3339(value)
+        value.to_owned()
+    };
+    let time = |line: &str, key: &str| {
+        chrono::DateTime::parse_from_rfc3339(&field(line, key))
             .unwrap()
             .with_timezone(&chrono::Utc)
     };
@@ -214,6 +220,8 @@ fn failures(log: &Path) -> Vec<Failure> {
         .map(|line| Failure {
             at: time(line, "at="),
             retry_at: time(line, "retry_at="),
+            source: field(line, "source="),
+            code: field(line, "code="),
         })
         .collect()
 }
@@ -363,6 +371,11 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     // The first worker starts at once and fails. The service logs when it
     // retries each failure: 60 s later, then 120 s, then 240 s.
     let failed = wait_for_failures(&log, 1);
+    // The source and the code its worker reported, as every failure logs them.
+    assert_eq!(
+        (failed.source.as_str(), failed.code.as_str()),
+        ("fixture", "provider_failure")
+    );
     let failed = retried_after(&log, 1, &failed, 60);
     // Another source publishes a new head while the failing one waits: that
     // does not make it due, so no worker fails before the retry the service
@@ -416,4 +429,15 @@ fn a_failing_source_is_retried_with_growing_delays_and_a_success_resets_them() {
     let failed = wait_for_failures(&log, 4);
     let failed = retried_after(&log, 4, &failed, 60);
     retried_after(&log, 5, &failed, 120);
+    let failures = failures(&log);
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.source == "fixture" && failure.code == "provider_failure"),
+        "{:?}",
+        failures
+            .iter()
+            .map(|failure| (&failure.source, &failure.code))
+            .collect::<Vec<_>>()
+    );
 }

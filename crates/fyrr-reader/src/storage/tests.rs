@@ -63,77 +63,9 @@ fn ec2_metadata_opt_out_preserves_other_credential_sources() {
     );
 }
 
-/// Counts the reads of a store whose head a test replaces, and answers each
-/// with the object as it was when the read began, `delay` later.
-#[derive(Debug, Clone)]
-struct CountedReads {
+struct Heads {
     inner: Arc<object_store::memory::InMemory>,
     reads: Arc<std::sync::atomic::AtomicU64>,
-    delay: std::time::Duration,
-}
-impl std::fmt::Display for CountedReads {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("counted reads")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for CountedReads {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let result = self.inner.get_opts(location, options).await;
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
-        }
-        result
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
-}
-struct Heads {
-    store: Arc<CountedReads>,
     root: Path,
     head: fyrr_core::publication::ServingHead,
 }
@@ -145,11 +77,8 @@ impl Heads {
         )
         .unwrap();
         let heads = Self {
-            store: Arc::new(CountedReads {
-                inner: Default::default(),
-                reads: Default::default(),
-                delay: std::time::Duration::ZERO,
-            }),
+            inner: Default::default(),
+            reads: Default::default(),
             root: Path::from("namespace"),
             head,
         };
@@ -160,8 +89,7 @@ impl Heads {
     async fn publish(&self, step: u64) -> fyrr_core::publication::ServingHead {
         let mut head = self.head.clone();
         head.policy.generation += step;
-        self.store
-            .inner
+        self.inner
             .put(
                 &self.root.clone().join("head.json"),
                 fyrr_core::write_contract(&head).into(),
@@ -170,21 +98,29 @@ impl Heads {
             .unwrap();
         head
     }
-    /// The store of these heads, whose reads take `seconds`.
-    fn slow(&self, seconds: u64) -> CountedReads {
-        CountedReads {
-            delay: std::time::Duration::from_secs(seconds),
-            ..self.store.as_ref().clone()
-        }
+    /// The store of these heads, which counts its reads.
+    fn store(&self) -> Arc<dyn ObjectStore> {
+        self.slow(0)
+    }
+    /// The store of these heads, which answers each read with the object as
+    /// it was when the read began, `seconds` later.
+    fn slow(&self, seconds: u64) -> Arc<dyn ObjectStore> {
+        let reads = self.reads.clone();
+        Arc::new(
+            hooked::Hooked::new(self.inner.clone()).on_get(move |inner, location, options| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    let result = inner.get_opts(&location, options).await;
+                    if seconds > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    }
+                    result
+                }
+            }),
+        )
     }
     fn reads(&self) -> u64 {
-        self.store.reads.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-impl Heads {
-    fn store(&self) -> Arc<dyn ObjectStore> {
-        self.store.clone()
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -194,17 +130,30 @@ async fn authorization_checks_share_one_head_read_per_interval() {
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
     // Concurrent checks that find no head share one read.
-    let first = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
-    let first = first.into_iter().next().unwrap().unwrap();
+    let reads = futures::future::join_all((0..8).map(|_| cache.read(&store, &heads.root))).await;
+    let reads: Vec<_> = reads.into_iter().map(Result::unwrap).collect();
+    let first = reads[0].clone();
+    // Each of them is handed the one head read, as stored.
+    for read in &reads {
+        assert!(Arc::ptr_eq(read, &first));
+        assert_eq!(**read, heads.head);
+    }
     assert_eq!(heads.reads(), 1);
     let changed = heads.publish(1).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), first);
+    // Every check is handed the one head held, not a copy of it.
+    assert!(Arc::ptr_eq(
+        &cache.read(&store, &heads.root).await.unwrap(),
+        &first
+    ));
     tokio::time::advance(std::time::Duration::from_secs(59)).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), first);
+    assert!(Arc::ptr_eq(
+        &cache.read(&store, &heads.root).await.unwrap(),
+        &first
+    ));
     assert_eq!(heads.reads(), 1);
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        cache.read(&store, &heads.root).await.unwrap(),
+        *cache.read(&store, &heads.root).await.unwrap(),
         changed,
         "the published change is seen after one interval"
     );
@@ -219,7 +168,7 @@ async fn a_zero_interval_reads_the_head_for_every_check() {
     cache.read(&store, &heads.root).await.unwrap();
     cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
     let changed = heads.publish(1).await;
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 3);
 }
 
@@ -233,10 +182,10 @@ async fn a_fresh_head_read_is_what_checks_see_next() {
     // head: requests see it at once, never the older one they held.
     let changed = heads.publish(1).await;
     assert_eq!(
-        cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
+        *cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
         changed
     );
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 2);
 }
 
@@ -249,18 +198,18 @@ async fn an_older_head_read_never_replaces_a_newer_one() {
     let slow = heads.slow(5);
     let older = tokio::spawn({
         let (cache, root) = (cache.clone(), heads.root.clone());
-        async move { cache.read_fresh(&slow, &root).await }
+        async move { cache.read_fresh(slow.as_ref(), &root).await }
     });
     tokio::task::yield_now().await;
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let changed = heads.publish(1).await;
     assert_eq!(
-        cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
+        *cache.read_fresh(store.as_ref(), &heads.root).await.unwrap(),
         changed
     );
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
-    assert_eq!(older.await.unwrap().unwrap(), heads.head);
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*older.await.unwrap().unwrap(), heads.head);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -271,7 +220,7 @@ async fn a_failed_head_read_is_shared_and_not_kept() {
     cache.read(&store, &heads.root).await.unwrap();
     // A fresh read that fails drops the head held before it.
     let path = heads.root.clone().join("head.json");
-    heads.store.inner.delete(&path).await.unwrap();
+    heads.inner.delete(&path).await.unwrap();
     assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
     assert_eq!(heads.reads(), 2);
     // Waiting checks share one failed read; the next check reads again.
@@ -288,7 +237,7 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
     let store = heads.store();
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
+    let slow = heads.slow(5);
     // A check shares a slow read that was answered before a publication.
     let older = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -301,20 +250,20 @@ async fn an_older_read_is_not_held_after_a_newer_read_failed() {
     cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
     let path = heads.root.clone().join("head.json");
-    heads.store.inner.delete(&path).await.unwrap();
+    heads.inner.delete(&path).await.unwrap();
     assert!(cache.read_fresh(store.as_ref(), &heads.root).await.is_err());
     let changed = heads.publish(1).await;
     // The old read ends: its head is neither returned nor held.
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     assert!(older.await.unwrap().is_err());
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
 }
 
 #[tokio::test(start_paused = true)]
 async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(5));
+    let slow = heads.slow(5);
     // The only check waiting for a shared read is cancelled; the read ends.
     let abandoned = tokio::spawn({
         let (cache, slow, root) = (cache.clone(), slow.clone(), heads.root.clone());
@@ -329,7 +278,7 @@ async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
     let changed = heads.publish(1).await;
     tokio::time::advance(std::time::Duration::from_secs(3600)).await;
     let store = heads.store();
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), changed);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 2);
 }
 
@@ -337,7 +286,7 @@ async fn an_abandoned_shared_read_is_never_handed_to_a_later_check() {
 async fn a_shared_read_that_outlasts_the_age_limit_is_not_served() {
     let heads = Heads::new().await;
     let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
-    let slow: Arc<dyn ObjectStore> = Arc::new(heads.slow(90));
+    let slow = heads.slow(90);
     // A check starts a read that is answered with the head as it is now, but
     // only after 90 s: longer than a head may be used for.
     let first = tokio::spawn({
@@ -361,7 +310,7 @@ async fn a_shared_read_that_outlasts_the_age_limit_is_not_served() {
     assert_eq!(heads.reads(), 1);
     // The next check reads again and sees the revocation.
     let store = heads.store();
-    assert_eq!(cache.read(&store, &heads.root).await.unwrap(), revoked);
+    assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), revoked);
     assert_eq!(heads.reads(), 2);
 }
 
@@ -958,6 +907,36 @@ fn another_signature_token_or_proxy_is_another_location() {
     }
 }
 
+/// The location of a namespace is computed once per configuration (#1072): an
+/// equal configuration gets it without reading the environment again, and
+/// another namespace or other storage settings are computed anew.
+#[test]
+fn a_namespace_location_is_computed_once_per_configuration() {
+    let config = |name: &str, endpoint: &str| {
+        fyrr_core::config::parse(&format!(
+            "[namespace]\nname='{name}'\n[storage]\nuri='s3://located-once'\n\
+             endpoint='{endpoint}'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n"
+        ))
+        .unwrap()
+        .config
+    };
+    let computed = || super::stores::LOCATIONS_COMPUTED.with(std::cell::Cell::get);
+    let before = computed();
+    let first = namespace_location(&config("located-once", "https://one.example")).unwrap();
+    let again = namespace_location(&config("located-once", "https://one.example")).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(
+        computed() - before,
+        1,
+        "an equal configuration was computed again"
+    );
+    let moved = namespace_location(&config("located-once", "https://two.example")).unwrap();
+    let other = namespace_location(&config("located-twice", "https://one.example")).unwrap();
+    assert_eq!(computed() - before, 3);
+    assert_ne!(first, moved);
+    assert_ne!(first, other);
+}
+
 /// A root that is no UTF-8 is keyed by its bytes.
 #[test]
 fn a_root_that_is_no_utf8_has_a_location() {
@@ -1071,12 +1050,13 @@ fn held_artifacts_are_bounded() {
         digest: "d".into(),
     };
     let value = || Arc::new(0u8) as Arc<dyn std::any::Any + Send + Sync>;
-    let mut held = Vec::new();
+    let mut held = HeldArtifacts::default();
     for object in ["one", "two", "three"] {
         hold_in(&mut held, entry("ns", object), 1, value());
     }
     let objects: Vec<_> = held.iter().map(|(key, ..)| key.object.as_str()).collect();
     assert_eq!(objects, ["two", "three"]);
+    assert_eq!(held.total_bytes(), 2);
     hold_in(
         &mut held,
         entry("large", "x"),
@@ -1097,91 +1077,44 @@ fn held_artifacts_are_bounded() {
         );
     }
     let bytes: u64 = held.iter().map(|(_, size, _)| size).sum();
+    assert_eq!(held.total_bytes(), bytes);
     assert!(bytes <= ARTIFACT_BYTES_MAX, "{bytes}");
 }
+
+/// Each GET of a store: whether it was a HEAD, and its `If-None-Match`.
+type Gets = Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
 
 /// A store whose e-tag is a digest of the bytes, as S3's MD5 e-tag of a plain
 /// upload is: the same bytes written again have the same e-tag. It answers
 /// `If-None-Match` unless `ignores`, and records the condition of every GET.
-#[derive(Debug, Default)]
-struct ContentTagged {
-    inner: object_store::memory::InMemory,
-    ignores: bool,
-    /// Each GET: whether it was a HEAD, and its `If-None-Match`.
-    gets: std::sync::Mutex<Vec<(bool, Option<String>)>>,
-}
-impl std::fmt::Display for ContentTagged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("content-tagged")
-    }
-}
-#[async_trait::async_trait]
-impl ObjectStore for ContentTagged {
-    async fn get_opts(
-        &self,
-        location: &Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
-        use futures::StreamExt;
-        (self.gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
-        let result = self.inner.get(location).await?;
-        let mut meta = result.meta.clone();
-        let bytes = result.bytes().await?;
-        meta.e_tag = Some(format!("\"{}\"", digest(&bytes)));
-        if !self.ignores {
-            options.check_preconditions(&meta)?;
+fn content_tagged(ignores: bool) -> (Arc<dyn ObjectStore>, Gets) {
+    let gets = Gets::default();
+    let store = hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new())).on_get({
+        let gets = gets.clone();
+        move |inner, location, options| {
+            (gets.lock().unwrap()).push((options.head, options.if_none_match.clone()));
+            async move {
+                use futures::StreamExt;
+                let result = inner.get(&location).await?;
+                let mut meta = result.meta.clone();
+                let bytes = result.bytes().await?;
+                meta.e_tag = Some(format!("\"{}\"", digest(&bytes)));
+                if !ignores {
+                    options.check_preconditions(&meta)?;
+                }
+                Ok(object_store::GetResult {
+                    range: 0..bytes.len() as u64,
+                    payload: object_store::GetResultPayload::Stream(
+                        futures::stream::once(async move { Ok(bytes) }).boxed(),
+                    ),
+                    meta,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
         }
-        Ok(object_store::GetResult {
-            range: 0..bytes.len() as u64,
-            payload: object_store::GetResultPayload::Stream(
-                futures::stream::once(async move { Ok(bytes) }).boxed(),
-            ),
-            meta,
-            attributes: Default::default(),
-            extensions: Default::default(),
-        })
-    }
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: object_store::PutPayload,
-        options: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
-        self.inner.put_opts(location, payload, options).await
-    }
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        options: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
-    }
-    fn delete_stream(
-        &self,
-        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
-        self.inner.delete_stream(locations)
-    }
-    fn list(
-        &self,
-        prefix: Option<&Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&Path>,
-    ) -> object_store::Result<object_store::ListResult> {
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy_opts(
-        &self,
-        from: &Path,
-        to: &Path,
-        options: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
-        self.inner.copy_opts(from, to, options).await
-    }
+    });
+    (Arc::new(store), gets)
 }
 
 /// A held body is read again in one GET, never a HEAD, conditional on the
@@ -1200,7 +1133,7 @@ async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read()
         head
     };
     let path = Path::from("held/head.json");
-    let write = async |store: &ContentTagged, n: u64| {
+    let write = async |store: &dyn ObjectStore, n: u64| {
         store
             .put(&path, fyrr_core::write_contract(&version(n)).into())
             .await
@@ -1208,54 +1141,52 @@ async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read()
     };
     let generation = |held: &Held<ServingHead>| held.value.identity.generation;
     for ignores in [false, true] {
-        let store = ContentTagged {
-            ignores,
-            ..Default::default()
-        };
-        write(&store, 1).await;
-        let mut held = Held::<ServingHead>::read(&store, &path).await.unwrap();
+        let (store, gets) = content_tagged(ignores);
+        let store = store.as_ref();
+        write(store, 1).await;
+        let mut held = Held::<ServingHead>::read(store, &path).await.unwrap();
         let first = held.e_tag.clone();
         assert!(first.is_some());
         assert_eq!(generation(&held), 1);
         // Unchanged: storage answers 304 and the held body stays, or a store that
         // ignores the condition answers with the same object.
-        held.again(&store, &path).await.unwrap();
+        held.again(store, &path).await.unwrap();
         assert_eq!((generation(&held), &held.e_tag), (1, &first));
         // Replaced: the new body and its e-tag.
-        write(&store, 2).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 2).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!(generation(&held), 2);
         assert_ne!(held.e_tag, first);
         // Replaced, then back to the bytes read: the same e-tag, and the same body.
         let second = held.e_tag.clone();
-        write(&store, 3).await;
-        write(&store, 2).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 3).await;
+        write(store, 2).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!((generation(&held), &held.e_tag), (2, &second));
         // Deleted and created again under the same key with other bytes.
         store.delete(&path).await.unwrap();
-        write(&store, 4).await;
-        held.again(&store, &path).await.unwrap();
+        write(store, 4).await;
+        held.again(store, &path).await.unwrap();
         assert_eq!(generation(&held), 4);
         // Deleted: it fails as a plain GET does.
         store.delete(&path).await.unwrap();
         assert_eq!(
-            held.again(&store, &path).await,
+            held.again(store, &path).await,
             Err(StorageError::StorageUnavailable)
         );
         assert_eq!(generation(&held), 4, "a failed read keeps what was held");
         // Without an e-tag, a plain GET.
-        write(&store, 5).await;
+        write(store, 5).await;
         let mut untagged = Held {
             value: version(1),
             e_tag: None,
         };
-        untagged.again(&store, &path).await.unwrap();
+        untagged.again(store, &path).await.unwrap();
         assert_eq!(generation(&untagged), 5);
         assert!(untagged.e_tag.is_some());
         // One request a read, never a HEAD; each conditional on the e-tag of the
         // read before it, the first and the untagged one on none.
-        let gets = store.gets.lock().unwrap().clone();
+        let gets = gets.lock().unwrap().clone();
         let tag = |n: u64| {
             Some(format!(
                 "\"{}\"",
@@ -1350,6 +1281,251 @@ async fn a_read_given_up_after_its_get_is_held() {
         .expect("held by the read given up");
 }
 
+/// Concurrent misses for the same artifact share one storage GET; cancelling
+/// the leader lets a waiter take over, and errors are never cached.
+#[tokio::test]
+async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
+    use fyrr_core::publication::PolicyArtifact;
+    use object_store::ObjectStoreExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let config = &located("s3://single-flight", None);
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let root = Path::from("namespaces/single-flight");
+    let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    ))
+    .unwrap();
+    let bytes = fyrr_core::write_contract(&policy);
+    let pointer = |suffix: &str| GenerationPointer {
+        generation: policy.generation,
+        object: format!("policy/{}-{suffix}.json", policy.generation),
+        digest: digest(&bytes),
+    };
+
+    let gets = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let store: Arc<dyn ObjectStore> = Arc::new(hooked::Hooked::new(inner.clone()).on_get({
+        let (gets, entered, release) = (gets.clone(), entered.clone(), release.clone());
+        move |backing, location, options| {
+            gets.fetch_add(1, Ordering::SeqCst);
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                backing.get_opts(&location, options).await
+            }
+        }
+    }));
+
+    // 1. Concurrent misses coalesce into one storage GET and share the Arc.
+    let shared = pointer("coalesced");
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", shared.object)),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let mut read_a = false;
+    let mut read_b = false;
+    let (first, second) = tokio::join!(
+        artifact_for::<PolicyArtifact>(config, store.as_ref(), &root, "sf", &shared, &mut read_a),
+        async {
+            entered.notified().await;
+            let waiter = tokio::spawn({
+                let (config, store, root, shared) =
+                    (config.clone(), store.clone(), root.clone(), shared.clone());
+                async move {
+                    let mut read = false;
+                    let value = artifact_for::<PolicyArtifact>(
+                        &config,
+                        store.as_ref(),
+                        &root,
+                        "sf",
+                        &shared,
+                        &mut read,
+                    )
+                    .await;
+                    (value, read)
+                }
+            });
+            // Let the waiter register in `in_flight` before releasing the GET.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            release.notify_waiters();
+            let (value, read) = waiter.await.unwrap();
+            read_b = read;
+            value
+        }
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert_eq!([read_a, read_b], [true, false]);
+
+    // 2. Cancelling the leader during GET wakes a waiter that is already
+    // registered in `in_flight` to take over.
+    let takeover = pointer("takeover");
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", takeover.object)),
+            bytes.clone().into(),
+        )
+        .await
+        .unwrap();
+    let gets_before_takeover = gets.load(Ordering::SeqCst);
+    let leader = tokio::spawn({
+        let (config, store, root, takeover) = (
+            config.clone(),
+            store.clone(),
+            root.clone(),
+            takeover.clone(),
+        );
+        async move { artifact::<PolicyArtifact>(&config, store.as_ref(), &root, "sf", &takeover).await }
+    });
+    entered.notified().await;
+    let mut waiter = Box::pin(artifact::<PolicyArtifact>(
+        config,
+        store.as_ref(),
+        &root,
+        "sf",
+        &takeover,
+    ));
+    // Deterministically poll the waiter to Pending so it is guaranteed to be
+    // subscribed to `in_flight` before the leader is aborted.
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(std::future::Future::poll(waiter.as_mut(), &mut cx).is_pending());
+    assert_eq!(gets.load(Ordering::SeqCst), gets_before_takeover + 1);
+    leader.abort();
+    let _ = leader.await;
+    let (waiter_result, ()) = tokio::join!(waiter, async {
+        entered.notified().await;
+        release.notify_waiters();
+    });
+    assert!(waiter_result.is_ok());
+    assert_eq!(gets.load(Ordering::SeqCst), gets_before_takeover + 2);
+
+    // 3. Oversized (> ARTIFACT_BYTES_KEPT) artifacts publish into EVERY
+    // participating ArtifactCache (leader AND distinct waiter slots) atomically
+    // under ARTIFACTS before retiring `in_flight`, so a subsequent lookup on
+    // either slot never triggers a second GET even before the futures resume.
+    let mut huge_bytes = vec![b' '; usize::try_from(head_cache::ARTIFACT_BYTES_KEPT).unwrap() + 1];
+    huge_bytes.extend_from_slice(&bytes);
+    let huge_ptr = GenerationPointer {
+        generation: 1,
+        object: format!("policies/huge-{}.json", std::process::id()),
+        digest: fyrr_core::limits::digest(&huge_bytes),
+    };
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", huge_ptr.object)),
+            huge_bytes.into(),
+        )
+        .await
+        .unwrap();
+    let huge_gets = Arc::new(AtomicUsize::new(0));
+    let huge_entered = Arc::new(tokio::sync::Notify::new());
+    let huge_release = Arc::new(tokio::sync::Notify::new());
+    let huge_store: Arc<dyn ObjectStore> = Arc::new(hooked::Hooked::new(inner.clone()).on_get({
+        let (huge_gets, huge_entered, huge_release) = (
+            huge_gets.clone(),
+            huge_entered.clone(),
+            huge_release.clone(),
+        );
+        move |inner, location, options| {
+            let (huge_gets, huge_entered, huge_release) = (
+                huge_gets.clone(),
+                huge_entered.clone(),
+                huge_release.clone(),
+            );
+            async move {
+                huge_gets.fetch_add(1, Ordering::SeqCst);
+                huge_entered.notify_one();
+                huge_release.notified().await;
+                inner.get_opts(&location, options).await
+            }
+        }
+    }));
+    let cache_leader = ArtifactCache::<PolicyArtifact>::default();
+    let cache_waiter = ArtifactCache::<PolicyArtifact>::default();
+    let mut leader_huge = Box::pin(cache_leader.get_or_load(
+        config,
+        huge_store.as_ref(),
+        &root,
+        "sf-huge",
+        &huge_ptr,
+    ));
+    let mut waiter_huge = Box::pin(cache_waiter.get_or_load(
+        config,
+        huge_store.as_ref(),
+        &root,
+        "sf-huge",
+        &huge_ptr,
+    ));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    // Leader enters GET and parks at `huge_release`; waiter joins `in_flight`
+    // with its own distinct ArtifactCache slot.
+    assert!(std::future::Future::poll(leader_huge.as_mut(), &mut cx).is_pending());
+    huge_entered.notified().await;
+    assert!(std::future::Future::poll(waiter_huge.as_mut(), &mut cx).is_pending());
+    assert_eq!(huge_gets.load(Ordering::SeqCst), 1);
+    // Release GET and poll leader once so it enters `spawn_blocking`, while
+    // leaving `waiter_huge` completely unpolled so only `spawn_blocking` can
+    // publish to `cache_waiter` before retiring `in_flight`.
+    huge_release.notify_waiters();
+    let _ = std::future::Future::poll(leader_huge.as_mut(), &mut cx);
+    crate::test_support::wait_until_async(
+        "oversized artifact published to all slots before in_flight retirement",
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(5),
+        || async {
+            if !head_cache::has_in_flight(&huge_ptr.object) {
+                Ok(())
+            } else {
+                Err(())
+            }
+        },
+    )
+    .await;
+    assert!(cache_leader.held(&huge_ptr).is_some());
+    assert!(cache_waiter.held(&huge_ptr).is_some());
+    let second_leader = cache_leader
+        .get_or_load(config, huge_store.as_ref(), &root, "sf-huge", &huge_ptr)
+        .await
+        .unwrap();
+    let second_waiter = cache_waiter
+        .get_or_load(config, huge_store.as_ref(), &root, "sf-huge", &huge_ptr)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&second_leader, &second_waiter));
+    assert_eq!(
+        huge_gets.load(Ordering::SeqCst),
+        1,
+        "oversized artifact must publish to all participating ArtifactCache slots before in_flight retires"
+    );
+    drop((second_leader, second_waiter, leader_huge, waiter_huge));
+
+    // 4. Errors are never cached: a subsequent call succeeds once stored.
+    let missing = pointer("missing");
+    let err = artifact::<PolicyArtifact>(config, inner.as_ref(), &root, "sf", &missing).await;
+    assert_eq!(err.unwrap_err(), StorageError::StorageUnavailable);
+    inner
+        .put(
+            &Path::from(format!("{root}/{}", missing.object)),
+            bytes.into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        artifact::<PolicyArtifact>(config, inner.as_ref(), &root, "sf", &missing)
+            .await
+            .is_ok()
+    );
+}
+
 /// A deletion file is named as Lance names it, by its own path when it has
 /// one; a deletion vector held inline in the manifest has no file.
 #[test]
@@ -1415,7 +1591,7 @@ fn every_hashed_input_has_its_own_framed_mac() {
     let mut keys: Vec<(String, String)> = std::env::vars()
         .filter(|(name, value)| !value.is_empty() && fyrr_core::config::valid_env_name(name))
         .collect();
-    keys.sort();
+    keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     keys.dedup_by(|a, b| a.1 == b.1);
     keys.truncate(4);
     assert!(keys.len() >= 2, "two distinct keys: {keys:?}");

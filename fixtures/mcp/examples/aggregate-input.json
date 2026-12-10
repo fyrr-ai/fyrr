@@ -1,0 +1,21 @@
+{
+  "aggregations": [
+    {
+      "op": "count",
+      "field": null
+    },
+    {
+      "op": "avg",
+      "field": "jira.story_points"
+    }
+  ],
+  "group_by": [
+    "project"
+  ],
+  "filter": {
+    "field": "source_type",
+    "op": "eq",
+    "value": "jira"
+  },
+  "deadline_ms": 5000
+}

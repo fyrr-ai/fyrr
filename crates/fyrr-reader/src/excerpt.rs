@@ -39,7 +39,7 @@ pub fn analyzer_params(analyzer: &Analyzer) -> lance_core::Result<InvertedIndexP
         .custom_stop_words(analyzer.stop_words.clone())
         .ascii_folding(analyzer.ascii_folding);
     if let Some(language) = analyzer.language {
-        fts = fts.language(&language.lance_name())?;
+        fts = fts.language(language.lance_name())?;
     }
     if analyzer.tokenizer == Tokenizer::Ngram {
         fts = fts
@@ -99,81 +99,6 @@ fn query_terms(tokenizer: &mut dyn LanceTokenizer, query: &str) -> Result<Vec<St
     Ok(terms)
 }
 
-/// Sets the match ranges of `excerpt`, a passage of `record`: the tokens of the
-/// record, as the index analyzer cuts and reduces them, that lie whole in the
-/// passage and equal a token of `query`. A token the passage cuts is not marked.
-/// `kind` is the tokenizer `tokenizer` was built with.
-pub(crate) fn highlight(
-    tokenizer: &mut dyn LanceTokenizer,
-    kind: Tokenizer,
-    query: &str,
-    record: &str,
-    excerpt: &mut Excerpt,
-) -> Result<(), String> {
-    let terms = query_terms(tokenizer, query)?;
-    let codepoints = |text: &str| {
-        let Ok(count) = u32::try_from(text.chars().count()) else {
-            unreachable!("admitted excerpt codepoint bound");
-        };
-        count
-    };
-    let mut chars = record.chars();
-    let mut skip = |count: u32| {
-        if count > 0 {
-            chars.nth(count as usize - 1);
-        }
-        record.len() - chars.as_str().len()
-    };
-    let from = skip(excerpt.start);
-    let to = skip(excerpt.end - excerpt.start);
-    // The record is tokenized from `head` to `tail`, outside the passage, so a
-    // token that crosses an edge of the passage starts before it or ends after
-    // it and is not marked. `simple` and `whitespace` end a token at the first
-    // character of another class (not a letter or digit; ASCII white space),
-    // whatever came before: one character beyond each edge is enough. `unicode`
-    // segments a run of Chinese, Japanese or Thai letters from the start of the
-    // run, so its slice runs from the ASCII white space before the passage to
-    // the one after it, included: no run goes on across ASCII white space, and
-    // the segmenter starts over at it. Other white space (U+00A0, U+202F) may
-    // be inside a token.
-    let (head, tail) = if matches!(kind, Tokenizer::Simple | Tokenizer::Whitespace) {
-        (
-            record[..from]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(at, _)| at),
-            record[to..]
-                .chars()
-                .next()
-                .map_or(to, |c| to + c.len_utf8()),
-        )
-    } else {
-        (
-            record[..from]
-                .rfind(|c: char| c.is_ascii_whitespace())
-                .unwrap_or(0),
-            record[to..]
-                .find(|c: char| c.is_ascii_whitespace())
-                .map_or(record.len(), |at| to + at + 1),
-        )
-    };
-    let mut ranges = Vec::new();
-    let mut stream = tokenizer.token_stream_for_doc(&record[head..tail]);
-    while ranges.len() < MAX_HIGHLIGHTS
-        && let Some(token) = stream.try_next()?
-    {
-        let (at, end) = (head + token.offset_from, head + token.offset_to);
-        if at < from || end > to || terms.binary_search(&token.text).is_err() {
-            continue;
-        }
-        let start = excerpt.start + codepoints(&record[from..at]);
-        ranges.push([start, start + codepoints(&record[at..end])]);
-    }
-    drop(stream);
-    excerpt.highlights = Some(ranges);
-    Ok(())
-}
-
 /// The query of an excerpt: the tokens of the index analyzer, sorted and without
 /// duplicates; the bit of a term in a window is its position here.
 pub(crate) struct Terms {
@@ -214,6 +139,78 @@ impl Terms {
             text,
             cap,
         )
+    }
+    /// Sets the match ranges of `excerpt`, a passage of `record`: the tokens of the
+    /// record, as the index analyzer cuts and reduces them, that lie whole in the
+    /// passage and equal a term. A token the passage cuts is not marked.
+    pub(crate) fn highlight(&self, record: &str, excerpt: &mut Excerpt) -> Result<(), String> {
+        // A query without terms marks nothing, without tokenizing the record.
+        if self.terms.is_empty() {
+            excerpt.highlights = Some(Vec::new());
+            return Ok(());
+        }
+        let codepoints = |text: &str| {
+            let Ok(count) = u32::try_from(text.chars().count()) else {
+                unreachable!("admitted excerpt codepoint bound");
+            };
+            count
+        };
+        let mut chars = record.chars();
+        let mut skip = |count: u32| {
+            if count > 0 {
+                chars.nth(count as usize - 1);
+            }
+            record.len() - chars.as_str().len()
+        };
+        let from = skip(excerpt.start);
+        let to = skip(excerpt.end - excerpt.start);
+        // The record is tokenized from `head` to `tail`, outside the passage, so a
+        // token that crosses an edge of the passage starts before it or ends after
+        // it and is not marked. `simple` and `whitespace` end a token at the first
+        // character of another class (not a letter or digit; ASCII white space),
+        // whatever came before: one character beyond each edge is enough. `unicode`
+        // segments a run of Chinese, Japanese or Thai letters from the start of the
+        // run, so its slice runs from the ASCII white space before the passage to
+        // the one after it, included: no run goes on across ASCII white space, and
+        // the segmenter starts over at it. Other white space (U+00A0, U+202F) may
+        // be inside a token.
+        let (head, tail) = if matches!(self.kind, Tokenizer::Simple | Tokenizer::Whitespace) {
+            (
+                record[..from]
+                    .char_indices()
+                    .next_back()
+                    .map_or(0, |(at, _)| at),
+                record[to..]
+                    .chars()
+                    .next()
+                    .map_or(to, |c| to + c.len_utf8()),
+            )
+        } else {
+            (
+                record[..from]
+                    .rfind(|c: char| c.is_ascii_whitespace())
+                    .unwrap_or(0),
+                record[to..]
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .map_or(record.len(), |at| to + at + 1),
+            )
+        };
+        let mut ranges = Vec::new();
+        let mut tokenizer = self.tokenizer.box_clone();
+        let mut stream = tokenizer.token_stream_for_doc(&record[head..tail]);
+        while ranges.len() < MAX_HIGHLIGHTS
+            && let Some(token) = stream.try_next()?
+        {
+            let (at, end) = (head + token.offset_from, head + token.offset_to);
+            if at < from || end > to || self.terms.binary_search(&token.text).is_err() {
+                continue;
+            }
+            let start = excerpt.start + codepoints(&record[from..at]);
+            ranges.push([start, start + codepoints(&record[at..end])]);
+        }
+        drop(stream);
+        excerpt.highlights = Some(ranges);
+        Ok(())
     }
 }
 

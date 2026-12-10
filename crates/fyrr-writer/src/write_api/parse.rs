@@ -438,19 +438,18 @@ fn valid(vector: Vec<f32>, dimensions: u32, config: &Config) -> Result<Vec<f32>,
 /// text, and the attributes it names. A patch keeps the stored vector. It may
 /// change the text only with the vector of that text, which it then replaces, so
 /// that the two never disagree.
-fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
+fn patch_values(
+    row: Row,
+    config: &Config,
+    tokens: &crate::apply::SourceTokens<'_>,
+) -> Result<DocumentPatch, ApiError> {
     let readers = row
         .readers?
         .map(|raw| -> Result<_, ApiError> {
             // The check an upsert's readers get in its change.
             fyrr_core::connector::check_readers("readers", &raw)
                 .map_err(|_| ApiError::DOCUMENT_INVALID)?;
-            Ok(crate::apply::permission_readers(
-                config,
-                API_SOURCE_ID,
-                &raw,
-                &[],
-            )?)
+            Ok(tokens.readers(&raw, &[])?)
         })
         .transpose()?;
     let (vector, text, attributes) = (row.vector?, row.text?, row.attributes);
@@ -484,12 +483,11 @@ fn patch_values(row: Row, config: &Config) -> Result<DocumentPatch, ApiError> {
             return Err(ApiError::TEXT_NOT_PATCHABLE);
         }
     }
-    let mut schema = config.namespace.settings.attributes.clone();
+    let schema = &config.namespace.settings.attributes;
     for (name, value) in &attributes {
-        if !schema.contains_key(name) {
-            return Err(ApiError::ATTRIBUTE_UNDECLARED);
-        }
-        fyrr_core::attributes::resolve(&mut schema, name, value)?;
+        let kind = schema.get(name).ok_or(ApiError::ATTRIBUTE_UNDECLARED)?;
+        fyrr_core::attributes::check_name(name)?;
+        fyrr_core::attributes::check_value(*kind, value)?;
     }
     Ok(DocumentPatch {
         readers,
@@ -525,7 +523,9 @@ pub(super) fn checked_filter_writes(
     let patch = patch
         .map(|Object(patch)| -> Result<_, ApiError> {
             compiles(&patch.filter)?;
-            let values = patch_values(Row::new(patch.set, config, text_key), config)?;
+            let hasher = fyrr_reader::storage::Hasher::new(config);
+            let tokens = crate::apply::SourceTokens::new(config, &hasher, API_SOURCE_ID);
+            let values = patch_values(Row::new(patch.set, config, text_key), config, &tokens)?;
             // A text needs the vector of its own for each document.
             if values.text.is_some() {
                 return Err(ApiError::TEXT_NOT_PATCHABLE);
@@ -592,7 +592,9 @@ pub(super) fn checked(
         let readers = row.readers?.unwrap_or_default();
         let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
         if text.len() > crate::chunk::MAX_BYTES {
-            // A row is one record: no chunking.
+            // A row is one record: no chunking. The reader counts every row
+            // of such a namespace as a document
+            // (`PreparedReader::scan_documents`).
             return Err(ApiError::TEXT_TOO_LARGE);
         }
         // The row's own vector, or the provider's embedding of its text.
@@ -632,13 +634,15 @@ pub(super) fn checked(
         });
     }
     let mut patches = Vec::with_capacity(body.patches.0.len());
+    let hasher = fyrr_reader::storage::Hasher::new(config);
+    let tokens = crate::apply::SourceTokens::new(config, &hasher, API_SOURCE_ID);
     for raw in std::mem::take(&mut body.patches.0) {
         let (id, row) = Row::keyed(raw, config, text_key)?;
         // The check that the envelope makes of every id, made before anything is
         // published for the request.
         fyrr_core::limits::check_id("id", &id).map_err(|_| ApiError::DOCUMENT_INVALID)?;
         unique(&id)?;
-        let patch = patch_values(row, config)?;
+        let patch = patch_values(row, config, &tokens)?;
         conditions.bind(&id, Some(&patch.attributes), attributes)?;
         patches.push((id, patch));
     }

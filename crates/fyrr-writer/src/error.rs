@@ -5,16 +5,27 @@ pub type Result<T, E = WriterError> = std::result::Result<T, E>;
 macro_rules! writer_errors {
     ($($name:ident => ($wire:literal, $provider:literal)),* $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub enum WriterError { $($name),* }
+        pub enum WriterError {
+            $($name,)*
+            /// `storage_unavailable` from a storage or dataset error, with its
+            /// cause: logged, never sent.
+            Storage(StorageCause),
+        }
 
         impl WriterError {
             pub(crate) const ALL: &[Self] = &[$(Self::$name),*];
 
             pub const fn as_str(self) -> &'static str {
-                match self { $(Self::$name => $wire),* }
+                match self {
+                    $(Self::$name => $wire,)*
+                    Self::Storage(_) => Self::StorageUnavailable.as_str(),
+                }
             }
             pub(crate) const fn provider_allowed(self) -> bool {
-                match self { $(Self::$name => $provider),* }
+                match self {
+                    $(Self::$name => $provider,)*
+                    Self::Storage(_) => Self::StorageUnavailable.provider_allowed(),
+                }
             }
             pub(crate) fn parse(value: &str) -> Option<Self> {
                 Self::ALL.iter().copied().find(|code| code.as_str() == value)
@@ -148,6 +159,7 @@ writer_errors! {
     CopySameStorage => ("copy_same_storage", false),
     CopyIncomplete => ("copy_incomplete", false),
     CopySourceChanged => ("copy_source_changed", false),
+    RecoveryNotPending => ("recovery_not_pending", false),
     FileInventoryUnavailable => ("file_inventory_unavailable", false),
     FileDigestMismatch => ("file_digest_mismatch", false),
     SidecarTooLarge => ("sidecar_too_large", false),
@@ -214,6 +226,13 @@ impl serde::Serialize for WriterError {
         serializer.serialize_str(self.as_str())
     }
 }
+/// A closed code, as a worker reports it.
+impl<'de> serde::Deserialize<'de> for WriterError {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Self::parse(&code).ok_or_else(|| serde::de::Error::custom("not a closed code"))
+    }
+}
 
 #[cfg(test)]
 mod tests;
@@ -225,13 +244,102 @@ impl From<WriterError> for String {
 }
 
 impl From<object_store::Error> for WriterError {
-    fn from(_: object_store::Error) -> Self {
-        Self::StorageUnavailable
+    fn from(error: object_store::Error) -> Self {
+        Self::Storage(StorageCause::of(&error))
     }
 }
 impl From<lance::Error> for WriterError {
-    fn from(_: lance::Error) -> Self {
-        Self::StorageUnavailable
+    fn from(error: lance::Error) -> Self {
+        Self::Storage(StorageCause::of_dataset(&error))
+    }
+}
+
+impl WriterError {
+    /// Whether storage could not be used, with its cause known or not.
+    pub(crate) const fn is_storage_unavailable(self) -> bool {
+        matches!(self, Self::StorageUnavailable | Self::Storage(_))
+    }
+    /// The cause of a storage failure, where it is known.
+    pub(crate) const fn cause(self) -> Option<StorageCause> {
+        match self {
+            Self::Storage(cause) => Some(cause),
+            _ => None,
+        }
+    }
+    /// [`StorageCause::field`] of its cause.
+    pub(crate) fn cause_field(self) -> String {
+        StorageCause::field(self.cause())
+    }
+}
+
+/// The closed category of a storage or dataset error: never its path, its
+/// object or its library's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageCause {
+    Precondition,
+    AlreadyExists,
+    NotFound,
+    PermissionDenied,
+    Unauthenticated,
+    Unavailable,
+}
+impl StorageCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Precondition => "precondition",
+            Self::AlreadyExists => "already_exists",
+            Self::NotFound => "not_found",
+            Self::PermissionDenied => "permission_denied",
+            Self::Unauthenticated => "unauthenticated",
+            Self::Unavailable => "storage_unavailable",
+        }
+    }
+    /// ` cause=<category>` where the cause of a storage failure is known and says more
+    /// than its code, for the log line that names the code.
+    pub(crate) fn field(cause: Option<Self>) -> String {
+        cause
+            .filter(|cause| *cause != Self::Unavailable)
+            .map_or(String::new(), |cause| format!(" cause={}", cause.as_str()))
+    }
+    pub(crate) fn of(error: &object_store::Error) -> Self {
+        use object_store::Error as E;
+        match error {
+            E::Precondition { .. } => Self::Precondition,
+            E::AlreadyExists { .. } => Self::AlreadyExists,
+            E::NotFound { .. } => Self::NotFound,
+            E::PermissionDenied { .. } => Self::PermissionDenied,
+            E::Unauthenticated { .. } => Self::Unauthenticated,
+            _ => Self::Unavailable,
+        }
+    }
+    /// A dataset error by what it says of storage, or of the storage error it carries.
+    pub(crate) fn of_dataset(error: &lance::Error) -> Self {
+        use lance::Error as E;
+        let carried = |source: &(dyn std::error::Error + 'static)| {
+            if let Some(error) = source.downcast_ref::<object_store::Error>() {
+                Self::of(error)
+            } else if let Some(error) = source.downcast_ref::<lance::Error>() {
+                Self::of_dataset(error)
+            } else {
+                Self::Unavailable
+            }
+        };
+        match error {
+            E::DatasetNotFound { .. }
+            | E::NotFound { .. }
+            | E::IndexNotFound { .. }
+            | E::VersionNotFound { .. }
+            | E::RefNotFound { .. } => Self::NotFound,
+            E::DatasetAlreadyExists { .. } => Self::AlreadyExists,
+            E::CommitConflict { .. }
+            | E::RetryableCommitConflict { .. }
+            | E::IncompatibleTransaction { .. }
+            | E::TooMuchWriteContention { .. } => Self::Precondition,
+            E::IO { source, .. } => carried(source.as_ref()),
+            E::Wrapped { error, .. } | E::External { source: error } => carried(error.as_ref()),
+            E::Shared { source } => Self::of_dataset(source),
+            _ => Self::Unavailable,
+        }
     }
 }
 
