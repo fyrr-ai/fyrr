@@ -1,4 +1,6 @@
 use super::*;
+use axum::body::Bytes;
+use std::os::unix::fs::FileExt;
 
 impl Display for MirrorStore {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -24,6 +26,13 @@ impl ObjectStore for MirrorStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.get_immutable(location, options, true, None).await
     }
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        self.get_immutable_ranges(location, ranges).await
+    }
     async fn put_opts(&self, _: &Path, _: PutPayload, _: PutOptions) -> Result<PutResult> {
         Err(Self::readonly())
     }
@@ -44,6 +53,15 @@ impl ObjectStore for MirrorStore {
         let counters = self.counters.read().expect("counter scope lock").clone();
         self.record(&counters, Io::Request, 1);
         self.target().list(prefix)
+    }
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        let counters = self.counters.read().expect("counter scope lock").clone();
+        self.record(&counters, Io::Request, 1);
+        self.target().list_with_offset(prefix, offset)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
         let counters = self.counters.read().expect("counter scope lock").clone();
@@ -76,8 +94,187 @@ impl MirrorStore {
     fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
         Self::remove_partial(&file.with_extension("checksum")).map_err(|_| Self::failure())?;
         crate::sync::lock(&self.shared.verified).remove(file);
-        Verifications::forget(file);
         Self::remove_partial(file).map_err(|_| Self::failure())
+    }
+    async fn pass_through_range(
+        &self,
+        location: &Path,
+        range: std::ops::Range<u64>,
+        counters: &IoCounters,
+    ) -> Result<Bytes> {
+        self.pass_through(
+            location,
+            GetOptions {
+                range: Some(range.into()),
+                ..Default::default()
+            },
+            counters,
+        )
+        .await?
+        .bytes()
+        .await
+    }
+    /// Reads multiple validated ranges from one already-open verified `.blob`
+    /// in a single blocking pass, collapsing contiguous or overlapping ranges
+    /// without reading gaps between distant ones.
+    fn read_blob_ranges(
+        file: &std::fs::File,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        let mut sorted: Vec<std::ops::Range<u64>> = ranges.to_vec();
+        sorted.sort_unstable_by_key(|r| r.start);
+        let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(sorted.len());
+        for r in sorted {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => {
+                    last.end = last.end.max(r.end);
+                }
+                _ => merged.push(r),
+            }
+        }
+        let mut fetched = Vec::with_capacity(merged.len());
+        for span in &merged {
+            let len = usize::try_from(span.end.saturating_sub(span.start))
+                .map_err(|_| Self::failure())?;
+            let mut buf = vec![0; len];
+            file.read_exact_at(&mut buf, span.start)
+                .map_err(|_| Self::failure())?;
+            fetched.push(Bytes::from(buf));
+        }
+        ranges
+            .iter()
+            .map(|r| {
+                let idx = merged
+                    .partition_point(|span| span.start <= r.start)
+                    .checked_sub(1)
+                    .ok_or_else(Self::failure)?;
+                let base = merged[idx].start;
+                let from =
+                    usize::try_from(r.start.saturating_sub(base)).map_err(|_| Self::failure())?;
+                let to =
+                    usize::try_from(r.end.saturating_sub(base)).map_err(|_| Self::failure())?;
+                Ok(fetched[idx].slice(from..to))
+            })
+            .collect()
+    }
+    /// Answers `get_ranges` respecting [`range::COALESCE_GAP`] (64 KiB) rather
+    /// than `object_store`'s 1 MiB default, serving warm blobs and paged files
+    /// in a single open/`spawn_blocking` pass while preserving output order.
+    async fn get_immutable_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Result<Vec<Bytes>> {
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let counters = self.counters.read().expect("counter scope lock").clone();
+        if !self.immutable(location) {
+            return object_store::coalesce_ranges(
+                ranges,
+                |range| self.pass_through_range(location, range, &counters),
+                range::COALESCE_GAP,
+            )
+            .await;
+        }
+        if self.absent_version_manifest(location.as_ref()) {
+            return Err(Error::NotFound {
+                path: location.to_string(),
+                source: "not a version manifest of the publication".into(),
+            });
+        }
+        let Some(name) = self.blob_name(&self.prefix, location.as_ref()) else {
+            return object_store::coalesce_ranges(
+                ranges,
+                |range| self.pass_through_range(location, range, &counters),
+                range::COALESCE_GAP,
+            )
+            .await;
+        };
+        let file = self.shared.directory.join(name);
+        let stated = self.manifest_size(&file);
+        if let Some(size) = stated {
+            for r in ranges {
+                Self::within(&GetRange::Bounded(r.clone()), size)?;
+            }
+        }
+        if crate::sync::lock(&self.shared.oversized).contains(&file) {
+            return object_store::coalesce_ranges(
+                ranges,
+                |range| self.get_range(location, range),
+                range::COALESCE_GAP,
+            )
+            .await;
+        }
+        while let Some((opened, metadata)) = self
+            .open_verified_blob(&file)
+            .await
+            .map_err(|_| Self::failure())?
+        {
+            if !self.stale_length(&file, &metadata) {
+                #[cfg(test)]
+                if location.as_ref().contains("/data/") {
+                    self.shared.test.sample_read.wait_once().await;
+                }
+                let resolved: Vec<std::ops::Range<u64>> = ranges
+                    .iter()
+                    .map(|r| {
+                        GetRange::Bounded(r.clone())
+                            .as_range(metadata.len())
+                            .map_err(|source| Error::Generic {
+                                store: "fyrr immutable mirror",
+                                source: Box::new(source),
+                            })
+                    })
+                    .collect::<Result<_>>()?;
+                let result =
+                    tokio::task::spawn_blocking(move || Self::read_blob_ranges(&opened, &resolved))
+                        .await
+                        .map_err(|_| Self::failure())??;
+                self.record(&counters, Io::Hit, 1);
+                return Ok(result);
+            }
+            let _lock = self.shared.lock.lock().await;
+            let _host = self.host_lock().await.map_err(|_| Self::failure())?;
+            if file
+                .symlink_metadata()
+                .is_ok_and(|now| now.ino() == metadata.ino())
+            {
+                self.discard_blob(&file)?;
+                break;
+            }
+            drop(opened);
+        }
+        let size = stated.filter(|_| self.ranged_class(location));
+        let unverified = file.symlink_metadata().is_ok();
+        if let (Some(size), false) = (size, unverified)
+            && (size > self.shared.whole_bytes || !self.whole_fits(&file, size).await?)
+        {
+            if size > self.shared.max_bytes {
+                Self::remember_oversized(&self.shared.oversized, file);
+                return object_store::coalesce_ranges(
+                    ranges,
+                    |range| self.get_range(location, range),
+                    range::COALESCE_GAP,
+                )
+                .await;
+            }
+            if self.pages_fit(size) {
+                #[cfg(test)]
+                if location.as_ref().contains("/data/") {
+                    self.shared.test.sample_read.wait_once().await;
+                }
+                return self
+                    .read_pages_ranges(location, ranges, size, &file, &counters)
+                    .await;
+            }
+        }
+        object_store::coalesce_ranges(
+            ranges,
+            |range| self.get_range(location, range),
+            range::COALESCE_GAP,
+        )
+        .await
     }
     /// This mirror reading through `original` under the Lance `store_prefix`.
     pub(super) fn wrapped(&self, store_prefix: &str, original: Arc<dyn ObjectStore>) -> Self {
@@ -619,7 +816,10 @@ impl MirrorStore {
             usage.count_failed();
         }
         counted?;
-        let used = usage.sizes.values().map(|&(_, size)| size).sum();
+        let used = usage
+            .sizes
+            .values()
+            .fold(0_u64, |acc, &(_, size)| acc.saturating_add(size));
         self.shared.reported.set(used);
         Ok(used)
     }
@@ -725,7 +925,7 @@ impl MirrorStore {
 
     // The exact accounting: idle partials are removed, unpinned blobs are
     // evicted oldest first until the incoming bytes fit.
-    fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
+    pub(super) fn make_room_by_eviction(&self, incoming: u64) -> Result<bool> {
         #[cfg(test)]
         self.shared
             .test
@@ -736,7 +936,7 @@ impl MirrorStore {
         self.shared.test.walk_hold.wait(false);
         let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
-        let mut used = 0;
+        let mut used = 0_u64;
         for entry in std::fs::read_dir(&self.shared.directory).map_err(|_| Self::failure())? {
             let entry = entry.map_err(|_| Self::failure())?;
             let name = entry.file_name();
@@ -761,7 +961,7 @@ impl MirrorStore {
                         if !Self::owned_private_file(&metadata) {
                             return Err(Self::failure());
                         }
-                        used += metadata.len();
+                        used = used.saturating_add(metadata.len());
                     }
                     Err(_) => return Err(Self::failure()),
                 }
@@ -778,7 +978,7 @@ impl MirrorStore {
             if !Self::owned_private_file(&meta) {
                 return Err(Self::failure());
             }
-            used += meta.len();
+            used = used.saturating_add(meta.len());
             // A map is evicted with its sparse file, or alone if it has none.
             if Self::cache_name(&name, ".map") && entry.path().with_extension("sparse").exists() {
                 continue;
@@ -791,7 +991,7 @@ impl MirrorStore {
         }
         entries.sort_by_key(|entry| entry.0);
         for (_, path, size) in entries {
-            if used + incoming <= self.shared.max_bytes {
+            if used.saturating_add(incoming) <= self.shared.max_bytes {
                 break;
             }
             let blob = path.with_extension("blob");
@@ -805,8 +1005,7 @@ impl MirrorStore {
                 let held: u64 = ["sparse", "map"]
                     .iter()
                     .filter_map(|e| blob.with_extension(e).symlink_metadata().ok())
-                    .map(|meta| meta.len())
-                    .sum();
+                    .fold(0_u64, |acc, meta| acc.saturating_add(meta.len()));
                 self.remove_pages(&blob).map_err(|_| Self::failure())?;
                 crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
                 used = used.saturating_sub(held);
@@ -814,13 +1013,12 @@ impl MirrorStore {
             }
             Self::remove_partial(&path.with_extension("checksum")).map_err(|_| Self::failure())?;
             crate::sync::lock(&self.shared.verified).remove(&path);
-            Verifications::forget(&path);
             std::fs::remove_file(path).map_err(|_| Self::failure())?;
             crate::metrics::add(&crate::metrics::MIRROR_EVICTIONS, &[], 1);
-            used -= size;
+            used = used.saturating_sub(size);
         }
         self.shared.reported.set(used);
-        let fits = used + incoming <= self.shared.max_bytes;
+        let fits = used.saturating_add(incoming) <= self.shared.max_bytes;
         if !fits {
             // Every unpinned file is gone. Its own removals taken in, the
             // scan stands until something it found changes.
