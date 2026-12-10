@@ -194,7 +194,7 @@ impl PreparedReader {
             };
         let runtime = self.query_embeddings.clone();
         let mut vectors = match args.search.dense_key() {
-            Some(key) => embedding::QueryWork::supplied(key.into_owned()),
+            Some(key) => embedding::QueryWork::supplied(key.as_ref()),
             None => runtime.prepare(queries)?,
         };
         // A missing vector fails the dense lane unless it is fetched below.
@@ -459,7 +459,7 @@ impl PreparedReader {
         for (index, sub) in arms {
             self.filter_selection = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
-                Some(key) => Ok(Arc::<[f32]>::from(key.into_owned())),
+                Some(key) => Ok(Arc::<[f32]>::from(key.as_ref())),
                 None => embedded
                     .next()
                     .map_or(Err(EmbeddingUnavailable), |vector| {

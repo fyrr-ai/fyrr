@@ -125,49 +125,46 @@ fn query_cache_charges_memory_and_capacity_and_evicts_without_leaks() {
         exhausted.prepare(&["busy"]),
         Err(ReaderError::Busy)
     ));
-}
 
-#[tokio::test]
-async fn transient_memory_contention_does_not_wipe_query_cache() {
-    let mut config = fyrr_core::config::parse(
-        "[namespace]\nname='query-contention'\n[storage]\nuri='s3://query-contention'\n\
-         [embedding]\nendpoint='https://fake.invalid'\n",
-    )
-    .unwrap()
-    .config
-    .embedding;
-    config.dimensions = 512;
-    config.reader_live = true;
-    config.spend = Some(fyrr_core::config::SpendConfig {
-        limit_microusd: 1000,
-        max_call_microusd: 10,
-    });
-    let pool = Arc::new(Semaphore::new(20));
+    // Under transient `self.memory` contention, a batch of insertions reuses
+    // equal-sized LRU victim permits directly instead of draining the cache.
+    let contended_pool = Arc::new(Semaphore::new(20));
     {
-        let cache = QueryEmbeddings::new(&config, pool.clone()).unwrap();
-        let vector: Vector = Arc::from(vec![0.125; 512]);
+        let cache = QueryEmbeddings::new(&config, contended_pool.clone()).unwrap();
         for entry in 0..10 {
             cache.remember(cache.key(&entry.to_string()), Arc::clone(&vector));
         }
-        // Another consumer exhausts the remaining memory and waits for more permits.
-        let held = pool.clone().try_acquire_many_owned(10).unwrap();
-        let waiter = pool.acquire_many(10);
+        let held = contended_pool.clone().try_acquire_many_owned(10).unwrap();
+        let waiter = contended_pool.acquire_many(10);
         tokio::pin!(waiter);
-        assert!(futures::poll!(&mut waiter).is_pending());
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(std::future::Future::poll(waiter.as_mut(), &mut cx).is_pending());
 
-        cache.remember(cache.key("contended"), Arc::clone(&vector));
+        for batch in 0..12 {
+            cache.remember(cache.key(&format!("batch-{batch}")), Arc::clone(&vector));
+        }
         {
             let state = cache.cache.lock().unwrap();
-            // Eviction is capped to the single entry's pages, leaving the cache intact.
-            assert_eq!(state.entries.len(), 9);
-            assert!(!state.entries.contains_key(&cache.key("0")));
-            assert!(state.entries.contains_key(&cache.key("1")));
-            assert!(!state.entries.contains_key(&cache.key("contended")));
+            assert_eq!(state.entries.len(), 10);
+            for old in 0..10 {
+                assert!(!state.entries.contains_key(&cache.key(&old.to_string())));
+            }
+            for kept in 2..12 {
+                assert!(
+                    state
+                        .entries
+                        .contains_key(&cache.key(&format!("batch-{kept}")))
+                );
+            }
         }
-        assert_eq!(cache.capacity.available_permits(), CACHE_PAGES as usize - 9);
+        assert_eq!(
+            cache.capacity.available_permits(),
+            CACHE_PAGES as usize - 10
+        );
         drop(held);
     }
-    assert_eq!(pool.available_permits(), 20);
+    assert_eq!(contended_pool.available_permits(), 20);
 }
 
 #[tokio::test]
@@ -176,25 +173,45 @@ async fn query_embedding_metrics_count_cache_hits_misses_calls_and_retries() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let attempts = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&attempts);
+    let cancel_entered = Arc::new(tokio::sync::Notify::new());
+    let cancel_release = Arc::new(tokio::sync::Notify::new());
     let app = Router::new().route(
         "/v1/embeddings",
-        post(move || {
-            let counter = Arc::clone(&counter);
-            async move {
-                if counter.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
+        post({
+            let (attempts, cancel_entered, cancel_release) = (
+                Arc::clone(&attempts),
+                Arc::clone(&cancel_entered),
+                Arc::clone(&cancel_release),
+            );
+            move |Json(body): Json<serde_json::Value>| {
+                let (attempts, cancel_entered, cancel_release) = (
+                    Arc::clone(&attempts),
+                    Arc::clone(&cancel_entered),
+                    Arc::clone(&cancel_release),
+                );
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::Relaxed);
+                    if body["input"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|v| v == "cancel"))
+                    {
+                        cancel_entered.notify_one();
+                        cancel_release.notified().await;
+                    }
+                    if n == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "model": "BAAI/bge-m3",
+                            "data": [
+                                { "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] },
+                                { "index": 1, "embedding": [0.0, 1.0, 0.0, 0.0] }
+                            ]
+                        })),
+                    )
                 }
-                (
-                    StatusCode::OK,
-                    Json(serde_json::json!({
-                        "model": "BAAI/bge-m3",
-                        "data": [
-                            { "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] },
-                            { "index": 1, "embedding": [0.0, 1.0, 0.0, 0.0] }
-                        ]
-                    })),
-                )
             }
         }),
     );
@@ -218,39 +235,19 @@ async fn query_embedding_metrics_count_cache_hits_misses_calls_and_retries() {
     });
     let cache = QueryEmbeddings::new(&config, Arc::new(Semaphore::new(1024))).unwrap();
 
-    let hits = || {
-        metric_value(
-            &crate::metrics::render(),
-            "fyrr_reader_query_embedding_cache_total{outcome=\"hit\"}",
-        )
-    };
-    let misses = || {
-        metric_value(
-            &crate::metrics::render(),
-            "fyrr_reader_query_embedding_cache_total{outcome=\"miss\"}",
-        )
-    };
-    let calls = || {
-        metric_value(
-            &crate::metrics::render(),
-            "fyrr_reader_query_embedding_calls_total",
-        )
-    };
-    let retries = || {
-        metric_value(
-            &crate::metrics::render(),
-            "fyrr_reader_query_embedding_retries_total",
-        )
-    };
+    let reset = || TEST_METRICS.with(|counts| counts.set((0, 0, 0, 0)));
+    let observed = || TEST_METRICS.with(|counts| counts.get());
 
-    let (m0, c0, r0) = (misses(), calls(), retries());
-    let mut work = cache.prepare(&["alpha", "beta"]).unwrap();
-    assert!(misses() - m0 >= 2);
+    // Duplicates in one batch count per position in `prepare()`, deduplicate to
+    // one provider call (2 HTTP attempts = 1 retry on 503).
+    reset();
+    let mut work = cache.prepare(&["alpha", "alpha", "beta"]).unwrap();
+    assert_eq!(observed(), (0, 3, 0, 0));
 
     cache
         .complete(
             &mut work,
-            &["alpha", "beta"],
+            &["alpha", "alpha", "beta"],
             true,
             std::time::Instant::now() + std::time::Duration::from_secs(5),
             DenseElement::F32,
@@ -258,18 +255,54 @@ async fn query_embedding_metrics_count_cache_hits_misses_calls_and_retries() {
         .await;
     assert!(work.vectors.iter().all(Result::is_ok));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
-    assert!(calls() - c0 >= 2);
-    assert!(retries() - r0 >= 1);
+    assert_eq!(observed(), (0, 3, 2, 1));
 
-    let h1 = hits();
-    let cached = cache.prepare(&["alpha", "beta"]).unwrap();
+    // Re-querying hits the cache for every position without calling provider.
+    reset();
+    let cached = cache.prepare(&["alpha", "alpha", "beta"]).unwrap();
     assert!(cached.vectors.iter().all(Result::is_ok));
     assert!(Arc::ptr_eq(
         work.vectors[0].as_ref().unwrap(),
         cached.vectors[0].as_ref().unwrap()
     ));
-    assert!(hits() - h1 >= 2);
+    assert_eq!(observed(), (3, 0, 0, 0));
     assert_eq!(attempts.load(Ordering::Relaxed), 2);
 
+    // Dropping the last caller mid-flight still flushes call metrics via Drop.
+    reset();
+    let mut cancelled_work = cache.prepare(&["cancel"]).unwrap();
+    assert_eq!(observed(), (0, 1, 0, 0));
+    {
+        let mut fut = Box::pin(cache.complete(
+            &mut cancelled_work,
+            &["cancel"],
+            true,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            DenseElement::F32,
+        ));
+        tokio::select! {
+            () = &mut fut => panic!("cancel request should block on server"),
+            () = cancel_entered.notified() => {}
+        }
+    }
+    assert_eq!(observed(), (0, 1, 1, 0));
+
+    let rendered = crate::metrics::render();
+    assert!(
+        metric_value(
+            &rendered,
+            "fyrr_reader_query_embedding_cache_total{outcome=\"hit\"}"
+        ) >= 3
+    );
+    assert!(
+        metric_value(
+            &rendered,
+            "fyrr_reader_query_embedding_cache_total{outcome=\"miss\"}"
+        ) >= 4
+    );
+    assert!(metric_value(&rendered, "fyrr_reader_query_embedding_calls_total") >= 3);
+    assert!(metric_value(&rendered, "fyrr_reader_query_embedding_retries_total") >= 1);
+
+    cancel_release.notify_waiters();
     server.abort();
 }

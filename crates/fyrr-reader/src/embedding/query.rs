@@ -38,8 +38,8 @@ struct Entry {
     vector: Vector,
     prev: Option<usize>,
     next: Option<usize>,
-    _memory: OwnedSemaphorePermit,
-    _capacity: OwnedSemaphorePermit,
+    memory: OwnedSemaphorePermit,
+    capacity: OwnedSemaphorePermit,
 }
 
 #[derive(Default)]
@@ -102,13 +102,16 @@ impl Lru {
             vector,
             prev: None,
             next: old_head,
-            _memory: memory,
-            _capacity: capacity,
+            memory,
+            capacity,
         });
         self.index.insert(key, slot);
     }
 
-    fn pop_lru(&mut self) -> Option<u32> {
+    /// Removes and returns the LRU entry's `(memory, capacity)` permits so the
+    /// caller can reuse equal-sized permits directly without returning them to
+    /// contended semaphores.
+    fn pop_lru(&mut self) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
         let slot = self.tail?;
         let entry = self.entries[slot].take()?;
         self.tail = entry.prev;
@@ -121,9 +124,7 @@ impl Lru {
         }
         self.index.remove(&entry.key);
         self.free.push(slot);
-        let freed = u32::try_from(entry._memory.num_permits()).unwrap_or(u32::MAX);
-        drop(entry);
-        Some(freed)
+        Some((entry.memory, entry.capacity))
     }
 
     fn touch(&mut self, slot: usize) {
@@ -175,24 +176,52 @@ struct Batch {
     members: Vec<(usize, Vec<usize>)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_METRICS: std::cell::Cell<(i64, i64, i64, i64)> = const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+fn record_cache_metrics(hits: i64, misses: i64) {
+    if hits > 0 {
+        metrics::add(&metrics::QUERY_EMBEDDING_CACHE, &[("outcome", "hit")], hits);
+    }
+    if misses > 0 {
+        metrics::add(
+            &metrics::QUERY_EMBEDDING_CACHE,
+            &[("outcome", "miss")],
+            misses,
+        );
+    }
+    #[cfg(test)]
+    TEST_METRICS.with(|counts| {
+        let (h, m, c, r) = counts.get();
+        counts.set((h + hits, m + misses, c, r));
+    });
+}
+
+fn record_provider_metrics(calls: i64, retries: i64) {
+    if calls > 0 {
+        metrics::add(&metrics::QUERY_EMBEDDING_CALLS, &[], calls);
+    }
+    if retries > 0 {
+        metrics::add(&metrics::QUERY_EMBEDDING_RETRIES, &[], retries);
+    }
+    #[cfg(test)]
+    TEST_METRICS.with(|counts| {
+        let (h, m, c, r) = counts.get();
+        counts.set((h, m, c + calls, r + retries));
+    });
+}
+
 /// Flushes per-call provider metrics even when all callers cancel mid-flight.
 struct RecordStats(ProviderStats);
 impl Drop for RecordStats {
     fn drop(&mut self) {
         if self.0.embedding_calls > 0 {
-            metrics::add(
-                &metrics::QUERY_EMBEDDING_CALLS,
-                &[],
-                i64::try_from(self.0.embedding_calls).unwrap_or(i64::MAX),
-            );
-            let retries = self.0.embedding_calls.saturating_sub(1);
-            if retries > 0 {
-                metrics::add(
-                    &metrics::QUERY_EMBEDDING_RETRIES,
-                    &[],
-                    i64::try_from(retries).unwrap_or(i64::MAX),
-                );
-            }
+            let calls = i64::try_from(self.0.embedding_calls).unwrap_or(i64::MAX);
+            let retries =
+                i64::try_from(self.0.embedding_calls.saturating_sub(1)).unwrap_or(i64::MAX);
+            record_provider_metrics(calls, retries);
         }
     }
 }
@@ -226,7 +255,7 @@ pub(crate) struct QueryWork {
 }
 impl QueryWork {
     /// The vector the caller sent: no cache entry, no provider call.
-    pub(crate) fn supplied(vector: Vec<f32>) -> Self {
+    pub(crate) fn supplied(vector: &[f32]) -> Self {
         Self {
             vectors: vec![Ok(Arc::from(vector))],
             keys: Vec::new(),
@@ -296,31 +325,45 @@ impl QueryEmbeddings {
         if cache.entries.touch_key(&key) {
             return;
         }
-        let mut capacity = None;
-        let mut memory = None;
+        let mut capacity = self.capacity.clone().try_acquire_many_owned(units).ok();
+        let mut memory = self.memory.clone().try_acquire_many_owned(units).ok();
+        if let (Some(capacity), Some(memory)) = (capacity.take(), memory.take()) {
+            cache.entries.insert(key, vector, memory, capacity);
+            return;
+        }
+        // Directly reuse an equal-sized LRU victim's permits so transient
+        // `self.memory` contention cannot steal freed permits or drain the
+        // cache across a batch of insertions.
         let mut freed = 0_u32;
         loop {
+            let Some((victim_memory, victim_capacity)) = cache.entries.pop_lru() else {
+                return;
+            };
+            if victim_memory.num_permits() == units as usize
+                && victim_capacity.num_permits() == units as usize
+            {
+                drop((capacity, memory));
+                cache
+                    .entries
+                    .insert(key, vector, victim_memory, victim_capacity);
+                return;
+            }
+            let released = u32::try_from(victim_memory.num_permits()).unwrap_or(u32::MAX);
+            drop((victim_memory, victim_capacity));
+            freed = freed.saturating_add(released);
             if capacity.is_none() {
                 capacity = self.capacity.clone().try_acquire_many_owned(units).ok();
             }
             if memory.is_none() {
                 memory = self.memory.clone().try_acquire_many_owned(units).ok();
             }
-            if capacity.is_some() && memory.is_some() {
-                if let (Some(capacity), Some(memory)) = (capacity, memory) {
-                    cache.entries.insert(key, vector, memory, capacity);
-                }
+            if let (Some(capacity), Some(memory)) = (capacity.take(), memory.take()) {
+                cache.entries.insert(key, vector, memory, capacity);
                 return;
             }
-            // Cap eviction to the pages needed for this entry so transient
-            // `self.memory` contention from other consumers cannot wipe the cache.
             if freed >= units {
                 return;
             }
-            let Some(released) = cache.entries.pop_lru() else {
-                return;
-            };
-            freed = freed.saturating_add(released);
         }
     }
 
@@ -369,16 +412,7 @@ impl QueryEmbeddings {
                 }
             }
         }
-        if hits > 0 {
-            metrics::add(&metrics::QUERY_EMBEDDING_CACHE, &[("outcome", "hit")], hits);
-        }
-        if misses > 0 {
-            metrics::add(
-                &metrics::QUERY_EMBEDDING_CACHE,
-                &[("outcome", "miss")],
-                misses,
-            );
-        }
+        record_cache_metrics(hits, misses);
         Ok(QueryWork {
             vectors,
             keys,
