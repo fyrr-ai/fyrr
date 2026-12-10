@@ -780,7 +780,9 @@ impl MirrorStore {
                     .into_iter()
                     .map(|buf| axum::body::Bytes::from(buf.unwrap_or_default()))
                     .collect();
-                return Self::slice_spans(&spans, &span_bytes, ranges);
+                return self
+                    .finish_pages_ranges(blob, size, ranges, &spans, &span_bytes)
+                    .await;
             }
             let digest = self.manifest_digest(blob).map(str::to_owned);
             let mut stale: Vec<SharedPageFetch> = Vec::new();
@@ -927,8 +929,51 @@ impl MirrorStore {
                 }
                 span_bytes.push(axum::body::Bytes::from(span));
             }
-            return Self::slice_spans(&spans, &span_bytes, ranges);
+            return self
+                .finish_pages_ranges(blob, size, ranges, &spans, &span_bytes)
+                .await;
         }
+    }
+    fn covers_whole(ranges: &[std::ops::Range<u64>], size: u64) -> bool {
+        let mut sorted: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+        sorted.sort_unstable();
+        let mut end = 0_u64;
+        for (start, r_end) in sorted {
+            if start > end {
+                return false;
+            }
+            end = end.max(r_end);
+        }
+        end == size
+    }
+    /// Verifies the whole file against `Expected.digest` off the runtime when
+    /// the requested ranges cover `0..size`, dropping pages on mismatch.
+    async fn finish_pages_ranges(
+        &self,
+        blob: &std::path::Path,
+        size: u64,
+        ranges: &[std::ops::Range<u64>],
+        spans: &[(u64, u64)],
+        span_bytes: &[axum::body::Bytes],
+    ) -> Result<Vec<axum::body::Bytes>> {
+        if Self::covers_whole(ranges, size)
+            && let Some(expected) = self.manifest_expected(blob)
+            && span_bytes.len() == 1
+            && span_bytes[0].len() as u64 == size
+        {
+            let whole = span_bytes[0].clone();
+            let computed = tokio::task::spawn_blocking(move || fyrr_core::pages::digest(&whole))
+                .await
+                .map_err(|_| Self::failure())?;
+            if computed != expected.digest {
+                if let Some(name) = blob.file_name().and_then(|n| n.to_str()) {
+                    Self::digest_mismatch(name);
+                }
+                self.drop_pages(blob).await;
+                return Err(Self::failure());
+            }
+        }
+        Self::slice_spans(spans, span_bytes, ranges)
     }
     fn slice_spans(
         spans: &[(u64, u64)],

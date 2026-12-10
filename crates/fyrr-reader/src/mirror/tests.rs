@@ -4126,7 +4126,7 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
     let mut tampered = authentic.clone();
     tampered[5_000] ^= 0xff;
     assert_eq!(authentic.len(), tampered.len());
-    source.put(&path, tampered.into()).await.unwrap();
+    source.put(&path, tampered.clone().into()).await.unwrap();
     let files = vec![file_ref("data/f.lance", &authentic)];
     let (pinned_mirror, _lease) = pinned(&mirror, &files).await;
     let store = pinned_mirror.wrap("s3$bucket", source.clone());
@@ -4151,22 +4151,91 @@ async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_publ
     assert!(!blob.with_extension("partial").exists());
     assert!(!blob.with_extension("checksum").exists());
 
-    // 3. Whole-file pass-through (`max_bytes == 0`) also verifies the digest.
+    // 3. Whole-file pass-through (`max_bytes == 0`) refuses the final chunk
+    // even when a consumer stops at the declared length without polling EOF.
     let zero_dir = temporary_directory("tampered-passthrough");
     let zero_mirror = bound_mirror(&zero_dir, 0);
     let zero_handle = zero_mirror.expecting(&files);
     let zero_store = zero_handle.wrap("s3$bucket", source.clone());
-    let err = async { zero_store.get(&path).await?.bytes().await }
+    let mut stream = zero_store.get(&path).await.unwrap().into_stream();
+    let mut read = 0usize;
+    let mut stream_err = None;
+    while read < authentic.len() {
+        match stream.next().await {
+            Some(Ok(chunk)) => read += chunk.len(),
+            Some(Err(err)) => {
+                stream_err = Some(err);
+                break;
+            }
+            None => break,
+        }
+    }
+    let err = stream_err.expect("tampered pass-through must fail before yielding all bytes");
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable on stream pass-through, got {err}"
+    );
+    assert!(read < authentic.len());
+
+    // 4. Local filesystem pass-through (`GetResultPayload::File`) also refuses
+    // a tampered same-length file before returning `Ok`, and serves authentic.
+    let local_root = temporary_directory("tampered-local-passthrough");
+    std::fs::create_dir_all(&local_root).unwrap();
+    let local_source =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(&local_root).unwrap());
+    local_source
+        .put(&path, tampered.clone().into())
+        .await
+        .unwrap();
+    let local_zero = zero_handle.wrap("s3$bucket", local_source.clone());
+    let err = local_zero.get(&path).await.unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable on local pass-through, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        local_zero.get(&path).await.unwrap().bytes().await.unwrap(),
+        authentic
+    );
+    std::fs::remove_dir_all(local_root).unwrap();
+    std::fs::remove_dir_all(zero_dir).unwrap();
+
+    // 5. Paged `get_ranges` covering the whole file (`0..size`) verifies the
+    // digest, fails closed, and drops cached pages on mismatch.
+    let paged_dir = temporary_directory("tampered-paged-ranges");
+    let mut paged_mirror = bound_mirror(&paged_dir, 1 << 20);
+    Arc::get_mut(&mut Arc::get_mut(&mut paged_mirror).unwrap().shared)
+        .unwrap()
+        .whole_bytes = 0;
+    let (paged_pinned, _paged_lease) = pinned(&paged_mirror, &files).await;
+    let paged_store = paged_pinned.wrap("s3$bucket", source.clone());
+    let paged_blob = paged_dir.join(paged_mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let whole = 0..authentic.len() as u64;
+    let err = paged_store
+        .get_ranges(&path, std::slice::from_ref(&whole))
         .await
         .unwrap_err();
     assert!(
         err.to_string().contains("storage_unavailable"),
-        "expected storage_unavailable on pass-through, got {err}"
+        "expected storage_unavailable on paged whole-file get_ranges, got {err}"
     );
-    std::fs::remove_dir_all(zero_dir).unwrap();
+    assert!(!paged_blob.with_extension("map").exists());
+    assert!(!paged_blob.with_extension("sparse").exists());
 
-    // 4. Restoring authentic bytes succeeds and publishes `.blob` + `.checksum`.
+    // 6. Restoring authentic bytes succeeds on both mirror download and paged `get_ranges`.
     source.put(&path, authentic.clone().into()).await.unwrap();
+    assert_eq!(
+        paged_store
+            .get_ranges(&path, std::slice::from_ref(&whole))
+            .await
+            .unwrap(),
+        vec![axum::body::Bytes::from(authentic.clone())]
+    );
+    std::fs::remove_dir_all(paged_dir).unwrap();
     assert_eq!(
         store.get(&path).await.unwrap().bytes().await.unwrap(),
         authentic

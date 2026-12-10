@@ -200,7 +200,7 @@ impl MirrorStore {
             )
             .await;
         };
-        let file = self.shared.directory.join(name);
+        let file = self.shared.directory.join(&name);
         let stated = self.manifest_size(&file);
         if let Some(size) = stated {
             for r in ranges {
@@ -225,6 +225,13 @@ impl MirrorStore {
                 .map(|(i, r)| (i, r.clone()))
                 .unzip();
             if non_empty.is_empty() {
+                if let Some(expected) = self.manifest_expected(&file)
+                    && expected.size == 0
+                    && expected.digest != fyrr_core::pages::digest(b"")
+                {
+                    Self::digest_mismatch(&name);
+                    return Err(Self::failure());
+                }
                 return Ok(out);
             }
             let fetched = Box::pin(self.get_immutable_ranges(location, &non_empty)).await?;
@@ -371,21 +378,21 @@ impl MirrorStore {
             .as_deref()
             .and_then(|name| self.files.as_ref()?.get(name).cloned());
         let Some(expected) = expected else {
-            return self.answer(location, options, paged, fill).await;
+            return Ok(self.answer(location, options, paged, fill).await?.0);
         };
         let range = match &options.range {
             Some(range) => Self::within(range, expected.size)?,
             None => 0..expected.size,
         };
         let head = options.head;
-        let result = self.answer(location, options, paged, fill).await?;
-        let whole_digest = (!head && range == (0..expected.size)).then(|| {
+        let (result, verified) = self.answer(location, options, paged, fill).await?;
+        let whole_digest = (!head && !verified && range == (0..expected.size)).then(|| {
             (
                 blob_name.expect("blob name present when expected is Some"),
                 expected.digest,
             )
         });
-        Self::exact(result, expected.size, range, head, whole_digest)
+        Self::exact(result, expected.size, range, head, whole_digest).await
     }
     /// `range` of an object of `size` bytes, refused when it reaches past the end.
     fn within(range: &GetRange, size: u64) -> Result<std::ops::Range<u64>> {
@@ -404,12 +411,15 @@ impl MirrorStore {
             })
     }
     /// `result`, if it is the object of `size` bytes and, unless a head, of
-    /// `range`. A streamed body fails when it ends before or past the range's
-    /// length, and a whole-file streamed body fails if its page-tree digest
-    /// disagrees with `whole_digest`; a file of the mirror was already verified
-    /// against both before publishing and is read with `read_range`, which
-    /// fails on a short file.
-    fn exact(
+    /// `range`. Unverified whole-file pass-through answers are checked against
+    /// `whole_digest` off the runtime: a local file payload is hashed before
+    /// returning `Ok`, and a streamed payload verifies as chunks arrive and
+    /// refuses the final chunk on mismatch so callers reading `length` bytes
+    /// never finish without seeing the error (earlier chunks of a multi-chunk
+    /// pass-through stream may still stream before the final chunk arrives).
+    /// Mirror blobs and paged whole-file reads are already verified before
+    /// reaching here.
+    async fn exact(
         mut result: GetResult,
         size: u64,
         range: std::ops::Range<u64>,
@@ -419,8 +429,54 @@ impl MirrorStore {
         if result.meta.size != size || (!head && result.range != range) {
             return Err(Self::failure());
         }
-        if head || !matches!(result.payload, GetResultPayload::Stream(_)) {
+        if head {
             return Ok(result);
+        }
+        match &result.payload {
+            GetResultPayload::File(file, _) => {
+                if let Some((blob, expected)) = whole_digest {
+                    let reader = file.try_clone().map_err(|_| Self::failure())?;
+                    let matched = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                        let mut table = fyrr_core::pages::Table::new();
+                        let mut buffer = [0_u8; 64 * 1024];
+                        let mut offset = 0_u64;
+                        while offset < size {
+                            let want = usize::try_from((size - offset).min(buffer.len() as u64))
+                                .unwrap_or(buffer.len());
+                            let count = match reader.read_at(&mut buffer[..want], offset) {
+                                Ok(0) => return Ok(false),
+                                Ok(count) => count,
+                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            };
+                            table.update(&buffer[..count]);
+                            offset = offset.saturating_add(count as u64);
+                        }
+                        let mut extra = [0_u8; 1];
+                        let trailing = loop {
+                            match reader.read_at(&mut extra, size) {
+                                Ok(count) => break count,
+                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        };
+                        Ok(trailing == 0 && table.finish() == expected)
+                    })
+                    .await
+                    .map_err(|_| Self::failure())?
+                    .map_err(|_| Self::failure())?;
+                    if !matched {
+                        Self::digest_mismatch(&blob);
+                        return Err(Self::failure());
+                    }
+                }
+                return Ok(result);
+            }
+            GetResultPayload::Stream(_) => {}
         }
         let GetResultPayload::Stream(body) = std::mem::replace(
             &mut result.payload,
@@ -438,11 +494,35 @@ impl MirrorStore {
                     let seen = seen.saturating_add(chunk.len() as u64);
                     if seen > length {
                         Some((Err(Self::failure()), None))
-                    } else {
-                        if let Some((_, _, table)) = table.as_mut() {
-                            table.update(&chunk);
+                    } else if let Some((blob, expected, mut table)) = table.take() {
+                        let complete = seen == length;
+                        let hashed = chunk.clone();
+                        let Ok(hashed) = tokio::task::spawn_blocking(move || {
+                            table.update(&hashed);
+                            if complete {
+                                Err(table.finish())
+                            } else {
+                                Ok(table)
+                            }
+                        })
+                        .await
+                        else {
+                            return Some((Err(Self::failure()), None));
+                        };
+                        match hashed {
+                            Err(computed) => {
+                                if computed != expected {
+                                    Self::digest_mismatch(&blob);
+                                    return Some((Err(Self::failure()), None));
+                                }
+                                Some((Ok(chunk), Some((body, seen, None))))
+                            }
+                            Ok(table) => {
+                                Some((Ok(chunk), Some((body, seen, Some((blob, expected, table))))))
+                            }
                         }
-                        Some((Ok(chunk), Some((body, seen, table))))
+                    } else {
+                        Some((Ok(chunk), Some((body, seen, None))))
                     }
                 }
                 Some(Err(error)) => Some((Err(error), None)),
@@ -465,14 +545,15 @@ impl MirrorStore {
     /// head of a pinned `data/` or `_indices/` file is answered from the
     /// manifest and a ranged read of one is served in pages, or downloads a
     /// small file whole when it fits; without it, a miss downloads the
-    /// complete file.
+    /// complete file. The boolean reports whether the answer was already
+    /// verified against the manifest digest (mirror blob, head, or paged read).
     async fn answer(
         &self,
         location: &Path,
         options: GetOptions,
         paged: bool,
         fill: Option<Fill>,
-    ) -> Result<GetResult> {
+    ) -> Result<(GetResult, bool)> {
         // Test-only gate on a real native data-file read, including mirror hits.
         #[cfg(test)]
         if !options.head && location.as_ref().contains("/data/") {
@@ -486,7 +567,10 @@ impl MirrorStore {
             || options.if_unmodified_since.is_some()
             || options.version.is_some()
         {
-            return self.pass_through(location, options, &counters).await;
+            return Ok((
+                self.pass_through(location, options, &counters).await?,
+                false,
+            ));
         }
         if self.absent_version_manifest(location.as_ref()) {
             return Err(Error::NotFound {
@@ -495,7 +579,10 @@ impl MirrorStore {
             });
         }
         let Some(name) = self.blob_name(&self.prefix, location.as_ref()) else {
-            return self.pass_through(location, options, &counters).await;
+            return Ok((
+                self.pass_through(location, options, &counters).await?,
+                false,
+            ));
         };
         let file = self.shared.directory.join(name);
         let size = self
@@ -504,11 +591,14 @@ impl MirrorStore {
         if let Some(size) = size
             && options.head
         {
-            return Ok(Self::head_result(location, &file, size));
+            return Ok((Self::head_result(location, &file, size), true));
         }
         // A fill is answered without a request instead.
         if crate::sync::lock(&self.shared.oversized).contains(&file) && fill.is_none() {
-            return self.pass_through(location, options, &counters).await;
+            return Ok((
+                self.pass_through(location, options, &counters).await?,
+                false,
+            ));
         }
         while let Some((opened, metadata, verified_digest)) = self
             .open_verified_blob(&file)
@@ -523,7 +613,7 @@ impl MirrorStore {
             ) {
                 let result = Self::blob_result(location, file, options, opened, metadata)?;
                 self.record(&counters, Io::Hit, 1);
-                return Ok(result);
+                return Ok((result, true));
             }
             // Only the copy found stale is discarded. One another reader put
             // in its place meanwhile is checked as this one was: served if it
@@ -549,7 +639,10 @@ impl MirrorStore {
         {
             if size > self.shared.max_bytes {
                 Self::remember_oversized(&self.shared.oversized, file);
-                return self.pass_through(location, options, &counters).await;
+                return Ok((
+                    self.pass_through(location, options, &counters).await?,
+                    false,
+                ));
             }
             // An object that fits the mirror whole but not with its page map
             // is downloaded whole below: pages could not keep it.
@@ -558,9 +651,11 @@ impl MirrorStore {
                     store: "fyrr immutable mirror",
                     source: Box::new(source),
                 })?;
-                return self
-                    .read_pages(location, range, size, &file, &counters)
-                    .await;
+                return Ok((
+                    self.read_pages(location, range, size, &file, &counters)
+                        .await?,
+                    true,
+                ));
             }
         }
         let object = self
@@ -586,7 +681,7 @@ impl MirrorStore {
         file: PathBuf,
         stated: Option<Expected>,
         fill: Option<Fill>,
-    ) -> Result<GetResult> {
+    ) -> Result<(GetResult, bool)> {
         // A fill states the size and digest of the publication it warms;
         // otherwise the pinned manifest does.
         let expected = fill.as_ref().map(|f| &f.expected).or(stated.as_ref());
@@ -601,7 +696,7 @@ impl MirrorStore {
             if !self.stale_blob(&file, &metadata, &verified_digest, expected) {
                 let result = Self::blob_result(location, file, options, opened, metadata)?;
                 self.record(counters, Io::Hit, 1);
-                return Ok(result);
+                return Ok((result, true));
             }
             drop(opened);
             self.discard_blob(&file)?;
@@ -642,10 +737,10 @@ impl MirrorStore {
             };
             if !room {
                 if fill.is_some() {
-                    return Ok(Self::head_result(location, &file, size));
+                    return Ok((Self::head_result(location, &file, size), true));
                 }
                 drop(locked);
-                return self.pass_through(location, options, counters).await;
+                return Ok((self.pass_through(location, options, counters).await?, false));
             }
             if !paged_room {
                 let output = std::fs::OpenOptions::new()
@@ -670,7 +765,7 @@ impl MirrorStore {
         }
         if metadata.size > self.shared.max_bytes {
             Self::remember_oversized(&self.shared.oversized, file);
-            return self.pass_through(location, options, counters).await;
+            return Ok((self.pass_through(location, options, counters).await?, false));
         }
         let mut output = if let Some(reserved) = reserved {
             reserved
@@ -683,7 +778,7 @@ impl MirrorStore {
             let (locked, room) = self.room(locked, metadata.size, true).await?;
             if !room {
                 drop(locked);
-                return self.pass_through(location, options, counters).await;
+                return Ok((self.pass_through(location, options, counters).await?, false));
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -780,7 +875,10 @@ impl MirrorStore {
         if self.stale_blob(&file, &metadata, &verified_digest, expected) {
             return Err(Self::failure());
         }
-        Self::blob_result(location, file, options, opened, metadata)
+        Ok((
+            Self::blob_result(location, file, options, opened, metadata)?,
+            true,
+        ))
     }
 
     /// Bytes of a download written and hashed at once.

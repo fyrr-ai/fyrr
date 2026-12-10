@@ -1260,7 +1260,7 @@ mod accounting_tests {
                                 path.file_name().unwrap().to_str().unwrap()
                             ),
                             size_bytes: bytes.len() as u64,
-                            digest: crate::embedding::digest(&bytes),
+                            digest: fyrr_core::pages::digest(&bytes),
                         }
                     })
                 })
