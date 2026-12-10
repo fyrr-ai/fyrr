@@ -7,6 +7,7 @@ use super::super::write_service::{
 use super::*;
 use futures::TryStreamExt;
 use fyrr_core::publication::ContentManifest;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -60,10 +61,41 @@ impl Fixture {
         }
     }
 
+    /// A namespace never maintained, of `rows` single-row publications, which leave every index
+    /// with as many segments. Its writer maintains at a timer of one second.
+    async fn single(rows: usize) -> Self {
+        let (config, root) = setup_sized(Backend::Local, 0);
+        let address = free_address();
+        configure(&config, &address, "open = true");
+        let text = std::fs::read_to_string(&config).unwrap();
+        let unmaintained = text.clone() + "[writer.serve]\nmaintenance=false\n";
+        std::fs::write(&config, unmaintained).unwrap();
+        let writer = Writer::start(&config, &root, address).await;
+        for n in 0..rows {
+            let upsert = json!({"id": format!("s{n}"), "text": "row", "vector": vector(n, 1024)});
+            post(&writer, &json!({ "upserts": [upsert] })).await;
+        }
+        drop(writer);
+        let text = text.replace_exactly("coalescing_timer='10m'", "coalescing_timer='1s'", 1);
+        std::fs::write(&config, text).unwrap();
+        let pending = publication(&config).await.1.sequence + 1;
+        Self {
+            config,
+            root,
+            address,
+            pending,
+        }
+    }
+
     /// Its writer, which maintains, with what it does to storage seen by `watch`.
     async fn serve(&self, watch: &Arc<Watch>) -> (ProxyGuard, Writer) {
+        self.serve_with(watch, &[]).await
+    }
+
+    /// `serve`, with `env`.
+    async fn serve_with(&self, watch: &Arc<Watch>, env: &[(&str, &str)]) -> (ProxyGuard, Writer) {
         let (proxied, guard) = watch.proxied(&self.config);
-        let writer = Writer::start(&proxied, &self.root, self.address).await;
+        let writer = Writer::start_with(&proxied, &self.root, self.address, env).await;
         (guard, writer)
     }
 
@@ -303,6 +335,156 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
     fixture.completed().await;
     drop(writer);
     fixture.intact(&["w0", "w1"]).await;
+}
+
+/// A write queued once the first of the crowded indexes is merged, while the head that publishes
+/// it is written, is the publication after that index, before the next one merges (#1098).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage() {
+    let fixture = Fixture::single(65).await;
+    let first = fixture.pending;
+    let (heading, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (held, resume) = (heading.clone(), go.clone());
+    let indexed = AtomicBool::new(false);
+    // No step is held but the head written after the files of the first index.
+    let watch = Watch::also(u64::MAX, move |_, request| {
+        let put = request.starts_with("PUT ");
+        if put && index_uuid(request).is_some() {
+            indexed.store(true, Ordering::SeqCst);
+        }
+        if put
+            && request.contains("/head.json")
+            && indexed.load(Ordering::SeqCst)
+            && !held.swap(true, Ordering::SeqCst)
+        {
+            until(&resume);
+        }
+    });
+    let (_guard, writer) = fixture.serve(&watch).await;
+    reached(&heading).await;
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("w1");
+    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        go.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    let (before, step) = (
+        fixture.publication(first - 1).await,
+        fixture.publication(first).await,
+    );
+    let merged = merged_between(&before, &step);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    let written = fixture.publication(first + 1).await;
+    assert_eq!(written.stats.rows, step.stats.rows + 1);
+}
+
+/// The segment an index request writes.
+fn index_uuid(request: &str) -> Option<&str> {
+    let (_, path) = request.split_once("/_indices/")?;
+    path.split_once('/').map(|(uuid, _)| uuid)
+}
+
+/// A write that comes while the third of the crowded indexes merges waits for the files of that
+/// index only: each index merged before it was made durable as it was published (#1098).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "real writer executable on local storage; scripts/ci"]
+async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
+    let fixture = Fixture::single(65).await;
+    let first = fixture.pending;
+    let log = fixture.root.join("syncs.jsonl");
+    std::fs::write(&log, "").unwrap();
+    let (third, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (held, resume) = (third.clone(), go.clone());
+    let segments = Mutex::new(Vec::<String>::new());
+    // No step is held but the one at the third index.
+    let watch = Watch::also(u64::MAX, move |_, request| {
+        let Some(uuid) = request
+            .starts_with("PUT ")
+            .then(|| index_uuid(request))
+            .flatten()
+        else {
+            return;
+        };
+        let mut segments = segments.lock().unwrap();
+        if !segments.iter().any(|seen| seen == uuid) {
+            segments.push(uuid.to_owned());
+        }
+        if segments.len() == 3 && !held.swap(true, Ordering::SeqCst) {
+            drop(segments);
+            until(&resume);
+        }
+    });
+    let sync_log = log.to_str().unwrap();
+    let (_guard, writer) = fixture
+        .serve_with(&watch, &[("FYRR_TEST_SYNC_LOG", sync_log)])
+        .await;
+    reached(&third).await;
+    let synced_before = std::fs::read_to_string(&log).unwrap().lines().count();
+    let data = objects(&fixture.config, "dataset.lance/data").len();
+    let body = row("w1");
+    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
+        enqueued(&writer, &fixture.config, data, 1).await;
+        go.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(answer.0, 200, "{}", answer.1);
+    // Each index is a publication of its own; the write is the one after the third.
+    let before = fixture.publication(first - 1).await;
+    let mut steps = Vec::new();
+    for sequence in first..first + 3 {
+        steps.push(fixture.publication(sequence).await);
+    }
+    let step = &steps[2];
+    assert_eq!(merged_between(&before, step).len(), 3);
+    assert_eq!(
+        fixture.publication(first + 3).await.stats.rows,
+        step.stats.rows + 1
+    );
+    let old: BTreeSet<_> = before.indexes.iter().map(|index| &index.uuid).collect();
+    let merged: BTreeMap<_, _> = (step.indexes.iter())
+        .filter(|index| !old.contains(&index.uuid))
+        .map(|index| (index.uuid.as_str(), index.name.as_str()))
+        .collect();
+    // The files synced before the write came and after it, by path in the dataset.
+    let text = std::fs::read_to_string(&log).unwrap();
+    let synced = |events: &mut dyn Iterator<Item = &str>| -> BTreeSet<String> {
+        events
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["event"] == "sync" && event["directory"] == false)
+            .filter_map(|event| {
+                let path = event["path"].as_str()?;
+                path.find("/_indices/").map(|at| path[at + 1..].to_owned())
+            })
+            .collect()
+    };
+    let (early, late) = (
+        synced(&mut text.lines().take(synced_before)),
+        synced(&mut text.lines().skip(synced_before)),
+    );
+    let files = |uuid: &str| -> Vec<&str> {
+        let prefix = format!("_indices/{uuid}/");
+        let files = step.files.iter().map(|file| file.path.as_str());
+        files.filter(|path| path.starts_with(&prefix)).collect()
+    };
+    let mut merging = Vec::new();
+    for (uuid, name) in &merged {
+        let files = files(uuid);
+        assert!(!files.is_empty(), "{name}");
+        if files.iter().all(|path| early.contains(*path)) {
+            assert!(files.iter().all(|path| !late.contains(*path)), "{name}");
+        } else {
+            assert!(files.iter().all(|path| late.contains(*path)), "{name}");
+            merging.push(*name);
+        }
+    }
+    assert_eq!(merging.len(), 1, "synced after the write came: {merging:?}");
 }
 
 /// A write to another namespace of the process does not wait for the step at all: each
