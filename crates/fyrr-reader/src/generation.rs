@@ -472,8 +472,7 @@ impl PreparationReservation {
     /// for the next generation of a handover.
     /// On Cold degradation (`Ok((false, Some(excess)))`), the excess warm
     /// permit is returned rather than dropped immediately so the caller can
-    /// bind its lifetime to the shared `VectorRoots` until every worker drops
-    /// them.
+    /// drop the opened roots before returning those permits to the pool.
     // Bounded numeric accounting at the loss site.
     pub(crate) fn settle(
         &self,

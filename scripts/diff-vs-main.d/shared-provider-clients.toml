@@ -28,6 +28,10 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=645 accounted_bytes=1805 capacity_subjects=1024 capacity_bytes=16777216" -> "authorization_cache subjects=1 estimated_private_bytes=621 accounted_bytes=1805 capacity_subjects=1024 capacity_bytes=16777216"|"authorization_cache subjects=1 estimated_private_bytes=713 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=749 accounted_bytes=2037 capacity_subjects=1024 capacity_bytes=16777216" -> "authorization_cache subjects=1 estimated_private_bytes=725 accounted_bytes=2037 capacity_subjects=1024 capacity_bytes=16777216"|"authorization_cache subjects=1 estimated_private_bytes=921 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=897 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[

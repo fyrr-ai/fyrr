@@ -581,7 +581,7 @@ impl PreparedReader {
         let changed = self.generation_state != GenerationState::Cold;
         self.generation_state = GenerationState::Cold;
         self.maps_enabled = false;
-        if self.vector_roots.get().is_some() {
+        if self.vector_roots.get().and_then(Option::as_ref).is_some() {
             self.vector_roots = Arc::default();
         }
         changed

@@ -63,7 +63,7 @@ impl PreparedReader {
         scan.filter(predicate)
             .map_err(|_| SampleSkip::ReferenceFailed)?
             .prefilter(true)
-            .with_row_id_prefilter(self.selected_rows().clone());
+            .with_row_id_prefilter(self.selected_rows().as_ref().clone());
         let query = arrow_array::FixedSizeListArray::new(
             Arc::new(arrow_schema::Field::new(
                 "item",

@@ -743,7 +743,7 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
     let mut scan = reader.dataset.scan();
     scan.project(&["tokens"]).unwrap();
     scan.with_row_id()
-        .with_row_id_prefilter(reader.selected_rows().clone());
+        .with_row_id_prefilter(reader.selected_rows().as_ref().clone());
     let batch = scan.try_into_batch().await.unwrap();
     let lists = batch["tokens"]
         .as_any()

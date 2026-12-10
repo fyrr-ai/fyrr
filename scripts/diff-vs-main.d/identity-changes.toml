@@ -17,6 +17,18 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
+[[expect]]
+match = '^search as the stdio user \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=716 accounted_bytes=2074 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=692 accounted_bytes=2074 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=924 accounted_bytes=2538 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=900 accounted_bytes=2538 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
+[[expect]]
+match = '^search as the stdio user \([23]\) \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=646 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=622 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=854 accounted_bytes=2270 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=830 accounted_bytes=2270 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=716 accounted_bytes=2074 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=692 accounted_bytes=2074 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=924 accounted_bytes=2538 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=900 accounted_bytes=2538 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=2 estimated_private_bytes=1640 accounted_bytes=4612 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=2 estimated_private_bytes=1592 accounted_bytes=4612 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=2 estimated_private_bytes=1848 accounted_bytes=5076 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=2 estimated_private_bytes=1800 accounted_bytes=5076 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=3 estimated_private_bytes=2564 accounted_bytes=7150 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=3 estimated_private_bytes=2492 accounted_bytes=7150 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=3 estimated_private_bytes=2772 accounted_bytes=7614 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=3 estimated_private_bytes=2700 accounted_bytes=7614 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[

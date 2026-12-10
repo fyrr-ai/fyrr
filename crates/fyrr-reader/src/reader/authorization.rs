@@ -237,7 +237,7 @@ impl PreparedReader {
                         .is_some_and(|b| b.contains(fragment))
                 })
         })?;
-        let eligible = RowAddrMask::from_allowed(eligible);
+        let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
         let admission = Arc::new(Admission {
             eligible,
             admitted: Some(admitted),
@@ -286,7 +286,9 @@ impl PreparedReader {
             return Ok(());
         }
         let roots_started = Instant::now();
-        if !matches!(self.settle_roots().await, Ok(true)) || self.vector_roots.get().is_none() {
+        if !matches!(self.settle_roots().await, Ok(true))
+            || self.vector_roots.get().and_then(Option::as_ref).is_none()
+        {
             self.stage(telemetry, "admission", stage, before);
             return Ok(());
         }
@@ -395,9 +397,11 @@ impl PreparedReader {
     /// Opens the roots of the vector index and returns to the pool what the
     /// reservation holds beyond them. Whether the generation is warm: roots
     /// above their estimate leave it cold.
-    async fn settle_roots(&mut self) -> Result<bool> {
+    pub(super) async fn settle_roots(&mut self) -> Result<bool> {
         use lance::cache::DeepSizeOf;
         if !self.preparation_reservation.warm() {
+            self.generation_state = GenerationState::Cold;
+            self.maps_enabled = false;
             return Ok(false);
         }
         // The files are copied whole first: the roots are opened from them, and
@@ -425,41 +429,48 @@ impl PreparedReader {
                     self.unmirrored
                         .with_object_store_wrappers([Arc::new(self.mirror.for_current_request())
                             as Arc<dyn WrappingObjectStore>]);
-                let mut roots = Vec::new();
+                let mut segments = Vec::new();
                 for metadata in self
                     .indexes
                     .iter()
                     .filter(|i| i.name == Layout::VECTOR_INDEX)
                 {
-                    roots.push(
+                    segments.push(
                         dataset
                             .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
                             .await
                             .map_err(|_| PartitionMapUnavailable)?,
                     );
                 }
-                Ok::<_, ReaderError>(VectorRoots {
-                    segments: roots,
+                // The partition table is read by the first walk, after the settlement:
+                // the settlement keeps its bound, if the claim has room for it.
+                let table = if segments.is_empty() {
+                    0
+                } else {
+                    self.partition_table_bytes()?
+                };
+                let bytes = segments.iter().map(|root| root.deep_size_of() as u64).sum();
+                let (warm, excess) = self.preparation_reservation.settle(bytes, table)?;
+                if !warm {
+                    // Drop over-budget roots before returning their excess warm
+                    // permits and store `None` so no sibling ever pins them.
+                    drop(segments);
+                    drop(excess);
+                    return Ok(None);
+                }
+                Ok::<_, ReaderError>(Some(VectorRoots {
+                    segments,
                     table: tokio::sync::OnceCell::new(),
-                    degraded_permit: std::sync::OnceLock::new(),
-                })
+                }))
             })
             .await?;
-        // The partition table is read by the first walk, after the settlement:
-        // the settlement keeps its bound, if the claim has room for it.
-        let table = if roots.is_empty() {
-            0
-        } else {
-            self.partition_table_bytes()?
-        };
-        let bytes = roots.iter().map(|root| root.deep_size_of() as u64).sum();
-        let (warm, excess) = self.preparation_reservation.settle(bytes, table)?;
+        let warm = roots.is_some() && self.preparation_reservation.warm();
         if !warm {
-            if let Some(permit) = excess {
-                let _ = roots.degraded_permit.set(permit);
+            if self.vector_roots.get().and_then(Option::as_ref).is_some() {
+                self.vector_roots = Arc::default();
             }
-            self.vector_roots = Arc::default();
             self.generation_state = GenerationState::Cold;
+            self.maps_enabled = false;
         }
         Ok(warm)
     }
@@ -540,7 +551,7 @@ impl PreparedReader {
     pub(crate) fn admit_page(&mut self, page: RowAddrTreeMap) {
         if !self.rows_admitted {
             self.admission = Arc::new(Admission {
-                eligible: RowAddrMask::from_allowed(page),
+                eligible: Arc::new(RowAddrMask::from_allowed(page)),
                 ..Admission::nothing()
             });
         }
@@ -574,17 +585,22 @@ impl PreparedReader {
                 .filter(|i| i.name == Layout::VECTOR_INDEX)
         };
         admission.maps.as_ref().is_some_and(|maps| {
-            self.vector_roots.get().is_some_and(|roots| {
-                roots.len() == maps.len()
-                    && segments().count() == maps.len()
-                    && segments()
-                        .zip(roots.iter())
-                        .zip(maps)
-                        .all(|((meta, root), map)| {
-                            map.segment == meta.uuid.to_string()
-                                && map.admitted.len() == root.total_partitions()
-                        })
-            })
+            self.vector_roots
+                .get()
+                .and_then(Option::as_ref)
+                .is_some_and(|roots| {
+                    let mut uuid_buf = [0u8; 36];
+                    roots.len() == maps.len()
+                        && segments().count() == maps.len()
+                        && segments()
+                            .zip(roots.iter())
+                            .zip(maps)
+                            .all(|((meta, root), map)| {
+                                &*meta.uuid.hyphenated().encode_lower(&mut uuid_buf)
+                                    == map.segment.as_str()
+                                    && map.admitted.len() == root.total_partitions()
+                            })
+                })
         })
     }
 
@@ -595,7 +611,7 @@ impl PreparedReader {
         dataset: Arc<Dataset>,
         _mirror_pin: Arc<MirrorLease>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
-        vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
+        vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
         preparation_reservation: Arc<PreparationReservation>,
         admission: Arc<Admission>,
         mut fallback_probes: usize,
@@ -606,7 +622,7 @@ impl PreparedReader {
         roots_elapsed: std::time::Duration,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> RouteResult {
-        let Some(roots) = vector_roots.get() else {
+        let Some(roots) = vector_roots.get().and_then(Option::as_ref) else {
             return RouteResult {
                 outcome: Err(PartitionMapUnavailable),
                 fallback_probes,
@@ -706,7 +722,7 @@ impl PreparedReader {
             };
         }
         let routed = Arc::new(Admission {
-            eligible: admission.eligible.clone(),
+            eligible: Arc::clone(&admission.eligible),
             admitted: admission.admitted,
             unindexed: admission.unindexed.clone(),
             maps: Some(maps),
@@ -1419,7 +1435,7 @@ impl AuthorizationCacheKey {
 /// can neither alter what another request sees nor pay for a private copy.
 #[derive(Debug)]
 pub(crate) struct Admission {
-    pub(crate) eligible: RowAddrMask,
+    pub(crate) eligible: Arc<RowAddrMask>,
     /// The rows the certified grant admits; none for a listing's page and
     /// before a binding. Equal to the live rows that hold a document, the grant
     /// admits every document (`PreparedReader::every_content_row`).
@@ -1436,7 +1452,7 @@ impl Admission {
     /// Admits nothing; the state of a reader before its first binding.
     pub(crate) fn nothing() -> Self {
         Self {
-            eligible: RowAddrMask::allow_nothing(),
+            eligible: Arc::new(RowAddrMask::allow_nothing()),
             admitted: None,
             unindexed: RowAddrTreeMap::new(),
             maps: None,
@@ -1445,7 +1461,7 @@ impl Admission {
     }
     pub(super) fn bitmap_bytes(&self) -> usize {
         use lance::cache::DeepSizeOf;
-        self.eligible.deep_size_of() + self.unindexed.deep_size_of()
+        self.eligible.as_ref().deep_size_of() + self.unindexed.deep_size_of()
     }
     pub(super) fn partition_bytes(&self) -> usize {
         self.maps.as_ref().map_or(0, |m| {
