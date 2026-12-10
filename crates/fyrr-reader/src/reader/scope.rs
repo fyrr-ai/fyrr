@@ -98,23 +98,6 @@ impl RequestScope {
             Subject::Unbound => {}
         }
     }
-    pub(super) fn without_admission(&self) -> Self {
-        Self {
-            subject: match &self.subject {
-                Subject::Stdio { .. } => Subject::Stdio { admitted: None },
-                Subject::Unbound => Subject::Unbound,
-                Subject::Binding { key, .. } => Subject::Binding {
-                    key: key.clone(),
-                    expected: None,
-                },
-                Subject::Http { key, principal, .. } => Subject::Http {
-                    key: key.clone(),
-                    principal: principal.clone(),
-                    admitted: None,
-                },
-            },
-        }
-    }
 }
 
 #[cfg(test)]
@@ -158,12 +141,8 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_and_worker_cloning_never_carry_admission() {
+    fn invalidation_never_carries_admission() {
         let identity = identity();
-        let mut stdio = RequestScope::new(false);
-        stdio.admitted(identity.clone());
-        assert!(stdio.without_admission().identity_for_refresh().is_none());
-        assert_eq!(stdio.identity_for_refresh(), Some(&identity));
         let mut http = RequestScope::new(true);
         http.begin(&crate::auth::AuthenticatedSubject {
             read_storage: false,
@@ -175,10 +154,6 @@ mod tests {
         assert!(http.identity_for_refresh().is_none());
         http.resolve("principal".into());
         http.admitted(identity);
-        let worker = http.without_admission();
-        assert_eq!(worker.principal(), Some("principal"));
-        assert_eq!(worker.http_key(), http.http_key());
-        assert!(worker.identity_for_refresh().is_none());
         http.invalidate_principal();
         assert!(http.principal().is_none());
         assert!(http.identity_for_refresh().is_none());
