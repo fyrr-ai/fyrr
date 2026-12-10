@@ -29,6 +29,10 @@
 //! are evicted and swept with their stem. A complete `.blob` of the same
 //! object, written by `prewarm` or a whole read, supersedes them.
 use super::*;
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared as SharedFuture, WeakShared},
+};
 use std::os::unix::fs::FileExt;
 
 pub(super) const PAGE: u64 = 4096;
@@ -173,17 +177,32 @@ impl FetchError {
 }
 
 type InFlightOutcome = std::result::Result<Arc<FetchedRun>, FetchError>;
+type SharedPageFetch = SharedFuture<BoxFuture<'static, InFlightOutcome>>;
 
-/// An in-flight remote page run tracked per blob so concurrent cold misses coalesce.
-#[derive(Debug)]
+/// An in-flight remote page run tracked per blob so concurrent cold misses
+/// of the same publication coalesce without outliving their last caller.
 pub(super) struct InFlightRun {
     id: u64,
     first: u64,
     end: u64,
-    result: tokio::sync::watch::Receiver<Option<InFlightOutcome>>,
+    size: u64,
+    digest: Option<String>,
+    result: WeakShared<BoxFuture<'static, InFlightOutcome>>,
+}
+impl std::fmt::Debug for InFlightRun {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InFlightRun")
+            .field("id", &self.id)
+            .field("first", &self.first)
+            .field("end", &self.end)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
 }
 
-/// Removes an in-flight page fetch entry when the spawned task finishes or panics.
+/// Removes an in-flight page fetch entry when the shared future finishes,
+/// panics, or drops because its last caller was cancelled.
 struct InFlightGuard {
     shared: Arc<Shared>,
     blob: PathBuf,
@@ -231,6 +250,14 @@ impl MirrorStore {
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
         let name = blob.file_name()?.to_str()?;
         self.files.as_ref()?.get(name).map(|expected| expected.size)
+    }
+    /// The digest the publication of this handle states for the object behind `blob`.
+    fn manifest_digest(&self, blob: &std::path::Path) -> Option<String> {
+        let name = blob.file_name()?.to_str()?;
+        self.files
+            .as_ref()?
+            .get(name)
+            .map(|expected| expected.digest.clone())
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -513,13 +540,20 @@ impl MirrorStore {
         }
     }
     /// Missing pages grouped into requests: gaps up to `GAP_PAGES` are fetched
-    /// with their neighbours, and no request exceeds `FETCH_PAGES`.
-    fn plan(missing: &[u64]) -> Vec<(u64, u64)> {
+    /// with their neighbours unless an already in-flight run sits inside the
+    /// gap, and no request exceeds `FETCH_PAGES`.
+    pub(super) fn plan_avoiding(missing: &[u64], active: &[(u64, u64)]) -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         for &page in missing {
+            let bridged_active = runs.last().is_some_and(|&(_, end)| {
+                active
+                    .iter()
+                    .any(|&(a_first, a_end)| a_first < page && end < a_end)
+            });
             match runs.last_mut() {
                 Some((first, end))
-                    if page.saturating_sub(*end) <= GAP_PAGES
+                    if !bridged_active
+                        && page.saturating_sub(*end) <= GAP_PAGES
                         && page.saturating_add(1).saturating_sub(*first) <= FETCH_PAGES =>
                 {
                     *end = page.saturating_add(1);
@@ -576,8 +610,11 @@ impl MirrorStore {
             tag,
         ))
     }
+    /// Builds a shared single-flight page fetch that keeps running while any
+    /// caller awaits it and cancels immediately when its last caller drops, so
+    /// an abandoned fetch cannot outlive its lease or recreate swept files.
     #[allow(clippy::too_many_arguments)]
-    fn spawn_page_fetch(
+    fn build_page_fetch(
         &self,
         id: u64,
         location: Path,
@@ -587,16 +624,15 @@ impl MirrorStore {
         pages: Option<Arc<Pages>>,
         counters: Arc<IoCounters>,
         semaphore: Arc<tokio::sync::Semaphore>,
-        sender: tokio::sync::watch::Sender<Option<InFlightOutcome>>,
-    ) {
+    ) -> SharedPageFetch {
         let mirror = self.clone();
-        tokio::spawn(async move {
-            let mut guard = InFlightGuard {
-                shared: mirror.shared.clone(),
-                blob: blob.clone(),
-                id,
-                removed: false,
-            };
+        let mut guard = InFlightGuard {
+            shared: mirror.shared.clone(),
+            blob: blob.clone(),
+            id,
+            removed: false,
+        };
+        async move {
             let outcome = async {
                 let _permit = semaphore
                     .acquire_owned()
@@ -646,11 +682,13 @@ impl MirrorStore {
                 }))
             }
             .await;
-            // Remove from in-flight before waking waiters so errors are never
-            // cached and subsequent readers see the stored pages on disk.
+            // Remove before `Shared` caches the outcome so errors are never
+            // reused and subsequent readers see stored pages on disk.
             guard.remove();
-            let _ = sender.send_replace(Some(outcome));
-        });
+            outcome
+        }
+        .boxed()
+        .shared()
     }
     /// Answers `range` of a `data/` or `_indices/` object of `size` bytes from its pages,
     /// fetching the missing ones. File I/O and hashing run on the blocking pool.
@@ -743,20 +781,53 @@ impl MirrorStore {
                     .collect();
                 return Self::slice_spans(&spans, &span_bytes, ranges);
             }
+            let digest = self.manifest_digest(blob);
+            let mut stale: Vec<SharedPageFetch> = Vec::new();
             let waiters = {
-                let mut waiters: Vec<(u64, tokio::sync::watch::Receiver<Option<InFlightOutcome>>)> =
-                    Vec::new();
+                let mut waiters: Vec<(u64, SharedPageFetch)> = Vec::new();
+                let mut active_spans: Vec<(u64, u64)> = Vec::new();
                 let mut uncovered = Vec::new();
                 let mut fetches = crate::sync::lock(&self.shared.page_fetches);
-                let active = fetches.get(blob);
-                for &page in &missing {
-                    if let Some(run) = active
-                        .and_then(|runs| runs.iter().find(|r| r.first <= page && page < r.end))
-                    {
-                        if !waiters.iter().any(|(id, _)| *id == run.id) {
-                            waiters.push((run.id, run.result.clone()));
+                if let Some(runs) = fetches.get(blob) {
+                    for run in runs {
+                        if run.size == size
+                            && run.digest == digest
+                            && let Some(shared) = run.result.upgrade()
+                        {
+                            if shared.peek().is_some_and(Result::is_err) {
+                                stale.push(shared);
+                            } else {
+                                active_spans.push((run.first, run.end));
+                                stale.push(shared);
+                            }
                         }
-                    } else {
+                    }
+                }
+                for &page in &missing {
+                    let mut joined = false;
+                    if let Some(runs) = fetches.get(blob) {
+                        for run in runs {
+                            if run.first <= page
+                                && page < run.end
+                                && run.size == size
+                                && run.digest == digest
+                                && let Some(shared) = run.result.upgrade()
+                            {
+                                if shared.peek().is_some_and(Result::is_err) {
+                                    stale.push(shared);
+                                    continue;
+                                }
+                                if !waiters.iter().any(|(id, _)| *id == run.id) {
+                                    waiters.push((run.id, shared));
+                                } else {
+                                    stale.push(shared);
+                                }
+                                joined = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !joined {
                         uncovered.push(page);
                     }
                 }
@@ -766,11 +837,13 @@ impl MirrorStore {
                         .is_some_and(|v| uncovered.iter().any(|&p| v.get(p)));
                     if freshly_verified {
                         drop(fetches);
+                        drop(stale);
+                        drop(waiters);
                         retried = true;
                         continue;
                     }
                 }
-                let new_runs = Self::plan(&uncovered);
+                let new_runs = Self::plan_avoiding(&uncovered, &active_spans);
                 if !new_runs.is_empty() {
                     let semaphore = Arc::new(tokio::sync::Semaphore::new(FETCH_CONCURRENCY));
                     let active = fetches.entry(blob.to_owned()).or_default();
@@ -779,15 +852,7 @@ impl MirrorStore {
                             .shared
                             .next_page_fetch_id
                             .fetch_add(1, Ordering::Relaxed);
-                        let (sender, receiver) = tokio::sync::watch::channel(None);
-                        active.push(InFlightRun {
-                            id,
-                            first: run.0,
-                            end: run.1,
-                            result: receiver.clone(),
-                        });
-                        waiters.push((id, receiver));
-                        self.spawn_page_fetch(
+                        let shared = self.build_page_fetch(
                             id,
                             location.clone(),
                             size,
@@ -796,20 +861,25 @@ impl MirrorStore {
                             pages.clone(),
                             counters.clone(),
                             semaphore.clone(),
-                            sender,
                         );
+                        let weak = shared.downgrade().expect("unpolled page fetch future");
+                        active.push(InFlightRun {
+                            id,
+                            first: run.0,
+                            end: run.1,
+                            size,
+                            digest: digest.clone(),
+                            result: weak,
+                        });
+                        waiters.push((id, shared));
                     }
                 }
                 waiters
             };
+            drop(stale);
             let fetched: Vec<Arc<FetchedRun>> =
-                futures::future::try_join_all(waiters.into_iter().map(|(_, mut rx)| async move {
-                    loop {
-                        if let Some(outcome) = rx.borrow().clone() {
-                            return outcome.map_err(FetchError::into_store);
-                        }
-                        rx.changed().await.map_err(|_| Self::failure())?;
-                    }
+                futures::future::try_join_all(waiters.into_iter().map(|(_, shared)| async move {
+                    shared.await.map_err(FetchError::into_store)
                 }))
                 .await?;
             if fetched.iter().any(|f| f.size != size) {

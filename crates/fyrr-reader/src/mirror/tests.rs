@@ -3291,14 +3291,27 @@ async fn a_corrupt_file_fails_every_verification() {
         "the read was interrupted"
     );
     assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 1);
-    // The verdict is kept: the later ones answer it again.
+    // The negative verdict is memoized for the same corrupt `(fingerprint, checksum)`:
+    // repeated checks fail without re-hashing SHA-256 (e.g. under `populate`'s global lock).
     for _ in 0..3 {
         assert!(!mirror.verified_file(&blob).await.unwrap());
     }
+    assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 1);
+    // Once replaced with matching bytes, the stale negative memo is replaced,
+    // verification succeeds, and the completed `Ok(true)` entry is removed.
+    let valid = std::fs::read(&blob).unwrap();
+    let checksum_path = blob.with_extension("checksum");
+    let valid_digest = crate::file_digest::sha256(&mut std::io::Cursor::new(&valid)).unwrap();
+    let mut writable_checksum = std::fs::metadata(&checksum_path).unwrap().permissions();
+    writable_checksum.set_mode(0o600);
+    std::fs::set_permissions(&checksum_path, writable_checksum).unwrap();
+    std::fs::write(&checksum_path, valid_digest.as_bytes()).unwrap();
+    assert!(mirror.verified_file(&blob).await.unwrap());
+    assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 2);
     assert!(
         !crate::sync::lock(&Verifications::shared().files)
             .contains_key(&std::path::absolute(&blob).unwrap()),
-        "completed verification entry must be removed from the shared map"
+        "completed Ok(true) verification entry must be removed from the shared map"
     );
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -3844,7 +3857,7 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
     let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
     let entered = Arc::new(tokio::sync::Notify::new());
     let fail_next = Arc::new(AtomicBool::new(false));
-    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner).on_get({
+    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner.clone()).on_get({
         let gate_rx = gate_rx.clone();
         let entered = entered.clone();
         let fail_next = fail_next.clone();
@@ -3853,7 +3866,7 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
             let entered = entered.clone();
             let fail_next = fail_next.clone();
             async move {
-                entered.notify_waiters();
+                entered.notify_one();
                 let _ = gate_rx.wait_for(|open| *open).await;
                 if fail_next.swap(false, Ordering::SeqCst) {
                     return Err(Error::Generic {
@@ -3865,7 +3878,7 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
             }
         }
     }));
-    let store = mirror.wrap("s3$bucket", hooked);
+    let store = mirror.wrap("s3$bucket", hooked.clone());
 
     // 1. Overlapping cold misses coalesce into one remote GET.
     let initiator = tokio::spawn({
@@ -3873,7 +3886,9 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
         async move { store.get_range(&path, 0..8192).await }
     });
     // Wait until the wide run is in flight, then launch overlapping siblings.
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("initiator entered get");
     let sibling_ranges = [0..4096_u64, 4096..8192, 100..200];
     let mut siblings = Vec::new();
     for range in &sibling_ranges {
@@ -3902,7 +3917,9 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
         let (store, path) = (store.clone(), path.clone());
         async move { store.get_range(&path, 20_000..24_096).await }
     });
-    entered.notified().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("first entered get");
     let sibling = tokio::spawn({
         let (store, path) = (store.clone(), path.clone());
         async move { store.get_range(&path, 20_100..20_200).await }
@@ -3925,6 +3942,48 @@ async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_error
         expected[40_000..44_096]
     );
     assert_eq!(mirror.totals().requests - before, 2);
+
+    // 4. Cancelling the sole cold GET (before any `.map` exists) cancels the
+    // in-flight fetch immediately so a subsequent sweep is never undone by a
+    // late write creating stale `.map`/`.sparse` files.
+    let path_b = Path::from("dataset.lance/data/abandoned-cold.lance");
+    let expected_b = PagedFixture::bytes(9);
+    inner.put(&path_b, expected_b.clone().into()).await.unwrap();
+    let files_b = vec![
+        file_ref("data/f.lance", &expected),
+        file_ref("data/abandoned-cold.lance", &expected_b),
+    ];
+    let (mirror_b, lease_b) = pinned(&mirror, &files_b).await;
+    let store_b = mirror_b.wrap("s3$bucket", hooked.clone());
+    gate_tx.send_replace(false);
+    let abandoned = tokio::spawn({
+        let (store_b, path_b) = (store_b.clone(), path_b.clone());
+        async move { store_b.get_range(&path_b, 0..4096).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("abandoned entered get");
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    assert!(crate::sync::lock(&mirror_b.shared.page_fetches).is_empty());
+    drop(lease_b);
+    mirror_b.evict_unpinned().await.unwrap();
+    gate_tx.send_replace(true);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let blob_b = directory.join(
+        mirror_b
+            .blob_name("s3$bucket", path_b.as_ref())
+            .expect("blob name"),
+    );
+    assert!(
+        !blob_b.with_extension("map").exists() && !blob_b.with_extension("sparse").exists(),
+        "abandoned cold GET must not create .map/.sparse after cancel and sweep"
+    );
+    // 5. `plan_avoiding` never bridges across an active in-flight page run.
+    assert_eq!(
+        MirrorStore::plan_avoiding(&[0, 2], &[(1, 2)]),
+        vec![(0, 1), (2, 3)]
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -3967,7 +4026,7 @@ async fn long_etags_cache_pages_and_guard_unlinked_pages_and_eviction_overflow()
             }
         }
     }));
-    let store = mirror.wrap("s3$bucket", hooked);
+    let store = mirror.wrap("s3$bucket", hooked.clone());
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
     assert_eq!(
         store.get_range(&path, 0..100).await.unwrap(),

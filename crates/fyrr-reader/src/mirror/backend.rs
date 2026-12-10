@@ -173,7 +173,7 @@ impl MirrorStore {
             return object_store::coalesce_ranges(
                 ranges,
                 |range| self.pass_through_range(location, range, &counters),
-                range::COALESCE_GAP,
+                object_store::OBJECT_STORE_COALESCE_DEFAULT,
             )
             .await;
         }
@@ -187,7 +187,7 @@ impl MirrorStore {
             return object_store::coalesce_ranges(
                 ranges,
                 |range| self.pass_through_range(location, range, &counters),
-                range::COALESCE_GAP,
+                object_store::OBJECT_STORE_COALESCE_DEFAULT,
             )
             .await;
         };
@@ -195,14 +195,40 @@ impl MirrorStore {
         let stated = self.manifest_size(&file);
         if let Some(size) = stated {
             for r in ranges {
-                Self::within(&GetRange::Bounded(r.clone()), size)?;
+                if r.start == r.end {
+                    if r.start > size {
+                        return Err(Error::Generic {
+                            store: "fyrr immutable mirror",
+                            source: "the range reaches past the end of the object".into(),
+                        });
+                    }
+                } else {
+                    Self::within(&GetRange::Bounded(r.clone()), size)?;
+                }
             }
+        }
+        if ranges.iter().any(|r| r.start == r.end) {
+            let mut out = vec![Bytes::new(); ranges.len()];
+            let (positions, non_empty): (Vec<usize>, Vec<std::ops::Range<u64>>) = ranges
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.start != r.end)
+                .map(|(i, r)| (i, r.clone()))
+                .unzip();
+            if non_empty.is_empty() {
+                return Ok(out);
+            }
+            let fetched = Box::pin(self.get_immutable_ranges(location, &non_empty)).await?;
+            for (pos, bytes) in positions.into_iter().zip(fetched) {
+                out[pos] = bytes;
+            }
+            return Ok(out);
         }
         if crate::sync::lock(&self.shared.oversized).contains(&file) {
             return object_store::coalesce_ranges(
                 ranges,
                 |range| self.get_range(location, range),
-                range::COALESCE_GAP,
+                object_store::OBJECT_STORE_COALESCE_DEFAULT,
             )
             .await;
         }
@@ -255,7 +281,7 @@ impl MirrorStore {
                 return object_store::coalesce_ranges(
                     ranges,
                     |range| self.get_range(location, range),
-                    range::COALESCE_GAP,
+                    object_store::OBJECT_STORE_COALESCE_DEFAULT,
                 )
                 .await;
             }

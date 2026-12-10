@@ -883,6 +883,26 @@ impl MirrorStore {
     /// Pins the files of this handle's publication.
     pub(crate) async fn pin(self: &Arc<Self>) -> std::io::Result<Arc<MirrorLease>> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
+        struct PinCancelGuard {
+            mirror: Arc<MirrorStore>,
+            cancelled: Arc<AtomicBool>,
+            pinned: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for PinCancelGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.cancelled.store(true, Ordering::SeqCst);
+                if self.pinned.load(Ordering::SeqCst) {
+                    let mirror = self.mirror.clone();
+                    tokio::spawn(async move {
+                        let _ = mirror.sweep(true).await;
+                    });
+                }
+            }
+        }
 
         let files = self
             .files
@@ -904,9 +924,23 @@ impl MirrorStore {
             .as_bytes(),
         );
         let lease_path = self.shared.directory.join(format!("{}.lease", &name[7..]));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pinned = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = PinCancelGuard {
+            mirror: self.clone(),
+            cancelled: cancelled.clone(),
+            pinned: pinned.clone(),
+            armed: true,
+        };
         let locked = self.locked().await?;
         let (_locked, holder) = self
             .under(locked, move |mirror| -> std::io::Result<std::fs::File> {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pin cancelled",
+                    ));
+                }
                 // Names are unique per write, so two pins that state different files
                 // for one name contradict each other: the second is refused.
                 let mut claims = crate::sync::lock(&mirror.shared.claims);
@@ -937,10 +971,25 @@ impl MirrorStore {
                         .iter()
                         .map(|(name, expected)| (name.clone(), expected.clone())),
                 );
+                pinned.store(true, Ordering::SeqCst);
+                if cancelled.load(Ordering::SeqCst) {
+                    drop(claims);
+                    drop(holder);
+                    let _ = std::fs::remove_file(&lease_path);
+                    let mirror = mirror.clone();
+                    tokio::spawn(async move {
+                        let _ = mirror.sweep(true).await;
+                    });
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "pin cancelled",
+                    ));
+                }
                 Ok(holder)
             })
             .await?;
         let holder = holder?;
+        cancel_guard.armed = false;
         Ok(Arc::new(MirrorLease {
             mirror: self.clone(),
             holder: std::sync::Mutex::new(Some(Arc::new(holder))),
@@ -1253,12 +1302,18 @@ impl MirrorStore {
             let (mut receiver, same_fingerprint) = {
                 let pool = Verifications::shared();
                 let mut files = crate::sync::lock(&pool.files);
-                if let Some(v) = files.get(&key) {
-                    (
-                        v.result.clone(),
-                        v.file == fingerprint && v.checksum == checksum,
-                    )
+                let existing = files.get(&key).and_then(|v| {
+                    let same = v.file == fingerprint && v.checksum == checksum;
+                    if same || v.result.borrow().is_none() {
+                        Some((v.result.clone(), same))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(existing) = existing {
+                    existing
                 } else {
+                    files.remove(&key);
                     let (sender, receiver) = tokio::sync::watch::channel(None);
                     let (mine, key_of_task) = (receiver.clone(), key.clone());
                     files.insert(
@@ -1287,10 +1342,11 @@ impl MirrorStore {
                         .map_err(std::io::Error::other)
                         .and_then(|r| r)
                         .map_err(Arc::new);
-                        // Completed entries leave the map before waiters wake:
-                        // verified files are already in `self.shared.verified`,
-                        // and failures or replacements start fresh.
-                        {
+                        // Remove `Ok(true)` (cached in `self.shared.verified`) and
+                        // `Err` (transient) before waking waiters. Keep `Ok(false)`
+                        // for the same corrupt `(fingerprint, checksum)` so `populate`
+                        // does not re-hash SHA-256 under the global lock.
+                        if !matches!(result, Ok(false)) {
                             let mut files = crate::sync::lock(&pool.files);
                             if files
                                 .get(&key_of_task)
