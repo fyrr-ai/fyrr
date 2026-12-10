@@ -233,13 +233,21 @@ pub struct RerankConfig {
 
 impl fmt::Debug for RerankConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            settings,
+            endpoint,
+            api_key,
+            deadline,
+            spend_limit_microusd,
+            max_call_cost_microusd,
+        } = self;
         f.debug_struct("RerankConfig")
-            .field("settings", &self.settings)
-            .field("endpoint", &redacted_url(&self.endpoint))
-            .field("api_key", &self.api_key)
-            .field("deadline", &self.deadline)
-            .field("spend_limit_microusd", &self.spend_limit_microusd)
-            .field("max_call_cost_microusd", &self.max_call_cost_microusd)
+            .field("settings", settings)
+            .field("endpoint", &redacted_url(endpoint))
+            .field("api_key", api_key)
+            .field("deadline", deadline)
+            .field("spend_limit_microusd", spend_limit_microusd)
+            .field("max_call_cost_microusd", max_call_cost_microusd)
             .finish()
     }
 }
@@ -322,16 +330,27 @@ pub struct StorageConfig {
 
 impl fmt::Debug for StorageConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            uri,
+            region,
+            endpoint,
+            allow_http,
+            virtual_hosted_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            kms_key_id,
+        } = self;
         f.debug_struct("StorageConfig")
-            .field("uri", &redacted_url(&self.uri))
-            .field("region", &self.region)
-            .field("endpoint", &redacted_opt_url(&self.endpoint))
-            .field("allow_http", &self.allow_http)
-            .field("virtual_hosted_style", &self.virtual_hosted_style)
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &self.secret_access_key)
-            .field("session_token", &self.session_token)
-            .field("kms_key_id", &self.kms_key_id)
+            .field("uri", &redacted_url(uri))
+            .field("region", region)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("allow_http", allow_http)
+            .field("virtual_hosted_style", virtual_hosted_style)
+            .field("access_key_id", access_key_id)
+            .field("secret_access_key", secret_access_key)
+            .field("session_token", session_token)
+            .field("kms_key_id", kms_key_id)
             .finish()
     }
 }
@@ -378,18 +397,31 @@ pub struct EmbeddingConfig {
 
 impl fmt::Debug for EmbeddingConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            endpoint,
+            model,
+            dimensions,
+            roles,
+            send_dimensions,
+            reader_live,
+            local_cache,
+            spend,
+            api_key,
+            batch_size,
+            timeout,
+        } = self;
         f.debug_struct("EmbeddingConfig")
-            .field("endpoint", &redacted_url(&self.endpoint))
-            .field("model", &self.model)
-            .field("dimensions", &self.dimensions)
-            .field("roles", &self.roles)
-            .field("send_dimensions", &self.send_dimensions)
-            .field("reader_live", &self.reader_live)
-            .field("local_cache", &self.local_cache)
-            .field("spend", &self.spend)
-            .field("api_key", &self.api_key)
-            .field("batch_size", &self.batch_size)
-            .field("timeout", &self.timeout)
+            .field("endpoint", &redacted_url(endpoint))
+            .field("model", model)
+            .field("dimensions", dimensions)
+            .field("roles", roles)
+            .field("send_dimensions", send_dimensions)
+            .field("reader_live", reader_live)
+            .field("local_cache", local_cache)
+            .field("spend", spend)
+            .field("api_key", api_key)
+            .field("batch_size", batch_size)
+            .field("timeout", timeout)
             .finish()
     }
 }
@@ -529,17 +561,29 @@ pub struct DirectoryConfig {
 
 impl fmt::Debug for DirectoryConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            provider,
+            sync_interval,
+            credentials,
+            endpoint,
+            realm,
+            issuer,
+            client_id,
+            verified_domains,
+            snapshot_file,
+            max_clock_skew,
+        } = self;
         f.debug_struct("DirectoryConfig")
-            .field("provider", &self.provider)
-            .field("sync_interval", &self.sync_interval)
-            .field("credentials", &self.credentials)
-            .field("endpoint", &redacted_opt_url(&self.endpoint))
-            .field("realm", &self.realm)
-            .field("issuer", &redacted_opt_url(&self.issuer))
-            .field("client_id", &self.client_id)
-            .field("verified_domains", &self.verified_domains)
-            .field("snapshot_file", &self.snapshot_file)
-            .field("max_clock_skew", &self.max_clock_skew)
+            .field("provider", provider)
+            .field("sync_interval", sync_interval)
+            .field("credentials", credentials)
+            .field("endpoint", &redacted_opt_url(endpoint))
+            .field("realm", realm)
+            .field("issuer", &redacted_opt_url(issuer))
+            .field("client_id", client_id)
+            .field("verified_domains", verified_domains)
+            .field("snapshot_file", snapshot_file)
+            .field("max_clock_skew", max_clock_skew)
             .finish()
     }
 }
@@ -579,12 +623,19 @@ pub struct OidcConfig {
 
 impl fmt::Debug for OidcConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            jwks_url,
+            scope,
+            keycloak,
+            issuer,
+            audience,
+        } = self;
         f.debug_struct("OidcConfig")
-            .field("jwks_url", &redacted_url(&self.jwks_url))
-            .field("scope", &self.scope)
-            .field("keycloak", &self.keycloak)
-            .field("issuer", &redacted_url(&self.issuer))
-            .field("audience", &self.audience)
+            .field("jwks_url", &redacted_url(jwks_url))
+            .field("scope", scope)
+            .field("keycloak", keycloak)
+            .field("issuer", &redacted_url(issuer))
+            .field("audience", audience)
             .finish()
     }
 }
@@ -614,13 +665,21 @@ pub struct HttpConfig {
 
 impl fmt::Debug for HttpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            listen,
+            public_url,
+            operator_credential,
+            user_requests_per_minute,
+            group_requests_per_minute,
+            metrics_listen,
+        } = self;
         f.debug_struct("HttpConfig")
-            .field("listen", &self.listen)
-            .field("public_url", &redacted_url(&self.public_url))
-            .field("operator_credential", &self.operator_credential)
-            .field("user_requests_per_minute", &self.user_requests_per_minute)
-            .field("group_requests_per_minute", &self.group_requests_per_minute)
-            .field("metrics_listen", &self.metrics_listen)
+            .field("listen", listen)
+            .field("public_url", &redacted_url(public_url))
+            .field("operator_credential", operator_credential)
+            .field("user_requests_per_minute", user_requests_per_minute)
+            .field("group_requests_per_minute", group_requests_per_minute)
+            .field("metrics_listen", metrics_listen)
             .finish()
     }
 }
