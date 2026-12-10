@@ -4,7 +4,7 @@
 # fixtures. Keep going after failures; unselected/release-only checks are n/e.
 # Logs and per-step counts live under target/ci-logs/<stamp>/summary.txt.
 #
-# scripts/ci [--quick|--images] [--debug-only] [--jobs=N] [--step=NAME ...] [--skip-step=NAME ...]
+# scripts/ci [--quick|--images] [--debug-only] [--prebuilt] [--case-shard=K/N] [--jobs=N] [--step=NAME ...] [--skip-step=NAME ...]
 #
 # --skip-step leaves a step n/e: CI skips the quick cases of a row that its
 # full-tier leg runs whole in the same run.
@@ -22,6 +22,9 @@ ONLY_STEPS=0
 TIER="${FYRR_CI_TIER:-full}"
 IMAGES=0
 DEBUG_ONLY=0
+PREBUILT=0
+CASE_SHARD_INDEX=1
+CASE_SHARD_COUNT=1
 JOBS="${FYRR_CI_JOBS:-$(python3 - <<'JOBS'
 import os
 from pathlib import Path
@@ -48,6 +51,17 @@ for arg in "$@"; do
     --quick) TIER=quick ;;
     --images) IMAGES=1 ;;
     --debug-only) DEBUG_ONLY=1 ;;
+    --prebuilt)
+      PREBUILT=1
+      export FYRR_CI_PREBUILT=1
+      ;;
+    --case-shard=*)
+      spec="${arg#--case-shard=}"
+      [[ "$spec" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || die "--case-shard requires K/N with 1 <= K <= N"
+      CASE_SHARD_INDEX="${BASH_REMATCH[1]}"
+      CASE_SHARD_COUNT="${BASH_REMATCH[2]}"
+      ((CASE_SHARD_INDEX <= CASE_SHARD_COUNT)) || die "--case-shard requires 1 <= K <= N"
+      ;;
     --jobs=*) JOBS="${arg#--jobs=}" ;;
     --row=*)
       CASE_ROW="${arg#--row=}"
@@ -67,7 +81,7 @@ for arg in "$@"; do
       [[ -n "$name" ]] || die "--skip-step requires an exact step name"
       SKIPPED_STEPS["$name"]=1
       ;;
-    *) die "unknown argument $arg (use --quick, --images, --jobs=N, --step=NAME or --skip-step=NAME)" ;;
+    *) die "unknown argument $arg (use --quick, --images, --prebuilt, --case-shard=K/N, --jobs=N, --step=NAME or --skip-step=NAME)" ;;
   esac
 done
 [[ "$TIER" == quick || "$TIER" == full ]] || die "unknown CI tier $TIER"
@@ -283,6 +297,17 @@ cases_start() {
     done
     return
   fi
+  if [[ -z "$CASE_ROW" ]] && ((CASE_SHARD_COUNT > 1)); then
+    local -a sharded_rows=()
+    mapfile -t sharded_rows < <("$ROOT/scripts/ci-cases" shard-rows "$CASE_SHARD_INDEX" "$CASE_SHARD_COUNT" "${selected_rows[@]}") || return 1
+    local -A kept_rows=()
+    for row in "${sharded_rows[@]}"; do kept_rows["$row"]=1; done
+    for row in "${selected_rows[@]}"; do
+      [[ ${kept_rows["$row"]+kept} ]] || not_evaluated "$(row_name "$row")" "assigned to another case shard ($CASE_SHARD_INDEX/$CASE_SHARD_COUNT)"
+    done
+    selected_rows=("${sharded_rows[@]}")
+    ((${#selected_rows[@]})) || return 0
+  fi
   FYRR_WRITER_TEST_BINARY="${FYRR_WRITER_TEST_BINARY:-$("$ROOT/scripts/ci-cases" binary full:fyrr-writer:lib:fyrr_writer)}" || return 1
   FYRR_ROUTING_TEST_BINARY="${FYRR_ROUTING_TEST_BINARY:-$("$ROOT/scripts/ci-cases" binary full:fyrr-reader:lib:fyrr_reader)}" || return 1
   if [[ -n "$CASE_ROW" ]]; then
@@ -438,7 +463,7 @@ finish_summary() {
   done
 
   {
-    echo "fyrr ci $STAMP  tier $TIER  commit ${FYRR_CI_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)}  $(rustc --version)"
+    echo "fyrr ci $STAMP  tier $TIER  commit ${FYRR_CI_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)}  $(rustc --version 2>/dev/null || echo prebuilt)"
     printf '%-38s %-5s %7s %7s %8s %7s  %s\n' step status passed failed ignored time log
     printf '%s\n' "${ROWS[@]}"
     echo "steps: $STEP, failed: $FAILED"
@@ -457,30 +482,62 @@ if [[ -n "$CASE_ROW" ]]; then
   finish_summary
   exit
 fi
-if [[ "$TIER" == quick ]]; then
-  step "doctor" none "$ROOT/scripts/doctor" --local
+doctor_args=()
+if [[ "$TIER" == quick ]]; then doctor_args+=(--local); fi
+if ((PREBUILT)) || [[ "${FYRR_CI_PREBUILT:-}" == 1 ]]; then doctor_args+=(--prebuilt); fi
+step "doctor" none "$ROOT/scripts/doctor" "${doctor_args[@]}"
+if ((!ONLY_STEPS && !PREBUILT)); then step "build test executables" none ensure_build; fi
+if ((PREBUILT && !ONLY_STEPS)); then
+  not_evaluated "rustfmt" "handled outside --prebuilt"
+  not_evaluated "clippy (full workspace)" "handled outside --prebuilt"
+  not_evaluated "clippy (reader-only build)" "handled outside --prebuilt"
+  not_evaluated "reader-only binary (normal features)" "handled outside --prebuilt"
 else
-  step "doctor" none "$ROOT/scripts/doctor"
+  step "rustfmt" none cargo fmt --all --check
+  step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
+  step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
+  # Test targets enable test-clock through dev-dependencies.
+  step "reader-only binary (normal features)" none cargo check --locked -p fyrr --no-default-features --bin fyrr
 fi
-if ((!ONLY_STEPS)); then step "build test executables" none ensure_build; fi
-step "rustfmt" none cargo fmt --all --check
-step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
-step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
-# Test targets enable test-clock through dev-dependencies.
-step "reader-only binary (normal features)" none cargo check --locked -p fyrr --no-default-features --bin fyrr
 # Cases start after the compiler steps. The scheduler admits in arrival
 # order, so a pool that holds every core makes each clippy unit queue behind
 # the next case: clippy took 536-688 s beside the pool and 60-79 s alone.
 cases_start
-step "test-case ownership guard" none ownership_check
-step "reference docs" none reference_docs
-step "reader-only link check" none reader_link_check
-step "licenses and advisories" none "$TOOLS_DIR/cargo-deny/cargo-deny" --locked check
-step "Helm chart" none "$ROOT/scripts/check-chart"
-step "python connector SDK" pytest python_checks
-step "python client" pytest python_client_checks
-step "example provider (test kit)" pytest example_provider
-step "example wheels without rebuild" none example_wheels
+if ((CASE_SHARD_INDEX > 1 && !ONLY_STEPS)); then
+  not_evaluated "test-case ownership guard" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "reference docs" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "reader-only link check" "handled by shard 1/$CASE_SHARD_COUNT"
+else
+  step "test-case ownership guard" none ownership_check
+  step "reference docs" none reference_docs
+  if ((PREBUILT && !ONLY_STEPS)); then
+    not_evaluated "reader-only link check" "handled outside --prebuilt"
+  else
+    step "reader-only link check" none reader_link_check
+  fi
+fi
+if ((PREBUILT && !ONLY_STEPS)); then
+  not_evaluated "licenses and advisories" "handled outside --prebuilt"
+  not_evaluated "Helm chart" "handled outside --prebuilt"
+  not_evaluated "python connector SDK" "handled outside --prebuilt"
+else
+  step "licenses and advisories" none "$TOOLS_DIR/cargo-deny/cargo-deny" --locked check
+  step "Helm chart" none "$ROOT/scripts/check-chart"
+  step "python connector SDK" pytest python_checks
+fi
+if ((CASE_SHARD_INDEX > 1 && !ONLY_STEPS)); then
+  not_evaluated "python client" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "example provider (test kit)" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "example wheels without rebuild" "handled by shard 1/$CASE_SHARD_COUNT"
+else
+  step "python client" pytest python_client_checks
+  if ((PREBUILT && !ONLY_STEPS)); then
+    not_evaluated "example provider (test kit)" "handled outside --prebuilt"
+  else
+    step "example provider (test kit)" pytest example_provider
+  fi
+  step "example wheels without rebuild" none example_wheels
+fi
 if ((IMAGES && !DEBUG_ONLY)); then
   step "images (build, derived, compose)" none "$ROOT/scripts/images"
 else
@@ -488,8 +545,13 @@ else
   ((DEBUG_ONLY == 0)) || reason="skipped by --debug-only"
   not_evaluated "images (build, derived, compose)" "$reason"
 fi
-step "quickstart example (local storage)" none quickstart
-step "guides (local storage)" none guides
+if ((CASE_SHARD_INDEX > 1 && !ONLY_STEPS)); then
+  not_evaluated "quickstart example (local storage)" "handled by shard 1/$CASE_SHARD_COUNT"
+  not_evaluated "guides (local storage)" "handled by shard 1/$CASE_SHARD_COUNT"
+else
+  step "quickstart example (local storage)" none quickstart
+  step "guides (local storage)" none guides
+fi
 cases_finish
 
 finish_summary
