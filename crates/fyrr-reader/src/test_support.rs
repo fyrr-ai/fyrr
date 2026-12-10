@@ -1,6 +1,5 @@
 //! Helpers the unit tests of this crate share.
 
-use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,18 +32,6 @@ impl Deref for TempDir {
 
     fn deref(&self) -> &Self::Target {
         &self.path
-    }
-}
-
-impl AsRef<Path> for TempDir {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl AsRef<OsStr> for TempDir {
-    fn as_ref(&self) -> &OsStr {
-        self.path.as_os_str()
     }
 }
 

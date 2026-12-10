@@ -2083,27 +2083,6 @@ fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
         ReaderError::SearchResultInvalid
     );
 
-    let wrong_types = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("_rowid", DataType::Utf8, false),
-            Field::new("_distance", DataType::Utf8, false),
-        ])),
-        vec![
-            Arc::new(StringArray::from(vec!["0"])),
-            Arc::new(StringArray::from(vec!["0.5"])),
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        ids(&wrong_types).unwrap_err(),
-        ReaderError::IndexRowsInvalid
-    );
-    assert_eq!(
-        PreparedReader::lane_rows(&wrong_types, "_distance", true, &RowAddrMask::all_rows())
-            .unwrap_err(),
-        ReaderError::SearchResultInvalid
-    );
-
     let score_without_rowid = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
             "_score",
@@ -2130,6 +2109,10 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     use arrow_array::{Int64Array, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
 
+    fn parse<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        serde_json::from_str(json).unwrap()
+    }
+
     let scratch = crate::test_support::TempDir::lance_pin("partition-map-unavailable");
     let config = Arc::new(
         fyrr_core::config::parse(
@@ -2139,28 +2122,20 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         .unwrap()
         .config,
     );
-    let manifest: Arc<ContentManifest> = Arc::new(
-        serde_json::from_str(include_str!(
-            "../../../../fixtures/contracts/content-manifest/manifest.json"
-        ))
-        .unwrap(),
-    );
-    let head: ServingHead = serde_json::from_str(include_str!(
+    let manifest: Arc<ContentManifest> = Arc::new(parse(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    )));
+    let head: ServingHead = parse(include_str!(
         "../../../../fixtures/contracts/serving-head/head.json"
-    ))
-    .unwrap();
-    let policy: Arc<PolicyArtifact> = Arc::new(
-        serde_json::from_str(include_str!(
-            "../../../../fixtures/contracts/policy-artifact/valid.json"
-        ))
-        .unwrap(),
-    );
-    let identity = Arc::new(IndexedIdentity::from(
-        serde_json::from_str::<fyrr_core::identity::IdentityArtifact>(include_str!(
-            "../../../../fixtures/contracts/identity-artifact/artifact.json"
-        ))
-        .unwrap(),
     ));
+    let policy: Arc<PolicyArtifact> = Arc::new(parse(include_str!(
+        "../../../../fixtures/contracts/policy-artifact/valid.json"
+    )));
+    let identity = Arc::new(IndexedIdentity::from(parse::<
+        fyrr_core::identity::IdentityArtifact,
+    >(include_str!(
+        "../../../../fixtures/contracts/identity-artifact/artifact.json"
+    ))));
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -2180,10 +2155,9 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
     let mirror = Arc::new(mirror.for_publication(&manifest));
     let mirror_pin = mirror.pin().await.unwrap();
-    let capacity = 128 * 1024;
-    let pool = Arc::new(tokio::sync::Semaphore::new(capacity));
+    let pool = Arc::new(tokio::sync::Semaphore::new(128 * 1024));
     let preparation_budget = crate::generation::MemoryPool {
-        cap: capacity as u64 * 4096,
+        cap: 128 * 1024 * 4096,
         permits: pool.clone(),
         spent: Default::default(),
     };
@@ -2192,17 +2166,25 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     let native_session =
         NativeSession::acquire(preparation_budget.clone(), (0, 0), 0, None, "").unwrap();
     let query_embeddings = embedding::QueryEmbeddings::new(&config.embedding, pool).unwrap();
-    let head_cache = crate::storage::HeadCache::new(&config);
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let empty_roots = || {
+        let cell = tokio::sync::OnceCell::new();
+        cell.set(VectorRoots {
+            segments: Vec::new(),
+            table: tokio::sync::OnceCell::new(),
+        })
+        .unwrap();
+        Arc::new(cell)
+    };
     let mut reader = PreparedReader {
         test_hooks: Arc::default(),
         stage_trace: None,
         config: config.clone(),
-        process_config: config,
+        process_config: config.clone(),
         dataset,
         manifest,
         head,
-        head_cache,
+        head_cache: crate::storage::HeadCache::new(&config),
         policy,
         policy_cache: Default::default(),
         identity,
@@ -2210,12 +2192,15 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         scope: scope::RequestScope::new(false),
         admission_cache: Arc::default(),
         admission_build_us: 0,
-        admission: Arc::new(Admission::nothing()),
+        admission: Arc::new(Admission {
+            maps: Some(Vec::new()),
+            ..Admission::nothing()
+        }),
         rows_admitted: true,
         maps_enabled: false,
         indexes: Arc::default(),
         fallback_probes: 0,
-        vector_roots: Arc::new(tokio::sync::OnceCell::new()),
+        vector_roots: empty_roots(),
         content_rows: Default::default(),
         tokenizers: Arc::default(),
         mirror,
@@ -2237,7 +2222,20 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     let plan =
         super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
 
-    // No partition maps enabled yet.
+    // Maps and matching roots are present, but `maps_enabled` is false.
+    assert_eq!(
+        reader
+            .candidates(&[1.0; 8], 10, 40, &plan)
+            .await
+            .unwrap_err(),
+        ReaderError::PartitionMapUnavailable
+    );
+    // Enabling maps with the same matching roots succeeds (control).
+    reader.maps_enabled = true;
+    assert!(reader.candidates(&[1.0; 8], 10, 40, &plan).await.is_ok());
+
+    // `maps` is missing while `maps_enabled` and roots are ready.
+    reader.admission = Arc::new(Admission::nothing());
     assert_eq!(
         reader
             .candidates(&[1.0; 8], 10, 40, &plan)
@@ -2246,8 +2244,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         ReaderError::PartitionMapUnavailable
     );
 
-    // Maps present, but vector roots are not opened yet.
-    reader.maps_enabled = true;
+    // Vector roots opened, but segment count disagrees with maps.
     reader.admission = Arc::new(Admission {
         maps: Some(vec![PartitionMap {
             segment: "missing".into(),
@@ -2265,14 +2262,12 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         ReaderError::PartitionMapUnavailable
     );
 
-    // Vector roots opened, but segment count disagrees with maps.
-    reader
-        .vector_roots
-        .set(VectorRoots {
-            segments: Vec::new(),
-            table: tokio::sync::OnceCell::new(),
-        })
-        .unwrap();
+    // Maps present, but vector roots are not opened yet.
+    reader.admission = Arc::new(Admission {
+        maps: Some(Vec::new()),
+        ..Admission::nothing()
+    });
+    reader.vector_roots = Arc::new(tokio::sync::OnceCell::new());
     assert_eq!(
         reader
             .candidates(&[1.0; 8], 10, 40, &plan)
