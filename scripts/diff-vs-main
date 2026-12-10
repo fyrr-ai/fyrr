@@ -324,7 +324,10 @@ class Keycloak(http.server.ThreadingHTTPServer):
         self.groups = [{"id": f"g{n:03d}", "name": f"g{n}"} for n in range(size)]
         # Each top-level group's child groups, which have none of their own.
         self.children = {
-            g["id"]: [{"id": f"{g['id']}c{c}", "name": f"{g['name']}c{c}"} for c in range(realm.get("children", 0))]
+            g["id"]: [
+                {"id": f"{g['id']}c{c}", "name": f"{g['name']}c{c}"}
+                for c in range(realm.get("children", 0))
+            ]
             for g in self.groups
         }
         self.members = {
@@ -2084,7 +2087,9 @@ EVENT = {
     **CHANGE,
     **dict.fromkeys(["phase", "method", "path", "body", "nth", "after_gate", "optional"]),
 }
-KEYCLOAK_EVENT = dict.fromkeys(["path", "nth", "times", "do", "after", "user", "group", "seconds", "optional"])
+KEYCLOAK_EVENT = dict.fromkeys(
+    ["path", "nth", "times", "do", "after", "user", "group", "seconds", "optional"]
+)
 REQUEST = {
     **dict.fromkeys(
         [
@@ -2132,7 +2137,9 @@ SCENARIO = {
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
-        "keycloak": dict.fromkeys(["users", "groups", "children", "delay_ms", "group_delay_ms", "sync_interval"]),
+        "keycloak": dict.fromkeys(
+            ["users", "groups", "children", "delay_ms", "group_delay_ms", "sync_interval"]
+        ),
         "fake": {"script": None, "source": None, "env": None},
     },
     "step": [STEP],

@@ -1,8 +1,8 @@
 # From #759: a Keycloak directory pull reads each user's memberships one user
-# after another; since #1105 one page per user, read 16 users at once.
-# Membership changes and Keycloak errors land at fixed requests of the pull;
-# what it publishes, its exit and its storage requests must equal main's, but
-# where #1105 changes them (the last two steps).
+# after another; since #1105 one page followed by one count per user, read 16
+# users at once. Membership changes and Keycloak errors land at fixed requests
+# of the pull; what it publishes, its exit and its storage requests must equal
+# main's, except on the retried transient failure step.
 #
 # The realm (`Keycloak` in scripts/diff-vs-main): users u00000…u00039, groups
 # g000…g004, user N in groups N % 5 and 7N % 5.
@@ -17,11 +17,19 @@ keycloak = { users = 40, groups = 5, delay_ms = 20 }
 match = '^(Keycloak error partway|error on a user.s first read) \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one; the pull fails with main's error and publishes nothing"
 
-# #1105: a user's groups are one page, without the two counts around it, and a
-# request that fails is tried 3 more times.
+# #1105: a user's groups are one page followed by one count (40 instead of 80
+# on a 40-user realm), and a transient failure is retried instead of failing.
 [[expect]]
-match = ' \| keycloak\.GET user groups (count|page): (\d+|-) -> (\d+|-)$'
-why = "one membership page per user instead of a count, the page and a second count (#1105); a failing request is tried 3 more times"
+match = '^(first pull|removed during the group listing|removed before the user.s pages|removed for a later user|pull after the errors|pull after the last two) \| keycloak\.GET user groups count: 80 -> 40$'
+why = "one membership page followed by one count per user instead of two counts (#1105)"
+
+[[expect]]
+match = '^removed after the user.s page \| keycloak\.GET user groups (count|page): '
+why = "concurrent reads in flight beside the user whose post-page count disagrees; both sides fail incomplete and publish nothing"
+
+[[expect]]
+match = '^a transient Keycloak error \| keycloak\.GET user groups (count|page): '
+why = "#1105 retries the failed request and finishes the pull instead of failing partway"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
@@ -78,15 +86,27 @@ name = "pull after the errors"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 
-# #1105: one failed request. Main fails the pull and publishes nothing; the
-# head tries it again and publishes the realm as it is.
+# After the user's page is answered: both main and head read a count after the
+# page, see the disagreement, fail as incomplete and publish nothing.
+[[step]]
+name = "removed after the user's page"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00013/groups$", do = "remove", after = true, user = "u00013", group = "g001" }]
+
+# #1105: one failed request. Main fails the pull (exit 1) and publishes nothing;
+# the head retries it (exit 0) and publishes the realm with u00031 removed from g001.
 [[expect]]
-match = '^(a transient Keycloak error|removed after the user.s page) \| (exit|report\[0\]|messages\[\d+\]|state\.\S+|keycloak\.GET (users|groups) count|request \S+ \S+ \S+|requests by kind \S+ \S+): '
-why = "#1105: main fails these pulls; the head completes them, so it counts users and groups again at the end and publishes (a retried request), or publishes nothing new (the user's page as answered, before the removal)"
+match = '^a transient Keycloak error \| exit: 1 -> 0$'
+why = "#1105: main fails on the transient 500; head retries and succeeds"
+
+[[expect]]
+match = '^a transient Keycloak error \| (report(\[\d+\])?|messages\[\d+\]|state\.\S+|keycloak\.GET (users|groups) count|request \S+ \S+ \S+|requests by kind \S+ \S+): '
+why = "#1105: head retries and publishes, so it finishes the final counts and publishes the updated snapshot"
 
 [[expect]]
 match = '^pull after the last two \| (report\[0\]|state\.objects|state\.head\S*|state\.status\S*|request \S+ \S+ \S+|requests by kind \S+ \S+): '
-why = "#1105: the head published one pull more than main, so its identity generation is one higher; what it publishes (state.identity) is main's"
+why = "#1105: the head already published the u00031 removal on the retried pull; what it publishes (state.identity) equals main's"
 
 [[step]]
 name = "a transient Keycloak error"
@@ -96,16 +116,6 @@ keycloak_events = [
   { path = "/groups$", do = "remove", user = "u00031", group = "g001" },
   { path = "/users/u00020/groups$", do = "fail" },
 ]
-
-# After the user's page is answered. Main reads the user's second count after
-# it: the counts disagree and the pull publishes nothing. The head's one page is
-# all the user's groups as of its answer: it publishes the user in g001, and the
-# next pull removes it, as main's next pull does.
-[[step]]
-name = "removed after the user's page"
-host = "commit"
-run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00013/groups$", do = "remove", after = true, user = "u00013", group = "g001" }]
 
 [[step]]
 name = "pull after the last two"

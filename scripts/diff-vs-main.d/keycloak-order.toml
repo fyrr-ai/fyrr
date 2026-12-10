@@ -12,11 +12,10 @@ keycloak = { users = 40, groups = 5, delay_ms = 30 }
 match = '^(earlier|cancel)[^|]* \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one"
 
-# #1105: a user's groups are one page, without the two counts around it, and a
-# failing request is tried 3 more times.
+# #1105: a user's groups are one page followed by one count (40 instead of 80).
 [[expect]]
-match = ' \| keycloak\.GET user groups (count|page): (\d+|-) -> (\d+|-)$'
-why = "one membership page per user instead of a count, the page and a second count (#1105); a failing request is tried 3 more times"
+match = '^(first pull|slow first user|pull after) \| keycloak\.GET user groups count: 80 -> 40$'
+why = "one membership page followed by one count per user instead of two counts (#1105)"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
@@ -39,13 +38,14 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [{ path = "/users/u00000/groups$", do = "delay", seconds = 1.0 }]
 
-# u3 (earlier) ends incomplete late; u10 (later) fails early. Main: incomplete.
+# u3 (earlier) ends incomplete late (2.5 s > u10's 1.75 s retry backoff);
+# u10 (later) fails early. Main: incomplete.
 [[step]]
 name = "earlier incomplete late, later failed early"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
-  { path = "/users/u00003/groups$", do = "delay", seconds = 1.5 },
+  { path = "/users/u00003/groups$", do = "delay", seconds = 2.5 },
   { path = "/users/u00003/groups$", do = "duplicate" },
   { path = "/users/u00010/groups$", do = "fail", times = 4, optional = true },
 ]

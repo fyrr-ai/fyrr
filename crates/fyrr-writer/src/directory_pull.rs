@@ -83,15 +83,28 @@ fn append(base: &reqwest::Url, parts: &[&str]) -> Result<reqwest::Url> {
     Ok(url)
 }
 /// What one answer gave: its JSON, a failure, or a transient failure that is
-/// tried again.
+/// tried again (with an optional server-supplied `Retry-After` delay).
 enum Answer {
     Done(Result<Value>),
-    Again,
+    Again(Option<std::time::Duration>),
+}
+/// Upper bound on an honoured `Retry-After` delay; the pull's `--timeout` also
+/// bounds the whole read.
+const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<std::time::Duration> {
+    let seconds = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(std::time::Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
 }
 async fn response_json(mut response: reqwest::Response) -> Answer {
     let status = response.status();
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Answer::Again;
+        return Answer::Again(retry_after(response.headers()));
     }
     if !status.is_success()
         || response
@@ -110,21 +123,24 @@ async fn response_json(mut response: reqwest::Response) -> Answer {
                 bytes.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(error) if transient(&error) => return Answer::Again,
-            Err(_) => return Answer::Done(Err(WriterError::DirectoryPullFailed)),
+            // `chunk()` only reads raw wire bytes (no JSON decoding); reqwest
+            // classifies broken/truncated body streams as `Kind::Decode`.
+            Err(_) => return Answer::Again(None),
         }
     }
     Answer::Done(serde_json::from_slice(&bytes).map_err(|_| WriterError::DirectoryPullFailed))
 }
-/// A request that timed out, or whose connection failed or broke.
+/// A request whose send failed transiently (timeout, connect, request or body
+/// transport error).
 fn transient(error: &reqwest::Error) -> bool {
     error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
 }
 /// How often a request that failed transiently (a timeout, a failed or broken
 /// connection, a 5xx or 429 answer) is tried again before the pull fails, the
-/// first time after `RETRY_WAIT` and then after twice the wait before. A retry
-/// reads what the request reads, so the checks of the pull hold as they do
-/// for its first try; the pull's timeout bounds them all.
+/// first time after `RETRY_WAIT` (or `Retry-After` when sent) and then after
+/// twice the previous wait. A retry reads what the request reads, so the checks
+/// of the pull hold as they do for its first try; the pull's timeout bounds
+/// them all.
 const RETRIES: u32 = 3;
 const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 /// The JSON that `request` answers, tried again on a transient failure.
@@ -133,16 +149,16 @@ async fn answer(request: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> 
     loop {
         let answer = match request().send().await {
             Ok(response) => response_json(response).await,
-            Err(error) if transient(&error) => Answer::Again,
+            Err(error) if transient(&error) => Answer::Again(None),
             Err(_) => Answer::Done(Err(WriterError::DirectoryPullFailed)),
         };
-        match answer {
+        let delay = match answer {
             Answer::Done(result) => return result,
-            Answer::Again if tries == RETRIES => return Err(WriterError::DirectoryPullFailed),
-            Answer::Again => {}
-        }
+            Answer::Again(_) if tries == RETRIES => return Err(WriterError::DirectoryPullFailed),
+            Answer::Again(delay) => delay,
+        };
         tries += 1;
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(delay.unwrap_or(wait)).await;
         wait *= 2;
     }
 }
@@ -225,19 +241,20 @@ impl KeycloakRead {
 /// Reads in flight at once: the memberships of users, or the children of
 /// groups. Each user's own reads stay in order.
 const MEMBERSHIP_READS: usize = 16;
-/// The groups of user `id`. A first page that is not full holds all of them, in
-/// one answer. A full one is read again from its start between two counts,
-/// which must equal what the pages hold.
+/// The groups of user `id`. A first page that is not full is checked against a
+/// single count read after it, catching truncated answers and mid-read changes.
+/// A full first page is read again from its start between two counts, which
+/// must equal what the pages hold.
 async fn memberships(api: &KeycloakRead, id: &str) -> Result<Vec<String>> {
     let parts = ["users", id, "groups"];
+    let counted = ["users", id, "groups", "count"];
     let first = api
         .page(&append(&api.base, &parts)?, 0, GROUP_FIELDS)
         .await?;
     let (memberships, count) = if first.len() < PAGE {
-        let count = first.len();
+        let count = api.count(&counted).await?;
         (first, count)
     } else {
-        let counted = ["users", id, "groups", "count"];
         let count = api.count(&counted).await?;
         let memberships = api.pages(&parts, GROUP_FIELDS).await?;
         if api.count(&counted).await? != count {
@@ -253,6 +270,54 @@ async fn memberships(api: &KeycloakRead, id: &str) -> Result<Vec<String>> {
         return Err(WriterError::DirectoryPullIncomplete);
     }
     Ok(ids)
+}
+/// Reads the group tree level by level from `top`, reading the children of up
+/// to `MEMBERSHIP_READS` groups at once while enforcing the 100,000 group cap,
+/// duplicate/cycle rejection and the 1,000,000 edge limit as each page arrives.
+async fn read_groups(
+    api: &KeycloakRead,
+    hasher: &Hasher<'_>,
+    top: Vec<Value>,
+    membership_count: &mut usize,
+) -> Result<BTreeMap<String, DirectoryGroup>> {
+    let mut groups = BTreeMap::<String, DirectoryGroup>::new();
+    let mut seen = BTreeSet::<String>::new();
+    let mut level = Vec::with_capacity(top.len());
+    for raw in &top {
+        let id = text(raw, "id")?.to_owned();
+        if seen.len() >= 100_000 || !seen.insert(id.clone()) {
+            return Err(WriterError::DirectoryPullFailed);
+        }
+        level.push(id);
+    }
+    while !level.is_empty() {
+        let mut reads = futures::stream::iter(level.into_iter().map(|id| async move {
+            let children = api.pages(&["groups", &id, "children"], GROUP_FIELDS).await;
+            (id, children)
+        }))
+        .buffered(MEMBERSHIP_READS);
+        let mut next = Vec::new();
+        while let Some((id, children)) = reads.next().await {
+            let children = children?;
+            *membership_count += children.len();
+            if *membership_count > 1_000_000 {
+                return Err(WriterError::DirectoryPullLimit);
+            }
+            let token = hasher.principal("tok", &format!("grp:keycloak:{id}"))?;
+            let mut members = Vec::with_capacity(children.len());
+            for child in &children {
+                let child_id = text(child, "id")?.to_owned();
+                if seen.len() >= 100_000 || !seen.insert(child_id.clone()) {
+                    return Err(WriterError::DirectoryPullFailed);
+                }
+                members.push(hasher.principal("tok", &format!("grp:keycloak:{child_id}"))?);
+                next.push(child_id);
+            }
+            groups.insert(id, DirectoryGroup { token, members });
+        }
+        level = next;
+    }
+    Ok(groups)
 }
 /// `entry` with the fields in `keep` alone, if it is an object; anything else as
 /// it is, so that it fails where it failed before.
@@ -348,52 +413,10 @@ async fn keycloak(
     let mut snapshot = base(config, "keycloak");
     let user_keys = keycloak_users(config, &issuer, &users, &mut snapshot)?;
     drop(users);
-    let mut level = api.pages(&["groups"], GROUP_FIELDS).await?;
-    let mut groups = BTreeMap::<String, DirectoryGroup>::new();
+    let top = api.pages(&["groups"], GROUP_FIELDS).await?;
     let mut membership_count = 0usize;
     let hasher = Hasher::new(config);
-    // Level by level, the children of `MEMBERSHIP_READS` groups at once.
-    while !level.is_empty() {
-        // A group listed twice, or past the bound, fails the pull before its read.
-        let mut ids = Vec::with_capacity(level.len());
-        let mut seen = BTreeSet::new();
-        for raw in &level {
-            let id = text(raw, "id")?.to_owned();
-            if groups.contains_key(&id)
-                || !seen.insert(id.clone())
-                || groups.len() + ids.len() >= 100_000
-            {
-                return Err(WriterError::DirectoryPullFailed);
-            }
-            ids.push(id);
-        }
-        let mut reads = futures::stream::iter(ids.into_iter().map(|id| {
-            let api = &api;
-            async move {
-                let children = api.pages(&["groups", &id, "children"], GROUP_FIELDS).await;
-                (id, children)
-            }
-        }))
-        .buffered(MEMBERSHIP_READS);
-        let mut next = Vec::new();
-        while let Some((id, children)) = reads.next().await {
-            let children = children?;
-            membership_count += children.len();
-            if membership_count > 1_000_000 {
-                return Err(WriterError::DirectoryPullLimit);
-            }
-            let token = hasher.principal("tok", &format!("grp:keycloak:{id}"))?;
-            let mut members = Vec::new();
-            for child in &children {
-                members.push(
-                    hasher.principal("tok", &format!("grp:keycloak:{}", text(child, "id")?))?,
-                );
-            }
-            groups.insert(id, DirectoryGroup { token, members });
-            next.extend(children);
-        }
-        level = next;
-    }
+    let mut groups = read_groups(&api, &hasher, top, &mut membership_count).await?;
     if groups.len() != group_count {
         return Err(WriterError::DirectoryPullIncomplete);
     }
@@ -962,18 +985,20 @@ mod tests {
         (api, server)
     }
 
-    /// A user's first page that is not full is all its groups, read in one
-    /// request, and must hold each once. A full one is read again between two
-    /// counts: pages that hold fewer than the count, or counts that differ,
-    /// fail the pull as incomplete.
+    /// A user's first page that is not full is checked against one count read
+    /// after it (catching truncated responses and duplicate IDs). A full first
+    /// page is read again between two counts: pages that hold fewer than the
+    /// count, or counts that differ, fail the pull as incomplete.
     #[tokio::test]
     async fn memberships_are_one_page_or_pages_between_two_counts() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let group = |n: usize| serde_json::json!({"id": format!("g{n:03}"), "name": "x"});
-        // (groups, counts in order, expected)
-        let cases: [(usize, &[usize], Result<usize>); 6] = [
-            (0, &[], Ok(0)),
-            (2, &[], Ok(2)),
+        // (groups on pages, counts in order, expected)
+        let cases: [(usize, &[usize], Result<usize>); 8] = [
+            (0, &[0], Ok(0)),
+            (0, &[1], Err(WriterError::DirectoryPullIncomplete)),
+            (2, &[2], Ok(2)),
+            (2, &[3], Err(WriterError::DirectoryPullIncomplete)),
             (150, &[150, 150], Ok(150)),
             (150, &[151, 151], Err(WriterError::DirectoryPullIncomplete)),
             (150, &[150, 149], Err(WriterError::DirectoryPullIncomplete)),
@@ -998,20 +1023,81 @@ mod tests {
             server.abort();
             assert_eq!(read, expected, "{held} groups");
             let reads = counted.load(Ordering::SeqCst);
-            assert_eq!(reads, if held < 100 { 0 } else { 2 }, "{held} groups");
+            assert_eq!(reads, if held < 100 { 1 } else { 2 }, "{held} groups");
         }
-        // The same group twice on a page is not two memberships.
-        let (api, server) = api_of(move |_, _| (200, Value::Array(vec![group(1), group(1)]))).await;
+        // The same group twice on a page is not two memberships even when the count is 2.
+        let (api, server) = api_of(move |path, _| {
+            if path.ends_with("/count") {
+                (200, serde_json::json!({ "count": 2 }))
+            } else {
+                (200, Value::Array(vec![group(1), group(1)]))
+            }
+        })
+        .await;
         let twice = memberships(&api, "u").await;
         server.abort();
         assert_eq!(twice, Err(WriterError::DirectoryPullIncomplete));
     }
 
-    /// A request that fails transiently (5xx, 429) is tried `RETRIES` times more
-    /// and then fails the pull; any other failure fails it at once.
+    /// The concurrent group children walk builds nested groups in order and
+    /// rejects duplicate children (two parents naming the same child) and cycles.
+    #[tokio::test]
+    async fn group_children_walk_reads_levels_and_rejects_duplicates_and_cycles() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='kc-groups'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [identity]\nhashing_key={env='PATH'}\n",
+        )
+        .unwrap()
+        .config;
+        let hasher = Hasher::new(&config);
+        let entry = |id: &str| serde_json::json!({"id": id});
+        // Valid two-level tree: g0 -> [g0c0, g0c1], g1 -> [g1c0].
+        let (api, server) = api_of(move |path, _| match path {
+            "/groups/g0/children" => (200, serde_json::json!([entry("g0c0"), entry("g0c1")])),
+            "/groups/g1/children" => (200, serde_json::json!([entry("g1c0")])),
+            _ => (200, serde_json::json!([])),
+        })
+        .await;
+        let mut edges = 0;
+        let groups = read_groups(&api, &hasher, vec![entry("g0"), entry("g1")], &mut edges)
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(groups.len(), 5);
+        assert_eq!(edges, 3);
+        // Duplicate child under two parents in one level fails immediately.
+        let (api, server) = api_of(move |path, _| match path {
+            "/groups/g0/children" | "/groups/g1/children" => {
+                (200, serde_json::json!([entry("shared")]))
+            }
+            _ => (200, serde_json::json!([])),
+        })
+        .await;
+        let mut edges = 0;
+        let dup = read_groups(&api, &hasher, vec![entry("g0"), entry("g1")], &mut edges).await;
+        server.abort();
+        assert_eq!(dup.unwrap_err(), WriterError::DirectoryPullFailed);
+        // Cycle back to an ancestor fails immediately.
+        let (api, server) = api_of(move |path, _| match path {
+            "/groups/g0/children" => (200, serde_json::json!([entry("g0c0")])),
+            "/groups/g0c0/children" => (200, serde_json::json!([entry("g0")])),
+            _ => (200, serde_json::json!([])),
+        })
+        .await;
+        let mut edges = 0;
+        let cyc = read_groups(&api, &hasher, vec![entry("g0")], &mut edges).await;
+        server.abort();
+        assert_eq!(cyc.unwrap_err(), WriterError::DirectoryPullFailed);
+    }
+
+    /// A request that fails transiently (5xx, 429, broken response body) is
+    /// tried `RETRIES` times more and then fails the pull; any other failure
+    /// fails it at once, and `Retry-After` delays are parsed and capped.
     #[tokio::test]
     async fn a_transient_failure_is_tried_again_before_it_fails_the_pull() {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for (status, failures, expected, requests) in [
             (503, 3, Ok(7), 4),
             (429, 1, Ok(7), 2),
@@ -1040,6 +1126,58 @@ mod tests {
                 "{status} x{failures}"
             );
         }
+        // Broken body stream after 200 headers is retried and succeeds on the next try.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let attempt = seen.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    if attempt == 0 {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{\"cou",
+                            )
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n7",
+                            )
+                            .await;
+                    }
+                }
+            }
+        });
+        let api = KeycloakRead {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            base: format!("http://{address}").parse().unwrap(),
+            token: "fixture-token".into(),
+        };
+        assert_eq!(api.count(&["users", "count"]).await, Ok(7));
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        server.abort();
+        // `Retry-After` parsing and cap.
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(
+            retry_after(&headers),
+            Some(std::time::Duration::from_secs(2))
+        );
+        headers.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(MAX_RETRY_AFTER));
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "not-a-number".parse().unwrap(),
+        );
+        assert_eq!(retry_after(&headers), None);
     }
 
     /// A Keycloak pull checks its settings before any request: an empty realm
