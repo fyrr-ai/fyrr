@@ -288,13 +288,11 @@ pub(crate) fn namespace_settings(
         }
     }
     if namespace.write_api.is_none() {
-        for (name, kind) in crate::attributes::CONNECTOR_COLUMNS {
-            if namespace.attributes.get(name) != Some(&kind) {
-                error(
-                    "namespace.attributes",
-                    format!("the connector column {name} is missing or has another type"),
-                );
-            }
+        for name in crate::attributes::missing_connector_columns(&namespace.attributes) {
+            error(
+                "namespace.attributes",
+                format!("the connector column {name} is missing or has another type"),
+            );
         }
     }
     if let Some(api) = &namespace.write_api {

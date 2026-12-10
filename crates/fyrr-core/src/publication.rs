@@ -253,6 +253,13 @@ impl Contract for PolicyArtifact {
     }
     fn validate(&self) -> Result<(), String> {
         check_id("namespace", &self.namespace)?;
+        if self.settings.namespace.write_api.is_none()
+            && crate::attributes::missing_connector_columns(&self.settings.namespace.attributes)
+                .next()
+                .is_some()
+        {
+            return Err("a connector namespace needs its typed connector columns".into());
+        }
         if self.retired_sources.len() > MAX_RETIRED_SOURCES {
             return Err("retired_sources holds too many sources".into());
         }
