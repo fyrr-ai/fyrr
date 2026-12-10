@@ -206,17 +206,28 @@ impl PreparedReader {
         }
         let start = Instant::now();
         let counters = self.mirror.counters();
-        let (lexical, dense) = tokio::join!(
-            self.lexical_batch(args, queries, lexical_predicates, &text),
-            self.dense_batch(
-                args,
-                queries,
-                embedding_deadline,
-                &runtime,
-                &mut vectors,
-                &mut telemetry
-            ),
-        );
+        // A request that waits for the provider gives its slot up once its
+        // lexical lane has finished, and takes one back before it reads: one
+        // not back by the request's deadline answers `DeadlineExceeded`.
+        let waiting = self.config.embedding.reader_live
+            && self.selected_rows().max_len().unwrap_or(0) != 0
+            && vectors.vectors.iter().any(Result::is_err);
+        let (lexical, dense) = {
+            let slot = self.execution_slot.as_deref().filter(|_| waiting);
+            let mut lexical =
+                std::pin::pin!(self.lexical_batch(args, queries, lexical_predicates, &text));
+            let embed = self.embed_batch(args, queries, embedding_deadline, &runtime, &mut vectors);
+            let (ended, embedded) =
+                crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
+            let dense = async {
+                embedded?;
+                self.dense_batch(args, &mut vectors, &mut telemetry).await
+            };
+            match ended {
+                Some(lexical) => (lexical, dense.await),
+                None => tokio::join!(lexical, dense),
+            }
+        };
         let (dense, embedding_failed) = dense?;
         // Shared mirror counters cannot attribute overlapping reads to a lane.
         // Keep lane timers, but charge concurrent I/O exactly once to this stage.
@@ -395,9 +406,7 @@ impl PreparedReader {
             .filter(|_| self.config.embedding.reader_live)
             .filter(|_| work.vectors.iter().any(Result::is_err));
         if let Some(slot) = &slot {
-            slot.park();
-            #[cfg(test)]
-            self.test_hooks.embedding_parked.notify_one();
+            slot.release();
         }
         runtime
             .complete(
@@ -409,7 +418,7 @@ impl PreparedReader {
             )
             .await;
         if let Some(slot) = &slot {
-            slot.resume().await?;
+            slot.reacquire().await?;
         }
         let mut embedded = work.vectors.iter_mut();
         let mut ranked = vec![Vec::new(); subs.len()];
@@ -615,13 +624,6 @@ impl PreparedReader {
             };
             results.push(result);
         }
-        if let Some(slot) = &self.execution_slot {
-            slot.lexical_finished();
-            #[cfg(test)]
-            if !slot.held() {
-                self.test_hooks.embedding_parked.notify_one();
-            }
-        }
         results
     }
 
@@ -666,26 +668,16 @@ impl PreparedReader {
         }
     }
 
-    async fn dense_batch(
+    async fn embed_batch(
         &self,
         args: &QueryRequest,
         queries: &[&str],
         embedding_deadline: Instant,
         runtime: &embedding::QueryEmbeddings,
         vectors: &mut embedding::QueryWork,
-        telemetry: &mut Telemetry,
-    ) -> Result<(Vec<DenseQuery>, bool)> {
+    ) -> Result<()> {
         self.authorization()?;
-        let attribute = args.search.vector_attribute.as_deref();
-        self.vector_dimensions(attribute)?;
-        // A request that waits for the provider gives its slot up once its
-        // lexical lane has finished.
-        let waiting = self.config.embedding.reader_live
-            && self.selected_rows().max_len().unwrap_or(0) != 0
-            && vectors.vectors.iter().any(Result::is_err);
-        if waiting && let Some(slot) = &self.execution_slot {
-            slot.begin_provider_wait();
-        }
+        self.vector_dimensions(args.search.vector_attribute.as_deref())?;
         runtime
             .complete(
                 vectors,
@@ -695,6 +687,16 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_element,
             )
             .await;
+        Ok(())
+    }
+
+    async fn dense_batch(
+        &self,
+        args: &QueryRequest,
+        vectors: &mut embedding::QueryWork,
+        telemetry: &mut Telemetry,
+    ) -> Result<(Vec<DenseQuery>, bool)> {
+        let attribute = args.search.vector_attribute.as_deref();
         // A prepared vector may come from a reader with another element type.
         for vector in &mut vectors.vectors {
             if let Ok(key) = vector
@@ -704,11 +706,6 @@ impl PreparedReader {
             }
         }
         let failed = vectors.vectors.iter().any(Result::is_err);
-        // It takes a slot back before it reads, however the provider answered:
-        // one not back by the request's deadline answers `DeadlineExceeded`.
-        if waiting && let Some(slot) = &self.execution_slot {
-            slot.resume().await?;
-        }
         // An exact search never settles for the lexical lane alone. A provider
         // that refused the text is named: asking again does not help. Otherwise
         // the first failure is, for the operator's log: a timeout is not a
@@ -726,7 +723,7 @@ impl PreparedReader {
             });
         }
         // Every successful vector is searched, even if a sibling failed.
-        let mut results = Vec::with_capacity(queries.len());
+        let mut results = Vec::with_capacity(vectors.vectors.len());
         for vector in vectors.vectors.drain(..) {
             let result = match vector {
                 Ok(vector) => self

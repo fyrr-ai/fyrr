@@ -424,22 +424,29 @@ async fn a_provider_that_answers_before_the_lexical_lane_ends_keeps_the_slot() {
             pool.clone().try_acquire_owned().unwrap(),
         )
     };
+    // The provider answers while the lane still runs.
     let early = slot();
-    early.begin_provider_wait();
-    early.resume().await.unwrap();
-    early.lexical_finished();
+    let (_running, mut lane) = tokio::sync::oneshot::channel::<()>();
+    let (ended, ()) = ExecutionSlot::wait_beside(Some(&early), &mut lane, async {})
+        .await
+        .unwrap();
+    assert!(ended.is_none());
     assert!(early.held());
     drop(early);
 
+    // The lane ends while the provider is still waited for.
     let late = slot();
-    late.begin_provider_wait();
-    late.lexical_finished();
+    let (answer, provider) = tokio::sync::oneshot::channel::<()>();
+    let mut lane = std::future::ready(());
+    let mut waiting = Box::pin(ExecutionSlot::wait_beside(Some(&late), &mut lane, provider));
+    assert!(futures::FutureExt::now_or_never(&mut waiting).is_none());
     assert!(!late.held());
     let taken = pool.clone().try_acquire_owned().unwrap();
-    let mut resumed = Box::pin(late.resume());
-    assert!(futures::FutureExt::now_or_never(&mut resumed).is_none());
+    answer.send(()).unwrap();
+    assert!(futures::FutureExt::now_or_never(&mut waiting).is_none());
     drop(taken);
-    resumed.await.unwrap();
+    let (ended, _) = waiting.await.unwrap();
+    assert!(ended.is_some());
     assert!(late.held());
 }
 
