@@ -1,8 +1,10 @@
 //! The storage backend that `storage.uri` names.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Component, PathBuf};
 
-use super::{Config, STORAGE_URI, StorageConfig};
+use super::{Config, Environment, Issue, STORAGE_URI, StorageConfig};
 
 /// Where a namespace lives, parsed from `storage.uri`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,5 +91,62 @@ pub(super) fn validate(config: &Config, raw: &toml::Table, error: &mut impl FnMu
             &format!("storage.{key}"),
             "applies only to s3:// storage; a file:// URI takes no other storage keys".into(),
         );
+    }
+}
+
+/// Object-store options for Lance, with secrets resolved. `Debug` redacts every
+/// value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StorageOptions(BTreeMap<String, String>);
+
+impl StorageOptions {
+    pub fn into_map(self) -> BTreeMap<String, String> {
+        self.0
+    }
+}
+
+impl fmt::Debug for StorageOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|key| (key, "<redacted>")))
+            .finish()
+    }
+}
+
+impl StorageConfig {
+    /// Builds the object-store options (object_store `AmazonS3ConfigKey`
+    /// names) Lance needs to reach this storage.
+    /// A local directory needs none.
+    pub fn object_store_options(&self, env: &dyn Environment) -> Result<StorageOptions, Issue> {
+        let mut options = BTreeMap::new();
+        if matches!(self.backend(), Some(StorageBackend::Local { .. })) {
+            return Ok(StorageOptions(options));
+        }
+        options.insert("aws_region".to_owned(), self.region.clone());
+        if let Some(endpoint) = &self.endpoint {
+            options.insert("aws_endpoint".to_owned(), endpoint.clone());
+        }
+        options.insert("allow_http".to_owned(), self.allow_http.to_string());
+        options.insert(
+            "aws_virtual_hosted_style_request".to_owned(),
+            self.virtual_hosted_style.to_string(),
+        );
+        if let Some(key) = &self.kms_key_id {
+            options.insert(
+                "aws_server_side_encryption".to_owned(),
+                "aws:kms".to_owned(),
+            );
+            options.insert("aws_sse_kms_key_id".to_owned(), key.clone());
+        }
+        for (key, secret) in [
+            ("aws_access_key_id", &self.access_key_id),
+            ("aws_secret_access_key", &self.secret_access_key),
+            ("aws_session_token", &self.session_token),
+        ] {
+            if let Some(secret) = secret {
+                options.insert(key.to_owned(), secret.resolve(env)?.0);
+            }
+        }
+        Ok(StorageOptions(options))
     }
 }
