@@ -13,8 +13,8 @@ finds = [
 ]
 
 [[expect]]
-match = '^stop the reader \| messages\[\d+\]: "authorization_cache subjects=(\d+) estimated_private_bytes=\d+ (accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+)" -> "authorization_cache subjects=\1 estimated_private_bytes=\d+ \2"$'
-why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical"
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=646 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=622 accounted_bytes=1806 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=2 estimated_private_bytes=1220 accounted_bytes=3340 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=2 estimated_private_bytes=1172 accounted_bytes=3340 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=3 estimated_private_bytes=1861 accounted_bytes=5136 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=3 estimated_private_bytes=1789 accounted_bytes=5136 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
 
 [fixture]
 sources = false

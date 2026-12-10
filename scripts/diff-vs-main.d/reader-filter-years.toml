@@ -23,6 +23,10 @@ public_url = "http://127.0.0.1:{port}/mcp"
 match = '^(year before 0000|year after 9999) \| (status: 503 -> 400|answer\.error: "incompatible_index" -> "invalid_argument"|requests? )'
 why = "a time of a year Lance cannot plan is invalid_argument, refused before any read (#399 N129)"
 
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=711 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[

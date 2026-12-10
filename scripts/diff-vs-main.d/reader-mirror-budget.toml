@@ -23,8 +23,8 @@ match = '^query \| answer\.metadata\.telemetry\.(stage_)?s3_'
 why = "the reader's prewarm races the first query: main against main reads 29 to 31 objects for it"
 
 [[expect]]
-match = '^stop the reader \| messages\[\d+\]: "authorization_cache subjects=(\d+) estimated_private_bytes=\d+ (accounted_bytes=\d+ capacity_subjects=\d+ capacity_bytes=\d+)" -> "authorization_cache subjects=\1 estimated_private_bytes=\d+ \2"$'
-why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical"
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=1025 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=1001 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=713 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
 
 [[step]]
 name = "initial"
