@@ -200,11 +200,15 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
     // derive the hashes the reader would; nothing in this test is secret.
     let config = sandbox.input("api-keys.toml", &format!("[namespace]\nname='privacy-keys'\n[storage]\nuri='s3://privacy-keys'\nendpoint='http://127.0.0.1:9'\nallow_http=true\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n[identity]\nhashing_key={{env='PATH'}}\n[[identity.api_keys]]\nname='{one}'\nkey={{env='KEYS_SENTINEL_ONE'}}\nreaders=['grp:{group}']\n[[identity.api_keys]]\nname='{two}'\nkey={{env='KEYS_SENTINEL_TWO'}}\nreaders=['grp:{group}']\n[[identity.api_keys]]\nname='{three}'\nkey={{env='KEYS_SENTINEL_THREE'}}\nreaders=['grp:{group}']\n[reader.http]\nlisten='127.0.0.1:0'\npublic_url='http://127.0.0.1:9/mcp'\n"));
     let loaded = fyrr_core::config::load(&config).expect("the configuration parses");
-    for hash in [
-        fyrr_reader::storage::api_key_subject(&loaded.config, &shared).unwrap(),
+    #[cfg(feature = "writer")]
+    let hashes = [
         fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
+        fyrr_reader::storage::api_key_subject(&loaded.config, &shared).unwrap(),
         fyrr_reader::storage::api_key_principal(&loaded.config, &one).unwrap(),
-    ] {
+    ];
+    #[cfg(not(feature = "writer"))]
+    let hashes = [fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap()];
+    for hash in hashes {
         sentinels.plant(&hash, "api-key-hash");
         sentinels.plant(&hash["key:".len()..], "api-key-hash-digits");
         names.plant(&hash, "api-key-hash");

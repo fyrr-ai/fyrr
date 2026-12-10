@@ -60,16 +60,19 @@
 
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use fyrr_core::layout::NamespaceLayout;
+#[cfg(feature = "writer-support")]
+use object_store::PutMode;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result,
+    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 use rustix::fs::{Mode, OFlags};
 use std::fs::{File, Metadata};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
+#[cfg(feature = "writer-support")]
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -81,6 +84,7 @@ const STORE: &str = "fyrr local storage";
 /// The deletes of one `delete_stream` in flight at once, each on its own
 /// blocking thread: the writer's `io::CONCURRENCY`, so a stream is no slower
 /// than the futures it replaced.
+#[cfg(feature = "writer-support")]
 const DELETE_CONCURRENCY: usize = 8;
 
 /// The error of opening a root that holds a marker of an earlier release.
@@ -102,13 +106,16 @@ const STAGES: &str = ".fyrr-storage.stage.d";
 /// How long a mutation polls for a `flock` before it fails without writing.
 /// Nothing is flushed under a lock, so a live holder is done in far less.
 /// Only time spent waiting for a lock counts; a slow system call does not.
+#[cfg(feature = "writer-support")]
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often a mutation starts over because the object changed under it.
 /// Each new start means another writer got through, so this only ends a
 /// writer that could otherwise lose to others indefinitely.
+#[cfg(feature = "writer-support")]
 const ATTEMPTS: usize = 64;
 /// How many directories a cleanup batch holds open before it flushes them,
 /// so a batch over many directories stays within the descriptor limit.
+#[cfg(feature = "writer-support")]
 const CLEANUP_DIRECTORIES: usize = 256;
 /// `statfs` types of network and remote file systems, whose `flock`, rename
 /// and timestamps do not give single-host guarantees: NFS, SMB, CIFS, SMB2,
@@ -131,13 +138,16 @@ pub(super) struct LocalStore {
     root_path: PathBuf,
     directory: Arc<File>,
     root_identity: (u64, u64),
+    #[cfg(feature = "writer-support")]
     cleanup_directories: Option<Arc<std::sync::Mutex<std::collections::BTreeMap<PathBuf, File>>>>,
     /// Whether this handle already removed abandoned staging files.
+    #[cfg(feature = "writer-support")]
     reaped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The lock on an object: an exclusive `flock` on the inode its name means.
 /// Dropping it releases the lock.
+#[cfg(feature = "writer-support")]
 #[derive(Debug)]
 struct Key {
     file: File,
@@ -145,6 +155,7 @@ struct Key {
     path: PathBuf,
 }
 
+#[cfg(feature = "writer-support")]
 impl Drop for Key {
     fn drop(&mut self) {
         #[cfg(feature = "test-store")]
@@ -153,6 +164,7 @@ impl Drop for Key {
 }
 
 /// A write's staging file. The writer's `flock` on `file` marks it as live.
+#[cfg(feature = "writer-support")]
 #[derive(Debug)]
 struct Stage {
     directory: Directory,
@@ -177,6 +189,7 @@ struct Directory {
 }
 
 impl Directory {
+    #[cfg(feature = "writer-support")]
     fn sync(&self) -> std::io::Result<()> {
         sync_file(&self.file, &self.path)
     }
@@ -205,6 +218,7 @@ impl Directory {
         Ok((file, metadata))
     }
 
+    #[cfg(feature = "writer-support")]
     fn unlink(&self, name: &str) -> std::io::Result<()> {
         Ok(rustix::fs::unlinkat(
             &self.file,
@@ -222,6 +236,7 @@ impl Directory {
 struct Place {
     chain: Vec<Directory>,
     /// The names of `chain` below the root.
+    #[cfg(feature = "writer-support")]
     names: Vec<String>,
     name: String,
     path: PathBuf,
@@ -241,6 +256,7 @@ fn is_directory(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::Directory
 }
 
+#[cfg(feature = "writer-support")]
 fn is_regular(entry: &rustix::fs::Stat) -> bool {
     rustix::fs::FileType::from_raw_mode(entry.st_mode) == rustix::fs::FileType::RegularFile
 }
@@ -288,11 +304,14 @@ impl LocalStore {
             root_path: root.to_path_buf(),
             directory,
             root_identity: (metadata.dev(), metadata.ino()),
+            #[cfg(feature = "writer-support")]
             cleanup_directories: None,
+            #[cfg(feature = "writer-support")]
             reaped: Arc::default(),
         })
     }
 
+    #[cfg(feature = "writer-support")]
     pub(super) fn persist_native(
         &self,
         dataset: &Path,
@@ -328,6 +347,7 @@ impl LocalStore {
     /// objects live in the namespace directory or one directory below it,
     /// so this reads only the namespace directory, however many objects the
     /// others hold. The dataset is Lance's and has [`Self::persist_native`].
+    #[cfg(feature = "writer-support")]
     pub(super) async fn persist_control(&self, namespace: Path) -> Result<()> {
         self.blocking(move |store| {
             let path = store.inner.path_to_filesystem(&namespace)?;
@@ -349,12 +369,14 @@ impl LocalStore {
     }
 
     /// Only maintenance and purge opt into deferred directory durability.
+    #[cfg(feature = "writer-support")]
     pub(super) fn cleanup_batch(mut self) -> Self {
         self.cleanup_directories = Some(Arc::new(std::sync::Mutex::new(Default::default())));
         self
     }
 
     /// A successful cleanup includes durable removal of every directory entry.
+    #[cfg(feature = "writer-support")]
     pub(super) async fn finish_cleanup(&self) -> Result<()> {
         self.blocking(|store| {
             let directories = store.cleanup_directories.as_ref().expect("cleanup batch");
@@ -376,6 +398,7 @@ impl LocalStore {
     /// descriptors go, then removes the ones it left empty. Once the unlinks
     /// are durable the removal is best-effort: a directory whose chain does not
     /// open again (removed with one below it, or no descriptor left) stays.
+    #[cfg(feature = "writer-support")]
     fn flush_cleanup(
         &self,
         directories: &mut std::collections::BTreeMap<PathBuf, File>,
@@ -409,6 +432,7 @@ impl LocalStore {
     /// it are inside what that removal took away. Best-effort, after the
     /// caller made its unlink durable: a removal that fails or is lost in a
     /// crash leaves an empty directory, and the delete has still succeeded.
+    #[cfg(feature = "writer-support")]
     fn remove_empty(&self, chain: &[Directory], names: &[String]) {
         let mut removed = None;
         for at in (2..chain.len()).rev() {
@@ -510,13 +534,18 @@ impl LocalStore {
             )
         };
         let opened = match open() {
+            #[cfg(feature = "writer-support")]
             Err(rustix::io::Errno::NOENT) if create => {
                 match rustix::fs::mkdirat(&above.file, name, Mode::RWXU) {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => open(),
                     Err(error) => Err(error),
                 }
             }
-            opened => opened,
+            opened => {
+                #[cfg(not(feature = "writer-support"))]
+                let _ = create;
+                opened
+            }
         };
         let file = match opened {
             Ok(file) => File::from(file),
@@ -557,12 +586,14 @@ impl LocalStore {
         .map_err(|error| failure(&path, error))?;
         Ok(Place {
             chain,
+            #[cfg(feature = "writer-support")]
             names,
             name,
             path,
         })
     }
 
+    #[cfg(feature = "writer-support")]
     fn put_blocking(
         &self,
         location: &Path,
@@ -623,6 +654,7 @@ impl LocalStore {
     /// caller publishes; without it the answer is only good for refusing,
     /// which is always correct: an object that exists was created, and a tag
     /// that does not match never matches again.
+    #[cfg(feature = "writer-support")]
     fn admit(&self, place: &Place, mode: &PutMode, locked: Option<&Key>) -> Result<()> {
         let io = |error| failure(&place.path, error);
         let path = || place.path.display().to_string();
@@ -673,6 +705,7 @@ impl LocalStore {
 
     /// Publishes the staged object: flush, give it the name, release, flush
     /// the directory. Nothing is flushed while an object's lock is held.
+    #[cfg(feature = "writer-support")]
     fn publish(
         &self,
         place: &Place,
@@ -766,6 +799,7 @@ impl LocalStore {
 
     /// Gives the staged object its name unless the name is taken; atomic, so
     /// it needs no lock. `false` when the object exists.
+    #[cfg(feature = "writer-support")]
     fn create(&self, place: &Place, stage: &Stage) -> std::io::Result<bool> {
         use rustix::io::Errno;
         let (stages, staged) = (&stage.directory, stage.name.as_str());
@@ -806,6 +840,7 @@ impl LocalStore {
     /// writer waited; then the new inode is locked instead. The descriptor
     /// held while waiting keeps the old inode number from being reused, so
     /// the comparison cannot be fooled.
+    #[cfg(feature = "writer-support")]
     fn key(&self, place: &Place) -> std::io::Result<Option<Key>> {
         let (parent, name) = (place.parent(), place.name.as_str());
         for _ in 0..ATTEMPTS {
@@ -851,6 +886,7 @@ impl LocalStore {
     /// answer as "stored", but the writer that won may not have flushed the
     /// name yet. Flush the object and every directory down to it, so the
     /// answer holds after a power loss as well.
+    #[cfg(feature = "writer-support")]
     fn settle_existing(&self, place: &Place) -> std::io::Result<()> {
         match place.parent().object(&place.name) {
             Ok((file, _)) => sync_file(&file, &place.path)?,
@@ -866,6 +902,7 @@ impl LocalStore {
     }
 
     /// The private staging directory of the root; `create` makes it.
+    #[cfg(feature = "writer-support")]
     fn stages(&self, root: &Directory, create: bool) -> std::io::Result<Option<Directory>> {
         let open = || {
             rustix::fs::openat(
@@ -899,6 +936,7 @@ impl LocalStore {
     }
 
     /// A new staging file, named by a new tag and locked by this writer.
+    #[cfg(feature = "writer-support")]
     fn stage(&self, root: &Directory) -> std::io::Result<Stage> {
         let directory = self
             .stages(root, true)?
@@ -933,6 +971,7 @@ impl LocalStore {
     /// on. A stopped writer keeps its lock, so its file stays. Anything in
     /// the staging directory that is not a private regular file fails the
     /// caller, which then changes nothing.
+    #[cfg(feature = "writer-support")]
     fn reap(&self, root: &Directory) -> std::io::Result<()> {
         let private = |entry: &rustix::fs::Stat| {
             is_regular(entry)
@@ -1119,6 +1158,7 @@ impl LocalStore {
     /// stopped before it synced the object's directory leaves the unlink in the
     /// page cache, in a directory that no listing shows. `location` itself is
     /// synced when one below it went.
+    #[cfg(feature = "writer-support")]
     pub(super) async fn settle_directories(&self, location: Path) -> Result<()> {
         self.blocking(move |store| {
             let names = store.names(&location)?;
@@ -1137,6 +1177,7 @@ impl LocalStore {
     /// object is not in it: a delete that unlinked it may have stopped before
     /// that sync. An object that is there is left as it is, and a missing
     /// directory needs nothing.
+    #[cfg(feature = "writer-support")]
     pub(super) async fn sync_absent(&self, location: Path) -> Result<()> {
         self.blocking(move |store| {
             let place = match store.place(&location, false) {
@@ -1157,6 +1198,7 @@ impl LocalStore {
         .await
     }
 
+    #[cfg(feature = "writer-support")]
     pub(super) async fn delete_if_match(&self, location: Path, expected: String) -> Result<()> {
         self.blocking(move |store| {
             let place = store.place(&location, false)?;
@@ -1190,6 +1232,7 @@ impl LocalStore {
     /// Deleting a key no object is at succeeds, as on S3: a missing one, and
     /// one no file can be at ([`no_object`]). That is judged only below a root
     /// that still names the held one: a root that changed fails the delete.
+    #[cfg(feature = "writer-support")]
     fn delete_blocking(&self, location: &Path) -> Result<()> {
         let root = self.root_directory().map_err(|_| {
             failure(
@@ -1321,6 +1364,7 @@ impl LocalStore {
 
 /// Syncs each directory below `directory`, deepest first, and removes the empty
 /// ones; `directory` is synced when one of its entries went.
+#[cfg(feature = "writer-support")]
 fn settle_below(directory: &Directory) -> std::io::Result<()> {
     let mut removed = false;
     for entry in rustix::fs::Dir::read_from(&directory.file)? {
@@ -1367,6 +1411,7 @@ fn settle_below(directory: &Directory) -> std::io::Result<()> {
 }
 
 /// Flushes each directory that is an entry of `directory`, except `skip`.
+#[cfg(feature = "writer-support")]
 fn sync_children(directory: &Directory, skip: &str) -> std::io::Result<()> {
     for entry in rustix::fs::Dir::read_from(&directory.file)? {
         let entry = entry?;
@@ -1401,6 +1446,7 @@ fn stop_if(abandoned: &std::sync::atomic::AtomicBool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "writer-support")]
 fn contended() -> std::io::Error {
     std::io::Error::new(
         ErrorKind::WouldBlock,
@@ -1411,6 +1457,7 @@ fn contended() -> std::io::Error {
 /// Polls for an exclusive `flock` on `file` for at most [`LOCK_WAIT`].
 /// `flock` cannot be revoked and a waiter cannot tell a stopped holder from
 /// a slow one, so the caller fails closed instead of waiting forever.
+#[cfg(feature = "writer-support")]
 fn lock_exclusive(file: &File) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + LOCK_WAIT;
     loop {
@@ -1456,6 +1503,7 @@ fn read_version(file: &File) -> std::io::Result<u128> {
     Ok(u128::from_be_bytes(bytes))
 }
 
+#[cfg(feature = "writer-support")]
 fn set_version(file: &File, version: u128) -> std::io::Result<()> {
     rustix::fs::fsetxattr(
         file,
@@ -1491,6 +1539,7 @@ fn micros(at: SystemTime) -> u128 {
         .as_micros()
 }
 
+#[cfg(feature = "writer-support")]
 fn sync_file(file: &File, path: &std::path::Path) -> std::io::Result<()> {
     file.sync_all()?;
     point(Point::Synced(file), path)
@@ -1499,6 +1548,7 @@ fn sync_file(file: &File, path: &std::path::Path) -> std::io::Result<()> {
 /// A named point of the write and delete paths, where a test build records
 /// what happened (the sync log of `test-store`) or stops the process (the
 /// pauses and holds of this file's tests). A shipping build does nothing.
+#[cfg(feature = "writer-support")]
 #[derive(Clone, Copy)]
 #[cfg_attr(not(feature = "test-store"), allow(dead_code))]
 enum Point<'a> {
@@ -1537,6 +1587,7 @@ enum Point<'a> {
 }
 
 /// Passes `point` of the object at `path` to the test hooks of this build.
+#[cfg(feature = "writer-support")]
 fn point(point: Point<'_>, path: &std::path::Path) -> std::io::Result<()> {
     #[cfg(test)]
     tests::point(point, path);
@@ -1568,6 +1619,7 @@ fn point(point: Point<'_>, path: &std::path::Path) -> std::io::Result<()> {
 /// Whether `error` says no object can be at a key: nothing is there, its name is
 /// longer than the filesystem holds, it is a directory, or a component above it
 /// is a file.
+#[cfg(feature = "writer-support")]
 fn no_object(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -1579,6 +1631,7 @@ fn no_object(error: &std::io::Error) -> bool {
 }
 
 /// `found`, with a key no object can be at answered as missing.
+#[cfg(feature = "writer-support")]
 fn absent<T>(found: std::io::Result<Option<T>>) -> std::io::Result<Option<T>> {
     match found {
         Err(error) if no_object(&error) => Ok(None),
@@ -1606,6 +1659,13 @@ fn unsupported(operation: &str) -> Error {
     }
 }
 
+#[cfg(not(feature = "writer-support"))]
+fn read_only_unsupported() -> Error {
+    Error::NotSupported {
+        source: "read-only reader build".into(),
+    }
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for LocalStore {
     async fn put_opts(
@@ -1614,15 +1674,23 @@ impl ObjectStore for LocalStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> Result<PutResult> {
-        if !opts.attributes.is_empty() {
-            return Err(Error::NotImplemented {
-                operation: "`put_opts` with `opts.attributes` specified".into(),
-                implementer: STORE.into(),
-            });
+        #[cfg(feature = "writer-support")]
+        {
+            if !opts.attributes.is_empty() {
+                return Err(Error::NotImplemented {
+                    operation: "`put_opts` with `opts.attributes` specified".into(),
+                    implementer: STORE.into(),
+                });
+            }
+            let location = location.clone();
+            self.blocking(move |store| store.put_blocking(&location, payload, opts.mode))
+                .await
         }
-        let location = location.clone();
-        self.blocking(move |store| store.put_blocking(&location, payload, opts.mode))
-            .await
+        #[cfg(not(feature = "writer-support"))]
+        {
+            let _ = (location, payload, opts);
+            Err(read_only_unsupported())
+        }
     }
 
     /// Multipart uploads bypass the conditional-write path; fyrr's control
@@ -1632,7 +1700,14 @@ impl ObjectStore for LocalStore {
         _: &Path,
         _: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        Err(unsupported("multipart upload"))
+        #[cfg(feature = "writer-support")]
+        {
+            Err(unsupported("multipart upload"))
+        }
+        #[cfg(not(feature = "writer-support"))]
+        {
+            Err(read_only_unsupported())
+        }
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -1645,19 +1720,29 @@ impl ObjectStore for LocalStore {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
-        let store = self.clone();
-        locations
-            .map(move |location| {
-                let store = store.clone();
-                async move {
-                    let location = location?;
-                    store
-                        .blocking(move |store| store.delete_blocking(&location).map(|()| location))
-                        .await
-                }
-            })
-            .buffered(DELETE_CONCURRENCY)
-            .boxed()
+        #[cfg(feature = "writer-support")]
+        {
+            let store = self.clone();
+            locations
+                .map(move |location| {
+                    let store = store.clone();
+                    async move {
+                        let location = location?;
+                        store
+                            .blocking(move |store| {
+                                store.delete_blocking(&location).map(|()| location)
+                            })
+                            .await
+                    }
+                })
+                .buffered(DELETE_CONCURRENCY)
+                .boxed()
+        }
+        #[cfg(not(feature = "writer-support"))]
+        {
+            let _ = locations;
+            stream::once(async { Err(read_only_unsupported()) }).boxed()
+        }
     }
 
     /// Ordered by path, as S3 lists; no prefix lists the root. This listing and
@@ -1700,7 +1785,7 @@ impl ObjectStore for LocalStore {
             let mut walked: Option<(Vec<String>, Vec<Directory>)> = None;
             for prefix in std::mem::take(&mut result.common_prefixes) {
                 stop_if(abandoned)?;
-                #[cfg(test)]
+                #[cfg(all(test, feature = "writer-support"))]
                 tests::directory_hook(&store.inner.path_to_filesystem(&prefix)?);
                 let mut names = store.names(&prefix)?;
                 let name = names.pop().expect("a prefix has a name");
@@ -1736,14 +1821,80 @@ impl ObjectStore for LocalStore {
 
     /// fyrr never copies control objects through this store.
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
-        Err(unsupported("copy"))
+        #[cfg(feature = "writer-support")]
+        {
+            Err(unsupported("copy"))
+        }
+        #[cfg(not(feature = "writer-support"))]
+        {
+            Err(read_only_unsupported())
+        }
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "writer-support"))]
 #[path = "local/tests.rs"]
 mod tests;
 
-#[cfg(feature = "test-store")]
+#[cfg(all(test, not(feature = "writer-support")))]
+mod read_only_tests {
+    use super::*;
+    use object_store::ObjectStoreExt;
+
+    #[tokio::test]
+    async fn mutating_methods_return_not_supported_in_reader_only_build() {
+        let root = std::env::temp_dir().join(format!(
+            "fyrr-local-ro-{}-{:x}",
+            std::process::id(),
+            new_tag().unwrap()
+        ));
+        let store = LocalStore::open(&root).unwrap();
+        let target = store.root().clone().join("namespaces/ro/head.json");
+        let other = store.root().clone().join("namespaces/ro/other.json");
+
+        assert!(matches!(
+            store
+                .put_opts(
+                    &target,
+                    PutPayload::from_static(b"{}"),
+                    PutOptions::default()
+                )
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .put_multipart_opts(&target, PutMultipartOptions::default())
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        let target_for_delete = target.clone();
+        let deleted: Vec<Result<Path>> = store
+            .delete_stream(stream::once(async move { Ok(target_for_delete) }).boxed())
+            .collect()
+            .await;
+        assert_eq!(deleted.len(), 1);
+        assert!(matches!(deleted[0], Err(Error::NotSupported { .. })));
+        assert!(matches!(
+            store.delete(&target).await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .copy_opts(&target, &other, CopyOptions::default())
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store.rename(&target, &other).await,
+            Err(Error::NotSupported { .. })
+        ));
+
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        std::fs::remove_dir(&root).unwrap();
+    }
+}
+
+#[cfg(all(feature = "test-store", feature = "writer-support"))]
 #[path = "local/fixture.rs"]
 pub(super) mod fixture;

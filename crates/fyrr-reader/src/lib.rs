@@ -4,18 +4,7 @@
 //! This crate never writes to remote storage: readers use
 //! read-only credentials and pin exact versions, never `latest`.
 
-#![deny(
-    unreachable_pub,
-    clippy::unwrap_used,
-    clippy::cast_possible_truncation,
-    clippy::manual_let_else,
-    clippy::map_unwrap_or,
-    clippy::semicolon_if_nothing_returned,
-    clippy::ignored_unit_patterns,
-    clippy::assigning_clones,
-    clippy::format_push_string,
-    clippy::items_after_statements
-)]
+#![deny(unreachable_pub, clippy::unwrap_used, clippy::cast_possible_truncation)]
 // Test fixtures assert successful setup and make failures stop at the assertion.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 

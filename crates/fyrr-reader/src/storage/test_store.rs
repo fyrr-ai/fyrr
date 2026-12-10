@@ -3,6 +3,7 @@
 pub mod boundary;
 #[path = "test_store/latency.rs"]
 pub mod latency;
+#[cfg(feature = "writer-support")]
 #[path = "test_store/sync.rs"]
 pub(crate) mod sync;
 use lance_io::object_store::{ChainedWrappingObjectStore, WrappingObjectStore};
@@ -61,6 +62,7 @@ pub(crate) fn artifact_cache_off() -> bool {
 
 /// The rows of a publication group (`# fyrr-test-group-rows = `), for suites that
 /// fill one with a few rows.
+#[cfg(feature = "writer-support")]
 pub(crate) fn group_rows() -> Option<u64> {
     static ROWS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *ROWS.get_or_init(|| setting("group-rows").map(|rows| rows.parse().expect("a row count")))
@@ -68,6 +70,7 @@ pub(crate) fn group_rows() -> Option<u64> {
 
 /// The listed bytes of envelope bodies a writer keeps for a commit
 /// (`# fyrr-test-envelope-bytes = `), for suites that pass the bound with a few.
+#[cfg(feature = "writer-support")]
 pub(crate) fn envelope_bytes() -> Option<u64> {
     static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BYTES
@@ -75,6 +78,7 @@ pub(crate) fn envelope_bytes() -> Option<u64> {
 }
 
 /// How long a lease lives (`# fyrr-test-lease-ttl = `), for suites that wait one out.
+#[cfg(feature = "writer-support")]
 pub(crate) fn lease_ttl() -> Option<std::time::Duration> {
     static TTL: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *TTL.get_or_init(|| {
@@ -120,6 +124,7 @@ pub(crate) fn version_check() -> Option<VersionCheck> {
 
 /// Seed new control objects in an inert fixture, before starting any CLI.
 /// Each object has a genuine private file, tag xattr and contents.
+#[cfg(feature = "writer-support")]
 pub fn seed_local_fixture(
     config: &fyrr_core::config::Config,
     entries: Vec<(object_store::path::Path, Vec<u8>)>,

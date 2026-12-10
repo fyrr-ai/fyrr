@@ -1,13 +1,18 @@
 //! Lance datasets: opening a published version, the sessions they share,
 //! and the files and fragments a manifest names.
 
+#[cfg(feature = "writer-support")]
+use super::StorageError;
+use super::diagnostics;
 #[cfg(feature = "test-store")]
 use super::test_store;
-use super::{StorageError, diagnostics};
+use fyrr_core::config::Config;
+#[cfg(feature = "writer-support")]
+use fyrr_core::config::ProcessEnvironment;
 use fyrr_core::config::StorageOptions;
-use fyrr_core::config::{Config, ProcessEnvironment};
 use lance::Dataset;
 use lance::dataset::builder::DatasetBuilder;
+#[cfg(feature = "writer-support")]
 use object_store::path::Path;
 use std::sync::Arc;
 
@@ -30,6 +35,7 @@ pub fn native_store_params(
 ) -> lance_io::object_store::ObjectStoreParams {
     let mirror = diagnostics::native_wrapper(mirror);
     // A writer process records what it writes through Lance.
+    #[cfg(feature = "writer-support")]
     let mirror = match (super::written::wrapper(), mirror) {
         (Some(recorder), None) => Some(recorder),
         (Some(recorder), Some(mirror)) => Some(Arc::new(
@@ -118,15 +124,21 @@ pub(crate) async fn unmirrored(
 /// index metadata by dataset URI and version, which a namespace created again
 /// at the same URI reuses for other rows, so a session never serves another
 /// incarnation.
+#[cfg(feature = "writer-support")]
 type HeldSession = (String, String, Arc<lance::session::Session>);
+#[cfg(feature = "writer-support")]
 static SESSIONS: std::sync::Mutex<Vec<HeldSession>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "writer-support")]
 const SESSIONS_MAX: usize = 4;
+#[cfg(feature = "writer-support")]
 const SESSION_INDEX_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(feature = "writer-support")]
 const SESSION_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// The session that every open and commit of `incarnation` at `uri` shares.
 /// The indexes it caches hold I/O tasks of the runtime that opened them, so a
 /// process that drops its runtime opens with [`pinned_with`] instead.
+#[cfg(feature = "writer-support")]
 pub fn session(uri: &str, incarnation: &str) -> Result<Arc<lance::session::Session>, StorageError> {
     let mut held = SESSIONS
         .lock()
@@ -147,6 +159,7 @@ pub fn session(uri: &str, incarnation: &str) -> Result<Arc<lance::session::Sessi
     Ok(session)
 }
 
+#[cfg(feature = "writer-support")]
 pub async fn pinned(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
@@ -156,6 +169,7 @@ pub async fn pinned(
 }
 
 /// [`pinned`] with `session`, or with one of its own.
+#[cfg(feature = "writer-support")]
 pub async fn pinned_with(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
@@ -177,12 +191,14 @@ pub async fn pinned_with(
     .map_err(|_| StorageError::StorageUnavailable)
 }
 
+#[cfg(feature = "writer-support")]
 pub fn data_paths(dataset: &Dataset) -> std::collections::BTreeSet<String> {
     fragment_paths(&dataset.manifest().fragments)
 }
 
 /// The data and deletion files of `fragments`, relative to the dataset root.
 /// A deletion vector Lance keeps inline in the manifest has no file.
+#[cfg(feature = "writer-support")]
 pub(super) fn fragment_paths(
     fragments: &[lance_table::format::Fragment],
 ) -> std::collections::BTreeSet<String> {
@@ -201,6 +217,7 @@ pub(super) fn fragment_paths(
     paths
 }
 /// The size of each file of a manifest's inventory, by its path.
+#[cfg(feature = "writer-support")]
 pub fn file_sizes(files: &[fyrr_core::envelope::FileRef]) -> std::collections::HashMap<&str, u64> {
     files
         .iter()
@@ -213,6 +230,7 @@ pub fn file_sizes(files: &[fyrr_core::envelope::FileRef]) -> std::collections::H
 // shortcut: a fragment whose row count its Lance manifest does not state counts
 // no rows; Lance states it for every fragment it writes. Upgrade when a
 // dataset written by another tool is served.
+#[cfg(feature = "writer-support")]
 pub fn fragment_extent(
     fragment: &lance_table::format::Fragment,
     sizes: &std::collections::HashMap<&str, u64>,
@@ -231,6 +249,7 @@ pub fn fragment_extent(
     (rows, bytes)
 }
 
+#[cfg(feature = "writer-support")]
 pub fn relative_path(path: &Path, root: &Path) -> String {
     path.prefix_match(root).map_or_else(
         || path.to_string(),

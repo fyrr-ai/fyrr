@@ -9,7 +9,9 @@ use fyrr_core::envelope::{
     EmbeddingApiStyle, EmbeddingIdentity, EmbeddingRole, EmbeddingRoles, EmbeddingSettings,
 };
 pub use fyrr_core::limits::digest;
+#[cfg(feature = "writer-support")]
 use fyrr_core::limits::{Json, digest_json};
+#[cfg(feature = "writer-support")]
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -21,11 +23,13 @@ mod query;
 pub(crate) use query::{QueryEmbeddings, QueryWork};
 
 /// Profile and role bound key of `text` for the writer's local cache.
+#[cfg(feature = "writer-support")]
 pub fn cache_key(config: &EmbeddingConfig, text: &str, role: Role) -> String {
     transformed_key(config, &transform(config, text, role), role)
 }
 
 /// The text as the provider receives it for this role.
+#[cfg(feature = "writer-support")]
 pub(crate) fn transform<'a>(config: &EmbeddingConfig, text: &'a str, role: Role) -> Cow<'a, str> {
     let transform = match role {
         Role::Document => &config.roles.document,
@@ -38,6 +42,7 @@ pub(crate) fn transform<'a>(config: &EmbeddingConfig, text: &'a str, role: Role)
 }
 
 /// Profile and role bound key of provider input `transformed`.
+#[cfg(feature = "writer-support")]
 pub(crate) fn transformed_key(config: &EmbeddingConfig, transformed: &str, role: Role) -> String {
     digest_json(
         &serde_json::json!([

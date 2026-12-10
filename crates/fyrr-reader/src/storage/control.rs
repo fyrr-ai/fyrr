@@ -2,11 +2,13 @@
 //! namespace listing, and the content manifests of a publication history.
 
 use super::StorageError;
+#[cfg(feature = "writer-support")]
 use super::head_cache::artifact;
 use super::stores::{namespace_store, unopened_store};
 use fyrr_core::config::Config;
 use fyrr_core::{Contract, parse_contract};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+#[cfg(feature = "writer-support")]
 use std::sync::Arc;
 
 pub async fn read_contract<T: Contract>(
@@ -26,12 +28,14 @@ pub async fn read_contract<T: Contract>(
 /// A stored object as one GET returned it: its body, and the e-tag of the
 /// response that carried it. That e-tag, not a listing's, says whether storage
 /// still holds the bytes the body was read from.
+#[cfg(feature = "writer-support")]
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Held<T> {
     pub value: T,
     pub e_tag: Option<String>,
 }
 
+#[cfg(feature = "writer-support")]
 impl<T: Contract> Held<T> {
     /// The object at `path`, in one GET, as [`read_contract`] reads it.
     pub async fn read(store: &dyn ObjectStore, path: &Path) -> Result<Self, StorageError> {
@@ -83,6 +87,7 @@ impl<T: Contract> Held<T> {
     }
 }
 
+#[cfg(feature = "writer-support")]
 impl<T> Held<T> {
     /// Whether a listing shows the object this body was read from: the listing
     /// gives the e-tag of the read. One without an e-tag is not known to be.
@@ -92,6 +97,7 @@ impl<T> Held<T> {
 }
 
 /// [`Held::listed_as`] for a read whose body is not kept, by its e-tag.
+#[cfg(feature = "writer-support")]
 pub fn listed_as(e_tag: Option<&str>, object: &object_store::ObjectMeta) -> bool {
     e_tag.is_some() && e_tag == object.e_tag.as_deref()
 }
@@ -186,6 +192,7 @@ pub fn parse_stored<T: Contract>(bytes: &[u8], other: StorageError) -> Result<T,
 /// `config` with the settings its namespace was created with in place of the
 /// defaults the file supplies, or the file itself while the namespace does not
 /// exist. `None` when the namespace has a reranker the file cannot reach.
+#[cfg(feature = "writer-support")]
 pub async fn with_namespace_settings(config: &Config) -> Result<Option<Config>, StorageError> {
     let (store, root) = namespace_store(config)?;
     let Some(head) = head_in(store.as_ref(), &root).await? else {
@@ -212,6 +219,7 @@ pub(crate) fn directory_published(
         || identity.directory
 }
 
+#[cfg(feature = "writer-support")]
 pub async fn read_manifest(
     store: &dyn ObjectStore,
     root: &Path,
@@ -222,6 +230,7 @@ pub async fn read_manifest(
 /// An older publication of a walk that read `cut`. A manifest that is gone is
 /// `PublicationInvalid`, unless the cut has moved since: a concurrent
 /// maintenance deleted it, and the walk ends here (`None`).
+#[cfg(feature = "writer-support")]
 pub async fn read_older_manifest(
     store: &dyn ObjectStore,
     root: &Path,
@@ -247,6 +256,7 @@ pub async fn read_older_manifest(
 
 /// The oldest publication the namespace keeps, once maintenance cut the
 /// history there; a walk of the chain ends at it.
+#[cfg(feature = "writer-support")]
 pub async fn history_cut(
     store: &dyn ObjectStore,
     root: &Path,
@@ -270,6 +280,7 @@ pub async fn history_cut(
         Err(_) => Err(StorageError::StorageUnavailable),
     }
 }
+#[cfg(feature = "writer-support")]
 pub fn manifest_chain(
     store: Arc<dyn ObjectStore>,
     root: Path,

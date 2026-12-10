@@ -1,9 +1,11 @@
 //! Opening the object store of a namespace: the local root, the S3 stores
 //! this process holds, and the key a namespace is reached by.
 
+#[cfg(feature = "writer-support")]
+use super::conditional;
 #[cfg(feature = "test-store")]
 use super::test_store;
-use super::{StorageError, conditional, diagnostics, local};
+use super::{StorageError, diagnostics, local};
 use fyrr_core::config::{Config, ProcessEnvironment, StorageBackend};
 use object_store::{
     ObjectStore,
@@ -56,13 +58,23 @@ pub fn namespace_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), 
             Ok((diagnostics::wrap(store, true, &root), root))
         }
         Some(StorageBackend::S3 { .. }) => {
-            let (store, root, _) = s3_namespace_store(config)?;
-            Ok((diagnostics::wrap(Arc::new(store), false, &root), root))
+            #[cfg(feature = "writer-support")]
+            let (store, root) = {
+                let (store, root, _) = s3_namespace_store(config)?;
+                (Arc::new(store) as Arc<dyn ObjectStore>, root)
+            };
+            #[cfg(not(feature = "writer-support"))]
+            let (store, root) = {
+                let (built, root) = s3_store(config)?;
+                (built as Arc<dyn ObjectStore>, root)
+            };
+            Ok((diagnostics::wrap(store, false, &root), root))
         }
         None => Err(StorageError::StorageConfigurationInvalid),
     }
 }
 
+#[cfg(feature = "writer-support")]
 pub(super) fn s3_namespace_store(
     config: &Config,
 ) -> Result<
@@ -79,10 +91,13 @@ pub(super) fn s3_namespace_store(
 }
 
 /// An S3 store with the client of its conditional deletes.
+#[cfg(feature = "writer-support")]
 type BuiltStore = Arc<(
     object_store::aws::AmazonS3,
     object_store::client::HttpClient,
 )>;
+#[cfg(not(feature = "writer-support"))]
+type BuiltStore = Arc<object_store::aws::AmazonS3>;
 
 /// The proxy variables the HTTP client of an S3 store reads when it is built,
 /// unless `AWS_PROXY_URL` is set.
@@ -164,10 +179,16 @@ pub(super) fn s3_builder(inputs: &StoreInputs) -> Result<AmazonS3Builder, Storag
 }
 
 pub(super) fn s3_store(config: &Config) -> Result<(BuiltStore, Path), StorageError> {
-    let holds = HOLDING.get().is_some_and(|holding| {
-        tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
-    });
-    s3_store_of(config, holds.then_some(Holder::Process))
+    #[cfg(feature = "writer-support")]
+    let holder = {
+        let holds = HOLDING.get().is_some_and(|holding| {
+            tokio::runtime::Handle::try_current().is_ok_and(|runtime| runtime.id() == *holding)
+        });
+        holds.then_some(Holder::Process)
+    };
+    #[cfg(not(feature = "writer-support"))]
+    let holder = None;
+    s3_store_of(config, holder)
 }
 
 /// The S3 store of `config`, the one `holder` holds when it holds one.
@@ -192,18 +213,36 @@ fn s3_store_of(
     let instance_disabled = std::env::var("AWS_EC2_METADATA_DISABLED")
         .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
         && uses_instance_credentials(&builder);
-    let transport = conditional::Transport::default();
-    let store = builder
-        .with_http_connector(transport.clone())
-        .build()
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    if instance_disabled {
-        return Err(StorageError::StorageUnavailable);
-    }
-    let client = transport
-        .client()
-        .map_err(|_| StorageError::StorageConfigurationInvalid)?;
-    let built = Arc::new((store, client));
+    #[cfg(feature = "writer-support")]
+    let built = {
+        let transport = conditional::Transport::default();
+        let store = builder
+            .with_http_connector(transport.clone())
+            .build()
+            .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+        if instance_disabled {
+            return Err(StorageError::StorageUnavailable);
+        }
+        let client = transport
+            .client()
+            .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+        Arc::new((store, client))
+    };
+    #[cfg(not(feature = "writer-support"))]
+    let built = {
+        let builder = if diagnostics::active() {
+            builder.with_http_connector(diagnostics::Connector)
+        } else {
+            builder
+        };
+        let store = builder
+            .build()
+            .map_err(|_| StorageError::StorageConfigurationInvalid)?;
+        if instance_disabled {
+            return Err(StorageError::StorageUnavailable);
+        }
+        Arc::new(store)
+    };
     if let Some(holder) = holder {
         return Ok((hold_store(holder, inputs, built, started)?, root));
     }
@@ -254,11 +293,12 @@ fn hash_field(hash: &mut sha2::Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// Who a held S3 store serves: every call on the runtime of [`hold_stores`], or
+/// Who a held S3 store serves: every call on the runtime of `hold_stores`, or
 /// only the reads of [`unopened_store`] on one runtime. Each drives its
 /// connections on that one runtime.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Holder {
+    #[cfg(feature = "writer-support")]
     Process,
     Unopened(tokio::runtime::Id),
 }
@@ -273,6 +313,7 @@ const STORES_MAX: usize = 8;
 /// when it is built, so a rotated bundle (a remounted secret, an updated
 /// `/etc/ssl/certs`) reaches the process within this time, without a restart.
 pub(super) const STORE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+#[cfg(feature = "writer-support")]
 static HOLDING: std::sync::OnceLock<tokio::runtime::Id> = std::sync::OnceLock::new();
 
 /// Keeps each S3 store this process builds on `runtime`, with its connections
@@ -282,6 +323,7 @@ static HOLDING: std::sync::OnceLock<tokio::runtime::Id> = std::sync::OnceLock::n
 /// requests from one runtime gains from it: the writer has one per process. The
 /// reader opens a namespace on its main runtime and serves it on the
 /// namespace's own (`serve/scheduler.rs`), so it never calls this.
+#[cfg(feature = "writer-support")]
 pub fn hold_stores(runtime: tokio::runtime::Id) {
     let _ = HOLDING.set(runtime);
 }
@@ -368,10 +410,11 @@ pub fn unopened_store(config: &Config) -> Result<(Arc<dyn ObjectStore>, Path), S
         .ok()
         .map(|runtime| Holder::Unopened(runtime.id()));
     let (built, root) = s3_store_of(config, holder)?;
-    Ok((
-        diagnostics::wrap(Arc::new(built.0.clone()), false, &root),
-        root,
-    ))
+    #[cfg(feature = "writer-support")]
+    let store: Arc<dyn ObjectStore> = Arc::new(built.0.clone());
+    #[cfg(not(feature = "writer-support"))]
+    let store: Arc<dyn ObjectStore> = built;
+    Ok((diagnostics::wrap(store, false, &root), root))
 }
 
 /// What the objects of `config`'s namespace are reached by: a digest of every

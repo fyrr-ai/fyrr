@@ -17,13 +17,15 @@
         clippy::expect_used,
         clippy::cast_possible_truncation,
         unreachable_pub,
-        clippy::manual_let_else,
-        clippy::map_unwrap_or,
-        clippy::semicolon_if_nothing_returned,
-        clippy::ignored_unit_patterns,
-        clippy::assigning_clones,
+    )
+)]
+#![cfg_attr(
+    test,
+    allow(
         clippy::format_push_string,
         clippy::items_after_statements,
+        clippy::manual_let_else,
+        clippy::semicolon_if_nothing_returned,
     )
 )]
 

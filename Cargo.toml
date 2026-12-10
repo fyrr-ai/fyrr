@@ -84,7 +84,7 @@ hyper = { version = "=1.13.0", default-features = false, features = ["http1", "s
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service", "server", "http1"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["aws_lc_rs"] }
-tokio-util = { version = "=0.7.20", default-features = false, features = ["codec", "rt"] }
+tokio-util = { version = "=0.7.20", default-features = false }
 ring = { version = "=0.17.14", default-features = false, features = ["std", "alloc"] }
 
 [workspace.lints.rust]
@@ -100,6 +100,13 @@ dbg_macro = "warn"
 print_stdout = "warn"
 print_stderr = "warn"
 todo = "warn"
+manual_let_else = "warn"
+map_unwrap_or = "warn"
+semicolon_if_nothing_returned = "warn"
+ignored_unit_patterns = "warn"
+assigning_clones = "warn"
+format_push_string = "warn"
+items_after_statements = "warn"
 
 [profile.dev]
 # Keep the worktree target small: line tables for our crates, none for deps.

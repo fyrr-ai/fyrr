@@ -1663,7 +1663,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let secret = std::env::var("FYRR_TEST_MASK_KEY").unwrap();
     let subject = crate::auth::AuthenticatedSubject {
         read_storage: false,
-        key: crate::storage::api_key_subject(&config, &secret).unwrap(),
+        key: crate::storage::api_key_subject_in(&config, &config.namespace.name, &secret).unwrap(),
         identity: Some(old.head.identity.clone()),
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 3600,

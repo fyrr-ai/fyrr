@@ -255,7 +255,7 @@ pub(crate) use recall::RecallSample;
 #[cfg(test)]
 use recall::recall_at_k;
 use verification::INDEX_OPEN_CONCURRENCY;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-store"))]
 use verification::{INDEX_KINDS, attribute_columns_match, expected_indexes, verify_loaded_indices};
 pub use verification::{attribute_indexes, verify_indices};
 
