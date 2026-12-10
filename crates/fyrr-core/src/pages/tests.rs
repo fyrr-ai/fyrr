@@ -514,6 +514,7 @@ fn the_nodes_of_a_file_are_laid_out_as_its_sidecar() {
 #[test]
 fn a_length_no_allocator_grants_is_not_reserved() {
     let mut table = Table::keeping();
-    table.reserve_kept(&[u64::MAX, 1]);
+    let past_isize = (isize::MAX as u64 / ENTRY_BYTES as u64) + 1;
+    table.reserve_kept(&[u64::MAX, past_isize, 1]);
     assert!(table.is_keeping());
 }
