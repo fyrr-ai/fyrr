@@ -22,12 +22,50 @@ struct CachedSlot<T> {
     ticket: u64,
 }
 
-type CachePublish<T> = Arc<dyn Fn(&Arc<T>) + Send + Sync>;
+type CacheAccept<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
+type ErasedPublish = Box<
+    dyn FnOnce(&Arc<dyn std::any::Any + Send + Sync>) -> Option<Box<dyn std::any::Any + Send>>
+        + Send,
+>;
 
 struct CacheBinding<T> {
     cache: ArtifactCache<T>,
+    incarnation: String,
     pointer: GenerationPointer,
-    publish: CachePublish<T>,
+    ticket: u64,
+    accept: CacheAccept<T>,
+}
+
+impl<T: Send + Sync + 'static> CacheBinding<T> {
+    fn publish(&self, value: &Arc<T>) -> Option<Arc<T>> {
+        if (self.accept)(value) {
+            self.cache.store_if_newer(
+                &self.incarnation,
+                self.pointer.clone(),
+                Arc::clone(value),
+                self.ticket,
+            )
+        } else {
+            None
+        }
+    }
+
+    fn erased_publisher(&self) -> ErasedPublish {
+        let cache = self.cache.clone();
+        let incarnation = self.incarnation.clone();
+        let pointer = self.pointer.clone();
+        let ticket = self.ticket;
+        let accept = Arc::clone(&self.accept);
+        Box::new(move |erased| {
+            let value = erased.downcast_ref::<T>()?;
+            if !accept(value) {
+                return None;
+            }
+            let typed = Arc::clone(erased).downcast::<T>().ok()?;
+            let replaced = cache.store_if_newer(&incarnation, pointer, typed, ticket)?;
+            Some(Box::new(replaced) as Box<dyn std::any::Any + Send>)
+        })
+    }
 }
 
 /// One digest-verified immutable artifact shared by a serving generation.
@@ -69,38 +107,37 @@ impl<T> ArtifactCache<T> {
     }
 
     /// Replaces the cached artifact only if `(incarnation, pointer, ticket)` is
-    /// not stale relative to what is already held, dropping any replaced value
-    /// outside the write lock.
+    /// not stale relative to what is already held, returning any replaced value
+    /// so the caller can drop it outside all locks.
     fn store_if_newer(
         &self,
         incarnation: &str,
         pointer: GenerationPointer,
         value: Arc<T>,
         ticket: u64,
-    ) {
-        let replaced = {
-            let mut guard = self.slot.write().expect("artifact cache lock poisoned");
-            if let Some(current) = guard.as_ref() {
-                let stale = if current.incarnation == incarnation {
-                    pointer.generation < current.pointer.generation
-                        || (pointer.generation == current.pointer.generation
-                            && pointer != current.pointer
-                            && ticket < current.ticket)
-                } else {
-                    ticket < current.ticket
-                };
-                if stale {
-                    return;
-                }
+    ) -> Option<Arc<T>> {
+        let mut guard = self.slot.write().expect("artifact cache lock poisoned");
+        if let Some(current) = guard.as_ref() {
+            let stale = if current.incarnation == incarnation {
+                pointer.generation < current.pointer.generation
+                    || (pointer.generation == current.pointer.generation
+                        && pointer != current.pointer
+                        && ticket < current.ticket)
+            } else {
+                ticket < current.ticket
+            };
+            if stale {
+                return None;
             }
-            guard.replace(CachedSlot {
+        }
+        guard
+            .replace(CachedSlot {
                 incarnation: incarnation.to_owned(),
                 pointer,
                 value,
                 ticket,
             })
-        };
-        drop(replaced);
+            .map(|old| old.value)
     }
 
     /// Returns the held artifact for `pointer`, or loads it via [`artifact`]
@@ -154,23 +191,12 @@ impl<T> ArtifactCache<T> {
             .next_ticket
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let cache = self.clone();
-        let owned_incarnation = incarnation.to_owned();
-        let owned_pointer = pointer.clone();
-        let publish: CachePublish<T> = Arc::new(move |value: &Arc<T>| {
-            if accept(value) {
-                cache.store_if_newer(
-                    &owned_incarnation,
-                    owned_pointer.clone(),
-                    Arc::clone(value),
-                    ticket,
-                );
-            }
-        });
         let binding = CacheBinding {
             cache: self.clone(),
+            incarnation: incarnation.to_owned(),
             pointer: pointer.clone(),
-            publish,
+            ticket,
+            accept: Arc::new(accept),
         };
         artifact_for_cached(
             config,
@@ -250,6 +276,14 @@ type SharedHeadRead<T> = futures::future::Shared<futures::future::BoxFuture<'sta
 impl HeadCache {
     pub(crate) fn new(config: &Config) -> Self {
         Self::for_file(config, "head.json")
+    }
+    /// The incarnation of the latest serving head held in this cache, without
+    /// reading storage or checking expiry.
+    pub(crate) fn latest_incarnation(&self) -> Option<String> {
+        crate::sync::lock(&self.state)
+            .held
+            .as_ref()
+            .map(|held| held.head.incarnation.clone())
     }
     /// The cache of a namespace that is not open, with its head, from one read;
     /// `None` when there is no head or no content.
@@ -456,11 +490,11 @@ pub async fn artifact<T: fyrr_core::Contract + Send + Sync + 'static>(
     incarnation: &str,
     pointer: &GenerationPointer,
 ) -> Result<Arc<T>, StorageError> {
-    artifact_for(config, store, root, incarnation, pointer, &mut false).await
+    artifact_for_cached(config, store, root, incarnation, pointer, &mut false, None).await
 }
 
 /// [`artifact`], setting `read` when this caller started a read of storage.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) async fn artifact_for<T: fyrr_core::Contract + Send + Sync + 'static>(
     config: &Config,
     store: &dyn object_store::ObjectStore,
@@ -493,19 +527,21 @@ async fn artifact_for_cached<T: fyrr_core::Contract + Send + Sync + 'static>(
             {
                 drop(registry);
                 if let Some(binding) = binding {
-                    (binding.publish)(&held);
+                    drop(binding.publish(&held));
                 }
                 return Ok(held);
             }
             let key = lookup.to_key();
-            if let Some(existing) = registry.in_flight.get(&key) {
+            if let Some(existing) = registry.in_flight.get_mut(&key) {
+                if let Some(binding) = binding {
+                    existing.publishers.push(binding.erased_publisher());
+                }
                 FlightRole::Wait(existing.tx.subscribe())
             } else {
                 // Re-check the caller's slot under ARTIFACTS before claiming
                 // leadership: artifacts larger than ARTIFACT_BYTES_KEPT are
-                // published into the caller's slot before their in-flight entry
-                // is removed, closing the race window between retirement and a
-                // newly arriving lookup.
+                // published into every participant's slot under ARTIFACTS
+                // before the in-flight entry is removed.
                 if let Some(binding) = binding
                     && let Some(held) = binding.cache.held(&binding.pointer)
                 {
@@ -514,9 +550,18 @@ async fn artifact_for_cached<T: fyrr_core::Contract + Send + Sync + 'static>(
                 let id = registry.next_id;
                 registry.next_id = registry.next_id.wrapping_add(1);
                 let (tx, _rx) = tokio::sync::watch::channel(Flight::Loading);
-                registry
-                    .in_flight
-                    .insert(key.clone(), FlightEntry { id, tx: tx.clone() });
+                let mut publishers = Vec::new();
+                if let Some(binding) = binding {
+                    publishers.push(binding.erased_publisher());
+                }
+                registry.in_flight.insert(
+                    key.clone(),
+                    FlightEntry {
+                        id,
+                        tx: tx.clone(),
+                        publishers,
+                    },
+                );
                 FlightRole::Lead(FlightGuard {
                     key: Some(key),
                     id,
@@ -527,8 +572,7 @@ async fn artifact_for_cached<T: fyrr_core::Contract + Send + Sync + 'static>(
         match flight {
             FlightRole::Lead(guard) => {
                 *read = true;
-                let publish = binding.map(|binding| Arc::clone(&binding.publish));
-                return read_artifact_guarded(store, root, pointer, guard, publish).await;
+                return read_artifact_guarded(store, root, pointer, guard).await;
             }
             FlightRole::Wait(mut rx) => {
                 let outcome = loop {
@@ -545,13 +589,9 @@ async fn artifact_for_cached<T: fyrr_core::Contract + Send + Sync + 'static>(
                     }
                 };
                 if let Some(result) = outcome {
-                    let value = result?
+                    return result?
                         .downcast::<T>()
-                        .map_err(|_| StorageError::AuthorizationUnavailable)?;
-                    if let Some(binding) = binding {
-                        (binding.publish)(&value);
-                    }
-                    return Ok(value);
+                        .map_err(|_| StorageError::AuthorizationUnavailable);
                 }
             }
         }
@@ -614,7 +654,6 @@ async fn read_artifact_guarded<T: fyrr_core::Contract + Send + Sync + 'static>(
     root: &Path,
     pointer: &GenerationPointer,
     guard: FlightGuard,
-    publish: Option<CachePublish<T>>,
 ) -> Result<Arc<T>, StorageError> {
     let bytes = match fetch_artifact_bytes(store, root, pointer).await {
         Ok(bytes) => bytes,
@@ -624,16 +663,11 @@ async fn read_artifact_guarded<T: fyrr_core::Contract + Send + Sync + 'static>(
         }
     };
     let expected = pointer.digest.clone();
-    // Moving `guard` and `publish` into `spawn_blocking` ensures that a caller
-    // giving up during parse still publishes into its cache slot, holds the
+    // Moving `guard` into `spawn_blocking` ensures that a caller giving up
+    // during parse still publishes into every waiting cache slot, holds the
     // artifact, retires the flight, and wakes waiters.
     tokio::task::spawn_blocking(move || match parse_verified::<T>(&bytes, &expected) {
         Ok(parsed) => {
-            if let Some(publish) = publish
-                && !ARTIFACTS.is_poisoned()
-            {
-                publish(&parsed);
-            }
             let erased: Arc<dyn std::any::Any + Send + Sync> = parsed.clone();
             guard.finish(Ok(erased), Some(bytes.len() as u64))?;
             Ok(parsed)
@@ -828,6 +862,7 @@ enum Flight {
 struct FlightEntry {
     id: u64,
     tx: tokio::sync::watch::Sender<Flight>,
+    publishers: Vec<ErasedPublish>,
 }
 
 enum FlightRole {
@@ -848,11 +883,17 @@ impl FlightGuard {
         bytes: Option<u64>,
     ) -> Result<(), StorageError> {
         let mut publish_result = result;
+        let mut replaced_values = Vec::new();
         if let Some(key) = self.key.take() {
             match ARTIFACTS.lock() {
                 Ok(mut registry) => {
-                    registry.remove_flight(&key, self.id);
+                    let publishers = registry.remove_flight(&key, self.id);
                     if let (Ok(value), Some(bytes)) = (&publish_result, bytes) {
+                        for publish in publishers {
+                            if let Some(replaced) = publish(value) {
+                                replaced_values.push(replaced);
+                            }
+                        }
                         #[cfg(feature = "test-store")]
                         let cache_off = test_store::artifact_cache_off();
                         #[cfg(not(feature = "test-store"))]
@@ -869,6 +910,7 @@ impl FlightGuard {
                 }
             }
         }
+        drop(replaced_values);
         let outcome = publish_result.as_ref().map(|_| ()).map_err(|error| *error);
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Flight::Done(publish_result));
@@ -883,7 +925,7 @@ impl Drop for FlightGuard {
             if let Some(key) = self.key.take()
                 && let Ok(mut registry) = ARTIFACTS.lock()
             {
-                registry.remove_flight(&key, self.id);
+                let _ = registry.remove_flight(&key, self.id);
             }
             let _ = tx.send(Flight::Cancelled);
         }
@@ -898,9 +940,13 @@ struct ArtifactRegistry {
 }
 
 impl ArtifactRegistry {
-    fn remove_flight(&mut self, key: &ArtifactKey, id: u64) {
+    fn remove_flight(&mut self, key: &ArtifactKey, id: u64) -> Vec<ErasedPublish> {
         if self.in_flight.get(key).is_some_and(|entry| entry.id == id) {
-            self.in_flight.remove(key);
+            self.in_flight
+                .remove(key)
+                .map_or_else(Vec::new, |entry| entry.publishers)
+        } else {
+            Vec::new()
         }
     }
 }

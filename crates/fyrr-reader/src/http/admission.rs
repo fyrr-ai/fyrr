@@ -75,6 +75,8 @@ impl Admission {
     ) -> Result<Arc<IndexedIdentity>, ReaderError> {
         let expected_namespace = config.namespace.name.clone();
         let expected_generation = pointer.generation;
+        let expected_incarnation = incarnation.to_owned();
+        let heads = self.heads.clone();
         let identity = self
             .cached_identity
             .get_or_load_for(
@@ -87,6 +89,9 @@ impl Admission {
                 move |identity| {
                     identity.namespace == expected_namespace
                         && identity.generation == expected_generation
+                        && heads
+                            .latest_incarnation()
+                            .is_none_or(|latest| latest == expected_incarnation)
                 },
             )
             .await?;
@@ -780,7 +785,7 @@ mod tests {
             Arc::new(race_hooked),
             Path::from("namespace"),
             Default::default(),
-            crate::storage::HeadCache::with_interval(std::time::Duration::ZERO),
+            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
             test.admission.api_keys.clone(),
         );
         // Use a fresh incarnation name so `gen1` misses process-wide ARTIFACTS
@@ -816,9 +821,26 @@ mod tests {
         );
 
         // Recreated namespace incarnation restarting at generation 1 replaces
-        // the older incarnation cleanly when started later.
+        // the older incarnation cleanly, and a delayed request that held the
+        // older head (starting identity load AFTER the new head is in HeadCache)
+        // must not overwrite the new incarnation's identity slot.
         let inc2 = format!("{}-race-2", test.head.incarnation);
         *crate::sync::lock(&gate_object) = None;
+        let mut head2 = test.head.clone();
+        head2.incarnation = inc2.clone();
+        head2.identity = gen1.clone();
+        test.remote
+            .put(
+                &Path::from("namespace/head.json"),
+                fyrr_core::write_contract(&head2).into(),
+            )
+            .await
+            .unwrap();
+        fresh_admission
+            .heads
+            .read_fresh(fresh_admission.store.as_ref(), &fresh_admission.root)
+            .await
+            .unwrap();
         fresh_admission
             .identity(&test.config, &inc2, &gen1, &mut false)
             .await
@@ -830,6 +852,18 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "new incarnation gen1 must replace old incarnation gen2"
+        );
+        fresh_admission
+            .identity(&test.config, &inc1, &gen2, &mut false)
+            .await
+            .unwrap();
+        assert!(
+            fresh_admission
+                .held_identity(&test.config, &gen1)
+                .now_or_never()
+                .unwrap()
+                .is_some(),
+            "late request carrying stale incarnation head must not overwrite current incarnation"
         );
     }
 }

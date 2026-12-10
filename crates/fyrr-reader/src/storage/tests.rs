@@ -1407,9 +1407,10 @@ async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
     assert!(waiter_result.is_ok());
     assert_eq!(gets.load(Ordering::SeqCst), gets_before_takeover + 2);
 
-    // 3. Oversized (> ARTIFACT_BYTES_KEPT) artifacts publish into ArtifactCache
-    // before retiring `in_flight`, so a second caller never triggers a second
-    // GET even before the leader's async future resumes from `spawn_blocking`.
+    // 3. Oversized (> ARTIFACT_BYTES_KEPT) artifacts publish into EVERY
+    // participating ArtifactCache (leader AND distinct waiter slots) atomically
+    // under ARTIFACTS before retiring `in_flight`, so a subsequent lookup on
+    // either slot never triggers a second GET even before the futures resume.
     let mut huge_bytes = vec![b' '; usize::try_from(head_cache::ARTIFACT_BYTES_KEPT).unwrap() + 1];
     huge_bytes.extend_from_slice(&bytes);
     let huge_ptr = GenerationPointer {
@@ -1425,44 +1426,59 @@ async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
         .await
         .unwrap();
     let huge_gets = Arc::new(AtomicUsize::new(0));
-    let huge_get_done = Arc::new(tokio::sync::Notify::new());
+    let huge_entered = Arc::new(tokio::sync::Notify::new());
+    let huge_release = Arc::new(tokio::sync::Notify::new());
     let huge_store: Arc<dyn ObjectStore> = Arc::new(hooked::Hooked::new(inner.clone()).on_get({
-        let (huge_gets, huge_get_done) = (huge_gets.clone(), huge_get_done.clone());
+        let (huge_gets, huge_entered, huge_release) = (
+            huge_gets.clone(),
+            huge_entered.clone(),
+            huge_release.clone(),
+        );
         move |inner, location, options| {
-            let (huge_gets, huge_get_done) = (huge_gets.clone(), huge_get_done.clone());
+            let (huge_gets, huge_entered, huge_release) = (
+                huge_gets.clone(),
+                huge_entered.clone(),
+                huge_release.clone(),
+            );
             async move {
                 huge_gets.fetch_add(1, Ordering::SeqCst);
-                let result = inner.get_opts(&location, options).await;
-                huge_get_done.notify_one();
-                result
+                huge_entered.notify_one();
+                huge_release.notified().await;
+                inner.get_opts(&location, options).await
             }
         }
     }));
-    let cache = ArtifactCache::<PolicyArtifact>::default();
-    let mut leader_huge =
-        Box::pin(cache.get_or_load(config, huge_store.as_ref(), &root, "sf-huge", &huge_ptr));
-    // Drive `leader_huge` just past its GET into `spawn_blocking`, then leave
-    // the future unpolled so only `spawn_blocking` can publish to `cache`.
+    let cache_leader = ArtifactCache::<PolicyArtifact>::default();
+    let cache_waiter = ArtifactCache::<PolicyArtifact>::default();
+    let mut leader_huge = Box::pin(cache_leader.get_or_load(
+        config,
+        huge_store.as_ref(),
+        &root,
+        "sf-huge",
+        &huge_ptr,
+    ));
+    let mut waiter_huge = Box::pin(cache_waiter.get_or_load(
+        config,
+        huge_store.as_ref(),
+        &root,
+        "sf-huge",
+        &huge_ptr,
+    ));
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
-    for _ in 0..8 {
-        if std::future::Future::poll(leader_huge.as_mut(), &mut cx).is_ready() {
-            break;
-        }
-        if huge_gets.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    // Leader enters GET and parks at `huge_release`; waiter joins `in_flight`
+    // with its own distinct ArtifactCache slot.
+    assert!(std::future::Future::poll(leader_huge.as_mut(), &mut cx).is_pending());
+    huge_entered.notified().await;
+    assert!(std::future::Future::poll(waiter_huge.as_mut(), &mut cx).is_pending());
     assert_eq!(huge_gets.load(Ordering::SeqCst), 1);
-    // Poll once more after the GET completes so `spawn_blocking` is spawned,
-    // without driving `leader_huge` to completion.
-    huge_get_done.notified().await;
-    let _ = std::future::Future::poll(leader_huge.as_mut(), &mut cx);
-    // Wait until `spawn_blocking` finishes parsing, publishes to `cache`, and
-    // retires `in_flight` (while `leader_huge` remains unpolled).
+    // Release GET, poll leader once so it enters `spawn_blocking` (asserting it
+    // is still Pending), then leave BOTH futures unpolled while `spawn_blocking`
+    // finishes parsing, publishes to BOTH slots, and retires `in_flight`.
+    huge_release.notify_waiters();
+    assert!(std::future::Future::poll(leader_huge.as_mut(), &mut cx).is_pending());
     crate::test_support::wait_until_async(
-        "oversized artifact published before in_flight retirement",
+        "oversized artifact published to all slots before in_flight retirement",
         std::time::Duration::from_secs(10),
         std::time::Duration::from_millis(5),
         || async {
@@ -1474,18 +1490,23 @@ async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
         },
     )
     .await;
-    let second_huge = cache
+    assert!(cache_leader.held(&huge_ptr).is_some());
+    assert!(cache_waiter.held(&huge_ptr).is_some());
+    let second_leader = cache_leader
         .get_or_load(config, huge_store.as_ref(), &root, "sf-huge", &huge_ptr)
         .await
         .unwrap();
-    assert!(cache.held(&huge_ptr).is_some());
+    let second_waiter = cache_waiter
+        .get_or_load(config, huge_store.as_ref(), &root, "sf-huge", &huge_ptr)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&second_leader, &second_waiter));
     assert_eq!(
         huge_gets.load(Ordering::SeqCst),
         1,
-        "oversized artifact must publish to ArtifactCache before in_flight retires"
+        "oversized artifact must publish to all participating ArtifactCache slots before in_flight retires"
     );
-    drop(second_huge);
-    drop(leader_huge);
+    drop((second_leader, second_waiter, leader_huge, waiter_huge));
 
     // 4. Errors are never cached: a subsequent call succeeds once stored.
     let missing = pointer("missing");
