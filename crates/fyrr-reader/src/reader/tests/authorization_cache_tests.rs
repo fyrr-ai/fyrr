@@ -320,6 +320,7 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                         return RouteResult {
                             outcome: Err(PartitionMapUnavailable),
                             fallback_probes: 16,
+                            cache_unavailable: false,
                         };
                     }
                     let routed = Arc::new(Admission {
@@ -335,6 +336,7 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                     RouteResult {
                         outcome: Ok(Some(routed)),
                         fallback_probes: 32,
+                        cache_unavailable: false,
                     }
                 }
                 .boxed()
@@ -814,9 +816,12 @@ async fn maps_come_with_the_first_dense_search(
     assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
 
-    // Leader cancel during cold admission build still completes for sibling.
+    // Leader cancel during cold admission build still completes for sibling,
+    // starts only one flight, and does not leak subsequent scan I/O into the
+    // cancelled worker's next request.
     cache.lock().unwrap().clear();
     let builds_before = value(built_key);
+    let ((adm_starts_before, adm_joins_before), _) = cache.lock().unwrap().flight_metrics();
     scan.enabled.store(true, Ordering::SeqCst);
     let mut leader = Box::pin(slow.bind_subject(subject, true));
     tokio::select! {
@@ -824,15 +829,29 @@ async fn maps_come_with_the_first_dense_search(
         result = &mut leader => panic!("leader bound before it was held: {result:?}"),
     }
     let mut waiter = Box::pin(quick.bind_subject(subject, true));
-    tokio::select! {
-        biased;
-        result = &mut waiter => panic!("waiter did not join flight: {result:?}"),
-        () = tokio::task::yield_now() => {},
+    while cache.lock().unwrap().flight_metrics().0.1 == adm_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut waiter => panic!("waiter did not join flight: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
     }
     drop(leader);
+    // Simulate `slow` moving on to serve another request after cancellation.
+    slow.mirror.start_request(false);
     scan.release.add_permits(1);
     waiter.await.unwrap();
+    assert_eq!(
+        slow.mirror.counters(),
+        Default::default(),
+        "detached flight I/O must not credit the cancelled worker's next request"
+    );
     assert_eq!(value(built_key), builds_before + 1.0);
+    assert_eq!(
+        cache.lock().unwrap().flight_metrics().0.0,
+        adm_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second admission flight"
+    );
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
 
     // Concurrent cold dense searches for one key coalesce into one partition walk,
@@ -847,6 +866,7 @@ async fn maps_come_with_the_first_dense_search(
     }
     let walk_counts_key = r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#;
     let walks_before = value(walk_counts_key);
+    let (_, (route_starts_before, route_joins_before)) = cache.lock().unwrap().flight_metrics();
     walk.enabled.store(true, Ordering::SeqCst);
     let mut route_leader = Box::pin(slow.search(&dense));
     tokio::select! {
@@ -854,18 +874,31 @@ async fn maps_come_with_the_first_dense_search(
         result = &mut route_leader => panic!("routed before held walk: {result:?}"),
     }
     let mut route_waiter = Box::pin(quick.search(&dense));
-    tokio::select! {
-        biased;
-        result = &mut route_waiter => panic!("sibling did not coalesce route: {result:?}"),
-        () = tokio::task::yield_now() => {},
+    while cache.lock().unwrap().flight_metrics().1.1 == route_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut route_waiter => panic!("sibling did not coalesce route: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
     }
     drop(route_leader);
+    slow.mirror.start_request(false);
     walk.release.add_permits(1);
     route_waiter.await.unwrap();
+    assert_eq!(
+        slow.mirror.counters(),
+        Default::default(),
+        "detached route flight I/O must not credit the cancelled worker's next request"
+    );
     assert_eq!(
         value(walk_counts_key),
         walks_before + 1.0,
         "one walk after leader cancel"
+    );
+    assert_eq!(
+        cache.lock().unwrap().flight_metrics().1.0,
+        route_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second route flight"
     );
     assert!(quick.maps_enabled && Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
     // An entry does not lower the probes of the fallback search.

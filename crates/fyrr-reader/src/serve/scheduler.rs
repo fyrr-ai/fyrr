@@ -362,7 +362,8 @@ impl Scheduler {
             {
                 if self.template.take().is_some() {
                     self.idle.clear();
-                    crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    let removed = crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    drop(removed);
                     self.next_check = now;
                 }
                 if now >= self.next_check {

@@ -90,6 +90,7 @@ impl PreparedReader {
                     &self.policy,
                     self.scope.principal(),
                 )?;
+                let flight_mirror = self.mirror.for_current_request();
                 let mut stale = None;
                 let plan = {
                     let mut cache = self
@@ -100,14 +101,16 @@ impl PreparedReader {
                         Ok(entry.admission.clone())
                     } else {
                         let (
-                            dataset,
+                            unmirrored,
+                            mirror_pin,
                             indexes,
                             policy,
                             fallback_probes,
                             admission_cache,
                             flight_key,
                         ) = (
-                            self.dataset.clone(),
+                            self.unmirrored.clone(),
+                            self.mirror_pin.clone(),
                             self.indexes.clone(),
                             self.policy.clone(),
                             self.fallback_probes,
@@ -121,8 +124,16 @@ impl PreparedReader {
                             Result::is_err,
                             &mut stale,
                             move |flight_id| {
+                                let guard = FlightGuard::new(
+                                    admission_cache.clone(),
+                                    flight_key.clone(),
+                                    flight_id,
+                                    FlightKind::Admission,
+                                );
                                 Self::build_admission_flight(
-                                    dataset,
+                                    unmirrored,
+                                    flight_mirror,
+                                    mirror_pin,
                                     indexes,
                                     policy,
                                     predicate,
@@ -130,6 +141,7 @@ impl PreparedReader {
                                     admission_cache,
                                     flight_key,
                                     flight_id,
+                                    guard,
                                     #[cfg(test)]
                                     test_hooks,
                                 )
@@ -158,7 +170,9 @@ impl PreparedReader {
 
     #[allow(clippy::too_many_arguments)]
     async fn build_admission_flight(
-        dataset: Arc<Dataset>,
+        unmirrored: Arc<Dataset>,
+        flight_mirror: crate::mirror::MirrorStore,
+        _mirror_pin: Arc<MirrorLease>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         policy: Arc<PolicyArtifact>,
         predicate: String,
@@ -166,14 +180,11 @@ impl PreparedReader {
         admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
         key: AuthorizationCacheKey,
         flight_id: u64,
+        mut guard: FlightGuard,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> Result<Arc<Admission>> {
-        let mut guard = FlightGuard::new(
-            admission_cache.clone(),
-            key.clone(),
-            flight_id,
-            FlightKind::Admission,
-        );
+        let dataset = unmirrored
+            .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
         let started = Instant::now();
         let mut admitted = 0u64;
         let retired = if policy.retired_sources.is_empty() {
@@ -280,6 +291,7 @@ impl PreparedReader {
             return Ok(());
         }
         let roots_elapsed = roots_started.elapsed();
+        let flight_mirror = self.mirror.for_current_request();
         let mut stale = None;
         let plan = {
             let mut cache = self
@@ -291,8 +303,16 @@ impl PreparedReader {
             {
                 Ok(entry.admission.clone())
             } else {
-                let (dataset, indexes, vector_roots, preparation_reservation, admission) = (
-                    self.dataset.clone(),
+                let (
+                    unmirrored,
+                    mirror_pin,
+                    indexes,
+                    vector_roots,
+                    preparation_reservation,
+                    admission,
+                ) = (
+                    self.unmirrored.clone(),
+                    self.mirror_pin.clone(),
                     self.indexes.clone(),
                     self.vector_roots.clone(),
                     self.preparation_reservation.clone(),
@@ -310,8 +330,16 @@ impl PreparedReader {
                     |result| result.outcome.is_err(),
                     &mut stale,
                     move |flight_id| {
+                        let guard = FlightGuard::new(
+                            admission_cache.clone(),
+                            flight_key.clone(),
+                            flight_id,
+                            FlightKind::Route,
+                        );
                         Self::build_route_flight(
-                            dataset,
+                            unmirrored,
+                            flight_mirror,
+                            mirror_pin,
                             indexes,
                             vector_roots,
                             preparation_reservation,
@@ -320,6 +348,7 @@ impl PreparedReader {
                             admission_cache,
                             flight_key,
                             flight_id,
+                            guard,
                             roots_elapsed,
                             #[cfg(test)]
                             test_hooks,
@@ -339,6 +368,9 @@ impl PreparedReader {
                 let result = shared.await;
                 self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
                 self.stage(telemetry, "admission", stage, before);
+                if result.cache_unavailable {
+                    return Err(AuthorizationUnavailable);
+                }
                 if let Ok(Some(admission)) = result.outcome {
                     self.bind(admission);
                 }
@@ -555,7 +587,9 @@ impl PreparedReader {
     /// cold routes for the same cache key.
     #[allow(clippy::too_many_arguments)]
     async fn build_route_flight(
-        dataset: Arc<Dataset>,
+        unmirrored: Arc<Dataset>,
+        flight_mirror: crate::mirror::MirrorStore,
+        _mirror_pin: Arc<MirrorLease>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
         preparation_reservation: Arc<PreparationReservation>,
@@ -564,19 +598,17 @@ impl PreparedReader {
         admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
         key: AuthorizationCacheKey,
         flight_id: u64,
+        mut guard: FlightGuard,
         roots_elapsed: std::time::Duration,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> RouteResult {
-        let mut guard = FlightGuard::new(
-            admission_cache.clone(),
-            key.clone(),
-            flight_id,
-            FlightKind::Route,
-        );
+        let dataset = unmirrored
+            .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
         let Some(roots) = vector_roots.get() else {
             return RouteResult {
                 outcome: Err(PartitionMapUnavailable),
                 fallback_probes,
+                cache_unavailable: false,
             };
         };
         crate::metrics::observe(
@@ -616,6 +648,7 @@ impl PreparedReader {
                 return RouteResult {
                     outcome: Err(error),
                     fallback_probes,
+                    cache_unavailable: false,
                 };
             }
         };
@@ -658,6 +691,7 @@ impl PreparedReader {
                     return RouteResult {
                         outcome: Err(error),
                         fallback_probes,
+                        cache_unavailable: false,
                     };
                 }
             }
@@ -666,6 +700,7 @@ impl PreparedReader {
             return RouteResult {
                 outcome: Ok(None),
                 fallback_probes,
+                cache_unavailable: false,
             };
         }
         let routed = Arc::new(Admission {
@@ -682,6 +717,7 @@ impl PreparedReader {
                 return RouteResult {
                     outcome: Err(AuthorizationUnavailable),
                     fallback_probes,
+                    cache_unavailable: true,
                 };
             };
             let (kept, deferred) = cache.keep_sized(key.clone(), routed, incoming, estimated);
@@ -693,6 +729,7 @@ impl PreparedReader {
         RouteResult {
             outcome: Ok(Some(kept)),
             fallback_probes,
+            cache_unavailable: false,
         }
     }
 
@@ -1453,7 +1490,7 @@ impl Admission {
     }
 }
 #[derive(Debug)]
-pub(super) struct CachedAdmission {
+pub(crate) struct CachedAdmission {
     pub(super) _cache_claim: Arc<tokio::sync::OwnedSemaphorePermit>,
     pub(super) admission: Arc<Admission>,
 }
@@ -1472,18 +1509,26 @@ pub(super) type SharedFlight<T> = Shared<BoxFuture<'static, T>>;
 pub(super) struct FlightTable<T: Clone + Send + 'static> {
     entries: HashMap<AuthorizationCacheKey, (u64, WeakShared<BoxFuture<'static, T>>)>,
     next_id: u64,
+    #[cfg(test)]
+    starts: u64,
+    #[cfg(test)]
+    joins: u64,
 }
 impl<T: Clone + Send + 'static> Default for FlightTable<T> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
             next_id: 0,
+            #[cfg(test)]
+            starts: 0,
+            #[cfg(test)]
+            joins: 0,
         }
     }
 }
 impl<T: Clone + Send + 'static> FlightTable<T> {
     pub(super) fn join(
-        &self,
+        &mut self,
         key: &AuthorizationCacheKey,
         is_err: impl Fn(&T) -> bool,
         stale: &mut Option<SharedFlight<T>>,
@@ -1491,6 +1536,10 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
         let (_, weak) = self.entries.get(key)?;
         let shared = weak.upgrade()?;
         if !shared.peek().is_some_and(&is_err) {
+            #[cfg(test)]
+            {
+                self.joins += 1;
+            }
             return Some(shared);
         }
         // Drop any completed/errored handle outside the cache mutex.
@@ -1509,6 +1558,10 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
             return shared;
         }
         self.next_id = self.next_id.wrapping_add(1);
+        #[cfg(test)]
+        {
+            self.starts += 1;
+        }
         let id = self.next_id;
         let shared = start(id).shared();
         let weak = shared.downgrade().expect("unpolled flight future");
@@ -1543,6 +1596,7 @@ pub(super) enum FlightKind {
 pub(super) struct RouteResult {
     pub(super) outcome: Result<Option<Arc<Admission>>>,
     pub(super) fallback_probes: usize,
+    pub(super) cache_unavailable: bool,
 }
 
 /// Removes an in-flight entry if its shared future finishes with an error or is
@@ -1697,6 +1751,13 @@ impl AuthorizationCache {
     pub(super) fn in_flight_counts(&self) -> (usize, usize) {
         (self.admission_flights.len(), self.route_flights.len())
     }
+    #[cfg(test)]
+    pub(super) fn flight_metrics(&self) -> ((u64, u64), (u64, u64)) {
+        (
+            (self.admission_flights.starts, self.admission_flights.joins),
+            (self.route_flights.starts, self.route_flights.joins),
+        )
+    }
 
     fn release_empty_storage(&mut self) {
         self.index = HashMap::new();
@@ -1812,8 +1873,11 @@ impl AuthorizationCache {
         removed
     }
 
-    pub(crate) fn retain_content(&mut self, version: u64) {
-        let _removed = self.retain_nodes(|key| key.content == version);
+    /// Drops cached entries from other content versions, returning them so the
+    /// caller can drop the displaced `Arc<CachedAdmission>` values after
+    /// releasing the cache mutex.
+    pub(crate) fn retain_content(&mut self, version: u64) -> Vec<Arc<CachedAdmission>> {
+        let removed = self.retain_nodes(|key| key.content == version);
         if self
             .content_rows
             .as_ref()
@@ -1821,6 +1885,7 @@ impl AuthorizationCache {
         {
             self.content_rows = None;
         }
+        removed
     }
 
     pub(super) fn remove_subject(&mut self, subject: &str) -> Vec<Arc<CachedAdmission>> {
@@ -1981,7 +2046,7 @@ impl AuthorizationCache {
             && let Some(routed) = self.get(&key)
             && routed.admission.maps.is_some()
         {
-            return (routed.admission.clone(), Vec::new());
+            return (routed.admission.clone(), vec![admission]);
         }
         // The cache pays for the one shared admission. Workers that bind it
         // hold the same allocation, so no per-worker copy exists to charge.

@@ -109,11 +109,12 @@ pub(super) fn prepare_version(
         let config = &context.config;
         let preparation = async {
             if let Some((_, version, _, _, _)) = &current {
-                context
+                let removed = context
                     .cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
                     .retain_content(*version);
+                drop(removed);
             }
             let store = context.control_backend.clone();
             let root = context.control_root.clone();
@@ -187,11 +188,12 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            context
+            let removed = context
                 .cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?
                 .retain_content(pointer.lance_version);
+            drop(removed);
             let mut prepared = PreparedReader::open_shared(
                 config,
                 Some((
