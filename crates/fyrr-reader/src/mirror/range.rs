@@ -246,18 +246,19 @@ impl MirrorStore {
                     })
             })
     }
+    /// What the publication of this handle states for the object behind `blob`.
+    pub(super) fn manifest_expected(&self, blob: &std::path::Path) -> Option<&Expected> {
+        let name = blob.file_name()?.to_str()?;
+        self.files.as_ref()?.get(name)
+    }
     /// The size the publication of this handle states for the object behind `blob`.
     pub(super) fn manifest_size(&self, blob: &std::path::Path) -> Option<u64> {
-        let name = blob.file_name()?.to_str()?;
-        self.files.as_ref()?.get(name).map(|expected| expected.size)
+        self.manifest_expected(blob).map(|expected| expected.size)
     }
     /// The digest the publication of this handle states for the object behind `blob`.
-    fn manifest_digest(&self, blob: &std::path::Path) -> Option<String> {
-        let name = blob.file_name()?.to_str()?;
-        self.files
-            .as_ref()?
-            .get(name)
-            .map(|expected| expected.digest.clone())
+    pub(super) fn manifest_digest(&self, blob: &std::path::Path) -> Option<&str> {
+        self.manifest_expected(blob)
+            .map(|expected| expected.digest.as_str())
     }
     /// A head of a paged file answered from the manifest: no request, no download.
     pub(super) fn head_result(location: &Path, blob: &std::path::Path, size: u64) -> GetResult {
@@ -781,7 +782,7 @@ impl MirrorStore {
                     .collect();
                 return Self::slice_spans(&spans, &span_bytes, ranges);
             }
-            let digest = self.manifest_digest(blob);
+            let digest = self.manifest_digest(blob).map(str::to_owned);
             let mut stale: Vec<SharedPageFetch> = Vec::new();
             let waiters = {
                 let mut waiters: Vec<(u64, SharedPageFetch)> = Vec::new();
