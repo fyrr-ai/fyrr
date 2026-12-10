@@ -235,13 +235,14 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// the reads are upper bounds, for the first of the writes that are counted, which
 /// makes the third vector segment (`VECTOR_SEGMENT_READS` each; 51 other reads).
 /// `GET other` is the least of three writes: 57 before the identity and the
-/// served manifest were kept by digest; what a write changes still reads its
-/// policy from storage.
+/// served manifest were kept by digest, 54 before the prepare of a write took
+/// the digest of its staged file from what it wrote (#1095); what a write
+/// changes still reads its policy from storage.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
     ("PUT other", 29),
     ("GET head.json", 3),
-    ("GET other", 54),
+    ("GET other", 53),
     ("HEAD other", 22),
 ];
 

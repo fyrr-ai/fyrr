@@ -79,3 +79,7 @@ requests = false
 # How often the writer says it was busy or published depends on how the seven batch.
 ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]
 snapshot_parts = ["settings", "rows"]
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|first \| requests by kind GET dataset\.lance: 74 -> 73|seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 17 -> 16|seed \| requests by kind GET dataset\.lance: 59 -> 58)$'
+why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"

@@ -123,3 +123,7 @@ why = "the delete's publication writes policy generation 2 (#895)"
 [[expect]]
 match = '^delete existing first at size limit \| (request (GET|HEAD|PUT) (ok|not_found) (dataset\.lance|policy)/|requests by kind (GET|HEAD|PUT) (dataset\.lance|policy):)'
 why = "the requests of the delete's publication (#895)"
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|first \| requests by kind GET dataset\.lance: 76 -> 75)$'
+why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"

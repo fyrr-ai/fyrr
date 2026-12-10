@@ -72,3 +72,7 @@ collect = "held"
 name = "stop the writer"
 stop = "writer"
 requests = true
+
+[[expect]]
+match = '^(stop the writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|stop the writer \| request GET ok namespaces/diff-other/dataset\.lance/data/\{hex\}\.lance: 13 -> 12|stop the writer \| requests by kind GET dataset\.lance: 74 -> 73|stop the writer \| requests by kind GET namespaces: 84 -> 83)$'
+why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
