@@ -223,15 +223,14 @@ impl ParkedEmbedding {
         self.wait_free_native().await;
     }
     async fn wait_free_native(&self) {
-        loop {
-            let parked = self.hooks.embedding_parked.notified();
-            if self.service.native_slots.available_permits() == 1 {
-                break;
+        let free = async {
+            while self.service.native_slots.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::timeout(Duration::from_secs(8), parked)
-                .await
-                .unwrap();
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(8), free)
+            .await
+            .unwrap();
     }
 
     async fn settled(&self, pins: usize, native: usize, admission: usize) {
