@@ -9,7 +9,8 @@ use fyrr_core::attributes::{AttributeSchema, AttributeType, format_uuid};
 use fyrr_core::limits::mcp::MAX_AGGREGATE_GROUPS;
 use serde_json::{Number, Value};
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// An `f64` in the IEEE total order, so that a float group key and a float
 /// minimum have one.
@@ -251,15 +252,22 @@ impl Measure {
             (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
             (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
             // A running mean: the sum of two large finite values overflows,
-            // their mean does not. It stays on a constant value; only a
-            // difference past the float range takes the slower form.
+            // their mean does not. Same-sign values use `delta / n` so a
+            // constant stream stays exact to the bit; opposite signs use the
+            // weighted form so large cancelling pairs keep precision and avoid
+            // overflow.
             (AggregateOp::Avg, Scalar::Float(value)) => {
-                let n = acc.count as f64;
-                let delta = value.0 - acc.float;
-                if delta.is_finite() {
-                    acc.float += delta / n;
+                if acc.count == 1 {
+                    acc.float = value.0;
                 } else {
-                    acc.float = acc.float - acc.float / n + value.0 / n;
+                    let n = acc.count as f64;
+                    let same_sign = (acc.float >= 0.0) == (value.0 >= 0.0);
+                    let delta = value.0 - acc.float;
+                    if same_sign && delta.is_finite() {
+                        acc.float += delta / n;
+                    } else {
+                        acc.float = acc.float - acc.float / n + value.0 / n;
+                    }
                 }
             }
             (AggregateOp::Min, value)
@@ -353,6 +361,8 @@ struct Groups<'m> {
     /// The index of a group plus one, at the first free slot from its hash on;
     /// 0 is a free slot.
     slots: Vec<u16>,
+    /// Per-request random seed for open-addressing probe positions.
+    hasher: RandomState,
 }
 
 impl<'m> Groups<'m> {
@@ -371,6 +381,7 @@ impl<'m> Groups<'m> {
             groups,
             hashes: Vec::new(),
             slots,
+            hasher: RandomState::new(),
         }
     }
 
@@ -421,9 +432,7 @@ impl<'m> Groups<'m> {
     /// The index of the group of `key`; a new group when none has it yet.
     /// More than `MAX_AGGREGATE_GROUPS` groups is `invalid_argument`.
     fn group(&mut self, key: &[Scalar<'_>]) -> Result<usize> {
-        let mut hasher = std::hash::DefaultHasher::new();
-        key.hash(&mut hasher);
-        let hash = hasher.finish();
+        let hash = self.hasher.hash_one(key);
         let mut slot = usize::try_from(hash % SLOTS as u64).unwrap_or_default();
         while let Some(group) = usize::from(self.slots[slot]).checked_sub(1) {
             if self.hashes[group] == hash && compare(&self.groups[group].0, key).is_eq() {
@@ -547,8 +556,18 @@ mod tests {
         };
         let mean = average(&[1e308, -1e308, 1e308]).unwrap();
         assert!((mean - 1e308 / 3.0).abs() <= 1e293, "{mean}");
+        // Large cancelling opposite-sign pairs keep precision instead of
+        // rounding a finite `delta` at a coarser ULP.
+        assert_eq!(
+            average(&[10_000_000_000_000_000.0, -9_999_999_999_999_998.0]),
+            Some(1.0)
+        );
+        assert_eq!(
+            average(&[-10_000_000_000_000_000.0, 9_999_999_999_999_998.0]),
+            Some(-1.0)
+        );
         // The mean of a constant is that constant, to the bit.
-        for value in [10.0, 0.3, 1e-305] {
+        for value in [10.0, 0.3, -0.3, 1e-305, -1e-305] {
             assert_eq!(average(&[value; 10]), Some(value));
         }
         // The sum does overflow, and JSON holds no infinity.

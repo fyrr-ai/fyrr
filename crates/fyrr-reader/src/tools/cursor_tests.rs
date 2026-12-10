@@ -250,7 +250,11 @@ async fn a_cursor_boundary_selects_the_rows_after_it_in_locator_order() {
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
     type Row = (&'static str, &'static str, &'static str, u64);
-    let rows: [Row; 7] = [
+    let rows: [Row; 8] = [
+        // Another source sharing `(root_id, record_id)` with `("s", "r", "b")`
+        // precedes it in the batch so `cursor_order` must match `source_id`
+        // across all rows rather than stopping at a `limit(1)` hit.
+        ("a", "r", "b", 99),
         ("s", "q", "w", 0),
         ("s", "r", "a", 1),
         ("s", "r", "b", 1),
@@ -291,11 +295,14 @@ async fn a_cursor_boundary_selects_the_rows_after_it_in_locator_order() {
             after: ("s".into(), "r".into(), record.into()),
             offset,
         };
+        let order = super::page::cursor_order(&dataset, &position)
+            .await
+            .unwrap();
         let mut scan = dataset.scan();
         scan.project(&["record_id"]).unwrap();
         scan.filter(&format!(
             "true{}",
-            super::page::cursor_boundary(&position, 1)
+            super::page::cursor_boundary(&position, order)
         ))
         .unwrap();
         let batch = scan.try_into_batch().await.unwrap();
@@ -305,9 +312,41 @@ async fn a_cursor_boundary_selects_the_rows_after_it_in_locator_order() {
             .iter()
             .flatten()
             .collect();
-        ids.sort_by_key(|id| rows.iter().position(|row| row.2 == *id));
+        ids.sort_by_key(|id| rows.iter().rposition(|row| row.2 == *id));
         ids.into_iter().map(str::to_owned).collect::<Vec<_>>()
     };
     assert_eq!(after("b", 0).await, ["c", "d", "y", "z"]);
     assert_eq!(after("b", 3).await, ["b", "c", "d", "y", "z"]);
+    // Colliding `(root_id, record_id)` on another source resolves its own order;
+    // an unknown source is rejected as `StaleCursor`.
+    let other_source = CursorPosition {
+        after: ("a".into(), "r".into(), "b".into()),
+        offset: 0,
+    };
+    assert_eq!(
+        super::page::cursor_order(&dataset, &other_source)
+            .await
+            .unwrap(),
+        99
+    );
+    let missing_source = CursorPosition {
+        after: ("missing".into(), "r".into(), "b".into()),
+        offset: 0,
+    };
+    assert_eq!(
+        super::page::cursor_order(&dataset, &missing_source)
+            .await
+            .unwrap_err(),
+        StaleCursor
+    );
+    // `char_bounds` handles empty strings, combining marks, multi-byte UTF-8,
+    // 4-byte emoji, and window offsets at and past the end in one pass.
+    let sample = "αe\u{0301}🦀z";
+    let (len, b, e) = super::page::char_bounds(sample, 1, 4);
+    assert_eq!((len, &sample[b..e]), (5, "e\u{0301}🦀"));
+    let (len, b, e) = super::page::char_bounds(sample, 3, 99);
+    assert_eq!((len, &sample[b..e]), (5, "🦀z"));
+    let (len, b, e) = super::page::char_bounds(sample, 2, 2);
+    assert_eq!((len, &sample[b..e]), (5, ""));
+    assert_eq!(super::page::char_bounds("", 0, 5), (0, 0, 0));
 }

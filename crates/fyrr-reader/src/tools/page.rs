@@ -31,7 +31,7 @@ pub(super) fn cursor_boundary(position: &CursorPosition, order: u64) -> String {
 
 /// The characters of `text`, and the byte offsets of its characters `begin`
 /// and `end` (its length past the last), in one pass.
-fn char_bounds(text: &str, begin: usize, end: usize) -> (usize, usize, usize) {
+pub(super) fn char_bounds(text: &str, begin: usize, end: usize) -> (usize, usize, usize) {
     let (mut length, mut begin_byte, mut end_byte) = (0, text.len(), text.len());
     for (byte, _) in text.char_indices() {
         if length == begin {
@@ -43,6 +43,40 @@ fn char_bounds(text: &str, begin: usize, end: usize) -> (usize, usize, usize) {
         length += 1;
     }
     (length, begin_byte, end_byte)
+}
+
+/// Looks up `record_order` for `position.after` using only the selective
+/// `root_id` and `record_id` indexes, matching `source_id` in Rust so the broad
+/// `source_id` bitmap is not loaded.
+pub(super) async fn cursor_order(
+    dataset: &lance::Dataset,
+    position: &CursorPosition,
+) -> Result<u64> {
+    let (source, root, record) = &position.after;
+    let mut lookup = dataset.scan();
+    lookup
+        .project(&["source_id", "record_order"])
+        .map_err(|_| IncompatibleIndex)?;
+    lookup
+        .filter(&format!(
+            "root_id={} AND record_id={}",
+            sql(root),
+            sql(record)
+        ))
+        .map_err(|_| IncompatibleIndex)?;
+    let keys = lookup
+        .try_into_batch()
+        .await
+        .map_err(|_| PreparedReader::scan_failed(&lookup))?;
+    let sources = strings(&keys, "source_id")?;
+    let positions = column::<UInt64Array>(&keys, "record_order", IncompatibleIndex)?;
+    let row = (0..keys.num_rows())
+        .find(|row| sources.is_valid(*row) && sources.value(*row) == source)
+        .ok_or(StaleCursor)?;
+    if positions.is_null(row) {
+        return Err(StaleCursor);
+    }
+    Ok(positions.value(row))
 }
 
 impl PreparedReader {
@@ -260,36 +294,11 @@ impl PreparedReader {
         position: &CursorPosition,
         predicate: &mut String,
     ) -> Result<()> {
-        let (source, root, record) = &position.after;
         // The authenticated cursor names a record already returned to this subject.
         // Resolve only its internal order, even if that record is now denied. This
         // permits continuation under new grants without exposing sibling ordinals.
-        // The selective root and record indexes find it; the broad source index
-        // would materialize every row of the source, so the source is matched here.
-        let mut lookup = self.dataset.scan();
-        lookup
-            .project(&["source_id", "record_order"])
-            .map_err(|_| IncompatibleIndex)?;
-        lookup
-            .filter(&format!(
-                "root_id={} AND record_id={}",
-                sql(root),
-                sql(record)
-            ))
-            .map_err(|_| IncompatibleIndex)?;
-        let keys = lookup
-            .try_into_batch()
-            .await
-            .map_err(|_| Self::scan_failed(&lookup))?;
-        let sources = strings(&keys, "source_id")?;
-        let positions = column::<UInt64Array>(&keys, "record_order", IncompatibleIndex)?;
-        let row = (0..keys.num_rows())
-            .find(|row| sources.is_valid(*row) && sources.value(*row) == source)
-            .ok_or(StaleCursor)?;
-        if positions.is_null(row) {
-            return Err(StaleCursor);
-        }
-        predicate.push_str(&cursor_boundary(position, positions.value(row)));
+        let order = cursor_order(&self.dataset, position).await?;
+        predicate.push_str(&cursor_boundary(position, order));
         Ok(())
     }
 
@@ -352,7 +361,7 @@ impl PreparedReader {
                         (Some(end), None) => (window.start as usize, end as usize),
                         (None, Some(context)) => (
                             (window.start as usize).saturating_sub(context as usize),
-                            window.start as usize + context as usize,
+                            (window.start as usize).saturating_add(context as usize),
                         ),
                         _ => return Err(InvalidArgument),
                     };
