@@ -2158,6 +2158,7 @@ async fn synthetic_reader(
         stage_trace: None,
         config: config.clone(),
         process_config: config.clone(),
+        unmirrored: Arc::clone(&dataset),
         dataset,
         manifest,
         head,

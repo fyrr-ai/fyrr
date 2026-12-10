@@ -99,6 +99,11 @@ struct ParkedEmbedding {
 }
 impl ParkedEmbedding {
     async fn open(timeout: &str) -> Self {
+        Self::open_with(timeout, false).await
+    }
+    /// With `held_tick`, the scheduler passes only when something wakes it,
+    /// and its version checks come every 30 s.
+    async fn open_with(timeout: &str, held_tick: bool) -> Self {
         async fn embed(
             axum::extract::State(gate): axum::extract::State<Arc<TestGate>>,
             axum::Json(request): axum::Json<Value>,
@@ -151,6 +156,9 @@ impl ParkedEmbedding {
             max_call_microusd: 10,
         });
         config.reader.concurrency = 1;
+        if held_tick {
+            config.reader.version_check_interval = serde_json::from_value(json!("30s")).unwrap();
+        }
         let server = tokio::spawn(async move {
             axum::serve(socket, app).await.unwrap();
         });
@@ -165,6 +173,7 @@ impl ParkedEmbedding {
             .unwrap()
             .into();
         let hooks = reader.test_hooks.clone();
+        hooks.held_tick.store(held_tick, Ordering::SeqCst);
         let memory = reader.preparation_budget.permits.clone();
         let pin = reader.mirror_pin.clone();
         let head = reader.head.clone();
@@ -330,6 +339,25 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
     let returned: usize = page.documents.iter().map(|doc| doc.records.len()).sum();
     assert_eq!(returned, 6);
     assert_eq!(take_counts("searchable_text"), [returned]);
+    // A list of windows reads the one record of each, in one take.
+    let windows: Vec<_> = page.documents[1..]
+        .iter()
+        .map(|doc| {
+            let record = &doc.records[0];
+            json!({"source_id":doc.source_id,"root_id":doc.root_id,"window":{
+                "record_id":record.record_id,"revision":record.revision,"start":1,"end":3}})
+        })
+        .collect();
+    let windowed = reader
+        .fetch(&ask(json!({ "documents": windows })))
+        .await
+        .unwrap();
+    for (served, doc) in windowed.documents.iter().zip(&page.documents[1..]) {
+        let text: String = doc.records[0].text.chars().skip(1).take(2).collect();
+        assert_eq!(served.records[0].text, text);
+    }
+    assert_eq!(windowed.documents.len(), 2);
+    assert_eq!(take_counts("searchable_text"), [2]);
     let mut args: QueryRequest =
         serde_json::from_value(json!({"query":"exactneedle","output":"metadata"})).unwrap();
     args.members = serde_json::from_value(json!({
@@ -552,6 +580,50 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
         "{answered}"
     );
     // The cache keeps the vectors of both texts.
+    fixture.embedded += 2;
+    fixture.settled(0, 1, 2).await;
+    fixture.close().await;
+
+    // A fetch that waits for the slot runs as soon as the sub-queries give it
+    // up for the provider, not at the scheduler's next pass (#1060).
+    let mut fixture = ParkedEmbedding::open_with("10s", true).await;
+    fixture
+        .hooks
+        .native_work
+        .enabled
+        .store(true, Ordering::SeqCst);
+    let token = CancellationToken::new();
+    let held = submit(
+        &fixture.service,
+        sub_queries(7),
+        Duration::from_secs(10),
+        &token,
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        fixture.hooks.native_work.entered.notified(),
+    )
+    .await
+    .unwrap();
+    let fetch = ToolCall::parse("fetch", json!({"uri": "test://shared"})).unwrap();
+    let fetched = enqueue(&fixture.service, fetch, false).await;
+    // The scheduler takes the fetch while the sub-queries hold the slot: then
+    // only the release can wake it.
+    let sender = &fixture.service.sender;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while sender.capacity() < sender.max_capacity() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the scheduler takes the fetch");
+    fixture.hooks.native_work.release.add_permits(1);
+    let (failed, fetched) = answer(fetched).await;
+    assert!(!failed, "{fetched}");
+    fixture.provider.release.add_permits(1);
+    let (failed, answered) = answer(held).await;
+    assert!(!failed, "{answered}");
     fixture.embedded += 2;
     fixture.settled(0, 1, 2).await;
     fixture.close().await;

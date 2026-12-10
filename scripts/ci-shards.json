@@ -500,10 +500,6 @@
       "shard": 1,
       "seconds": 1.5
     },
-    "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_gives_each_sub_query_its_own_excerpt_of_a_shared_record_on_storage": {
-      "shard": 3,
-      "seconds": 2.1
-    },
     "full:fyrr:test:integration/dense_path::write_api_query::identity_write_api_gives_near_word_places_of_ungranted_documents_to_granted_ones_on_storage": {
       "shard": 2,
       "seconds": 6.2

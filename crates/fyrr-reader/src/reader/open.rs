@@ -193,13 +193,18 @@ impl PreparedReader {
                 &mirror,
                 shared_session,
                 &preparation_budget,
-                options,
+                options.clone(),
             )
             .await
             {
                 Ok(opened) => opened,
                 Err(code) => return Err(superseded(code).await),
             };
+        let unmirrored = Arc::new(
+            crate::storage::unmirrored(&dataset, options)
+                .await
+                .map_err(|_| StorageUnavailable)?,
+        );
         let indexes = match verify_indices(&dataset, &manifest, &config).await {
             Ok(indexes) => indexes,
             Err(code) => return Err(superseded(code.into()).await),
@@ -218,6 +223,7 @@ impl PreparedReader {
             config: config.clone(),
             process_config,
             dataset,
+            unmirrored,
             manifest: Arc::new(manifest),
             head,
             policy,
@@ -447,8 +453,13 @@ impl PreparedReader {
         let preparation_reservation = self.preparation_reservation.clone();
         let control_backend = self.control_backend.clone();
         let control_root = self.control_root.clone();
-        let generation = self.dataset.clone();
         let mirror = Arc::new(self.mirror.worker());
+        // The generation's one opened version and store, with this worker's I/O counters.
+        let dataset = Arc::new(
+            self.unmirrored
+                .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
+        );
+        let unmirrored = self.unmirrored.clone();
         let generation_state = self.generation_state;
         let fallback_probes = self.fallback_probes;
         let reranker = self.reranker.clone();
@@ -456,16 +467,6 @@ impl PreparedReader {
         #[cfg(test)]
         let test_hooks = self.test_hooks.clone();
         async move {
-            let options = config
-                .storage
-                .object_store_options(&ProcessEnvironment)
-                .map_err(|_| StorageUnavailable)?;
-            // The generation's one opened version, with this worker's I/O counters.
-            let dataset = Arc::new(
-                crate::storage::read_through(&generation, options, mirror.clone())
-                    .await
-                    .map_err(|_| StorageUnavailable)?,
-            );
             let control_store = mirror.wrap("control", control_backend.clone());
             let mut worker = Self {
                 #[cfg(test)]
@@ -475,6 +476,7 @@ impl PreparedReader {
                 config,
                 process_config,
                 dataset,
+                unmirrored,
                 manifest,
                 head,
                 policy_cache,
