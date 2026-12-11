@@ -27,10 +27,9 @@ pub(crate) fn served_identity(head: &ServingHead) -> ServingHead {
 }
 
 impl CommandCache {
-    fn refresh(
+    async fn refresh(
         &mut self,
         config: &fyrr_core::config::Config,
-        rt: &tokio::runtime::Runtime,
         head: &ServingHead,
     ) -> Result<()> {
         let identity = served_identity(head);
@@ -42,7 +41,7 @@ impl CommandCache {
             return Ok(());
         }
         self.snapshot = None;
-        let published = rt.block_on(crate::commit::taken(config, head))?;
+        let published = crate::commit::taken(config, head).await?;
         self.snapshot = Some(Snapshot {
             identity,
             published,
@@ -70,13 +69,12 @@ impl CommandCache {
     }
 
     /// What the head's publication took.
-    fn published(
+    async fn published(
         &mut self,
         config: &fyrr_core::config::Config,
-        rt: &tokio::runtime::Runtime,
         head: &ServingHead,
     ) -> Result<&crate::commit::Taken> {
-        self.refresh(config, rt, head)?;
+        self.refresh(config, head).await?;
         let snapshot = self.snapshot.as_ref();
         Ok(&snapshot.ok_or(WriterError::PublicationInvalid)?.published)
     }
@@ -139,27 +137,29 @@ pub(super) fn next_due(
 /// When `kind` of `source` is next due, if the head and the cursor alone show
 /// that it is not due now. Reads only: no lease, no listing of envelopes.
 /// `None` when it may be due; the cursor lease then decides.
-pub(super) fn idle_until(
+pub(super) async fn idle_until(
     config: &fyrr_core::config::Config,
     source: &fyrr_core::config::SourceConfig,
     kind: SyncKind,
-    rt: &tokio::runtime::Runtime,
     cache: &mut CommandCache,
 ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-    let Some(state) = rt.block_on(crate::sync_lease::CursorLease::peek(
-        config, &source.id, kind,
-    ))?
-    else {
+    let Some(state) = crate::sync_lease::CursorLease::peek(config, &source.id, kind).await? else {
         return Ok(None);
     };
     // The head after the cursor: a rejection published since the cursor was
     // read, which needs it rewound, is seen.
-    let Some(head) = rt.block_on(fyrr_reader::storage::optional_head(config))? else {
+    let Some(head) = fyrr_reader::storage::optional_head(config).await? else {
         return Ok(None);
     };
     let head = &head;
     if recovering(kind, &state)
-        || rewind(cache.published(config, rt, head)?, &source.id, kind, &state).is_some()
+        || rewind(
+            cache.published(config, head).await?,
+            &source.id,
+            kind,
+            &state,
+        )
+        .is_some()
         || !within_interval(&state, interval(source, kind))
     {
         return Ok(None);
@@ -232,15 +232,19 @@ pub(super) struct Pending {
 }
 
 impl Preparation<'_> {
-    pub(super) fn scan(&self, cache: &mut CommandCache, head: &ServingHead) -> Result<Pending> {
+    pub(super) async fn scan(
+        &self,
+        cache: &mut CommandCache,
+        head: &ServingHead,
+    ) -> Result<Pending> {
         let mut content_paths = Vec::new();
-        cache.refresh(self.config, self.rt, head)?;
+        cache.refresh(self.config, head).await?;
         let index = &cache.index(self.config)?;
         let Snapshot { published, .. } = cache
             .snapshot
             .as_ref()
             .ok_or(WriterError::PublicationInvalid)?;
-        let cursor = self.rt.block_on(self.lease.state())?;
+        let cursor = self.lease.state().await?;
         // What a cursor below the watermark writes would be taken for published.
         if let Some(end) = published.watermark(&self.source.id, self.kind)
             && !(cursor.last.as_ref())
@@ -257,27 +261,29 @@ impl Preparation<'_> {
         let objects: Vec<_> = if unlisted {
             Vec::new()
         } else {
-            self.rt.block_on(
-                store
-                    .list(Some(&root.clone().join("envelopes")))
-                    .try_collect(),
-            )?
+            store
+                .list(Some(&root.clone().join("envelopes")))
+                .try_collect()
+                .await?
         };
         let mut content_count = 0;
         let mut content_bytes = 0;
-        let (mut own_content, listed, mut source_pending) =
-            self.listed_envelopes(objects, store.as_ref(), index, published)?;
+        let (mut own_content, listed, mut source_pending) = self
+            .listed_envelopes(objects, store.as_ref(), index, published)
+            .await?;
         // Content of this source counts only on the chain from its cursor: an
         // envelope that no cursor write confirmed never publishes.
         if unlisted || !own_content.is_empty() {
-            let on_chain = self.chain_content(
-                &cursor,
-                unlisted,
-                (store.as_ref(), &root),
-                index,
-                published,
-                &mut own_content,
-            )?;
+            let on_chain = self
+                .chain_content(
+                    &cursor,
+                    unlisted,
+                    (store.as_ref(), &root),
+                    index,
+                    published,
+                    &mut own_content,
+                )
+                .await?;
             for (path, id, _, bytes, size) in own_content {
                 if !on_chain.contains(&id) {
                     continue;
@@ -305,7 +311,7 @@ impl Preparation<'_> {
     /// The envelopes of this source among the listed `objects` that no
     /// publication took: its content as (path, ID, previous, bytes), the paths
     /// of the content read, and whether another kind of it, but members, waits.
-    fn listed_envelopes(
+    async fn listed_envelopes(
         &self,
         objects: Vec<object_store::ObjectMeta>,
         store: &dyn ObjectStore,
@@ -342,19 +348,17 @@ impl Preparation<'_> {
                     object.location.as_ref(),
                 )
             });
-            let bodies = self
-                .rt
-                .block_on(futures::future::join_all(run.iter().zip(kept).map(
-                    |(object, kept)| async move {
-                        match kept {
-                            Ok(Some(kept)) => Body::Kept(kept),
-                            Ok(None) => Body::Read(
-                                fyrr_reader::storage::Held::read(store, &object.location).await,
-                            ),
-                            Err(error) => Body::Failed(error),
-                        }
-                    },
-                )));
+            let bodies =
+                futures::future::join_all(run.iter().zip(kept).map(|(object, kept)| async move {
+                    match kept {
+                        Ok(Some(kept)) => Body::Kept(kept),
+                        Ok(None) => Body::Read(
+                            fyrr_reader::storage::Held::read(store, &object.location).await,
+                        ),
+                        Err(error) => Body::Failed(error),
+                    }
+                }))
+                .await;
             let mut to_put = Vec::new();
             let step: Result<()> = (|| {
                 for (object, body) in run.iter().zip(bodies) {
@@ -431,7 +435,7 @@ impl Preparation<'_> {
     /// The IDs of the content on the chain the content cursor confirmed, from
     /// its last envelope back to one a publication took. A link that no
     /// listing showed is read by ID and added to `own_content`.
-    fn chain_content(
+    async fn chain_content(
         &self,
         cursor: &CursorState,
         unlisted: bool,
@@ -443,11 +447,13 @@ impl Preparation<'_> {
         let state = if self.kind == SyncKind::Content {
             Some(cursor.clone())
         } else {
-            match self.rt.block_on(crate::sync_lease::CursorLease::peek(
+            match crate::sync_lease::CursorLease::peek(
                 self.config,
                 &self.source.id,
                 SyncKind::Content,
-            )) {
+            )
+            .await
+            {
                 // A broken content chain holds its content, not another read.
                 Err(WriterError::CursorInvalid) if unlisted => None,
                 state => state?,
@@ -475,10 +481,7 @@ impl Preparation<'_> {
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
             let envelope = match cached {
                 Some((_, held)) => held.value,
-                None => match self
-                    .rt
-                    .block_on(crate::commit::stored_link(store, root, &id))
-                {
+                None => match crate::commit::stored_link(store, root, &id).await {
                     Ok(Some(envelope)) => envelope,
                     Ok(None) => break,
                     Err(WriterError::PublicationInvalid) if unlisted => break,
@@ -502,19 +505,18 @@ impl Preparation<'_> {
 
     /// The cursor state, whether the kind is not due, and whether this read
     /// replaces a rejected generation that no complete read has ended.
-    pub(super) fn cursor_state(
+    pub(super) async fn cursor_state(
         &self,
         durable: &Pending,
         due: bool,
     ) -> Result<(CursorState, bool, bool)> {
-        let mut state = self.rt.block_on(self.lease.state())?;
+        let mut state = self.lease.state().await?;
         let interval = interval(self.source, self.kind);
         if let Some((id, generation)) = &durable.rewind {
             let (store, root) = fyrr_reader::storage::namespace_store(self.config)?;
             let path = root.join("rejections").join(format!("{id}.json"));
-            let marker: RejectionMarker = self
-                .rt
-                .block_on(fyrr_reader::storage::read_contract(store.as_ref(), &path))?;
+            let marker: RejectionMarker =
+                fyrr_reader::storage::read_contract(store.as_ref(), &path).await?;
             if &marker.envelope_id != id {
                 return Err(WriterError::PublicationInvalid);
             }
@@ -525,7 +527,7 @@ impl Preparation<'_> {
             state.rejection_generation = generation
                 .checked_add(1)
                 .ok_or(WriterError::RejectionGenerationOverflow)?;
-            self.rt.block_on(self.lease.write(state.clone()))?;
+            self.lease.write(state.clone()).await?;
         }
         let replaces = recovering(self.kind, &state);
         if due && durable.rewind.is_none() && !replaces && within_interval(&state, interval) {
@@ -551,10 +553,9 @@ mod tests {
     use super::*;
     use crate::scratch::index::Evidence;
 
-    #[test]
-    fn command_cache_discards_bodies_when_head_identity_changes() {
+    #[tokio::test]
+    async fn command_cache_discards_bodies_when_head_identity_changes() {
         let (config, root) = crate::lease::tests::local_config("preparation-evidence");
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let mut head: ServingHead = serde_json::from_str(include_str!(
             "../../../../../fixtures/contracts/serving-head/head.json"
         ))
@@ -564,14 +565,14 @@ mod tests {
         let mut cache = CommandCache::default();
         // A pass that only asks what was published, as one that finds the kind
         // not due, creates no index.
-        cache.refresh(&config, &rt, &head).unwrap();
-        cache.published(&config, &rt, &head).unwrap();
+        cache.refresh(&config, &head).await.unwrap();
+        cache.published(&config, &head).await.unwrap();
         assert!(cache.snapshot.as_ref().unwrap().index.is_none());
         let index = cache.index(&config).unwrap();
         index.put(Evidence::Preparation, "body", &1).unwrap();
         // The lease and its renewal are not what is served: the same index.
         head.updated_at += chrono::TimeDelta::seconds(1);
-        cache.refresh(&config, &rt, &head).unwrap();
+        cache.refresh(&config, &head).await.unwrap();
         let index = cache.index(&config).unwrap();
         assert_eq!(
             index.get::<u64>(Evidence::Preparation, "body").unwrap(),
@@ -588,7 +589,7 @@ mod tests {
         index.put(Evidence::Preparation, "body", &1).unwrap();
         // Another head: another index.
         head.incarnation.push('x');
-        cache.refresh(&config, &rt, &head).unwrap();
+        cache.refresh(&config, &head).await.unwrap();
         assert!(cache.snapshot.as_ref().unwrap().index.is_none());
         let index = cache.index(&config).unwrap();
         assert_eq!(
@@ -602,8 +603,8 @@ mod tests {
 
     /// An envelope body is taken from the index only while its object is
     /// the one the index read: one written again since is refused.
-    #[test]
-    fn an_envelope_written_again_since_it_was_read_is_refused() {
+    #[tokio::test]
+    async fn an_envelope_written_again_since_it_was_read_is_refused() {
         use object_store::ObjectStoreExt;
         let (_, root) = crate::lease::tests::local_config("rewritten-envelope");
         let config = fyrr_core::config::parse(&format!(
@@ -616,21 +617,15 @@ mod tests {
         ))
         .unwrap()
         .config;
-        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
-        rt.block_on(crate::commit::create(&config)).unwrap();
-        let lease = rt
-            .block_on(crate::sync_lease::CursorLease::acquire(
-                &config,
-                "own",
-                SyncKind::Content,
-            ))
+        crate::commit::create(&config).await.unwrap();
+        let lease = crate::sync_lease::CursorLease::acquire(&config, "own", SyncKind::Content)
+            .await
             .unwrap();
         let credentials = Vec::new();
         let preparation = Preparation {
             config: &config,
             source: &config.sources[0],
             kind: SyncKind::Content,
-            rt: &rt,
             lease: &lease,
             credentials: &credentials,
             revision_orders: true,
@@ -653,23 +648,25 @@ mod tests {
         let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
         let path = namespace.clone().join("envelopes").join("written.json");
         let second = namespace.clone().join("envelopes").join("written-2.json");
-        let put = |target: &Path| {
-            rt.block_on(store.put(target, fyrr_core::write_contract(&envelope).into()))
+        let put = async |target: &Path| {
+            store
+                .put(target, fyrr_core::write_contract(&envelope).into())
+                .await
                 .unwrap()
         };
-        put(&path);
-        put(&second);
-        let head = rt
-            .block_on(fyrr_reader::storage::optional_head(&config))
+        put(&path).await;
+        put(&second).await;
+        let head = fyrr_reader::storage::optional_head(&config)
+            .await
             .unwrap()
             .unwrap();
         let mut cache = CommandCache::default();
-        assert!(preparation.scan(&mut cache, &head).is_ok());
+        assert!(preparation.scan(&mut cache, &head).await.is_ok());
         // Both envelopes in the fetched run are cached in one batched transaction.
         assert_eq!(cache.index(&config).unwrap().page_count_queries(), 1);
-        put(&path);
+        put(&path).await;
         assert_eq!(
-            preparation.scan(&mut cache, &head).err(),
+            preparation.scan(&mut cache, &head).await.err(),
             Some(WriterError::RestoreHistoryIdentityChanged)
         );
         assert!(cache.index(&config).unwrap().is_valid());
@@ -690,20 +687,22 @@ mod tests {
             wrong_ns.cursor.start.as_deref(),
             wrong_ns.lease_generation,
         );
-        rt.block_on(store.put(&bad, fyrr_core::write_contract(&wrong_ns).into()))
+        store
+            .put(&bad, fyrr_core::write_contract(&wrong_ns).into())
+            .await
             .unwrap();
         let mut partial_cache = CommandCache::default();
         assert_eq!(
-            preparation.scan(&mut partial_cache, &head).err(),
+            preparation.scan(&mut partial_cache, &head).await.err(),
             Some(WriterError::EnvelopeNamespaceInvalid)
         );
-        put(&path);
+        put(&path).await;
         assert_eq!(
-            preparation.scan(&mut partial_cache, &head).err(),
+            preparation.scan(&mut partial_cache, &head).await.err(),
             Some(WriterError::RestoreHistoryIdentityChanged)
         );
         drop(partial_cache);
-        rt.block_on(lease.release()).unwrap();
+        lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

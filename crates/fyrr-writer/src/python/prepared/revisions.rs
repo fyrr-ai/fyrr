@@ -363,11 +363,7 @@ pub(super) async fn source_counts(
 /// The published revisions of `source`, 256 roots a page. The scan is planned
 /// here, before the provider starts: a plan that fails ends the kind before
 /// anything of it is read or written.
-fn published_pages(
-    rt: &tokio::runtime::Runtime,
-    dataset: &lance::Dataset,
-    source: &str,
-) -> Result<RevisionStream> {
+async fn published_pages(dataset: &lance::Dataset, source: &str) -> Result<RevisionStream> {
     let mut scan = root_scan(
         dataset,
         source,
@@ -375,8 +371,9 @@ fn published_pages(
         RootSelection::PublishedFirst,
     )?;
     scan.batch_size(256);
-    Ok(rt
-        .block_on(scan.try_into_stream())?
+    Ok(scan
+        .try_into_stream()
+        .await?
         .map(|batch| {
             let batch = batch?;
             let roots = strings(&batch, "root_id")?;
@@ -394,14 +391,14 @@ fn published_pages(
 }
 
 impl Preparation<'_> {
-    pub(super) fn revision_stream(
+    pub(super) async fn revision_stream(
         &self,
         dataset: &Option<Arc<lance::Dataset>>,
         pending: &Arc<PendingRevisions>,
     ) -> Result<RevisionStream> {
         let revision_paths = &pending.paths;
         let mut revision_batches: RevisionStream = if let Some(dataset) = dataset.clone() {
-            published_pages(self.rt, &dataset, &self.source.id)?
+            published_pages(&dataset, &self.source.id).await?
         } else {
             futures::stream::empty().boxed()
         };
@@ -482,11 +479,10 @@ mod tests {
 
     /// A published scan whose plan fails fails before it is returned: before
     /// the provider starts and anything of the kind is written.
-    #[test]
-    fn a_published_scan_that_cannot_be_planned_fails_before_the_provider() {
+    #[tokio::test]
+    async fn a_published_scan_that_cannot_be_planned_fails_before_the_provider() {
         use arrow_array::RecordBatchIterator;
         use arrow_schema::{DataType, Field, Schema};
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let directory = std::env::temp_dir().join(format!("fyrr-plan-{}", std::process::id()));
         // Rows without `record_order` and `record_id`, which the scan's filter
         // names: Lance refuses the filter when it plans the scan.
@@ -499,14 +495,14 @@ mod tests {
         let rows =
             RecordBatch::try_new(schema.clone(), vec![column("s"), column("a"), column("r")])
                 .unwrap();
-        let dataset = rt
-            .block_on(lance::Dataset::write(
-                RecordBatchIterator::new([Ok(rows)], schema),
-                directory.join("rows").to_str().unwrap(),
-                None,
-            ))
-            .unwrap();
-        assert!(published_pages(&rt, &dataset, "s").is_err());
+        let dataset = lance::Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            directory.join("rows").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(published_pages(&dataset, "s").await.is_err());
         drop(dataset);
         let _ = std::fs::remove_dir_all(directory);
     }
@@ -932,11 +928,10 @@ mod tests {
     /// Null `root_id` or `source_revision` values in a published Lance dataset
     /// fail cleanly as `publication_invalid` in both `published_rows` and
     /// `published_pages` instead of returning empty strings or panicking.
-    #[test]
-    fn published_rows_and_pages_reject_null_root_id_and_revision() {
+    #[tokio::test]
+    async fn published_rows_and_pages_reject_null_root_id_and_revision() {
         use arrow_array::{RecordBatchIterator, UInt64Array};
         use arrow_schema::{DataType, Field, Schema};
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let directory =
             std::env::temp_dir().join(format!("fyrr-revisions-null-{}", std::process::id()));
         let schema = Arc::new(Schema::new(vec![
@@ -963,22 +958,22 @@ mod tests {
                 ],
             )
             .unwrap();
-            let dataset = rt
-                .block_on(lance::Dataset::write(
-                    RecordBatchIterator::new([Ok(batch)], schema.clone()),
-                    dir.to_str().unwrap(),
-                    None,
-                ))
-                .unwrap();
-            let mut stream = published_pages(&rt, &dataset, "s").unwrap();
-            let page = rt.block_on(stream.next()).unwrap();
+            let dataset = lance::Dataset::write(
+                RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                dir.to_str().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut stream = published_pages(&dataset, "s").await.unwrap();
+            let page = stream.next().await.unwrap();
             assert_eq!(
                 page.err(),
                 Some(WriterError::PublicationInvalid),
                 "published_pages {label}"
             );
             if root_val.is_some() {
-                let rows = rt.block_on(published_rows(Some(&dataset), "s", &["a".into()]));
+                let rows = published_rows(Some(&dataset), "s", &["a".into()]).await;
                 assert_eq!(
                     rows.err(),
                     Some(WriterError::PublicationInvalid),

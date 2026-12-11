@@ -5,7 +5,8 @@
 //! The length is checked against the bound of its kind before anything is
 //! allocated, so a corrupt or hostile length costs nothing.
 
-use std::io::{self, Read, Write};
+use std::io;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped with the Python side when the frames or messages change.
 pub(super) const PROTOCOL_VERSION: u64 = 1;
@@ -61,23 +62,29 @@ pub(super) enum WireError {
     Oversize,
 }
 
-pub(super) fn write_frame(stream: &mut impl Write, kind: Kind, payload: &[u8]) -> io::Result<()> {
+/// Writes the header and then the payload, without copying the payload.
+pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    kind: Kind,
+    payload: &[u8],
+) -> io::Result<()> {
     let length = u32::try_from(payload.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut frame = Vec::with_capacity(HEADER_LEN + payload.len());
-    frame.push(kind.byte());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(payload);
-    stream.write_all(&frame)
+    let mut header = [0u8; HEADER_LEN];
+    header[0] = kind.byte();
+    header[1..].copy_from_slice(&length.to_be_bytes());
+    stream.write_all(&header).await?;
+    stream.write_all(payload).await
 }
 
 /// Reads one frame whose payload is at most `bound(kind)` bytes.
-pub(super) fn read_frame(
-    stream: &mut impl Read,
+pub(super) async fn read_frame<R: AsyncRead + Unpin>(
+    stream: &mut R,
     bound: impl Fn(Kind) -> u64,
 ) -> Result<(Kind, Vec<u8>), WireError> {
     let mut header = [0u8; HEADER_LEN];
     stream
         .read_exact(&mut header)
+        .await
         .map_err(|_| WireError::Closed)?;
     let kind = Kind::parse(header[0]).ok_or(WireError::Malformed)?;
     let length = u64::from(u32::from_be_bytes([
@@ -92,6 +99,7 @@ pub(super) fn read_frame(
     let read = stream
         .take(length)
         .read_to_end(&mut payload)
+        .await
         .map_err(|_| WireError::Closed)?;
     if read as u64 != length {
         return Err(WireError::Closed);
@@ -105,6 +113,10 @@ pub(super) fn read_frame(
 #[cfg(fuzzing)]
 pub(super) mod fuzz {
     use super::*;
+    use std::io::Read;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::ReadBuf;
 
     const KINDS: [Kind; 5] = [
         Kind::Control,
@@ -126,10 +138,34 @@ pub(super) mod fuzz {
     pub const MALFORMED: u8 = 1;
     pub const OVERSIZE: u8 = 2;
 
+    struct SyncReader<'a, R>(&'a mut R);
+
+    impl<R: Read> AsyncRead for SyncReader<'_, R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let filled = self.0.read(buf.initialize_unfilled())?;
+            buf.advance(filled);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => unreachable!("sync fuzz stream never pends"),
+        }
+    }
+
     pub fn read(stream: &mut impl Read, bounds: [u64; 5]) -> Result<(u8, Vec<u8>), u8> {
-        read_frame(stream, |kind| {
+        let mut reader = SyncReader(stream);
+        poll_ready(read_frame(&mut reader, |kind| {
             bounds[KINDS.iter().position(|known| *known == kind).unwrap_or(0)]
-        })
+        }))
         .map(|(kind, payload)| (kind.byte(), payload))
         .map_err(|error| match error {
             WireError::Closed => CLOSED,
@@ -140,7 +176,7 @@ pub(super) mod fuzz {
 
     pub fn write(kind: u8, payload: &[u8]) -> Option<Vec<u8>> {
         let mut frame = Vec::new();
-        write_frame(&mut frame, Kind::parse(kind)?, payload).ok()?;
+        poll_ready(write_frame(&mut frame, Kind::parse(kind)?, payload)).ok()?;
         Some(frame)
     }
 }
@@ -149,8 +185,8 @@ pub(super) mod fuzz {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_length_over_the_bound_is_refused_before_any_payload_is_read() {
+    #[tokio::test]
+    async fn a_length_over_the_bound_is_refused_before_any_payload_is_read() {
         let mut frame = vec![b'A'];
         frame.extend_from_slice(&u32::MAX.to_be_bytes());
         frame.extend_from_slice(b"short");
@@ -158,31 +194,34 @@ mod tests {
             read_frame(&mut frame.as_slice(), |kind| match kind {
                 Kind::Rows => 1 << 20,
                 _ => 0,
-            }),
+            })
+            .await,
             Err(WireError::Oversize)
         );
         // Each kind has its own bound.
         let mut small = Vec::new();
-        write_frame(&mut small, Kind::Control, &[b' '; 100]).unwrap();
+        write_frame(&mut small, Kind::Control, &[b' '; 100])
+            .await
+            .unwrap();
         assert_eq!(
-            read_frame(&mut small.as_slice(), |_| 99),
+            read_frame(&mut small.as_slice(), |_| 99).await,
             Err(WireError::Oversize)
         );
-        assert!(read_frame(&mut small.as_slice(), |_| 100).is_ok());
+        assert!(read_frame(&mut small.as_slice(), |_| 100).await.is_ok());
     }
 
-    #[test]
-    fn an_unknown_kind_and_a_truncated_payload_are_refused() {
+    #[tokio::test]
+    async fn an_unknown_kind_and_a_truncated_payload_are_refused() {
         assert_eq!(
-            read_frame(&mut &b"X\0\0\0\0"[..], |_| 10),
+            read_frame(&mut &b"X\0\0\0\0"[..], |_| 10).await,
             Err(WireError::Malformed)
         );
         assert_eq!(
-            read_frame(&mut &b"J\0\0\0\x05abc"[..], |_| 10),
+            read_frame(&mut &b"J\0\0\0\x05abc"[..], |_| 10).await,
             Err(WireError::Closed)
         );
         assert_eq!(
-            read_frame(&mut &b"J\0\0"[..], |_| 10),
+            read_frame(&mut &b"J\0\0"[..], |_| 10).await,
             Err(WireError::Closed)
         );
     }

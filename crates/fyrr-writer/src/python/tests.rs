@@ -95,7 +95,7 @@ struct Scripted {
 }
 
 impl Scripted {
-    fn start(mode: &str) -> Result<Self, StartError> {
+    async fn start(mode: &str) -> Result<Self, StartError> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let log = std::env::temp_dir().join(format!(
             "fyrr-peer-{}-{}.log",
@@ -107,7 +107,7 @@ impl Scripted {
             ("FAKE_MODE".to_owned(), mode.to_owned()),
             ("FAKE_LOG".to_owned(), log.display().to_string()),
         ];
-        let host = Host::launch(python(), &["-P", "-c", PEER], &environment, &[])?;
+        let host = Host::launch(python(), &["-P", "-c", PEER], &environment, &[]).await?;
         Ok(Self { host, log })
     }
 }
@@ -129,9 +129,9 @@ fn bounds(max_bytes: u64, rows: Rows) -> Bounds {
     Bounds { max_bytes, rows }
 }
 
-#[test]
-fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_code() {
-    let error = Scripted::start("other-protocol").err().unwrap();
+#[tokio::test]
+async fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_code() {
+    let error = Scripted::start("other-protocol").await.err().unwrap();
     assert_eq!(
         error,
         StartError::ProtocolMismatch {
@@ -145,7 +145,7 @@ fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_code() {
         "{message}"
     );
     // A version that does not look like one is never printed.
-    let error = Scripted::start("garbled-version").err().unwrap();
+    let error = Scripted::start("garbled-version").await.err().unwrap();
     assert_eq!(
         error,
         StartError::ProtocolMismatch {
@@ -169,15 +169,15 @@ fn the_handshake_refuses_another_protocol_and_names_the_sdk_as_a_closed_code() {
     assert_eq!(super::host_error_from_result(br#"{"providers":[]}"#), None);
 }
 
-#[test]
-fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_host() {
+#[tokio::test]
+async fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_host() {
     // HOME is in this process's environment, so a host would inherit it, as it
     // would the old value of a credential whose name is also exported here.
     assert!(std::env::var_os("HOME").is_some());
     // Names of the configured lengths are taken by the real host.
     let credentials = ["HOME".to_owned(), "N".repeat(129), "N".repeat(256)]
         .map(|name| (name, "SECRET-VALUE".to_owned()));
-    let mut host = Host::start_with(python(), &credentials).unwrap();
+    let mut host = Host::start_with(python(), &credentials).await.unwrap();
     let environ = std::fs::read(format!("/proc/{}/environ", host.pid())).unwrap();
     assert!(!environ.windows(12).any(|window| window == b"SECRET-VALUE"));
     assert!(
@@ -188,6 +188,7 @@ fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_
     // The host is alive and serves requests after it took them.
     assert!(
         host.document(&serde_json::json!({"t": "inventory"}))
+            .await
             .is_ok()
     );
     // What the host would refuse is refused before one is started, and not named.
@@ -206,6 +207,7 @@ fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_
         ("LD_PRELOAD", "SECRET-VALUE"),
     ] {
         let error = Host::start_with(python(), &[(name.to_owned(), value.to_owned())])
+            .await
             .err()
             .unwrap();
         assert_eq!(error, StartError::Failed);
@@ -216,8 +218,8 @@ fn credentials_reach_the_provider_only_through_the_socket_and_bad_ones_start_no_
 /// The SDK imports pyarrow only for content, so the host looks for it first: an
 /// environment without it ends at start, as one without the SDK does, and not
 /// at the first content read.
-#[test]
-fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
+#[tokio::test]
+async fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
     let shadow = std::env::temp_dir().join(format!("fyrr-no-pyarrow-{}", std::process::id()));
     std::fs::create_dir_all(&shadow).unwrap();
     // Site-packages leave the path; the SDK stays, through its `.pth` entry.
@@ -231,15 +233,17 @@ fn an_interpreter_without_pyarrow_ends_at_start_as_one_without_the_sdk() {
         shadow.to_string_lossy().into_owned(),
     )];
     let error = Host::launch(python(), &entry(MIN_PYTHON), &environment, &[])
+        .await
         .err()
         .unwrap();
     std::fs::remove_dir_all(&shadow).unwrap();
     assert_eq!(error, StartError::SdkUnavailable);
 }
 
-#[test]
-fn an_interpreter_older_than_the_minimum_ends_at_the_version_check_and_says_so() {
+#[tokio::test]
+async fn an_interpreter_older_than_the_minimum_ends_at_the_version_check_and_says_so() {
     let error = Host::launch(python(), &entry((99, 0)), &[], &[])
+        .await
         .err()
         .unwrap();
     assert_eq!(error, StartError::PythonUnavailable);
@@ -251,23 +255,27 @@ fn an_interpreter_older_than_the_minimum_ends_at_the_version_check_and_says_so()
     );
 }
 
-#[test]
-fn a_batch_header_over_the_envelope_and_its_slack_is_refused_unread() {
+#[tokio::test]
+async fn a_batch_header_over_the_envelope_and_its_slack_is_refused_unread() {
     // Under the envelope a header of any size passes (`incremental.rs` sends a
     // members snapshot of several megabytes); over it, and its framing slack,
     // the frame is refused unread, whether or not rows are allowed.
     for rows in [Rows::Forbidden, Rows::AtMost(10)] {
-        let mut peer = Scripted::start("header-over").unwrap();
-        let mut run = peer.host.run("{}", SyncKind::Members, None, false).unwrap();
+        let mut peer = Scripted::start("header-over").await.unwrap();
+        let mut run = peer
+            .host
+            .run("{}", SyncKind::Members, None, false)
+            .await
+            .unwrap();
         assert_eq!(
-            run.next(bounds(4 * MIB, rows), None).unwrap_err(),
+            run.next(bounds(4 * MIB, rows), None).await.unwrap_err(),
             Failure::Batch
         );
     }
 }
 
-#[test]
-fn frames_over_their_bound_and_unusable_rows_are_batch_failures() {
+#[tokio::test]
+async fn frames_over_their_bound_and_unusable_rows_are_batch_failures() {
     for (mode, bounds, failure) in [
         // A length of four gigabytes is refused without reading or allocating it.
         ("huge-frame", bounds(MIB, Rows::AtMost(100)), Failure::Batch),
@@ -296,14 +304,18 @@ fn frames_over_their_bound_and_unusable_rows_are_batch_failures() {
             Failure::Tuple,
         ),
     ] {
-        let mut peer = Scripted::start(mode).unwrap();
-        let mut run = peer.host.run("{}", SyncKind::Content, None, false).unwrap();
-        assert_eq!(run.next(bounds, None).unwrap_err(), failure, "{mode}");
+        let mut peer = Scripted::start(mode).await.unwrap();
+        let mut run = peer
+            .host
+            .run("{}", SyncKind::Content, None, false)
+            .await
+            .unwrap();
+        assert_eq!(run.next(bounds, None).await.unwrap_err(), failure, "{mode}");
     }
 }
 
-#[test]
-fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
+#[tokio::test]
+async fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
     use WriterError as W;
     for (policy, errors, mode, expected) in [
         (
@@ -368,7 +380,7 @@ fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             W::BatchRowsExceedLimit,
         ),
     ] {
-        let mut peer = Scripted::start(mode).unwrap();
+        let mut peer = Scripted::start(mode).await.unwrap();
         let kind = if matches!(policy, RowPolicy::Required) {
             SyncKind::Content
         } else {
@@ -388,11 +400,12 @@ fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
             &mut checker,
             policy,
             errors,
-            |_, _| {
+            async |_, _| {
                 delivered += 1;
                 Ok(())
             },
-        );
+        )
+        .await;
         let Err(error) = result else {
             panic!("{mode}: an invalid provider batch was accepted");
         };
@@ -401,8 +414,8 @@ fn the_row_and_error_policies_map_each_failure_to_its_own_diagnostic() {
     }
 }
 
-#[test]
-fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers() {
+#[tokio::test]
+async fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers() {
     for (mode, expected) in [
         ("invalid-batch", Err(Diagnostic::BatchRejected)),
         ("provider-error", Err(Diagnostic::ProviderFailure)),
@@ -412,7 +425,7 @@ fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers() {
         ("huge-frame", Err(Diagnostic::BatchRejected)),
         ("empty", Ok(())),
     ] {
-        let mut peer = Scripted::start(mode).unwrap();
+        let mut peer = Scripted::start(mode).await.unwrap();
         let mut checker = checker(SyncKind::Content, 1);
         let request = Request {
             source_json: "{}",
@@ -426,17 +439,22 @@ fn a_dry_run_maps_failures_to_worker_diagnostics_and_runs_empty_providers() {
             &mut checker,
             RowPolicy::Optional,
             ErrMap::DRY_RUN,
-            |_, _| Ok(()),
-        );
+            async |_, _| Ok(()),
+        )
+        .await;
         assert_eq!(outcome, expected, "{mode}");
     }
 }
 
-#[test]
-fn a_host_that_hangs_in_cleanup_is_killed_and_leaves_no_process() {
-    let mut peer = Scripted::start("hang-on-eof").unwrap();
-    let mut run = peer.host.run("{}", SyncKind::Content, None, false).unwrap();
-    let _ = run.next(bounds(MIB, Rows::Forbidden), None);
+#[tokio::test]
+async fn a_host_that_hangs_in_cleanup_is_killed_and_leaves_no_process() {
+    let mut peer = Scripted::start("hang-on-eof").await.unwrap();
+    let mut run = peer
+        .host
+        .run("{}", SyncKind::Content, None, false)
+        .await
+        .unwrap();
+    let _ = run.next(bounds(MIB, Rows::Forbidden), None).await;
     // Ending the host sends end-of-file; the peer then never exits by itself.
     let started = std::time::Instant::now();
     let log = peer.log.clone();

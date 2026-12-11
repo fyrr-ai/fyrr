@@ -27,29 +27,50 @@ use host::Host;
 pub(crate) use host::StartError;
 pub(crate) use prepared::served_identity;
 
+/// A provider [`Host`] for a discovery worker (`discover` and `metadata`),
+/// which runs outside the writer's runtime, with a runtime of its own.
+#[derive(Debug)]
+pub(crate) struct DiscoveryHost {
+    // Dropped before `runtime` so `Host::drop` runs while the reactor is alive.
+    host: Host,
+    runtime: tokio::runtime::Runtime,
+}
+
 /// Starts a provider host and runs `body` with it; the host ends with it.
-pub(crate) fn with_host<R>(
+pub(crate) async fn with_host<R>(
     credentials: &Credentials,
-    body: impl FnOnce(&mut Host) -> Result<R, String>,
+    body: impl AsyncFnOnce(&mut Host) -> Result<R, String>,
 ) -> Result<R, String> {
-    body(&mut Host::start(credentials).map_err(|error| error.to_string())?)
+    body(
+        &mut Host::start(credentials)
+            .await
+            .map_err(|error| error.to_string())?,
+    )
+    .await
 }
 
 /// Starts a provider host for a discovery worker, which reports why it could
 /// not as a closed code.
-pub(crate) fn start_host() -> Result<Host, StartError> {
-    Host::start(&[])
+pub(crate) fn start_host() -> Result<DiscoveryHost, StartError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|_| StartError::Failed)?;
+    let host = runtime.block_on(Host::start(&[]))?;
+    Ok(DiscoveryHost { host, runtime })
 }
 
 /// Runs one sync kind of one source in a host of its own and checks every
 /// batch at the boundary.
-pub(crate) fn run_kind(
+pub(crate) async fn run_kind(
     credentials: &Credentials,
     source_json: &str,
     kind: SyncKind,
     checker: &mut BatchChecker,
 ) -> Result<(), Diagnostic> {
-    let mut host = Host::start(credentials).map_err(|_| Diagnostic::ProviderFailure)?;
+    let mut host = Host::start(credentials)
+        .await
+        .map_err(|_| Diagnostic::ProviderFailure)?;
     let request = driver::Request {
         source_json,
         kind,
@@ -62,8 +83,9 @@ pub(crate) fn run_kind(
         checker,
         driver::RowPolicy::Optional,
         driver::ErrMap::DRY_RUN,
-        |_, _| Ok(()),
+        async |_, _| Ok(()),
     )
+    .await
 }
 
 /// The result a discovery worker sends when its host cannot start: the closed
@@ -87,25 +109,35 @@ pub(crate) fn host_error_from_result(result: &[u8]) -> Option<StartError> {
 }
 
 /// Enumerates entry points without importing or executing providers.
-pub(crate) fn inventory(host: &mut Host) -> Result<String, String> {
-    host.document(&serde_json::json!({"t": "inventory"}))
+pub(crate) fn inventory(host: &mut DiscoveryHost) -> Result<String, String> {
+    host.runtime
+        .block_on(host.host.document(&serde_json::json!({"t": "inventory"})))
 }
 
 /// Loads metadata for exactly one entry point.
-pub(crate) fn discover_provider(host: &mut Host, name: &str) -> Result<String, String> {
+pub(crate) fn discover_provider(host: &mut DiscoveryHost, name: &str) -> Result<String, String> {
+    host.runtime
+        .block_on(discover_provider_async(&mut host.host, name))
+}
+
+async fn discover_provider_async(host: &mut Host, name: &str) -> Result<String, String> {
     host.document(&serde_json::json!({"t": "discover", "name": name}))
+        .await
 }
 
 /// The metadata of the provider of `source` (`index` locates it in the file),
 /// checked as `fyrr config check` checks it: parsed metadata may belong to a
 /// refused provider, so no kind runs until the source matches it.
-pub(crate) fn checked_provider(
+pub(crate) async fn checked_provider(
     host: &mut Host,
     index: usize,
     source: &fyrr_core::config::SourceConfig,
 ) -> Result<crate::providers::Discovery, String> {
-    let discovery =
-        crate::providers::parse_discovery(discover_provider(host, &source.provider)?.as_bytes())?;
+    let discovery = crate::providers::parse_discovery(
+        discover_provider_async(host, &source.provider)
+            .await?
+            .as_bytes(),
+    )?;
     if crate::providers::check_source(index, source, &discovery)
         .iter()
         .any(|issue| issue.severity == fyrr_core::config::Severity::Error)
@@ -141,7 +173,7 @@ pub(crate) fn prepared_sync(
     runtime: &std::sync::Arc<tokio::runtime::Runtime>,
 ) -> std::process::ExitCode {
     use fyrr_core::connector::SyncKind;
-    let result = (|| -> Result<PreparedReport> {
+    let result = runtime.block_on(async {
         let (index, source) = loaded
             .config
             .sources
@@ -151,9 +183,9 @@ pub(crate) fn prepared_sync(
             .ok_or(WriterError::SourceInvalid)?;
         // Whether the provider delivers permissions through its own stream, and
         // whether it may state a revision order.
-        let (kinds, permission_stream, revision_orders) = with_host(credentials, |host| {
+        let (kinds, permission_stream, revision_orders) = with_host(credentials, async |host| {
             // The checks of a dry run, before any kind runs, serve jobs included.
-            let discovery = checked_provider(host, index, source)?;
+            let discovery = checked_provider(host, index, source).await?;
             let info = discovery
                 .find(&source.provider)
                 .and_then(|p| p.info.as_ref())
@@ -165,6 +197,7 @@ pub(crate) fn prepared_sync(
                 info.revision_orders,
             ))
         })
+        .await
         .map_err(|_| WriterError::ProviderInvalid)?;
         let mut reports = Vec::new();
         let mut cache = prepared::CommandCache::default();
@@ -177,17 +210,18 @@ pub(crate) fn prepared_sync(
                 revision_orders,
             };
             reports.push(
-                prepared_kind(loaded, source_id, run, &mut cache, credentials, runtime)
+                prepared_kind(loaded, source_id, run, &mut cache, credentials)
+                    .await
                     .unwrap_or_else(|error| KindOutcome::failed(kind, error)),
             );
         }
-        Ok(PreparedReport {
+        Ok::<PreparedReport, WriterError>(PreparedReport {
             source_id: source_id.to_owned(),
             next_due: reports.iter().filter_map(|kind| kind.next_due).min(),
             kinds: Some(reports),
             error: None,
         })
-    })();
+    });
     let report = result.unwrap_or_else(|error| PreparedReport {
         source_id: source_id.to_owned(),
         kinds: None,

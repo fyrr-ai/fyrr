@@ -640,8 +640,9 @@ pub(crate) fn worker_sync(
     source_id: &str,
     kinds: &[SyncKind],
     credentials: &Credentials,
+    runtime: &tokio::runtime::Runtime,
 ) -> ExitCode {
-    let report = sync_source(loaded, source_id, kinds, credentials);
+    let report = runtime.block_on(sync_source(loaded, source_id, kinds, credentials));
     let sent = serde_json::to_vec(&report)
         .ok()
         .is_some_and(|bytes| worker::send(&bytes).is_ok());
@@ -652,7 +653,7 @@ pub(crate) fn worker_sync(
     }
 }
 
-fn sync_source(
+async fn sync_source(
     loaded: &LoadedConfig,
     source_id: &str,
     kinds: &[SyncKind],
@@ -673,9 +674,12 @@ fn sync_source(
     let limits = Limits::for_source(config, source);
     // The discovery host ends with this call, before any kind starts its own:
     // at most one Python process per worker runs at a time.
-    let checked = python::with_host(credentials, |host| {
-        python::checked_provider(host, index, source).map(drop)
-    });
+    let checked = python::with_host(credentials, async |host| {
+        python::checked_provider(host, index, source)
+            .await
+            .map(drop)
+    })
+    .await;
     if checked.is_err() {
         return SourceReport {
             kinds: Vec::new(),
@@ -683,19 +687,22 @@ fn sync_source(
         };
     }
     let source_json = source_json(source, limits);
-    let kinds = kinds
-        .iter()
-        .map(|&kind| {
-            let mut checker = BatchChecker::new(&source.id, kind, limits, None);
-            let error = python::run_kind(credentials, &source_json, kind, &mut checker).err();
-            KindReport {
-                kind,
-                stats: checker.stats,
-                error,
-            }
-        })
-        .collect();
-    SourceReport { kinds, error: None }
+    let mut reports = Vec::with_capacity(kinds.len());
+    for &kind in kinds {
+        let mut checker = BatchChecker::new(&source.id, kind, limits, None);
+        let error = python::run_kind(credentials, &source_json, kind, &mut checker)
+            .await
+            .err();
+        reports.push(KindReport {
+            kind,
+            stats: checker.stats,
+            error,
+        });
+    }
+    SourceReport {
+        kinds: reports,
+        error: None,
+    }
 }
 
 /// Real preparation shares the existing source-isolated worker supervisor.

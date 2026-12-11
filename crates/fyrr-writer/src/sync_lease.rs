@@ -77,47 +77,39 @@ fn follow(state: &mut CursorState, log: crate::commit::ChainLog) -> Result<()> {
 }
 
 impl CursorLease {
-    pub(crate) fn with<T, E>(
-        rt: &tokio::runtime::Runtime,
+    pub(crate) async fn with<T, E, F, Fut>(
         config: &Config,
         source: &str,
         kind: SyncKind,
-        body: impl FnOnce(&Arc<Self>) -> Result<T, E>,
-    ) -> Result<T, ScopeError<E>> {
-        struct RenewalGuard<'a> {
-            rt: &'a tokio::runtime::Runtime,
-            renewal: Option<crate::lease::Renewal>,
-        }
-        impl Drop for RenewalGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(renewal) = self.renewal.take() {
-                    // Signal stop immediately and give the task a short bounded
-                    // chance to exit without blocking unwind on stalled I/O.
-                    let _ = self.rt.block_on(async {
-                        tokio::time::timeout(Duration::from_millis(50), renewal.stop()).await
-                    });
-                }
-            }
-        }
-        let lease = rt
-            .block_on(Self::acquire(config, source, kind))
+        body: F,
+    ) -> Result<T, ScopeError<E>>
+    where
+        F: FnOnce(Arc<Self>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        let lease = Self::acquire(config, source, kind)
+            .await
             .map_err(ScopeError::Lease)?;
-        let renewal = {
-            let _entered = rt.enter();
-            lease.keepalive()
-        };
-        let mut guard = RenewalGuard {
-            rt,
-            renewal: Some(renewal),
-        };
-        let result = body(&lease);
-        let renewal = guard.renewal.take();
-        let release = rt.block_on(async {
-            if let Some(renewal) = renewal {
-                renewal.stop().await?;
+        let renewal = lease.keepalive();
+        let lease_for_body = lease.clone();
+        let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async move {
+            body(lease_for_body).await
+        }))
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                // Signal stop immediately and give the task a short bounded
+                // chance to exit without blocking unwind on stalled I/O.
+                let _ = tokio::time::timeout(Duration::from_millis(50), renewal.stop()).await;
+                std::panic::resume_unwind(payload);
             }
+        };
+        let release = async {
+            renewal.stop().await?;
             lease.release().await
-        });
+        }
+        .await;
         if result.is_ok() {
             release.map_err(ScopeError::Lease)?;
         }
@@ -619,10 +611,9 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "real cursor lease and RustFS; scripts/ci"]
-    fn scoped_cursor_lease_preserves_error_priority_on_storage() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
+    async fn scoped_cursor_lease_preserves_error_priority_on_storage() {
         let mut config = fyrr_core::config::parse(
             "[namespace]\nname='cursor-scope'\n[storage]\nuri='s3://cursor-scope'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
         ).unwrap().config;
@@ -632,27 +623,25 @@ pub(crate) mod tests {
             fyrr_core::clock::now().timestamp_nanos_opt().unwrap(),
         ));
         config.storage.uri = format!("file://{}", root.display());
-        rt.block_on(crate::lease::tests::put_head(&config));
+        crate::lease::tests::put_head(&config).await;
         for (index, (operation_failed, release_failed)) in
             [(false, false), (true, false), (false, true), (true, true)]
                 .into_iter()
                 .enumerate()
         {
             let result = CursorLease::with(
-                &rt,
                 &config,
                 &format!("source-{index}"),
                 SyncKind::Members,
-                |lease| {
+                |lease| async move {
                     if release_failed {
-                        let mut state = rt.block_on(lease.state()).unwrap();
+                        let mut state = lease.state().await.unwrap();
                         state.cursor = Some("changed".into());
-                        rt.block_on(
-                            lease
-                                .store
-                                .put(&lease.path, fyrr_core::write_contract(&state).into()),
-                        )
-                        .unwrap();
+                        lease
+                            .store
+                            .put(&lease.path, fyrr_core::write_contract(&state).into())
+                            .await
+                            .unwrap();
                     }
                     if operation_failed {
                         Err(WriterError::ProviderFailure)
@@ -660,7 +649,8 @@ pub(crate) mod tests {
                         Ok(())
                     }
                 },
-            );
+            )
+            .await;
             let expected = if operation_failed {
                 Err(ScopeError::Operation(WriterError::ProviderFailure))
             } else if release_failed {
@@ -1207,12 +1197,20 @@ pub(crate) mod tests {
         rt.block_on(crate::lease::tests::put_head(&config));
         let weak = std::sync::OnceLock::new();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = CursorLease::with(&rt, &config, "panic", SyncKind::Members, |lease| {
-                weak.set(Arc::downgrade(lease)).unwrap();
-                panic!("simulated worker panic");
-                #[allow(unreachable_code)]
-                Ok::<(), WriterError>(())
-            });
+            let _ = rt.block_on(CursorLease::with(
+                &config,
+                "panic",
+                SyncKind::Members,
+                |lease| {
+                    weak.set(Arc::downgrade(&lease)).unwrap();
+                    async move {
+                        let _keep = lease;
+                        panic!("simulated worker panic");
+                        #[allow(unreachable_code)]
+                        Ok::<(), WriterError>(())
+                    }
+                },
+            ));
         }));
         assert!(panicked.is_err());
         assert_eq!(

@@ -27,10 +27,10 @@ use arrow_array::RecordBatch;
 use fyrr_core::connector::SyncKind;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use tokio::net::UnixStream;
 
 // Exception names and frames can contain supplied values.
 pub(super) const PYTHON_FAILURE: &str = "Python failure";
@@ -298,11 +298,12 @@ enum Message {
 }
 
 /// What a prepared run lets the provider ask the worker for.
-pub(super) trait Revisions {
+#[async_trait::async_trait]
+pub(super) trait Revisions: Send {
     /// The revisions of `roots`; `None` fails the provider's call.
-    fn lookup(&mut self, roots: &[String]) -> Option<BTreeMap<String, String>>;
+    async fn lookup(&mut self, roots: &[String]) -> Option<BTreeMap<String, String>>;
     /// The next page of published revisions, empty at the end; `None` fails the call.
-    fn next(&mut self) -> Option<Vec<(String, String)>>;
+    async fn next(&mut self) -> Option<Vec<(String, String)>>;
 }
 
 /// What a run's batches may carry.
@@ -348,13 +349,13 @@ impl Host {
     /// environment the host inherits, so neither a value this process also
     /// exports under such a name nor the credential is in the host's initial
     /// environment (`/proc/<pid>/environ`).
-    pub(super) fn start(credentials: &[(String, String)]) -> Result<Self, StartError> {
+    pub(super) async fn start(credentials: &[(String, String)]) -> Result<Self, StartError> {
         let python = interpreter::resolve().map_err(|_| StartError::PythonUnavailable)?;
-        Self::start_with(python, credentials)
+        Self::start_with(python, credentials).await
     }
 
     /// [`Host::start`] with the interpreter chosen by the caller, which tests use.
-    pub(super) fn start_with(
+    pub(super) async fn start_with(
         python: std::path::PathBuf,
         credentials: &[(String, String)],
     ) -> Result<Self, StartError> {
@@ -362,33 +363,38 @@ impl Host {
             return Err(StartError::Failed);
         }
         let names: Vec<&str> = credentials.iter().map(|(name, _)| name.as_str()).collect();
-        let mut host = Self::spawn(python, &entry(MIN_PYTHON), &[], &names)?;
-        host.set_environment(credentials)?;
+        let mut host = Self::spawn(python, &entry(MIN_PYTHON), &[], &names).await?;
+        host.set_environment(credentials).await?;
         Ok(host)
     }
 
     /// [`Host::spawn`] for tests, which script a peer and pass it
     /// `environment`; a production host gets none beyond its credentials.
     #[cfg(test)]
-    pub(super) fn launch<S: AsRef<std::ffi::OsStr>>(
+    pub(super) async fn launch<S: AsRef<std::ffi::OsStr>>(
         python: std::path::PathBuf,
         entry: &[S],
         environment: &[(String, String)],
         unset: &[&str],
     ) -> Result<Self, StartError> {
-        Self::spawn(python, entry, environment, unset)
+        Self::spawn(python, entry, environment, unset).await
     }
 
     /// Starts `python` with the arguments `entry`, whose stdin is the socket
     /// and whose environment is this process's, without the worker's own
     /// variables and without `unset`, plus `environment`.
-    fn spawn<S: AsRef<std::ffi::OsStr>>(
+    async fn spawn<S: AsRef<std::ffi::OsStr>>(
         python: std::path::PathBuf,
         entry: &[S],
         environment: &[(String, String)],
         unset: &[&str],
     ) -> Result<Self, StartError> {
-        let (stream, theirs) = UnixStream::pair().map_err(|_| StartError::Failed)?;
+        // Only this end is non-blocking, for Tokio: the host's stays blocking.
+        let (stream, theirs) = StdUnixStream::pair().map_err(|_| StartError::Failed)?;
+        stream
+            .set_nonblocking(true)
+            .map_err(|_| StartError::Failed)?;
+        let stream = UnixStream::from_std(stream).map_err(|_| StartError::Failed)?;
         let mut command = Command::new(python);
         command
             .args(entry)
@@ -413,7 +419,7 @@ impl Host {
             stream,
             broken: false,
         };
-        host.handshake()?;
+        host.handshake().await?;
         Ok(host)
     }
 
@@ -423,8 +429,8 @@ impl Host {
         self.child.id()
     }
 
-    fn handshake(&mut self) -> Result<(), StartError> {
-        match self.read_message() {
+    async fn handshake(&mut self) -> Result<(), StartError> {
+        match self.read_message().await {
             Ok(Message::Ready {
                 protocol: PROTOCOL_VERSION,
                 ..
@@ -455,14 +461,18 @@ impl Host {
 
     /// Sets the provider's credentials in the host's `os.environ`, before any
     /// provider code can run; [`acceptable`] has already checked them.
-    fn set_environment(&mut self, credentials: &[(String, String)]) -> Result<(), StartError> {
+    async fn set_environment(
+        &mut self,
+        credentials: &[(String, String)],
+    ) -> Result<(), StartError> {
         if credentials.is_empty() {
             return Ok(());
         }
         let variables: BTreeMap<_, _> = credentials.iter().cloned().collect();
         self.send(&serde_json::json!({"t": "environment", "variables": variables}))
+            .await
             .map_err(|_| StartError::Failed)?;
-        match self.read_message() {
+        match self.read_message().await {
             Ok(Message::EnvironmentSet) => Ok(()),
             _ => {
                 self.broken = true;
@@ -472,13 +482,16 @@ impl Host {
     }
 
     /// The JSON document of an `inventory` or `discover` request.
-    pub(crate) fn document(&mut self, request: &serde_json::Value) -> Result<String, String> {
-        self.send(request).map_err(|_| PYTHON_FAILURE.to_owned())?;
+    pub(crate) async fn document(&mut self, request: &serde_json::Value) -> Result<String, String> {
+        self.send(request)
+            .await
+            .map_err(|_| PYTHON_FAILURE.to_owned())?;
         let (kind, payload) = self
             .read(|kind| match kind {
                 Kind::Control | Kind::Document => CONTROL_MAX,
                 _ => 0,
             })
+            .await
             .map_err(|_| PYTHON_FAILURE.to_owned())?;
         match kind {
             Kind::Document => String::from_utf8(payload).map_err(|_| PYTHON_FAILURE.to_owned()),
@@ -488,7 +501,7 @@ impl Host {
 
     /// Opens a provider run of one source and kind; batches follow with
     /// [`Run::next`]. `revisions` makes the two revision callbacks available.
-    pub(super) fn run(
+    pub(super) async fn run(
         &mut self,
         source_json: &str,
         kind: SyncKind,
@@ -501,35 +514,40 @@ impl Host {
             "kind": kind.as_str(),
             "cursor": cursor,
             "revisions": revisions,
-        }))?;
-        match self.read_message()? {
+        }))
+        .await?;
+        match self.read_message().await? {
             Message::Started => Ok(Run { host: self }),
             Message::Failed => Err(Failure::Provider),
             _ => Err(self.out_of_step()),
         }
     }
 
-    fn send(&mut self, message: &serde_json::Value) -> Result<(), Failure> {
+    async fn send(&mut self, message: &serde_json::Value) -> Result<(), Failure> {
         let payload = serde_json::to_vec(message).map_err(|_| Failure::Tuple)?;
-        write_frame(&mut self.stream, Kind::Control, &payload).map_err(|_| {
-            self.broken = true;
-            Failure::Provider
-        })
+        write_frame(&mut self.stream, Kind::Control, &payload)
+            .await
+            .map_err(|_| {
+                self.broken = true;
+                Failure::Provider
+            })
     }
 
-    fn read(&mut self, bound: impl Fn(Kind) -> u64) -> Result<(Kind, Vec<u8>), Failure> {
-        read_frame(&mut self.stream, bound).map_err(|error| {
+    async fn read(&mut self, bound: impl Fn(Kind) -> u64) -> Result<(Kind, Vec<u8>), Failure> {
+        read_frame(&mut self.stream, bound).await.map_err(|error| {
             self.broken = true;
             error.into()
         })
     }
 
     /// The next frame, which must be a control message.
-    fn read_message(&mut self) -> Result<Message, Failure> {
-        let (kind, payload) = self.read(|kind| match kind {
-            Kind::Control => CONTROL_MAX,
-            _ => 0,
-        })?;
+    async fn read_message(&mut self) -> Result<Message, Failure> {
+        let (kind, payload) = self
+            .read(|kind| match kind {
+                Kind::Control => CONTROL_MAX,
+                _ => 0,
+            })
+            .await?;
         match (kind, serde_json::from_slice(&payload)) {
             (Kind::Control, Ok(message)) => Ok(message),
             _ => Err(self.out_of_step()),
@@ -586,7 +604,7 @@ impl Drop for Host {
                 host_start,
                 Some(Instant::now() + KILL_WAIT),
             );
-            let _ = self.stream.shutdown(Shutdown::Write);
+            let _ = rustix::net::shutdown(&self.stream, rustix::net::Shutdown::Write);
             let grace = if self.broken {
                 Duration::ZERO
             } else {
@@ -621,22 +639,24 @@ pub(super) struct Run<'h> {
 impl Run<'_> {
     /// The next batch, `None` when the provider is done. While the provider
     /// runs it may call back; `revisions` answers it.
-    pub(super) fn next(
+    pub(super) async fn next(
         &mut self,
         bounds: Bounds,
         mut revisions: Option<&mut dyn Revisions>,
     ) -> Result<Option<Item>, Failure> {
         let host = &mut *self.host;
-        host.send(&serde_json::json!({"t": "next"}))?;
+        host.send(&serde_json::json!({"t": "next"})).await?;
         // The configured envelope bounds every batch frame, whether or not the
         // batch has rows: a members snapshot is as large as it may be.
         let frame_bound = bounds.max_bytes.saturating_add(FRAME_SLACK);
         loop {
-            let (kind, payload) = host.read(|kind| match kind {
-                Kind::Control => CONTROL_MAX,
-                Kind::Header | Kind::Batch => frame_bound,
-                Kind::Document | Kind::Rows => 0,
-            })?;
+            let (kind, payload) = host
+                .read(|kind| match kind {
+                    Kind::Control => CONTROL_MAX,
+                    Kind::Header | Kind::Batch => frame_bound,
+                    Kind::Document | Kind::Rows => 0,
+                })
+                .await?;
             match kind {
                 Kind::Header => return Ok(Some(Item::new(payload, None, host)?)),
                 Kind::Batch => {
@@ -649,11 +669,13 @@ impl Run<'_> {
                         }
                         Rows::AtMost(max) => max,
                     };
-                    let (kind, rows) = host.read(|kind| match kind {
-                        Kind::Rows => frame_bound,
-                        Kind::Control => CONTROL_MAX,
-                        _ => 0,
-                    })?;
+                    let (kind, rows) = host
+                        .read(|kind| match kind {
+                            Kind::Rows => frame_bound,
+                            Kind::Control => CONTROL_MAX,
+                            _ => 0,
+                        })
+                        .await?;
                     if kind != Kind::Rows {
                         return Err(host.out_of_step());
                     }
@@ -683,19 +705,21 @@ impl Run<'_> {
                     let Some(revisions) = revisions.as_deref_mut() else {
                         return Err(host.out_of_step());
                     };
-                    host.send(&revisions.lookup(&roots).map_or_else(
+                    let reply = revisions.lookup(&roots).await.map_or_else(
                         || serde_json::json!({"t": "error"}),
                         |map| serde_json::json!({"t": "revisions", "map": map}),
-                    ))?;
+                    );
+                    host.send(&reply).await?;
                 }
                 Message::NextRevisions => {
                     let Some(revisions) = revisions.as_deref_mut() else {
                         return Err(host.out_of_step());
                     };
-                    host.send(&revisions.next().map_or_else(
+                    let reply = revisions.next().await.map_or_else(
                         || serde_json::json!({"t": "error"}),
                         |items| serde_json::json!({"t": "revisions", "items": items}),
-                    ))?;
+                    );
+                    host.send(&reply).await?;
                 }
                 Message::Ready { .. } | Message::EnvironmentSet | Message::Started => {
                     return Err(host.out_of_step());
@@ -718,8 +742,8 @@ impl Item {
 mod tests {
     use super::*;
 
-    #[test]
-    fn host_drop_kills_descendants_left_behind_on_clean_and_broken_exit() {
+    #[tokio::test]
+    async fn host_drop_kills_descendants_left_behind_on_clean_and_broken_exit() {
         let python = crate::repo().join("connectors/.venv/bin/python");
         assert!(
             python.exists(),
@@ -744,7 +768,9 @@ os._exit(0)
         ));
         let _ = std::fs::remove_file(&pid_file);
         let env = vec![("PID_FILE".to_owned(), pid_file.display().to_string())];
-        let host = Host::launch(python, &["-P", "-c", script], &env, &[]).unwrap();
+        let host = Host::launch(python, &["-P", "-c", script], &env, &[])
+            .await
+            .unwrap();
         let desc_pid: u32 = std::fs::read_to_string(&pid_file)
             .unwrap()
             .trim()

@@ -634,7 +634,7 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
                         runtime,
                     )
                 } else {
-                    sync::worker_sync(loaded, source, kinds, &credentials)
+                    sync::worker_sync(loaded, source, kinds, &credentials, runtime)
                 }
             })
         }

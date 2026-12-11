@@ -63,14 +63,14 @@ pub(super) struct Request<'a> {
 }
 
 /// Runs the request in `host` and passes every checked batch to `on_batch`.
-pub(super) fn drive_provider<E: Copy>(
+pub(super) async fn drive_provider<E: Copy>(
     host: &mut Host,
     request: &Request<'_>,
     mut revisions: Option<&mut dyn Revisions>,
     checker: &mut BatchChecker,
     policy: RowPolicy,
     errors: ErrMap<E>,
-    mut on_batch: impl FnMut(ConnectorBatch, &mut KindStats) -> Result<(), E>,
+    mut on_batch: impl AsyncFnMut(ConnectorBatch, &mut KindStats) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut run = host
         .run(
@@ -79,6 +79,7 @@ pub(super) fn drive_provider<E: Copy>(
             request.cursor,
             revisions.is_some(),
         )
+        .await
         .map_err(|failure| errors.of(failure))?;
     // Every frame and the declared and decoded rows are bounded before they
     // are used, whatever the row policy: a header is as large as the envelope.
@@ -96,6 +97,7 @@ pub(super) fn drive_provider<E: Copy>(
             bounds,
             revisions.as_deref_mut().map(|r| r as &mut dyn Revisions),
         )
+        .await
         .map_err(|failure| errors.of(failure))?
     {
         let rows = item.rows;
@@ -113,7 +115,7 @@ pub(super) fn drive_provider<E: Copy>(
         // The checked batch holds the changes: the Arrow frame they came in
         // is not kept while the batch is embedded and written.
         drop(rows);
-        on_batch(batch, &mut checker.stats)?;
+        on_batch(batch, &mut checker.stats).await?;
     }
     Ok(())
 }

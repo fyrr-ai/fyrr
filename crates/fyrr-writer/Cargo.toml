@@ -30,7 +30,7 @@ lance.workspace = true
 lance-index.workspace = true
 lance-table.workspace = true
 object_store.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net"] }
 tokio-util.workspace = true
 futures.workspace = true
 hex.workspace = true

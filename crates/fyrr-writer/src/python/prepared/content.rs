@@ -26,7 +26,7 @@ pub(super) struct RowBudget {
 }
 
 impl Preparation<'_> {
-    pub(super) fn row_budget(
+    pub(super) async fn row_budget(
         &self,
         dataset: &Option<Arc<lance::Dataset>>,
         pending: &PendingRevisions,
@@ -34,10 +34,11 @@ impl Preparation<'_> {
         let limited = self.source.row_error.is_some();
         let mut source_rows = if limited {
             if let Some(ds) = dataset.as_deref() {
-                self.rt.block_on(ds.count_rows(Some(format!(
+                ds.count_rows(Some(format!(
                     "source_id={}",
                     fyrr_reader::storage::sql(&self.source.id)
-                ))))? as u64
+                )))
+                .await? as u64
             } else {
                 0
             }
@@ -47,11 +48,9 @@ impl Preparation<'_> {
         let mut known_counts = std::collections::BTreeMap::new();
         if limited {
             // In root order: a count that underflows midway fails as it did.
-            let overlay = self.rt.block_on(pending.pending_rows())?;
+            let overlay = pending.pending_rows().await?;
             let roots: Vec<_> = overlay.iter().map(|(root, _)| root.clone()).collect();
-            known_counts =
-                self.rt
-                    .block_on(source_counts(dataset.as_deref(), &self.source.id, &roots))?;
+            known_counts = source_counts(dataset.as_deref(), &self.source.id, &roots).await?;
             for (root, rows) in overlay {
                 let previous = known_counts.insert(root, rows).unwrap_or(0);
                 source_rows = source_rows
@@ -82,7 +81,7 @@ pub(super) struct ContentStage<'a> {
 }
 
 impl Preparation<'_> {
-    pub(super) fn prepare_batch(
+    pub(super) async fn prepare_batch(
         &self,
         batch: &ConnectorBatch,
         mut changes: Vec<DocumentChange>,
@@ -96,7 +95,6 @@ impl Preparation<'_> {
         let (cache, budget, staged) = (&mut *stage.cache, &mut stage.budget, &mut stage.staged);
         let config = self.config;
         let source = self.source;
-        let rt = self.rt;
         let lease = self.lease;
         let roots = changes
             .iter()
@@ -107,11 +105,8 @@ impl Preparation<'_> {
         if staged.is_some() && changes.iter().any(|c| c.revision_order.is_some()) {
             return Err(WriterError::BatchInvalid);
         }
-        let (published, known, counts) = rt.block_on(revision_views_and_counts(
-            dataset.as_deref(),
-            revisions,
-            &roots,
-        ))?;
+        let (published, known, counts) =
+            revision_views_and_counts(dataset.as_deref(), revisions, &roots).await?;
         for change in &mut changes {
             if change.op == fyrr_core::connector::ChangeOp::Upsert
                 && source.retention_days.is_some_and(|days| {
@@ -250,7 +245,7 @@ impl Preparation<'_> {
                 .into_iter()
                 .map(|change| crate::prepare::ContentChange::Write(change, None)),
         );
-        stats.quarantined += rt.block_on(crate::prepare::content(
+        stats.quarantined += crate::prepare::content(
             config,
             source,
             batch,
@@ -260,7 +255,8 @@ impl Preparation<'_> {
             base.clone(),
             cache,
             permission_stream,
-        ))?;
+        )
+        .await?;
         Ok(())
     }
 }
