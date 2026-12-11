@@ -78,7 +78,9 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
             // Foreign boot or PID namespace: reap only after 24 h of inactivity
             // across the directory and all direct entries; fail closed if any
             // entry or metadata cannot be inspected.
-            let mut newest = meta.modified().ok();
+            let Ok(mut newest) = meta.modified() else {
+                continue;
+            };
             let Ok(entries) = std::fs::read_dir(entry.path()) else {
                 continue;
             };
@@ -96,13 +98,14 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
                     inspected_all = false;
                     break;
                 };
-                newest = Some(newest.map_or(modified, |prev| prev.max(modified)));
+                newest = newest.max(modified);
             }
             if !inspected_all {
                 continue;
             }
-            let stale = newest
-                .and_then(|modified| now.duration_since(modified).ok())
+            let stale = now
+                .duration_since(newest)
+                .ok()
                 .is_some_and(|age| age >= STALE_FOREIGN_SCRATCH_AGE);
             if !stale {
                 continue;
