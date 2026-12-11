@@ -5,8 +5,7 @@ use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::{ConnectorBatch, CursorState, SyncKind};
 use fyrr_core::envelope::*;
-use fyrr_core::write_contract;
-use fyrr_reader::embedding::digest;
+use fyrr_core::limits::{Json, digest_json};
 use fyrr_reader::storage::namespace_store;
 
 /// A members part or a listing part, as one envelope that moves the cursor,
@@ -25,8 +24,7 @@ pub(crate) async fn non_content(
     let payload = match &batch.body {
         BatchBody::PrincipalSnapshot(part) => {
             let (store, root) = namespace_store(config)?;
-            let bytes = write_contract(batch);
-            let hash = digest(&bytes);
+            let hash = digest_json(batch, Json::Contract);
             // The lease generation is the cursor's own, so the source is in the key.
             let object = format!("members/{source}-{}-{}.json", link(state).0, &hash[7..]);
             crate::secrets::put(
@@ -203,4 +201,44 @@ pub(super) async fn put_envelope_in(
         return Ok(());
     }
     lease.write(state.clone()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn principal_snapshot_digest_matches_write_contract() {
+        let batch = ConnectorBatch {
+            schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+            source_id: "dir".into(),
+            kind: SyncKind::Members,
+            cursor: fyrr_core::connector::CursorStep {
+                start: None,
+                end: "c1".into(),
+            },
+            body: fyrr_core::connector::BatchBody::PrincipalSnapshot(
+                fyrr_core::connector::PrincipalSnapshotPart {
+                    snapshot_id: "snap-1".into(),
+                    part: 1,
+                    last: true,
+                    users: vec![fyrr_core::connector::SourceUser {
+                        id: "usr:ž".into(),
+                        email: Some("ž@example.test".into()),
+                        email_verification:
+                            fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                        active: true,
+                    }],
+                    groups: vec![fyrr_core::connector::SourceGroup {
+                        id: "grp:č".into(),
+                        members: vec!["usr:ž".into()],
+                    }],
+                },
+            ),
+        };
+        assert_eq!(
+            digest_json(&batch, Json::Contract),
+            fyrr_reader::embedding::digest(&fyrr_core::write_contract(&batch))
+        );
+    }
 }

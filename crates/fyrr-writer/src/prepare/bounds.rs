@@ -66,14 +66,16 @@ pub(super) fn quarantine_reason(
             s.text.is_empty()
                 || s.text.contains('\0')
                 // A vector is the record of one chunk, of the namespace's dimension.
+                // `s.text` is non-empty here, so `chunks(&s.text).len() != 1` iff
+                // its UTF-8 byte length exceeds `MAX_BYTES`.
                 || s.vector.as_ref().is_some_and(|vector| {
-                    crate::chunk::chunks(&s.text).len() != 1
+                    s.text.len() > crate::chunk::MAX_BYTES
                         || fyrr_reader::embedding::validate(
                             vector,
                             config.embedding.dimensions,
                             config.namespace.settings.dense_element,
                         )
-                            .is_err()
+                        .is_err()
                 })
         })
     {
@@ -171,7 +173,13 @@ pub(super) fn weigh_change(
         let fixed = source.permissions == PermissionsMode::Fixed;
         let attributes = json_bytes(&change.attributes)?;
         for section in &change.sections {
-            let records = crate::chunk::chunks(&section.text).len() as u64;
+            let records = if section.text.is_empty() {
+                0
+            } else if section.text.len() <= crate::chunk::MAX_BYTES {
+                1
+            } else {
+                crate::chunk::chunks(&section.text).len() as u64
+            };
             // The readers of a row: the source's where they are fixed, and the
             // containers of the document, unless the section states its own, which
             // are in the metadata, too.
@@ -342,17 +350,6 @@ fn check_atomic_with_max_rows(
         bytes = bytes.saturating_add(estimate);
         column = column.saturating_add(widest);
     }
-    let patches = changes
-        .iter()
-        .filter(|change| {
-            matches!(change, ContentChange::Present(d) if d.intent == DocumentIntent::Patch)
-        })
-        .count() as u64;
-    bytes = bytes.saturating_add(within(
-        patches.saturating_mul(patch_bound(config)),
-        config.writer.commit.group_max_bytes.as_u64(),
-        bytes,
-    ));
     if rows > max_rows
         || bytes > config.writer.commit.group_max_bytes.as_u64()
         || column > crate::apply::COLUMN_BYTES
@@ -374,7 +371,7 @@ pub(super) fn pages(
     let mut pages = Vec::new();
     let mut page = Vec::new();
     let mut rows = 0u64;
-    let mut bytes = 16384u64;
+    let mut bytes = BASE_BYTES;
     let mut column = 0u64;
     for change in changes {
         let (work, estimate, widest) = weigh(config, source, &change)?;
@@ -385,7 +382,7 @@ pub(super) fn pages(
         {
             pages.push(std::mem::take(&mut page));
             rows = 0;
-            bytes = 16384;
+            bytes = BASE_BYTES;
             column = 0;
         }
         rows = rows.saturating_add(work);
@@ -483,5 +480,100 @@ mod tests {
             check_atomic_with_max_rows(&config, source, &over_by_one_chunk, &[], 4).err(),
             Some(WriterError::EnvelopeBoundsInvalid)
         );
+        // Patches whose `patch_bound` exceeds `group_max_bytes` still pass when
+        // the envelope itself fits, and fail once actual bytes exceed the bound.
+        let patch = ContentChange::Present(EnvelopeDocument {
+            root_id: "p1".into(),
+            intent: DocumentIntent::Patch,
+            source_revision: Some("r1".into()),
+            revision_order: Some(1),
+            expected_prior_revision: None,
+            permission_revision: None,
+            records: 0,
+            patch: None,
+            condition: None,
+        });
+        let patch_size = json_bytes(&match &patch {
+            ContentChange::Present(doc) => doc,
+            _ => unreachable!(),
+        })
+        .unwrap();
+        let exact = BASE_BYTES + patch_size;
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(exact);
+        assert!(
+            check_atomic_with_max_rows(&config, source, std::slice::from_ref(&patch), &[], 4)
+                .is_ok()
+        );
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(exact - 1);
+        assert_eq!(
+            check_atomic_with_max_rows(&config, source, &[patch], &[], 4).err(),
+            Some(WriterError::EnvelopeBoundsInvalid)
+        );
+    }
+
+    /// Checking `s.text.len() > MAX_BYTES` for a vector section matches
+    /// `chunks(&s.text).len() != 1` across empty, whitespace, ASCII and
+    /// multi-byte UTF-8 boundary inputs, and `weigh_change` counts the same
+    /// chunks.
+    #[test]
+    fn vector_section_length_bound_matches_chunk_count_on_utf8_boundaries() {
+        let mut config = fyrr_core::config::parse(
+            "[namespace]\nname='bounds-utf8'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=4\n\
+             [[sources]]\nid='s'\ntype='local_files'\npermissions='fixed'\nreaders=['grp:a']\n",
+        )
+        .unwrap()
+        .config;
+        config.writer.document_max_bytes = fyrr_core::units::ByteSize::bytes(u64::MAX);
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(u64::MAX);
+        let source = &config.sources[0];
+        let max = crate::chunk::MAX_BYTES;
+        let cases = [
+            String::new(),
+            " ".into(),
+            "a".into(),
+            "ž".into(),
+            "a".repeat(max - 1),
+            "a".repeat(max),
+            "a".repeat(max + 1),
+            // 2-byte UTF-8 ("ž") at and past MAX_BYTES.
+            "ž".repeat(max / 2),
+            format!("{}a", "ž".repeat(max / 2)),
+            "ž".repeat(max / 2 + 1),
+            // 3-byte UTF-8 ("中") straddling MAX_BYTES (16384 = 5461*3 + 1).
+            "中".repeat(max / 3),
+            format!("{}a", "中".repeat(max / 3)),
+            format!("{}ž", "中".repeat(max / 3)),
+            "中".repeat(max / 3 + 1),
+            // 4-byte UTF-8 ("😀") at and past MAX_BYTES, plus structural breaks.
+            "😀".repeat(max / 4),
+            format!("{}a", "😀".repeat(max / 4)),
+            format!("{}\n\n{}", "a".repeat(max - 4), "bc"),
+            format!("{}\n\n{}", "a".repeat(max - 4), "bcd"),
+        ];
+        for text in cases {
+            let change: DocumentChange = serde_json::from_value(serde_json::json!({
+                "op": "upsert",
+                "root_id": "doc",
+                "source_revision": "r1",
+                "metadata": {"source_uri": "u", "source_type": "t"},
+                "sections": [{"text": text, "vector": [1.0, 0.0, 0.0, 0.0]}]
+            }))
+            .unwrap();
+            let chunks = crate::chunk::chunks(&text).len();
+            let expected = if chunks != 1 {
+                Some(WriterError::DocumentInvalid.as_str())
+            } else {
+                None
+            };
+            assert_eq!(
+                quarantine_reason(&config, source, &change),
+                expected,
+                "len={} chunks={chunks}",
+                text.len()
+            );
+            let (work, _, _) = weigh_change(&config, source, &change).unwrap();
+            assert_eq!(work, chunks as u64, "weigh_change len={}", text.len());
+        }
     }
 }

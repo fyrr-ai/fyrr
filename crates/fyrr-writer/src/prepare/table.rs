@@ -4,12 +4,12 @@ use arrow_array::builder::{
     BooleanBuilder, FixedSizeBinaryBuilder, Float64Builder, Int64Builder, ListBuilder,
     StringBuilder, TimestampMicrosecondBuilder, UInt64Builder,
 };
-use arrow_array::types::{Float16Type, Float32Type};
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float64Array,
-    Int64Array, ListArray, StringArray, TimestampMicrosecondArray, UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float16Array,
+    Float32Array, Float64Array, Int64Array, ListArray, StringArray, TimestampMicrosecondArray,
+    UInt64Array,
 };
-use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer};
+use arrow_buffer::{Buffer, NullBuffer, NullBufferBuilder, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use fyrr_core::attributes::{
     AttributeArray as A, AttributeError, AttributeSchema, AttributeType as T, AttributeValue as V,
@@ -34,21 +34,113 @@ pub(crate) fn nullable_vector_column<'a>(
     dimensions: u32,
     rows: impl Iterator<Item = Option<&'a [f32]>>,
 ) -> ArrayRef {
-    // The dimension is at most 8192.
-    let dimensions = dimensions as i32;
+    let dim = dimensions as usize;
+    let capacity = rows.size_hint().0;
+    let mut nulls = NullBufferBuilder::new(capacity);
+    let (item_type, values): (DataType, ArrayRef) = match element {
+        DenseElement::F16 => {
+            let mut flat = Vec::with_capacity(capacity.saturating_mul(dim));
+            for row in rows {
+                if let Some(vector) = row {
+                    assert_eq!(vector.len(), dim);
+                    flat.extend(vector.iter().map(|&x| half::f16::from_f32(x)));
+                    nulls.append_non_null();
+                } else {
+                    flat.resize(flat.len() + dim, half::f16::ZERO);
+                    nulls.append_null();
+                }
+            }
+            (DataType::Float16, Arc::new(Float16Array::from(flat)))
+        }
+        DenseElement::F32 => {
+            let mut flat = Vec::with_capacity(capacity.saturating_mul(dim));
+            for row in rows {
+                if let Some(vector) = row {
+                    assert_eq!(vector.len(), dim);
+                    flat.extend_from_slice(vector);
+                    nulls.append_non_null();
+                } else {
+                    flat.resize(flat.len() + dim, 0.0);
+                    nulls.append_null();
+                }
+            }
+            (DataType::Float32, Arc::new(Float32Array::from(flat)))
+        }
+    };
+    Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new("item", item_type, true)),
+        // The dimension is at most 8192.
+        dimensions as i32,
+        values,
+        nulls.finish(),
+    ))
+}
+
+/// `current` with each row in `missing` filled with the corresponding vector,
+/// preserving existing stored values in their native element type without
+/// converting them through `f32`. Returns `None` when `current` carries inner
+/// nulls or another element type so the caller can fall back to decoding.
+pub(crate) fn fill_vector_column(
+    element: DenseElement,
+    dimensions: u32,
+    current: &FixedSizeListArray,
+    missing: &[usize],
+    vectors: &[Vec<f32>],
+) -> Option<ArrayRef> {
+    use arrow_array::Array as _;
+    let len = current.len();
+    let dim = dimensions as usize;
+    if current.value_length() != dimensions as i32 || current.values().null_count() != 0 {
+        return None;
+    }
+    let start = current.offset() * dim;
+    let end = start + len * dim;
+    if end > current.values().len() {
+        return None;
+    }
+    let build_nulls = || {
+        let mut valid: Vec<bool> = (0..len).map(|row| !current.is_null(row)).collect();
+        for &row in missing {
+            valid[row] = true;
+        }
+        if valid.iter().all(|&v| v) {
+            None
+        } else {
+            Some(NullBuffer::from(valid))
+        }
+    };
     match element {
-        DenseElement::F16 => Arc::new(
-            FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
-                rows.map(|v| v.map(|v| v.iter().map(|x| Some(half::f16::from_f32(*x))))),
-                dimensions,
-            ),
-        ),
-        DenseElement::F32 => Arc::new(
-            FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
-                rows.map(|v| v.map(|v| v.iter().copied().map(Some))),
-                dimensions,
-            ),
-        ),
+        DenseElement::F16 => {
+            let existing = current.values().as_any().downcast_ref::<Float16Array>()?;
+            let mut flat = existing.values()[start..end].to_vec();
+            for (&row, vector) in missing.iter().zip(vectors) {
+                assert_eq!(vector.len(), dim);
+                let slot = &mut flat[row * dim..(row + 1) * dim];
+                for (dst, &src) in slot.iter_mut().zip(vector) {
+                    *dst = half::f16::from_f32(src);
+                }
+            }
+            Some(Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Float16, true)),
+                dimensions as i32,
+                Arc::new(Float16Array::from(flat)),
+                build_nulls(),
+            )))
+        }
+        DenseElement::F32 => {
+            let existing = current.values().as_any().downcast_ref::<Float32Array>()?;
+            let mut flat = existing.values()[start..end].to_vec();
+            for (&row, vector) in missing.iter().zip(vectors) {
+                assert_eq!(vector.len(), dim);
+                flat[row * dim..(row + 1) * dim].copy_from_slice(vector);
+            }
+            Some(Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dimensions as i32,
+                Arc::new(Float32Array::from(flat)),
+                build_nulls(),
+            )))
+        }
     }
 }
 
@@ -328,5 +420,111 @@ fn attribute_list_items(element: ElementType, values: &[V], count: usize) -> Arr
                 }
             }
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Array as _;
+
+    #[test]
+    fn nullable_and_fill_vector_column_preserve_arrow_invariants() {
+        let dims = 4u32;
+        let v0 = [1.0_f32, -2.5, 0.25, 3.0];
+        let v1 = [0.5_f32, 0.0, -1.0, 4.5];
+        let v2 = [2.0_f32, 1.25, -0.5, 0.75];
+
+        for element in [DenseElement::F16, DenseElement::F32] {
+            // Empty array.
+            let empty = nullable_vector_column(element, dims, std::iter::empty());
+            assert_eq!(empty.len(), 0);
+            assert_eq!(empty.null_count(), 0);
+            assert!(empty.nulls().is_none());
+            assert_eq!(empty.data_type(), &vector_type(element, dims));
+
+            // All-null array.
+            let all_null = nullable_vector_column(element, dims, [None, None, None].into_iter());
+            assert_eq!(all_null.len(), 3);
+            assert_eq!(all_null.null_count(), 3);
+            assert!((0..3).all(|i| all_null.is_null(i)));
+            assert_eq!(all_null.data_type(), &vector_type(element, dims));
+
+            // All-valid array carries no null buffer.
+            let all_valid =
+                nullable_vector_column(element, dims, [Some(&v0[..]), Some(&v1[..])].into_iter());
+            assert_eq!(all_valid.len(), 2);
+            assert_eq!(all_valid.null_count(), 0);
+            assert!(all_valid.nulls().is_none());
+
+            // Mixed Some/None array.
+            let mixed = nullable_vector_column(
+                element,
+                dims,
+                [Some(&v0[..]), None, Some(&v1[..]), None].into_iter(),
+            );
+            let mixed_list = mixed.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+            assert_eq!(mixed_list.len(), 4);
+            assert_eq!(mixed_list.null_count(), 2);
+            assert!(mixed_list.is_valid(0));
+            assert!(mixed_list.is_null(1));
+            assert!(mixed_list.is_valid(2));
+            assert!(mixed_list.is_null(3));
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(mixed_list.value(0).as_ref()),
+                Some(v0.to_vec())
+            );
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(mixed_list.value(2).as_ref()),
+                Some(v1.to_vec())
+            );
+
+            // `fill_vector_column` fills only missing rows and leaves remaining nulls intact.
+            let partial =
+                fill_vector_column(element, dims, mixed_list, &[1], &[v2.to_vec()]).unwrap();
+            let partial_list = partial
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            assert_eq!(partial_list.null_count(), 1);
+            assert!(partial_list.is_valid(0));
+            assert!(partial_list.is_valid(1));
+            assert!(partial_list.is_valid(2));
+            assert!(partial_list.is_null(3));
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(partial_list.value(0).as_ref()),
+                Some(v0.to_vec())
+            );
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(partial_list.value(1).as_ref()),
+                Some(v2.to_vec())
+            );
+
+            // Filling all nulls drops the null buffer.
+            let complete =
+                fill_vector_column(element, dims, partial_list, &[3], &[v0.to_vec()]).unwrap();
+            assert_eq!(complete.null_count(), 0);
+            assert!(complete.nulls().is_none());
+
+            // Sliced `FixedSizeListArray` (offset > 0) preserves offset alignment.
+            let sliced = mixed_list.slice(1, 3);
+            let filled_slice =
+                fill_vector_column(element, dims, &sliced, &[0], &[v2.to_vec()]).unwrap();
+            let filled_slice = filled_slice
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            assert_eq!(filled_slice.len(), 3);
+            assert_eq!(filled_slice.null_count(), 1);
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(filled_slice.value(0).as_ref()),
+                Some(v2.to_vec())
+            );
+            assert_eq!(
+                fyrr_reader::embedding::stored_values(filled_slice.value(1).as_ref()),
+                Some(v1.to_vec())
+            );
+            assert!(filled_slice.is_null(2));
+        }
     }
 }

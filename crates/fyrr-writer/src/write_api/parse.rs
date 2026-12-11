@@ -1,10 +1,26 @@
 use super::*;
+use serde::de::DeserializeSeed as _;
 use serde_json::value::RawValue;
 
 thread_local! {
     /// Rows the body may still hold while it is parsed, and whether it held more.
+    /// Kept as a shim for `Deserialize for Payload` while callers migrate to [`PayloadSeed`].
     pub(super) static ROWS_LEFT: Cell<u64> = const { Cell::new(0) };
     pub(super) static ROWS_EXCEEDED: Cell<bool> = const { Cell::new(false) };
+}
+/// Remaining row budget carried through [`PayloadSeed`] without thread-local state.
+pub(super) struct RowBudget {
+    left: u64,
+    exceeded: bool,
+}
+impl RowBudget {
+    #[cfg(test)]
+    pub(super) fn new(max_rows: u64) -> Self {
+        Self {
+            left: max_rows,
+            exceeded: false,
+        }
+    }
 }
 /// A list that stops being read at the row limit, so an oversized list is
 /// never built.
@@ -14,10 +30,15 @@ impl<T> Default for Rows<T> {
         Self(Vec::new())
     }
 }
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Rows<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+struct RowsSeed<'a, T>(&'a mut RowBudget, std::marker::PhantomData<T>);
+impl<'de, T: Deserialize<'de>> serde::de::DeserializeSeed<'de> for RowsSeed<'_, T> {
+    type Value = Rows<T>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        struct Visitor<'a, T>(&'a mut RowBudget, std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<'_, T> {
             type Value = Rows<T>;
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a list")
@@ -28,45 +49,130 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Rows<T> {
             ) -> Result<Self::Value, A::Error> {
                 let mut rows = Vec::new();
                 while let Some(row) = seq.next_element()? {
-                    let left = ROWS_LEFT.get();
-                    if left == 0 {
-                        ROWS_EXCEEDED.set(true);
+                    if self.0.left == 0 {
+                        self.0.exceeded = true;
                         return Err(serde::de::Error::custom("too many rows"));
                     }
-                    ROWS_LEFT.set(left - 1);
+                    self.0.left -= 1;
                     rows.push(row);
                 }
                 Ok(Rows(rows))
             }
         }
-        deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
+        deserializer.deserialize_seq(Visitor(self.0, self.1))
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Payload {
     /// Settings of a new namespace, laid over the process defaults.
-    #[serde(default)]
     pub(super) settings: Option<Box<RawValue>>,
-    #[serde(default)]
     pub(super) upserts: Rows<Box<RawValue>>,
-    #[serde(default)]
     pub(super) deletes: Rows<String>,
     /// Rows that write some attributes of a document that exists.
-    #[serde(default)]
     pub(super) patches: Rows<Box<RawValue>>,
     /// A filter by the `id` of an upsert, a patch or a delete of the request,
     /// which the stored document with that id must meet for the change to apply.
-    #[serde(default)]
     pub(super) conditions: BTreeMap<String, Value>,
     /// Deletes every document that matches the filter, before the rest of the
     /// request is applied.
-    #[serde(default)]
     pub(super) delete_where: Option<Filter>,
     /// Writes the attributes of `set` into every document that matches the filter.
-    #[serde(default)]
     pub(super) patch_where: Option<Object<PatchWhere>>,
+}
+
+/// Deserializes a [`Payload`] while enforcing its shared row budget across
+/// `upserts`, `deletes` and `patches` without thread-local state.
+pub(super) struct PayloadSeed<'a>(pub(super) &'a mut RowBudget);
+impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
+    type Value = Payload;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "snake_case")]
+        enum Field {
+            Settings,
+            Upserts,
+            Deletes,
+            Patches,
+            Conditions,
+            DeleteWhere,
+            PatchWhere,
+        }
+        struct Visitor<'a>(&'a mut RowBudget);
+        impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+            type Value = Payload;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("struct Payload")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut settings = None;
+                let mut upserts = None;
+                let mut deletes = None;
+                let mut patches = None;
+                let mut conditions = None;
+                let mut delete_where = None;
+                let mut patch_where = None;
+                macro_rules! set {
+                    ($slot:ident, $name:literal, $val:expr) => {{
+                        if $slot.is_some() {
+                            return Err(serde::de::Error::duplicate_field($name));
+                        }
+                        $slot = Some($val);
+                    }};
+                }
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Settings => set!(settings, "settings", map.next_value()?),
+                        Field::Upserts => set!(
+                            upserts,
+                            "upserts",
+                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                        ),
+                        Field::Deletes => set!(
+                            deletes,
+                            "deletes",
+                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                        ),
+                        Field::Patches => set!(
+                            patches,
+                            "patches",
+                            map.next_value_seed(RowsSeed(self.0, std::marker::PhantomData))?
+                        ),
+                        Field::Conditions => set!(conditions, "conditions", map.next_value()?),
+                        Field::DeleteWhere => set!(delete_where, "delete_where", map.next_value()?),
+                        Field::PatchWhere => set!(patch_where, "patch_where", map.next_value()?),
+                    }
+                }
+                Ok(Payload {
+                    settings: settings.unwrap_or_default(),
+                    upserts: upserts.unwrap_or_default(),
+                    deletes: deletes.unwrap_or_default(),
+                    patches: patches.unwrap_or_default(),
+                    conditions: conditions.unwrap_or_default(),
+                    delete_where: delete_where.unwrap_or_default(),
+                    patch_where: patch_where.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor(self.0))
+    }
+}
+impl<'de> Deserialize<'de> for Payload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut budget = RowBudget {
+            left: ROWS_LEFT.get(),
+            exceeded: ROWS_EXCEEDED.get(),
+        };
+        let result = PayloadSeed(&mut budget).deserialize(deserializer);
+        ROWS_LEFT.set(budget.left);
+        ROWS_EXCEEDED.set(budget.exceeded);
+        result
+    }
 }
 
 #[derive(Deserialize)]
@@ -160,6 +266,23 @@ fn read<'a, T: Deserialize<'a>>(raw: &'a RawValue) -> Result<T, ApiError> {
         return Err(ApiError::ROW_TOO_LARGE);
     }
     serde_json::from_str(raw.get()).map_err(|_| ApiError::BODY_INVALID)
+}
+
+/// A row as `S::Value`, deserialized with `seed`. It is read only when it is
+/// of a size a row can be.
+fn read_seed<'a, S: serde::de::DeserializeSeed<'a>>(
+    raw: &'a RawValue,
+    seed: S,
+) -> Result<S::Value, ApiError> {
+    if raw.get().len() > ROW_MAX_BYTES {
+        return Err(ApiError::ROW_TOO_LARGE);
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    let value = seed
+        .deserialize(&mut de)
+        .map_err(|_| ApiError::BODY_INVALID)?;
+    de.end().map_err(|_| ApiError::BODY_INVALID)?;
+    Ok(value)
 }
 
 /// The `vector` of a row of the body as it is read: a list's numbers go straight
@@ -283,45 +406,189 @@ impl<'de, T, F: FnOnce(Kind) -> T> serde::de::Visitor<'de> for AnyValue<F> {
     }
 }
 
+/// A named vector attribute of a row read directly from JSON without building
+/// an intermediate `Vec<Value>`.
+enum RowNamedVector {
+    Absent,
+    Null,
+    Single(Vec<f32>),
+    /// Pre-validated flattened vectors of a multi-vector attribute.
+    Multi(Vec<f32>),
+    Invalid,
+    /// A map, as a tree of values reads it.
+    Other(Value),
+}
+impl From<RowVector> for RowNamedVector {
+    fn from(vector: RowVector) -> Self {
+        match vector {
+            RowVector::Absent => Self::Absent,
+            RowVector::Null => Self::Null,
+            RowVector::Numbers(numbers) => Self::Single(numbers),
+            RowVector::Invalid => Self::Invalid,
+            RowVector::Other(value) => Self::Other(value),
+        }
+    }
+}
+
+/// Deserializes a multi-vector attribute straight into a flat `Vec<f32>`,
+/// validating each inner vector as it arrives while draining every remaining
+/// JSON value so syntax, depth, number-range and surrogate errors stay `BODY_INVALID`.
+struct MultiVectorSeed {
+    dimensions: u32,
+    element: fyrr_core::config::DenseElement,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for MultiVectorSeed {
+    type Value = RowNamedVector;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for MultiVectorSeed {
+    type Value = RowNamedVector;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a list of vectors")
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> Result<RowNamedVector, A::Error> {
+        let mut flat: Option<Vec<f32>> = Some(Vec::new());
+        while let Some(item) = seq.next_element::<RowVector>()? {
+            let Some(buf) = flat.as_mut() else {
+                continue;
+            };
+            match item {
+                RowVector::Numbers(v)
+                    if fyrr_reader::embedding::validate(&v, self.dimensions, self.element)
+                        .is_ok() =>
+                {
+                    buf.extend(v);
+                }
+                RowVector::Other(Value::Array(list)) => {
+                    let start = buf.len();
+                    let ok = list.iter().all(|n| {
+                        n.as_f64().is_some_and(|n| {
+                            buf.push(n as f32);
+                            true
+                        })
+                    });
+                    if !ok
+                        || fyrr_reader::embedding::validate(
+                            &buf[start..],
+                            self.dimensions,
+                            self.element,
+                        )
+                        .is_err()
+                    {
+                        flat = None;
+                    }
+                }
+                _ => flat = None,
+            }
+        }
+        Ok(flat.map_or(RowNamedVector::Invalid, RowNamedVector::Multi))
+    }
+    fn visit_unit<E>(self) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Null)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<RowNamedVector, A::Error> {
+        Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            .map(RowNamedVector::Other)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Invalid)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Invalid)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Invalid)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Invalid)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<RowNamedVector, E> {
+        Ok(RowNamedVector::Invalid)
+    }
+}
+
 /// A row of the body: its values as a map, as `Map<String, Value>` reads it, but
-/// its `vector` read as [`RowVector`]. The map keeps a `null` where the vector
-/// was, so that taking it out leaves the others in main's order.
+/// its `vector` and any declared named vector attributes read straight into float
+/// vectors. The map keeps a `null` where each vector was, so that taking it out
+/// leaves the others in main's order.
 struct Fields {
     values: Map<String, Value>,
     vector: RowVector,
+    named: Vec<RowNamedVector>,
 }
-impl<'de> Deserialize<'de> for Fields {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Fields;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a map")
-            }
-            fn visit_unit<E>(self) -> Result<Fields, E> {
-                Ok(Fields {
-                    values: Map::new(),
-                    vector: RowVector::Absent,
-                })
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Fields, A::Error> {
-                let mut fields = self.visit_unit()?;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "vector" {
-                        fields.vector = map.next_value()?;
-                        fields.values.insert(key, Value::Null);
-                    } else {
-                        let value = map.next_value()?;
-                        fields.values.insert(key, value);
-                    }
-                }
-                Ok(fields)
+struct FieldsSeed<'a> {
+    vectors: &'a [(&'a str, &'a fyrr_core::attributes::VectorAttribute)],
+    element: fyrr_core::config::DenseElement,
+    text_key: &'a str,
+}
+impl<'de> serde::de::DeserializeSeed<'de> for FieldsSeed<'_> {
+    type Value = Fields;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+impl<'de> serde::de::Visitor<'de> for FieldsSeed<'_> {
+    type Value = Fields;
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a map")
+    }
+    fn visit_unit<E>(self) -> Result<Fields, E> {
+        Ok(Fields {
+            values: Map::new(),
+            vector: RowVector::Absent,
+            named: (0..self.vectors.len())
+                .map(|_| RowNamedVector::Absent)
+                .collect(),
+        })
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Fields, A::Error> {
+        let mut fields = Fields {
+            values: Map::new(),
+            vector: RowVector::Absent,
+            named: (0..self.vectors.len())
+                .map(|_| RowNamedVector::Absent)
+                .collect(),
+        };
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "vector" {
+                fields.vector = map.next_value()?;
+                fields.values.insert(key, Value::Null);
+            } else if !self.vectors.is_empty()
+                && key != "id"
+                && key != "readers"
+                && key != self.text_key
+                && let Ok(index) = self
+                    .vectors
+                    .binary_search_by_key(&key.as_str(), |(name, _)| *name)
+            {
+                let spec = self.vectors[index].1;
+                fields.named[index] = if spec.multi {
+                    map.next_value_seed(MultiVectorSeed {
+                        dimensions: spec.dimensions,
+                        element: self.element,
+                    })?
+                } else {
+                    RowNamedVector::from(map.next_value::<RowVector>()?)
+                };
+                fields.values.insert(key, Value::Null);
+            } else {
+                let value = map.next_value()?;
+                fields.values.insert(key, value);
             }
         }
-        deserializer.deserialize_map(Visitor)
+        Ok(fields)
     }
 }
 
@@ -331,18 +598,21 @@ struct Row {
     readers: Result<Option<Vec<String>>, ApiError>,
     text: Result<Option<String>, ApiError>,
     vector: Result<Option<Vec<f32>>, ApiError>,
+    /// Named vector attributes parsed directly alongside `vector` (empty for patches).
+    named: Vec<RowNamedVector>,
     /// The rest, in the order that taking the others out leaves.
     attributes: Map<String, Value>,
 }
 impl Row {
     fn new(attributes: Map<String, Value>, config: &Config, text_key: &str) -> Self {
-        Self::with_vector(attributes, None, config, text_key)
+        Self::with_vector(attributes, None, Vec::new(), config, text_key)
     }
     /// The row of `attributes`; `read` is its `vector` when the row was read
     /// as [`Fields`].
     fn with_vector(
         mut attributes: Map<String, Value>,
         read: Option<RowVector>,
+        named: Vec<RowNamedVector>,
         config: &Config,
         text_key: &str,
     ) -> Self {
@@ -378,6 +648,7 @@ impl Row {
             readers: readers.transpose(),
             text: text.transpose(),
             vector: vector.transpose(),
+            named,
             attributes,
         }
     }
@@ -387,15 +658,34 @@ impl Row {
         config: &Config,
         text_key: &str,
     ) -> Result<(String, Self), ApiError> {
+        Self::keyed_with_named(raw, config, text_key, &[])
+    }
+    fn keyed_with_named(
+        raw: Box<RawValue>,
+        config: &Config,
+        text_key: &str,
+        vectors: &[(&str, &fyrr_core::attributes::VectorAttribute)],
+    ) -> Result<(String, Self), ApiError> {
         let Fields {
             values: mut row,
             vector,
-        } = read(&raw)?;
+            named,
+        } = read_seed(
+            &raw,
+            FieldsSeed {
+                vectors,
+                element: config.namespace.settings.dense_element,
+                text_key,
+            },
+        )?;
         drop(raw);
         let Some(Value::String(id)) = row.remove("id") else {
             return Err(ApiError::ID_MISSING);
         };
-        Ok((id, Self::with_vector(row, Some(vector), config, text_key)))
+        Ok((
+            id,
+            Self::with_vector(row, Some(vector), named, config, text_key),
+        ))
     }
 }
 
@@ -576,6 +866,10 @@ pub(super) fn checked(
     body.deletes.0.iter().try_for_each(&mut unique)?;
     let mut rows = Vec::with_capacity(body.upserts.0.len());
     let vectors = &config.namespace.settings.vectors;
+    let vector_specs: Vec<(&str, &fyrr_core::attributes::VectorAttribute)> = vectors
+        .iter()
+        .map(|(name, spec)| (name.as_str(), spec))
+        .collect();
     // One column of rows for each vector attribute, in name order.
     let mut named: Vec<Vec<Option<Vec<f32>>>> = vec![Vec::new(); vectors.len()];
     let mut columns = crate::prepare::AttributeColumns::new(
@@ -587,7 +881,7 @@ pub(super) fn checked(
             .collect(),
     );
     for raw in std::mem::take(&mut body.upserts.0) {
-        let (id, row) = Row::keyed(raw, config, text_key)?;
+        let (id, row) = Row::keyed_with_named(raw, config, text_key, &vector_specs)?;
         unique(&id)?;
         let readers = row.readers?.unwrap_or_default();
         let text = row.text?.ok_or(ApiError::TEXT_MISSING)?;
@@ -602,15 +896,23 @@ pub(super) fn checked(
         if vector.is_none() && config.embedding.endpoint.is_empty() {
             return Err(ApiError::EMBEDDING_NOT_CONFIGURED);
         }
+        let named_row = row.named;
         let mut row = row.attributes;
         // A vector attribute left out or `null` is null. One that names the
         // attribute it is embedded from takes the embedding of its value,
         // which the writer makes, unless the row brings the vector.
-        for ((name, spec), column) in vectors.iter().zip(&mut named) {
-            let own = match row.remove(name) {
-                None | Some(Value::Null) => None,
-                Some(value) if spec.multi => Some(vectors_in(value, spec.dimensions, config)?),
-                Some(value) => Some(vector_in(value, spec.dimensions, config)?),
+        for (((name, spec), parsed), column) in vectors.iter().zip(named_row).zip(&mut named) {
+            row.remove(name);
+            let own = match parsed {
+                RowNamedVector::Absent | RowNamedVector::Null => None,
+                RowNamedVector::Single(vector) => Some(valid(vector, spec.dimensions, config)?),
+                RowNamedVector::Multi(vectors) => Some(vectors),
+                RowNamedVector::Invalid => return Err(ApiError::VECTOR_INVALID),
+                RowNamedVector::Other(value) if value.is_null() => None,
+                RowNamedVector::Other(value) if spec.multi => {
+                    Some(vectors_in(value, spec.dimensions, config)?)
+                }
+                RowNamedVector::Other(value) => Some(vector_in(value, spec.dimensions, config)?),
             };
             let embedded = own.is_none()
                 && spec.from.as_ref().is_some_and(|source| {
@@ -993,5 +1295,218 @@ mod tests {
             let names: Vec<_> = columns.into_iter().map(|(name, _)| name).collect();
             assert_eq!(names, order);
         }
+    }
+
+    /// `PayloadSeed` enforces the shared row budget across `upserts`, `deletes`
+    /// and `patches` without reading or mutating thread-local state.
+    #[test]
+    fn payload_seed_enforces_shared_row_budget_without_thread_locals() {
+        ROWS_LEFT.set(0);
+        ROWS_EXCEEDED.set(false);
+        let parse = |json: &str, max_rows: u64| {
+            let mut budget = RowBudget::new(max_rows);
+            let mut de = serde_json::Deserializer::from_str(json);
+            let res = PayloadSeed(&mut budget)
+                .deserialize(&mut de)
+                .and_then(|p| de.end().map(|()| p));
+            (res, budget.left, budget.exceeded)
+        };
+        let body = r#"{"upserts":[{"id":"a"},{"id":"b"}],"deletes":["c"],"patches":[{"id":"d"}]}"#;
+        let (ok, left, exceeded) = parse(body, 4);
+        let payload = ok.expect("exact budget fits");
+        assert_eq!(
+            (
+                payload.upserts.0.len(),
+                payload.deletes.0.len(),
+                payload.patches.0.len()
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(left, 0);
+        assert!(!exceeded);
+        assert!(!ROWS_EXCEEDED.get());
+
+        // One row over budget in any list stops early and marks `exceeded`.
+        for (over, limit) in [
+            (r#"{"upserts":[{"id":"a"},{"id":"b"}]}"#, 1),
+            (r#"{"upserts":[{"id":"a"}],"deletes":["b","c"]}"#, 2),
+            (body, 3),
+        ] {
+            let (err, left, exceeded) = parse(over, limit);
+            assert!(err.is_err(), "{over}");
+            assert_eq!(left, 0);
+            assert!(exceeded, "{over}");
+        }
+
+        // Unknown fields, duplicate fields and non-objects fail without marking `exceeded`.
+        for bad in [
+            r#"{"unknown":1}"#,
+            r#"{"deletes":["a"],"deletes":["b"]}"#,
+            r#"[]"#,
+        ] {
+            let (err, _, exceeded) = parse(bad, 10);
+            assert!(err.is_err(), "{bad}");
+            assert!(!exceeded, "{bad}");
+        }
+    }
+
+    /// Named single-vector and multi-vector attributes parsed directly via
+    /// `FieldsSeed` produce the exact same values and error codes as parsing
+    /// them through `Map<String, Value>`.
+    #[test]
+    fn named_vectors_read_directly_match_value_parsing() {
+        let (process, _) = crate::lease::tests::local_config("named-vectors");
+        let request = json!({
+            "embedding": {"dimensions": 2},
+            "write_api": {},
+            "attributes": {"title": "string"},
+            "vectors": {
+                "img": {"dimensions": 2},
+                "tok": {"dimensions": 2, "multi": true},
+                "emb": {"dimensions": 2, "from": "title"}
+            }
+        });
+        let settings = super::super::schema::laid_over(
+            &crate::commit::namespace_settings(&process),
+            Some(&request),
+        )
+        .expect("settings");
+        let f16_config = process.with_settings(&settings).expect("f16 config");
+        let mut f32_config = f16_config.clone();
+        f32_config.namespace.settings.dense_element = fyrr_core::config::DenseElement::F32;
+        let order = vec![
+            "title".to_owned(),
+            "emb".to_owned(),
+            "img".to_owned(),
+            "tok".to_owned(),
+        ];
+
+        let run = |config: &Config, row: &str| {
+            let mut budget = RowBudget::new(10);
+            let body_str = format!(r#"{{"upserts":[{row}]}}"#);
+            let mut de = serde_json::Deserializer::from_str(&body_str);
+            let mut body = PayloadSeed(&mut budget)
+                .deserialize(&mut de)
+                .expect("payload");
+            checked(&mut body, config, "text", order.clone())
+                .map(|(_, cols, _, _)| cols)
+                .map_err(|ApiError(status, code)| (status, code))
+        };
+
+        // Valid single, multi, null, empty multi-vector and non-ASCII text.
+        let valid_row = r#"{"id":"ž","text":"ř","vector":[1.0,0.0],"title":"č","img":[0.5,-0.5],"tok":[[1,0],[0,-1]],"emb":null}"#;
+        for config in [&f16_config, &f32_config] {
+            let cols = run(config, valid_row).expect("valid row");
+            assert_eq!(cols.len(), 4);
+            let empty_multi = r#"{"id":"a","text":"t","vector":[1.0,0.0],"img":null,"tok":[]}"#;
+            assert!(run(config, empty_multi).is_ok());
+        }
+
+        // Exact error codes for invalid single & multi named vectors and JSON faults.
+        let deep = format!("{}{}", "[".repeat(140), "]".repeat(140));
+        for (row, expected) in [
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[1]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[0,0]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[70000,1]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[1,"x"]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":"ž"}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[1,0],[1,2,3]]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[1,0],[0,0]]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[1,0],[70000,1]]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[null]}"#,
+                (400, "vector_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":7}"#,
+                (400, "vector_invalid"),
+            ),
+            // A valid vector after an invalid one must still be drained and report `vector_invalid`.
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[1,"x"],[1,2]]}"#,
+                (400, "vector_invalid"),
+            ),
+            // A JSON fault AFTER an invalid inner vector must still report `body_invalid`.
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[1,"x"],[1e400]]}"#,
+                (400, "body_invalid"),
+            ),
+            (
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[1e400,1]}"#,
+                (400, "body_invalid"),
+            ),
+            (
+                &format!(r#"{{"id":"a","text":"t","vector":[1,0],"tok":[{deep}]}}"#),
+                (400, "body_invalid"),
+            ),
+        ] {
+            assert_eq!(run(&f16_config, row).map(drop), Err(expected), "{row}");
+        }
+        // F16 rejects 70000.0 while F32 accepts it and rejects 3.5e38 (overflow to inf).
+        assert!(
+            run(
+                &f32_config,
+                r#"{"id":"a","text":"t","vector":[1,0],"img":[70000,1],"tok":[[70000,1]]}"#
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            run(
+                &f32_config,
+                r#"{"id":"a","text":"t","vector":[1,0],"tok":[[3.5e38,1]]}"#
+            )
+            .map(drop),
+            Err((400, "vector_invalid"))
+        );
+
+        // Unconfigured embedding endpoint still refuses a `from` attribute when its vector is null.
+        let mut no_embed = f16_config.clone();
+        no_embed.embedding.endpoint.clear();
+        assert_eq!(
+            run(
+                &no_embed,
+                r#"{"id":"a","text":"t","vector":[1,0],"title":"hello","emb":null}"#
+            )
+            .map(drop),
+            Err((400, "embedding_not_configured"))
+        );
+
+        // Patching a named vector still returns `vector_not_patchable`.
+        let mut budget = RowBudget::new(10);
+        let patch_body = r#"{"patches":[{"id":"a","img":[1,0]}]}"#;
+        let mut de = serde_json::Deserializer::from_str(patch_body);
+        let mut body = PayloadSeed(&mut budget)
+            .deserialize(&mut de)
+            .expect("payload");
+        assert_eq!(
+            checked(&mut body, &f16_config, "text", order)
+                .map(drop)
+                .map_err(|ApiError(s, c)| (s, c)),
+            Err((400, "vector_not_patchable"))
+        );
     }
 }
