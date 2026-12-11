@@ -703,6 +703,13 @@ impl PreparedReader {
             }
             requested = if use_index && requested < pool {
                 next_divisor(requested, pool)
+            } else if !use_index
+                && self.generation_state == GenerationState::WarmReady
+                && rows[0].score.total_cmp(&rows[wanted - 1].score).is_eq()
+            {
+                // Every distance tied. Skip a full scan only after prewarming:
+                // a wider retry can otherwise fetch extra pages of keys.
+                requested * 4
             } else {
                 requested * 2
             }
