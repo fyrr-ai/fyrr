@@ -135,6 +135,8 @@ const FRAME_SLACK: u64 = 1 << 20;
 /// A host that hears end-of-file closes the provider's generator, so its
 /// cleanup runs, and exits; it gets this long, then it is killed.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded wait after `SIGKILL` so `Host::drop` never blocks indefinitely.
+const KILL_WAIT: Duration = Duration::from_secs(2);
 /// A host that fails to start is waited for this long, for its exit status.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Control messages and documents travel on the worker's result channel size.
@@ -330,6 +332,9 @@ pub(super) struct Item {
 #[derive(Debug)]
 pub(crate) struct Host {
     child: Child,
+    child_start: Option<u64>,
+    reaped: bool,
+    descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
     /// The conversation is out of step or the peer is gone: nothing more is
     /// sent, and the child is killed rather than waited for.
@@ -399,8 +404,12 @@ impl Host {
         let child = command.spawn().map_err(|_| StartError::PythonUnavailable)?;
         // `command` held the socket's other end; it is closed with it.
         drop(command);
+        let child_start = crate::worker::proc_starttime(child.id());
         let mut host = Self {
             child,
+            child_start,
+            reaped: false,
+            descendants: BTreeMap::new(),
             stream,
             broken: false,
         };
@@ -535,10 +544,22 @@ impl Host {
     /// Waits until `grace` has passed for the host to exit: its status, or
     /// `None` when it is still running.
     fn wait(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        if self.reaped {
+            return None;
+        }
         let deadline = Instant::now() + grace;
         loop {
+            crate::worker::extend_descendants_verified(
+                &mut self.descendants,
+                self.child.id(),
+                self.child_start,
+                Some(deadline),
+            );
             match self.child.try_wait() {
-                Ok(Some(status)) => return Some(status),
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    return Some(status);
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -552,18 +573,41 @@ impl Drop for Host {
     fn drop(&mut self) {
         // End-of-file ends a healthy host after it ran the provider's cleanup,
         // which gets one deadline; a broken conversation or a host still
-        // running at the deadline is killed. The supervisor's process-group
-        // kill covers a worker that dies first.
-        let _ = self.stream.shutdown(Shutdown::Write);
-        let grace = if self.broken {
-            Duration::ZERO
-        } else {
-            CLEANUP_TIMEOUT
-        };
-        if self.wait(grace).is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // running at the deadline is killed. Any descendants spawned by the
+        // host (including during cleanup) are also terminated so they cannot
+        // outlive a kind. The supervisor's process-group kill covers a worker
+        // that dies first.
+        if !self.reaped {
+            let host_pid = self.child.id();
+            let host_start = self.child_start;
+            crate::worker::extend_descendants_verified(
+                &mut self.descendants,
+                host_pid,
+                host_start,
+                Some(Instant::now() + KILL_WAIT),
+            );
+            let _ = self.stream.shutdown(Shutdown::Write);
+            let grace = if self.broken {
+                Duration::ZERO
+            } else {
+                CLEANUP_TIMEOUT
+            };
+            if self.wait(grace).is_none() {
+                let kill_deadline = Instant::now() + KILL_WAIT;
+                crate::worker::extend_descendants_verified(
+                    &mut self.descendants,
+                    host_pid,
+                    host_start,
+                    Some(kill_deadline),
+                );
+                let _ = self.child.kill();
+                let _ = self.wait(KILL_WAIT);
+            }
         }
+        crate::worker::kill_verified_descendants(
+            &mut self.descendants,
+            Some(Instant::now() + KILL_WAIT),
+        );
     }
 }
 
@@ -667,5 +711,60 @@ impl Item {
             Ok(header) => Ok(Self { header, rows }),
             Err(_) => Err(host.out_of_step()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_drop_kills_descendants_left_behind_on_clean_and_broken_exit() {
+        let python = crate::repo().join("connectors/.venv/bin/python");
+        assert!(
+            python.exists(),
+            "{} is missing; run scripts/doctor",
+            python.display()
+        );
+        let script = r#"
+import json, os, socket, struct, subprocess
+sock = socket.socket(fileno=os.dup(0))
+child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+open(os.environ["PID_FILE"], "w").write(str(child.pid))
+payload = json.dumps({"t": "ready", "protocol": 1, "sdk_version": "1.0.0"}).encode()
+sock.sendall(struct.pack(">cI", b"J", len(payload)) + payload)
+while sock.recv(1):
+    pass
+os._exit(0)
+"#;
+        let pid_file = std::env::temp_dir().join(format!(
+            "fyrr-host-descendant-{}-{:?}.pid",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let env = vec![("PID_FILE".to_owned(), pid_file.display().to_string())];
+        let host = Host::launch(python, &["-P", "-c", script], &env, &[]).unwrap();
+        let desc_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(std::path::Path::new(&format!("/proc/{desc_pid}/stat")).exists());
+        drop(host);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{desc_pid}/stat"))
+                .ok()
+                .is_some_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, tail)| !tail.starts_with(['Z', 'X']))
+                })
+        };
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(), "host descendant {desc_pid} survived Host::drop");
     }
 }

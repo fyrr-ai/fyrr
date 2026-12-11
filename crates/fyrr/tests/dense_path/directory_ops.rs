@@ -129,6 +129,51 @@ async fn identity_directory_scim_refuses_a_state_over_its_bound_on_storage() {
     assert!(state(&commit).await.identity.generation > before.generation);
 }
 
+/// A user's deletion leaves a group without members as it was: the change
+/// after it is made, and the group has no members.
+#[tokio::test]
+#[ignore = "writer HTTP and local storage; scripts/ci"]
+async fn identity_directory_scim_a_user_s_deletion_leaves_a_group_without_members_on_storage() {
+    let (worker, commit, root) = fixture();
+    publish_initial(&worker, &commit, &root);
+    let service = Service::start(&commit, &root).await;
+    let users = "/scim/v2/Users";
+    let first = service
+        .request(Method::POST, users, user("first@example.test"), None, 201)
+        .await;
+    let other = service
+        .request(Method::POST, users, user("other@example.test"), None, 201)
+        .await;
+    let group = json!({"schemas":[GROUP],"displayName":"empty"});
+    let group = service
+        .request(Method::POST, "/scim/v2/Groups", group, None, 201)
+        .await;
+    service
+        .request(
+            Method::DELETE,
+            &path(&other, true),
+            Value::Null,
+            Some(version(&other)),
+            204,
+        )
+        .await;
+    let change = patch(json!([{"op":"replace","path":"displayName","value":"First"}]));
+    let changed = service
+        .request(
+            Method::PATCH,
+            &path(&first, true),
+            change,
+            Some(version(&first)),
+            200,
+        )
+        .await;
+    assert_eq!(changed["displayName"], "First");
+    let read = service
+        .request(Method::GET, &path(&group, false), Value::Null, None, 200)
+        .await;
+    assert_eq!(read, group);
+}
+
 /// A SCIM change whose head write storage takes, but answers only after the
 /// change's 30 s deadline, is published, and the client is told so (#1116): a
 /// `503` would tell the provider that nothing changed while the user it made

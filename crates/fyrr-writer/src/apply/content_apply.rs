@@ -663,6 +663,14 @@ async fn with_filter_writes<'a>(
     Ok(Some(std::borrow::Cow::Owned(documents)))
 }
 
+fn scan_error(error: lance::Error) -> WriterError {
+    if crate::commit::is_not_found(&error) {
+        WriterError::Storage(crate::StorageCause::NotFound)
+    } else {
+        WriterError::ChangedRowScanFailed
+    }
+}
+
 /// The roots of the documents of the API's source that pass `filter`, or why
 /// the filter is refused.
 async fn matching(
@@ -688,7 +696,7 @@ async fn matching(
         .map_err(|_| WriterError::ChangedRowsInvalid)?
         .try_into_batch()
         .await
-        .map_err(|_| WriterError::ChangedRowScanFailed)?;
+        .map_err(scan_error)?;
     if batch.num_rows() > MAX_FILTER_WRITE_DOCUMENTS {
         return Ok(Err(WriterError::FilterMatchesTooMany));
     }
@@ -749,7 +757,7 @@ impl Patched<'_> {
                 .map_err(|_| WriterError::ChangedRowsInvalid)?
                 .try_into_batch()
                 .await
-                .map_err(|_| WriterError::ChangedRowScanFailed),
+                .map_err(scan_error),
             None => Err(WriterError::ChangedRowsInvalid),
         }
     }
@@ -773,7 +781,7 @@ impl Patched<'_> {
         let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?;
+            .map_err(scan_error)?;
         let room = (
             fyrr_reader::storage::group_max_rows().saturating_sub(held.0),
             config
@@ -790,11 +798,7 @@ impl Patched<'_> {
             .iter()
             .map(|root| (root.clone(), Vec::new()))
             .collect();
-        while let Some(batch) = stream
-            .try_next()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?
-        {
+        while let Some(batch) = stream.try_next().await.map_err(scan_error)? {
             let mut of_root: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
             let ids = strings(&batch, "root_id")?;
             for row in 0..batch.num_rows() {
@@ -898,12 +902,8 @@ pub(super) async fn state_within(
         let mut stream = in_steps(&mut scan)
             .try_into_stream()
             .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?;
-        while let Some(batch) = stream
-            .try_next()
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?
-        {
+            .map_err(scan_error)?;
+        while let Some(batch) = stream.try_next().await.map_err(scan_error)? {
             for row in 0..batch.num_rows() {
                 let root = strings(&batch, "root_id")?.value(row);
                 let value = state(&batch, row)?;
@@ -1455,6 +1455,94 @@ mod tests {
         );
         let allowed = matching(&config, &dataset, &below(BOUND)).await.unwrap();
         assert_eq!(allowed.unwrap().len(), BOUND);
+        std::fs::remove_dir_all(storage).ok();
+    }
+
+    /// Scans in `matching`, `Patched::rows` and `content_state` preserve
+    /// `StorageCause::NotFound` when the dataset is deleted mid-commit, while
+    /// keeping `ChangedRowScanFailed` for non-not-found scan errors.
+    #[tokio::test]
+    async fn deleted_dataset_scans_report_not_found_storage_cause() {
+        let (mut config, storage) = crate::lease::tests::local_config("scan-not-found");
+        config
+            .namespace
+            .settings
+            .attributes
+            .insert("version".into(), fyrr_core::attributes::AttributeType::Int);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("metadata_json", DataType::Utf8, false),
+            Field::new("version", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![fyrr_core::connector::API_SOURCE_ID])),
+                Arc::new(StringArray::from(vec!["r0"])),
+                Arc::new(StringArray::from(vec!["{}"])),
+                Arc::new(arrow_array::Int64Array::from(vec![1])),
+            ],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        let uri = storage.join("rows.lance");
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(&uri).unwrap();
+        let filter: fyrr_core::mcp::Filter =
+            serde_json::from_value(serde_json::json!({"field": "version", "op": "eq", "value": 1}))
+                .unwrap();
+        let expected = WriterError::Storage(crate::StorageCause::NotFound);
+        assert_eq!(
+            matching(&config, &dataset, &filter).await.unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            content_state(
+                &dataset,
+                fyrr_core::connector::API_SOURCE_ID,
+                &["r0".into()],
+                &BTreeSet::new(),
+            )
+            .await
+            .unwrap_err(),
+            expected
+        );
+        let mut patched = Patched {
+            dataset: &dataset,
+            source: fyrr_core::connector::API_SOURCE_ID,
+            roots: vec!["r0".into()],
+            next: 0,
+            page: BTreeMap::new(),
+        };
+        assert_eq!(
+            patched.rows(&config, (0, 0), "r0").await.unwrap_err(),
+            expected
+        );
+        let mut alone = Patched {
+            dataset: &dataset,
+            source: fyrr_core::connector::API_SOURCE_ID,
+            roots: vec!["r0".into()],
+            next: 1,
+            page: BTreeMap::from([("r0".into(), Held::Alone)]),
+        };
+        assert_eq!(
+            alone.rows(&config, (0, 0), "r0").await.unwrap_err(),
+            expected
+        );
+        let transient = lance::Error::External {
+            source: Box::new(object_store::Error::Generic {
+                store: "test",
+                source: "transient".into(),
+            }),
+        };
+        assert_eq!(scan_error(transient), WriterError::ChangedRowScanFailed);
         std::fs::remove_dir_all(storage).ok();
     }
 }

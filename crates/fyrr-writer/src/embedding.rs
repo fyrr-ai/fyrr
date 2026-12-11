@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use ring::rand::{SecureRandom, SystemRandom};
 
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
@@ -17,6 +18,9 @@ use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, di
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"FYRRWC01";
 const HEADER_BYTES: usize = 8 + 4 + 71;
+/// Age after which a leftover `.`-prefixed temporary file is considered stale
+/// even if its PID is no longer verifiable as dead.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// The embedding calls of one text that wait at once (see `embed_batches`).
 const BATCHES_AT_ONCE: usize = 4;
 
@@ -24,14 +28,25 @@ fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
     digest(&[key.as_bytes(), &dimensions.to_le_bytes(), bytes].concat())
 }
 
+enum ScopeState {
+    /// Deferred for shared write-API requests until a text actually needs embedding.
+    Deferred {
+        storage_uri: String,
+        storage_endpoint: Option<String>,
+        namespace: String,
+        source: String,
+    },
+    /// Resolved cache directory and optional process spend cap.
+    Resolved { root: PathBuf, cap: Option<u64> },
+}
+
 pub(crate) struct WriterEmbedding {
     config: EmbeddingConfig,
     element: DenseElement,
-    cap: Option<u64>,
     /// What the calls of the scope reserve, when other requests share its limit.
     spent: Option<Arc<std::sync::atomic::AtomicU64>>,
-    /// The cache directory of the scope.
-    root: PathBuf,
+    /// The cache directory and spend cap of the scope (deferred for `open_shared`).
+    scope: ScopeState,
     /// The cache and the client this one uses.
     slot: Slot,
     /// The calls made ahead ([`Self::embed_ahead`]), in order: the texts of each
@@ -123,22 +138,32 @@ impl WriterEmbedding {
     pub(crate) async fn open(config: &Config, source: &str) -> Result<Self> {
         let (root, cap) = scope(config, source)?;
         let kept = KeptEmbedding::open(&root)?;
-        Ok(Self::with(config, root, cap, Slot::Own(Box::new(kept))))
+        Ok(Self::with(
+            config,
+            ScopeState::Resolved { root, cap },
+            Slot::Own(Box::new(kept)),
+        ))
     }
 
     /// As [`Self::open`], for a scope whose cache and client the other requests
-    /// of the process use too: `cell` keeps them for the process, and its turn
-    /// is taken, until [`Self::release`], only once there is a text to embed. A
-    /// request whose rows bring their vectors never waits for one that embeds.
-    /// Their calls are charged to `spent` too: the spend limit is theirs together.
+    /// of the process use too: `cell` keeps them for the process, and its scope
+    /// and turn are resolved only once there is a text to embed. A request
+    /// whose rows bring their vectors (or deletes/patches) never touches the
+    /// cache directory or waits for one that embeds. Their calls are charged
+    /// to `spent` too: the spend limit is theirs together.
     pub(crate) fn open_shared(
         config: &Config,
         source: &str,
         cell: SharedEmbedding,
         spent: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
-        let (root, cap) = scope(config, source)?;
-        let mut opened = Self::with(config, root, cap, Slot::Shared { cell, turn: None });
+        let scope = ScopeState::Deferred {
+            storage_uri: config.storage.uri.clone(),
+            storage_endpoint: config.storage.endpoint.clone(),
+            namespace: config.namespace.name.clone(),
+            source: source.to_owned(),
+        };
+        let mut opened = Self::with(config, scope, Slot::Shared { cell, turn: None });
         opened.spent = Some(spent);
         Ok(opened)
     }
@@ -150,13 +175,12 @@ impl WriterEmbedding {
         }
     }
 
-    fn with(config: &Config, root: PathBuf, cap: Option<u64>, slot: Slot) -> Self {
+    fn with(config: &Config, scope: ScopeState, slot: Slot) -> Self {
         Self {
             config: config.embedding.clone(),
             element: config.namespace.settings.dense_element,
-            cap,
             spent: None,
-            root,
+            scope,
             slot,
             ahead: VecDeque::new(),
             hits: 0,
@@ -166,9 +190,51 @@ impl WriterEmbedding {
     }
 }
 
+fn resolve_scope<'a>(
+    state: &'a mut ScopeState,
+    config: &EmbeddingConfig,
+) -> Result<(&'a Path, Option<u64>)> {
+    if let ScopeState::Deferred {
+        storage_uri,
+        storage_endpoint,
+        namespace,
+        source,
+    } = state
+    {
+        let (root, cap) = scope_for(
+            config,
+            storage_uri,
+            storage_endpoint.as_deref(),
+            namespace,
+            source,
+        )?;
+        *state = ScopeState::Resolved { root, cap };
+    }
+    match state {
+        ScopeState::Resolved { root, cap } => Ok((root.as_path(), *cap)),
+        ScopeState::Deferred { .. } => unreachable!(),
+    }
+}
+
 /// The cap of the process, and the cache directory of the scope of `source`,
 /// made and checked.
 fn scope(config: &Config, source: &str) -> Result<(PathBuf, Option<u64>)> {
+    scope_for(
+        &config.embedding,
+        &config.storage.uri,
+        config.storage.endpoint.as_deref(),
+        &config.namespace.name,
+        source,
+    )
+}
+
+fn scope_for(
+    embedding: &EmbeddingConfig,
+    storage_uri: &str,
+    storage_endpoint: Option<&str>,
+    namespace: &str,
+    source: &str,
+) -> Result<(PathBuf, Option<u64>)> {
     let cap = std::env::var("FYRR_WRITER_EMBEDDING_CAP")
         .ok()
         .map(|limit| {
@@ -177,8 +243,7 @@ fn scope(config: &Config, source: &str) -> Result<(PathBuf, Option<u64>)> {
                 .map_err(|_| WriterError::EmbeddingSpendConfigurationInvalid)
         })
         .transpose()?;
-    let base = config
-        .embedding
+    let base = embedding
         .local_cache
         .as_ref()
         .map(PathBuf::from)
@@ -197,12 +262,7 @@ fn scope(config: &Config, source: &str) -> Result<(PathBuf, Option<u64>)> {
     let base = fs::canonicalize(base).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
     // Separate namespaces and sources never share mutable cache ownership.
     let scope = digest_json(
-        &serde_json::json!([
-            config.storage.uri,
-            config.storage.endpoint,
-            config.namespace.name,
-            source
-        ]),
+        &serde_json::json!([storage_uri, storage_endpoint, namespace, source]),
         Json::Compact,
     );
     let local = base.join(&scope[7..]);
@@ -234,7 +294,8 @@ impl WriterEmbedding {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let kept = self.slot.kept(&self.root).await?;
+        let (root, cap) = resolve_scope(&mut self.scope, &self.config)?;
+        let kept = self.slot.kept(root).await?;
         let local = &mut kept.local;
         let mut vectors = BTreeMap::new();
         let mut missing = BTreeMap::new();
@@ -263,7 +324,7 @@ impl WriterEmbedding {
         if missing.is_empty() {
             return answer(&keys, &vectors);
         }
-        let client = initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?;
+        let client = initialize_client(&self.config, cap, &self.spent, &mut kept.client)?;
         let batches = missing
             .chunks(self.config.batch_size as usize)
             .collect::<Vec<_>>();
@@ -314,8 +375,9 @@ impl WriterEmbedding {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }
-        let kept = self.slot.kept(&self.root).await?;
-        initialize_client(&self.config, self.cap, &self.spent, &mut kept.client)?
+        let (root, cap) = resolve_scope(&mut self.scope, &self.config)?;
+        let kept = self.slot.kept(root).await?;
+        initialize_client(&self.config, cap, &self.spent, &mut kept.client)?
             .verify_model(&mut self.stats)
             .await
             .map_err(WriterError::from)
@@ -499,24 +561,61 @@ struct LocalCache {
     present: Option<HashSet<PathBuf>>,
     bytes: u64,
 }
+fn temp_file_is_stale(name: &str, metadata: &fs::Metadata, current_scope: Option<&str>) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let parts: Vec<_> = rest.splitn(4, '-').collect();
+    if parts.len() >= 3
+        && let Some(scope) = current_scope
+        && parts[0] == scope
+        && let Ok(pid) = parts[1].parse::<u32>()
+        && pid > 0
+    {
+        // Same host boot and PID namespace: reap only when the owning PID is
+        // confirmed gone so a live peer's temp file is never deleted.
+        return matches!(
+            fs::symlink_metadata(format!("/proc/{pid}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+    }
+    // Foreign scope, unscoped, or legacy `.pid-key` name: never trust local
+    // `/proc/<pid>` across PID namespaces; reap only after `STALE_TEMP_AGE`.
+    let now = std::time::SystemTime::from(fyrr_core::clock::now());
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= STALE_TEMP_AGE)
+}
+
 impl LocalCache {
     fn open(root: PathBuf) -> Result<Self> {
         let mut files = Vec::new();
+        let current_scope = crate::scratch::process_scope();
         for entry in fs::read_dir(&root).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)? {
             let entry = entry.map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             // Not followed, as `fs::symlink_metadata`, and looked up in the
-            // open directory rather than from its path.
-            let metadata = entry
-                .metadata()
-                .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+            // open directory rather than from its path. Another process sharing
+            // the cache directory may rename or evict an entry concurrently.
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
+            };
             if !metadata.is_file() || metadata.file_type().is_symlink() {
                 return Err(WriterError::EmbeddingLocalCacheInvalid);
             }
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') {
-                fs::remove_file(entry.path())
-                    .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+                if temp_file_is_stale(&name, &metadata, current_scope.as_deref()) {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => return Err(WriterError::EmbeddingLocalCacheUnavailable),
+                    }
+                }
                 continue;
             }
             if !fyrr_core::limits::ascii_hex(&name, 64) {
@@ -585,15 +684,26 @@ impl LocalCache {
         let hash = checksum(key, dimensions, &bytes);
         let size = (HEADER_BYTES as u64 + bytes.len() as u64).div_ceil(4096) * 4096 + 4096;
         self.trim(size)?;
-        let temporary = self.root.join(format!(".{}-{}", std::process::id(), key));
+        let scope = crate::scratch::process_scope();
+        let label = scope.as_deref().unwrap_or("unscoped");
+        let mut nonce = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        let temporary = self.root.join(format!(
+            ".{label}-{}-{}-{}",
+            std::process::id(),
+            hex::encode(nonce),
+            key
+        ));
         let path = self.root.join(key);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
         let result: Result<()> = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             file.write_all(CACHE_MAGIC)
                 .and_then(|()| file.write_all(&dimensions.to_le_bytes()))
                 .and_then(|()| file.write_all(hash.as_bytes()))
@@ -855,7 +965,7 @@ mod tests {
             WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
                 .unwrap();
         let mut beside = WriterEmbedding::open_shared(&config, "_api", lock, spent).unwrap();
-        let root = first.root.clone();
+        let (root, _) = scope(&config, "_api").unwrap();
         // The text is cached: no provider is asked.
         let key = cache_key(&config.embedding, "cached", Role::Document);
         LocalCache::open(root.clone())
@@ -874,8 +984,9 @@ mod tests {
         )
         .await;
         assert!(waited.is_err(), "two requests used the cache at once");
-        // A temporary file of another process: a listing removes it.
-        let other = root.join(format!(".{}-{}", u32::MAX, "c".repeat(64)));
+        // A temporary file of a dead same-scope process: a listing removes it.
+        let scope_label = crate::scratch::process_scope().unwrap_or_else(|| "unscoped".into());
+        let other = root.join(format!(".{scope_label}-{}-{}", u32::MAX, "c".repeat(64)));
         fs::write(&other, b"").unwrap();
         first.release();
         assert_eq!(beside.embed(&["cached"]).await.unwrap(), [[0.25; 512]]);
@@ -1239,19 +1350,95 @@ mod tests {
 
     /// A cache directory that others may read is refused: the vectors of the
     /// documents stay the writer's.
-    #[test]
-    fn a_cache_directory_others_may_read_is_refused() {
+    #[tokio::test]
+    async fn a_cache_directory_others_may_read_is_refused() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
-        let opened =
+        let (scope_dir, _) = scope(&config, "source").unwrap();
+        fs::set_permissions(&scope_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut opened =
             WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
                 .unwrap();
-        let scope = opened.root.clone();
-        fs::set_permissions(&scope, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
-                .unwrap_err(),
+            opened.embed(&["text"]).await.unwrap_err(),
             WriterError::EmbeddingLocalCacheConfigurationInvalid
+        );
+    }
+
+    #[tokio::test]
+    async fn open_shared_defers_cache_scope_for_zero_embedding_requests() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='deferred'\n[storage]\nuri='file:///tmp/storage'\n\
+             [embedding]\nendpoint=''\nlocal_cache='/dev/null/cannot-create-cache'\n",
+        )
+        .unwrap()
+        .config;
+        let mut embedding =
+            WriterEmbedding::open_shared(&config, "_api", Arc::default(), Arc::default()).unwrap();
+        assert!(embedding.embed(&[]).await.unwrap().is_empty());
+        embedding.embed_ahead(&[]).await.unwrap();
+        assert_eq!(
+            embedding.embed(&["needs-embedding"]).await.unwrap_err(),
+            WriterError::EmbeddingLocalCacheUnavailable
+        );
+    }
+
+    #[test]
+    fn local_cache_open_preserves_live_temp_files_and_reaps_dead_or_stale_ones() {
+        let scratch = Scratch::new();
+        let scope = crate::scratch::process_scope().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let old_time = std::time::SystemTime::from(fyrr_core::clock::now())
+            - (STALE_TEMP_AGE + std::time::Duration::from_secs(60));
+        // Live same-scope writer: preserved even if older than STALE_TEMP_AGE.
+        let live = scratch.0.join(format!(
+            ".{scope}-{}-{}",
+            std::process::id(),
+            "a".repeat(64)
+        ));
+        // Dead same-scope writer: reaped immediately.
+        let dead = scratch
+            .0
+            .join(format!(".{scope}-{dead_pid}-{}", "b".repeat(64)));
+        // Fresh foreign-scope writer whose PID happens not to exist locally: preserved.
+        let foreign_fresh = scratch
+            .0
+            .join(format!(".0000000000000000-{dead_pid}-{}", "c".repeat(64)));
+        // Stale foreign-scope writer older than STALE_TEMP_AGE: reaped.
+        let foreign_stale = scratch
+            .0
+            .join(format!(".0000000000000000-{dead_pid}-{}", "d".repeat(64)));
+        fs::write(&live, b"in-flight").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&live)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::write(&dead, b"crashed").unwrap();
+        fs::write(&foreign_fresh, b"peer-container").unwrap();
+        fs::File::create(&foreign_stale)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let _cache = LocalCache::open(scratch.0.clone()).unwrap();
+        assert!(
+            live.exists(),
+            "in-flight temp file of a live same-scope process was deleted"
+        );
+        assert!(
+            foreign_fresh.exists(),
+            "fresh foreign-scope temp file was deleted using local /proc"
+        );
+        assert!(
+            !dead.exists(),
+            "temp file of a dead same-scope process was not reaped"
+        );
+        assert!(
+            !foreign_stale.exists(),
+            "stale foreign-scope temp file was not reaped"
         );
     }
 
@@ -1294,9 +1481,14 @@ mod tests {
     fn unparsable_cap_child_process() {
         let scratch = Scratch::new();
         let config = scratch_config(&scratch, "endpoint=''");
-        assert_eq!(
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut opened =
             WriterEmbedding::open_shared(&config, "source", Arc::default(), Arc::default())
-                .unwrap_err(),
+                .unwrap();
+        assert_eq!(
+            runtime.block_on(opened.embed(&["text"])).unwrap_err(),
             WriterError::EmbeddingSpendConfigurationInvalid
         );
     }

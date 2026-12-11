@@ -864,18 +864,18 @@ mod providers {
             "{mode}: {:?}",
             common::text(&output)
         );
-        // A report forged on the result channel reached the supervisor, which
-        // read it instead of the worker's own: the worker's own report, were
-        // it the one read, would say the provider failed (the forging provider
-        // ends its host without finishing). The validator refused the forgery
-        // and reports the worker's failure, which is its own diagnostic.
+        // The worker result channel is a private anonymous socket pair moved to
+        // a close-on-exec descriptor before the provider host starts, so a
+        // hostile provider trying to spoof `FYRR_WORKER_RESULT` cannot reach it;
+        // the provider fails and the worker's own closed diagnostic reaches the
+        // supervisor with no sentinel leaked.
         if mode.starts_with("result-") {
             let (stdout, _) = common::text(&output);
             assert!(
-                stdout.contains("error: the worker failed"),
+                stdout.contains("error: the provider failed"),
                 "{mode}: {stdout}"
             );
-            assert!(!stdout.contains("the provider failed"), "{mode}: {stdout}");
+            assert!(!stdout.contains("the worker failed"), "{mode}: {stdout}");
         }
     }
 

@@ -465,46 +465,76 @@ fn runtime_command(
 /// namespace was created with replace the file's: the file supplies them only
 /// when a namespace is created. `body` gets the process's one Tokio runtime: a
 /// pooled object-store connection is driven by the runtime that opened it.
-#[allow(clippy::print_stderr)]
 fn with_config(
     path: &Path,
     existing: bool,
     body: impl FnOnce(&LoadedConfig, &Arc<tokio::runtime::Runtime>) -> ExitCode,
 ) -> ExitCode {
+    let loaded = match load_config(path) {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+    // No runtime, Lance call or worker thread exists yet.
+    if !crate::threads::apply(&loaded.config.writer) {
+        report_error(&WriterError::ConfigurationInvalid);
+        return ExitCode::from(exit::CONFIG);
+    }
+    run_with_loaded(loaded, existing, body)
+}
+
+#[allow(clippy::print_stderr)]
+fn load_config(path: &Path) -> Result<LoadedConfig, ExitCode> {
     match config::load(path) {
-        Ok(mut loaded) => {
+        Ok(loaded) => {
             let issues = loaded.validate();
             for issue in &issues {
                 eprintln!("{issue}");
             }
             if issues.iter().any(|i| i.severity == config::Severity::Error) {
-                ExitCode::from(exit::CONFIG)
+                Err(ExitCode::from(exit::CONFIG))
             } else {
-                // No runtime, Lance call or worker thread exists yet.
-                crate::threads::apply(&loaded.config.writer);
-                let Ok(runtime) = tokio::runtime::Runtime::new() else {
-                    report_error(&WriterError::RuntimeUnavailable);
-                    return ExitCode::from(exit::FAILURE);
-                };
-                let runtime = Arc::new(runtime);
-                // Every request of this process runs on that one runtime.
-                fyrr_reader::storage::hold_stores(runtime.handle().id());
-                if existing && let Err(error) = take_namespace_settings(&mut loaded, &runtime) {
-                    report_error(&error);
-                    return ExitCode::from(exit::FAILURE);
-                }
-                let code = body(&loaded, &runtime);
-                // Its answer is out and its lease given back: the sidecars it
-                // queued get a bounded wait, and what remains is left to a scan.
-                runtime.block_on(crate::sidecars::drain(crate::sidecars::DRAIN));
-                code
+                Ok(loaded)
             }
         }
         Err(issue) => {
             eprintln!("{issue}");
-            ExitCode::from(exit::CONFIG)
+            Err(ExitCode::from(exit::CONFIG))
         }
     }
+}
+
+fn build_runtime(
+    writer: &fyrr_core::config::WriterConfig,
+) -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(threads) = writer.threads {
+        builder.worker_threads(threads.max(1));
+    }
+    builder.build()
+}
+
+fn run_with_loaded(
+    mut loaded: LoadedConfig,
+    existing: bool,
+    body: impl FnOnce(&LoadedConfig, &Arc<tokio::runtime::Runtime>) -> ExitCode,
+) -> ExitCode {
+    let Ok(runtime) = build_runtime(&loaded.config.writer) else {
+        report_error(&WriterError::RuntimeUnavailable);
+        return ExitCode::from(exit::FAILURE);
+    };
+    let runtime = Arc::new(runtime);
+    // Every request of this process runs on that one runtime.
+    fyrr_reader::storage::hold_stores(runtime.handle().id());
+    if existing && let Err(error) = take_namespace_settings(&mut loaded, &runtime) {
+        report_error(&error);
+        return ExitCode::from(exit::FAILURE);
+    }
+    let code = body(&loaded, &runtime);
+    // Its answer is out and its lease given back: the sidecars it
+    // queued get a bounded wait, and what remains is left to a scan.
+    runtime.block_on(crate::sidecars::drain(crate::sidecars::DRAIN));
+    code
 }
 
 fn take_namespace_settings(
@@ -540,11 +570,14 @@ fn providers() -> ExitCode {
 
 #[allow(clippy::print_stdout, clippy::print_stderr)]
 fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
-    if crate::worker::initialize().is_err() {
+    let Ok(_cleanup) = crate::worker::initialize_process() else {
         return ExitCode::from(exit::FAILURE);
-    }
+    };
     match job {
         WorkerJob::Discover | WorkerJob::Metadata { .. } => {
+            if crate::worker::follow_supervisor().is_err() {
+                return ExitCode::from(exit::FAILURE);
+            }
             // The host is started here, under the worker's limits; a host that
             // cannot start is reported as a closed code, which the process
             // that prints turns into one message.
@@ -570,25 +603,55 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
             prepare,
             full,
             due,
-        } => with_config(config, false, |loaded, runtime| {
-            let Ok(credentials) =
-                crate::secrets::worker_credentials(&loaded.config, source, runtime)
-            else {
-                return ExitCode::from(exit::FAILURE);
+        } => {
+            let loaded = match load_config(config) {
+                Ok(loaded) => loaded,
+                Err(code) => return code,
             };
-            if *prepare {
-                crate::python::prepared_sync(
-                    loaded,
-                    source,
-                    kinds,
-                    *full,
-                    *due,
-                    &credentials,
-                    runtime,
-                )
-            } else {
-                sync::worker_sync(loaded, source, kinds, &credentials)
+            // Apply thread bounds while the worker is still single-threaded,
+            // before `follow_supervisor` starts the signal-watcher thread.
+            if !crate::threads::apply(&loaded.config.writer) {
+                report_error(&WriterError::ConfigurationInvalid);
+                return ExitCode::from(exit::CONFIG);
             }
-        }),
+            if crate::worker::follow_supervisor().is_err() {
+                return ExitCode::from(exit::FAILURE);
+            }
+            run_with_loaded(loaded, false, |loaded, runtime| {
+                let Ok(credentials) =
+                    crate::secrets::worker_credentials(&loaded.config, source, runtime)
+                else {
+                    return ExitCode::from(exit::FAILURE);
+                };
+                if *prepare {
+                    crate::python::prepared_sync(
+                        loaded,
+                        source,
+                        kinds,
+                        *full,
+                        *due,
+                        &credentials,
+                        runtime,
+                    )
+                } else {
+                    sync::worker_sync(loaded, source, kinds, &credentials)
+                }
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_runtime;
+
+    #[test]
+    fn build_runtime_applies_configured_worker_threads_without_env_mutation() {
+        let writer = fyrr_core::config::WriterConfig {
+            threads: Some(3),
+            ..Default::default()
+        };
+        let runtime = build_runtime(&writer).unwrap();
+        assert_eq!(runtime.metrics().num_workers(), 3);
     }
 }

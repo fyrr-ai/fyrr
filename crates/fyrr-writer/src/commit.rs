@@ -53,7 +53,7 @@ pub(crate) use indexes::{
     VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, vector_index_params,
 };
 use lance_steps::INDEXES;
-pub(crate) use lance_steps::{apply_staged, native_step, record_transaction};
+pub(crate) use lance_steps::{apply_staged, is_not_found, native_step, record_transaction};
 use log::pending_of;
 pub(crate) use log::{
     ChainLog, Read, chain_log, envelope_id_of, read_envelopes, read_envelopes_with, read_run,
@@ -245,19 +245,19 @@ async fn tick(
     .await?)
         .clone();
     policy.schema_version = crate::lease::rewritten::<PolicyArtifact>(policy.schema_version)?;
-    let config = &config
-        .with_settings(&policy.settings)
-        .ok_or(WriterError::ConfigurationInvalid)?;
-    if config.namespace.settings.write_api.is_some() && !config.sources.is_empty() {
-        return Err(WriterError::ApiNamespaceHasSources);
-    }
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();
-    let idle = group::idle(config, &head, &policy, &mut read, pins).await?;
+    let effective = &config
+        .with_settings(&policy.settings)
+        .ok_or(WriterError::ConfigurationInvalid)?;
+    if effective.namespace.settings.write_api.is_some() && !effective.sources.is_empty() {
+        return Err(WriterError::ApiNamespaceHasSources);
+    }
+    let idle = group::idle(effective, &head, &policy, &mut read, pins).await?;
     stage(stage_timings, "idle_check", idle_start);
     if idle {
         let receipt_start = std::time::Instant::now();
-        let receipt = served_receipt(config, &head).await;
+        let receipt = served_receipt(effective, &head).await;
         stage(stage_timings, "receipt", receipt_start);
         let (receipt, maintenance) = receipt?;
         let tick = Tick {
@@ -266,18 +266,18 @@ async fn tick(
         };
         return Ok((receipt, tick));
     }
-    let (receipt, maintenance) = crate::lease::LeaseGuard::with(config, |lease| async move {
-        drain(
-            config,
-            stage_timings,
-            &lease,
-            stop,
-            (head.policy, policy),
-            &mut read,
-        )
-        .await
-    })
-    .await?;
+    // `writer commit` still surfaces an uncertain lease release so operators and
+    // privacy-boundary checks see the failed conditional write.
+    let held = crate::lease::Held::acquire(config).await?;
+    let drained = drain(config, stage_timings, held.lease(), stop, &mut read).await;
+    let released = held.release().await;
+    let (receipt, maintenance) = match drained {
+        Ok(value) => {
+            released?;
+            value
+        }
+        Err(error) => return Err(error),
+    };
     let tick = Tick {
         published: true,
         maintenance,
@@ -369,15 +369,19 @@ async fn drain(
     stage_timings: bool,
     lease: &LeaseGuard,
     stop: Option<&std::sync::atomic::AtomicBool>,
-    (pointer, policy): (GenerationPointer, PolicyArtifact),
     read: &mut Read,
 ) -> Result<(CommitReceipt, Due)> {
-    let known = |head: &ServingHead| (head.policy == pointer).then_some(&policy);
     let mut next = None;
     // The reads around each group: what it commits, and whether another follows.
     let mut reads_start = std::time::Instant::now();
     loop {
         let current = crate::envelopes::discard_purged(config, lease).await?;
+        let effective = &config
+            .with_settings(&current.settings)
+            .ok_or(WriterError::ConfigurationInvalid)?;
+        if effective.namespace.settings.write_api.is_some() && !effective.sources.is_empty() {
+            return Err(WriterError::ApiNamespaceHasSources);
+        }
         let head = lease.head().await?;
         let stopped = stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire));
         let group = if stopped {
@@ -385,14 +389,21 @@ async fn drain(
         } else {
             let envelopes = match next.take() {
                 Some(envelopes) => envelopes,
-                None => pending_of(config, &head, known(&head), read, false).await?,
+                None => pending_of(effective, &head, Some(&current), read, false).await?,
             };
-            commit_group(config, envelopes, &head, &current).await?
+            commit_group(effective, envelopes, &head, &current).await?
         };
         let empty = group.is_empty();
         stage(stage_timings, "pending", reads_start);
         if !stopped {
-            commit_one(config, stage_timings, lease, group, &mut Default::default()).await?;
+            commit_one(
+                effective,
+                stage_timings,
+                lease,
+                group,
+                &mut Default::default(),
+            )
+            .await?;
         }
         reads_start = std::time::Instant::now();
         if stopped
@@ -401,11 +412,12 @@ async fn drain(
             || lease.head().await?.content.is_none()
             || {
                 let now = lease.head().await?;
-                next = Some(pending_of(config, &now, known(&now), read, false).await?);
+                let known = (now.policy == head.policy).then_some(&current);
+                next = Some(pending_of(effective, &now, known, read, false).await?);
                 next.as_ref().is_some_and(Vec::is_empty)
             }
         {
-            let receipt = served_receipt(config, &lease.head().await?).await;
+            let receipt = served_receipt(effective, &lease.head().await?).await;
             stage(stage_timings, "receipt", reads_start);
             return receipt;
         }
@@ -1185,5 +1197,30 @@ mod chain_tests {
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other_root).unwrap();
+    }
+
+    /// `drain` refreshes `config` from the policy read under the lease, so a
+    /// schema change published between `peek` and `acquire` does not fail with
+    /// `NamespaceSettingsFixed`.
+    #[tokio::test]
+    async fn drain_refreshes_config_from_policy_under_lease() {
+        let (config, root) = crate::lease::tests::created("drain-refresh").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut policy = rewritable_policy(&config, store.as_ref(), &ns, &head)
+            .await
+            .unwrap();
+        policy
+            .settings
+            .namespace
+            .attributes
+            .insert("owner".into(), fyrr_core::attributes::AttributeType::String);
+        publish_policy(&config, &lease, head, policy).await.unwrap();
+        // `config` still carries the pre-schema-change settings without `owner`.
+        let drained = drain(&config, false, &lease, None, &mut Read::default()).await;
+        assert!(drained.is_ok(), "{drained:?}");
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
