@@ -76,3 +76,7 @@ snapshot_parts = ["settings", "rows"]
 [[expect]]
 match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|upserts with readers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 18 -> 17|conditions, patches and a delete \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 29|filter writes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 21 -> 20)$'
 why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
+
+[[expect]]
+match = '^delete where \| (request GET ok dataset\.lance/_deletions/\d+-\d+-\{hex\}\.arrow: 0 -> 1|request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 10)$'
+why = "verify_publication now scans filter-only delete_where tombstones too (#1209), reading the deletion vector once (0 -> 1) and reducing data/{hex}.lance reads from 13 -> 10 (net 2 fewer GET dataset.lance requests)"
