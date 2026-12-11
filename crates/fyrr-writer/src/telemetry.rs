@@ -44,6 +44,13 @@ pub(crate) static SIDECAR_QUEUE_AGE: Metric = Metric::histogram(
 static PENDING: std::sync::Mutex<std::collections::BTreeMap<String, i64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+fn export_pending(counts: &std::collections::BTreeMap<String, i64>) {
+    let total = counts
+        .values()
+        .fold(0, |sum: i64, n| sum.saturating_add(*n));
+    fyrr_reader::metrics::set(&PENDING_ENVELOPES, &[], total);
+}
+
 /// Records the pending count a read of `namespace` found and exports the sum
 /// over namespaces; the namespace itself is never a label.
 pub(crate) fn pending_envelopes(namespace: &str, count: usize) {
@@ -58,10 +65,18 @@ pub(crate) fn pending_envelopes(namespace: &str, count: usize) {
             i64::try_from(count).unwrap_or(i64::MAX),
         );
     }
-    let total = counts
-        .values()
-        .fold(0, |sum: i64, n| sum.saturating_add(*n));
-    fyrr_reader::metrics::set(&PENDING_ENVELOPES, &[], total);
+    export_pending(&counts);
+}
+
+/// Removes `namespace` from [`PENDING`] and updates [`PENDING_ENVELOPES`], so a
+/// deleted or abandoned namespace does not stay in the map with a stale count.
+pub(crate) fn clear_pending_envelopes(namespace: &str) {
+    let mut counts = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if counts.remove(namespace).is_some() {
+        export_pending(&counts);
+    }
 }
 
 /// What `namespace` adds to [`PENDING_ENVELOPES`]: tests of one namespace
@@ -164,4 +179,24 @@ pub(crate) fn index_model_trained(index: &str, partitions: usize, took: std::tim
 #[allow(clippy::print_stderr)]
 pub(crate) fn index_merge_skipped(index: &str) {
     eprintln!("telemetry index_merge=skipped index={index}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{clear_pending_envelopes, pending_envelopes, pending_of};
+
+    #[test]
+    fn clear_pending_envelopes_removes_abandoned_namespaces() {
+        let a = "telemetry-abandoned-a";
+        let b = "telemetry-abandoned-b";
+        pending_envelopes(a, 5);
+        pending_envelopes(b, 3);
+        assert_eq!(pending_of(a), Some(5));
+        assert_eq!(pending_of(b), Some(3));
+        clear_pending_envelopes(a);
+        assert_eq!(pending_of(a), None);
+        assert_eq!(pending_of(b), Some(3));
+        clear_pending_envelopes(b);
+        assert_eq!(pending_of(b), None);
+    }
 }

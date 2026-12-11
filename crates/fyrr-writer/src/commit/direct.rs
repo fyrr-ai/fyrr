@@ -251,6 +251,14 @@ impl Queue {
         due
     }
 
+    /// Whether `namespace` is currently in its post-turn free `GAP` reserved
+    /// for another writer process, even when no local write is waiting.
+    pub(crate) fn in_gap(&self, namespace: &str) -> bool {
+        self.turns
+            .get(namespace)
+            .is_some_and(|turn| turn.gap && Instant::now() < turn.due)
+    }
+
     /// Whether there is a namespace to go to, now or after its gap.
     pub(crate) fn waits(&mut self) -> bool {
         self.take_in();
@@ -378,17 +386,30 @@ impl Queue {
 
     /// The process gave the lease of `namespace` back, or did not get it.
     pub(crate) fn end(&mut self, namespace: &str, failed: bool) {
+        self.end_after(namespace, failed, Duration::ZERO);
+    }
+
+    /// Same as [`Self::end`], excluding `excluded` (the time spent in
+    /// maintenance after the write round) from `TURN` so maintenance does not
+    /// trigger spurious `GAP` delays, while starting any real `GAP` only after
+    /// maintenance has released the lease.
+    pub(crate) fn end_after(&mut self, namespace: &str, failed: bool, excluded: Duration) {
         if let Some(turn) = self.turns.get_mut(namespace) {
-            let over = turn.began.is_some_and(|began| began.elapsed() >= TURN);
+            let over = turn
+                .began
+                .is_some_and(|began| began.elapsed().saturating_sub(excluded) >= TURN);
             let wait = match (failed, over) {
                 (true, _) => RETRY,
                 (false, true) => GAP,
                 (false, false) => Duration::ZERO,
             };
-            turn.due = Instant::now() + wait;
+            let now = Instant::now();
+            turn.due = now + wait;
             turn.gap = over && !failed;
             if !wait.is_zero() {
                 turn.began = None;
+            } else if let Some(began) = &mut turn.began {
+                *began = (*began + excluded).min(now);
             }
         }
     }
