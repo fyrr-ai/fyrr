@@ -1055,7 +1055,14 @@ impl PreparedReader {
     ) -> Result<()> {
         self.scope.begin(subject);
         self.refresh_authorization().await?;
-        if subject.identity.as_ref() != Some(&self.head.identity) {
+        // Admission bound the subject to the identity of the head it held. A
+        // check since, such as the one a strong read waits for, may serve a
+        // newer identity: that one alone decides below (the principal, its
+        // tokens and its rows). An identity newer than the one served is
+        // refused, as this reader cannot answer for it.
+        if !subject.identity.as_ref().is_some_and(|admitted| {
+            *admitted == self.head.identity || admitted.generation < self.head.identity.generation
+        }) {
             return Err(AuthorizationUnavailable);
         }
         if !crate::auth::unexpired(subject.expires, fyrr_core::clock::now().timestamp()) {
@@ -1344,8 +1351,11 @@ impl PreparedReader {
                 .map_err(|_| AuthorizationUnavailable)?;
         }
         let identity_changed = current.identity != self.head.identity;
+        // A principal resolved under the older identity is refused; a binding
+        // still to resolve one does so from the newer identity (bind_subject).
         let refuse_binding = identity_changed
             && self.scope.http_key().is_some()
+            && !self.scope.binding()
             && self.scope.identity_for_refresh() != Some(&current.identity);
         if identity_changed {
             self.scope.invalidate_principal();

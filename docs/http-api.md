@@ -838,6 +838,7 @@ The listener bounds every route, `/mcp` included:
 | Concurrently executing requests | `reader.concurrency` (default 8), with an equal queue | `503 busy`. |
 | Body | 1 MiB | `413 invalid_argument`. |
 | Headers | 64 fields, 32 KiB | `431` (see below). |
+| Header read, and each write of the response | 5 s without progress | The connection is closed; a client that stops reading its response loses it. |
 | Requests per user and per group | `user_requests_per_minute`, `group_requests_per_minute` (default 120) | `429 rate_limited`. |
 | Deadline | `deadline_ms`, default 10 s, at most 300 s | `408 deadline_exceeded`. |
 

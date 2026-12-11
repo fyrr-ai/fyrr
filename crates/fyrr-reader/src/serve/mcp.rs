@@ -110,11 +110,10 @@ pub(super) async fn execute(
         Err(DeadlineExceeded)
     } else {
         let granted = grant(&reader.head);
-        reader.api_key_grant = job
+        reader.request_grant = job
             .subject
             .as_ref()
-            .and_then(|s| s.api_key.as_ref())
-            .and_then(|k| k.grant.clone());
+            .map(crate::auth::AuthenticatedSubject::request_grant);
         let work = async {
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
@@ -149,7 +148,7 @@ pub(super) async fn execute(
             }
         };
         let result = bounded(&context, work).await;
-        reader.api_key_grant = None;
+        reader.request_grant = None;
         // A request its deadline stopped is answered now; its cleanup runs
         // once it is answered (#399 N126).
         stopped = matches!(result, Err(DeadlineExceeded));
@@ -668,11 +667,11 @@ mod completion_grant_tests {
             (job, make_timing(), rx)
         };
 
-        // Control: valid API key delivers the report and clears `reader.api_key_grant`.
+        // Control: valid API key delivers the report and clears `reader.request_grant`.
         let (job, timing, rx) = make_job(subject.clone());
         let (reader, _) = execute(reader, job, timing).await;
         assert!(rx.await.unwrap().is_ok());
-        assert!(reader.api_key_grant.is_none());
+        assert!(reader.request_grant.is_none());
 
         // Pause right at `completion`, revoke the key in `api-keys.json`, and
         // release: delivery must fail with `AuthorizationUnavailable` and 0
@@ -696,7 +695,7 @@ mod completion_grant_tests {
                 count
             });
         assert_eq!(rx.await.unwrap(), Err(AuthorizationUnavailable));
-        assert!(reader.api_key_grant.is_none());
+        assert!(reader.request_grant.is_none());
         assert_eq!(
             gets.load(Ordering::SeqCst),
             gets_before_release,

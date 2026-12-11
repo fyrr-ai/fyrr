@@ -136,7 +136,8 @@ namespace. The answer holds counts and recall, never a document's key or text.
 
 Readers check the serving head every `reader.version_check_interval` (30 s),
 or on `SIGHUP`, or HTTP `POST /admin/refresh` when
-`reader.http.operator_credential` is set (rate-limited to once per five seconds). An HTTP
+`reader.http.operator_credential` is set (rate-limited to once per five seconds; it answers `503`
+when the head or, on a reader that declares API keys, `api-keys.json` cannot be read). An HTTP
 reader started before the namespace's first content publication answers `503
 publication_unavailable` and tries to open the namespace at each of those intervals, or at once on
 `SIGHUP`; its metrics listener is bound only once it serves. When the namespace is deleted while it

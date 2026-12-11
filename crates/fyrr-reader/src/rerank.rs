@@ -19,22 +19,23 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 4;
 
-/// Re-checks the held API-key grant (pure in-memory, 0 storage reads) and the
-/// namespace serving head right before candidate text is emitted to a reranker.
+/// Re-checks the request's grant (token expiry and held API-key grant, 0
+/// storage reads) and the namespace serving head right before candidate text
+/// is emitted to a reranker.
 async fn verify_rerank_authorization(
     store: &Arc<dyn object_store::ObjectStore>,
     root: &object_store::path::Path,
     admitted: &fyrr_core::publication::ServingHead,
     heads: &crate::storage::HeadCache,
     namespace: &str,
-    api_key_grant: Option<&crate::auth::ApiKeyGrantCheck>,
+    request_grant: Option<&crate::auth::RequestGrant>,
     refused_guard: &AtomicBool,
 ) -> Result<()> {
     #[cfg(feature = "test-store")]
     crate::storage::test_store::boundary::request_boundary("RERANK", "body-authorization")
         .await
         .map_err(|_| StorageUnavailable)?;
-    if let Some(grant) = api_key_grant
+    if let Some(grant) = request_grant
         && grant.verify().is_err()
     {
         refused_guard.store(true, Ordering::Release);
@@ -42,15 +43,18 @@ async fn verify_rerank_authorization(
     }
     let current = heads.read(store, root).await?;
     // A changed grant snapshot drops the entire candidate payload:
-    // no text from the old admission is sent, including revoked rows.
+    // no text from the old admission is sent, including revoked rows. A
+    // namespace deleted and created again may name the same policy and
+    // identity pointers; only its incarnation tells it apart.
     if current.namespace != namespace
+        || current.incarnation != admitted.incarnation
         || current.policy != admitted.policy
         || current.identity != admitted.identity
     {
         refused_guard.store(true, Ordering::Release);
         return Err(AuthorizationUnavailable);
     }
-    if let Some(grant) = api_key_grant
+    if let Some(grant) = request_grant
         && grant.verify().is_err()
     {
         refused_guard.store(true, Ordering::Release);
@@ -433,6 +437,11 @@ pub(crate) async fn rerank(
         ),
     )
     .await;
+    // The provider calls gave the native slot up; what follows needs it back.
+    let reacquired = match &reader.execution_slot {
+        Some(slot) => slot.reacquire().await,
+        None => Ok(()),
+    };
     telemetry.rerank_us = Some(crate::telemetry::micros(start.elapsed()));
     if refused_admission.load(Ordering::Acquire) {
         // A known stale admission cannot proceed to hydration, even if the
@@ -441,6 +450,7 @@ pub(crate) async fn rerank(
         ranked.iter_mut().for_each(Vec::clear);
         return Err(AuthorizationUnavailable);
     }
+    reacquired?;
     match result {
         Ok(result) => result,
         Err(_) => {
@@ -481,8 +491,8 @@ async fn rerank_inner(
         ));
         return Ok(true);
     };
-    let api_key_grant = reader.api_key_grant.clone();
-    if let Some(grant) = &api_key_grant
+    let request_grant = reader.request_grant.clone();
+    if let Some(grant) = &request_grant
         && grant.verify().is_err()
     {
         refused_admission.store(true, Ordering::Release);
@@ -492,7 +502,7 @@ async fn rerank_inner(
         return Err(AuthorizationUnavailable);
     }
     let documents = prepare_rerank_documents(reader, queries, ranked, config, column).await?;
-    if let Some(grant) = &api_key_grant
+    if let Some(grant) = &request_grant
         && grant.verify().is_err()
     {
         refused_admission.store(true, Ordering::Release);
@@ -500,6 +510,11 @@ async fn rerank_inner(
     }
     if reader.refresh_authorization().await? {
         return Err(AuthorizationUnavailable);
+    }
+    // The provider calls run nothing native: another request may use the
+    // slot until `rerank` takes it back, as an embedding wait does.
+    if let Some(slot) = &reader.execution_slot {
+        slot.release();
     }
     let reader = &*reader;
     let results: Vec<_> = stream::iter(documents.into_iter().enumerate())
@@ -511,7 +526,7 @@ async fn rerank_inner(
             let admitted = reader.head.clone();
             let heads = reader.head_cache.clone();
             let config_snapshot = reader.config.clone();
-            let api_key_check = api_key_grant.clone();
+            let grant = request_grant.clone();
             let refused = refused_admission.clone();
             let refused_guard = refused.clone();
             let authorization = async move {
@@ -521,7 +536,7 @@ async fn rerank_inner(
                     &admitted,
                     &heads,
                     &config_snapshot.namespace.name,
-                    api_key_check.as_ref(),
+                    grant.as_ref(),
                     &refused_guard,
                 )
                 .await
@@ -665,6 +680,8 @@ mod api_key_tests {
     /// `verify_rerank_authorization` path aborts the rerank body stream before
     /// sending any candidate document text, with zero extra `api-keys.json`
     /// reads; and pre-dispatch revocation refuses before opening any connection.
+    /// So do a namespace created again with the same policy and identity (only
+    /// its incarnation differs) and a token that expires during the dispatch.
     #[tokio::test]
     async fn rerank_inner_rejects_narrowed_api_key_without_sending_text() {
         let scratch = crate::test_support::TempDir::lance_pin("rerank-api-key");
@@ -797,13 +814,18 @@ mod api_key_tests {
             .await
             .unwrap();
 
-        reader.api_key_grant = Some(crate::auth::ApiKeyGrantCheck::new(
-            api_keys.clone(),
-            hash.clone(),
-            &[ApiKeyRole::Read],
-            &[],
-            reader.config.namespace.name.clone(),
-        ));
+        let namespace = reader.config.namespace.name.clone();
+        let grant = |expires: i64| crate::auth::RequestGrant {
+            expires,
+            api_key: Some(crate::auth::ApiKeyGrantCheck::new(
+                api_keys.clone(),
+                hash.clone(),
+                &[ApiKeyRole::Read],
+                &[],
+                namespace.clone(),
+            )),
+        };
+        reader.request_grant = Some(grant(i64::MAX));
 
         let candidate = || Candidate {
             row_id: 0,
@@ -916,6 +938,82 @@ mod api_key_tests {
         );
         assert_eq!(head_reads.load(Ordering::SeqCst), heads_before);
         assert_eq!(api_keys_reads.load(Ordering::SeqCst), keys_before);
+
+        // 4 and 5. The key is granted again; while the body stream re-checks
+        // (the 3rd head read), the namespace is created again with the same
+        // pointers, or the token expires: no text leaves the reader.
+        publish_keys(&[ApiKeyRole::Read]).await;
+        api_keys
+            .read_fresh(store.as_ref(), &keys_root)
+            .await
+            .unwrap();
+        let admitted = reader.head.clone();
+        let mut listener = listener;
+        for case in ["recreated", "expired"] {
+            let expires = if case == "expired" {
+                fyrr_core::clock::now().timestamp() + 2
+            } else {
+                i64::MAX
+            };
+            reader.request_grant = Some(grant(expires));
+            pause_on_head.store(head_reads.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
+            let server = tokio::spawn(async move {
+                let accepted =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                        .await;
+                let mut received = Vec::new();
+                if let Ok(Ok((mut socket, _))) = accepted {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        socket.read_to_end(&mut received),
+                    )
+                    .await;
+                }
+                (listener, String::from_utf8_lossy(&received).into_owned())
+            });
+            let mut ranked = vec![vec![candidate()]];
+            let mut telemetry = Telemetry::default();
+            let (outcome, ()) = tokio::join!(
+                rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
+                async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified())
+                        .await
+                        .expect("rerank pauses inside verify_rerank_authorization");
+                    if case == "recreated" {
+                        let mut recreated = admitted.clone();
+                        recreated.incarnation = format!("{}-again", admitted.incarnation);
+                        remote
+                            .put(
+                                &root.clone().join("head.json"),
+                                write_contract(&recreated).into(),
+                            )
+                            .await
+                            .unwrap();
+                    } else {
+                        while fyrr_core::clock::now().timestamp() <= expires {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                    release.notify_one();
+                }
+            );
+            assert_eq!(outcome, Err(AuthorizationUnavailable), "{case}");
+            assert!(ranked[0].is_empty(), "{case}");
+            let (returned, payload) = server.await.unwrap();
+            listener = returned;
+            assert!(
+                !payload.contains("secret candidate text") && !payload.contains("needle"),
+                "{case}: text left the reader: {payload:?}"
+            );
+            pause_on_head.store(0, Ordering::SeqCst);
+            remote
+                .put(
+                    &root.clone().join("head.json"),
+                    write_contract(&admitted).into(),
+                )
+                .await
+                .unwrap();
+        }
         drop(listener);
     }
 }

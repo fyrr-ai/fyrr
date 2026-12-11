@@ -167,9 +167,9 @@ pub struct PreparedReader {
     pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
     /// A request copy's place among the copies the scheduler keeps alive.
     pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    /// In-memory API-key grant check for the request currently running on this
-    /// reader copy (set before tool execution and cleared immediately after).
-    pub(crate) api_key_grant: Option<crate::auth::ApiKeyGrantCheck>,
+    /// The grant of the request currently running on this reader copy, set
+    /// before tool execution and cleared immediately after.
+    pub(crate) request_grant: Option<crate::auth::RequestGrant>,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.
