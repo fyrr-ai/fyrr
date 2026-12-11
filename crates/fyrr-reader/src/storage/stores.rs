@@ -97,7 +97,102 @@ type BuiltStore = Arc<(
     object_store::client::HttpClient,
 )>;
 #[cfg(not(feature = "writer-support"))]
-type BuiltStore = Arc<object_store::aws::AmazonS3>;
+#[derive(Debug)]
+pub(super) struct ReadOnlyStore(object_store::aws::AmazonS3);
+
+#[cfg(not(feature = "writer-support"))]
+impl std::fmt::Display for ReadOnlyStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "read-only {}", self.0)
+    }
+}
+
+#[cfg(not(feature = "writer-support"))]
+fn read_only_unsupported() -> object_store::Error {
+    object_store::Error::NotSupported {
+        source: "read-only reader build".into(),
+    }
+}
+
+#[cfg(not(feature = "writer-support"))]
+#[async_trait::async_trait]
+impl ObjectStore for ReadOnlyStore {
+    async fn put_opts(
+        &self,
+        _: &Path,
+        _: object_store::PutPayload,
+        _: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        Err(read_only_unsupported())
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        _: &Path,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        Err(read_only_unsupported())
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.0.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        _: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        use futures::StreamExt;
+        futures::stream::once(async { Err(read_only_unsupported()) }).boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.0.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.0.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        Err(read_only_unsupported())
+    }
+
+    async fn rename_opts(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        Err(read_only_unsupported())
+    }
+}
+
+#[cfg(not(feature = "writer-support"))]
+type BuiltStore = Arc<ReadOnlyStore>;
 
 /// The proxy variables the HTTP client of an S3 store reads when it is built,
 /// unless `AWS_PROXY_URL` is set.
@@ -241,7 +336,7 @@ fn s3_store_of(
         if instance_disabled {
             return Err(StorageError::StorageUnavailable);
         }
-        Arc::new(store)
+        Arc::new(ReadOnlyStore(store))
     };
     if let Some(holder) = holder {
         return Ok((hold_store(holder, inputs, built, started)?, root));
@@ -490,4 +585,77 @@ pub(super) fn location_in(
         None => return Err(StorageError::StorageConfigurationInvalid),
     }
     Ok(format!("sha256:{}", hex::encode(hash.finalize())))
+}
+
+#[cfg(all(test, not(feature = "writer-support")))]
+mod read_only_tests {
+    use super::*;
+    use futures::{StreamExt, stream};
+    use object_store::{
+        CopyOptions, Error, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
+    };
+
+    #[tokio::test]
+    async fn s3_stores_refuse_mutations_in_reader_only_build() {
+        let toml = r#"
+[namespace]
+name = "ro-s3"
+[storage]
+uri = "s3://ro-bucket/prefix"
+endpoint = "http://127.0.0.1:9"
+allow_http = true
+region = "us-east-1"
+access_key_id = { env = "PATH" }
+secret_access_key = { env = "PATH" }
+[embedding]
+endpoint = "http://127.0.0.1:9/v1"
+[identity]
+hashing_key = { env = "PATH" }
+"#;
+        let loaded = fyrr_core::config::parse(toml).unwrap();
+        for (store, root) in [
+            namespace_store(&loaded.config).unwrap(),
+            unopened_store(&loaded.config).unwrap(),
+        ] {
+            let target = root.clone().join("head.json");
+            let other = root.join("other.json");
+            assert!(matches!(
+                store
+                    .put_opts(
+                        &target,
+                        PutPayload::from_static(b"{}"),
+                        PutOptions::default(),
+                    )
+                    .await,
+                Err(Error::NotSupported { .. })
+            ));
+            assert!(matches!(
+                store
+                    .put_multipart_opts(&target, PutMultipartOptions::default())
+                    .await,
+                Err(Error::NotSupported { .. })
+            ));
+            let target_for_delete = target.clone();
+            let deleted: Vec<object_store::Result<Path>> = store
+                .delete_stream(stream::once(async move { Ok(target_for_delete) }).boxed())
+                .collect()
+                .await;
+            assert_eq!(deleted.len(), 1);
+            assert!(matches!(deleted[0], Err(Error::NotSupported { .. })));
+            assert!(matches!(
+                store.delete(&target).await,
+                Err(Error::NotSupported { .. })
+            ));
+            assert!(matches!(
+                store
+                    .copy_opts(&target, &other, CopyOptions::default())
+                    .await,
+                Err(Error::NotSupported { .. })
+            ));
+            assert!(matches!(
+                store.rename(&target, &other).await,
+                Err(Error::NotSupported { .. })
+            ));
+        }
+    }
 }

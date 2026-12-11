@@ -262,9 +262,10 @@ fn is_regular(entry: &rustix::fs::Stat) -> bool {
 }
 
 impl LocalStore {
-    /// Opens `root`, creating it private (0700) when missing. An existing root
-    /// must be a directory owned by this user with no group or other access,
-    /// not a symlink, and not on a network file system.
+    /// Opens `root`. With `writer-support`, creates it private (0700) when missing;
+    /// in reader-only builds, requires it to already exist. An existing root must be
+    /// a directory owned by this user with no group or other access, not a symlink,
+    /// and not on a network file system.
     pub(super) fn open(root: &std::path::Path) -> std::io::Result<Self> {
         if !root.is_absolute() {
             return Err(std::io::Error::other("storage root must be absolute"));
@@ -279,7 +280,10 @@ impl LocalStore {
                 Err(error) => return Err(error),
             }
         }
+        #[cfg(feature = "writer-support")]
         crate::mirror::MirrorStore::private_directory(root)?;
+        #[cfg(not(feature = "writer-support"))]
+        verify_existing_private_directory(root)?;
         let kind = (rustix::fs::statfs(root)?.f_type as u64) & 0xffff_ffff;
         if REMOTE_FILE_SYSTEMS.contains(&kind) {
             return Err(std::io::Error::other(
@@ -1660,6 +1664,23 @@ fn unsupported(operation: &str) -> Error {
 }
 
 #[cfg(not(feature = "writer-support"))]
+fn verify_existing_private_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(directory) {
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == rustix::process::getuid().as_raw()
+                && meta.permissions().mode() & 0o077 == 0 =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(std::io::Error::other("storage_unavailable")),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(feature = "writer-support"))]
 fn read_only_unsupported() -> Error {
     Error::NotSupported {
         source: "read-only reader build".into(),
@@ -1700,14 +1721,7 @@ impl ObjectStore for LocalStore {
         _: &Path,
         _: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
-        #[cfg(feature = "writer-support")]
-        {
-            Err(unsupported("multipart upload"))
-        }
-        #[cfg(not(feature = "writer-support"))]
-        {
-            Err(read_only_unsupported())
-        }
+        Err(unsupported("multipart upload"))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -1821,14 +1835,7 @@ impl ObjectStore for LocalStore {
 
     /// fyrr never copies control objects through this store.
     async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
-        #[cfg(feature = "writer-support")]
-        {
-            Err(unsupported("copy"))
-        }
-        #[cfg(not(feature = "writer-support"))]
-        {
-            Err(read_only_unsupported())
-        }
+        Err(unsupported("copy"))
     }
 }
 
@@ -1840,6 +1847,7 @@ mod tests;
 mod read_only_tests {
     use super::*;
     use object_store::ObjectStoreExt;
+    use std::os::unix::fs::DirBuilderExt;
 
     #[tokio::test]
     async fn mutating_methods_return_not_supported_in_reader_only_build() {
@@ -1848,6 +1856,17 @@ mod read_only_tests {
             std::process::id(),
             new_tag().unwrap()
         ));
+        let missing = LocalStore::open(&root).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+        assert!(
+            !root.exists(),
+            "reader-only open must not create a missing local storage root"
+        );
+
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         let store = LocalStore::open(&root).unwrap();
         let target = store.root().clone().join("namespaces/ro/head.json");
         let other = store.root().clone().join("namespaces/ro/other.json");

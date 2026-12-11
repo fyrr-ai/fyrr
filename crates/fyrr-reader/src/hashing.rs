@@ -114,7 +114,6 @@ fn hash_in_domain(
 /// The subject key of an API-key secret, as a `key:` hash. Its MAC domain is
 /// not the one of `hash_principal(config, "key", …)` (directory users, the
 /// stdio subject, OIDC subjects), so no value of those can produce it.
-#[cfg(feature = "writer-support")]
 pub fn api_key_subject(config: &Config, secret: &str) -> Result<String, StorageError> {
     api_key_subject_in(config, &config.namespace.name, secret)
 }

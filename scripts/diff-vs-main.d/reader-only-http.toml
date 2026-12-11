@@ -1,0 +1,63 @@
+# HTTP queries and fetches served by the reader-only binary (`bin = "reader"`):
+# verifies that the reader-only build returns identical responses and makes no
+# more storage requests than main (#1201).
+
+[fixture]
+documents = 4
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:deny"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+host = "worker"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "query"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document 0", output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "fetch under caller grants"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { documents = [{ source_id = "allowed", root_id = "1.txt" }, { source_id = "incremental", root_id = "b" }, { source_id = "allowed", root_id = "0.txt" }], deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

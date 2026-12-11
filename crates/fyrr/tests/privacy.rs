@@ -207,7 +207,10 @@ fn http_reader_configuration_and_startup_keep_identity_and_credentials_private()
         fyrr_reader::storage::api_key_principal(&loaded.config, &one).unwrap(),
     ];
     #[cfg(not(feature = "writer"))]
-    let hashes = [fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap()];
+    let hashes = [
+        fyrr_reader::storage::api_key_deployment_hash(&loaded.config, &shared).unwrap(),
+        fyrr_reader::storage::api_key_subject(&loaded.config, &shared).unwrap(),
+    ];
     for hash in hashes {
         sentinels.plant(&hash, "api-key-hash");
         sentinels.plant(&hash["key:".len()..], "api-key-hash-digits");

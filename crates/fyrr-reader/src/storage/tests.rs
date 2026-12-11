@@ -1670,10 +1670,7 @@ fn every_hashed_input_has_its_own_framed_mac() {
                 ];
                 #[cfg(not(feature = "writer-support"))]
                 let api_key_hashes = [
-                    (
-                        "api-key-secret",
-                        api_key_subject_in(&config, &config.namespace.name, &value),
-                    ),
+                    ("api-key-secret", api_key_subject(&config, &value)),
                     ("key", hash_principal(&config, "key", &value)),
                 ];
                 for (domain, hash) in api_key_hashes {

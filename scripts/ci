@@ -496,8 +496,21 @@ else
   step "rustfmt" none cargo fmt --all --check
   step "clippy (full workspace)" none cargo clippy --locked --workspace --all-targets -- -D warnings
   step "clippy (reader-only build)" none cargo clippy --locked --workspace --no-default-features --all-targets -- -D warnings
-  # Test targets enable test-clock through dev-dependencies.
-  step "reader-only binary (normal features)" none cargo check --locked -p fyrr --no-default-features --bin fyrr
+  # Test targets enable test-clock through dev-dependencies. Clippy and the
+  # read-only store tests run with `-p` (not `--workspace`) so `fyrr-writer`
+  # does not unify `fyrr-reader/writer-support` back on.
+  reader_only_normal_features() {
+    cargo clippy --locked -p fyrr --no-default-features --bin fyrr -- -D warnings || return 1
+    local out
+    out="$(cargo test --locked -p fyrr-reader --no-default-features --lib read_only_tests)" || {
+      printf '%s\n' "$out"
+      return 1
+    }
+    printf '%s\n' "$out"
+    grep -Eq 'running [1-9][0-9]* tests?' <<<"$out" ||
+      die "read_only_tests ran zero tests (writer-support leaked into reader-only build?)"
+  }
+  step "reader-only binary (normal features)" none reader_only_normal_features
 fi
 # Cases start after the compiler steps. The scheduler admits in arrival
 # order, so a pool that holds every core makes each clippy unit queue behind
