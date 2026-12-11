@@ -18,6 +18,10 @@ pub(crate) async fn retired(config: &Config, source: &str) -> Result<bool> {
     let Some(head) = optional_head(config).await? else {
         return Ok(false);
     };
+    retired_in(config, &head, source).await
+}
+
+async fn retired_in(config: &Config, head: &ServingHead, source: &str) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let policy: std::sync::Arc<PolicyArtifact> = artifact(
         config,
@@ -39,13 +43,27 @@ pub(crate) fn rows_filter(source: &str) -> String {
     )
 }
 
-/// What the namespace holds of a source.
-struct Holdings {
-    rows: usize,
+/// Envelopes, unreadable envelopes, and cursors of a source in storage.
+struct SourceObjects {
     envelopes: Vec<(object_store::path::Path, PreparedEnvelope)>,
     /// Envelopes that do not parse.
     unreadable: Vec<object_store::path::Path>,
     cursors: Vec<object_store::path::Path>,
+}
+
+/// What the namespace holds of a source.
+struct Holdings {
+    rows: usize,
+    objects: SourceObjects,
+}
+
+impl Holdings {
+    fn is_empty(&self) -> bool {
+        self.rows == 0
+            && self.objects.envelopes.is_empty()
+            && self.objects.unreadable.is_empty()
+            && self.objects.cursors.is_empty()
+    }
 }
 
 /// The envelopes of `unreadable` (IDs of envelopes that do not parse) that
@@ -67,17 +85,12 @@ fn unreadable_of<'a>(
     })
 }
 
-async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
+async fn source_objects(
+    config: &Config,
+    head: &ServingHead,
+    source: &str,
+) -> Result<SourceObjects> {
     let (store, root) = namespace_store(config)?;
-    let rows = if head.content.is_some() {
-        pinned(config, head)
-            .await?
-            .count_rows(Some(rows_filter(source)))
-            .await
-            .map_err(|_| WriterError::ChangedRowScanFailed)?
-    } else {
-        0
-    };
     let mut objects = commit::envelope_objects(config).await?;
     // An ID states its source: an envelope of another source is not read. One whose
     // name states none is read, as is any that does not parse.
@@ -107,12 +120,25 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
             Err(_) => return Err(WriterError::StorageUnavailable),
         }
     }
-    Ok(Holdings {
-        rows,
+    Ok(SourceObjects {
         envelopes,
         unreadable: unparsed,
         cursors,
     })
+}
+
+async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<Holdings> {
+    let rows = if head.content.is_some() {
+        pinned(config, head)
+            .await?
+            .count_rows(Some(rows_filter(source)))
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+    } else {
+        0
+    };
+    let objects = source_objects(config, head, source).await?;
+    Ok(Holdings { rows, objects })
 }
 
 /// Write the source's policy entry and move the head to it. Returns whether
@@ -189,11 +215,8 @@ async fn known(config: &Config, head: &ServingHead, source: &str) -> Result<Hold
     fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
     let held = holdings(config, head, source).await?;
     if config.sources.iter().any(|s| s.id == source)
-        || held.rows > 0
-        || !held.envelopes.is_empty()
-        || !held.unreadable.is_empty()
-        || !held.cursors.is_empty()
-        || retired(config, source).await?
+        || !held.is_empty()
+        || retired_in(config, head, source).await?
     {
         Ok(held)
     } else {
@@ -222,58 +245,95 @@ pub(crate) async fn purge(
 ) -> Result<serde_json::Value> {
     LeaseGuard::with_unscanned(config, |lease| async move {
         let head = lease.head().await?;
-        let held = known(config, &head, source).await?;
-        // Staging files cannot be attributed to one source. Report namespace-wide
-        // abandoned uploads explicitly, rather than omitting unlisted document text.
-        let staging = maintenance::local_staging::plan(config).await?;
-        let plan = serde_json::json!({"source_id":source,"rows":held.rows,"envelopes":held.envelopes.len()+held.unreadable.len(),"cursors":held.cursors.len(),"namespace_staging_files":staging.len()});
         if !confirm {
-            let mut plan = plan;
-            plan["dry_run"] = true.into();
-            return Ok(plan);
+            let held = known(config, &head, source).await?;
+            // Staging files cannot be attributed to one source. Report namespace-wide
+            // abandoned uploads explicitly, rather than omitting unlisted document text.
+            let staging = maintenance::local_staging::plan(config).await?;
+            return Ok(serde_json::json!({
+                "source_id": source,
+                "rows": held.rows,
+                "envelopes": held.objects.envelopes.len() + held.objects.unreadable.len(),
+                "cursors": held.objects.cursors.len(),
+                "namespace_staging_files": staging.len(),
+                "dry_run": true,
+            }));
         }
+        fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
+        if !config.sources.iter().any(|s| s.id == source)
+            && !retired_in(config, &head, source).await?
+            && holdings(config, &head, source).await?.is_empty()
+        {
+            return Err(WriterError::SourceUnknown);
+        }
+        #[cfg(test)]
+        tests::before_retire().await;
         mark(config, &lease, source, false).await?;
         // Recover unpublished native versions through the committer before
         // starting a new delete lineage from the serving head.
         commit::commit_one(config, false, &lease, Vec::new(), &mut Default::default()).await?;
-        if held.rows > 0 {
-            let head = lease.head().await?;
+        let head = lease.head().await?;
+        let rows = if head.content.is_some() {
             let mut dataset = pinned(config, &head).await?;
-            let mut work = maintenance::lineage(&lease, &head);
-            commit::apply_staged(
-                config,
-                &mut dataset,
-                &lease,
-                &mut work,
-                vec![rows_filter(source)],
-                Vec::new(),
-            )
-            .await?;
-            commit::publish(
-                config,
-                &lease,
-                &dataset,
-                head,
-                work,
-                commit::PublishOptions {
-                    acl_changed: true,
-                    ..commit::PublishOptions::default()
-                },
-            )
-            .await?;
-        }
+            let rows = dataset
+                .count_rows(Some(rows_filter(source)))
+                .await
+                .map_err(|_| WriterError::ChangedRowScanFailed)?;
+            if rows > 0 {
+                let mut work = maintenance::lineage(&lease, &head);
+                commit::apply_staged(
+                    config,
+                    &mut dataset,
+                    &lease,
+                    &mut work,
+                    vec![rows_filter(source)],
+                    Vec::new(),
+                )
+                .await?;
+                commit::publish(
+                    config,
+                    &lease,
+                    &dataset,
+                    head,
+                    work,
+                    commit::PublishOptions {
+                        acl_changed: true,
+                        ..commit::PublishOptions::default()
+                    },
+                )
+                .await?;
+            }
+            rows
+        } else {
+            0
+        };
+        // Collect envelopes and cursors after retirement is published (and rows
+        // are deleted) so concurrent worker writes that landed before retirement
+        // became visible are not missed before `purged_at` is stamped.
+        let head = lease.head().await?;
+        let objects = source_objects(config, &head, source).await?;
+        // Staging files cannot be attributed to one source. Report namespace-wide
+        // abandoned uploads explicitly, rather than omitting unlisted document text.
+        let staging = maintenance::local_staging::plan(config).await?;
+        let mut plan = serde_json::json!({
+            "source_id": source,
+            "rows": rows,
+            "envelopes": objects.envelopes.len() + objects.unreadable.len(),
+            "cursors": objects.cursors.len(),
+            "namespace_staging_files": staging.len(),
+        });
         let (store, _) = namespace_store(config)?;
         // The envelopes that do not parse go first and the cursors last: a purge cut
         // short walks the chain from the cursor again to find them.
-        crate::io::delete_held(&lease, store.as_ref(), held.unreadable).await?;
-        crate::envelopes::discard(config, &lease, held.envelopes).await?;
-        crate::io::delete_held(&lease, store.as_ref(), held.cursors).await?;
+        crate::io::delete_held(&lease, store.as_ref(), objects.unreadable).await?;
+        crate::envelopes::discard(config, &lease, objects.envelopes).await?;
+        crate::io::delete_held(&lease, store.as_ref(), objects.cursors).await?;
         // The identity is rebuilt without the source's principal snapshot.
         commit::commit_one(config, false, &lease, Vec::new(), &mut Default::default()).await?;
         mark(config, &lease, source, true).await?;
-        let mut plan = plan;
-        plan["deleted_staging_files"] =
-            maintenance::local_staging::remove(config, &lease, staging).await?.into();
+        plan["deleted_staging_files"] = maintenance::local_staging::remove(config, &lease, staging)
+            .await?
+            .into();
         plan["purged"] = true.into();
         Ok(plan)
     })
@@ -283,8 +343,166 @@ pub(crate) async fn purge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fyrr_core::envelope::leased_envelope_id;
+    use fyrr_core::envelope::{
+        ENVELOPE_CONTRACT_VERSION, EnvelopePayload, PermissionsPayload, leased_envelope_id,
+    };
     use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    type BeforeRetireHook = Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >;
+
+    tokio::task_local! {
+        static BEFORE_RETIRE: BeforeRetireHook;
+    }
+
+    pub(super) async fn before_retire() {
+        if let Ok(hook) = BEFORE_RETIRE.try_with(Arc::clone) {
+            hook().await;
+        }
+    }
+
+    /// Concurrent worker envelopes and cursors written after `purge` starts and
+    /// before `mark()` publishes retirement must still be collected and deleted
+    /// before `purged_at` is stamped (for both configured and unconfigured
+    /// sources).
+    #[tokio::test]
+    async fn purge_deletes_envelopes_and_cursors_written_before_retirement_is_published() {
+        for configured in [true, false] {
+            let label = if configured {
+                "purge-race-configured"
+            } else {
+                "purge-race-unconfigured"
+            };
+            let (mut config, root) = crate::lease::tests::created(label).await;
+            let source = "docs";
+            if configured {
+                let extra = fyrr_core::config::parse(
+                    "[namespace]\nname='x'\n[storage]\nuri='s3://x'\n\
+                     [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+                     [[sources]]\nid='docs'\ntype='local-files'\npermissions='sync'\n",
+                )
+                .unwrap()
+                .config;
+                config.sources = extra.sources;
+            }
+            let (store, namespace) = namespace_store(&config).unwrap();
+
+            // For an unconfigured source, seed one cursor so the source is known
+            // before retirement; the concurrent worker then adds another cursor
+            // and an envelope right before `mark()` publishes retirement.
+            let initial_cursor_path =
+                crate::sync_lease::cursor_path(&namespace, source, SyncKind::Members);
+            if !configured {
+                let cursor = crate::sync_lease::initial_cursor(&config, source, SyncKind::Members);
+                store
+                    .put(
+                        &initial_cursor_path,
+                        fyrr_core::write_contract(&cursor).into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let env_id = leased_envelope_id(
+                &config.namespace.name,
+                source,
+                SyncKind::Permissions,
+                1,
+                0,
+                None,
+                0,
+            );
+            let envelope = PreparedEnvelope {
+                schema_version: ENVELOPE_CONTRACT_VERSION,
+                envelope_id: env_id.clone(),
+                namespace: config.namespace.name.clone(),
+                source_id: source.into(),
+                kind: SyncKind::Permissions,
+                sequence: 1,
+                rejection_generation: 0,
+                cursor: fyrr_core::connector::CursorStep {
+                    start: None,
+                    end: "c1".into(),
+                },
+                advances_cursor: true,
+                base_head: None,
+                created_at: fyrr_core::clock::now(),
+                lease_generation: 0,
+                previous: None,
+                payload: EnvelopePayload::Permissions(PermissionsPayload {
+                    complete_read: true,
+                    documents: Vec::new(),
+                    container_grants: Vec::new(),
+                }),
+            };
+            let race_cursor =
+                crate::sync_lease::initial_cursor(&config, source, SyncKind::Permissions);
+            let env_bytes = fyrr_core::write_contract(&envelope);
+            let cursor_bytes = fyrr_core::write_contract(&race_cursor);
+            let env_path = namespace
+                .clone()
+                .join("envelopes")
+                .join(format!("{env_id}.json"));
+            let race_cursor_path =
+                crate::sync_lease::cursor_path(&namespace, source, SyncKind::Permissions);
+
+            let hook: BeforeRetireHook = {
+                let store = store.clone();
+                let env_path = env_path.clone();
+                let race_cursor_path = race_cursor_path.clone();
+                Arc::new(move || {
+                    let store = store.clone();
+                    let env_path = env_path.clone();
+                    let race_cursor_path = race_cursor_path.clone();
+                    let env_bytes = env_bytes.clone();
+                    let cursor_bytes = cursor_bytes.clone();
+                    Box::pin(async move {
+                        store.put(&env_path, env_bytes.into()).await.unwrap();
+                        store
+                            .put(&race_cursor_path, cursor_bytes.into())
+                            .await
+                            .unwrap();
+                    })
+                })
+            };
+
+            let report = BEFORE_RETIRE
+                .scope(hook, purge(&config, source, true))
+                .await
+                .unwrap();
+
+            assert_eq!(report["purged"], true, "{label}");
+            assert_eq!(report["envelopes"], 1, "{label}");
+            assert_eq!(report["cursors"], if configured { 1 } else { 2 }, "{label}");
+
+            assert!(
+                matches!(
+                    store.head(&env_path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ),
+                "{label}: concurrent envelope must be deleted by purge"
+            );
+            assert!(
+                matches!(
+                    store.head(&race_cursor_path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ),
+                "{label}: concurrent cursor must be deleted by purge"
+            );
+            if !configured {
+                assert!(
+                    matches!(
+                        store.head(&initial_cursor_path).await,
+                        Err(object_store::Error::NotFound { .. })
+                    ),
+                    "{label}: initial cursor must be deleted by purge"
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     /// No source is retired past the last one a policy holds; one retired
     /// already is retired again as before.
