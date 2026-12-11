@@ -27,9 +27,9 @@ pub(crate) use cleanup::{generation_of, retained};
 #[cfg(test)]
 use compaction::runs;
 use compaction::{compact_step, deletions, newest_fragment};
-#[cfg(test)]
-use due::MERGE_SKIPPED;
 pub(crate) use due::{Due, crowded_pair_rows, due, vector_column};
+#[cfg(test)]
+use due::{MAX_MERGE_SKIPPED, SkipCache};
 use due::{crowded, lacks_index, merge_skipped, skip_merge};
 use index::{build_indexes, fragment_rows, index_segments, merge_once, merge_tier};
 #[cfg(test)]
@@ -978,8 +978,8 @@ mod chain_tests {
 #[cfg(test)]
 mod merge_run_tests {
     use super::{
-        Extent, INDEX_SEGMENT_LIMIT, MERGE_SKIPPED, REWRITE_BYTES_PER_SECOND, compaction_fits,
-        crowded_pair_rows, due, merge_skipped, runs, skip_merge,
+        Extent, INDEX_SEGMENT_LIMIT, MAX_MERGE_SKIPPED, REWRITE_BYTES_PER_SECOND, SkipCache,
+        compaction_fits, copy_rows, crowded_pair_rows, due, merge_skipped, runs, skip_merge,
     };
 
     #[test]
@@ -1132,6 +1132,39 @@ mod merge_run_tests {
         );
         manifest.lance_version += 1;
         assert!(due(&config, &manifest).any());
+
+        // Each vector index is compared against `copy_rows` for its own dimensions,
+        // not the namespace's widest vector column.
+        let multi = fyrr_core::config::parse(
+            "[namespace]\nname='due-dims'\n[namespace.write_api]\n\
+             [namespace.vectors.wide]\ndimensions=3072\n\
+             [storage]\nuri='s3://due-dims'\n[embedding]\n\
+             endpoint='https://cache.invalid'\ndimensions=128\n",
+        )
+        .unwrap()
+        .config;
+        let wide_index = fyrr_core::attributes::vector_index_name("wide");
+        let wide_limit = copy_rows(&multi, 3072);
+        let narrow_limit = copy_rows(&multi, 128);
+        assert!(wide_limit < narrow_limit);
+        let between = wide_limit + 1;
+
+        manifest.merge_pair_rows.clear();
+        manifest
+            .merge_pair_rows
+            .insert("vector_idx".into(), between);
+        assert!(
+            due(&multi, &manifest).step,
+            "narrow 128-dim index within its own copy_rows must be due despite 3072-dim sibling"
+        );
+        manifest.merge_pair_rows.clear();
+        manifest.merge_pair_rows.insert(wide_index.clone(), between);
+        assert!(
+            !due(&multi, &manifest).step,
+            "wide 3072-dim index above its own copy_rows must not be due"
+        );
+        manifest.merge_pair_rows.insert(wide_index, wide_limit);
+        assert!(due(&multi, &manifest).step);
     }
 
     #[test]
@@ -1154,31 +1187,50 @@ mod merge_run_tests {
         );
     }
 
-    /// The registry holds what can still suppress a merge: a lookup of its incarnation at a later
-    /// version retires an entry, so names that move on leave nothing behind. A lookup of another
-    /// incarnation leaves it.
+    /// The registry holds what can still suppress a merge, bounded at
+    /// `MAX_MERGE_SKIPPED` with LRU eviction: a lookup of its incarnation at a
+    /// later version retires an entry, a lookup of another incarnation leaves it,
+    /// and exceeding the cap evicts the least-recently-used inactive entries
+    /// while keeping recently checked active namespaces.
     #[test]
     fn skips_of_namespaces_that_moved_on_are_retired() {
-        let held = || {
-            MERGE_SKIPPED
-                .lock()
-                .unwrap()
-                .keys()
-                .filter(|(namespace, _)| namespace.starts_with("churn-"))
-                .count()
-        };
-        for n in 0..10_000 {
-            skip_merge(&format!("churn-{n}"), "a", "vector_idx", 7);
+        let mut cache = SkipCache::new(MAX_MERGE_SKIPPED);
+        for n in 0..MAX_MERGE_SKIPPED {
+            cache.record(&format!("churn-{n}"), "a", "vector_idx", 7);
         }
-        assert_eq!(held(), 10_000);
-        for n in 0..10_000 {
-            assert!(!merge_skipped(&format!("churn-{n}"), "b", "vector_idx", 7));
+        assert_eq!(cache.len(), MAX_MERGE_SKIPPED);
+        for n in 0..MAX_MERGE_SKIPPED {
+            assert!(!cache.is_skipped(&format!("churn-{n}"), "b", "vector_idx", 7));
         }
-        assert_eq!(held(), 10_000, "another incarnation ends none");
-        for n in 0..10_000 {
-            assert!(!merge_skipped(&format!("churn-{n}"), "a", "vector_idx", 8));
+        assert_eq!(
+            cache.len(),
+            MAX_MERGE_SKIPPED,
+            "another incarnation ends none"
+        );
+        for n in 0..MAX_MERGE_SKIPPED {
+            assert!(!cache.is_skipped(&format!("churn-{n}"), "a", "vector_idx", 8));
         }
-        assert_eq!(held(), 0);
+        assert_eq!(cache.len(), 0);
+
+        // Bounded LRU eviction: inserting past cap evicts the least-recently-used
+        // entry while keeping an entry refreshed by a live skip hit.
+        let mut bounded = SkipCache::new(3);
+        bounded.record("hot", "a", "vector_idx", 7);
+        bounded.record("cold-1", "a", "vector_idx", 7);
+        bounded.record("cold-2", "a", "vector_idx", 7);
+        assert!(bounded.is_skipped("hot", "a", "vector_idx", 7));
+        bounded.record("new-3", "a", "vector_idx", 7);
+        assert_eq!(bounded.len(), 3);
+        assert!(
+            bounded.is_skipped("hot", "a", "vector_idx", 7),
+            "recently checked active namespace must survive LRU eviction"
+        );
+        assert!(
+            !bounded.is_skipped("cold-1", "a", "vector_idx", 7),
+            "least-recently-used namespace must be evicted past cap"
+        );
+        assert!(bounded.is_skipped("cold-2", "a", "vector_idx", 7));
+        assert!(bounded.is_skipped("new-3", "a", "vector_idx", 7));
     }
 
     /// A namespace deleted and created again skips a merge at v121; a concurrent pass then reads

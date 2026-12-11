@@ -7,6 +7,93 @@ use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::ContentManifest;
 use std::collections::BTreeMap;
 
+/// Maximum `(namespace, index)` skip entries retained in [`MERGE_SKIPPED`].
+/// Bounds process memory under dynamic namespace churn while keeping active
+/// skipped namespaces resident via LRU eviction.
+pub(super) const MAX_MERGE_SKIPPED: usize = 4_096;
+
+/// Bounded LRU registry of skipped index merges keyed by `(namespace, index)`.
+pub(super) struct SkipCache {
+    cap: usize,
+    tick: u64,
+    entries: BTreeMap<(String, String), (String, u64, u64)>,
+    order: BTreeMap<u64, (String, String)>,
+}
+
+impl SkipCache {
+    pub(super) const fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            tick: 0,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn is_skipped(
+        &mut self,
+        namespace: &str,
+        incarnation: &str,
+        index: &str,
+        version: u64,
+    ) -> bool {
+        let key = (namespace.to_owned(), index.to_owned());
+        match self.entries.get(&key) {
+            Some((at, skip, old_tick)) if at == incarnation => match (*skip).cmp(&version) {
+                std::cmp::Ordering::Equal => {
+                    let old_tick = *old_tick;
+                    self.order.remove(&old_tick);
+                    self.tick = self.tick.wrapping_add(1);
+                    let now = self.tick;
+                    if let Some((_, _, tick)) = self.entries.get_mut(&key) {
+                        *tick = now;
+                    }
+                    self.order.insert(now, key);
+                    true
+                }
+                // A lookup at an earlier version, from a head read before the skip, leaves it be.
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Less => {
+                    if let Some((_, _, old_tick)) = self.entries.remove(&key) {
+                        self.order.remove(&old_tick);
+                    }
+                    false
+                }
+            },
+            // Another incarnation's skip says nothing of this one, and this one's lookup
+            // nothing of it.
+            Some(_) | None => false,
+        }
+    }
+
+    pub(super) fn record(&mut self, namespace: &str, incarnation: &str, index: &str, version: u64) {
+        if self.cap == 0 {
+            return;
+        }
+        let key = (namespace.to_owned(), index.to_owned());
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((_, _, old_tick)) = self
+            .entries
+            .insert(key.clone(), (incarnation.to_owned(), version, now))
+        {
+            self.order.remove(&old_tick);
+        }
+        self.order.insert(now, key);
+        while self.entries.len() > self.cap {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// The indexes whose merge step ran out of time, by namespace and name, with the incarnation and
 /// head version the turn that skipped them ended at. In memory: a `writer serve` keeps it between
 /// runs. Until the head is another version (a new publication) neither `maintain` nor `due` tries
@@ -17,44 +104,35 @@ use std::collections::BTreeMap;
 /// of the old one never holds for it.
 ///
 /// An entry lives until a lookup finds its incarnation at a later version, where it can never hold
-/// again, or until a later skip of the same index replaces it, which is how a new incarnation's
-/// skip takes over. A lookup of another incarnation neither uses nor ends it: a manifest of a
-/// deleted incarnation read late by a concurrent pass must not end the new one's skip. So the
-/// registry holds at most one entry per namespace name and index; those of a name this process
-/// never looks at again (deleted for good, or no longer maintained here) stay, each the size of
-/// its key, as on main, which kept them by name too.
-pub(super) static MERGE_SKIPPED: std::sync::Mutex<BTreeMap<(String, String), (String, u64)>> =
-    std::sync::Mutex::new(BTreeMap::new());
+/// again, until a later skip of the same index replaces it, or until LRU eviction reclaims the
+/// least-recently-used entry once [`MAX_MERGE_SKIPPED`] entries are held. A lookup of another
+/// incarnation neither uses nor ends it: a manifest of a deleted incarnation read late by a
+/// concurrent pass must not end the new one's skip.
+pub(super) static MERGE_SKIPPED: std::sync::Mutex<SkipCache> =
+    std::sync::Mutex::new(SkipCache::new(MAX_MERGE_SKIPPED));
 
 pub(super) fn merge_skipped(namespace: &str, incarnation: &str, index: &str, version: u64) -> bool {
-    let mut skipped = MERGE_SKIPPED
+    MERGE_SKIPPED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (namespace.to_owned(), index.to_owned());
-    match skipped.get(&key) {
-        Some((at, skip)) if at == incarnation => match (*skip).cmp(&version) {
-            std::cmp::Ordering::Equal => true,
-            // A lookup at an earlier version, from a head read before the skip, leaves it be.
-            std::cmp::Ordering::Greater => false,
-            std::cmp::Ordering::Less => {
-                skipped.remove(&key);
-                false
-            }
-        },
-        // Another incarnation's skip says nothing of this one, and this one's lookup
-        // nothing of it.
-        Some(_) | None => false,
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_skipped(namespace, incarnation, index, version)
 }
 
 pub(super) fn skip_merge(namespace: &str, incarnation: &str, index: &str, version: u64) {
     MERGE_SKIPPED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(
-            (namespace.to_owned(), index.to_owned()),
-            (incarnation.to_owned(), version),
-        );
+        .record(namespace, incarnation, index, version);
+}
+
+/// The dimensions of the vector index `name`, those `merge_tier` copies it at; the widest
+/// vector column's for a name that is not a vector index.
+fn vector_dimensions(config: &Config, name: &str) -> usize {
+    match vector_column(config, name) {
+        Some("vector") => config.embedding.dimensions as usize,
+        Some(column) => config.namespace.settings.vectors[column].dimensions as usize,
+        None => max_dimensions(config),
+    }
 }
 
 /// The column of the vector index `name`: the one that `merge_tier` packs, as against the scalar
@@ -120,10 +198,10 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
         .saturating_sub(VERSION_GRACE)
         .min(MAX_ENVELOPE_AGE)
         .max(VERSION_GRACE);
-    // Two neighbors of a crowded index are copied into one segment.
-    let target = copy_rows(config, max_dimensions(config));
+    // Two neighbors of a crowded index are copied into one segment, priced by that
+    // index's own vector dimensions.
     let crowded = manifest.merge_pair_rows.iter().any(|(index, &pair)| {
-        pair <= target
+        pair <= copy_rows(config, vector_dimensions(config, index))
             && !merge_skipped(
                 &config.namespace.name,
                 &manifest.incarnation,
