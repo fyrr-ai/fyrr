@@ -125,6 +125,12 @@ fn email(resource: &Value) -> Result<String> {
     }
     Ok(clean_name(value))
 }
+/// Parses a simple SCIM `field eq "value"` filter expression.
+pub(crate) fn eq_filter(filter: &str) -> Option<(&str, &str)> {
+    let (field, value) = filter.split_once(" eq \"")?;
+    Some((field, value.strip_suffix('"')?))
+}
+
 fn canonical_field(value: &str) -> Option<&'static str> {
     [
         "userName",
@@ -334,9 +340,7 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
             let (filter, suffix) = tail
                 .split_once(']')
                 .ok_or(ScimError::new(400, "invalidFilter"))?;
-            let (filter_field, expected) = filter
-                .split_once(" eq \"")
-                .and_then(|(f, v)| v.strip_suffix('"').map(|v| (f, v)))
+            let (filter_field, expected) = eq_filter(filter)
                 .filter(|(f, _)| matches!(*f, "value" | "type"))
                 .ok_or(ScimError::new(400, "invalidFilter"))?;
             let sub = if suffix.is_empty() {
@@ -1514,6 +1518,32 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pathless["displayName"], "Ada");
+
+        // `eq_filter` handles ASCII, non-ASCII, empty values and boundary rejections.
+        for (input, want) in [
+            (
+                "userName eq \"alice@example.test\"",
+                Some(("userName", "alice@example.test")),
+            ),
+            (
+                "displayName eq \"žluťoučký kůň\"",
+                Some(("displayName", "žluťoučký kůň")),
+            ),
+            ("externalId eq \"\"", Some(("externalId", ""))),
+            ("value eq \"a\"b\"", Some(("value", "a\"b"))),
+            (
+                "displayName eq \"a eq \"b\"",
+                Some(("displayName", "a eq \"b")),
+            ),
+            ("userName eq \"a\" ", None),
+            ("userName eq \"a\" trailing", None),
+            ("userName EQ \"a\"", None),
+            ("userName eq \"unterminated", None),
+            ("userName ne \"alice\"", None),
+            ("userName eq alice", None),
+        ] {
+            assert_eq!(eq_filter(input), want, "{input}");
+        }
     }
 
     #[test]

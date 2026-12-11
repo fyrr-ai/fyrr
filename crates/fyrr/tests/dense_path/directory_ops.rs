@@ -264,6 +264,13 @@ async fn identity_directory_scim_crud_patch_replay_collision_and_revocation_on_s
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
     let status: Value = response.json().await.unwrap();
     assert!(status["directory"].is_object());
     let schemas = service

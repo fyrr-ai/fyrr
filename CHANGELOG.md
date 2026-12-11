@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Non-SCIM routes on the writer listener (`/admin/*` and unknown paths) now answer
+  `application/json` with `{"error":"<code>"}` (`ErrorBody`) on errors (including
+  `Allow: GET` on `405` for `/admin/status`, `WWW-Authenticate: Bearer` on `401`,
+  and `Retry-After: 1` on retryable `503`) and `application/json` on `200 GET
+  /admin/status`; RFC 7644 SCIM error bodies (`application/scim+json`) are kept for
+  `/scim/v2/*` (#1110).
 - A `fetch` cursor has a new form: one issued by another release answers `stale_cursor`;
   fetch again without it. A cursor expires after 15 minutes anyway (#1066).
 - **Breaking:** a search that gives its execution slot up while it waits for the
