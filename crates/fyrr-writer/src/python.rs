@@ -27,15 +27,6 @@ use host::Host;
 pub(crate) use host::StartError;
 pub(crate) use prepared::served_identity;
 
-/// A provider [`Host`] for a discovery worker (`discover` and `metadata`),
-/// which runs outside the writer's runtime, with a runtime of its own.
-#[derive(Debug)]
-pub(crate) struct DiscoveryHost {
-    // Dropped before `runtime` so `Host::drop` runs while the reactor is alive.
-    host: Host,
-    runtime: tokio::runtime::Runtime,
-}
-
 /// Starts a provider host and runs `body` with it; the host ends with it.
 pub(crate) async fn with_host<R>(
     credentials: &Credentials,
@@ -51,13 +42,8 @@ pub(crate) async fn with_host<R>(
 
 /// Starts a provider host for a discovery worker, which reports why it could
 /// not as a closed code.
-pub(crate) fn start_host() -> Result<DiscoveryHost, StartError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .map_err(|_| StartError::Failed)?;
-    let host = runtime.block_on(Host::start(&[]))?;
-    Ok(DiscoveryHost { host, runtime })
+pub(crate) async fn start_host() -> Result<Host, StartError> {
+    Host::start(&[]).await
 }
 
 /// Runs one sync kind of one source in a host of its own and checks every
@@ -109,18 +95,12 @@ pub(crate) fn host_error_from_result(result: &[u8]) -> Option<StartError> {
 }
 
 /// Enumerates entry points without importing or executing providers.
-pub(crate) fn inventory(host: &mut DiscoveryHost) -> Result<String, String> {
-    host.runtime
-        .block_on(host.host.document(&serde_json::json!({"t": "inventory"})))
+pub(crate) async fn inventory(host: &mut Host) -> Result<String, String> {
+    host.document(&serde_json::json!({"t": "inventory"})).await
 }
 
 /// Loads metadata for exactly one entry point.
-pub(crate) fn discover_provider(host: &mut DiscoveryHost, name: &str) -> Result<String, String> {
-    host.runtime
-        .block_on(discover_provider_async(&mut host.host, name))
-}
-
-async fn discover_provider_async(host: &mut Host, name: &str) -> Result<String, String> {
+pub(crate) async fn discover_provider(host: &mut Host, name: &str) -> Result<String, String> {
     host.document(&serde_json::json!({"t": "discover", "name": name}))
         .await
 }
@@ -134,9 +114,7 @@ pub(crate) async fn checked_provider(
     source: &fyrr_core::config::SourceConfig,
 ) -> Result<crate::providers::Discovery, String> {
     let discovery = crate::providers::parse_discovery(
-        discover_provider_async(host, &source.provider)
-            .await?
-            .as_bytes(),
+        discover_provider(host, &source.provider).await?.as_bytes(),
     )?;
     if crate::providers::check_source(index, source, &discovery)
         .iter()

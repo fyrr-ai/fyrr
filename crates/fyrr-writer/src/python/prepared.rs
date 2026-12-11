@@ -379,10 +379,10 @@ impl Preparation<'_> {
         } else {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
+        let mut callbacks = RevisionCallbacks::new(view);
         let mut host = Host::start(self.credentials)
             .await
             .map_err(|_| WriterError::ProviderFailure)?;
-        let mut callbacks = RevisionCallbacks::new(view);
         let limits = crate::batch::Limits::for_source(self.config, self.source);
         let source_json = crate::sync::source_json(self.source, limits);
         // shortcut: a members snapshot is held whole until the provider read

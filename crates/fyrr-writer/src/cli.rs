@@ -581,21 +581,34 @@ fn worker(job: &WorkerJob, config: &Path) -> ExitCode {
             // The host is started here, under the worker's limits; a host that
             // cannot start is reported as a closed code, which the process
             // that prints turns into one message.
-            let mut host = match python::start_host() {
-                Ok(host) => host,
-                Err(error) => {
-                    let _ = crate::worker::send(&python::host_error_result(&error));
-                    return ExitCode::from(exit::FAILURE);
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            else {
+                report_error(&WriterError::RuntimeUnavailable);
+                return ExitCode::from(exit::FAILURE);
+            };
+            // The host ends at the end of this block, after the result is
+            // sent and while the runtime that drives its socket is alive.
+            runtime.block_on(async {
+                let mut host = match python::start_host().await {
+                    Ok(host) => host,
+                    Err(error) => {
+                        let _ = crate::worker::send(&python::host_error_result(&error));
+                        return ExitCode::from(exit::FAILURE);
+                    }
+                };
+                let result = match job {
+                    WorkerJob::Metadata { provider } => {
+                        python::discover_provider(&mut host, provider).await
+                    }
+                    _ => python::inventory(&mut host).await,
+                };
+                match result {
+                    Ok(json) if crate::worker::send(json.as_bytes()).is_ok() => ExitCode::SUCCESS,
+                    _ => ExitCode::from(exit::FAILURE),
                 }
-            };
-            let result = match job {
-                WorkerJob::Metadata { provider } => python::discover_provider(&mut host, provider),
-                _ => python::inventory(&mut host),
-            };
-            match result {
-                Ok(json) if crate::worker::send(json.as_bytes()).is_ok() => ExitCode::SUCCESS,
-                _ => ExitCode::from(exit::FAILURE),
-            }
+            })
         }
         WorkerJob::Sync {
             source,

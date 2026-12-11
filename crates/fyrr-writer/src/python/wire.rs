@@ -5,7 +5,7 @@
 //! The length is checked against the bound of its kind before anything is
 //! allocated, so a corrupt or hostile length costs nothing.
 
-use std::io;
+use std::io::{self, IoSlice};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Bumped with the Python side when the frames or messages change.
@@ -62,7 +62,8 @@ pub(super) enum WireError {
     Oversize,
 }
 
-/// Writes the header and then the payload, without copying the payload.
+/// Writes the header and the payload in one vectored write, without copying
+/// the payload; a short write goes on from where it stopped.
 pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
     stream: &mut W,
     kind: Kind,
@@ -72,8 +73,16 @@ pub(super) async fn write_frame<W: AsyncWrite + Unpin>(
     let mut header = [0u8; HEADER_LEN];
     header[0] = kind.byte();
     header[1..].copy_from_slice(&length.to_be_bytes());
-    stream.write_all(&header).await?;
-    stream.write_all(payload).await
+    let mut slices = [IoSlice::new(&header), IoSlice::new(payload)];
+    let mut slices = &mut slices[..];
+    while !slices.is_empty() {
+        let written = stream.write_vectored(slices).await?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        IoSlice::advance_slices(&mut slices, written);
+    }
+    Ok(())
 }
 
 /// Reads one frame whose payload is at most `bound(kind)` bytes.
@@ -113,9 +122,10 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(
 #[cfg(fuzzing)]
 pub(super) mod fuzz {
     use super::*;
+    use futures::FutureExt;
     use std::io::Read;
     use std::pin::Pin;
-    use std::task::{Context, Poll, Waker};
+    use std::task::{Context, Poll};
     use tokio::io::ReadBuf;
 
     const KINDS: [Kind; 5] = [
@@ -138,34 +148,35 @@ pub(super) mod fuzz {
     pub const MALFORMED: u8 = 1;
     pub const OVERSIZE: u8 = 2;
 
-    struct SyncReader<'a, R>(&'a mut R);
+    /// A blocking reader as an [`AsyncRead`] that is always ready; an
+    /// interrupted read is retried, as the blocking `read_exact` did.
+    struct Ready<'a, R>(&'a mut R);
 
-    impl<R: Read> AsyncRead for SyncReader<'_, R> {
+    impl<R: Read> AsyncRead for Ready<'_, R> {
         fn poll_read(
             mut self: Pin<&mut Self>,
             _cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let filled = self.0.read(buf.initialize_unfilled())?;
-            buf.advance(filled);
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    fn poll_ready<F: std::future::Future>(future: F) -> F::Output {
-        let mut future = std::pin::pin!(future);
-        let mut cx = Context::from_waker(Waker::noop());
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => output,
-            Poll::Pending => unreachable!("sync fuzz stream never pends"),
+            loop {
+                match self.0.read(buf.initialize_unfilled()) {
+                    Ok(filled) => {
+                        buf.advance(filled);
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Poll::Ready(Err(error)),
+                }
+            }
         }
     }
 
     pub fn read(stream: &mut impl Read, bounds: [u64; 5]) -> Result<(u8, Vec<u8>), u8> {
-        let mut reader = SyncReader(stream);
-        poll_ready(read_frame(&mut reader, |kind| {
+        read_frame(&mut Ready(stream), |kind| {
             bounds[KINDS.iter().position(|known| *known == kind).unwrap_or(0)]
-        }))
+        })
+        .now_or_never()
+        .expect("a ready reader never pends")
         .map(|(kind, payload)| (kind.byte(), payload))
         .map_err(|error| match error {
             WireError::Closed => CLOSED,
@@ -176,7 +187,9 @@ pub(super) mod fuzz {
 
     pub fn write(kind: u8, payload: &[u8]) -> Option<Vec<u8>> {
         let mut frame = Vec::new();
-        poll_ready(write_frame(&mut frame, Kind::parse(kind)?, payload)).ok()?;
+        write_frame(&mut frame, Kind::parse(kind)?, payload)
+            .now_or_never()?
+            .ok()?;
         Some(frame)
     }
 }
@@ -184,6 +197,87 @@ pub(super) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// A socket that takes at most `step` bytes per write.
+    struct Short {
+        step: usize,
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for Short {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.poll_write_vectored(cx, &[IoSlice::new(buf)])
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            slices: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            this.writes += 1;
+            let mut left = this.step;
+            for slice in slices {
+                let taken = left.min(slice.len());
+                this.bytes.extend_from_slice(&slice[..taken]);
+                left -= taken;
+            }
+            Poll::Ready(Ok(this.step - left))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_is_one_write_and_a_short_write_goes_on_where_it_stopped() {
+        for payload in [&b""[..], b"payload"] {
+            let mut frame = vec![b'J'];
+            frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frame.extend_from_slice(payload);
+            // Steps that end inside the header, on its end and inside the payload.
+            for step in 1..=frame.len() + 1 {
+                let mut socket = Short {
+                    step,
+                    writes: 0,
+                    bytes: Vec::new(),
+                };
+                write_frame(&mut socket, Kind::Control, payload)
+                    .await
+                    .unwrap();
+                assert_eq!(socket.bytes, frame, "step {step}");
+                assert_eq!(socket.writes, frame.len().div_ceil(step), "step {step}");
+            }
+        }
+        let mut stuck = Short {
+            step: 0,
+            writes: 0,
+            bytes: Vec::new(),
+        };
+        assert_eq!(
+            write_frame(&mut stuck, Kind::Control, b"x")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+    }
 
     #[tokio::test]
     async fn a_length_over_the_bound_is_refused_before_any_payload_is_read() {
