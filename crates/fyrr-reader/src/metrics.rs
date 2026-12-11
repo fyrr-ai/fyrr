@@ -275,7 +275,6 @@ pub async fn listen(address: &str) -> std::io::Result<tokio::task::JoinHandle<()
         "metrics",
         listener,
         router(),
-        crate::listener::Connections::Reader,
         tokio_util::sync::CancellationToken::new(),
     )))
 }
@@ -532,7 +531,6 @@ mod tests {
                 _ => listener.poll_accept(cx).map_ok(|(socket, _)| socket),
             },
             router(),
-            crate::listener::Connections::Reader,
             tokio_util::sync::CancellationToken::new(),
         ));
         // No idle connection, so every scrape needs a new accept.

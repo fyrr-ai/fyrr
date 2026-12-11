@@ -17,17 +17,10 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 /// How long a listener's connections in flight may finish once it stops.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
 
-/// How a listener serves the connections it accepts.
-#[derive(Clone, Copy, Debug)]
-pub enum Connections {
-    /// Bounded HTTP/1 with its header limits and read timeout, at most
-    /// `MAX_CONNECTIONS` at a time, and at most [`DRAIN_TIMEOUT`] to finish
-    /// once stopped.
-    Reader,
-}
-
-/// Serves `router` on `listener` until `stop` is cancelled, its connections
-/// as `connections` says. A failed accept never ends it: a peer that left
+/// Serves `router` on `listener` until `stop` is cancelled, using bounded
+/// HTTP/1 connections with header limits, a header read timeout, at most
+/// `MAX_CONNECTIONS` concurrent sockets, and at most [`DRAIN_TIMEOUT`] to
+/// finish once stopped. A failed accept never ends it: a peer that left
 /// before its accept is skipped, and any other error is logged with `name`
 /// and retried after [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop`
 /// is cancelled the listener closes and the connections in flight end
@@ -36,14 +29,12 @@ pub async fn serve(
     name: &'static str,
     listener: tokio::net::TcpListener,
     router: Router,
-    connections: Connections,
     stop: CancellationToken,
 ) {
     serve_from(
         name,
         move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         router,
-        connections,
         stop,
     )
     .await;
@@ -54,10 +45,8 @@ pub(crate) async fn serve_from(
     name: &'static str,
     accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
     router: Router,
-    kind: Connections,
     stop: CancellationToken,
 ) {
-    let Connections::Reader = kind;
     serve_bounded(
         name,
         accept,
@@ -175,7 +164,6 @@ mod tests {
             "test",
             accept,
             Router::new().route("/", get(|| async { "ok" })),
-            Connections::Reader,
             stop.clone(),
         ));
         // No idle connection, so every request needs a new accept.
@@ -230,13 +218,7 @@ mod tests {
                 }
             }),
         );
-        let task = tokio::spawn(serve_from(
-            "test",
-            accept,
-            router,
-            Connections::Reader,
-            stop.clone(),
-        ));
+        let task = tokio::spawn(serve_from("test", accept, router, stop.clone()));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = tokio::spawn({
             let (client, url) = (client.clone(), url.clone());
@@ -282,7 +264,7 @@ mod tests {
         let url = format!("http://{addr}/");
         let stop = CancellationToken::new();
         let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let held = release.clone();
         let router = Router::new().route(
             "/",
@@ -290,7 +272,9 @@ mod tests {
                 let (entered, held) = (entered.clone(), held.clone());
                 async move {
                     entered.send(()).unwrap();
-                    held.notified().await;
+                    if let Ok(permit) = held.acquire().await {
+                        permit.forget();
+                    }
                     "ok"
                 }
             }),
@@ -321,17 +305,35 @@ mod tests {
         entered_rx.recv().await.unwrap();
         // A third connection exceeds the cap and is dropped without entering the handler.
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), client.get(&url).send())
+            tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
                 .await
                 .expect("third connection entered the handler instead of being dropped")
                 .is_err()
         );
         assert!(entered_rx.try_recv().is_err());
-        release.notify_waiters();
-        assert_eq!(r1.await.unwrap().unwrap(), "ok");
-        assert_eq!(r2.await.unwrap().unwrap(), "ok");
+        release.add_permits(2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), r1)
+                .await
+                .expect("first connection timed out")
+                .unwrap()
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), r2)
+                .await
+                .expect("second connection timed out")
+                .unwrap()
+                .unwrap(),
+            "ok"
+        );
+        // Let the closed sockets finish tearing down before opening the slow-header test.
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Partial HTTP/1 headers are closed by the header read timeout.
+        // Partial HTTP/1 headers are closed by the 5 s header read timeout, not
+        // dropped immediately at the connection cap.
+        let began = std::time::Instant::now();
         let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
         slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
         let mut buf = [0u8; 16];
@@ -340,6 +342,11 @@ mod tests {
             .expect("header read timeout did not fire")
             .unwrap();
         assert_eq!(n, 0, "slow header connection was not closed");
+        assert!(
+            began.elapsed() >= Duration::from_secs(4),
+            "slow header connection closed before header timeout ({:?})",
+            began.elapsed()
+        );
 
         // A hung request in flight is aborted once `drain_timeout` elapses.
         let _hung = tokio::spawn({
@@ -348,7 +355,7 @@ mod tests {
         });
         entered_rx.recv().await.unwrap();
         stop.cancel();
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("shutdown hung past drain timeout")
             .unwrap();

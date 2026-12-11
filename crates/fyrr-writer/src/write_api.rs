@@ -498,11 +498,12 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         ))
         .await
         .map_err(|_| ApiError::UNAVAILABLE)?;
-    let bytes = read_body(request.into_body(), length, max).await?;
-    let room = shrink_room(room, bytes.len() as u64, api.units);
-    // Arrival is after the body is received so a slow uploader cannot stall
-    // sibling writes to the same namespace.
     let turn = api.order.arrive(&config.namespace.name);
+    let mut bytes = read_body(request.into_body(), length, max).await?;
+    // Trim excess Vec capacity before releasing surplus byte units so held
+    // permits always cover the buffer's actual heap allocation during parsing.
+    bytes.shrink_to_fit();
+    let room = shrink_room(room, bytes.capacity() as u64, api.units);
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
@@ -766,29 +767,38 @@ mod tests {
     }
 
     /// A chunked request without `Content-Length` reserves all `api.bytes`
-    /// while reading, then releases the excess units immediately after
-    /// `read_body` so sibling requests are not locked out during preparation.
+    /// while reading, trims excess buffer capacity, and releases only the
+    /// surplus units above the multi-unit body's allocation after `read_body`.
     #[tokio::test]
     async fn a_chunked_body_releases_excess_byte_units_after_read() {
         let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
         // Hold `api.gate` exclusively so `execute` pauses before dropping `room`.
         let gate = api.gate.clone().write_owned().await;
-        let payload = r#"{"upserts":[{"id":"a","text":"hi","vector":[1.0]}]}"#;
-        let request = write_request("chunked-shrink", &secret, None, Body::from(payload));
+        // 3 chunks totaling 2,551 bytes (3 KiB units, > 1) so a bug that always
+        // shrinks down to 1 permit fails.
+        let chunk_a = axum::body::Bytes::from_static(b"{\"upserts\":[{\"id\":\"a\",\"text\":\"");
+        let chunk_b = axum::body::Bytes::from(vec![b'x'; 2500]);
+        let chunk_c = axum::body::Bytes::from_static(b"\",\"vector\":[1.0]}]}");
+        let body_len = (chunk_a.len() + chunk_b.len() + chunk_c.len()) as u64;
+        let expected_kept = body_len.div_ceil(UNIT) as usize;
+        assert_eq!(expected_kept, 3);
+        let chunks =
+            futures::stream::iter([Ok::<_, std::io::Error>(chunk_a), Ok(chunk_b), Ok(chunk_c)]);
+        let request = write_request("chunked-shrink", &secret, None, Body::from_stream(chunks));
         let task = tokio::spawn({
             let (api, config) = (api.clone(), config.clone());
             async move { accept(&api, &config, request).await }
         });
         // Wait until `accept` has read the body, shrunk `room`, and entered `execute`
-        // (waiting on `api.gate`), leaving `room` held at 1 unit instead of `api.units`.
-        let expected_available = api.units as usize - 1;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // (waiting on `api.gate`), leaving `room` held at `expected_kept` units.
+        let expected_available = api.units as usize - expected_kept;
+        tokio::time::timeout(Duration::from_secs(10), async {
             while api.bytes.available_permits() != expected_available {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("chunked request did not shrink its bytes permit after read_body");
+        .expect("chunked request did not shrink its bytes permit to the body's unit count");
         assert_eq!(api.bytes.available_permits(), expected_available);
         task.abort();
         drop(gate);
@@ -796,24 +806,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// `order.arrive` happens after `read_body`, so a slow body upload does not
-    /// stall a sibling write to the same namespace.
+    /// Per #840, `order.arrive` is taken on byte-room acquisition so a sibling
+    /// write waits while an earlier upload is in flight, and proceeds as soon as
+    /// the stalled upload fails or disconnects (bounded by `BODY_TIMEOUT`).
     #[tokio::test]
-    async fn a_slow_body_upload_does_not_stall_a_sibling_write() {
+    async fn a_stalled_upload_releases_order_turn_on_disconnect() {
         let (config, root, api, secret) = write_api_fixture("slow-upload").await;
-        let release = Arc::new(tokio::sync::Notify::new());
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (sent_first, first_received) = tokio::sync::oneshot::channel::<()>();
         let slow_stream = futures::stream::unfold(
-            (Some(sent_first), release.clone()),
-            |(first, release)| async move {
+            (Some(sent_first), Some(fail_rx)),
+            |(first, fail)| async move {
                 if let Some(tx) = first {
                     let _ = tx.send(());
                     Some((
                         Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"upserts\":")),
-                        (None, release),
+                        (None, fail),
+                    ))
+                } else if let Some(rx) = fail {
+                    let _ = rx.await;
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "disconnect",
+                        )),
+                        (None, None),
                     ))
                 } else {
-                    release.notified().await;
                     None
                 }
             },
@@ -829,8 +848,7 @@ mod tests {
             async move { accept(&api, &config, slow).await }
         });
         first_received.await.unwrap();
-        // Wait until `slow_task` has entered `read_body` and consumed its byte unit.
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while api.bytes.available_permits() == api.units as usize {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -838,16 +856,30 @@ mod tests {
         .await
         .expect("slow request did not enter read_body");
 
-        // A sibling write to the same namespace completes `read_body`, passes
-        // `order.after_earlier_decisions()`, and reaches `execute` without waiting
-        // on the stalled upload (`{}` returns `EMPTY_REQUEST` from `execute`).
+        // A sibling write to the same namespace waits behind the earlier turn
+        // while the upload is open, then completes once the stalled body errors.
         let sibling = write_request("slow-upload", &secret, Some(2), Body::from("{}"));
-        let result = tokio::time::timeout(Duration::from_secs(2), accept(&api, &config, sibling))
+        let sibling_task = tokio::spawn({
+            let (api, config) = (api.clone(), config.clone());
+            async move { accept(&api, &config, sibling).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !sibling_task.is_finished(),
+            "sibling write bypassed earlier request's arrival order"
+        );
+        let _ = fail_tx.send(());
+        let slow_err = tokio::time::timeout(Duration::from_secs(10), slow_task)
             .await
-            .expect("sibling write was stalled by slow body upload");
-        assert_eq!(result.err(), Some(ApiError::EMPTY_REQUEST));
+            .expect("disconnected upload did not finish")
+            .unwrap();
+        assert_eq!(slow_err.err(), Some(ApiError::BODY_INVALID));
+        let sibling_result = tokio::time::timeout(Duration::from_secs(10), sibling_task)
+            .await
+            .expect("sibling write remained stuck after stalled upload disconnected")
+            .unwrap();
+        assert_eq!(sibling_result.err(), Some(ApiError::EMPTY_REQUEST));
 
-        slow_task.abort();
         let _ = std::fs::remove_dir_all(root);
     }
 

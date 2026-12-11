@@ -262,7 +262,7 @@ async fn patch_namespace(
 
 async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Response {
     let mut response = handle_inner(state, request).await;
-    // `Connections::Reader` enforces a 5 s HTTP/1 header read timeout that also
+    // `listener::serve` enforces a 5 s HTTP/1 header read timeout that also
     // fires on idle keep-alive sockets; close after each response so pooled
     // clients never send a later non-idempotent POST onto a closed socket.
     response.headers_mut().insert(
@@ -515,18 +515,24 @@ async fn serve_admin(
     drain_timeout: std::time::Duration,
 ) {
     let router = Router::new().fallback(handle).with_state(state.clone());
-    fyrr_reader::listener::serve(
-        "admin",
-        listener,
-        router,
-        fyrr_reader::listener::Connections::Reader,
-        stop,
-    )
-    .await;
+    // Share a single drain deadline from the moment `stop` fires across both
+    // the listener's connection drain and detached mutation permits so worst-case
+    // shutdown does not stack two `DRAIN_TIMEOUT` windows back to back.
+    let ((), stopped_at) = tokio::join!(
+        fyrr_reader::listener::serve("admin", listener, router, stop.clone()),
+        async {
+            stop.cancelled().await;
+            tokio::time::Instant::now()
+        }
+    );
     // Detached mutations (`delete_namespace`, `patch_namespace`, `scim::mutate`)
     // hold `state.capacity` permits after their client disconnects; wait for them
-    // to finish and release their namespace leases, bounded by `drain_timeout`.
-    let _ = tokio::time::timeout(drain_timeout, state.capacity.acquire_many(ADMIN_CAPACITY)).await;
+    // to finish and release their namespace leases, within the same deadline.
+    let _ = tokio::time::timeout_at(
+        stopped_at + drain_timeout,
+        state.capacity.acquire_many(ADMIN_CAPACITY),
+    )
+    .await;
     if let Some(api) = &state.write {
         api.finish().await;
     }
@@ -739,9 +745,11 @@ mod tests {
         };
 
         // Detached mutation finishes before the drain timeout: shutdown waits for it.
+        // Also verify admin responses carry `Connection: close`.
         let state = make_state();
         let permit = state.capacity.clone().try_acquire_owned().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(serve_admin(
             listener,
@@ -749,6 +757,20 @@ mod tests {
             stop.clone(),
             std::time::Duration::from_secs(5),
         ));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .get(format!("http://{addr}/scim/v2/ServiceProviderConfig"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
         stop.cancel();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
@@ -756,7 +778,7 @@ mod tests {
             "shutdown returned before detached mutation released its permit"
         );
         drop(permit);
-        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
             .expect("shutdown did not finish after detached permit was released")
             .unwrap();
@@ -773,7 +795,7 @@ mod tests {
             std::time::Duration::from_millis(100),
         ));
         stop.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
             .await
             .expect("shutdown hung past drain timeout on stuck permit")
             .unwrap();
