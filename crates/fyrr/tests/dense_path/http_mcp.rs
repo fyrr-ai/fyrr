@@ -945,13 +945,15 @@ async fn identity_http_authentication_isolation_rate_limits_drain_and_refresh_on
     sign["key_ops"] = json!(["sign"]);
     let mut short = key.clone();
     short["n"] = json!("AA");
+    // A set without a key that can verify a token is no trust, as an empty
+    // one: 503, and the reader is not ready.
     for (jwks, expected) in [
         (json!({"keys":[]}), 503),
         (json!({"keys":[key.clone(), key]}), 503),
-        (json!({"keys":[enc]}), 401),
-        (json!({"keys":[alg]}), 401),
-        (json!({"keys":[sign]}), 401),
-        (json!({"keys":[short]}), 401),
+        (json!({"keys":[enc]}), 503),
+        (json!({"keys":[alg]}), 503),
+        (json!({"keys":[sign]}), 503),
+        (json!({"keys":[short]}), 503),
         (json!({"keys":[],"padding":"x".repeat(256*1024)}), 503),
     ] {
         *issuer.state.lock().unwrap() = (200, jwks);

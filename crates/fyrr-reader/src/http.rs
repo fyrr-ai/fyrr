@@ -760,9 +760,7 @@ async fn authenticate_mcp(
                     .grant(&subject, needs.also, &config.namespace.name)
                     .await?;
             }
-            admission
-                .authorize(config, &subject, needs.roles, strong.then_some(arrived))
-                .await
+            admission.authorize(config, &subject, needs.roles).await
         })
         .await?
         .map_err(refuse)

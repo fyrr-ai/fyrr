@@ -1055,7 +1055,14 @@ impl PreparedReader {
     ) -> Result<()> {
         self.scope.begin(subject);
         self.refresh_authorization().await?;
-        if subject.identity.as_ref() != Some(&self.head.identity) {
+        // Admission bound the subject to the identity of the head it held. A
+        // check since, such as the one a strong read waits for, may serve a
+        // newer identity: that one alone decides below (the principal, its
+        // tokens and its rows). An identity newer than the one served is
+        // refused, as this reader cannot answer for it.
+        if !subject.identity.as_ref().is_some_and(|admitted| {
+            *admitted == self.head.identity || admitted.generation < self.head.identity.generation
+        }) {
             return Err(AuthorizationUnavailable);
         }
         if !crate::auth::unexpired(subject.expires, fyrr_core::clock::now().timestamp()) {

@@ -518,24 +518,6 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         self.held_in_memory()
             .ok_or(StorageError::StorageUnavailable)
     }
-    /// The held copy and the instant its read started, if that read started
-    /// at or after `since` and the copy is still young: what a strong read's
-    /// admission already read, which its version check uses instead of
-    /// reading the head again.
-    pub(crate) fn held_since(
-        &self,
-        since: tokio::time::Instant,
-    ) -> Option<(tokio::time::Instant, Arc<T>)> {
-        if self.force_read {
-            return None;
-        }
-        let state = crate::sync::lock(&self.state);
-        state
-            .held
-            .as_ref()
-            .filter(|held| held.started >= since && self.young(held))
-            .map(|held| (held.started, held.head.clone()))
-    }
     /// Coalesced single-flight fresh read for `consistency: "strong"` callers:
     /// returns the held copy if a read that started at or after `arrived`
     /// already succeeded and is still young; otherwise shares an in-flight
