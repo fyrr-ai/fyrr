@@ -115,7 +115,7 @@ fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> 
 /// The staged rows of `fragments` — which [`verify_files`] must have just
 /// bound — verified against `envelope` and `payload` on both publication paths.
 /// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
-pub(crate) async fn verified_staged_fragments(
+pub(super) async fn verified_staged_fragments(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,

@@ -142,23 +142,71 @@ fn written_again(documents: &[EnvelopeDocument]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Envelopes excluded by deferred `verify_files` on a warm commit, matching
+/// what `accept_envelopes` excludes before grouping on a first publication.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredFiles {
+    /// API writes whose staged file was transiently unreadable.
+    pub(crate) unread: Vec<String>,
+    /// Envelopes refused by `verify_files` (missing, tampered, invalid
+    /// fragment metadata, or connector unread).
+    pub(crate) refused: Vec<String>,
+}
+
+/// Verifies the staged files of one content `envelope` on a warm commit whose
+/// `accept::refusal` skipped `verify_files`. Runs before conflict grouping,
+/// `check_table`, and `same_profile` (matching `refusal` -> `content` ordering
+/// on a first publication) without buffering Arrow batches across steps.
+///
+/// An API write's transient `StorageUnavailable` is recorded in
+/// `deferred.unread`, and any `verify_files` refusal is recorded in both
+/// `rejected` and `deferred.refused`.
+pub(crate) async fn verify_deferred(
+    config: &Config,
+    envelope: &PreparedEnvelope,
+    rejected: &mut Vec<String>,
+    deferred: &mut DeferredFiles,
+) -> Result<Option<Vec<Fragment>>> {
+    let EnvelopePayload::Content(payload) = &envelope.payload else {
+        return Err(WriterError::EnvelopeInvalid);
+    };
+    match verify_files(config, envelope, payload, false).await {
+        Ok(fragments) => Ok(Some(fragments)),
+        Err(error)
+            if error.is_storage_unavailable()
+                && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>
+        {
+            deferred.unread.push(envelope.envelope_id.clone());
+            Ok(None)
+        }
+        Err(error) if error.is_storage_unavailable() => Err(error),
+        Err(reason) => {
+            reject(config, envelope, reason.as_str(), rejected).await?;
+            deferred.refused.push(envelope.envelope_id.clone());
+            Ok(None)
+        }
+    }
+}
+
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// are not copied; native delete vectors and new fragments share one Update.
-/// A refusal of the envelope adds its ID to `rejected` and gives no rows; an API
-/// write whose staged file cannot be read adds its ID to `unread` and gives no
-/// rows; the documents it replaces and those its filters may write in place of a
-/// change are added to `written`. Returns the roots it changes, the fragments of
-/// their new rows and whether it narrows who reads them.
+/// `verified_fragments` carries fragments already bound by [`verify_deferred`]
+/// on a warm commit; when `None` (a first publication or direct call), this
+/// call runs [`verified_staged`] and propagates `StorageUnavailable` to retry.
+/// A refusal of the envelope adds its ID to `rejected` and gives no rows; the
+/// documents it replaces and those its filters may write in place of a change
+/// are added to `written`. Returns the roots it changes, the fragments of their
+/// new rows and whether it narrows who reads them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    verified_fragments: Option<Vec<Fragment>>,
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
-    unread: &mut Vec<String>,
     written: &mut Written,
 ) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
@@ -169,31 +217,23 @@ pub(crate) async fn content(
         reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
         return Ok((Vec::new(), Vec::new(), false));
     }
-    let fragments = match verify_files(config, envelope, payload, false).await {
-        Ok(fragments) => fragments,
-        Err(error)
-            if error.is_storage_unavailable()
-                && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>
-        {
-            unread.push(envelope.envelope_id.clone());
-            return Ok((Vec::new(), Vec::new(), false));
+    let staged_res = match verified_fragments {
+        Some(fragments) => {
+            super::staged::verified_staged_fragments(
+                config, dataset, envelope, payload, fragments, false,
+            )
+            .await
         }
+        None => verified_staged(config, dataset, envelope, false).await,
+    };
+    let staged = match staged_res {
+        Ok(rows) => rows,
         Err(error) if error.is_storage_unavailable() => return Err(error),
         Err(reason) => {
             reject(config, envelope, reason.as_str(), rejected).await?;
             return Ok((Vec::new(), Vec::new(), false));
         }
     };
-    let staged =
-        match verified_staged_fragments(config, dataset, envelope, payload, fragments, false).await
-        {
-            Ok(rows) => rows,
-            Err(error) if error.is_storage_unavailable() => return Err(error),
-            Err(reason) => {
-                reject(config, envelope, reason.as_str(), rejected).await?;
-                return Ok((Vec::new(), Vec::new(), false));
-            }
-        };
     // The one-row slices of an API envelope leave out the attribute columns,
     // which are taken whole at the end.
     let typed = staged.clone();

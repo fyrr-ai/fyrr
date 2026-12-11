@@ -53,3 +53,7 @@ snapshot = false
 name = "publish the retry"
 env = { FYRR_TEST_CLOCK_FILE = "clock-ms" }
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(publish the retry \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|publish the retry \| requests by kind GET dataset\.lance: 57 -> 56)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -107,3 +107,7 @@ snapshot = false
 [[step]]
 name = "stop the writer"
 stop = "writer"
+
+[[expect]]
+match = '^(small after the length \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|small after the length \| requests by kind GET dataset\.lance: 44 -> 43|small after the chunks \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|small after the chunks \| requests by kind GET dataset\.lance: 47 -> 46)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

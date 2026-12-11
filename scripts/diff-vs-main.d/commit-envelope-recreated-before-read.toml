@@ -43,3 +43,7 @@ events = [
 name = "commit after"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(probed commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -9,7 +9,7 @@ use super::indexes::build_indexes;
 use super::namespace::{clear_listings, refresh_identity, refresh_policy};
 #[cfg(test)]
 use crate::commit::namespace::{keeps_inputs, unchanged_key};
-use accept::{RejectionFences, content_groups, on_chains, superseded, verify_content};
+use accept::{RejectionFences, on_chains, superseded, verify_content};
 pub(crate) use accept::{idle, part_before};
 #[cfg(test)]
 use lance_index::IndexType;
@@ -130,16 +130,40 @@ pub(crate) async fn commit_as(
             .checked_add(1)
             .ok_or(WriterError::PublicationSequenceOverflow)
     })?;
-    let groups = content_groups(&envelopes);
+    let content: Vec<_> = envelopes
+        .iter()
+        .filter(|e| matches!(e.payload, EnvelopePayload::Content(_)))
+        .collect();
     let non_content: Vec<_> = envelopes
         .iter()
         .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
         .collect();
-    work.apply_groups(&non_content, groups, sequence, rejected, unread)
-        .await?;
-    // An API write whose staged file could not be read ends unpublished here,
-    // just as when `accept_envelopes` found it unread.
-    envelopes.retain(|e| !unread.contains(&e.envelope_id));
+    let mut deferred = head
+        .content
+        .is_some()
+        .then(crate::apply::DeferredFiles::default);
+    work.apply_groups(
+        &non_content,
+        &content,
+        sequence,
+        rejected,
+        deferred.as_mut(),
+    )
+    .await?;
+    // Envelopes whose deferred `verify_files` failed on a warm commit (API
+    // unread or file-binding refusal) leave `envelopes` here, matching
+    // `accept_envelopes` before `verify_content` and the idle return on a
+    // first publication. Envelopes refused later in apply (such as revision
+    // conflicts or undeclared rows) stay in `envelopes`, matching `main`.
+    if let Some(deferred) = deferred {
+        unread.extend(deferred.unread.iter().cloned());
+        if !deferred.unread.is_empty() || !deferred.refused.is_empty() {
+            envelopes.retain(|e| {
+                !deferred.unread.contains(&e.envelope_id)
+                    && !deferred.refused.contains(&e.envelope_id)
+            });
+        }
+    }
     let non_content: Vec<_> = envelopes
         .iter()
         .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
@@ -168,7 +192,7 @@ pub(crate) async fn commit_as(
         listed,
         ..
     } = work;
-    if applied.is_empty()
+    if envelopes.is_empty()
         && lineage.transactions.is_empty()
         && on_chains(rejected) == head.rejected_envelope_ids
         && (!policy_changed || head.content.is_none())
@@ -541,6 +565,10 @@ mod tests {
             arrow_array::cast::AsArray::as_string::<i32>(row.column_by_name("source_id").unwrap())
                 .value(0)
                 .to_owned();
+        let root_id =
+            arrow_array::cast::AsArray::as_string::<i32>(row.column_by_name("root_id").unwrap())
+                .value(0)
+                .to_owned();
         let uri = fyrr_reader::storage::dataset_uri(config);
         let params = lance::dataset::WriteParams {
             store_params: Some(store_params(config).unwrap()),
@@ -562,6 +590,7 @@ mod tests {
         let mut envelope = crate::commit::direct::tests::envelope(config);
         envelope.source_id = source;
         if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+            payload.documents[0].root_id = root_id;
             payload.documents[0].intent = DocumentIntent::Replace;
             payload.documents[0].records = 1;
             payload.fragments = vec![PreparedFragment {
@@ -617,10 +646,13 @@ mod tests {
     }
 
     /// Once content is published, `accept::refusal` checks only fragment
-    /// metadata so each staged file is fetched and hashed once per commit (in
-    /// `apply::content` right before the scan), while a first publication still
-    /// verifies staged files at acceptance; a warm commit whose only API write
-    /// has a missing staged file rejects it without advancing the publication.
+    /// metadata so each staged file is fetched and hashed once per commit
+    /// (`verify_deferred` before grouping and scanning), while a first publication
+    /// keeps `verify_files` at acceptance. Covers single full-GET count,
+    /// missing-file rejection without advancing sequence, mixed valid +
+    /// tampered-readable batch collapsing into one native Update, and
+    /// preserving sequence advancement when an API write passes file binding
+    /// but fails row validation.
     #[tokio::test]
     async fn warm_commit_hashes_staged_files_once_and_refuses_missing_without_publishing() {
         let (_, root) = crate::lease::tests::local_config("staged-once");
@@ -664,10 +696,8 @@ mod tests {
         let published_head = lease.head().await.unwrap();
         let seq = published_head.content.as_ref().unwrap().sequence;
 
-        // Warm commit: `accept::refusal` does not read the missing staged file,
-        // still refuses a fragment whose Lance metadata names another file, and
-        // `commit_one` rejects the missing staged file at apply time without
-        // publishing a new sequence.
+        // Warm commit: `accept::refusal` still refuses bad fragment metadata
+        // without reading storage, and skips reading a missing staged file.
         let (mut bad_meta, _) =
             staged_envelope(&config, staged_row(&config, api, "d", "text")).await;
         if let EnvelopePayload::Content(p) = &mut bad_meta.payload {
@@ -713,6 +743,289 @@ mod tests {
                 .sequence,
             seq
         );
+
+        // A valid warm commit fetches and hashes its staged file exactly once.
+        let (mut once_valid, once_path) =
+            staged_envelope(&config, staged_row(&config, api, "d2", "once")).await;
+        once_valid.envelope_id = format!("env-{}", "2".repeat(32));
+        let reads = crate::prepare::STREAMED_DIGEST_READS
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let mut outcome = Outcome::default();
+                commit_one(
+                    &config,
+                    false,
+                    &lease,
+                    vec![once_valid.clone()],
+                    &mut outcome,
+                )
+                .await
+                .unwrap();
+                assert!(outcome.rejected.is_empty(), "{outcome:?}");
+                crate::prepare::STREAMED_DIGEST_READS.with(|r| r.borrow().clone())
+            })
+            .await;
+        let expected_suffix = format!("dataset.lance/{once_path}");
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|p| p.ends_with(&expected_suffix))
+                .count(),
+            1,
+            "expected exactly 1 full GET of {expected_suffix}, got {reads:?}"
+        );
+        let after_valid = lease.head().await.unwrap().content.unwrap();
+        assert_eq!(after_valid.sequence, seq + 1);
+
+        // Mixed batch [valid X, tampered-readable X, valid Y]: the tampered
+        // file is replaced with another readable Lance file (mismatched digest),
+        // rejected before grouping so X and Y still commit in one Update
+        // (+2 Lance versions: 1 Update + 1 index, not +3 from two Updates).
+        let (mut valid_x, _) =
+            staged_envelope(&config, staged_row(&config, api, "x", "fresh x")).await;
+        valid_x.envelope_id = format!("env-{}", "3".repeat(32));
+        let (mut tampered_x, tampered_path) =
+            staged_envelope(&config, staged_row(&config, api, "x", "old x")).await;
+        tampered_x.envelope_id = format!("env-{}", "4".repeat(32));
+        let (_, replacement_path) = staged_envelope(
+            &config,
+            staged_row(&config, api, "x", "other readable text"),
+        )
+        .await;
+        std::fs::copy(
+            dataset_dir.join(&replacement_path),
+            dataset_dir.join(&tampered_path),
+        )
+        .unwrap();
+        let (mut valid_y, _) =
+            staged_envelope(&config, staged_row(&config, api, "y", "fresh y")).await;
+        valid_y.envelope_id = format!("env-{}", "5".repeat(32));
+        let mut mixed = Outcome::default();
+        commit_one(
+            &config,
+            false,
+            &lease,
+            vec![valid_x, tampered_x.clone(), valid_y],
+            &mut mixed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.rejected, vec![tampered_x.envelope_id]);
+        let after_mixed = lease.head().await.unwrap().content.unwrap();
+        assert_eq!(after_mixed.sequence, after_valid.sequence + 1);
+        assert_eq!(
+            after_mixed.lance_version - after_valid.lance_version,
+            2,
+            "valid X and valid Y should share one native Update (+1) and one index commit (+1)"
+        );
+
+        // An API write whose staged file matches its digest but fails row
+        // validation (undeclared row count) is rejected after `verify_files`
+        // and still advances sequence just as on `main`.
+        let (mut bad_rows, _) =
+            staged_envelope(&config, staged_row(&config, api, "z", "undeclared")).await;
+        bad_rows.envelope_id = format!("env-{}", "6".repeat(32));
+        if let EnvelopePayload::Content(p) = &mut bad_rows.payload {
+            p.documents[0].records = 2;
+        }
+        let mut bad_rows_out = Outcome::default();
+        commit_one(
+            &config,
+            false,
+            &lease,
+            vec![bad_rows.clone()],
+            &mut bad_rows_out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_rows_out.rejected, vec![bad_rows.envelope_id]);
+        assert_eq!(
+            lease
+                .head()
+                .await
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .sequence,
+            after_mixed.sequence + 1
+        );
+
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Deferred `verify_files` on a warm commit preserves `main`'s connector
+    /// and first-publication behavior:
+    /// 1. A connector envelope with an old `table_schema_version.major` AND a
+    ///    missing staged file is rejected with `changed_rows_invalid` rather
+    ///    than aborting the batch with `namespace_layout_old`.
+    /// 2. A connector envelope rejected by deferred `verify_files` is excluded
+    ///    from `verify_content` so an unreadable fragment of its source cannot
+    ///    block another source's valid write.
+    /// 3. On a first publication (`deferred: None`), transient unreadability of
+    ///    an API staged file propagates `StorageUnavailable` for retry instead
+    ///    of routing to `outcome.unread`.
+    #[tokio::test]
+    async fn warm_commit_deferred_verify_preserves_connector_and_first_pub_semantics() {
+        let (_, root) = crate::lease::tests::local_config("staged-conn");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='staged-conn'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [[sources]]\nid='a'\ntype='test'\npermissions='fixed'\nreaders=['grp:a']\n\
+             [[sources]]\nid='b'\ntype='test'\npermissions='fixed'\nreaders=['grp:b']\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        crate::commit::create(&config).await.unwrap();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let dataset_dir = root.join("namespaces/staged-conn/dataset.lance");
+
+        let chain_env = |mut env: PreparedEnvelope, source: &str, seq: u64| {
+            env.source_id = source.into();
+            env.sequence = seq;
+            env.envelope_id = fyrr_core::envelope::leased_envelope_id(
+                &env.namespace,
+                source,
+                env.kind,
+                seq,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            env
+        };
+
+        // Publish source A first so `head.content.is_some()` and A has a
+        // published, indexed fragment.
+        let (seed_a, _) = staged_envelope(&config, staged_row(&config, "a", "ra", "seed a")).await;
+        let seed_a = chain_env(seed_a, "a", 1);
+        commit_one(
+            &config,
+            false,
+            &lease,
+            vec![seed_a],
+            &mut Outcome::default(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Old table major + missing staged file => rejected (not NamespaceLayoutOld).
+        let (old_missing, old_missing_path) =
+            staged_envelope(&config, staged_row(&config, "a", "ra", "old")).await;
+        let mut old_missing = chain_env(old_missing, "a", 2);
+        if let EnvelopePayload::Content(p) = &mut old_missing.payload {
+            p.table_schema_version.major = 1;
+        }
+        std::fs::remove_file(dataset_dir.join(&old_missing_path)).unwrap();
+        let mut out1 = Outcome::default();
+        commit_one(&config, false, &lease, vec![old_missing.clone()], &mut out1)
+            .await
+            .unwrap();
+        assert_eq!(out1.rejected, vec![old_missing.envelope_id.clone()]);
+        assert!(
+            taken(&config, &lease.head().await.unwrap())
+                .await
+                .unwrap()
+                .open_rejections
+                .contains(&old_missing.envelope_id)
+        );
+        let marker = root
+            .join("namespaces/staged-conn/rejections")
+            .join(format!("{}.json", old_missing.envelope_id));
+        let marker_body = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            marker_body.contains("changed_rows_invalid"),
+            "{marker_body}"
+        );
+
+        // 2. Mixed batch [bad-digest A, valid B]: make A's already-published
+        // fragment unreadable while keeping B's staged file valid; because
+        // rejected A leaves `envelopes` before `verify_content`, B publishes.
+        let before_head = lease.head().await.unwrap();
+        let published_a_files: Vec<_> = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+            .await
+            .unwrap()
+            .get_fragments()
+            .into_iter()
+            .flat_map(|f| f.metadata().files.clone())
+            .map(|f| dataset_dir.join("data").join(f.path))
+            .collect();
+        let (bad_a, bad_a_path) =
+            staged_envelope(&config, staged_row(&config, "a", "ra", "bad a")).await;
+        let bad_a = chain_env(bad_a, "a", 3);
+        let (_, other_a_path) =
+            staged_envelope(&config, staged_row(&config, "a", "ra", "tampered a")).await;
+        std::fs::copy(
+            dataset_dir.join(&other_a_path),
+            dataset_dir.join(&bad_a_path),
+        )
+        .unwrap();
+        let (valid_b, _) = staged_envelope(&config, staged_row(&config, "b", "rb", "good b")).await;
+        let valid_b = chain_env(valid_b, "b", 1);
+
+        use std::os::unix::fs::PermissionsExt;
+        let can_forbid = published_a_files.iter().all(|p| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).is_ok()
+                && std::fs::File::open(p).is_err()
+        });
+        let mut out2 = Outcome::default();
+        let res2 = commit_one(
+            &config,
+            false,
+            &lease,
+            vec![bad_a.clone(), valid_b],
+            &mut out2,
+        )
+        .await;
+        for p in &published_a_files {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644));
+        }
+        res2.unwrap();
+        assert!(out2.rejected.contains(&bad_a.envelope_id));
+        assert_eq!(
+            lease.head().await.unwrap().content.unwrap().sequence,
+            before_head.content.unwrap().sequence + 1
+        );
+
+        // 3. First-pub API path (`verified_fragments: None`): transient
+        // unreadability inside `apply::content` returns `StorageUnavailable`
+        // for retry instead of routing to `unread`.
+        let dataset = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+            .await
+            .unwrap();
+        let api = fyrr_core::connector::API_SOURCE_ID;
+        let (api_env, api_path) =
+            staged_envelope(&config, staged_row(&config, api, "r1", "first")).await;
+        let api_file = dataset_dir.join(&api_path);
+        if can_forbid {
+            let mut state = crate::apply::StepState::read(&config, &dataset, &[&api_env])
+                .await
+                .unwrap();
+            std::fs::set_permissions(&api_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut rej = Vec::new();
+            let mut written = crate::apply::Written::default();
+            let err = crate::apply::content(
+                &config,
+                &dataset,
+                &api_env,
+                None,
+                &mut state,
+                1,
+                &mut rej,
+                &mut written,
+            )
+            .await;
+            std::fs::set_permissions(&api_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                err.err().map(WriterError::as_str),
+                Some("storage_unavailable")
+            );
+            assert!(rej.is_empty(), "{rej:?}");
+        }
+
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

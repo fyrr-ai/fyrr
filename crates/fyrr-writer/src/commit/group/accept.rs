@@ -149,13 +149,15 @@ impl RejectionFences {
     }
 }
 
-pub(super) fn content_groups(envelopes: &[PreparedEnvelope]) -> Vec<Vec<&PreparedEnvelope>> {
+pub(super) fn content_groups<'a>(
+    envelopes: &[&'a PreparedEnvelope],
+) -> Vec<Vec<&'a PreparedEnvelope>> {
     // Batch disjoint keys, but flush before any key repeats. Revisions may cycle
     // A->B->A; only envelope order determines which physical rows survive.
     let mut groups: Vec<Vec<&PreparedEnvelope>> = Vec::with_capacity(1);
     let mut group = Vec::new();
     let mut keys = BTreeSet::new();
-    for envelope in envelopes {
+    for &envelope in envelopes {
         let EnvelopePayload::Content(payload) = &envelope.payload else {
             continue;
         };
@@ -273,7 +275,7 @@ pub(super) async fn refusal(
                 {
                     Some("envelope_profile_mismatch")
                 } else if head.content.is_some() {
-                    // Once content is published, `apply::content` binds the
+                    // Once content is published, `apply::verify_deferred` binds the
                     // staged files by digest right before scanning them; here
                     // only fragment metadata is judged so each file is fetched
                     // and hashed once per commit.

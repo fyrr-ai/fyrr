@@ -88,10 +88,10 @@ impl<'a> ContentWork<'a> {
     pub(super) async fn apply_groups(
         &mut self,
         non_content: &[&PreparedEnvelope],
-        groups: Vec<Vec<&PreparedEnvelope>>,
+        content_envelopes: &[&PreparedEnvelope],
         sequence: u64,
         rejected: &mut Vec<String>,
-        unread: &mut Vec<String>,
+        deferred: Option<&mut crate::apply::DeferredFiles>,
     ) -> Result<()> {
         let config = self.config;
         let lease = self.lease;
@@ -105,6 +105,30 @@ impl<'a> ContentWork<'a> {
                 }
             }
         }
+        // On a warm commit (`deferred` is `Some` and `dataset` is `Some`),
+        // verify each content envelope's staged files before forming conflict
+        // groups so a refused/unread envelope neither splits an otherwise
+        // disjoint Update nor causes an extra group read, while keeping row
+        // scanning per-envelope inside `StepState::runs`.
+        let mut verified_fragments = BTreeMap::new();
+        let verified_content: Vec<&PreparedEnvelope> = if self.dataset.is_some()
+            && let Some(deferred) = deferred
+        {
+            let mut kept = Vec::with_capacity(content_envelopes.len());
+            for &envelope in content_envelopes {
+                lease.head().await?;
+                if let Some(fragments) =
+                    crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
+                {
+                    verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
+                    kept.push(envelope);
+                }
+            }
+            kept
+        } else {
+            content_envelopes.to_vec()
+        };
+        let groups = super::accept::content_groups(&verified_content);
         let mut created = false;
         for group in groups {
             if group.is_empty() {
@@ -134,14 +158,15 @@ impl<'a> ContentWork<'a> {
                         let mut state = crate::apply::StepState::read(config, ds, run).await?;
                         for envelope in run {
                             lease.head().await?;
+                            let verified = verified_fragments.remove(envelope.envelope_id.as_str());
                             let (changed, rows, narrowed) = crate::apply::content(
                                 config,
                                 ds,
                                 envelope,
+                                verified,
                                 &mut state,
                                 sequence,
                                 rejected,
-                                unread,
                                 &mut self.written,
                             )
                             .await?;
@@ -195,6 +220,7 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(fragments).await?;
             }
         }
+        debug_assert!(verified_fragments.is_empty());
         // Every request of a first publication was refused: nothing exists to
         // publish, as when a first bulk is rejected.
         if created
@@ -545,9 +571,8 @@ mod tests {
             .await
             .unwrap();
         let mut rejected = Vec::new();
-        let mut unread = Vec::new();
         let applied = work
-            .apply_groups(&[], vec![vec![&envelope]], 1, &mut rejected, &mut unread)
+            .apply_groups(&[], &[&envelope], 1, &mut rejected, None)
             .await;
         assert_eq!(
             applied.err(),

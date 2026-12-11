@@ -83,3 +83,7 @@ why = "copy coordinates the destination prefix with a renewed .namespace-copy.js
 [[expect]]
 match = '^(permissions|listing|members) on the copy \| (request GET not_found|requests by kind GET) (copy:\.namespace-delete\.json: 0 -> 2|\{unresolved\}: 2 -> 0)$'
 why = "the 2 existing GET not_found probes of copy:.namespace-delete.json are now resolved from the copy step's key map instead of {unresolved} (#1207)"
+
+[[expect]]
+match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 86 -> 85)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

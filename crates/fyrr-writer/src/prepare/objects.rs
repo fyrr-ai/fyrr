@@ -123,6 +123,12 @@ pub(crate) async fn bind_files(
 /// never held whole.
 pub(super) const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Paths fetched by [`streamed_digest`] inside a test task.
+    pub(crate) static STREAMED_DIGEST_READS: std::cell::RefCell<Vec<String>>;
+}
+
 /// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
 /// read with one `GET` and hashed part by part. A read that ends before the length the `GET` answered
 /// fails, as a whole read of it did.
@@ -131,6 +137,8 @@ pub(crate) async fn streamed_digest(
     location: &Path,
 ) -> object_store::Result<(String, u64)> {
     use futures::TryStreamExt;
+    #[cfg(test)]
+    let _ = STREAMED_DIGEST_READS.try_with(|reads| reads.borrow_mut().push(location.to_string()));
     let read = store.get(location).await?;
     let expected = read.range.end - read.range.start;
     let short = |read: u64| object_store::Error::Generic {

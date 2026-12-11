@@ -69,3 +69,7 @@ run = ["writer", "commit"]
 # Lance reads the index's auxiliary file 3 or 4 times in a commit, whichever build
 # runs it (see `commit-envelope-recreated-before-read`).
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+
+[[expect]]
+match = '^(commit the first grant \| request GET ok dataset\.lance/data/\{hex\}\.lance: 27 -> 26|commit the first grant \| requests by kind GET dataset\.lance: 100 -> 99)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

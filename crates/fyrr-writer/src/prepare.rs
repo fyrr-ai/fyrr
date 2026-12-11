@@ -21,6 +21,8 @@ pub(crate) use envelope::non_content;
 use envelope::{build_envelope, put_envelope, put_envelope_in};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
+#[cfg(test)]
+pub(crate) use objects::STREAMED_DIGEST_READS;
 pub use objects::put_immutable;
 pub(crate) use objects::{bind_files, generation_object, put_generation, streamed_digest};
 use page::content_page;

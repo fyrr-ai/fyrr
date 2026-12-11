@@ -76,3 +76,7 @@ why = "a batch the checker refuses for its own reason reports that code (#903 W5
 [[expect]]
 match = '^a permissions header over the bytes a batch holds \| report\[0\]: (\{.*"error": )"batch_rejected"(.*\}) -> \1"batch_header_exceeds_limit"\2$'
 why = "a header longer than a batch holds, within the frame bound, reports that code (#903 W5-06)"
+
+[[expect]]
+match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 29 -> 27|commit \| requests by kind GET dataset\.lance: 123 -> 121)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

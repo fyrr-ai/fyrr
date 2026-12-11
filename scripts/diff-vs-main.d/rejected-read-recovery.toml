@@ -42,3 +42,7 @@ name = "publish replacement"
 host = "commit"
 run = ["writer", "commit"]
 want = 0
+
+[[expect]]
+match = '^(publish initial read \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|publish initial read \| requests by kind GET dataset\.lance: 87 -> 86)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -50,3 +50,7 @@ run = ["writer", "restore", "--missing-head"]
 name = "writer status after"
 host = "commit"
 run = ["writer", "status"]
+
+[[expect]]
+match = '^(commit whose manifest goes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit whose manifest goes \| requests by kind GET dataset\.lance: 65 -> 64)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

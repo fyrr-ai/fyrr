@@ -111,3 +111,7 @@ snapshot = false
 name = "commit the third sync"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(commit the first sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 21|commit the first sync \| requests by kind GET dataset\.lance: 70 -> 69|commit the second sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 33 -> 32|commit the second sync \| requests by kind GET dataset\.lance: 113 -> 112)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

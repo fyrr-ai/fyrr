@@ -555,3 +555,7 @@ snapshot = false
 name = "stop the reader"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

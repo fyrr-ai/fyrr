@@ -117,3 +117,7 @@ host = "commit"
 run = ["writer", "commit"]
 ignore_requests = ['auxiliary\.idx$']
 
+
+[[expect]]
+match = '^(commit main's publications \| request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 21|commit main's publications \| requests by kind GET dataset\.lance: 66 -> 65|commit the replacement, the orphan still present \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit the replacement, the orphan still present \| requests by kind GET dataset\.lance: 83 -> 82)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
