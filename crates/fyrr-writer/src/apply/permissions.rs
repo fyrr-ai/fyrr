@@ -79,7 +79,10 @@ pub(crate) async fn permissions(
         state.permission = Some(permission);
         writes.push((document.root_id.clone(), state));
     }
-    // The rows of the changed roots, a page of roots at a time.
+    // The rows of the changed roots, a page of roots at a time. Only a root with
+    // rows is deleted: the delete reads the version this scan read.
+    let mut changed = Vec::new();
+    let marker_source = state_source(&envelope.source_id);
     for page in writes.chunks(256) {
         let of_root: BTreeMap<&str, usize> = page
             .iter()
@@ -100,8 +103,9 @@ pub(crate) async fn permissions(
             .await
             .map_err(|_| WriterError::ChangedRowScanFailed)?
         {
+            let (roots, sources) = (strings(&rows, "root_id")?, strings(&rows, "source_id")?);
             for row in 0..rows.num_rows() {
-                let root = strings(&rows, "root_id")?.value(row);
+                let root = roots.value(row);
                 let &at = of_root.get(root).ok_or(WriterError::ChangedRowsInvalid)?;
                 let (_, state) = &page[at];
                 let permission = state
@@ -109,9 +113,7 @@ pub(crate) async fn permissions(
                     .as_ref()
                     .ok_or(WriterError::ChangedRowsInvalid)?;
                 found[at] = true;
-                let tokens = if strings(&rows, "source_id")?.value(row)
-                    == state_source(&envelope.source_id)
-                {
+                let tokens = if sources.value(row) == marker_source {
                     Vec::new()
                 } else {
                     effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
@@ -122,7 +124,9 @@ pub(crate) async fn permissions(
             }
         }
         for ((root, state), found) in page.iter().zip(found) {
-            if !found {
+            if found {
+                changed.push(root.clone());
+            } else {
                 let marker = marker_row(
                     config.embedding.dimensions,
                     config.namespace.settings.dense_element,
@@ -134,10 +138,6 @@ pub(crate) async fn permissions(
             }
         }
     }
-    let changed = writes
-        .iter()
-        .map(|(root, _)| root.clone())
-        .collect::<Vec<_>>();
     Ok((
         deleted(&envelope.source_id, &changed),
         steps.finish(config).await?,
@@ -188,6 +188,23 @@ mod tests {
             permissions(&config, &dataset, &envelope, 2).await.err(),
             None
         );
+        // A root without rows gets its marker but no delete: only `doc-1` has rows.
+        let mut absent = envelope.clone();
+        if let EnvelopePayload::Permissions(payload) = &mut absent.payload {
+            let mut missing = payload.documents[0].clone();
+            missing.root_id = "doc-missing".into();
+            payload.documents.push(missing);
+        }
+        let (keys, fragments) = permissions(&config, &dataset, &absent, 2).await.unwrap();
+        assert_eq!(keys, vec![keys_filter("one", &["doc-1".into()])]);
+        let rows: usize = fragments.iter().filter_map(|f| f.physical_rows).sum();
+        assert_eq!(rows, 2);
+        if let EnvelopePayload::Permissions(payload) = &mut absent.payload {
+            payload.documents.remove(0);
+        }
+        let (keys, fragments) = permissions(&config, &dataset, &absent, 2).await.unwrap();
+        assert!(keys.is_empty());
+        assert_eq!(fragments.len(), 1);
         // Duplicate `root_id` is refused before scanning or staging duplicate rows.
         if let EnvelopePayload::Permissions(payload) = &mut envelope.payload {
             let mut second = payload.documents[0].clone();

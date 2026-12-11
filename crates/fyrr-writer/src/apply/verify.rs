@@ -139,10 +139,15 @@ pub(crate) async fn verify_publication(
                 .map_err(unread)?;
             let mut found = BTreeMap::<String, Found>::new();
             while let Some(batch) = stream.try_next().await.map_err(unread)? {
+                let roots = strings(&batch, "root_id")?;
+                let record_ids = strings(&batch, "record_id")?;
+                let sources = strings(&batch, "source_id")?;
+                let texts = strings(&batch, "searchable_text")?;
+                let revisions = strings(&batch, "source_revision")?;
                 for row in 0..batch.num_rows() {
-                    let root = strings(&batch, "root_id")?.value(row);
-                    let record = strings(&batch, "record_id")?.value(row);
-                    let source = strings(&batch, "source_id")?.value(row);
+                    let root = roots.value(row);
+                    let record = record_ids.value(row);
+                    let source = sources.value(row);
                     let mut current = state(&batch, row)?;
                     let digest = digest(
                         &serde_json::to_vec(&current)
@@ -169,18 +174,15 @@ pub(crate) async fn verify_publication(
                         return Err(WriterError::DocumentStateInvalid);
                     }
                     if source == marker_source {
-                        if has_readers(&batch, row)?
-                            || !strings(&batch, "searchable_text")?.value(row).is_empty()
-                        {
+                        if has_readers(&batch, row)? || !texts.value(row).is_empty() {
                             return Err(WriterError::TombstoneInvalid);
                         }
                         continue;
                     }
                     if current.deleted
                         || current.content_purged
-                        || strings(&batch, "searchable_text")?.value(row).is_empty()
-                        || current.revision.as_deref()
-                            != Some(strings(&batch, "source_revision")?.value(row))
+                        || texts.value(row).is_empty()
+                        || current.revision.as_deref() != Some(revisions.value(row))
                     {
                         return Err(WriterError::ChangedRowsInvalid);
                     }

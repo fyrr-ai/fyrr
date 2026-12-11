@@ -1,6 +1,8 @@
 //! The rows a commit writes, in steps of at most a group's rows and bytes.
 use crate::{Result, WriterError};
-use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, RecordBatchIterator};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ListArray, OffsetSizeTrait, RecordBatch, RecordBatchIterator};
+use arrow_buffer::ArrowNativeType;
 use fyrr_core::config::Config;
 use lance::dataset::WriteParams;
 use lance::dataset::fragment::write::FragmentCreateBuilder;
@@ -113,6 +115,70 @@ fn column_size(a: &ArrayRef) -> Result<u64> {
     Ok(bytes.map_err(|_| WriterError::ChangedRowsInvalid)? as u64)
 }
 
+/// What [`column_size`] gives the row `row` of `a` alone, without slicing it.
+fn row_column_size(a: &dyn Array, row: usize) -> Result<u64> {
+    let Some(list) = a.as_list_opt::<i32>() else {
+        return slice_size(a, row, row + 1);
+    };
+    let offsets = list.value_offsets();
+    let values = if list.is_null(row) {
+        0
+    } else {
+        slice_size(
+            list.values().as_ref(),
+            offsets[row].as_usize(),
+            offsets[row + 1].as_usize(),
+        )?
+    };
+    Ok(2 * 4 + 1 + values)
+}
+
+/// The bytes Arrow gives the rows `start..end` of `a` as a slice, from the widths
+/// and offsets of its buffers: a null bitmap counts only when one of them is null.
+/// A kind not handled here is sliced and sized by Arrow.
+fn slice_size(a: &dyn Array, start: usize, end: usize) -> Result<u64> {
+    use arrow_schema::DataType::{
+        Binary, Boolean, FixedSizeBinary, FixedSizeList, LargeBinary, LargeUtf8, Utf8,
+    };
+    fn spanned<O: OffsetSizeTrait>(offsets: &[O], start: usize, end: usize) -> usize {
+        (end - start + 1) * std::mem::size_of::<O>() + (offsets[end] - offsets[start]).as_usize()
+    }
+    let len = end - start;
+    let data = match a.data_type() {
+        Boolean => Some(len.div_ceil(8)),
+        Utf8 => a
+            .as_string_opt::<i32>()
+            .map(|s| spanned(s.value_offsets(), start, end)),
+        LargeUtf8 => a
+            .as_string_opt::<i64>()
+            .map(|s| spanned(s.value_offsets(), start, end)),
+        Binary => a
+            .as_binary_opt::<i32>()
+            .map(|b| spanned(b.value_offsets(), start, end)),
+        LargeBinary => a
+            .as_binary_opt::<i64>()
+            .map(|b| spanned(b.value_offsets(), start, end)),
+        FixedSizeBinary(width) => usize::try_from(*width).ok().map(|width| len * width),
+        FixedSizeList(..) => match a.as_fixed_size_list_opt() {
+            Some(list) => {
+                let size = list.value_length().as_usize();
+                let values = slice_size(list.values().as_ref(), start * size, end * size)?;
+                Some(usize::try_from(values).map_err(|_| WriterError::ChangedRowsInvalid)?)
+            }
+            None => None,
+        },
+        kind => kind.primitive_width().map(|width| len * width),
+    };
+    let Some(data) = data else {
+        let bytes = a.slice(start, len).to_data().get_slice_memory_size();
+        return Ok(bytes.map_err(|_| WriterError::ChangedRowsInvalid)? as u64);
+    };
+    let nulls = a
+        .nulls()
+        .is_some_and(|n| n.slice(start, len).null_count() > 0);
+    Ok((data + if nulls { len.div_ceil(8) } else { 0 }) as u64)
+}
+
 /// What a column of strings holds at most in one batch: the offsets of its array, and
 /// of the strings of its lists, have 32 bits.
 pub(crate) const COLUMN_BYTES: u64 = 3 * 512 * 1024 * 1024;
@@ -180,16 +246,19 @@ impl Steps {
     /// would put it over. The rows of `batch` in one step are held as one
     /// slice: a step of one-row batches costs its write per row.
     pub(crate) async fn push(&mut self, config: &Config, batch: RecordBatch) -> Result<()> {
+        let schema = batch.schema();
+        let strings: Vec<_> = (schema.fields().iter())
+            .map(|field| of_strings(field.data_type()))
+            .collect();
+        let mut sizes = vec![0; batch.num_columns()];
         let mut start = 0;
         for row in 0..batch.num_rows() {
-            let one = batch.slice(row, 1);
-            let sizes = one.columns().iter().map(column_size);
-            let mut sizes = sizes.collect::<Result<Vec<_>>>()?;
-            let bytes = sizes.iter().sum::<u64>();
-            for (size, field) in sizes.iter_mut().zip(one.schema().fields()) {
-                if !of_strings(field.data_type()) {
-                    *size = 0;
-                }
+            let mut bytes = 0;
+            for ((size, column), &of_strings) in sizes.iter_mut().zip(batch.columns()).zip(&strings)
+            {
+                let one = row_column_size(column.as_ref(), row)?;
+                bytes += one;
+                *size = if of_strings { one } else { 0 };
             }
             if self.columns.len() < sizes.len() {
                 self.columns.resize(sizes.len(), 0);
@@ -213,7 +282,7 @@ impl Steps {
                 self.fragments.extend(write_fragments(config, full).await?);
             }
             self.held = (self.held.0 + 1, self.held.1.saturating_add(bytes));
-            for (held, size) in self.columns.iter_mut().zip(sizes) {
+            for (held, size) in self.columns.iter_mut().zip(&sizes) {
                 *held += size;
             }
         }
@@ -228,5 +297,91 @@ impl Steps {
         self.fragments
             .extend(write_fragments(config, self.rows).await?);
         Ok(self.fragments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::builder::{
+        BooleanBuilder, FixedSizeBinaryBuilder, FixedSizeListBuilder, Float16Builder,
+        Float32Builder, ListBuilder, StringBuilder,
+    };
+    use arrow_array::{
+        BinaryArray, Float64Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray,
+        StringArray, TimestampMicrosecondArray, UInt64Array,
+    };
+    use std::sync::Arc;
+
+    /// A row is sized as `column_size` sizes it sliced alone, for every kind of
+    /// column a commit writes, with nulls, and in arrays that are slices themselves.
+    #[test]
+    fn a_row_is_sized_as_its_slice() {
+        let mut vectors = FixedSizeListBuilder::new(Float16Builder::new(), 2);
+        let mut lists = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 2));
+        let mut tokens = ListBuilder::new(StringBuilder::new());
+        let mut flags = BooleanBuilder::new();
+        let mut ids = FixedSizeBinaryBuilder::new(4);
+        for row in 0..6 {
+            for value in [row as f32, 1.0] {
+                vectors.values().append_value(half::f16::from_f32(value));
+            }
+            vectors.append(row != 2);
+            for _ in 0..row % 3 {
+                lists.values().values().append_slice(&[1.0, row as f32]);
+                lists.values().append(row != 4);
+            }
+            lists.append(row != 1);
+            for token in ["tok:a", "tok:žluť"].iter().take(row % 3) {
+                tokens.values().append_value(token);
+            }
+            tokens.append(row != 3);
+            flags.append_option((row != 5).then_some(row % 2 == 0));
+            match row {
+                1 => ids.append_null(),
+                _ => ids.append_value([row as u8; 4]).unwrap(),
+            }
+        }
+        let text = [Some("a"), None, Some("zażółć"), Some(""), Some("bb"), None];
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(text.to_vec())),
+            Arc::new(StringArray::from(vec!["x"; 6])),
+            Arc::new(LargeStringArray::from(text.to_vec())),
+            Arc::new(BinaryArray::from(
+                text.map(|t| t.map(str::as_bytes)).to_vec(),
+            )),
+            Arc::new(LargeBinaryArray::from(
+                text.map(|t| t.map(str::as_bytes)).to_vec(),
+            )),
+            Arc::new(Int64Array::from(vec![
+                Some(1),
+                None,
+                Some(3),
+                None,
+                Some(5),
+                Some(6),
+            ])),
+            Arc::new(UInt64Array::from(vec![1, 2, 3, 4, 5, 6])),
+            Arc::new(Float64Array::from(vec![1.0; 6])),
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(1); 6]).with_timezone("UTC")),
+            Arc::new(NullArray::new(6)),
+            Arc::new(flags.finish()),
+            Arc::new(ids.finish()),
+            Arc::new(vectors.finish()),
+            Arc::new(lists.finish()),
+            Arc::new(tokens.finish()),
+        ];
+        for column in columns {
+            for column in [column.clone(), column.slice(1, 4)] {
+                for row in 0..column.len() {
+                    assert_eq!(
+                        row_column_size(column.as_ref(), row).unwrap(),
+                        column_size(&column.slice(row, 1)).unwrap(),
+                        "{} row {row}",
+                        column.data_type()
+                    );
+                }
+            }
+        }
     }
 }
