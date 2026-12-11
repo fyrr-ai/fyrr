@@ -4,7 +4,7 @@ use crate::lease::rewritten;
 pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<IdentityArtifact> {
     // Even an empty HTTP-only namespace must have its HMAC key available.
     hash_principal(config, "key", "")?;
-    let user = config.identity.stdio_user.as_deref();
+    let user = fyrr_reader::storage::stdio_principal(config)?;
     let mut tokens: Vec<_> = config
         .identity
         .stdio_readers
@@ -22,14 +22,11 @@ pub(crate) fn configured_identity(config: &Config, generation: u64) -> Result<Id
             key_id: "namespace-v1".into(),
         },
         principals: user
-            .map(|user| {
-                Ok::<Principal, WriterError>(Principal {
-                    key: hash_principal(config, "key", user)?,
-                    tokens: (0..crate::narrow_u32(tokens.len() as u64)).collect(),
-                    groups: Vec::new(),
-                })
+            .map(|key| Principal {
+                key,
+                tokens: (0..crate::narrow_u32(tokens.len() as u64)).collect(),
+                groups: Vec::new(),
             })
-            .transpose()?
             .into_iter()
             .collect(),
         tokens,

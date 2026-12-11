@@ -119,10 +119,15 @@ pub(crate) async fn build(
 ) -> Result<IdentityArtifact> {
     let (store, root) = namespace_store(config)?;
     let mut inputs = inputs.to_vec();
-    // A retired source's principal snapshot is no identity input.
-    inputs.retain(|input| {
-        input.kind != IdentityInputKind::Source || !policy.retired_sources.contains_key(&input.id)
-    });
+    let not_retired = |input: &IdentityInput| {
+        if input.kind != IdentityInputKind::Source {
+            return true;
+        }
+        let source = input.id.strip_prefix("permissions:").unwrap_or(&input.id);
+        !policy.retired_sources.contains_key(source)
+    };
+    // A retired source's principal and permission snapshots are no identity inputs.
+    inputs.retain(not_retired);
     // The newest complete snapshot of each source, in the order they apply: it
     // replaces the older ones, which are not read.
     let newest: BTreeMap<_, _> = envelopes
@@ -147,6 +152,10 @@ pub(crate) async fn build(
     // ID of its input: the set stored before, read once, each envelope's grants over
     // it in order, and the newest of those envelopes. Each set is put once, below.
     let mut held: BTreeMap<String, (Grants, &PreparedEnvelope)> = BTreeMap::new();
+    // Member snapshots already read and verified in this build, reused by
+    // `source_grants` without a second object-store GET.
+    let mut verified_members: BTreeMap<(String, String, String), PrincipalSnapshotPart> =
+        BTreeMap::new();
     for (at, envelope) in envelopes.iter().enumerate() {
         if let Some(entry) = clearing_reads.get(&at) {
             // The read that clears starts from no grant: one it does not
@@ -161,10 +170,7 @@ pub(crate) async fn build(
                 if newest.get(&envelope.source_id) != Some(&&envelope.envelope_id) {
                     continue;
                 }
-                // The snapshot is whole, or the build fails: its read followed
-                // the copy, whatever it repeats.
-                cleared.insert(format!("{}:members", envelope.source_id));
-                let input = member_input(
+                let (input, snapshot) = member_input(
                     config,
                     store.as_ref(),
                     &root,
@@ -173,8 +179,16 @@ pub(crate) async fn build(
                     payload,
                     &inputs,
                     epoch,
+                    gate.is_some(),
                 )
                 .await?;
+                // The snapshot is whole and valid: its read followed the copy,
+                // whatever it repeats.
+                cleared.insert(format!("{}:members", envelope.source_id));
+                verified_members.insert(
+                    (input.id.clone(), input.object.clone(), input.digest.clone()),
+                    snapshot,
+                );
                 inputs
                     .retain(|i| i.kind != IdentityInputKind::Source || i.id != envelope.source_id);
                 inputs.push(input);
@@ -219,6 +233,9 @@ pub(crate) async fn build(
         let mut recovery = recovery.clone();
         // A source the configuration runs stays required once it was seen.
         recovery.required.extend(running(config));
+        if let Some(carried) = &mut recovery.carried {
+            carried.retain(not_retired);
+        }
         cleared.retain(|entry| recovery.required.contains(entry));
         recovery.cleared.extend(cleared);
         if !pending(&recovery, policy).is_empty() {
@@ -268,8 +285,7 @@ pub(crate) async fn build(
         }
         configured.subjects = crate::directory::bindings(snapshot, &active);
     }
-    if let Some(subject) = config.identity.stdio_user.as_deref() {
-        let key = hash_principal(config, "key", subject)?;
+    if let Some(key) = fyrr_reader::storage::stdio_principal(config)? {
         // The stdio subject holds the configured process grants. A configured
         // directory's activity/collision decisions take precedence.
         if directory.is_none() || grants.contains_key(&key) {
@@ -290,12 +306,18 @@ pub(crate) async fn build(
         if input.kind == IdentityInputKind::Directory || input.id.starts_with("permissions:") {
             continue;
         }
+        let verified = verified_members.remove(&(
+            input.id.clone(),
+            input.object.clone(),
+            input.digest.clone(),
+        ));
         source_grants(
             config,
             &hasher,
             store.as_ref(),
             &root,
             input,
+            verified,
             resolver.as_ref(),
             &mut grants,
             &mut memberships,
@@ -394,6 +416,16 @@ pub(crate) fn clearing(
             continue;
         };
         let read = open.entry(envelope.source_id.as_str()).or_default();
+        if envelope.cursor.start.is_none()
+            && read.last().is_some_and(|&prev| {
+                envelope.previous.is_none()
+                    || ((envelopes[prev].cursor.start.is_some()
+                        || envelopes[prev].rejection_generation != envelope.rejection_generation)
+                        && envelope.previous.as_ref() == Some(&envelopes[prev].envelope_id))
+            })
+        {
+            read.clear();
+        }
         read.push(at);
         if !payload.complete_read {
             continue;
@@ -460,11 +492,11 @@ fn closed(
     // token then had every reader withheld, and reads nothing until the gate
     // opens, while one that names none is refused as an open identity
     // refuses it. A read key always names readers.
-    if let Some(subject) = config.identity.stdio_user.as_deref()
-        && !config.identity.stdio_readers.is_empty()
+    if !config.identity.stdio_readers.is_empty()
+        && let Some(key) = fyrr_reader::storage::stdio_principal(config)?
     {
         grants
-            .entry(hash_principal(config, "key", subject)?)
+            .entry(key)
             .or_default()
             .extend(literal(&config.identity.stdio_readers)?);
     }
@@ -479,6 +511,57 @@ fn closed(
     Ok(configured)
 }
 
+fn check_unique_principals(snapshot: &PrincipalSnapshotPart) -> Result<()> {
+    let mut user_ids = BTreeSet::new();
+    let mut group_ids = BTreeSet::new();
+    if snapshot.users.iter().any(|u| !user_ids.insert(&u.id))
+        || snapshot.groups.iter().any(|g| !group_ids.insert(&g.id))
+    {
+        return Err(WriterError::MembershipSnapshotInvalid);
+    }
+    Ok(())
+}
+
+/// Verifies that a stored `Members` part batch matches the envelope that
+/// references it (`source_id`, `snapshot_id`, `part`, and `last`).
+fn check_member_part(
+    batch: ConnectorBatch,
+    envelope: &PreparedEnvelope,
+    payload: &MembersPayload,
+    expect_last: bool,
+) -> Result<PrincipalSnapshotPart> {
+    if batch.source_id != envelope.source_id {
+        return Err(WriterError::MembershipSnapshotInvalid);
+    }
+    let BatchBody::PrincipalSnapshot(part) = batch.body else {
+        return Err(WriterError::MembershipSnapshotInvalid);
+    };
+    if part.snapshot_id != payload.snapshot_id
+        || part.part != payload.part
+        || part.last != expect_last
+    {
+        return Err(WriterError::MembershipSnapshotInvalid);
+    }
+    Ok(part)
+}
+
+/// Verifies that the snapshot's group graph expands within
+/// [`crate::directory::EXPANSION_LIMIT`] without allocating user memberships.
+fn check_group_expansion(snapshot: &PrincipalSnapshotPart) -> Result<()> {
+    let groups: BTreeMap<String, &[String]> = snapshot
+        .groups
+        .iter()
+        .map(|g| (format!("grp:{}", g.id), g.members.as_slice()))
+        .collect();
+    let group_refs: BTreeMap<&str, &[String]> = groups
+        .iter()
+        .map(|(id, members)| (id.as_str(), *members))
+        .collect();
+    let empty = BTreeSet::new();
+    crate::directory::expand(&group_refs, &empty)?;
+    Ok(())
+}
+
 /// A snapshot that `inputs` hold keeps its object, so one that waits for the
 /// first content changes no identity at each commit.
 #[allow(clippy::too_many_arguments)]
@@ -491,7 +574,8 @@ async fn member_input(
     payload: &MembersPayload,
     inputs: &[IdentityInput],
     epoch: u64,
-) -> Result<IdentityInput> {
+    validate_expansion: bool,
+) -> Result<(IdentityInput, PrincipalSnapshotPart)> {
     let input = |object, digest| IdentityInput {
         kind: IdentityInputKind::Source,
         id: envelope.source_id.clone(),
@@ -499,11 +583,34 @@ async fn member_input(
         digest,
         read_at: envelope.created_at,
     };
-    // A snapshot of one part is stored whole, and checked as every input is read.
+    // A snapshot of one part is stored whole: verify object existence, digest,
+    // contract validity, envelope binding, unique IDs (and group expansion when
+    // behind a closed gate; open builds expand once in `source_grants`) before
+    // clearing a recovery gate or writing any objects, and reuse the parsed
+    // snapshot in `source_grants`.
     if payload.part == 0 {
-        return Ok(input(
-            payload.snapshot_object.clone(),
-            payload.snapshot_digest.clone(),
+        let batch: ConnectorBatch = read_stored(
+            config,
+            store,
+            root,
+            &payload.snapshot_object,
+            &payload.snapshot_digest,
+            Stored::Sealed(crate::secrets::SEAL_MAX),
+            |_: &ConnectorBatch| None,
+            WriterError::MembershipSnapshotInvalid,
+        )
+        .await?;
+        let snapshot = check_member_part(batch, envelope, payload, true)?;
+        check_unique_principals(&snapshot)?;
+        if validate_expansion {
+            check_group_expansion(&snapshot)?;
+        }
+        return Ok((
+            input(
+                payload.snapshot_object.clone(),
+                payload.snapshot_digest.clone(),
+            ),
+            snapshot,
         ));
     }
     // The parts of a snapshot are the links before its last one on the chain its
@@ -523,7 +630,8 @@ async fn member_input(
                 if link.source_id == envelope.source_id
                     && link.rejection_generation == envelope.rejection_generation
                     && p.snapshot_id == payload.snapshot_id
-                    && p.part == part =>
+                    && p.part == part
+                    && !p.last =>
             {
                 parts.push(p);
                 previous = link.previous;
@@ -550,11 +658,13 @@ async fn member_input(
             WriterError::MembershipSnapshotInvalid,
         )
         .await?;
-        let BatchBody::PrincipalSnapshot(part) = batch.body else {
-            return Err(WriterError::MembershipSnapshotInvalid);
-        };
+        let part = check_member_part(batch, envelope, &p, p.part == payload.part)?;
         snapshot.users.extend(part.users);
         snapshot.groups.extend(part.groups);
+    }
+    check_unique_principals(&snapshot)?;
+    if validate_expansion {
+        check_group_expansion(&snapshot)?;
     }
     let batch = ConnectorBatch {
         schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
@@ -563,23 +673,41 @@ async fn member_input(
         cursor: envelope.cursor.clone(),
         body: BatchBody::PrincipalSnapshot(snapshot),
     };
+    fyrr_core::Contract::validate(&batch).map_err(|_| WriterError::MembershipSnapshotInvalid)?;
     let hash = digest_json(&batch, Json::Contract);
-    if let Some(held) = inputs
-        .iter()
-        .find(|i| i.id == envelope.source_id && i.digest == hash)
-    {
-        return Ok(input(held.object.clone(), hash));
-    }
-    let object = format!("members/{epoch}-{}.json", &hash[7..]);
-    crate::secrets::put(
-        config,
-        store,
-        &object_store::path::Path::from(format!("{root}/{object}")),
-        &batch,
-        crate::secrets::SEAL_MAX,
-    )
-    .await?;
-    Ok(input(object, hash))
+    let object = if let Some(held) = inputs.iter().find(|i| {
+        i.kind == IdentityInputKind::Source && i.id == envelope.source_id && i.digest == hash
+    }) {
+        // Verify the reused combined object is still present and matches its
+        // digest before referencing it in the new identity artifact.
+        let _: ConnectorBatch = read_stored(
+            config,
+            store,
+            root,
+            &held.object,
+            &held.digest,
+            Stored::Sealed(crate::secrets::SEAL_MAX),
+            |_: &ConnectorBatch| None,
+            WriterError::MembershipSnapshotInvalid,
+        )
+        .await?;
+        held.object.clone()
+    } else {
+        let object = format!("members/{epoch}-{}.json", &hash[7..]);
+        crate::secrets::put(
+            config,
+            store,
+            &object_store::path::Path::from(format!("{root}/{object}")),
+            &batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await?;
+        object
+    };
+    let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
+        unreachable!()
+    };
+    Ok((input(object, hash), snapshot))
 }
 
 /// Container grants by container ID.
@@ -777,32 +905,33 @@ async fn source_grants(
     store: &dyn ObjectStore,
     root: &Path,
     input: &IdentityInput,
+    verified: Option<PrincipalSnapshotPart>,
     resolver: Option<&crate::directory::DirectoryResolver<'_>>,
     grants: &mut UserTokens,
     memberships: &mut UserTokens,
 ) -> Result<()> {
-    let batch: ConnectorBatch = read_stored(
-        config,
-        store,
-        root,
-        &input.object,
-        &input.digest,
-        Stored::Sealed(crate::secrets::SEAL_MAX),
-        |_: &ConnectorBatch| None,
-        WriterError::MembershipSnapshotInvalid,
-    )
-    .await?;
-    let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
-        return Err(WriterError::MembershipSnapshotInvalid);
+    let snapshot = match verified {
+        Some(snapshot) => snapshot,
+        None => {
+            let batch: ConnectorBatch = read_stored(
+                config,
+                store,
+                root,
+                &input.object,
+                &input.digest,
+                Stored::Sealed(crate::secrets::SEAL_MAX),
+                |_: &ConnectorBatch| None,
+                WriterError::MembershipSnapshotInvalid,
+            )
+            .await?;
+            let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
+                return Err(WriterError::MembershipSnapshotInvalid);
+            };
+            check_unique_principals(&snapshot)?;
+            snapshot
+        }
     };
     let mut users = BTreeMap::new();
-    let mut user_ids = BTreeSet::new();
-    let mut group_ids = BTreeSet::new();
-    if snapshot.users.iter().any(|u| !user_ids.insert(&u.id))
-        || snapshot.groups.iter().any(|g| !group_ids.insert(&g.id))
-    {
-        return Err(WriterError::MembershipSnapshotInvalid);
-    }
     let mut emails: BTreeMap<String, usize> = BTreeMap::new();
     for user in &snapshot.users {
         if let Some(email) = &user.email {
@@ -889,21 +1018,12 @@ async fn container_grants(
     inputs: &[IdentityInput],
     grants: &mut UserTokens,
 ) -> Result<()> {
-    // The principals that hold each token, kept current as grants add
-    // container tokens: a principal gets a container's token when it holds one
-    // of its readers, as a set comparison with every principal found.
-    let mut holders = inputs
-        .iter()
-        .any(|input| input.id.starts_with("permissions:"))
-        .then(|| Holders::new(grants));
+    let mut rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let hasher = Hasher::new(config);
     for input in inputs {
-        let Some(holders) = holders
-            .as_mut()
-            .filter(|_| input.id.starts_with("permissions:"))
-        else {
+        if input.kind != IdentityInputKind::Source || !input.id.starts_with("permissions:") {
             continue;
-        };
+        }
         let snapshot: PreparedEnvelope = read_stored(
             config,
             store,
@@ -920,55 +1040,112 @@ async fn container_grants(
         };
         let tokens = crate::apply::SourceTokens::new(config, &hasher, &snapshot.source_id);
         for grant in payload.container_grants {
-            holders.grant(&grant.readers, tokens.container(&grant.container_id)?);
+            rules
+                .entry(tokens.container(&grant.container_id)?)
+                .or_default()
+                .extend(grant.readers);
         }
     }
-    Ok(())
+    if rules.is_empty() {
+        return Ok(());
+    }
+    apply_container_grants(&rules, grants)
 }
 
-/// The principals of a build and, for each token, those that hold it.
-struct Holders<'a> {
-    principals: Vec<&'a mut BTreeSet<String>>,
-    by_token: std::collections::HashMap<String, Vec<usize>>,
+/// Propagates container grants linearly across principals and resolves any
+/// container-to-container edges in `rules` to a fixpoint regardless of
+/// container order. Cycles terminate because each principal gains a token at
+/// most once; container-edge steps are bounded by [`crate::directory::EXPANSION_LIMIT`]
+/// while flat `usr:`/`grp:` grants carry no artificial limit.
+fn apply_container_grants(
+    rules: &BTreeMap<String, Vec<String>>,
+    grants: &mut UserTokens,
+) -> Result<()> {
+    apply_container_grants_with_limit(rules, grants, crate::directory::EXPANSION_LIMIT)
 }
 
-impl<'a> Holders<'a> {
-    fn new(grants: &'a mut UserTokens) -> Self {
-        let principals: Vec<_> = grants.values_mut().collect();
-        let mut by_token: std::collections::HashMap<String, Vec<usize>> =
-            std::collections::HashMap::new();
-        for (n, tokens) in principals.iter().enumerate() {
-            for token in tokens.iter() {
-                match by_token.get_mut(token.as_str()) {
-                    Some(holders) => holders.push(n),
-                    None => {
-                        by_token.insert(token.clone(), vec![n]);
+fn apply_container_grants_with_limit(
+    rules: &BTreeMap<String, Vec<String>>,
+    grants: &mut UserTokens,
+    limit: usize,
+) -> Result<()> {
+    let mut principals: Vec<_> = grants.values_mut().collect();
+    let mut by_token: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (n, tokens) in principals.iter().enumerate() {
+        for token in tokens.iter() {
+            match by_token.get_mut(token.as_str()) {
+                Some(holders) => holders.push(n),
+                None => {
+                    by_token.insert(token.clone(), vec![n]);
+                }
+            }
+        }
+    }
+    // Index container-to-container edges up front; connector contracts admit
+    // only `usr:`/`grp:` readers, so `dependents` stays empty on flat grants
+    // and avoids pushing anything onto `pending` or `queued`.
+    let mut dependents: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for (container, readers) in rules {
+        for reader in readers {
+            if reader != container && rules.contains_key(reader.as_str()) {
+                dependents
+                    .entry(reader.as_str())
+                    .or_default()
+                    .push(container.as_str());
+            }
+        }
+    }
+    let mut pending: Vec<&str> = Vec::new();
+    let mut queued: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (container, readers) in rules {
+        let mut added = false;
+        for reader in readers {
+            if reader == container {
+                continue;
+            }
+            if let Some(holders) = by_token.get(reader.as_str()).cloned() {
+                for n in holders {
+                    if principals[n].insert(container.clone()) {
+                        by_token.entry(container.clone()).or_default().push(n);
+                        added = true;
                     }
                 }
             }
         }
-        Self {
-            principals,
-            by_token,
+        if added && dependents.contains_key(container.as_str()) && queued.insert(container.as_str())
+        {
+            pending.push(container.as_str());
         }
     }
-
-    /// `token` to every principal that holds one of `readers`.
-    fn grant(&mut self, readers: &[String], token: String) {
-        let holders: BTreeSet<usize> = readers
-            .iter()
-            .filter_map(|reader| self.by_token.get(reader))
-            .flatten()
-            .copied()
-            .collect();
-        // A principal that held the token already is in the index under it.
-        let added: Vec<usize> = holders
-            .into_iter()
-            .filter(|&n| self.principals[n].insert(token.clone()))
-            .collect();
-        // A later grant naming this container token finds its new holders.
-        self.by_token.entry(token).or_default().extend(added);
+    let mut work = 0usize;
+    while let Some(source_container) = pending.pop() {
+        queued.remove(source_container);
+        let Some(targets) = dependents.get(source_container) else {
+            continue;
+        };
+        let Some(holders) = by_token.get(source_container).cloned() else {
+            continue;
+        };
+        for &target in targets {
+            work += 1;
+            if work > limit {
+                return Err(WriterError::MembershipExpansionLimit);
+            }
+            let mut added = false;
+            for &n in &holders {
+                if principals[n].insert(target.to_owned()) {
+                    by_token.entry(target.to_owned()).or_default().push(n);
+                    added = true;
+                }
+            }
+            if added && queued.insert(target) {
+                pending.push(target);
+            }
+        }
     }
+    Ok(())
 }
 
 /// Whether the snapshot held in `parts` equals, as a set, the principal snapshot
@@ -1086,13 +1263,7 @@ pub(crate) fn directory_bound(
         .map(|input| input.read_at)
         .chain([recovery.rights_as_of, recovery.copied_at])
         .max()
-        .map(|latest| {
-            // Past the end of time, no file is later: it stays stale.
-            chrono::TimeDelta::from_std(skew)
-                .ok()
-                .and_then(|skew| latest.checked_add_signed(skew))
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
-        })
+        .map(|latest| crate::directory::add_skew(latest, skew))
 }
 
 /// Whether a pull whose directory was read at `made_at` clears the gate's
@@ -1168,22 +1339,28 @@ pub(crate) async fn container_grants_of(
 mod tests {
     use super::*;
 
-    /// The set comparison with every principal that container grants made
-    /// before the index: the reference for `Holders`.
+    /// The fixpoint set comparison with every principal: the reference for
+    /// [`apply_container_grants`].
     fn compared(grants: &mut UserTokens, containers: &[(Vec<String>, String)]) {
-        for (readers, token) in containers {
-            let allowed = readers.iter().cloned().collect::<BTreeSet<_>>();
-            for user in grants.values_mut() {
-                if !user.is_disjoint(&allowed) {
-                    user.insert(token.clone());
+        loop {
+            let mut grew = false;
+            for (readers, token) in containers {
+                let allowed = readers.iter().cloned().collect::<BTreeSet<_>>();
+                for user in grants.values_mut() {
+                    if !user.is_disjoint(&allowed) {
+                        grew |= user.insert(token.clone());
+                    }
                 }
+            }
+            if !grew {
+                break;
             }
         }
     }
 
-    /// Random principals and container grants, with repeated containers and
-    /// container tokens among the readers of later grants: the index grants
-    /// what comparing every principal granted.
+    /// Random principals and container grants, with cycles, repeated containers
+    /// and container tokens among the readers of earlier or later grants: the
+    /// fixpoint expansion equals the set comparison regardless of rule order.
     #[test]
     fn container_grants_through_the_index_equal_a_comparison_with_every_principal() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1208,7 +1385,7 @@ mod tests {
             let containers: Vec<_> = (0..next(15))
                 .map(|_| {
                     // A container token may be one a principal already holds,
-                    // or the reader of a later grant.
+                    // or the reader of an earlier or later grant.
                     let container = token(pool + next(8));
                     let readers = (0..next(5)).map(|_| token(next(pool + 8))).collect();
                     (readers, container)
@@ -1216,10 +1393,14 @@ mod tests {
                 .collect();
             let mut expected = grants.clone();
             compared(&mut expected, &containers);
-            let mut holders = Holders::new(&mut grants);
+            let mut rules: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for (readers, container) in &containers {
-                holders.grant(readers, container.clone());
+                rules
+                    .entry(container.clone())
+                    .or_default()
+                    .extend(readers.iter().cloned());
             }
+            apply_container_grants(&rules, &mut grants).unwrap();
             assert_eq!(grants, expected);
         }
     }
@@ -1567,6 +1748,24 @@ mod tests {
             read_at: chrono::DateTime::UNIX_EPOCH,
         };
         // A part of a principal snapshot in several parts.
+        let mut first_batch = batch.clone();
+        let snap_id = match &mut first_batch.body {
+            BatchBody::PrincipalSnapshot(part) => {
+                part.last = false;
+                part.snapshot_id.clone()
+            }
+            _ => unreachable!(),
+        };
+        let first_object = "members/newer-part0.json";
+        crate::secrets::put(
+            config,
+            store,
+            &Path::from(format!("{root}/{first_object}")),
+            &first_batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
         let mut first: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
             "../../../fixtures/contracts/prepared-envelope/members.json"
         ))
@@ -1575,9 +1774,26 @@ mod tests {
         let EnvelopePayload::Members(part) = &mut first.payload else {
             unreachable!()
         };
-        part.snapshot_object = members.object.clone();
-        part.snapshot_digest = members.digest.clone();
+        part.snapshot_id = snap_id;
+        part.snapshot_object = first_object.into();
+        part.snapshot_digest = digest_json(&first_batch, Json::Contract);
         part.last = false;
+        let mut second = batch.clone();
+        if let BatchBody::PrincipalSnapshot(part) = &mut second.body {
+            part.part = 1;
+            part.users.clear();
+            part.groups.clear();
+        }
+        let second_object = "members/newer-part1.json";
+        crate::secrets::put(
+            config,
+            store,
+            &Path::from(format!("{root}/{second_object}")),
+            &second,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
         let mut last = first.clone();
         last.envelope_id = format!("{}-last", first.envelope_id);
         last.previous = Some(first.envelope_id.clone());
@@ -1586,9 +1802,11 @@ mod tests {
         };
         payload.part = 1;
         payload.last = true;
+        payload.snapshot_object = second_object.into();
+        payload.snapshot_digest = digest_json(&second, Json::Contract);
         let payload = payload.clone();
         let group = [first, last.clone()];
-        member_input(config, store, root, &group, &last, &payload, &[], 1)
+        member_input(config, store, root, &group, &last, &payload, &[], 1, false)
             .await
             .unwrap();
         // A source's principal snapshot.
@@ -1599,6 +1817,7 @@ mod tests {
             store,
             root,
             &members,
+            None,
             None,
             &mut grants,
             &mut memberships,
@@ -2112,6 +2331,54 @@ mod tests {
         assert!(clearing(&broken, &awaits).is_empty());
         assert!(clearing(&whole[..2], &awaits).is_empty(), "no end");
         assert!(clearing(&whole, &|_: &str| false).is_empty(), "not awaited");
+
+        // An earlier incomplete cursor-based envelope followed by a complete
+        // from-start read clears cleanly at the start of the from-start read,
+        // both when chained via `previous` and when unchained.
+        let incomplete_cursor =
+            permission_read("chat", Some("c"), &[&[("old", "1")]], 0)[0].clone();
+        let unchained = reads(&[vec![incomplete_cursor.clone()], whole.clone()]);
+        assert_eq!(
+            clearing(&unchained, &awaits),
+            BTreeMap::from([(1, "chat:permissions".to_owned())])
+        );
+        let mut chained = unchained;
+        chained[1].previous = Some(chained[0].envelope_id.clone());
+        assert_eq!(
+            clearing(&chained, &awaits),
+            BTreeMap::from([(1, "chat:permissions".to_owned())])
+        );
+        // Missing part 0 of the from-start read after an incomplete cursor
+        // envelope still fails: `previous` points elsewhere.
+        let mut truncated = vec![incomplete_cursor, whole[1].clone(), whole[2].clone()];
+        truncated[1].previous = Some("missing-part-0".into());
+        assert!(clearing(&truncated, &awaits).is_empty());
+
+        // An incomplete from-start envelope from an older rejection generation
+        // followed by a complete from-start read from a newer generation clears.
+        let mut older_gen = whole[0].clone();
+        older_gen.rejection_generation = 0;
+        let mut newer_gen = permission_read("chat", None, &[&[("f", "2")]], 20);
+        for env in &mut newer_gen {
+            env.rejection_generation = 1;
+        }
+        newer_gen[0].previous = Some(older_gen.envelope_id.clone());
+        let crossed = reads(&[vec![older_gen], newer_gen]);
+        assert_eq!(
+            clearing(&crossed, &awaits),
+            BTreeMap::from([(1, "chat:permissions".to_owned())])
+        );
+
+        // An unfinished from-start read followed by a new from-start read
+        // (`previous = None`) in the same `rejection_generation` resets the
+        // open chain and clears the gate.
+        let unfinished = permission_read("chat", None, &[&[("f", "1")]], 30);
+        let restarted = permission_read("chat", None, &[&[("f", "2")]], 40);
+        let restarted_group = reads(&[vec![unfinished[0].clone()], restarted]);
+        assert_eq!(
+            clearing(&restarted_group, &awaits),
+            BTreeMap::from([(1, "chat:permissions".to_owned())])
+        );
     }
 
     /// The parts of a permissions read of `source` from `start`, one per item
@@ -2410,6 +2677,713 @@ mod tests {
         let none = built(&config).await;
         assert!(none.closed().is_some());
         assert!(none.principals.is_empty(), "{:?}", none.principals);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A retired source's `permissions:<source>` input is dropped before any
+    /// storage read or container-grant expansion, and `member_input` only
+    /// reuses `IdentityInputKind::Source` inputs.
+    #[tokio::test]
+    async fn retired_source_drops_permissions_input_and_container_tokens() {
+        let (config, directory) = hashed_config("retired-perms", "PATH");
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        policy.retired_sources.insert(
+            "old".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: chrono::DateTime::UNIX_EPOCH,
+                purged_at: None,
+            },
+        );
+        // The retired source's grants object is absent: if `build` tried to read
+        // it, the build would fail with a storage error.
+        let retired_perms = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "permissions:old".into(),
+            object: "grants/absent-retired.json".into(),
+            digest: format!("sha256:{}", "0".repeat(64)),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let member = stored_members(&config, 1, 1).await;
+        let configured = crate::commit::configured_identity(&config, 2).unwrap();
+        let built = build(
+            &config,
+            &[retired_perms.clone(), member],
+            None,
+            &policy,
+            &[],
+            configured,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        let inputs = built.inputs.unwrap();
+        assert!(
+            !inputs.iter().any(|i| i.id == "permissions:old"),
+            "{inputs:?}"
+        );
+        // A closed recovery gate also drops retired `permissions:<source>` from
+        // `recovery.carried` so purged grant objects are not kept pinned.
+        let closed_gate = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(vec![retired_perms]),
+            required: BTreeSet::from(["directory".to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: None,
+        };
+        let configured_closed = crate::commit::configured_identity(&config, 3).unwrap();
+        let still_closed = build(
+            &config,
+            &[],
+            Some(&closed_gate),
+            &policy,
+            &[],
+            configured_closed,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !still_closed
+                .recovery
+                .as_ref()
+                .unwrap()
+                .carried
+                .iter()
+                .flatten()
+                .any(|i| i.id == "permissions:old")
+        );
+        // Multi-part `member_input` does not mistake a Directory input with the
+        // same `id` and `digest` for a prior Source input, and verifies any
+        // reused Source object still exists on storage.
+        let batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        ))
+        .unwrap();
+        let mut part0 = batch.clone();
+        part0.source_id = "scim".into();
+        let snap_id = match &mut part0.body {
+            BatchBody::PrincipalSnapshot(p) => {
+                p.part = 0;
+                p.last = false;
+                p.snapshot_id.clone()
+            }
+            _ => unreachable!(),
+        };
+        let mut part1 = part0.clone();
+        if let BatchBody::PrincipalSnapshot(p) = &mut part1.body {
+            p.part = 1;
+            p.last = true;
+            p.users.clear();
+            p.groups.clear();
+        }
+        for (obj, b) in [("members/p0.json", &part0), ("members/p1.json", &part1)] {
+            crate::secrets::put(
+                &config,
+                store.as_ref(),
+                &Path::from(format!("{root}/{obj}")),
+                b,
+                crate::secrets::SEAL_MAX,
+            )
+            .await
+            .unwrap();
+        }
+        let mut e0: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/prepared-envelope/members.json"
+        ))
+        .unwrap();
+        e0.source_id = "scim".into();
+        if let EnvelopePayload::Members(p) = &mut e0.payload {
+            p.snapshot_id = snap_id.clone();
+            p.part = 0;
+            p.last = false;
+            p.snapshot_object = "members/p0.json".into();
+            p.snapshot_digest = digest_json(&part0, Json::Contract);
+        }
+        let mut e1 = e0.clone();
+        e1.envelope_id = format!("{}-1", e0.envelope_id);
+        e1.previous = Some(e0.envelope_id.clone());
+        let EnvelopePayload::Members(p1) = &mut e1.payload else {
+            unreachable!()
+        };
+        p1.snapshot_id = snap_id;
+        p1.part = 1;
+        p1.last = true;
+        p1.snapshot_object = "members/p1.json".into();
+        p1.snapshot_digest = digest_json(&part1, Json::Contract);
+        let p1 = p1.clone();
+        let mut merged_body = part0.body.clone();
+        if let BatchBody::PrincipalSnapshot(p) = &mut merged_body {
+            p.last = true;
+        }
+        let merged_batch = ConnectorBatch {
+            schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+            source_id: "scim".into(),
+            kind: e1.kind,
+            cursor: e1.cursor.clone(),
+            body: merged_body,
+        };
+        let merged_hash = digest_json(&merged_batch, Json::Contract);
+        let dir_same_id = IdentityInput {
+            kind: IdentityInputKind::Directory,
+            id: "scim".into(),
+            object: "directory/wrong-kind.json".into(),
+            digest: merged_hash.clone(),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let (result, _) = member_input(
+            &config,
+            store.as_ref(),
+            &root,
+            &[e0.clone(), e1.clone()],
+            &e1,
+            &p1,
+            &[dir_same_id],
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(result.object, "directory/wrong-kind.json");
+        assert!(result.object.starts_with("members/1-"));
+        // Reusing a matching prior Source input whose stored object is missing
+        // or corrupted fails rather than carrying forward a broken reference.
+        let missing_held = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "scim".into(),
+            object: "members/missing-reused.json".into(),
+            digest: merged_hash.clone(),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        assert!(
+            member_input(
+                &config,
+                store.as_ref(),
+                &root,
+                &[e0.clone(), e1.clone()],
+                &e1,
+                &p1,
+                &[missing_held],
+                1,
+                false,
+            )
+            .await
+            .is_err()
+        );
+        let corrupt_held = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "scim".into(),
+            object: "members/p1.json".into(),
+            digest: merged_hash,
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        assert_eq!(
+            member_input(
+                &config,
+                store.as_ref(),
+                &root,
+                &[e0, e1.clone()],
+                &e1,
+                &p1,
+                &[corrupt_held],
+                1,
+                false,
+            )
+            .await
+            .err(),
+            Some(WriterError::MembershipSnapshotInvalid)
+        );
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// `identity.stdio_user` is trimmed and lowercased before hashing so it
+    /// matches case-normalized directory user keys in both open and closed builds.
+    #[tokio::test]
+    async fn stdio_user_is_normalized_to_match_directory_keys() {
+        let (mut config, directory) = hashed_config("stdio-norm", "PATH");
+        config.identity.stdio_user = Some("  Alice@Example.TEST ".into());
+        config.identity.stdio_readers = vec!["staff".into()];
+        let policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let mut snapshot = crate::directory_pull::base(&config, "snapshot");
+        let alice_key = hash_principal(&config, "key", "alice@example.test").unwrap();
+        snapshot.users.push(fyrr_core::directory::DirectoryUser {
+            key: alice_key.clone(),
+            token: hash_principal(&config, "tok", "usr:alice@example.test").unwrap(),
+            active: true,
+            aliases: Vec::new(),
+            subjects: Vec::new(),
+        });
+        let snap_digest = digest_json(&snapshot, Json::Contract);
+        let dir_input = IdentityInput {
+            kind: IdentityInputKind::Directory,
+            id: "snapshot".into(),
+            object: "directory/in-memory.json".into(),
+            digest: snap_digest.clone(),
+            read_at: snapshot.built_at,
+        };
+        let configured = crate::commit::configured_identity(&config, 2).unwrap();
+        assert_eq!(configured.principals.len(), 1);
+        assert_eq!(configured.principals[0].key, alice_key);
+        assert_eq!(
+            fyrr_reader::storage::stdio_principal(&config).unwrap(),
+            Some(alice_key.clone())
+        );
+        let open = build(
+            &config,
+            std::slice::from_ref(&dir_input),
+            None,
+            &policy,
+            &[],
+            configured,
+            1,
+            Some((&snapshot, &snap_digest, false)),
+        )
+        .await
+        .unwrap();
+        let staff = hash_principal(&config, "tok", "staff").unwrap();
+        let principal = open
+            .principals
+            .iter()
+            .find(|p| p.key == alice_key)
+            .expect("alice principal");
+        let held: BTreeSet<&str> = principal
+            .tokens
+            .iter()
+            .map(|&i| open.tokens[i as usize].as_str())
+            .collect();
+        assert!(held.contains(staff.as_str()), "{held:?}");
+
+        let recovery = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: BTreeSet::from(["directory".to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: None,
+        };
+        let configured = crate::commit::configured_identity(&config, 3).unwrap();
+        let closed_id = build(
+            &config,
+            &[],
+            Some(&recovery),
+            &policy,
+            &[],
+            configured,
+            1,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed_id.principals.len(), 1);
+        assert_eq!(closed_id.principals[0].key, alice_key);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// Single-part `Members` envelopes are verified (existence, digest,
+    /// contract, body kind and unique user/group IDs) before clearing
+    /// `{source}:members` or returning closed, and reused in `source_grants`
+    /// without a second storage read.
+    #[tokio::test]
+    async fn closed_gate_verifies_single_part_members_before_clearing_and_reuses_when_open() {
+        let (config, directory) = hashed_config("single-part-members", "PATH");
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        policy.retired_sources.clear();
+        let gate = Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: ["chat:members", "chat:reconcile"].map(String::from).into(),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: None,
+        };
+        let make_envelope = |object: &str, digest: &str| {
+            let mut env: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+                "../../../fixtures/contracts/prepared-envelope/members.json"
+            ))
+            .unwrap();
+            env.source_id = "chat".into();
+            let EnvelopePayload::Members(payload) = &mut env.payload else {
+                unreachable!()
+            };
+            payload.part = 0;
+            payload.last = true;
+            payload.snapshot_object = object.into();
+            payload.snapshot_digest = digest.into();
+            env
+        };
+        let try_closed = async |env: &PreparedEnvelope| {
+            let configured = crate::commit::configured_identity(&config, 2).unwrap();
+            build(
+                &config,
+                &[],
+                Some(&gate),
+                &policy,
+                std::slice::from_ref(env),
+                configured,
+                1,
+                None,
+            )
+            .await
+        };
+
+        // 1. Missing object fails before clearing.
+        let missing = make_envelope(
+            "members/does-not-exist.json",
+            &format!("sha256:{}", "0".repeat(64)),
+        );
+        assert!(try_closed(&missing).await.is_err());
+
+        // 2. Wrong digest fails before clearing.
+        let valid = stored_members(&config, 1, 1).await;
+        let wrong_digest = make_envelope(&valid.object, &format!("sha256:{}", "1".repeat(64)));
+        assert_eq!(
+            try_closed(&wrong_digest).await.err(),
+            Some(WriterError::MembershipSnapshotInvalid)
+        );
+
+        // 3. Wrong BatchBody kind (Listing instead of PrincipalSnapshot) fails before clearing.
+        let listing = ConnectorBatch {
+            schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
+            source_id: "chat".into(),
+            kind: fyrr_core::connector::SyncKind::Reconcile,
+            cursor: fyrr_core::connector::CursorStep {
+                start: None,
+                end: "c1".into(),
+            },
+            body: BatchBody::Listing(fyrr_core::connector::ListingPart {
+                listing_id: "l1".into(),
+                part: 0,
+                last: true,
+                complete: true,
+                root_ids: Vec::new(),
+            }),
+        };
+        crate::secrets::put(
+            &config,
+            store.as_ref(),
+            &Path::from(format!("{root}/members/wrong-body.json")),
+            &listing,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
+        let wrong_body = make_envelope(
+            "members/wrong-body.json",
+            &digest_json(&listing, Json::Contract),
+        );
+        assert_eq!(
+            try_closed(&wrong_body).await.err(),
+            Some(WriterError::MembershipSnapshotInvalid)
+        );
+
+        // 4. Duplicate user ID and duplicate group ID both fail before clearing.
+        for (name, dup_group) in [("dup-user", false), ("dup-group", true)] {
+            let mut batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+                "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+            ))
+            .unwrap();
+            batch.source_id = "chat".into();
+            if let BatchBody::PrincipalSnapshot(snap) = &mut batch.body {
+                if dup_group {
+                    let g = snap.groups[0].clone();
+                    snap.groups.push(g);
+                } else {
+                    let u = snap.users[0].clone();
+                    snap.users.push(u);
+                }
+            }
+            let obj = format!("members/{name}.json");
+            crate::secrets::put(
+                &config,
+                store.as_ref(),
+                &Path::from(format!("{root}/{obj}")),
+                &batch,
+                crate::secrets::SEAL_MAX,
+            )
+            .await
+            .unwrap();
+            let dup_env = make_envelope(&obj, &digest_json(&batch, Json::Contract));
+            assert_eq!(
+                try_closed(&dup_env).await.err(),
+                Some(WriterError::MembershipSnapshotInvalid),
+                "{name}"
+            );
+        }
+
+        // 4b. Valid digest whose batch metadata mismatches the envelope (`source_id`,
+        // `snapshot_id`, `part`, or `last`) fails before clearing.
+        let valid_batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+            "../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        ))
+        .unwrap();
+        for (name, mutate) in [
+            (
+                "wrong-source",
+                Box::new(|b: &mut ConnectorBatch| b.source_id = "other".into())
+                    as Box<dyn Fn(&mut ConnectorBatch)>,
+            ),
+            (
+                "wrong-snapshot-id",
+                Box::new(|b: &mut ConnectorBatch| {
+                    if let BatchBody::PrincipalSnapshot(s) = &mut b.body {
+                        s.snapshot_id = "different-snapshot".into();
+                    }
+                }),
+            ),
+            (
+                "wrong-part",
+                Box::new(|b: &mut ConnectorBatch| {
+                    if let BatchBody::PrincipalSnapshot(s) = &mut b.body {
+                        s.part = 1;
+                    }
+                }),
+            ),
+            (
+                "wrong-last",
+                Box::new(|b: &mut ConnectorBatch| {
+                    if let BatchBody::PrincipalSnapshot(s) = &mut b.body {
+                        s.last = false;
+                    }
+                }),
+            ),
+        ] {
+            let mut batch = valid_batch.clone();
+            batch.source_id = "chat".into();
+            if let BatchBody::PrincipalSnapshot(s) = &mut batch.body {
+                s.snapshot_id = "snap-2026-01-01".into();
+                s.part = 0;
+                s.last = true;
+            }
+            mutate(&mut batch);
+            let obj = format!("members/{name}.json");
+            crate::secrets::put(
+                &config,
+                store.as_ref(),
+                &Path::from(format!("{root}/{obj}")),
+                &batch,
+                crate::secrets::SEAL_MAX,
+            )
+            .await
+            .unwrap();
+            let mut bad_env = make_envelope(&obj, &digest_json(&batch, Json::Contract));
+            if let EnvelopePayload::Members(p) = &mut bad_env.payload {
+                p.snapshot_id = "snap-2026-01-01".into();
+            }
+            assert_eq!(
+                try_closed(&bad_env).await.err(),
+                Some(WriterError::MembershipSnapshotInvalid),
+                "{name}"
+            );
+        }
+
+        // 4c. Single-part snapshot whose group graph exceeds `EXPANSION_LIMIT`
+        // fails before clearing `{source}:members`.
+        let mut huge_batch = valid_batch.clone();
+        huge_batch.source_id = "chat".into();
+        if let BatchBody::PrincipalSnapshot(s) = &mut huge_batch.body {
+            s.snapshot_id = "snap-huge".into();
+            s.part = 0;
+            s.last = true;
+            let all: Vec<String> = (0..260).map(|i| format!("grp:g{i}")).collect();
+            s.groups = (0..260)
+                .map(|i| fyrr_core::connector::SourceGroup {
+                    id: format!("g{i}"),
+                    members: all.clone(),
+                })
+                .collect();
+        }
+        crate::secrets::put(
+            &config,
+            store.as_ref(),
+            &Path::from(format!("{root}/members/huge-groups.json")),
+            &huge_batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
+        let mut huge_env = make_envelope(
+            "members/huge-groups.json",
+            &digest_json(&huge_batch, Json::Contract),
+        );
+        if let EnvelopePayload::Members(p) = &mut huge_env.payload {
+            p.snapshot_id = "snap-huge".into();
+        }
+        assert_eq!(
+            try_closed(&huge_env).await.err(),
+            Some(WriterError::MembershipExpansionLimit)
+        );
+
+        // 5. Valid single-part snapshot clears `chat:members`.
+        let mut ok_batch = valid_batch;
+        ok_batch.source_id = "chat".into();
+        if let BatchBody::PrincipalSnapshot(s) = &mut ok_batch.body {
+            s.snapshot_id = "snap-ok".into();
+            s.part = 0;
+            s.last = true;
+        }
+        crate::secrets::put(
+            &config,
+            store.as_ref(),
+            &Path::from(format!("{root}/members/ok-single.json")),
+            &ok_batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
+        let mut ok_env = make_envelope(
+            "members/ok-single.json",
+            &digest_json(&ok_batch, Json::Contract),
+        );
+        if let EnvelopePayload::Members(p) = &mut ok_env.payload {
+            p.snapshot_id = "snap-ok".into();
+        }
+        let closed_ok = try_closed(&ok_env).await.unwrap();
+        assert!(closed_ok.closed().unwrap().cleared.contains("chat:members"));
+
+        // 6. `source_grants` reuses a verified snapshot without touching storage.
+        let absent_input = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "chat".into(),
+            object: "members/never-read.json".into(),
+            digest: valid.digest.clone(),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        let pre_verified = PrincipalSnapshotPart {
+            snapshot_id: "s1".into(),
+            part: 0,
+            last: true,
+            users: vec![fyrr_core::connector::SourceUser {
+                id: "u1".into(),
+                email: Some("u1@example.test".into()),
+                email_verification: fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                active: true,
+            }],
+            groups: Vec::new(),
+        };
+        let (mut grants, mut memberships) = (BTreeMap::new(), BTreeMap::new());
+        source_grants(
+            &config,
+            &Hasher::new(&config),
+            store.as_ref(),
+            &root,
+            &absent_input,
+            Some(pre_verified),
+            None,
+            &mut grants,
+            &mut memberships,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grants.len(), 1);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// Nested container grants propagate to a fixpoint regardless of container
+    /// ID alphabetical order, handle cycles cleanly, and enforce the expansion bound.
+    #[tokio::test]
+    async fn nested_container_grants_propagate_to_fixpoint_regardless_of_order() {
+        let (config, directory) = hashed_config("nested-containers", "PATH");
+        let (store, root) = namespace_store(&config).unwrap();
+        let hasher = Hasher::new(&config);
+        let tokens = crate::apply::SourceTokens::new(&config, &hasher, "gdrive-main");
+        let user_tok = tokens.token("usr:u1").unwrap();
+
+        let eval = async |pairs: &[(&str, Vec<String>)]| -> BTreeSet<String> {
+            let mut env: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
+                "../../../fixtures/contracts/prepared-envelope/permissions.json"
+            ))
+            .unwrap();
+            let EnvelopePayload::Permissions(payload) = &mut env.payload else {
+                unreachable!()
+            };
+            payload.documents.clear();
+            payload.container_grants = pairs
+                .iter()
+                .map(|(id, readers)| fyrr_core::connector::ContainerGrant {
+                    container_id: (*id).into(),
+                    container_kind: "folder".into(),
+                    permission_revision: "1".into(),
+                    readers: readers.clone(),
+                })
+                .collect();
+            let ptr = crate::prepare::put_generation(store.as_ref(), &root, "grants", 1, &env)
+                .await
+                .unwrap();
+            let input = IdentityInput {
+                kind: IdentityInputKind::Source,
+                id: format!("permissions:{}", env.source_id),
+                object: ptr.object,
+                digest: ptr.digest,
+                read_at: env.created_at,
+            };
+            let mut grants: UserTokens =
+                BTreeMap::from([("key:u1".into(), BTreeSet::from([user_tok.clone()]))]);
+            container_grants(&config, store.as_ref(), &root, &[input], &mut grants)
+                .await
+                .unwrap();
+            grants.remove("key:u1").unwrap()
+        };
+
+        // Reverse alphabetical order (`a` depends on `b`, `b` granted to `u1`)
+        // must propagate identically to forward order (`z` depends on `b`).
+        let tok_a = tokens.container("a").unwrap();
+        let tok_b = tokens.container("b").unwrap();
+        let tok_z = tokens.container("z").unwrap();
+        let reverse = eval(&[("a", vec![tok_b.clone()]), ("b", vec![user_tok.clone()])]).await;
+        assert!(
+            reverse.contains(&tok_a) && reverse.contains(&tok_b),
+            "{reverse:?}"
+        );
+        let forward = eval(&[("b", vec![user_tok.clone()]), ("z", vec![tok_b.clone()])]).await;
+        assert!(
+            forward.contains(&tok_z) && forward.contains(&tok_b),
+            "{forward:?}"
+        );
+
+        // Cycle `a <-> b` terminates and grants both containers.
+        let cyclic = eval(&[
+            ("a", vec![tok_b.clone()]),
+            ("b", vec![tok_a.clone(), user_tok.clone()]),
+        ])
+        .await;
+        assert!(
+            cyclic.contains(&tok_a) && cyclic.contains(&tok_b),
+            "{cyclic:?}"
+        );
+
+        // A 260-container clique converges cleanly without blowing up, while
+        // exceeding the container-edge limit returns `MembershipExpansionLimit`.
+        let names: Vec<String> = (0..260).map(|n| format!("tok:c{n}")).collect();
+        let clique: BTreeMap<String, Vec<String>> = names
+            .iter()
+            .map(|name| (name.clone(), names.clone()))
+            .collect();
+        let mut grants: UserTokens =
+            BTreeMap::from([("key:u1".into(), BTreeSet::from(["tok:c0".into()]))]);
+        apply_container_grants(&clique, &mut grants).unwrap();
+        assert_eq!(grants["key:u1"].len(), 260);
+        let mut limited_grants: UserTokens =
+            BTreeMap::from([("key:u1".into(), BTreeSet::from(["tok:c0".into()]))]);
+        assert_eq!(
+            apply_container_grants_with_limit(&clique, &mut limited_grants, 10),
+            Err(WriterError::MembershipExpansionLimit)
+        );
         std::fs::remove_dir_all(&directory).ok();
     }
 }

@@ -1343,6 +1343,50 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
             );
         }
     }
+    // Mixed-case/whitespace `stdio_user` hashes via `stdio_principal` to match
+    // normalized writer/directory keys, and falls back to the raw legacy key on
+    // pre-upgrade non-directory artifacts until the writer republishes.
+    config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+    config.identity.stdio_user = Some("  Alice@Example.TEST ".into());
+    policy.settings.namespace.write_api.as_mut().unwrap().open = false;
+    identity.principals[0].tokens = vec![0];
+    identity.principals[0].key =
+        crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
+    let indexed = IndexedIdentity::from(identity.clone());
+    assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, None).is_ok());
+    assert!(PreparedReader::predicate(&config, &indexed, &policy, None).is_ok());
+
+    let mut legacy = identity.clone();
+    let legacy_key =
+        crate::storage::hash_principal(&config, "key", "  Alice@Example.TEST ").unwrap();
+    let normalized_key =
+        crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
+    // Pre-upgrade artifact with both a legacy raw stdio principal (holding
+    // `stdio_readers`, token 1) and a connector-created normalized principal
+    // (token 0): reader keeps using the legacy stdio principal until the writer
+    // republishes, even when `directory = true` (e.g. a closed recovery gate).
+    legacy.principals = vec![
+        fyrr_core::identity::Principal {
+            key: normalized_key,
+            tokens: vec![0],
+            groups: Vec::new(),
+        },
+        fyrr_core::identity::Principal {
+            key: legacy_key,
+            tokens: vec![1],
+            groups: Vec::new(),
+        },
+    ];
+    for directory in [false, true] {
+        legacy.directory = directory;
+        let legacy_indexed = IndexedIdentity::from(legacy.clone());
+        assert_eq!(
+            PreparedReader::principal_tokens(&config, &legacy_indexed, &policy, None),
+            Ok(Some(&[1][..])),
+            "directory={directory}"
+        );
+        assert!(PreparedReader::predicate(&config, &legacy_indexed, &policy, None).is_ok());
+    }
 }
 
 /// The rows a principal holding the tokens `held` may read, by the rule

@@ -482,6 +482,13 @@ async fn read_snapshot(config: &Config) -> Result<DirectorySnapshot> {
     }
     let mut snapshot: DirectorySnapshot =
         fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::DirectorySnapshotInvalid)?;
+    let latest = crate::directory::add_skew(
+        fyrr_core::clock::now(),
+        config.identity.directory.max_clock_skew.as_duration(),
+    );
+    if snapshot.built_at > latest {
+        return Err(WriterError::DirectorySnapshotInvalid);
+    }
     // Stored with the fields this build knows.
     snapshot.schema_version = snapshot.schema_version.min(DirectorySnapshot::VERSION);
     snapshot.state = None;
@@ -512,11 +519,15 @@ pub(crate) async fn snapshot_built_at(
         .clone()
         .ok_or(SnapshotUnverified::NotConfigured)?;
     let limit = config.identity.max_snapshot_bytes.as_u64();
+    let max_clock_skew = config.identity.directory.max_clock_skew.as_duration();
     tokio::task::spawn_blocking(move || {
         let bytes = regular_file(&path, limit)?;
-        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
-            .map(|snapshot| snapshot.built_at)
-            .map_err(|_| SnapshotUnverified::Invalid)
+        let snapshot = fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+            .map_err(|_| SnapshotUnverified::Invalid)?;
+        if snapshot.built_at > crate::directory::add_skew(fyrr_core::clock::now(), max_clock_skew) {
+            return Err(SnapshotUnverified::Invalid);
+        }
+        Ok(snapshot.built_at)
     })
     .await
     .unwrap_or(Err(SnapshotUnverified::Unreadable))
@@ -629,14 +640,24 @@ pub(crate) async fn pull_until(
 }
 
 pub(crate) fn corporate(config: &Config, email: &str) -> bool {
-    email.rsplit_once('@').is_some_and(|(_, domain)| {
-        config
-            .identity
-            .directory
-            .verified_domains
-            .iter()
-            .any(|v| v.eq_ignore_ascii_case(domain))
-    })
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    let bad = |c: char| c.is_whitespace() || c.is_control();
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.chars().any(bad)
+        || domain.chars().any(bad)
+    {
+        return false;
+    }
+    config
+        .identity
+        .directory
+        .verified_domains
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(domain))
 }
 
 /// The least a Keycloak snapshot of `users` users and `groups` groups takes, as
@@ -743,21 +764,31 @@ fn keycloak_users(
         }
         let email = raw["email"]
             .as_str()
-            .filter(|e| e.len() <= 4096 && e.contains('@'))
-            .map_or_else(
-                || format!("unmapped-keycloak:{id}"),
-                |e| e.trim().to_lowercase(),
-            );
-        let corporate = corporate(config, &email);
-        let key = hasher.principal("key", &email)?;
+            .filter(|e| e.len() <= 4096)
+            .filter(|e| corporate(config, e))
+            .map(str::to_lowercase);
+        let enabled = raw["enabled"].as_bool() == Some(true);
+        let verified = raw["emailVerified"].as_bool() == Some(true);
+        let (principal, active, aliases) = match email {
+            Some(email) if enabled && verified => (email, true, Vec::new()),
+            // Preserve verified corporate email on a disabled account as an
+            // alias so `DirectoryResolver` still detects collisions with an
+            // active account sharing that email, without colliding on `key`
+            // or `token`.
+            Some(email) if verified => (
+                format!("unmapped-keycloak:{id}"),
+                false,
+                vec![hasher.principal("key", &email)?],
+            ),
+            _ => (format!("unmapped-keycloak:{id}"), false, Vec::new()),
+        };
+        let key = hasher.principal("key", &principal)?;
         user_keys.insert(id.to_owned(), key.clone());
         snapshot.users.push(DirectoryUser {
             key,
-            token: hasher.principal("tok", &format!("usr:{email}"))?,
-            active: raw["enabled"].as_bool() == Some(true)
-                && raw["emailVerified"].as_bool() == Some(true)
-                && corporate,
-            aliases: Vec::new(),
+            token: hasher.principal("tok", &format!("usr:{principal}"))?,
+            active,
+            aliases,
             subjects: vec![crate::directory::subject_key_with(&hasher, issuer, id)?],
         });
     }
@@ -1381,5 +1412,253 @@ mod tests {
         assert_eq!(pulled.built_at, sent.built_at);
         writer.recv().unwrap().join().unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A snapshot file stamped beyond `clock::now() + max_clock_skew` is
+    /// rejected with `DirectorySnapshotInvalid` and cannot clear a closed
+    /// recovery gate, while one within `max_clock_skew` is accepted.
+    #[tokio::test]
+    async fn future_snapshot_beyond_clock_skew_is_rejected_and_cannot_clear_gate() {
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_PULL_SKEW_ENC_KEY".into(), "cd".repeat(32));
+        });
+        let (mut config, root_dir) = crate::lease::tests::local_config("future-snapshot");
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        config.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_PULL_SKEW_ENC_KEY".into(),
+        });
+        config.identity.directory.provider = DirectoryProvider::Snapshot;
+        config.identity.directory.max_clock_skew = fyrr_core::units::ConfigDuration::from_secs(60);
+        let file = root_dir.join("snapshot.json");
+        config.identity.directory.snapshot_file = Some(file.clone());
+        crate::commit::create(&config).await.unwrap();
+
+        // Install a closed recovery gate waiting for `directory`.
+        let (store, root) = namespace_store(&config).unwrap();
+        let mut head = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut identity = (*fyrr_reader::storage::artifact::<IdentityArtifact>(
+            &config,
+            store.as_ref(),
+            &root,
+            &head.incarnation,
+            &head.identity,
+        )
+        .await
+        .unwrap())
+        .clone();
+        let now = fyrr_core::clock::now();
+        identity.recovery = Some(fyrr_core::identity::Recovery {
+            rights_as_of: now,
+            copied_at: now,
+            carried: Some(Vec::new()),
+            required: BTreeSet::from([fyrr_core::identity::RECOVERY_DIRECTORY.to_owned()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::new(),
+            accepted_at: None,
+        });
+        head.identity = crate::prepare::put_generation(
+            store.as_ref(),
+            &root,
+            "identity",
+            head.identity.generation + 1,
+            &identity,
+        )
+        .await
+        .unwrap();
+        head.recovering = true;
+        crate::lease::cas_put(
+            store.as_ref(),
+            &root.join("head.json"),
+            &head,
+            object_store::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+
+        let skew = chrono::TimeDelta::seconds(60);
+        // Strictly beyond `now + max_clock_skew`: rejected everywhere and gate stays closed.
+        let mut too_far = base(&config, "snapshot");
+        too_far.built_at = fyrr_core::clock::now() + skew + chrono::TimeDelta::seconds(5);
+        std::fs::write(&file, fyrr_core::write_contract(&too_far)).unwrap();
+        assert_eq!(
+            read_snapshot(&config).await,
+            Err(WriterError::DirectorySnapshotInvalid)
+        );
+        assert_eq!(
+            snapshot_built_at(&config).await,
+            Err(SnapshotUnverified::Invalid)
+        );
+        assert_eq!(
+            pull_until(&config, std::time::Duration::from_secs(5), None).await,
+            Err(WriterError::DirectorySnapshotInvalid)
+        );
+        let after_refused = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_refused.recovering);
+        assert_eq!(after_refused.identity, head.identity);
+
+        // `directory::prepare` also rejects a future `made_at` beyond `max_clock_skew` directly.
+        let mut stamped_now = base(&config, "snapshot");
+        stamped_now.built_at = fyrr_core::clock::now();
+        let future_made_at = fyrr_core::clock::now() + skew + chrono::TimeDelta::seconds(5);
+        let prepared = crate::lease::LeaseGuard::with_unscanned(&config, |lease| {
+            let config = &config;
+            let snapshot = &stamped_now;
+            async move {
+                crate::directory::prepare(config, snapshot, &lease, None, Some(future_made_at))
+                    .await
+            }
+        })
+        .await;
+        assert_eq!(prepared.err(), Some(WriterError::DirectorySnapshotInvalid));
+
+        // Within `max_clock_skew`: accepted by both `read_snapshot` and `pull_until`,
+        // while the closed gate remains uncleared (`made_at <= copied_at + skew`).
+        // Derive from `now` (`copied_at`) so the assertion never races wall-clock time.
+        let mut within = base(&config, "snapshot");
+        within.built_at = now + skew - chrono::TimeDelta::seconds(5);
+        std::fs::write(&file, fyrr_core::write_contract(&within)).unwrap();
+        assert_eq!(snapshot_built_at(&config).await, Ok(within.built_at));
+        assert_eq!(
+            read_snapshot(&config).await.unwrap().built_at,
+            within.built_at
+        );
+        pull_until(&config, std::time::Duration::from_secs(5), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let after_within = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_within.recovering);
+        std::fs::remove_dir_all(root_dir).ok();
+    }
+
+    /// `corporate` requires a single `@` with non-empty local and domain parts
+    /// free of ASCII whitespace and control characters, and `keycloak_users`
+    /// keeps disabled, unverified and non-corporate duplicate emails from
+    /// colliding on `key` or `token`.
+    #[test]
+    fn corporate_requires_a_strict_single_at_email_and_keycloak_avoids_inactive_collisions() {
+        let mut config = fyrr_core::config::parse(
+            "[namespace]\nname='kc-corp'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [identity]\nhashing_key={env='PATH'}\n",
+        )
+        .unwrap()
+        .config;
+        config.identity.directory.verified_domains = vec!["example.test".into()];
+
+        for (email, expected) in [
+            ("ada@example.test", true),
+            ("Ada@EXAMPLE.TEST", true),
+            ("ådå@example.test", true),
+            ("@example.test", false),
+            ("ada@", false),
+            ("a@b@example.test", false),
+            ("ada @example.test", false),
+            ("ada@example.test ", false),
+            ("ada\t@example.test", false),
+            ("ada\n@example.test", false),
+            ("ada@example\r.test", false),
+            ("ada\0@example.test", false),
+            ("ada\u{00a0}@example.test", false),
+            ("ada@other.test", false),
+            ("ada", false),
+        ] {
+            assert_eq!(corporate(&config, email), expected, "{email:?}");
+        }
+
+        let issuer = "https://keycloak.example.test/realms/r";
+        let user = |id: &str, email: &str, enabled: bool, verified: bool| {
+            serde_json::json!({
+                "id": id,
+                "email": email,
+                "enabled": enabled,
+                "emailVerified": verified,
+            })
+        };
+        let raw = vec![
+            user("u1", "Ada@Example.test", true, true),
+            user("u2", "ada@example.test", false, true),
+            user("u3", "ada@example.test", true, false),
+            user("u4", "bob@personal.org", true, true),
+            user("u5", "bob@personal.org", true, true),
+            user("u6", "x@y@example.test", true, true),
+            user("u7", "  grace@example.test ", true, true),
+            user("u8", "Grace@Example.test", true, true),
+            user("u9", "grace@example.test", true, false),
+        ];
+        let mut snapshot = base(&config, "keycloak");
+        let keys = keycloak_users(&config, issuer, &raw, &mut snapshot).unwrap();
+        snapshot.validate().unwrap();
+        assert_eq!(keys.len(), 9);
+        let hasher = Hasher::new(&config);
+        let ada_key = hasher.principal("key", "ada@example.test").unwrap();
+        let grace_key = hasher.principal("key", "grace@example.test").unwrap();
+        assert_eq!(snapshot.users[0].key, ada_key);
+        assert_eq!(
+            snapshot.users[0].token,
+            hasher.principal("tok", "usr:ada@example.test").unwrap()
+        );
+        assert!(snapshot.users[0].active);
+        // Disabled account with verified corporate email keeps a unique key/token
+        // and retains the verified email hash as an alias for collision detection.
+        assert!(!snapshot.users[1].active);
+        assert_eq!(snapshot.users[1].aliases, vec![ada_key.clone()]);
+        // Unverified, non-corporate, malformed and whitespace-padded emails stay inactive with no alias.
+        for idx in [2, 3, 4, 5, 6, 8] {
+            assert!(!snapshot.users[idx].active, "idx={idx}");
+            assert!(snapshot.users[idx].aliases.is_empty(), "idx={idx}");
+        }
+        assert!(snapshot.users[7].active);
+        assert_eq!(snapshot.users[7].key, grace_key);
+
+        // Resolver refuses ambiguous verified corporate email shared between active `u1`
+        // and disabled-verified `u2`, while resolving unambiguous `grace@example.test` (`u8`).
+        let active: BTreeSet<&str> = snapshot
+            .users
+            .iter()
+            .filter(|u| u.active)
+            .map(|u| u.key.as_str())
+            .collect();
+        let resolver = crate::directory::DirectoryResolver::new(&snapshot, &active);
+        assert_eq!(
+            resolver
+                .account(
+                    &hasher,
+                    "github",
+                    "gh-ada",
+                    Some("ada@example.test"),
+                    fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolver
+                .account(
+                    &hasher,
+                    "github",
+                    "gh-grace",
+                    Some("grace@example.test"),
+                    fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                )
+                .unwrap(),
+            Some(grace_key)
+        );
+
+        // Two *active* verified corporate users sharing an email still collide and fail validation.
+        let mut duplicate_active = raw;
+        duplicate_active.push(user("u10", "ada@example.test", true, true));
+        let mut bad = base(&config, "keycloak");
+        keycloak_users(&config, issuer, &duplicate_active, &mut bad).unwrap();
+        assert!(bad.validate().is_err());
     }
 }

@@ -958,20 +958,41 @@ impl PreparedReader {
         Ok::<_, ReaderError>(maps)
     }
 
+    /// Resolves `config.identity.stdio_user` against `identity`.
+    ///
+    /// For rolling-upgrade compatibility, if the raw `stdio_user` differs from
+    /// its trimmed/lowercased form and an older writer's raw key is still
+    /// present in `identity` (including on a closed recovery gate or alongside
+    /// a connector-created normalized principal), keep using that legacy key
+    /// until the upgraded writer republishes under `stdio_principal`.
+    fn resolve_stdio_principal<'a>(
+        config: &Config,
+        identity: &'a IndexedIdentity,
+    ) -> Result<(String, &'a fyrr_core::identity::Principal)> {
+        let raw = config
+            .identity
+            .stdio_user
+            .as_deref()
+            .ok_or(AuthorizationUnavailable)?;
+        let normalized =
+            crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?;
+        if raw.trim().to_lowercase() != raw {
+            let legacy = hash_principal(config, "key", raw)?;
+            if let Some(principal) = identity.principal(&legacy) {
+                return Ok((legacy, principal));
+            }
+        }
+        if let Some(principal) = identity.principal(&normalized) {
+            return Ok((normalized, principal));
+        }
+        Err(AuthorizationUnavailable)
+    }
+
     pub(crate) fn principal(&self) -> Result<String> {
         if let Some(principal) = self.scope.principal() {
             Ok(principal.to_owned())
         } else {
-            hash_principal(
-                &self.config,
-                "key",
-                self.config
-                    .identity
-                    .stdio_user
-                    .as_deref()
-                    .ok_or(AuthorizationUnavailable)?,
-            )
-            .map_err(ReaderError::from)
+            Ok(Self::resolve_stdio_principal(&self.config, &self.identity)?.0)
         }
     }
     /// `rows`: as for `request_prologue`.
@@ -1132,21 +1153,10 @@ impl PreparedReader {
         policy: &PolicyArtifact,
         principal_key: Option<&str>,
     ) -> Result<Option<&'a [u32]>> {
-        let key = if let Some(key) = principal_key {
-            key.to_owned()
+        let principal = if let Some(key) = principal_key {
+            identity.principal(key).ok_or(AuthorizationUnavailable)?
         } else {
-            hash_principal(
-                config,
-                "key",
-                config
-                    .identity
-                    .stdio_user
-                    .as_deref()
-                    .ok_or(AuthorizationUnavailable)?,
-            )?
-        };
-        let Some(principal) = identity.principal(&key) else {
-            return Err(AuthorizationUnavailable);
+            Self::resolve_stdio_principal(config, identity)?.1
         };
         // A namespace written open lets every admitted subject read every row of
         // the API's source; the principal and its checks above stay.
