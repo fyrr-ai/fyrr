@@ -7,7 +7,7 @@ use crate::common;
 
 use fyrr_core::config::DIMENSIONS_MAX;
 use fyrr_core::http_api::RecallRequest;
-use fyrr_core::http_api::{Consistency, QueryRequest};
+use fyrr_core::http_api::{Consistency, QueryRequest, WriteRequest};
 use fyrr_core::limits::mcp::{
     MAX_FILTER_DEPTH, MAX_FILTER_NODES, MAX_FILTER_VALUES, MAX_LISTING_WINDOW, MAX_ORDER_KEYS,
 };
@@ -549,6 +549,25 @@ fn validation_enforces_bytes_relations_and_bounds() {
         compare("f", json!("é".repeat(2049))),
     ] {
         assert!(!filter(bad.clone()), "{bad}");
+    }
+    // Only a write condition may refer to a value of the incoming row.
+    let condition = |value: Value| json!({"not":{"field":"price","op":"lt","value":value}});
+    let reference = condition(json!({"row":"price"}));
+    assert!(!filter(reference.clone()));
+    let write = |condition: Value| {
+        serde_json::from_value::<WriteRequest>(json!({"conditions":{"a":condition}}))
+    };
+    let request = write(reference.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&request.conditions["a"]).unwrap(),
+        reference
+    );
+    for invalid in [
+        json!({"row": 1}),
+        json!({"row": "price", "extra": 0}),
+        json!({"row": ""}),
+    ] {
+        assert!(write(condition(invalid)).is_err());
     }
     let fetch = |value: Value| {
         serde_json::from_value::<FetchInput>(value)

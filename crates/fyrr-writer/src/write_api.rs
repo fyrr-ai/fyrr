@@ -1017,15 +1017,6 @@ mod tests {
         let documented: WriteRequest = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_value(documented).unwrap(), body);
         assert_eq!(payload.conditions["a"], condition);
-        assert!(serde_json::from_value::<Filter>(condition).is_err());
-        for invalid in [
-            json!({"row": 1}),
-            json!({"row": "price", "extra": 0}),
-            json!({"row": ""}),
-        ] {
-            body["conditions"]["a"]["not"]["and"][0]["value"] = invalid;
-            assert!(serde_json::from_value::<WriteRequest>(body.clone()).is_err());
-        }
         assert_eq!(
             (
                 payload.upserts.0.len(),
