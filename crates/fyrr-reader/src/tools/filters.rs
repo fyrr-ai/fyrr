@@ -556,36 +556,38 @@ impl PreparedReader {
             return Ok(());
         }
         let mut selected = if self.selected_rows().max_len() == Some(0) {
-            RowAddrMask::allow_nothing()
+            std::sync::Arc::new(RowAddrMask::allow_nothing())
         } else {
-            self.selected_rows().clone()
+            std::sync::Arc::clone(self.selected_rows())
         };
         for (condition, text, all) in validated {
             if selected.max_len() == Some(0) {
                 break;
             }
             let scan = self.contains_query(condition, text, all).await?;
-            selected =
+            selected = std::sync::Arc::new(
                 Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
-                    .await?;
+                    .await?,
+            );
         }
         if let Some(phrase) = phrase
             && selected.max_len() != Some(0)
         {
             let scan = self.phrase_query(phrase).await?;
-            selected =
+            selected = std::sync::Arc::new(
                 Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
-                    .await?;
+                    .await?,
+            );
         }
         if selected.max_len() == Some(0) {
-            selected = RowAddrMask::allow_nothing();
+            selected = std::sync::Arc::new(RowAddrMask::allow_nothing());
         }
         self.filter_selection = Some(FilterSelection {
             predicate: self
                 .filter_selection
                 .as_ref()
                 .map_or_else(|| "true".into(), |filter| filter.predicate.clone()),
-            eligible: std::sync::Arc::new(selected),
+            eligible: selected,
             masked: true,
         });
         Ok(())

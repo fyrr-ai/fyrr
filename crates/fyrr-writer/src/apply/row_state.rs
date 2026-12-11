@@ -502,12 +502,12 @@ mod tests {
             ),
             // Directory users and groups: `usr:` and `grp:keycloak:`, and an
             // estimate of the shapes of a published snapshot.
-            (("fyrr-writer/src/directory_pull.rs", "keycloak"), 2),
             (("fyrr-writer/src/directory_pull.rs", "keycloak_users"), 1),
             (
                 ("fyrr-writer/src/directory_pull.rs", "least_snapshot_bytes"),
                 2,
             ),
+            (("fyrr-writer/src/directory_pull.rs", "read_groups"), 2),
             // The operators' readers, and the closed identity's literal ones.
             (("fyrr-writer/src/membership.rs", "operator_grants"), 1),
             (("fyrr-writer/src/membership.rs", "closed"), 1),

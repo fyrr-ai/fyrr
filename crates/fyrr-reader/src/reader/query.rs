@@ -27,10 +27,10 @@ impl PreparedReader {
             trace(stages);
         }
     }
-    pub(crate) fn selected_rows(&self) -> &RowAddrMask {
+    pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
         self.filter_selection
             .as_ref()
-            .map_or(&self.admission.eligible, |filter| &*filter.eligible)
+            .map_or(&self.admission.eligible, |filter| &filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
         Ok(self.with_request_filter(&self.admission_predicate()?))
@@ -446,8 +446,7 @@ impl PreparedReader {
                 // both lanes of every sub-query; the dense lane routes first.
                 // The lexical lane holds its own handles of the dataset and of
                 // the selection, whose rows routing does not change.
-                let (dataset, admission) = (self.dataset.clone(), self.admission.clone());
-                let filtered = self.filter_selection.as_ref().map(|f| f.eligible.clone());
+                let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
                 let prefilter = Self::fts_requires_sql_prefilter(
                     &self.dataset,
                     &self.indexes,
@@ -459,7 +458,7 @@ impl PreparedReader {
                     };
                     Self::lexical(
                         &dataset,
-                        filtered.as_deref().unwrap_or(&admission.eligible),
+                        &selected,
                         prefilter.then_some(predicate.as_str()),
                         text,
                         &TextMatch::default(),

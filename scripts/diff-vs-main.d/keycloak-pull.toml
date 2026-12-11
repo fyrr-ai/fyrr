@@ -1,7 +1,8 @@
-# From #759: a Keycloak directory pull reads each user's memberships (a count,
-# the pages, a second count) one user after another. Membership changes and
-# Keycloak errors land at fixed requests of the pull; what it publishes, its exit
-# and its storage requests must equal main's.
+# From #759: a Keycloak directory pull reads each user's memberships one user
+# after another; since #1105 one page followed by one count per user, read 16
+# users at once. Membership changes and Keycloak errors land at fixed requests
+# of the pull; what it publishes, its exit and its storage requests must equal
+# main's, except on the retried transient failure step.
 #
 # The realm (`Keycloak` in scripts/diff-vs-main): users u00000…u00039, groups
 # g000…g004, user N in groups N % 5 and 7N % 5.
@@ -13,8 +14,22 @@ keycloak = { users = 40, groups = 5, delay_ms = 20 }
 # A pull that fails reads some users' memberships main never reached: the users
 # whose reads were in flight when the failing one failed, at most 16 at once.
 [[expect]]
-match = '^(Keycloak error partway|error on a user.s first count|removed before the user.s second count) \| keycloak\.GET user groups (count|page): '
+match = '^(Keycloak error partway|error on a user.s first read) \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one; the pull fails with main's error and publishes nothing"
+
+# #1105: a user's groups are one page followed by one count (40 instead of 80
+# on a 40-user realm), and a transient failure is retried instead of failing.
+[[expect]]
+match = '^(first pull|removed during the group listing|removed before the user.s pages|removed for a later user|pull after the errors|pull after the last two) \| keycloak\.GET user groups count: 80 -> 40$'
+why = "one membership page followed by one count per user instead of two counts (#1105)"
+
+[[expect]]
+match = '^removed after the user.s page \| keycloak\.GET user groups (count|page): '
+why = "concurrent reads in flight beside the user whose post-page count disagrees; both sides fail incomplete and publish nothing"
+
+[[expect]]
+match = '^a transient Keycloak error \| keycloak\.GET user groups (count|page): '
+why = "#1105 retries the failed request and finishes the pull instead of failing partway"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
@@ -38,47 +53,71 @@ host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [{ path = "/groups$", do = "remove", user = "u00030", group = "g000" }]
 
-# Between a user's first count and its pages: both read the pages after it.
+# At the user's first read, before its answer: both read it after the removal.
 [[step]]
 name = "removed before the user's pages"
 host = "commit"
 run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00012/groups/count$", nth = 1, do = "remove", user = "u00012", group = "g002" }]
+keycloak_events = [{ path = "/users/u00012/groups(/count)?$", nth = 1, do = "remove", user = "u00012", group = "g002" }]
 
-# Between a user's pages and its second count: the counts disagree, the pull
-# publishes nothing.
-[[step]]
-name = "removed before the user's second count"
-host = "commit"
-run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00013/groups/count$", nth = 2, do = "remove", user = "u00013", group = "g001" }]
-
-[[step]]
-name = "pull after the incomplete one"
-host = "commit"
-run = ["writer", "sync", "--directory"]
-
-# At the first user's first count, for a user 39 places on: more than 16 users
+# At the first user's first read, for a user 39 places on: more than 16 users
 # apart, so read after it on both sides.
 [[step]]
 name = "removed for a later user"
 host = "commit"
 run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00000/groups/count$", nth = 1, do = "remove", user = "u00039", group = "g004" }]
+keycloak_events = [{ path = "/users/u00000/groups(/count)?$", nth = 1, do = "remove", user = "u00039", group = "g004" }]
 
+# A failure that lasts through the retries fails the pull on both.
 [[step]]
 name = "Keycloak error partway"
 host = "commit"
 run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00020/groups$", do = "fail" }]
+keycloak_events = [{ path = "/users/u00020/groups$", do = "fail", times = 4 }]
 
 [[step]]
-name = "error on a user's first count"
+name = "error on a user's first read"
 host = "commit"
 run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/users/u00025/groups/count$", nth = 1, do = "fail" }]
+keycloak_events = [{ path = "/users/u00025/groups(/count)?$", nth = 1, do = "fail", times = 4 }]
 
 [[step]]
 name = "pull after the errors"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+
+# After the user's page is answered: both main and head read a count after the
+# page, see the disagreement, fail as incomplete and publish nothing.
+[[step]]
+name = "removed after the user's page"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [{ path = "/users/u00013/groups$", do = "remove", after = true, user = "u00013", group = "g001" }]
+
+# #1105: one failed request. Main fails the pull (exit 1) and publishes nothing;
+# the head retries it (exit 0) and publishes the realm with u00031 removed from g001.
+[[expect]]
+match = '^a transient Keycloak error \| exit: 1 -> 0$'
+why = "#1105: main fails on the transient 500; head retries and succeeds"
+
+[[expect]]
+match = '^a transient Keycloak error \| (report(\[\d+\])?|messages\[\d+\]|state\.\S+|keycloak\.GET (users|groups) count|request \S+ \S+ \S+|requests by kind \S+ \S+): '
+why = "#1105: head retries and publishes, so it finishes the final counts and publishes the updated snapshot"
+
+[[expect]]
+match = '^pull after the last two \| (report\[0\]|state\.objects|state\.head\S*|state\.status\S*|request \S+ \S+ \S+|requests by kind \S+ \S+): '
+why = "#1105: the head already published the u00031 removal on the retried pull; what it publishes (state.identity) equals main's"
+
+[[step]]
+name = "a transient Keycloak error"
+host = "commit"
+run = ["writer", "sync", "--directory"]
+keycloak_events = [
+  { path = "/groups$", do = "remove", user = "u00031", group = "g001" },
+  { path = "/users/u00020/groups$", do = "fail" },
+]
+
+[[step]]
+name = "pull after the last two"
 host = "commit"
 run = ["writer", "sync", "--directory"]

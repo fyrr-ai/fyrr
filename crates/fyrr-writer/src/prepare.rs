@@ -15,8 +15,10 @@ use bounds::quarantine_reason;
 use bounds::{BASE_BYTES, listed_bytes, patch_bytes, record_estimate, weigh_change};
 pub use bounds::{ContentChange, Judged, check_atomic};
 pub(crate) use bounds::{longest_lists, patch_bound, within};
+#[cfg(test)]
+use envelope::next_id;
 pub(crate) use envelope::non_content;
-use envelope::{build_envelope, link, next_id, put_envelope, record};
+use envelope::{build_envelope, put_envelope, put_envelope_in};
 #[cfg(test)]
 use objects::DIGEST_CHUNK_BYTES;
 pub use objects::put_immutable;

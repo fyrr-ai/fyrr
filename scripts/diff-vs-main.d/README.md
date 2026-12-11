@@ -156,14 +156,20 @@ world (`POST /fake/issue`) before the step runs, also in a step an event runs.
 the script's first line, such as a key it made, to every process.
 
 With `keycloak`, the realm has users `u00000`… (`user-N@example.test`) and
-top-level groups `g000`…, user N in groups N % groups and 7N % groups; each
-membership request is answered `delay_ms` late (default 0), and the service
-pulls every `sync_interval` (default `"15m"`). A step's
-`keycloak_events = [{ path = "/users/u00012/groups/count$", nth = 1, do = "remove",
-user = "u00012", group = "g002" }]` changes the realm (`remove`), answers 500
-(`fail`) or answers `seconds` later (`delay`) at the nth Keycloak request whose
-admin path matches; one with `optional = true` may never fire, such as one for a
-user that a failed pull never reaches. Each step records its Keycloak requests
+top-level groups `g000`…, each with `children` child groups `g000c0`… (default
+0) that have none of their own, user N in groups N % groups and 7N % groups;
+each membership request is answered `delay_ms` late (default 0), each read of a
+group's children `group_delay_ms` late (default 0), and the service pulls every
+`sync_interval` (default `"15m"`). A step's
+`keycloak_events = [{ path = "/users/u00012/groups$", nth = 1, do = "remove",
+user = "u00012", group = "g002" }]` changes the realm (`remove`; with
+`after = true` once the request is answered), answers 500 (`fail`), lists a
+user's first group twice on its page (`duplicate`) or answers `seconds` later
+(`delay`) at the nth Keycloak request whose admin path matches, and at the
+`times - 1` matching requests after it (default `times = 1`): a pull tries a
+failed request 3 more times, so `times = 4` fails it. One with
+`optional = true` may never fire, such as one for a user that a failed pull
+never reaches. Each step records its Keycloak requests
 by kind (`keycloak.GET user groups page`) and how its membership reads overlap:
 `keycloak.users in flight`, the most users whose reads (first request to last
 answer) overlap, and `keycloak.lead`, the most earlier users, in user order, not
