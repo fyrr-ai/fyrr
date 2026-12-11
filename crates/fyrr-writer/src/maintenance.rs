@@ -1533,7 +1533,11 @@ mod merge_run_tests {
             staging_file.exists(),
             "local_staging must not run after phase 1 cleanup hits deadline"
         );
-        let manifest = commit::previous_manifest(store.as_ref(), &ns, &head)
+        let after_deadline = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let manifest = commit::previous_manifest(store.as_ref(), &ns, &after_deadline)
             .await
             .unwrap()
             .unwrap();

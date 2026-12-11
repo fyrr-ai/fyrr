@@ -603,33 +603,40 @@ async fn discard_purged_within(
         .collect();
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
     let outcome: Result<(bool, bool)> = async {
-        let mut non_content = Vec::new();
-        let mut content = Vec::new();
+        let mut batch_envelopes = Vec::new();
+        let mut with_files = Vec::new();
         for (path, envelope) in purged {
             match envelope.payload {
-                EnvelopePayload::Content(payload) => content.push((path, payload)),
-                _ => non_content.push(path),
+                EnvelopePayload::Content(payload) => {
+                    // A refused envelope stays in the log with any name: a name the
+                    // committer does not take never stops the purge and is left in place.
+                    let files: Vec<_> = payload
+                        .fragments
+                        .iter()
+                        .flat_map(|fragment| &fragment.files)
+                        .filter(|file| {
+                            crate::apply::staged_name(&file.path).is_some()
+                                && !named.contains(&file.path)
+                        })
+                        .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                        .collect();
+                    if files.is_empty() {
+                        batch_envelopes.push(path);
+                    } else {
+                        with_files.push((path, files));
+                    }
+                }
+                _ => batch_envelopes.push(path),
             }
         }
         let mut progress = false;
         let (gone, done) =
-            delete_checked_chunks(lease, store.as_ref(), &non_content, deadline).await?;
+            delete_checked_chunks(lease, store.as_ref(), &batch_envelopes, deadline).await?;
         progress |= gone > 0;
         if !done {
             return Ok((progress, false));
         }
-        for (path, payload) in content {
-            // A refused envelope stays in the log with any name: a name the
-            // committer does not take never stops the purge and is left in place.
-            let files: Vec<_> = payload
-                .fragments
-                .iter()
-                .flat_map(|fragment| &fragment.files)
-                .filter(|file| {
-                    crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
-                })
-                .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
-                .collect();
+        for (path, files) in with_files {
             let (gone, done) =
                 delete_checked_chunks(lease, store.as_ref(), &files, deadline).await?;
             progress |= gone > 0;

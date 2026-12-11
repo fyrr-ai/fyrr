@@ -347,11 +347,24 @@ pub(crate) async fn drain_authorization(
         if head.content.is_none() {
             return Ok(groups);
         }
-        // Read policy directly without running unbounded `discard_purged`: purged
-        // envelopes are already ignored as `Dead` by `commit_group` and deleted
-        // under `StepDeadline` + `held_in_storage()` during maintenance cleanup.
+        // Read policy directly without running unbounded `discard_purged`: skip
+        // envelopes of already-purged sources here (avoiding rejection markers
+        // in `commit_group`) and leave their deletion to `envelopes::cleanup_held`
+        // under `StepDeadline` + `held_in_storage()`.
         let (store, root) = namespace_store(config)?;
         let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
+        let remaining: Vec<_> = remaining
+            .into_iter()
+            .filter(|e| {
+                !policy
+                    .retired_sources
+                    .get(&e.source_id)
+                    .is_some_and(|retired| retired.purged_at.is_some())
+            })
+            .collect();
+        if remaining.is_empty() {
+            return Ok(groups);
+        }
         let group = commit_group(config, remaining, &head, &policy).await?;
         if group.is_empty() {
             return Ok(groups);
@@ -1224,6 +1237,82 @@ mod chain_tests {
         // `config` still carries the pre-schema-change settings without `owner`.
         let drained = drain(&config, false, &lease, None, &mut Read::default()).await;
         assert!(drained.is_ok(), "{drained:?}");
+
+        // `drain_authorization` must ignore authorization envelopes of an already-purged
+        // source without writing rejection markers or running unbounded `discard_purged`.
+        let now = fyrr_core::clock::now();
+        let mut head = lease.head().await.unwrap();
+        let mut policy = rewritable_policy(&config, store.as_ref(), &ns, &head)
+            .await
+            .unwrap();
+        policy.retired_sources.insert(
+            "purged-auth".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: now,
+                purged_at: Some(now),
+            },
+        );
+        publish_policy(&config, &lease, head, policy).await.unwrap();
+        head = lease.head().await.unwrap();
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        manifest.namespace = config.namespace.name.clone();
+        manifest.incarnation = head.incarnation.clone();
+        let manifest_rel = format!("publications/{}.json", manifest.publication_id);
+        store
+            .put(
+                &Path::from(format!("{ns}/{manifest_rel}")),
+                write_contract(&manifest).into(),
+            )
+            .await
+            .unwrap();
+        head.content = Some(fyrr_core::publication::ContentPointer {
+            publication_id: manifest.publication_id,
+            sequence: manifest.sequence,
+            lance_version: manifest.lance_version,
+            manifest: manifest_rel,
+            committed_at: now,
+        });
+        lease.publish(head).await.unwrap();
+        let mut perm: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        perm.namespace = config.namespace.name.clone();
+        perm.source_id = "purged-auth".into();
+        perm.sequence = 1;
+        perm.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &perm.namespace,
+            &perm.source_id,
+            perm.kind,
+            perm.sequence,
+            perm.rejection_generation,
+            perm.cursor.start.as_deref(),
+            perm.lease_generation,
+        );
+        let perm_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", perm.envelope_id));
+        store
+            .put(&perm_path, write_contract(&perm).into())
+            .await
+            .unwrap();
+        let groups = drain_authorization(&config, &lease, &mut Read::default())
+            .await
+            .unwrap();
+        assert_eq!(groups, 0);
+        assert!(
+            lease.head().await.unwrap().rejected_envelope_ids.is_empty(),
+            "drain_authorization must not reject envelopes of a purged source"
+        );
+        assert!(
+            store.head(&perm_path).await.is_ok(),
+            "drain_authorization must leave purged envelope deletion to cleanup_held"
+        );
+
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
