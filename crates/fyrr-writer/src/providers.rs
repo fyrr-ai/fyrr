@@ -477,6 +477,8 @@ fn schema_message(kind: &jsonschema::error::ValidationErrorKind) -> String {
     }
 }
 
+const MAX_SECRET_VISITS: usize = 4096;
+
 /// Traverse schema and actual values together, retaining array indices.
 /// Unsupported schema applicators fail closed instead of missing a secret.
 fn secret_values<'a>(
@@ -487,7 +489,24 @@ fn secret_values<'a>(
     depth: usize,
     out: &mut Vec<(String, &'a Value)>,
 ) -> Result<(), ()> {
+    let mut visits = 0;
+    secret_values_in(root, schema, value, path, depth, &mut visits, out)
+}
+
+fn secret_values_in<'a>(
+    root: &Value,
+    schema: &Value,
+    value: &'a Value,
+    path: &str,
+    depth: usize,
+    visits: &mut usize,
+    out: &mut Vec<(String, &'a Value)>,
+) -> Result<(), ()> {
     if depth > 64 {
+        return Err(());
+    }
+    *visits += 1;
+    if *visits > MAX_SECRET_VISITS {
         return Err(());
     }
     // Schemas with no secret annotations need no secret traversal.
@@ -497,17 +516,23 @@ fn secret_values<'a>(
     let Some(schema) = schema.as_object() else {
         return if schema.is_boolean() { Ok(()) } else { Err(()) };
     };
+    // A nested `$id` changes `$ref` base resolution relative to `root.pointer`.
+    if depth > 0 && schema.contains_key("$id") {
+        return Err(());
+    }
     if schema.get(SECRET_MARK) == Some(&Value::Bool(true)) {
         out.push((path.to_owned(), value));
         return Ok(());
     }
     if let Some(reference) = schema.get("$ref") {
+        // `Value::pointer` does not percent-decode URI fragment escapes.
         let pointer = reference
             .as_str()
             .and_then(|r| r.strip_prefix('#'))
+            .filter(|p| !p.contains('%'))
             .ok_or(())?;
         let target = root.pointer(pointer).ok_or(())?;
-        secret_values(root, target, value, path, depth + 1, out)?;
+        secret_values_in(root, target, value, path, depth + 1, visits, out)?;
     }
     for keyword in [
         "allOf",
@@ -521,6 +546,8 @@ fn secret_values<'a>(
         "prefixItems",
         "contains",
         "$dynamicRef",
+        "$anchor",
+        "$dynamicAnchor",
     ] {
         if schema.contains_key(keyword) {
             return Err(());
@@ -537,12 +564,20 @@ fn secret_values<'a>(
     }
     if let Some(any_of) = schema.get("anyOf") {
         let branch = nullable_any_of(any_of).ok_or(())?;
-        secret_values(root, branch, value, path, depth + 1, out)?;
+        secret_values_in(root, branch, value, path, depth + 1, visits, out)?;
     }
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, child) in properties {
             if let Some(value) = value.get(key) {
-                secret_values(root, child, value, &format!("{path}.{key}"), depth + 1, out)?;
+                secret_values_in(
+                    root,
+                    child,
+                    value,
+                    &format!("{path}.{key}"),
+                    depth + 1,
+                    visits,
+                    out,
+                )?;
             }
         }
     }
@@ -550,12 +585,13 @@ fn secret_values<'a>(
         && let Some(values) = value.as_array()
     {
         for (index, value) in values.iter().enumerate() {
-            secret_values(
+            secret_values_in(
                 root,
                 items,
                 value,
                 &format!("{path}[{index}]"),
                 depth + 1,
+                visits,
                 out,
             )?;
         }
@@ -1058,7 +1094,7 @@ mod tests {
         );
         props.insert(
             "inner_secret".into(),
-            json!({"anyOf": [inner_secret, {"type": "null"}]}),
+            json!({"anyOf": [{"type": "null"}, inner_secret]}),
         );
         props.insert(
             "outer_secret".into(),
@@ -1109,6 +1145,15 @@ mod tests {
                 .any(|(path, _)| path.ends_with(".auth") || path.ends_with(".label")),
             "{null_redactions:?}"
         );
+        for path in [
+            "sources[0].settings.inner_secret",
+            "sources[0].settings.outer_secret",
+        ] {
+            assert!(
+                null_redactions.contains(&(path.to_owned(), "<redacted: secret field>")),
+                "{path} missing from {null_redactions:?}"
+            );
+        }
 
         let env_secrets = source(
             json!({
@@ -1200,6 +1245,86 @@ mod tests {
                 "sources[0].settings".to_owned(),
                 "<redacted: unsupported provider schema>"
             )]
+        );
+
+        // Nested `$id` inside a nullable branch, percent-encoded `$ref` fragments,
+        // and exponential `$ref` + nullable `anyOf` DAGs must fail closed.
+        let nested_id = json!({
+            "type": "object",
+            "$defs": {"Token": {"type": "string"}},
+            "properties": {
+                "tok": {
+                    "anyOf": [
+                        {
+                            "$id": "https://example.test/sub.json",
+                            "$defs": {"Token": {"type": "string", "x-fyrr-secret": true}},
+                            "$ref": "#/$defs/Token"
+                        },
+                        {"type": "null"}
+                    ]
+                }
+            }
+        });
+        assert!(
+            secret_values(
+                &nested_id,
+                &nested_id,
+                &json!({"tok": "x"}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "nested $id must fail closed"
+        );
+        let pct_ref = json!({
+            "type": "object",
+            "$defs": {"My Token": {"type": "string", "x-fyrr-secret": true}},
+            "properties": {"tok": {"$ref": "#/$defs/My%20Token"}}
+        });
+        assert!(
+            secret_values(
+                &pct_ref,
+                &pct_ref,
+                &json!({"tok": "x"}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "percent-encoded $ref must fail closed"
+        );
+        let mut dag_defs = serde_json::Map::new();
+        dag_defs.insert(
+            "N13".into(),
+            json!({"type": "string", "x-fyrr-secret": true}),
+        );
+        for i in (0..13).rev() {
+            let next = format!("#/$defs/N{}", i + 1);
+            dag_defs.insert(
+                format!("N{i}"),
+                json!({
+                    "$ref": next,
+                    "anyOf": [{"$ref": next}, {"type": "null"}]
+                }),
+            );
+        }
+        let dag = json!({
+            "type": "object",
+            "$defs": dag_defs,
+            "properties": {"x": {"$ref": "#/$defs/N0"}}
+        });
+        assert!(
+            secret_values(
+                &dag,
+                &dag,
+                &json!({"x": "secret"}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "exponential $ref + anyOf DAG must hit MAX_SECRET_VISITS and fail closed"
         );
     }
 }
