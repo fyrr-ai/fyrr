@@ -958,11 +958,38 @@ impl PreparedReader {
         Ok::<_, ReaderError>(maps)
     }
 
+    /// Resolves `config.identity.stdio_user` against `identity`, preferring the
+    /// trimmed/lowercased key (`stdio_principal`) and falling back to the raw
+    /// key on non-directory artifacts for rolling-upgrade compatibility before
+    /// the writer republishes.
+    fn resolve_stdio_principal<'a>(
+        config: &Config,
+        identity: &'a IndexedIdentity,
+    ) -> Result<(String, &'a fyrr_core::identity::Principal)> {
+        let raw = config
+            .identity
+            .stdio_user
+            .as_deref()
+            .ok_or(AuthorizationUnavailable)?;
+        let normalized =
+            crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?;
+        if let Some(principal) = identity.principal(&normalized) {
+            return Ok((normalized, principal));
+        }
+        if !identity.directory && raw.trim().to_lowercase() != raw {
+            let legacy = hash_principal(config, "key", raw)?;
+            if let Some(principal) = identity.principal(&legacy) {
+                return Ok((legacy, principal));
+            }
+        }
+        Err(AuthorizationUnavailable)
+    }
+
     pub(crate) fn principal(&self) -> Result<String> {
         if let Some(principal) = self.scope.principal() {
             Ok(principal.to_owned())
         } else {
-            crate::storage::stdio_principal(&self.config)?.ok_or(AuthorizationUnavailable)
+            Ok(Self::resolve_stdio_principal(&self.config, &self.identity)?.0)
         }
     }
     /// `rows`: as for `request_prologue`.
@@ -1123,13 +1150,10 @@ impl PreparedReader {
         policy: &PolicyArtifact,
         principal_key: Option<&str>,
     ) -> Result<Option<&'a [u32]>> {
-        let key = if let Some(key) = principal_key {
-            key.to_owned()
+        let principal = if let Some(key) = principal_key {
+            identity.principal(key).ok_or(AuthorizationUnavailable)?
         } else {
-            crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?
-        };
-        let Some(principal) = identity.principal(&key) else {
-            return Err(AuthorizationUnavailable);
+            Self::resolve_stdio_principal(config, identity)?.1
         };
         // A namespace written open lets every admitted subject read every row of
         // the API's source; the principal and its checks above stay.

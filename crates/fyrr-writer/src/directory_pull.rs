@@ -643,7 +643,7 @@ pub(crate) fn corporate(config: &Config, email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };
-    let bad = |c: char| c.is_ascii_whitespace() || c.is_ascii_control();
+    let bad = |c: char| c.is_whitespace() || c.is_control();
     if local.is_empty()
         || domain.is_empty()
         || domain.contains('@')
@@ -1568,6 +1568,7 @@ mod tests {
             ("ada\n@example.test", false),
             ("ada@example\r.test", false),
             ("ada\0@example.test", false),
+            ("ada\u{00a0}@example.test", false),
             ("ada@other.test", false),
             ("ada", false),
         ] {

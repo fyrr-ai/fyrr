@@ -1344,16 +1344,32 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
         }
     }
     // Mixed-case/whitespace `stdio_user` hashes via `stdio_principal` to match
-    // normalized writer/directory keys.
+    // normalized writer/directory keys, and falls back to the raw legacy key on
+    // pre-upgrade non-directory artifacts until the writer republishes.
     config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
     config.identity.stdio_user = Some("  Alice@Example.TEST ".into());
     policy.settings.namespace.write_api.as_mut().unwrap().open = false;
+    identity.principals[0].tokens = vec![0];
     identity.principals[0].key =
         crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
-    identity.principals[0].tokens = vec![0];
-    let indexed = IndexedIdentity::from(identity);
+    let indexed = IndexedIdentity::from(identity.clone());
     assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, None).is_ok());
     assert!(PreparedReader::predicate(&config, &indexed, &policy, None).is_ok());
+
+    let mut legacy = identity.clone();
+    legacy.directory = false;
+    legacy.principals[0].key =
+        crate::storage::hash_principal(&config, "key", "  Alice@Example.TEST ").unwrap();
+    let legacy_indexed = IndexedIdentity::from(legacy.clone());
+    assert!(PreparedReader::principal_tokens(&config, &legacy_indexed, &policy, None).is_ok());
+    assert!(PreparedReader::predicate(&config, &legacy_indexed, &policy, None).is_ok());
+    // Directory-backed artifacts do not fall back to raw unnormalized keys.
+    legacy.directory = true;
+    let legacy_dir = IndexedIdentity::from(legacy);
+    assert_eq!(
+        PreparedReader::principal_tokens(&config, &legacy_dir, &policy, None),
+        Err(AuthorizationUnavailable)
+    );
 }
 
 /// The rows a principal holding the tokens `held` may read, by the rule

@@ -238,6 +238,12 @@ pub(crate) async fn build(
         cleared.retain(|entry| recovery.required.contains(entry));
         recovery.cleared.extend(cleared);
         if !pending(&recovery, policy).is_empty() {
+            // Validate group expansion on any newly verified member snapshots
+            // before clearing `{source}:members` and returning closed (open
+            // builds run `directory::expand` once inside `source_grants`).
+            for snapshot in verified_members.values() {
+                check_group_expansion(snapshot)?;
+            }
             return closed(config, configured, inputs, recovery);
         }
         // Every required read followed the copy: the gate opens, with
@@ -544,11 +550,9 @@ fn check_member_part(
     Ok(part)
 }
 
-/// Verifies uniqueness of user/group IDs and that the group graph expands
-/// within [`crate::directory::EXPANSION_LIMIT`] before a snapshot clears a
-/// recovery gate or enters `inputs`.
-fn check_snapshot_valid(snapshot: &PrincipalSnapshotPart) -> Result<()> {
-    check_unique_principals(snapshot)?;
+/// Verifies that the snapshot's group graph expands within
+/// [`crate::directory::EXPANSION_LIMIT`] without allocating user memberships.
+fn check_group_expansion(snapshot: &PrincipalSnapshotPart) -> Result<()> {
     let groups: BTreeMap<String, &[String]> = snapshot
         .groups
         .iter()
@@ -600,7 +604,7 @@ async fn member_input(
         )
         .await?;
         let snapshot = check_member_part(batch, envelope, payload, true)?;
-        check_snapshot_valid(&snapshot)?;
+        check_unique_principals(&snapshot)?;
         return Ok((
             input(
                 payload.snapshot_object.clone(),
@@ -626,7 +630,8 @@ async fn member_input(
                 if link.source_id == envelope.source_id
                     && link.rejection_generation == envelope.rejection_generation
                     && p.snapshot_id == payload.snapshot_id
-                    && p.part == part =>
+                    && p.part == part
+                    && !p.last =>
             {
                 parts.push(p);
                 previous = link.previous;
@@ -657,7 +662,7 @@ async fn member_input(
         snapshot.users.extend(part.users);
         snapshot.groups.extend(part.groups);
     }
-    check_snapshot_valid(&snapshot)?;
+    check_unique_principals(&snapshot)?;
     let batch = ConnectorBatch {
         schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
         source_id: envelope.source_id.clone(),
@@ -1074,12 +1079,21 @@ fn apply_container_grants_with_limit(
             }
         }
     }
-    // Direct pass: grant each container to every principal already holding one
-    // of its readers, and index any container-to-container edges for fixpoint
-    // propagation. Connector contracts currently admit only `usr:`/`grp:`
-    // readers, so `dependents` stays empty on normal batches.
+    // Index container-to-container edges up front; connector contracts admit
+    // only `usr:`/`grp:` readers, so `dependents` stays empty on flat grants
+    // and avoids pushing anything onto `pending` or `queued`.
     let mut dependents: std::collections::HashMap<&str, Vec<&str>> =
         std::collections::HashMap::new();
+    for (container, readers) in rules {
+        for reader in readers {
+            if reader != container && rules.contains_key(reader.as_str()) {
+                dependents
+                    .entry(reader.as_str())
+                    .or_default()
+                    .push(container.as_str());
+            }
+        }
+    }
     let mut pending: Vec<&str> = Vec::new();
     let mut queued: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for (container, readers) in rules {
@@ -1087,12 +1101,6 @@ fn apply_container_grants_with_limit(
         for reader in readers {
             if reader == container {
                 continue;
-            }
-            if rules.contains_key(reader.as_str()) {
-                dependents
-                    .entry(reader.as_str())
-                    .or_default()
-                    .push(container.as_str());
             }
             if let Some(holders) = by_token.get(reader.as_str()).cloned() {
                 for n in holders {
@@ -1103,7 +1111,8 @@ fn apply_container_grants_with_limit(
                 }
             }
         }
-        if added && queued.insert(container.as_str()) {
+        if added && dependents.contains_key(container.as_str()) && queued.insert(container.as_str())
+        {
             pending.push(container.as_str());
         }
     }
@@ -1736,6 +1745,24 @@ mod tests {
             read_at: chrono::DateTime::UNIX_EPOCH,
         };
         // A part of a principal snapshot in several parts.
+        let mut first_batch = batch.clone();
+        let snap_id = match &mut first_batch.body {
+            BatchBody::PrincipalSnapshot(part) => {
+                part.last = false;
+                part.snapshot_id.clone()
+            }
+            _ => unreachable!(),
+        };
+        let first_object = "members/newer-part0.json";
+        crate::secrets::put(
+            config,
+            store,
+            &Path::from(format!("{root}/{first_object}")),
+            &first_batch,
+            crate::secrets::SEAL_MAX,
+        )
+        .await
+        .unwrap();
         let mut first: PreparedEnvelope = fyrr_core::parse_contract(include_bytes!(
             "../../../fixtures/contracts/prepared-envelope/members.json"
         ))
@@ -1744,8 +1771,9 @@ mod tests {
         let EnvelopePayload::Members(part) = &mut first.payload else {
             unreachable!()
         };
-        part.snapshot_object = members.object.clone();
-        part.snapshot_digest = members.digest.clone();
+        part.snapshot_id = snap_id;
+        part.snapshot_object = first_object.into();
+        part.snapshot_digest = digest_json(&first_batch, Json::Contract);
         part.last = false;
         let mut second = batch.clone();
         if let BatchBody::PrincipalSnapshot(part) = &mut second.body {
