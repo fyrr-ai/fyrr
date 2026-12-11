@@ -179,7 +179,6 @@ pub(crate) async fn verify_deferred(
             deferred.unread.push(envelope.envelope_id.clone());
             Ok(None)
         }
-        Err(error) if error.is_storage_unavailable() => Err(error),
         Err(reason) => {
             reject(config, envelope, reason.as_str(), rejected).await?;
             deferred.refused.push(envelope.envelope_id.clone());

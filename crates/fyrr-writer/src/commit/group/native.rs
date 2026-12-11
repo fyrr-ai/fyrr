@@ -106,29 +106,34 @@ impl<'a> ContentWork<'a> {
             }
         }
         // On a warm commit (`deferred` is `Some` and `dataset` is `Some`),
-        // verify each content envelope's staged files before forming conflict
-        // groups so a refused/unread envelope neither splits an otherwise
-        // disjoint Update nor causes an extra group read, while keeping row
-        // scanning per-envelope inside `StepState::runs`.
-        let mut verified_fragments = BTreeMap::new();
-        let verified_content: Vec<&PreparedEnvelope> = if self.dataset.is_some()
+        // form and verify one `apply_staged` step at a time so no later step's
+        // staged file is verified before an earlier step commits, while keeping
+        // row scanning per-envelope inside `StepState::runs`.
+        if self.dataset.is_some()
             && let Some(deferred) = deferred
         {
-            let mut kept = Vec::with_capacity(content_envelopes.len());
-            for &envelope in content_envelopes {
-                lease.head().await?;
-                if let Some(fragments) =
-                    crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
-                {
-                    verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
-                    kept.push(envelope);
+            let api = config.namespace.settings.write_api.is_some();
+            let mut cursor = 0;
+            while cursor < content_envelopes.len() {
+                let (step, verified_fragments) = next_warm_step(
+                    config,
+                    lease,
+                    content_envelopes,
+                    &mut cursor,
+                    api,
+                    rejected,
+                    deferred,
+                )
+                .await?;
+                if step.is_empty() {
+                    continue;
                 }
+                self.apply_step(&step, verified_fragments, sequence, rejected)
+                    .await?;
             }
-            kept
-        } else {
-            content_envelopes.to_vec()
-        };
-        let groups = super::accept::content_groups(&verified_content);
+            return Ok(());
+        }
+        let groups = super::accept::content_groups(content_envelopes);
         let mut created = false;
         for group in groups {
             if group.is_empty() {
@@ -140,50 +145,11 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(Vec::new()).await?;
                 created = true;
             }
-            if let Some(ds) = &mut self.dataset {
-                // No two envelopes of a group name one root: each is applied to
-                // what the group found, and the group is one change of the dataset.
-                // A write of the API that reads what is stored (a condition, a
-                // patch, a filter write, an expected prior revision) depends on the
-                // writes before it: it is a change of its own, and so is each run
-                // of the others between such writes.
+            if self.dataset.is_some() {
                 let api = config.namespace.settings.write_api.is_some();
-                // A step reads the stored state once for each run of a page of
-                // roots (#1096), and each envelope writes its own rows, as before.
                 for step in api_steps(&group, api) {
-                    let mut roots = BTreeMap::<&str, Vec<String>>::new();
-                    let mut fragments = Vec::new();
-                    for run in crate::apply::StepState::runs(step) {
-                        lease.head().await?;
-                        let mut state = crate::apply::StepState::read(config, ds, run).await?;
-                        for envelope in run {
-                            lease.head().await?;
-                            let verified = verified_fragments.remove(envelope.envelope_id.as_str());
-                            let (changed, rows, narrowed) = crate::apply::content(
-                                config,
-                                ds,
-                                envelope,
-                                verified,
-                                &mut state,
-                                sequence,
-                                rejected,
-                                &mut self.written,
-                            )
-                            .await?;
-                            self.acl_changed |= narrowed;
-                            roots
-                                .entry(&envelope.source_id)
-                                .or_default()
-                                .extend(changed);
-                            fragments.extend(rows);
-                        }
-                    }
-                    roots.retain(|_, roots| !roots.is_empty());
-                    let keys = roots
-                        .iter()
-                        .map(|(source, roots)| crate::apply::keys_filter(source, roots))
-                        .collect();
-                    apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
+                    self.apply_step(step, BTreeMap::new(), sequence, rejected)
+                        .await?;
                 }
                 continue;
             }
@@ -220,7 +186,6 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(fragments).await?;
             }
         }
-        debug_assert!(verified_fragments.is_empty());
         // Every request of a first publication was refused: nothing exists to
         // publish, as when a first bulk is rejected.
         if created
@@ -230,6 +195,56 @@ impl<'a> ContentWork<'a> {
             self.dataset = None;
         }
         Ok(())
+    }
+
+    pub(super) async fn apply_step(
+        &mut self,
+        step: &[&PreparedEnvelope],
+        mut verified_fragments: BTreeMap<&str, Vec<lance::table::format::Fragment>>,
+        sequence: u64,
+        rejected: &mut Vec<String>,
+    ) -> Result<()> {
+        let config = self.config;
+        let lease = self.lease;
+        let Some(ds) = &mut self.dataset else {
+            return Ok(());
+        };
+        // A step reads the stored state once for each run of a page of
+        // roots (#1096), and each envelope writes its own rows, as before.
+        let mut roots = BTreeMap::<&str, Vec<String>>::new();
+        let mut fragments = Vec::new();
+        for run in crate::apply::StepState::runs(step) {
+            lease.head().await?;
+            let mut state = crate::apply::StepState::read(config, ds, run).await?;
+            for envelope in run {
+                lease.head().await?;
+                let verified = verified_fragments.remove(envelope.envelope_id.as_str());
+                let (changed, rows, narrowed) = crate::apply::content(
+                    config,
+                    ds,
+                    envelope,
+                    verified,
+                    &mut state,
+                    sequence,
+                    rejected,
+                    &mut self.written,
+                )
+                .await?;
+                self.acl_changed |= narrowed;
+                roots
+                    .entry(&envelope.source_id)
+                    .or_default()
+                    .extend(changed);
+                fragments.extend(rows);
+            }
+        }
+        debug_assert!(verified_fragments.is_empty());
+        roots.retain(|_, roots| !roots.is_empty());
+        let keys = roots
+            .iter()
+            .map(|(source, roots)| crate::apply::keys_filter(source, roots))
+            .collect();
+        apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await
     }
 
     /// The table as a first publication creates it: `fragments` over the
@@ -386,6 +401,113 @@ impl<'a> ContentWork<'a> {
         }
         Ok(())
     }
+}
+
+pub(super) type WarmStep<'a> = (
+    Vec<&'a PreparedEnvelope>,
+    BTreeMap<&'a str, Vec<lance::table::format::Fragment>>,
+);
+
+/// Builds the next warm `apply_staged` step from `content_envelopes[*cursor..]`,
+/// verifying each envelope's staged files only as its own step is about to run.
+/// Never carries a verified `Fragment` across an `apply_staged` commit: if a
+/// root-conflicting boundary envelope is peek-verified to see whether a later
+/// non-conflicting envelope can stay in the current step, a valid peek result
+/// is discarded so the next step verifies it fresh after this step commits.
+pub(super) async fn next_warm_step<'a>(
+    config: &Config,
+    lease: &LeaseGuard,
+    content_envelopes: &[&'a PreparedEnvelope],
+    cursor: &mut usize,
+    api: bool,
+    rejected: &mut Vec<String>,
+    deferred: &mut crate::apply::DeferredFiles,
+) -> Result<WarmStep<'a>> {
+    let mut step = Vec::new();
+    let mut verified_fragments = BTreeMap::new();
+    let mut keys = std::collections::BTreeSet::<(&str, &str)>::new();
+    while *cursor < content_envelopes.len() {
+        let envelope = content_envelopes[*cursor];
+        let EnvelopePayload::Content(payload) = &envelope.payload else {
+            *cursor += 1;
+            continue;
+        };
+        let env_reads_stored = api && reads_stored(envelope);
+        if step.is_empty() {
+            *cursor += 1;
+            lease.head().await?;
+            let Some(fragments) =
+                crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
+            else {
+                continue;
+            };
+            verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
+            step.push(envelope);
+            if env_reads_stored {
+                break;
+            }
+            keys.extend(
+                payload
+                    .documents
+                    .iter()
+                    .map(|d| (envelope.source_id.as_str(), d.root_id.as_str())),
+            );
+            continue;
+        }
+        if env_reads_stored {
+            break;
+        }
+        let root_conflicts = payload
+            .documents
+            .iter()
+            .any(|d| keys.contains(&(envelope.source_id.as_str(), d.root_id.as_str())));
+        if !root_conflicts {
+            *cursor += 1;
+            lease.head().await?;
+            if let Some(fragments) =
+                crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
+            {
+                keys.extend(
+                    payload
+                        .documents
+                        .iter()
+                        .map(|d| (envelope.source_id.as_str(), d.root_id.as_str())),
+                );
+                verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
+                step.push(envelope);
+            }
+            continue;
+        }
+        // Only peek-verify a root-conflicting boundary envelope if a later
+        // envelope before the next `reads_stored` barrier could still join this
+        // step when the boundary envelope is invalid/unread.
+        let later_can_join = content_envelopes[*cursor + 1..]
+            .iter()
+            .take_while(|later| !(api && reads_stored(later)))
+            .any(|later| {
+                let EnvelopePayload::Content(p) = &later.payload else {
+                    return false;
+                };
+                !p.documents
+                    .iter()
+                    .any(|d| keys.contains(&(later.source_id.as_str(), d.root_id.as_str())))
+            });
+        if !later_can_join {
+            break;
+        }
+        lease.head().await?;
+        if crate::apply::verify_deferred(config, envelope, rejected, deferred)
+            .await?
+            .is_none()
+        {
+            *cursor += 1;
+            continue;
+        }
+        // Valid boundary envelope: leave `*cursor` here and discard the peeked
+        // fragments so the next step verifies them fresh after this step commits.
+        break;
+    }
+    Ok((step, verified_fragments))
 }
 
 /// The changes of a group: one for a connector group; for the API, one for

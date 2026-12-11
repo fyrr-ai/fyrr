@@ -203,7 +203,7 @@ pub(crate) async fn commit_as(
         }
         return Ok(head.content.map_or(0, |p| p.lance_version));
     }
-    let content_changed = !applied.is_empty() || !lineage.transactions.is_empty();
+    let content_changed = !envelopes.is_empty() || !lineage.transactions.is_empty();
     let verify_start = std::time::Instant::now();
     let verified = match &dataset {
         Some(dataset) if content_changed => {
@@ -966,11 +966,13 @@ mod tests {
         let (valid_b, _) = staged_envelope(&config, staged_row(&config, "b", "rb", "good b")).await;
         let valid_b = chain_env(valid_b, "b", 1);
 
-        use std::os::unix::fs::PermissionsExt;
-        let can_forbid = published_a_files.iter().all(|p| {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).is_ok()
-                && std::fs::File::open(p).is_err()
-        });
+        let saved_a: Vec<_> = published_a_files
+            .iter()
+            .map(|p| (p.clone(), std::fs::read(p).unwrap()))
+            .collect();
+        for (p, _) in &saved_a {
+            std::fs::write(p, b"corrupt").unwrap();
+        }
         let mut out2 = Outcome::default();
         let res2 = commit_one(
             &config,
@@ -980,8 +982,8 @@ mod tests {
             &mut out2,
         )
         .await;
-        for p in &published_a_files {
-            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644));
+        for (p, bytes) in &saved_a {
+            std::fs::write(p, bytes).unwrap();
         }
         res2.unwrap();
         assert!(out2.rejected.contains(&bad_a.envelope_id));
@@ -989,42 +991,161 @@ mod tests {
             lease.head().await.unwrap().content.unwrap().sequence,
             before_head.content.unwrap().sequence + 1
         );
+        let published = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
+            .await
+            .unwrap();
+        let mut scan_b = published.scan();
+        scan_b.filter("root_id = 'rb'").unwrap();
+        let rows_b = scan_b.try_into_batch().await.unwrap();
+        assert_eq!(rows_b.num_rows(), 1);
+        assert_eq!(
+            crate::apply::strings(&rows_b, "searchable_text")
+                .unwrap()
+                .value(0),
+            "good b"
+        );
 
         // 3. First-pub API path (`verified_fragments: None`): transient
         // unreadability inside `apply::content` returns `StorageUnavailable`
-        // for retry instead of routing to `unread`.
-        let dataset = Dataset::open(&fyrr_reader::storage::dataset_uri(&config))
-            .await
-            .unwrap();
+        // for retry instead of routing to `unread`. Replacing the staged file
+        // with a directory yields `EISDIR` deterministically even as root.
         let api = fyrr_core::connector::API_SOURCE_ID;
         let (api_env, api_path) =
             staged_envelope(&config, staged_row(&config, api, "r1", "first")).await;
         let api_file = dataset_dir.join(&api_path);
-        if can_forbid {
-            let mut state = crate::apply::StepState::read(&config, &dataset, &[&api_env])
+        let saved_api = std::fs::read(&api_file).unwrap();
+        let mut state = crate::apply::StepState::read(&config, &published, &[&api_env])
+            .await
+            .unwrap();
+        std::fs::remove_file(&api_file).unwrap();
+        std::fs::create_dir(&api_file).unwrap();
+        let mut rej = Vec::new();
+        let mut written = crate::apply::Written::default();
+        let err = crate::apply::content(
+            &config,
+            &published,
+            &api_env,
+            None,
+            &mut state,
+            1,
+            &mut rej,
+            &mut written,
+        )
+        .await;
+        std::fs::remove_dir(&api_file).unwrap();
+        std::fs::write(&api_file, saved_api).unwrap();
+        assert_eq!(
+            err.err().map(WriterError::as_str),
+            Some("storage_unavailable")
+        );
+        assert!(rej.is_empty(), "{rej:?}");
+
+        // 4. Multi-group warm commit verifies a later group only after the
+        // earlier group commits (never reusing a pre-commit hash across an
+        // `apply_staged` write), both for `[X1, X2]` and `[X1, X2, Y]`.
+        let head = lease.head().await.unwrap();
+        let mut work = native::ContentWork::open(&config, &lease, &head, false)
+            .await
+            .unwrap();
+        let (x1, x1_path) = staged_envelope(&config, staged_row(&config, "g", "x", "v1")).await;
+        let (x2, x2_path) = staged_envelope(&config, staged_row(&config, "g", "x", "v2")).await;
+        let (_, x2_tampered) =
+            staged_envelope(&config, staged_row(&config, "g", "x", "tampered")).await;
+        let (x1, x2) = (chain_env(x1, "g", 1), chain_env(x2, "g", 2));
+        let mut cursor = 0;
+        let mut step_rej = Vec::new();
+        let mut step_def = crate::apply::DeferredFiles::default();
+        let batch_two = [&x1, &x2];
+        let (reads_step1, step1, frags1) = crate::prepare::STREAMED_DIGEST_READS
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let (step, frags) = native::next_warm_step(
+                    &config,
+                    &lease,
+                    &batch_two,
+                    &mut cursor,
+                    false,
+                    &mut step_rej,
+                    &mut step_def,
+                )
                 .await
                 .unwrap();
-            std::fs::set_permissions(&api_file, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let mut rej = Vec::new();
-            let mut written = crate::apply::Written::default();
-            let err = crate::apply::content(
-                &config,
-                &dataset,
-                &api_env,
-                None,
-                &mut state,
-                1,
-                &mut rej,
-                &mut written,
-            )
+                let reads = crate::prepare::STREAMED_DIGEST_READS.with(|r| r.borrow().clone());
+                (reads, step, frags)
+            })
             .await;
-            std::fs::set_permissions(&api_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-            assert_eq!(
-                err.err().map(WriterError::as_str),
-                Some("storage_unavailable")
-            );
-            assert!(rej.is_empty(), "{rej:?}");
-        }
+        assert_eq!(step1.len(), 1);
+        assert!(reads_step1.iter().any(|p| p.ends_with(&x1_path)));
+        assert!(
+            !reads_step1.iter().any(|p| p.ends_with(&x2_path)),
+            "later group must not be hashed before earlier group commits: {reads_step1:?}"
+        );
+        work.apply_step(&step1, frags1, 9, &mut step_rej)
+            .await
+            .unwrap();
+        // Swap X2's file after Step 1 committed with a readable file that has
+        // identical root_id/record_id/source_revision but tampered text.
+        std::fs::copy(dataset_dir.join(&x2_tampered), dataset_dir.join(&x2_path)).unwrap();
+        let (step2, _) = native::next_warm_step(
+            &config,
+            &lease,
+            &batch_two,
+            &mut cursor,
+            false,
+            &mut step_rej,
+            &mut step_def,
+        )
+        .await
+        .unwrap();
+        assert!(step2.is_empty(), "swapped X2 must be rejected after Step 1");
+        assert!(step_def.refused.contains(&x2.envelope_id));
+
+        // Same mid-commit swap when a non-conflicting Y follows X2 so X2 was
+        // peek-verified at the group boundary: peeked fragments are discarded
+        // and Step 2 re-verifies X2 fresh, rejecting the swap while applying Y.
+        let (p1, _) = staged_envelope(&config, staged_row(&config, "g2", "px", "p1")).await;
+        let (p2, p2_path) = staged_envelope(&config, staged_row(&config, "g2", "px", "p2")).await;
+        let (_, p2_tampered) =
+            staged_envelope(&config, staged_row(&config, "g2", "px", "p2-bad")).await;
+        let (py, _) = staged_envelope(&config, staged_row(&config, "g2", "py", "py-ok")).await;
+        let (p1, p2, py) = (
+            chain_env(p1, "g2", 1),
+            chain_env(p2, "g2", 2),
+            chain_env(py, "g2", 3),
+        );
+        let batch_three = [&p1, &p2, &py];
+        let mut cursor3 = 0;
+        let mut rej3 = Vec::new();
+        let mut def3 = crate::apply::DeferredFiles::default();
+        let (s1, f1) = native::next_warm_step(
+            &config,
+            &lease,
+            &batch_three,
+            &mut cursor3,
+            false,
+            &mut rej3,
+            &mut def3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].envelope_id, p1.envelope_id);
+        work.apply_step(&s1, f1, 9, &mut rej3).await.unwrap();
+        std::fs::copy(dataset_dir.join(&p2_tampered), dataset_dir.join(&p2_path)).unwrap();
+        let (s2, f2) = native::next_warm_step(
+            &config,
+            &lease,
+            &batch_three,
+            &mut cursor3,
+            false,
+            &mut rej3,
+            &mut def3,
+        )
+        .await
+        .unwrap();
+        assert!(def3.refused.contains(&p2.envelope_id));
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].envelope_id, py.envelope_id);
+        work.apply_step(&s2, f2, 9, &mut rej3).await.unwrap();
 
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
