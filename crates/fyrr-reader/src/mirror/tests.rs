@@ -688,6 +688,15 @@ async fn a_download_ends_and_is_cleaned_up_without_polling_the_flock() {
     for blob in [&finished, &cancelled] {
         assert!(blob.with_extension("download").exists());
     }
+    // A second task in the same process waits on the per-blob in-process mutex
+    // rather than polling the `.download` flock or global directory lock.
+    let waiter = tokio::spawn({
+        let ours = ours.clone();
+        let finished = finished.clone();
+        async move { ours.download_lock(&finished).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert!(!waiter.is_finished());
     let lock = ours.shared.lock.lock().await;
     let host = ours.host_lock().await.unwrap();
     let finish = tokio::spawn(finishing.finish());
@@ -703,6 +712,7 @@ async fn a_download_ends_and_is_cleaned_up_without_polling_the_flock() {
     drop(host);
     drop(lock);
     finish.await.unwrap().unwrap();
+    waiter.await.unwrap().unwrap().finish().await.unwrap();
     assert!(!finished.with_extension("download").exists());
     let started = std::time::Instant::now();
     while cancelled.with_extension("download").exists() {
@@ -716,6 +726,11 @@ async fn a_download_ends_and_is_cleaned_up_without_polling_the_flock() {
         theirs.shared.test.host_polls.load(Ordering::SeqCst),
         0,
         "a task of this process polled the flock"
+    );
+    assert_eq!(
+        ours.shared.test.download_polls.load(Ordering::SeqCst),
+        0,
+        "a same-process waiter polled the per-blob download flock"
     );
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1022,16 +1037,25 @@ async fn retired_request_drops_schedule_one_sweep() {
     let (_, lease) = pinned(&mirror, &[file_ref("data/file.lance", b"data")]).await;
     let first = lease.request().unwrap();
     let last = lease.request().unwrap();
+    assert_eq!(mirror.requests(), 2);
     lease.retire();
     drop(first);
+    assert_eq!(mirror.requests(), 1);
     assert!(
         !lease.sweep_requested.load(Ordering::SeqCst),
         "a drop while the lease flock is held cannot consume final cleanup"
     );
     lease.release(true);
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert_eq!(
+        mirror.shared.test.sweep_runs.load(Ordering::SeqCst),
+        0,
+        "release must not spawn a wasted sweep while a request still holds the lease flock"
+    );
     mirror.evict_unpinned().await.unwrap();
     assert!(blob.exists(), "the remaining request still pins the blob");
     drop(last);
+    assert_eq!(mirror.requests(), 0);
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while blob.exists() {
             tokio::task::yield_now().await;
@@ -1449,7 +1473,12 @@ mod latency {
         for file in &files {
             let path = Path::from(format!("dataset.lance/{}", file.path));
             let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
-            assert!(mirror.verified_file(&blob).await.unwrap());
+            assert!(
+                mirror
+                    .verified_file(&blob, Some(&file.digest))
+                    .await
+                    .unwrap()
+            );
             assert!(blob.with_extension("checksum").exists());
         }
         assert_eq!(blob_bytes(&directory), 400);
@@ -1864,7 +1893,21 @@ async fn data_ranges_fetch_only_the_pages_they_lack() {
         (2, 3 * 4096),
         "only the two missing pages"
     );
+    // A cold span checks `.map` first and issues no `.sparse` pread when all
+    // entries are absent; reading the warm span afterwards reads `.sparse`.
+    f.mirror.shared.test.sparse_reads.store(0, Ordering::SeqCst);
     assert_eq!(f.read(90_000..100_000).await.unwrap(), expected[90_000..]);
+    assert_eq!(
+        f.mirror.shared.test.sparse_reads.load(Ordering::SeqCst),
+        0,
+        "cold span must not pread .sparse before checking .map"
+    );
+    assert_eq!(f.read(90_000..100_000).await.unwrap(), expected[90_000..]);
+    assert_eq!(
+        f.mirror.shared.test.sparse_reads.load(Ordering::SeqCst),
+        1,
+        "warm span reads .sparse once"
+    );
     assert_eq!(
         f.mirror.totals().bytes,
         3 * 4096 + (100_000 - 21 * 4096),
@@ -2097,23 +2140,31 @@ async fn pages_of_a_new_map_generation_are_verified_again() {
     );
 }
 
-/// A complete copy that fails verification is downloaded again whole by the
-/// next read of a new process, also when the mirror's free room is less than
-/// its size: its own room is released first.
+/// A complete copy that fails verification (corrupted bytes or a legacy
+/// 64-byte flat-SHA256 `.checksum`) is downloaded again whole by the next read
+/// of a new process, also when the mirror's free room is less than its size:
+/// its own room is released first.
 #[tokio::test]
 async fn a_damaged_complete_file_is_downloaded_again() {
-    for (name, max_bytes) in [
-        ("pages-damaged-blob", 1 << 20),
-        ("pages-damaged-tight", 150_000),
+    for (name, max_bytes, legacy_checksum) in [
+        ("pages-damaged-blob", 1 << 20, false),
+        ("pages-damaged-tight", 150_000, false),
+        ("pages-legacy-checksum", 1 << 20, true),
     ] {
         let f = PagedFixture::new(name, max_bytes).await;
         f.mirror.prewarm(f.source.clone(), &f.files).await.unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&f.blob)
-            .unwrap()
-            .write_all(b"rot")
-            .unwrap();
+        let expected = PagedFixture::bytes(0);
+        if legacy_checksum {
+            let checksum = f.blob.with_extension("checksum");
+            std::fs::write(&checksum, hex::encode(Sha256::digest(&expected))).unwrap();
+        } else {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&f.blob)
+                .unwrap()
+                .write_all(b"rot")
+                .unwrap();
+        }
         // A new process verifies the complete file before trusting it.
         let restarted = Arc::new({
             let mut restarted = MirrorStore::new(f.directory.clone(), max_bytes).unwrap();
@@ -2123,7 +2174,6 @@ async fn a_damaged_complete_file_is_downloaded_again() {
         });
         let (restarted, _lease) = pinned(&restarted, &f.files).await;
         let store = restarted.wrap("s3$bucket", f.source.clone());
-        let expected = PagedFixture::bytes(0);
         for range in [0..10_usize, 5_000..5_010, 90_000..90_100] {
             assert_eq!(
                 store
@@ -2141,7 +2191,10 @@ async fn a_damaged_complete_file_is_downloaded_again() {
             "{name}: one whole download heals it"
         );
         assert!(!f.exists("sparse"), "{name}");
-        assert!(restarted.verified_file(&f.blob).await.unwrap(), "{name}");
+        assert!(
+            restarted.verified_file(&f.blob, None).await.unwrap(),
+            "{name}"
+        );
     }
 }
 
@@ -2474,7 +2527,7 @@ async fn a_repaired_copy_never_takes_the_inode_a_waiting_reader_checked() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     let mut proof = MirrorStore::private_file(&checksum, true).unwrap();
-    write!(proof, "{}", hex::encode(Sha256::digest(&longer))).unwrap();
+    write!(proof, "{}", fyrr_core::pages::digest(&longer)).unwrap();
     drop(proof);
     std::fs::rename(published, &f.blob).unwrap();
     for spare in spares {
@@ -3180,7 +3233,7 @@ async fn an_interrupted_read_does_not_fail_the_verification() {
         .test
         .data_read_interrupted
         .store(true, Ordering::SeqCst);
-    assert!(mirror.verified_file(&blob).await.unwrap());
+    assert!(mirror.verified_file(&blob, None).await.unwrap());
     assert!(
         !mirror
             .shared
@@ -3190,6 +3243,11 @@ async fn an_interrupted_read_does_not_fail_the_verification() {
         "it was interrupted"
     );
     assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 1);
+    assert!(
+        !crate::sync::lock(&Verifications::shared().files)
+            .contains_key(&std::path::absolute(&blob).unwrap()),
+        "completed verification entry must be removed from the shared map"
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -3203,14 +3261,17 @@ async fn callers_after_a_failed_verification_share_one_retry() {
         .test
         .checksum_read_fails
         .store(true, Ordering::SeqCst);
-    assert!(mirror.verified_file(&blob).await.is_err());
+    assert!(mirror.verified_file(&blob, None).await.is_err());
     mirror
         .shared
         .test
         .checksum_read_fails
         .store(false, Ordering::SeqCst);
     let before = mirror.shared.test.digests.load(Ordering::SeqCst);
-    let (first, second) = tokio::join!(mirror.verified_file(&blob), mirror.verified_file(&blob));
+    let (first, second) = tokio::join!(
+        mirror.verified_file(&blob, None),
+        mirror.verified_file(&blob, None)
+    );
     assert!(first.unwrap() && second.unwrap());
     assert_eq!(
         mirror.shared.test.digests.load(Ordering::SeqCst) - before,
@@ -3238,7 +3299,7 @@ async fn a_corrupt_file_fails_every_verification() {
         .test
         .data_read_interrupted
         .store(true, Ordering::SeqCst);
-    assert!(!mirror.verified_file(&blob).await.unwrap());
+    assert!(!mirror.verified_file(&blob, None).await.unwrap());
     assert!(
         !mirror
             .shared
@@ -3248,10 +3309,28 @@ async fn a_corrupt_file_fails_every_verification() {
         "the read was interrupted"
     );
     assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 1);
-    // The verdict is kept: the later ones answer it again.
+    // The negative verdict is memoized for the same corrupt `(fingerprint, checksum)`:
+    // repeated checks fail without re-hashing under `populate`'s global lock.
     for _ in 0..3 {
-        assert!(!mirror.verified_file(&blob).await.unwrap());
+        assert!(!mirror.verified_file(&blob, None).await.unwrap());
     }
+    assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 1);
+    // Once replaced with matching bytes, the stale negative memo is replaced,
+    // verification succeeds, and the completed `Ok(Some(_))` entry is removed.
+    let valid = std::fs::read(&blob).unwrap();
+    let checksum_path = blob.with_extension("checksum");
+    let valid_digest = crate::file_digest::page_tree(&mut std::io::Cursor::new(&valid)).unwrap();
+    let mut writable_checksum = std::fs::metadata(&checksum_path).unwrap().permissions();
+    writable_checksum.set_mode(0o600);
+    std::fs::set_permissions(&checksum_path, writable_checksum).unwrap();
+    std::fs::write(&checksum_path, valid_digest.as_bytes()).unwrap();
+    assert!(mirror.verified_file(&blob, None).await.unwrap());
+    assert_eq!(mirror.shared.test.digests.load(Ordering::SeqCst), 2);
+    assert!(
+        !crate::sync::lock(&Verifications::shared().files)
+            .contains_key(&std::path::absolute(&blob).unwrap()),
+        "completed Ok(true) verification entry must be removed from the shared map"
+    );
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -3366,7 +3445,7 @@ async fn a_download_cancelled_mid_body_keeps_nothing() {
         PagedFixture::bytes(3)
     );
     assert_eq!(mirror.totals().requests - before, 1);
-    assert!(mirror.verified_file(&blob).await.unwrap());
+    assert!(mirror.verified_file(&blob, None).await.unwrap());
     assert_eq!(blob_bytes(&directory), PAGED_SIZE as u64);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -3595,4 +3674,699 @@ async fn a_mirror_keeps_its_directory_when_a_symlink_above_it_is_retargeted() {
     let again = bound_mirror(&first.join("cache"), 1000);
     assert!(Arc::new(again.expecting(&other)).pin().await.is_err());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Dropping the last `Usage` handle for a directory removes its entry from
+/// `by_watch` and releases the underlying kernel `inotify` watch descriptor.
+#[test]
+fn dropping_usage_releases_its_inotify_watch() {
+    let directory = temporary_directory("inotify-drop");
+    let mirror = bound_mirror(&directory, 1024);
+    assert_eq!(mirror.used_bytes().unwrap(), 0);
+    let wd = watch::watch_descriptor(&mirror.shared.usage)
+        .expect("used_bytes should register an inotify watch");
+    assert!(watch::watch_is_tracked(wd));
+    drop(mirror);
+    assert!(
+        !watch::watch_is_tracked(wd),
+        "dropping Usage must remove its watch from by_watch"
+    );
+    assert!(
+        watch::watch_is_removed_from_kernel(wd),
+        "dropping Usage must remove the kernel inotify watch"
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// `get_ranges` respects `range::GAP_PAGES` (64 KiB) coalescing instead of
+/// `object_store`'s 1 MiB default, handles empty and out-of-order inputs, and
+/// serves both paged and warm `.blob` hits without extra remote requests.
+#[tokio::test]
+async fn get_ranges_respects_page_gap_coalescing_order_and_empty_input() {
+    const SIZE: usize = 300_000;
+    let directory = temporary_directory("get-ranges");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/wide.lance");
+    let expected: Vec<u8> = (0..SIZE)
+        .map(|i| u8::try_from((i * 13) % 251).unwrap())
+        .collect();
+    source.put(&path, expected.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/wide.lance", &expected)];
+    let (mirror, _lease) = pinned(&mirror, &files).await;
+    let store = mirror.wrap("s3$bucket", source.clone());
+
+    // Empty input issues no requests and no hits.
+    assert!(store.get_ranges(&path, &[]).await.unwrap().is_empty());
+    assert_eq!(mirror.totals(), IoSnapshot::default());
+
+    // Ranges < 64 KiB apart coalesce into 1 remote request.
+    let close = store
+        .get_ranges(&path, &[0..100, 40_000..40_100])
+        .await
+        .unwrap();
+    assert_eq!(close[0], expected[0..100]);
+    assert_eq!(close[1], expected[40_000..40_100]);
+    assert_eq!(mirror.totals().requests, 1);
+
+    // Ranges > 64 KiB apart are NOT merged into a 150 KiB GET: 2 requests of 1 page each.
+    let before = mirror.totals();
+    let far = store
+        .get_ranges(&path, &[100_000..100_100, 250_000..250_100])
+        .await
+        .unwrap();
+    assert_eq!(far[0], expected[100_000..100_100]);
+    assert_eq!(far[1], expected[250_000..250_100]);
+    assert_eq!(mirror.totals().requests - before.requests, 2);
+    assert_eq!(mirror.totals().bytes - before.bytes, 2 * range::PAGE);
+
+    // Out-of-order, overlapping and duplicate ranges on warm pages preserve order with 1 hit.
+    let before = mirror.totals();
+    let queries = [250_000..250_100, 0..100, 50..150, 0..100];
+    let warm = store.get_ranges(&path, &queries).await.unwrap();
+    for (range, got) in queries.iter().zip(warm) {
+        assert_eq!(
+            got,
+            expected[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+        );
+    }
+    assert_eq!(mirror.totals().requests - before.requests, 0);
+    assert_eq!(mirror.totals().hits - before.hits, 1);
+
+    // After prewarm, the warm `.blob` fast path serves all ranges in 1 hit too.
+    mirror.prewarm(source, &files).await.unwrap();
+    let before = mirror.totals();
+    let blob_got = store.get_ranges(&path, &queries).await.unwrap();
+    for (range, got) in queries.iter().zip(blob_got) {
+        assert_eq!(
+            got,
+            expected[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+        );
+    }
+    assert_eq!(mirror.totals().requests - before.requests, 0);
+    assert_eq!(mirror.totals().hits - before.hits, 1);
+    assert!(store.get_ranges(&path, &[]).await.unwrap().is_empty());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// `list_with_offset` forwards directly to the inner store's `list_with_offset`
+/// (not `list`) and records the same request counter as `list`.
+#[tokio::test]
+async fn list_with_offset_forwards_to_inner_and_accounts_requests() {
+    #[derive(Debug)]
+    struct ListRecorder {
+        inner: Arc<object_store::memory::InMemory>,
+        list_calls: AtomicU64,
+        list_with_offset_calls: AtomicU64,
+    }
+    impl Display for ListRecorder {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            f.write_str("list recorder")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for ListRecorder {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list(prefix)
+        }
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, Result<ObjectMeta>> {
+            self.list_with_offset_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_with_offset(prefix, offset)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+        async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    let directory = temporary_directory("list-with-offset");
+    let mirror = bound_mirror(&directory, 1024);
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    for name in ["a", "b", "c"] {
+        inner.put(&Path::from(name), "x".into()).await.unwrap();
+    }
+    let recorder = Arc::new(ListRecorder {
+        inner,
+        list_calls: AtomicU64::new(0),
+        list_with_offset_calls: AtomicU64::new(0),
+    });
+    let store = mirror.wrap("s3$bucket", recorder.clone());
+    let listed: Vec<String> = store
+        .list_with_offset(None, &Path::from("a"))
+        .map(|item| item.unwrap().location.to_string())
+        .collect()
+        .await;
+    assert_eq!(listed, vec!["b", "c"]);
+    assert_eq!(recorder.list_with_offset_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(recorder.list_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mirror.totals().requests, 1);
+    assert_eq!(mirror.counters().requests, 1);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Concurrent cold page misses on overlapping runs issue one remote range GET,
+/// cancelling one waiter does not stall or poison siblings, and errors are
+/// never cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_page_misses_coalesce_and_survive_cancellation_and_errors() {
+    let directory = temporary_directory("page-single-flight");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let expected = PagedFixture::bytes(9);
+    inner.put(&path, expected.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/f.lance", &expected)];
+    let (mirror, _lease) = pinned(&mirror, &files).await;
+
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let fail_next = Arc::new(AtomicBool::new(false));
+    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner.clone()).on_get({
+        let gate_rx = gate_rx.clone();
+        let entered = entered.clone();
+        let fail_next = fail_next.clone();
+        move |inner, location, options| {
+            let mut gate_rx = gate_rx.clone();
+            let entered = entered.clone();
+            let fail_next = fail_next.clone();
+            async move {
+                entered.notify_one();
+                let _ = gate_rx.wait_for(|open| *open).await;
+                if fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Generic {
+                        store: "test",
+                        source: "transient".into(),
+                    });
+                }
+                inner.get_opts(&location, options).await
+            }
+        }
+    }));
+    let store = mirror.wrap("s3$bucket", hooked.clone());
+
+    // 1. Overlapping cold misses coalesce into one remote GET.
+    let initiator = tokio::spawn({
+        let (store, path) = (store.clone(), path.clone());
+        async move { store.get_range(&path, 0..8192).await }
+    });
+    // Wait until the wide run is in flight, then launch overlapping siblings.
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("initiator entered get");
+    let sibling_ranges = [0..4096_u64, 4096..8192, 100..200];
+    let mut siblings = Vec::new();
+    for range in &sibling_ranges {
+        let (store, path, range) = (store.clone(), path.clone(), range.clone());
+        siblings.push(tokio::spawn(
+            async move { store.get_range(&path, range).await },
+        ));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    gate_tx.send_replace(true);
+    assert_eq!(initiator.await.unwrap().unwrap(), expected[0..8192]);
+    for (range, task) in sibling_ranges.into_iter().zip(siblings) {
+        let got = task.await.unwrap().unwrap();
+        assert_eq!(
+            got,
+            expected[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+        );
+    }
+    assert_eq!(mirror.totals().requests, 1, "one coalesced remote GET");
+    assert!(crate::sync::lock(&mirror.shared.page_fetches).is_empty());
+
+    // 2. Cancelling the initiator does not stall or poison a sibling waiter.
+    gate_tx.send_replace(false);
+    let before = mirror.totals().requests;
+    let first = tokio::spawn({
+        let (store, path) = (store.clone(), path.clone());
+        async move { store.get_range(&path, 20_000..24_096).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("first entered get");
+    let sibling = tokio::spawn({
+        let (store, path) = (store.clone(), path.clone());
+        async move { store.get_range(&path, 20_100..20_200).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    gate_tx.send_replace(true);
+    assert_eq!(sibling.await.unwrap().unwrap(), expected[20_100..20_200]);
+    assert_eq!(mirror.totals().requests - before, 1);
+    assert!(crate::sync::lock(&mirror.shared.page_fetches).is_empty());
+
+    // 3. Errors are never cached: a retry after failure succeeds.
+    let before = mirror.totals().requests;
+    fail_next.store(true, Ordering::SeqCst);
+    assert!(store.get_range(&path, 40_000..44_096).await.is_err());
+    assert!(crate::sync::lock(&mirror.shared.page_fetches).is_empty());
+    assert_eq!(
+        store.get_range(&path, 40_000..44_096).await.unwrap(),
+        expected[40_000..44_096]
+    );
+    assert_eq!(mirror.totals().requests - before, 2);
+
+    // 4. Cancelling the sole cold GET (before any `.map` exists) cancels the
+    // in-flight fetch immediately so a subsequent sweep is never undone by a
+    // late write creating stale `.map`/`.sparse` files.
+    let path_b = Path::from("dataset.lance/data/abandoned-cold.lance");
+    let expected_b = PagedFixture::bytes(9);
+    inner.put(&path_b, expected_b.clone().into()).await.unwrap();
+    let files_b = vec![
+        file_ref("data/f.lance", &expected),
+        file_ref("data/abandoned-cold.lance", &expected_b),
+    ];
+    let (mirror_b, lease_b) = pinned(&mirror, &files_b).await;
+    let store_b = mirror_b.wrap("s3$bucket", hooked.clone());
+    gate_tx.send_replace(false);
+    let abandoned = tokio::spawn({
+        let (store_b, path_b) = (store_b.clone(), path_b.clone());
+        async move { store_b.get_range(&path_b, 0..4096).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("abandoned entered get");
+    abandoned.abort();
+    assert!(abandoned.await.unwrap_err().is_cancelled());
+    assert!(crate::sync::lock(&mirror_b.shared.page_fetches).is_empty());
+    drop(lease_b);
+    mirror_b.evict_unpinned().await.unwrap();
+    gate_tx.send_replace(true);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let blob_b = directory.join(
+        mirror_b
+            .blob_name("s3$bucket", path_b.as_ref())
+            .expect("blob name"),
+    );
+    assert!(
+        !blob_b.with_extension("map").exists() && !blob_b.with_extension("sparse").exists(),
+        "abandoned cold GET must not create .map/.sparse after cancel and sweep"
+    );
+    // 5. `plan_avoiding` never bridges across an active in-flight page run.
+    assert_eq!(
+        MirrorStore::plan_avoiding(&[0, 2], &[(1, 2)]),
+        vec![(0, 1), (2, 3)]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Long ETags (> 94 bytes) still cache pages on disk using a distinct hashed
+/// header marker, unlinked page files are never recorded in `verified_pages`,
+/// and eviction/map size arithmetic saturates instead of overflowing.
+#[tokio::test]
+async fn long_etags_cache_pages_and_guard_unlinked_pages_and_eviction_overflow() {
+    // 1. Long ETag round-trip and non-collision with inline ETag holding the raw SHA-256 bytes.
+    let long_etag = vec![b'e'; 120];
+    let hashed = range::HeaderTag::from_raw(&long_etag);
+    let inline_digest = range::HeaderTag::from_raw(&Sha256::digest(&long_etag));
+    assert_ne!(hashed, inline_digest);
+    let generation = [7_u8; 16];
+    let encoded = MirrorStore::header(PAGED_SIZE as u64, generation, &hashed);
+    let (decoded_gen, decoded_tag) =
+        MirrorStore::parse_header(&encoded, PAGED_SIZE as u64).unwrap();
+    assert_eq!(decoded_gen, generation);
+    assert_eq!(decoded_tag, hashed);
+    assert_ne!(decoded_tag, inline_digest);
+
+    // 2. End-to-end paged caching with a 120-byte ETag, plus mismatch detection.
+    let directory = temporary_directory("long-etag");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let expected = PagedFixture::bytes(4);
+    inner.put(&path, expected.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/f.lance", &expected)];
+    let (mirror, _lease) = pinned(&mirror, &files).await;
+    let etag = Arc::new(std::sync::Mutex::new(format!("\"{}\"", "a".repeat(120))));
+    let hooked = Arc::new(crate::storage::hooked::Hooked::new(inner).on_get({
+        let etag = etag.clone();
+        move |inner, location, options| {
+            let etag = etag.clone();
+            async move {
+                let mut result = inner.get_opts(&location, options).await?;
+                result.meta.e_tag = Some(crate::sync::lock(&etag).clone());
+                Ok(result)
+            }
+        }
+    }));
+    let store = mirror.wrap("s3$bucket", hooked.clone());
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    assert_eq!(
+        store.get_range(&path, 0..100).await.unwrap(),
+        expected[0..100]
+    );
+    assert!(blob.with_extension("map").exists() && blob.with_extension("sparse").exists());
+    assert_eq!(mirror.totals().requests, 1);
+    assert_eq!(
+        store.get_range(&path, 0..100).await.unwrap(),
+        expected[0..100]
+    );
+    assert_eq!(mirror.totals().requests, 1, "long ETag must hit disk cache");
+    assert_eq!(mirror.totals().hits, 1);
+
+    // 3. Guard `store_pages` against unlinked page files: never insert into `verified_pages`.
+    let opened = MirrorStore::open_pages(&blob, PAGED_SIZE as u64)
+        .unwrap()
+        .unwrap();
+    {
+        let _locked = mirror.locked().await.unwrap();
+        mirror.remove_pages(&blob).unwrap();
+    }
+    assert!(!crate::sync::lock(&mirror.shared.verified_pages).contains_key(&blob));
+    mirror
+        .store_pages(
+            &blob,
+            &opened,
+            &range::Fetched {
+                first: 1,
+                end: 2,
+                size: PAGED_SIZE as u64,
+                bytes: axum::body::Bytes::copy_from_slice(&expected[4096..8192]),
+            },
+        )
+        .unwrap();
+    assert!(
+        !crate::sync::lock(&mirror.shared.verified_pages).contains_key(&blob),
+        "unlinked pages must never re-populate verified_pages"
+    );
+
+    // Changing the long ETag fails closed and drops pages.
+    assert_eq!(
+        store.get_range(&path, 0..100).await.unwrap(),
+        expected[0..100]
+    );
+    *crate::sync::lock(&etag) = format!("\"{}\"", "b".repeat(120));
+    assert!(store.get_range(&path, 8192..8200).await.is_err());
+    assert!(!blob.with_extension("map").exists());
+
+    // 4. Saturating eviction and map size arithmetic never overflow on extreme inputs.
+    assert!(!mirror.pages_fit(u64::MAX));
+    assert!(MirrorStore::map_len(u64::MAX) > 0);
+    // Put a counted file on disk so `used > 0` enters the eviction loop with `incoming = u64::MAX`.
+    let dummy = directory.join(format!("{}.blob", "c".repeat(64)));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&dummy)
+        .unwrap()
+        .write_all(b"counted")
+        .unwrap();
+    let _locked = mirror.locked().await.unwrap();
+    assert!(!mirror.make_room_by_eviction(u64::MAX).unwrap());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A remote object with the exact same length as `Expected.size` but tampered
+/// bytes fails download, prewarm, and whole-file pass-through with
+/// `storage_unavailable`, publishes no `.blob`/`.checksum`/`.partial`, and
+/// never serves the tampered bytes.
+#[tokio::test]
+async fn a_tampered_remote_object_of_the_expected_size_is_refused_and_never_published() {
+    let directory = temporary_directory("tampered-remote");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let authentic = content(10_000);
+    let mut tampered = authentic.clone();
+    tampered[5_000] ^= 0xff;
+    assert_eq!(authentic.len(), tampered.len());
+    source.put(&path, tampered.clone().into()).await.unwrap();
+    let files = vec![file_ref("data/f.lance", &authentic)];
+    let (pinned_mirror, _lease) = pinned(&mirror, &files).await;
+    let store = pinned_mirror.wrap("s3$bucket", source.clone());
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+
+    // 1. Whole-file read into mirror fails closed with `storage_unavailable`.
+    let err = store.get(&path).await.unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable, got {err}"
+    );
+    assert!(!blob.exists());
+    assert!(!blob.with_extension("partial").exists());
+    assert!(!blob.with_extension("checksum").exists());
+
+    // 2. Prewarm fails with `StorageUnavailable`, not `MirrorCapacityExhausted`.
+    assert_eq!(
+        pinned_mirror.prewarm(source.clone(), &files).await,
+        Err(StorageUnavailable)
+    );
+    assert!(!blob.exists());
+    assert!(!blob.with_extension("partial").exists());
+    assert!(!blob.with_extension("checksum").exists());
+
+    // 3. Whole-file pass-through (`max_bytes == 0`) refuses the final chunk
+    // even when a consumer stops at the declared length without polling EOF.
+    let zero_dir = temporary_directory("tampered-passthrough");
+    let zero_mirror = bound_mirror(&zero_dir, 0);
+    let zero_handle = zero_mirror.expecting(&files);
+    let zero_store = zero_handle.wrap("s3$bucket", source.clone());
+    let mut stream = zero_store.get(&path).await.unwrap().into_stream();
+    let mut read = 0usize;
+    let mut stream_err = None;
+    while read < authentic.len() {
+        match stream.next().await {
+            Some(Ok(chunk)) => read += chunk.len(),
+            Some(Err(err)) => {
+                stream_err = Some(err);
+                break;
+            }
+            None => break,
+        }
+    }
+    let err = stream_err.expect("tampered pass-through must fail before yielding all bytes");
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable on stream pass-through, got {err}"
+    );
+    assert!(read < authentic.len());
+
+    // 4. Local filesystem pass-through (`GetResultPayload::File`) verifies the
+    // bytes actually read, refusing both a tampered file and an in-place
+    // overwrite of the same inode after `get()`, and serves authentic bytes.
+    let local_root = temporary_directory("tampered-local-passthrough");
+    std::fs::create_dir_all(&local_root).unwrap();
+    let local_source =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(&local_root).unwrap());
+    local_source
+        .put(&path, tampered.clone().into())
+        .await
+        .unwrap();
+    let local_zero = zero_handle.wrap("s3$bucket", local_source.clone());
+    let err = async { local_zero.get(&path).await?.bytes().await }
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable on local pass-through, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
+    let pending = local_zero.get(&path).await.unwrap();
+    let disk_path = local_root.join(path.as_ref());
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&disk_path)
+        .unwrap()
+        .write_all(&tampered)
+        .unwrap();
+    let err = pending.bytes().await.unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable after in-place inode overwrite, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
+    let truncated = local_zero.get(&path).await.unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&disk_path)
+        .unwrap()
+        .set_len((authentic.len() / 2) as u64)
+        .unwrap();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), truncated.bytes())
+        .await
+        .expect("truncated local pass-through must terminate, not loop")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable after in-place truncation, got {err}"
+    );
+    local_source
+        .put(&path, authentic.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        local_zero.get(&path).await.unwrap().bytes().await.unwrap(),
+        authentic
+    );
+    std::fs::remove_dir_all(local_root).unwrap();
+    std::fs::remove_dir_all(zero_dir).unwrap();
+
+    // 5. Paged `get_ranges` covering the whole file (`0..size`) verifies the
+    // digest, fails closed, and drops cached pages on mismatch.
+    let paged_dir = temporary_directory("tampered-paged-ranges");
+    let mut paged_mirror = bound_mirror(&paged_dir, 1 << 20);
+    Arc::get_mut(&mut Arc::get_mut(&mut paged_mirror).unwrap().shared)
+        .unwrap()
+        .whole_bytes = 0;
+    let (paged_pinned, _paged_lease) = pinned(&paged_mirror, &files).await;
+    let paged_store = paged_pinned.wrap("s3$bucket", source.clone());
+    let paged_blob = paged_dir.join(paged_mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let whole = 0..authentic.len() as u64;
+    let err = paged_store
+        .get_ranges(&path, std::slice::from_ref(&whole))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("storage_unavailable"),
+        "expected storage_unavailable on paged whole-file get_ranges, got {err}"
+    );
+    assert!(!paged_blob.with_extension("map").exists());
+    assert!(!paged_blob.with_extension("sparse").exists());
+
+    // 6. Restoring authentic bytes succeeds on both mirror download and paged `get_ranges`.
+    source.put(&path, authentic.clone().into()).await.unwrap();
+    assert_eq!(
+        paged_store
+            .get_ranges(&path, std::slice::from_ref(&whole))
+            .await
+            .unwrap(),
+        vec![axum::body::Bytes::from(authentic.clone())]
+    );
+    std::fs::remove_dir_all(paged_dir).unwrap();
+    assert_eq!(
+        store.get(&path).await.unwrap().bytes().await.unwrap(),
+        authentic
+    );
+    assert!(blob.exists() && blob.with_extension("checksum").exists());
+    assert!(
+        pinned_mirror
+            .verified_file(&blob, Some(&files[0].digest))
+            .await
+            .unwrap()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A previously cached and verified `.blob` for `(path, size, digest_A)` is
+/// rejected when a handle states `(path, size, digest_B)`: neither
+/// `shared.verified` nor process-wide `Verifications::shared()` accepts the
+/// wrong digest, and reading discards the stale copy instead of serving it.
+#[tokio::test]
+async fn a_cached_blob_of_another_digest_is_rejected_by_shared_and_process_verifications() {
+    let directory = temporary_directory("cached-digest-mismatch");
+    let mirror = bound_mirror(&directory, 1 << 20);
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let path = Path::from("dataset.lance/data/f.lance");
+    let bytes_a = vec![0x11_u8; 10_000];
+    let bytes_b = vec![0x22_u8; 10_000];
+    let ref_a = file_ref("data/f.lance", &bytes_a);
+    let ref_b = file_ref("data/f.lance", &bytes_b);
+    assert_eq!(ref_a.size_bytes, ref_b.size_bytes);
+    assert_ne!(ref_a.digest, ref_b.digest);
+
+    source.put(&path, bytes_a.clone().into()).await.unwrap();
+    let handle_a = mirror.expecting(std::slice::from_ref(&ref_a));
+    let handle_b = mirror.expecting(std::slice::from_ref(&ref_b));
+    handle_a
+        .prewarm(source.clone(), std::slice::from_ref(&ref_a))
+        .await
+        .unwrap();
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+
+    // 1. `shared.verified` accepts digest_A and rejects digest_B on the same inode/size.
+    assert!(
+        handle_a
+            .verified_file(&blob, Some(&ref_a.digest))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !handle_b
+            .verified_file(&blob, Some(&ref_b.digest))
+            .await
+            .unwrap()
+    );
+    assert!(!handle_b.verified_file(&blob, None).await.unwrap());
+
+    // 2. Cold `Verifications::shared()` does not cross-contaminate two handles
+    // expecting different digests for the same path and fingerprint.
+    let restarted = bound_mirror(&directory, 1 << 20);
+    let cold_a = restarted.expecting(std::slice::from_ref(&ref_a));
+    let cold_b = restarted.expecting(std::slice::from_ref(&ref_b));
+    let (ok_a, ok_b) = tokio::join!(
+        cold_a.verified_file(&blob, Some(&ref_a.digest)),
+        cold_b.verified_file(&blob, Some(&ref_b.digest)),
+    );
+    assert!(ok_a.unwrap());
+    assert!(!ok_b.unwrap());
+    assert_eq!(restarted.shared.test.digests.load(Ordering::SeqCst), 1);
+
+    // 3. Reading through `handle_b` discards the stale `.blob`; while remote
+    // still holds `bytes_a`, the read fails closed and publishes nothing.
+    let store_b = handle_b.wrap("s3$bucket", source.clone());
+    let err = store_b.get(&path).await.unwrap_err();
+    assert!(err.to_string().contains("storage_unavailable"), "{err}");
+    assert!(!blob.exists() && !blob.with_extension("checksum").exists());
+
+    // 4. Once remote holds `bytes_b`, `handle_b` downloads, verifies, and serves it.
+    source.put(&path, bytes_b.clone().into()).await.unwrap();
+    assert_eq!(
+        store_b.get(&path).await.unwrap().bytes().await.unwrap(),
+        bytes_b
+    );
+    assert!(
+        handle_b
+            .verified_file(&blob, Some(&ref_b.digest))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !handle_a
+            .verified_file(&blob, Some(&ref_a.digest))
+            .await
+            .unwrap()
+    );
+    std::fs::remove_dir_all(directory).unwrap();
 }

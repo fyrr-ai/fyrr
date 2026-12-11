@@ -1,7 +1,9 @@
 # From the review of #859 (Opus's race probe): two users fail in one pull, and
 # with concurrent membership reads the later one can fail first in time. The pull
 # must fail with the earlier user's error, as on main. Main never reaches the
-# later user, so that user's event is optional.
+# later user, so that user's event is optional. A user ends incomplete with a
+# group listed twice on its page, and a failure lasts through the retries of its
+# request (`times = 4`).
 [fixture]
 documents = 8
 keycloak = { users = 40, groups = 5, delay_ms = 20 }
@@ -9,6 +11,11 @@ keycloak = { users = 40, groups = 5, delay_ms = 20 }
 [[expect]]
 match = '^(incomplete before a later count error|incomplete before a later page error|first count error before a later incomplete) \| keycloak\.GET user groups (count|page): '
 why = "users read beside the failing one"
+
+# #1105: a user's groups are one page followed by one count (40 instead of 80).
+[[expect]]
+match = '^(first pull|pull after) \| keycloak\.GET user groups count: 80 -> 40$'
+why = "one membership page followed by one count per user instead of two counts (#1105)"
 
 # Concurrent membership reads (#859): at most 16 users at once, each starting at
 # most 15 users ahead of user order. A wider bound fails the scenario.
@@ -30,8 +37,8 @@ name = "incomplete before a later count error"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
-  { path = "/users/u00013/groups/count$", nth = 2, do = "remove", user = "u00013", group = "g001" },
-  { path = "/users/u00014/groups/count$", nth = 1, do = "fail", optional = true },
+  { path = "/users/u00013/groups$", do = "duplicate" },
+  { path = "/users/u00014/groups(/count)?$", do = "fail", times = 4, optional = true },
 ]
 
 [[step]]
@@ -39,8 +46,8 @@ name = "incomplete before a later page error"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
-  { path = "/users/u00017/groups/count$", nth = 2, do = "remove", user = "u00017", group = "g004" },
-  { path = "/users/u00020/groups$", do = "fail", optional = true },
+  { path = "/users/u00017/groups$", do = "duplicate" },
+  { path = "/users/u00020/groups$", do = "fail", times = 4, optional = true },
 ]
 
 [[step]]
@@ -48,13 +55,11 @@ name = "first count error before a later incomplete"
 host = "commit"
 run = ["writer", "sync", "--directory"]
 keycloak_events = [
-  { path = "/users/u00021/groups/count$", nth = 1, do = "fail" },
-  { path = "/users/u00022/groups/count$", nth = 2, do = "remove", user = "u00022", group = "g004", optional = true },
+  { path = "/users/u00021/groups(/count)?$", do = "fail", times = 4 },
+  { path = "/users/u00022/groups$", do = "duplicate", optional = true },
 ]
 
-# The removal for u00022 happened only where that user was read: make it on both.
 [[step]]
 name = "pull after"
 host = "commit"
 run = ["writer", "sync", "--directory"]
-keycloak_events = [{ path = "/groups$", do = "remove", user = "u00022", group = "g004" }]

@@ -118,27 +118,11 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     assert!(reservation.bytes() > cold_pages as u64 * PAGE_BYTES);
     let warm_pages = usize::try_from(reservation.bytes() / PAGE_BYTES).unwrap();
     let held = reservation.clone();
-    let shared_roots = Arc::new(tokio::sync::OnceCell::new());
-    shared_roots
-        .set(crate::search::VectorRoots {
-            segments: Vec::new(),
-            table: tokio::sync::OnceCell::new(),
-            degraded_permit: std::sync::OnceLock::new(),
-        })
-        .unwrap();
-    let sibling_owner = Arc::clone(&shared_roots);
     let (warm, excess) = reservation.settle(reservation.bytes() + 1, 0).unwrap();
     assert!(!warm);
     assert!(!held.warm(), "all workers observe cold degradation");
     assert!(!held.estimate_valid());
     let excess = excess.expect("degraded settle returns excess warm permit");
-    shared_roots
-        .get()
-        .unwrap()
-        .degraded_permit
-        .set(excess)
-        .unwrap();
-    drop(shared_roots);
     assert_eq!(
         held.bytes(),
         cold_pages as u64 * PAGE_BYTES,
@@ -147,13 +131,13 @@ fn underestimated_roots_degrade_and_do_not_retry_the_bad_estimate() {
     assert_eq!(
         pool.available_permits(),
         total - warm_pages,
-        "excess warm permits stay held while a sibling worker still owns the roots"
+        "excess warm permits stay held until the caller drops them with the roots"
     );
-    drop(sibling_owner);
+    drop(excess);
     assert_eq!(
         pool.available_permits(),
         total - cold_pages,
-        "excess warm permits return once the last root owner drops"
+        "excess warm permits return once the caller drops them"
     );
     assert!(
         held.upgrade(pool.clone()).is_err(),

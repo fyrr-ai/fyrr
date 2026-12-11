@@ -270,7 +270,7 @@ impl PreparedReader {
                 self.stage(telemetry, "fetch_lookup", start, counters);
                 // Rows only the grant admits are counted; this fallback counts none.
                 Self::mask_measured("fetch", start, 0);
-                return Ok(self.selected_rows().clone());
+                return Ok(self.selected_rows().as_ref().clone());
             }
             admitted += crate::search::row_masks::admit_selected(
                 &mut allowed,

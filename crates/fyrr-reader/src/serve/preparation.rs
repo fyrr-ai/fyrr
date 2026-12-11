@@ -8,14 +8,24 @@ pub(super) fn log_refresh(status: &str, sequence: u64) {
     ));
 }
 
-/// One preparer per stdio host; workers retain their generation-owned native session.
+/// One preparer per stdio host; requests retain their generation-owned native session.
+///
+/// `copy` is the warming copy's place among the copies of the template that
+/// the generation's memory reservation counts, as a request copy has one. It
+/// stays held until the warmed template replaces the old one (or warming ends),
+/// since `upgrade()` shares the existing reservation's base copy budget.
+/// `yield_to_request` cancels warming with `Busy` when a foreground request
+/// needs that copy permit, without aborting any concurrent version check.
 pub(super) fn prepare_warm(
     reader: &PreparedReader,
+    copy: tokio::sync::OwnedSemaphorePermit,
     cancel: CancellationToken,
+    yield_to_request: CancellationToken,
 ) -> VersionPreparation {
-    // Only capture owned, nonblocking resources here. Every operation, including
-    // the worker open, is inside the spawned task's cancellation/timeout boundary.
-    let seed = reader.worker();
+    // Only capture owned, nonblocking resources here. Every operation is
+    // inside the spawned task's cancellation/timeout boundary.
+    let mut prepared = reader.request();
+    prepared.copy_claim = Some(Arc::new(copy));
     #[cfg(test)]
     let seed_hook = reader.test_hooks.clone();
     let reservation = reader.preparation_reservation.clone();
@@ -26,7 +36,6 @@ pub(super) fn prepare_warm(
             #[cfg(test)]
             seed_hook.cache_warming.wait().await;
             let upgraded = reservation.upgrade(budget.permits)?;
-            let mut prepared = seed.await?;
             prepared.preparation_reservation = upgraded;
             prepared.generation_id = Arc::new(());
             if !reservation.warm() {
@@ -40,10 +49,6 @@ pub(super) fn prepare_warm(
             if prepared.generation_state != crate::generation::GenerationState::WarmReady {
                 return Ok(None);
             }
-            let mut workers = VecDeque::new();
-            for _ in 0..crate::generation::PreparationReservation::worker_count(&config) {
-                workers.push_back(prepared.worker().await?);
-            }
             let latest = prepared
                 .head_cache
                 .read_fresh(prepared.control_store.as_ref(), &prepared.control_root)
@@ -55,12 +60,13 @@ pub(super) fn prepare_warm(
             {
                 return Err(PreparationSuperseded);
             }
-            Ok(Some((prepared, workers)))
+            Ok(Some(prepared))
         };
         tokio::select! { biased;
-            () = cancel.cancelled() =>Err(PreparationSuperseded),
-            result=tokio::time::timeout(MAX_PREPARATION,
-                preparation)=>result.map_err(|_|PreparationDeadline)?,
+            () = cancel.cancelled() => Err(PreparationSuperseded),
+            () = yield_to_request.cancelled() => Err(Busy),
+            result = tokio::time::timeout(MAX_PREPARATION,
+                preparation) => result.map_err(|_| PreparationDeadline)?,
         }
     })
 }
@@ -109,11 +115,12 @@ pub(super) fn prepare_version(
         let config = &context.config;
         let preparation = async {
             if let Some((_, version, _, _, _)) = &current {
-                context
+                let removed = context
                     .cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
                     .retain_content(*version);
+                drop(removed);
             }
             let store = context.control_backend.clone();
             let root = context.control_root.clone();
@@ -187,11 +194,6 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            context
-                .cache
-                .lock()
-                .map_err(|_| AuthorizationUnavailable)?
-                .retain_content(pointer.lance_version);
             let mut prepared = PreparedReader::open_shared(
                 config,
                 Some((
@@ -223,11 +225,7 @@ pub(super) fn prepare_version(
             };
             // New generations become serving immediately; physical warming is
             // independent, so its downloads cannot delay version activation.
-            let mut workers = VecDeque::new();
-            for _ in 0..crate::generation::PreparationReservation::worker_count(config) {
-                workers.push_back(prepared.worker().await?);
-            }
-            Ok(Some((prepared, workers)))
+            Ok(Some(prepared))
         };
         tokio::time::timeout(MAX_PREPARATION, preparation)
             .await

@@ -27,10 +27,10 @@ impl PreparedReader {
             trace(stages);
         }
     }
-    pub(crate) fn selected_rows(&self) -> &RowAddrMask {
+    pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
         self.filter_selection
             .as_ref()
-            .map_or(&self.admission.eligible, |filter| &*filter.eligible)
+            .map_or(&self.admission.eligible, |filter| &filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
         Ok(self.with_request_filter(&self.admission_predicate()?))
@@ -204,54 +204,30 @@ impl PreparedReader {
         {
             self.route(&mut telemetry).await?;
         }
-        let fallback_wanted = self.execution_slot.is_some()
-            && self.config.embedding.reader_live
-            && self.selected_rows().max_len().unwrap_or(0) != 0
-            && vectors.vectors.iter().any(Result::is_err);
-        let max_documents = if args.search.queries.is_some() {
-            self.config.namespace.settings.retrieval.max_documents
-        } else {
-            k
-        };
-        // Extra retained output and candidate copies share the serving budget.
-        // Cache-only and process-cache hits keep their original path and claims.
-        // The lexical answer is what a request answers with when it gives its
-        // slot up for the provider and cannot take one back. Without room for
-        // its copies the request keeps its slot through the provider wait
-        // instead, and needs no such answer.
-        let fallback_claim = if fallback_wanted {
-            let bytes = (max_documents.min(queries.len() * k)) as u64 * 1024 * 1024
-                + queries.len() as u64
-                    * LEXICAL_CANDIDATES as u64
-                    * (std::mem::size_of::<Candidate>() + 3 * fyrr_core::limits::MAX_ID_BYTES)
-                        as u64;
-            self.preparation_budget.try_claim(bytes)
-        } else {
-            None
-        };
-        let fallback_needed = fallback_claim.is_some();
-        let fallback_telemetry = telemetry.clone();
         let start = Instant::now();
         let counters = self.mirror.counters();
-        let ((lexical, fallback), dense) = tokio::join!(
-            self.lexical_batch(
-                args,
-                queries,
-                lexical_predicates,
-                &text,
-                fallback_needed,
-                fallback_telemetry
-            ),
-            self.dense_batch(
-                args,
-                queries,
-                embedding_deadline,
-                &runtime,
-                &mut vectors,
-                fallback_needed,
-                &mut telemetry
-            ),
-        );
+        // A request that waits for the provider gives its slot up once its
+        // lexical lane has finished, and takes one back before it reads: one
+        // not back by the request's deadline answers `DeadlineExceeded`.
+        let waiting = self.config.embedding.reader_live
+            && self.selected_rows().max_len().unwrap_or(0) != 0
+            && vectors.vectors.iter().any(Result::is_err);
+        let (lexical, dense) = {
+            let slot = self.execution_slot.as_deref().filter(|_| waiting);
+            let mut lexical =
+                std::pin::pin!(self.lexical_batch(args, queries, lexical_predicates, &text));
+            let embed = self.embed_batch(args, queries, embedding_deadline, &runtime, &mut vectors);
+            let (ended, embedded) =
+                crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
+            let dense = async {
+                embedded?;
+                self.dense_batch(args, &mut vectors, &mut telemetry).await
+            };
+            match ended {
+                Some(lexical) => (lexical, dense.await),
+                None => tokio::join!(lexical, dense),
+            }
+        };
         let (dense, embedding_failed) = dense?;
         // Shared mirror counters cannot attribute overlapping reads to a lane.
         // Keep lane timers, but charge concurrent I/O exactly once to this stage.
@@ -272,15 +248,8 @@ impl PreparedReader {
                 &mut telemetry,
             )
             .await?;
-        self.finish_search_batch(
-            args,
-            queries,
-            ranked_queries,
-            embedding_failed,
-            fallback,
-            telemetry,
-        )
-        .await
+        self.finish_search_batch(args, queries, ranked_queries, embedding_failed, telemetry)
+            .await
     }
 
     /// What a request answers when the caller may read nothing it selects.
@@ -437,9 +406,7 @@ impl PreparedReader {
             .filter(|_| self.config.embedding.reader_live)
             .filter(|_| work.vectors.iter().any(Result::is_err));
         if let Some(slot) = &slot {
-            slot.park();
-            #[cfg(test)]
-            self.test_hooks.embedding_parked.notify_one();
+            slot.release();
         }
         runtime
             .complete(
@@ -451,7 +418,7 @@ impl PreparedReader {
             )
             .await;
         if let Some(slot) = &slot {
-            slot.resume().await?;
+            slot.reacquire().await?;
         }
         let mut embedded = work.vectors.iter_mut();
         let mut ranked = vec![Vec::new(); subs.len()];
@@ -479,8 +446,7 @@ impl PreparedReader {
                 // both lanes of every sub-query; the dense lane routes first.
                 // The lexical lane holds its own handles of the dataset and of
                 // the selection, whose rows routing does not change.
-                let (dataset, admission) = (self.dataset.clone(), self.admission.clone());
-                let filtered = self.filter_selection.as_ref().map(|f| f.eligible.clone());
+                let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
                 let prefilter = Self::fts_requires_sql_prefilter(
                     &self.dataset,
                     &self.indexes,
@@ -492,7 +458,7 @@ impl PreparedReader {
                     };
                     Self::lexical(
                         &dataset,
-                        filtered.as_deref().unwrap_or(&admission.eligible),
+                        &selected,
                         prefilter.then_some(predicate.as_str()),
                         text,
                         &TextMatch::default(),
@@ -626,16 +592,7 @@ impl PreparedReader {
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
-        fallback_needed: bool,
-        fallback_telemetry: Telemetry,
-    ) -> (Vec<LexicalQuery>, Option<Result<SearchOutput>>) {
-        let k = args.effective_limit() as usize;
-        let output = args.search.output.unwrap_or(OutputMode::Excerpt);
-        let max_documents = if args.search.queries.is_some() {
-            self.config.namespace.settings.retrieval.max_documents
-        } else {
-            k
-        };
+    ) -> Vec<LexicalQuery> {
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
         // queries of the request: the grant's rows, and its SQL where the text
@@ -667,58 +624,7 @@ impl PreparedReader {
             };
             results.push(result);
         }
-        // The lexical answer is kept only for a request that ends parked, as
-        // one does whose provider has not answered while its lexical lane
-        // still holds the slot. One that has answered keeps the slot, and the
-        // fused answer is hydrated instead.
-        let fallback_needed = fallback_needed
-            && !self
-                .execution_slot
-                .as_ref()
-                .is_some_and(|slot| slot.provider_answered());
-        let fallback = if fallback_needed {
-            Some(
-                async {
-                    let mut ranked = Vec::with_capacity(results.len());
-                    for result in &results {
-                        let (rows, _, _) = result.as_ref().map_err(|code| *code)?;
-                        let (bonus, selection) =
-                            crate::cap::ranking_inputs(self, args, [&[], rows]).await?;
-                        ranked.push(compose(
-                            Vec::new(),
-                            rows.clone(),
-                            k,
-                            &self.config.namespace.settings.retrieval,
-                            &bonus,
-                            &selection,
-                        )?);
-                    }
-                    let selected = select_hits(ranked, queries, args, output, k, max_documents);
-                    self.hydrate_selected(
-                        selected,
-                        vec![Lane::Dense],
-                        fallback_telemetry,
-                        args.search
-                            .text_hits
-                            .filter(|_| args.search.order == Some(SearchOrder::UpdatedAt))
-                            .map(|count| (count, output)),
-                        args.members.fields.as_ref(),
-                    )
-                    .await
-                }
-                .await,
-            )
-        } else {
-            None
-        };
-        if let Some(slot) = &self.execution_slot {
-            slot.lexical_finished();
-            #[cfg(test)]
-            if !slot.held() {
-                self.test_hooks.embedding_parked.notify_one();
-            }
-        }
-        (results, fallback)
+        results
     }
 
     /// Refuses a vector attribute the namespace does not declare, a supplied
@@ -762,28 +668,16 @@ impl PreparedReader {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn dense_batch(
+    async fn embed_batch(
         &self,
         args: &QueryRequest,
         queries: &[&str],
         embedding_deadline: Instant,
         runtime: &embedding::QueryEmbeddings,
         vectors: &mut embedding::QueryWork,
-        park: bool,
-        telemetry: &mut Telemetry,
-    ) -> Result<(Vec<DenseQuery>, bool)> {
+    ) -> Result<()> {
         self.authorization()?;
-        let attribute = args.search.vector_attribute.as_deref();
-        self.vector_dimensions(attribute)?;
-        // Only a request with a lexical answer to fall back to gives its slot up.
-        let waiting = park
-            && self.config.embedding.reader_live
-            && self.selected_rows().max_len().unwrap_or(0) != 0
-            && vectors.vectors.iter().any(Result::is_err);
-        if waiting && let Some(slot) = &self.execution_slot {
-            slot.begin_provider_wait();
-        }
+        self.vector_dimensions(args.search.vector_attribute.as_deref())?;
         runtime
             .complete(
                 vectors,
@@ -793,6 +687,16 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_element,
             )
             .await;
+        Ok(())
+    }
+
+    async fn dense_batch(
+        &self,
+        args: &QueryRequest,
+        vectors: &mut embedding::QueryWork,
+        telemetry: &mut Telemetry,
+    ) -> Result<(Vec<DenseQuery>, bool)> {
+        let attribute = args.search.vector_attribute.as_deref();
         // A prepared vector may come from a reader with another element type.
         for vector in &mut vectors.vectors {
             if let Ok(key) = vector
@@ -801,23 +705,7 @@ impl PreparedReader {
                 *vector = Err(code);
             }
         }
-        let mut failed = vectors.vectors.iter().any(Result::is_err);
-        if waiting && let Some(slot) = &self.execution_slot {
-            if failed {
-                // A failed provider never queues away the lexical answer.
-                slot.try_resume();
-            } else {
-                match tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(embedding_deadline),
-                    slot.resume(),
-                )
-                .await
-                {
-                    Ok(result) => result?,
-                    Err(_) => failed = true,
-                }
-            }
-        }
+        let failed = vectors.vectors.iter().any(Result::is_err);
         // An exact search never settles for the lexical lane alone. A provider
         // that refused the text is named: asking again does not help. Otherwise
         // the first failure is, for the operator's log: a timeout is not a
@@ -834,12 +722,8 @@ impl PreparedReader {
                 false => codes().next().unwrap_or(EmbeddingUnavailable),
             });
         }
-        // A parked request can only return its prepared lexical answer. With a
-        // native slot, search every successful vector even if a sibling failed.
-        if self.parked() {
-            vectors.degrade(EmbeddingUnavailable);
-        }
-        let mut results = Vec::with_capacity(queries.len());
+        // Every successful vector is searched, even if a sibling failed.
+        let mut results = Vec::with_capacity(vectors.vectors.len());
         for vector in vectors.vectors.drain(..) {
             let result = match vector {
                 Ok(vector) => self
@@ -875,10 +759,6 @@ impl PreparedReader {
             let (lexical, fetched, bound_hits) = lexical?;
             telemetry.lexical_candidates_fetched += fetched;
             telemetry.lexical_tie_bound_hits += bound_hits;
-            // No boost or cap may be read on a parked slot: the fallback answers.
-            if self.parked() {
-                continue;
-            }
             #[cfg(test)]
             self.trace_stages(|stages| {
                 let keys = |rows: &[Candidate]| {
@@ -935,21 +815,12 @@ impl PreparedReader {
         Ok(ranked_queries)
     }
 
-    /// Whether the request waits, or waited, for the provider and has not got
-    /// its native slot back.
-    fn parked(&self) -> bool {
-        self.execution_slot
-            .as_ref()
-            .is_some_and(|slot| !slot.held())
-    }
-
     async fn finish_search_batch(
         &mut self,
         args: &QueryRequest,
         queries: &[&str],
         mut ranked_queries: Vec<Vec<Candidate>>,
         embedding_failed: bool,
-        mut fallback: Option<Result<SearchOutput>>,
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         let k = args.effective_limit() as usize;
@@ -964,21 +835,6 @@ impl PreparedReader {
         } else {
             vec![]
         };
-        if self.parked() {
-            let mut result = fallback.take().ok_or(StorageUnavailable)??;
-            // No native hydration or rerank preparation may run on a parked slot.
-            // Optional reranking fails open to the prepared composition in this
-            // contended deadline path; normal reranking retains its existing path.
-            if crate::rerank::configured(self, args.members.rerank.as_ref()).is_some()
-                && !result.hits.is_empty()
-            {
-                degraded.push(Lane::Rerank);
-            }
-            result.metadata.degraded = degraded;
-            result.metadata.telemetry = telemetry;
-            return Ok(result);
-        }
-        drop(fallback);
         // Nothing to rerank against without text; a request may supply it.
         let scored_text = args
             .members

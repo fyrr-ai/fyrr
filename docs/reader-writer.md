@@ -34,8 +34,9 @@ hosts, where embedding and storage waits can overlap. Set `concurrency` explicit
 shared native caches are not multiplied by concurrency. Its accounted private
 row-state cost is **3 bytes per physical Lance row and 1 KiB per data file
 per prepared reader**: 20,000 rows in one file cost 61,024 bytes (0.06 MiB).
-Documents can span many rows. The scheduler prepares `concurrency` workers, or
-twice that when `embedding.reader_live = true`, plus one template. At eight and
+Documents can span many rows. At most `concurrency` requests are in flight, or
+twice that when `embedding.reader_live = true`, each over a copy of one
+template. At eight and
 20,000 rows, that is 0.52 MiB (0.99 MiB with live embeddings), plus the shared 32 MiB
 base reservation. These are derived preparation allowances, not measured total
 RSS or a ceiling on per-request scan and response allocations. See

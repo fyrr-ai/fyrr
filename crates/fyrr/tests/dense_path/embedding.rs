@@ -290,7 +290,7 @@ async fn tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_st
             1,
         ),
         (
-            "serve::tests::recall_sampler_cancellation_during_native_scan_reuses_worker",
+            "serve::tests::recall_sampler_cancellation_during_native_scan_leaves_foreground_work",
             1,
         ),
         (
@@ -484,17 +484,9 @@ fn tools_fetch_and_ranking_bound_payload_reads_on_storage() {
 
 #[test]
 #[ignore = "real publication, native scheduler and a provider that fails on request"]
-fn tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
+fn tools_a_query_without_its_slot_back_answers_deadline_exceeded_on_storage() {
     parked_reader_test(
-        "serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage",
-    );
-}
-
-#[test]
-#[ignore = "real publication, native scheduler and a gated provider"]
-fn tools_a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
-    parked_reader_test(
-        "serve::tests::embedding::a_query_without_room_for_its_fallback_keeps_its_slot_on_storage",
+        "serve::tests::embedding::a_query_without_its_slot_back_answers_deadline_exceeded_on_storage",
     );
 }
 
@@ -735,10 +727,10 @@ fn tools_failed_scheduler_terminates_stdio_on_storage() {
 }
 
 #[test]
-#[ignore = "real S3 and MCP request-filter cancellation and worker reuse"]
+#[ignore = "real S3 and MCP request-filter cancellation"]
 fn tools_request_filters_preserve_base_admission_on_storage() {
     parked_reader_test(
-        "serve::tests::embedding::request_filters_preserve_base_admission_and_worker_reuse_on_storage",
+        "serve::tests::embedding::request_filters_preserve_base_admission_on_storage",
     );
 }
 

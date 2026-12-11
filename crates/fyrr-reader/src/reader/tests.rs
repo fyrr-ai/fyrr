@@ -822,7 +822,7 @@ fn pruning_old_admissions_releases_only_unheld_reservations() {
     drop(session);
     assert_eq!(pool.available_permits(), capacity);
     cache.retain_content(2);
-    assert_eq!(cache.entries.capacity(), 0);
+    assert_eq!(cache.backing_capacity(), 0);
     assert_eq!(
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES - 4096
@@ -854,7 +854,7 @@ fn cache_hits_share_one_immutable_admission() {
     let mut rows = RowAddrTreeMap::new();
     rows.insert(7);
     let admission = Arc::new(Admission {
-        eligible: RowAddrMask::from_allowed(rows),
+        eligible: Arc::new(RowAddrMask::from_allowed(rows)),
         ..Admission::nothing()
     });
     let claim = cache
@@ -884,7 +884,7 @@ fn broad_admission_beyond_the_old_row_floor_is_charged_by_size_and_cached() {
     rows.insert_range(0..5_000_000);
     rows.optimize();
     let admission = Arc::new(Admission {
-        eligible: RowAddrMask::from_allowed(rows),
+        eligible: Arc::new(RowAddrMask::from_allowed(rows)),
         ..Admission::nothing()
     });
     let allowed = usize::try_from(admission.eligible.max_len().unwrap()).unwrap();
@@ -918,7 +918,7 @@ fn sparse_admission_is_charged_for_every_container() {
     rows.optimize();
     let admission = Admission {
         unindexed: rows.clone(),
-        eligible: RowAddrMask::from_allowed(rows),
+        eligible: Arc::new(RowAddrMask::from_allowed(rows)),
         ..Admission::nothing()
     };
     assert_eq!(admission.bitmap_containers(), 8_000);
@@ -2143,16 +2143,38 @@ fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
     );
 }
 
-#[tokio::test]
-async fn unavailable_partition_maps_return_partition_map_unavailable() {
-    use arrow_array::{Int64Array, RecordBatchIterator};
-    use arrow_schema::{DataType, Field, Schema};
+async fn synthetic_reader(
+    scratch: &std::path::Path,
+    dataset: Arc<Dataset>,
+    indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+    manifest: ContentManifest,
+    rows: u64,
+) -> PreparedReader {
+    let manifest = Arc::new(manifest);
+    synthetic_reader_in(
+        scratch,
+        (dataset, "s3://bucket/dataset.lance"),
+        indexes,
+        (manifest.clone(), manifest.as_ref()),
+        rows,
+        1024 * 1024,
+        Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
+    )
+    .await
+}
 
+async fn synthetic_reader_in(
+    scratch: &std::path::Path,
+    (dataset, dataset_uri): (Arc<Dataset>, &str),
+    indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+    (manifest, reservation_manifest): (Arc<ContentManifest>, &ContentManifest),
+    rows: u64,
+    mirror_max_bytes: u64,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> PreparedReader {
     fn parse<T: serde::de::DeserializeOwned>(json: &str) -> T {
         serde_json::from_str(json).unwrap()
     }
-
-    let scratch = crate::test_support::TempDir::lance_pin("partition-map-unavailable");
     let config = Arc::new(
         fyrr_core::config::parse(
             "[namespace]\nname='acme'\n[storage]\nuri='s3://bucket'\n[embedding]\n\
@@ -2161,9 +2183,6 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         .unwrap()
         .config,
     );
-    let manifest: Arc<ContentManifest> = Arc::new(parse(include_str!(
-        "../../../../fixtures/contracts/content-manifest/manifest.json"
-    )));
     let head: ServingHead = parse(include_str!(
         "../../../../fixtures/contracts/serving-head/head.json"
     ));
@@ -2175,48 +2194,22 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     >(include_str!(
         "../../../../fixtures/contracts/identity-artifact/artifact.json"
     ))));
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from_iter_values([0]))],
-    )
-    .unwrap();
-    let dataset = Arc::new(
-        Dataset::write(
-            RecordBatchIterator::new(vec![Ok(batch)], schema),
-            &format!("memory://partition-map-unavailable-{}", std::process::id()),
-            None,
-        )
-        .await
-        .unwrap(),
-    );
-    let mirror = MirrorStore::new(scratch.join("mirror"), 1024 * 1024).unwrap();
-    mirror.bind_dataset("s3://bucket/dataset.lance").unwrap();
+    let mirror = MirrorStore::new(scratch.join("mirror"), mirror_max_bytes).unwrap();
+    mirror.bind_dataset(dataset_uri).unwrap();
     let mirror = Arc::new(mirror.for_publication(&manifest));
     let mirror_pin = mirror.pin().await.unwrap();
-    let pool = Arc::new(tokio::sync::Semaphore::new(128 * 1024));
     let preparation_budget = crate::generation::MemoryPool {
-        cap: 128 * 1024 * 4096,
+        cap: pool.available_permits() as u64 * crate::generation::PAGE_BYTES,
         permits: pool.clone(),
         spent: Default::default(),
     };
     let preparation_reservation =
-        PreparationReservation::acquire(&config, &manifest, 1, pool.clone()).unwrap();
+        PreparationReservation::acquire(&config, reservation_manifest, rows, pool.clone()).unwrap();
     let native_session =
         NativeSession::acquire(preparation_budget.clone(), (0, 0), 0, None, "").unwrap();
     let query_embeddings = embedding::QueryEmbeddings::new(&config.embedding, pool).unwrap();
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let empty_roots = || {
-        let cell = tokio::sync::OnceCell::new();
-        cell.set(VectorRoots {
-            segments: Vec::new(),
-            table: tokio::sync::OnceCell::new(),
-            degraded_permit: std::sync::OnceLock::new(),
-        })
-        .unwrap();
-        Arc::new(cell)
-    };
-    let mut reader = PreparedReader {
+    PreparedReader {
         test_hooks: Arc::default(),
         stage_trace: None,
         config: config.clone(),
@@ -2233,16 +2226,14 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         scope: scope::RequestScope::new(false),
         admission_cache: Arc::default(),
         admission_build_us: 0,
-        admission: Arc::new(Admission {
-            maps: Some(Vec::new()),
-            ..Admission::nothing()
-        }),
+        admission: Arc::new(Admission::nothing()),
         rows_admitted: true,
         maps_enabled: false,
-        indexes: Arc::default(),
+        indexes,
         fallback_probes: 0,
-        vector_roots: empty_roots(),
+        vector_roots: Arc::default(),
         content_rows: Default::default(),
+        fts_indexes: Arc::default(),
         tokenizers: Arc::default(),
         mirror,
         mirror_pin,
@@ -2259,7 +2250,50 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         filter_selection: None,
         response_claim: None,
         execution_slot: None,
+        copy_claim: None,
+    }
+}
+
+#[tokio::test]
+async fn unavailable_partition_maps_return_partition_map_unavailable() {
+    use arrow_array::{Int64Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+
+    let scratch = crate::test_support::TempDir::lance_pin("partition-map-unavailable");
+    let manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values([0]))],
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &format!("memory://partition-map-unavailable-{}", std::process::id()),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let empty_roots = || {
+        let cell = tokio::sync::OnceCell::new();
+        cell.set(Some(VectorRoots {
+            segments: Vec::new(),
+            table: tokio::sync::OnceCell::new(),
+        }))
+        .unwrap();
+        Arc::new(cell)
     };
+    let mut reader = synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
+    reader.admission = Arc::new(Admission {
+        maps: Some(Vec::new()),
+        ..Admission::nothing()
+    });
+    reader.vector_roots = empty_roots();
     let plan =
         super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
 
@@ -2316,4 +2350,368 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
             .unwrap_err(),
         ReaderError::PartitionMapUnavailable
     );
+}
+
+/// `apply_contains` validates every `contains` and `phrase` argument even when
+/// no row is selected, short-circuits empty initial or intermediate masks
+/// without opening FTS indexes or claiming scan memory, and reuses cached FTS
+/// stats across repeated conditions and calls on one generation.
+#[tokio::test]
+async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() {
+    use arrow_array::RecordBatchIterator;
+    use arrow_schema::{DataType, Field, Schema};
+    use fyrr_core::attributes::{AttributeType, attribute_index_name};
+    use lance::index::DatasetIndexExt;
+    use lance_index::scalar::InvertedIndexParams;
+
+    let scratch = crate::test_support::TempDir::lance_pin("apply-contains-short-circuit");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("searchable_text", DataType::Utf8, false),
+        Field::new("tags", DataType::Utf8, false),
+        Field::new("other", DataType::Utf8, false),
+        Field::new("plain", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["alpha beta", "gamma delta"])),
+            Arc::new(StringArray::from(vec!["alpha", "gamma"])),
+            Arc::new(StringArray::from(vec!["alpha", "delta"])),
+            Arc::new(StringArray::from(vec!["plain", "plain"])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        scratch.join("dataset.lance").to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    for (col, name, positions) in [
+        ("searchable_text", Layout::FTS_INDEX.to_owned(), true),
+        (
+            "tags",
+            attribute_index_name("tags", IndexOption::FullText),
+            false,
+        ),
+        (
+            "other",
+            attribute_index_name("other", IndexOption::FullText),
+            false,
+        ),
+    ] {
+        dataset
+            .create_index(
+                &[col],
+                IndexType::Inverted,
+                Some(name),
+                &InvertedIndexParams::default().with_position(positions),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let indexes = dataset.load_indices().await.unwrap();
+    let dataset = Arc::new(dataset);
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    let ns = &mut manifest.settings.namespace;
+    ns.fts_positions = false;
+    for name in ["tags", "other", "plain"] {
+        ns.attributes.insert(name.into(), AttributeType::String);
+    }
+    for name in ["tags", "other"] {
+        ns.attribute_indexes.insert(
+            name.into(),
+            AttributeIndex {
+                index: false,
+                full_text: true,
+                ngram: false,
+                analyzer: None,
+            },
+        );
+    }
+    let mut reader = synthetic_reader(&scratch, dataset, indexes, manifest, 2).await;
+    reader.preparation_budget = contains_pool(0);
+
+    let cond = |attribute: &str, all: Option<&str>| Contains {
+        attribute: attribute.into(),
+        all: all.map(str::to_owned),
+        any: None,
+    };
+    let phrase = Phrase {
+        text: "alpha beta".into(),
+        slop: None,
+    };
+
+    // Empty admitted mask still rejects invalid `contains` and `phrase` arguments.
+    assert_eq!(
+        reader
+            .apply_contains(Some(&[cond("plain", Some("alpha"))]), None)
+            .await,
+        Err(InvalidArgument)
+    );
+    assert_eq!(
+        reader
+            .apply_contains(Some(&[cond("tags", None)]), None)
+            .await,
+        Err(InvalidArgument)
+    );
+    assert_eq!(
+        reader.apply_contains(None, Some(&phrase)).await,
+        Err(InvalidArgument)
+    );
+
+    // Enable `fts_positions`: valid conditions short-circuit on empty admitted
+    // mask without opening FTS indexes or exhausting a zero-byte budget.
+    Arc::make_mut(&mut reader.manifest)
+        .settings
+        .namespace
+        .fts_positions = true;
+    reader
+        .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
+        .await
+        .unwrap();
+    assert_eq!(reader.fts_indexes.opens(), 0);
+    assert_eq!(reader.selected_rows().max_len(), Some(0));
+    assert!(reader.filter_selection.as_ref().unwrap().masked);
+
+    // Non-empty admission with an empty filter selection also short-circuits.
+    reader.admission = Arc::new(Admission {
+        eligible: Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]))),
+        ..Admission::nothing()
+    });
+    reader.filter_selection = Some(FilterSelection {
+        predicate: "plain = 'none'".into(),
+        eligible: Arc::new(RowAddrMask::allow_nothing()),
+        masked: false,
+    });
+    reader
+        .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
+        .await
+        .unwrap();
+    assert_eq!(reader.fts_indexes.opens(), 0);
+    assert_eq!(reader.selected_rows().max_len(), Some(0));
+    let selection = reader.filter_selection.as_ref().unwrap();
+    assert!(selection.masked);
+    assert_eq!(selection.predicate, "plain = 'none'");
+
+    // When an intermediate `contains` narrows the mask to 0 rows, later
+    // `contains` and `phrase` conditions short-circuit without opening their indexes.
+    reader.preparation_budget = contains_pool(32 << 20);
+    reader.filter_selection = None;
+    reader
+        .apply_contains(
+            Some(&[cond("tags", Some("missing")), cond("other", Some("alpha"))]),
+            Some(&phrase),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reader.selected_rows().max_len(), Some(0));
+    assert!(reader.filter_selection.as_ref().unwrap().masked);
+    assert_eq!(
+        reader.fts_indexes.opens(),
+        1,
+        "only `tags` opened before intermediate empty mask short-circuited"
+    );
+
+    // Repeated `contains` and `phrase` calls reuse cached stats (one open per index).
+    for _ in 0..2 {
+        reader.filter_selection = None;
+        reader
+            .apply_contains(
+                Some(&[cond("tags", Some("alpha")), cond("tags", Some("alpha"))]),
+                Some(&phrase),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reader.selected_rows().max_len(), Some(1));
+        assert!(reader.selected_rows().selected(0));
+    }
+    assert_eq!(
+        reader.fts_indexes.opens(),
+        2,
+        "`tags` reused from earlier open and `searchable_text` opened once"
+    );
+}
+
+#[tokio::test]
+async fn row_admission_reuses_shared_mask_without_cloning() {
+    use lance_index::prefilter::FilterLoader;
+    let mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+        1u64, 42,
+    ])));
+    let loaded = Box::new(RowAdmission(Arc::clone(&mask)))
+        .load()
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&loaded, &mask));
+    assert_eq!(Arc::strong_count(&mask), 2);
+}
+
+#[tokio::test]
+async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
+    use arrow_array::{FixedSizeListArray, Int64Array, RecordBatchIterator, types::Float32Type};
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::vector::{bq::RQBuildParams, ivf::builder::IvfBuildParams};
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: i32 = 256;
+    const ROWS: usize = 16;
+    let scratch = crate::test_support::TempDir::lance_pin("over-budget-settle-roots");
+    let dataset_path = scratch.join("dataset.lance");
+    let dataset_uri = format!("file-object-store://{}", dataset_path.display());
+    let dim = usize::try_from(DIM).unwrap();
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..ROWS).map(|row| {
+            Some(
+                (0..dim)
+                    .map(|d| Some(((row * 17 + d * 13) % 29) as f32 / 29.0 + 0.01))
+                    .collect::<Vec<_>>(),
+            )
+        }),
+        DIM,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(
+                0..i64::try_from(ROWS).unwrap(),
+            )),
+            Arc::new(vectors),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &dataset_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some(Layout::VECTOR_INDEX.into()),
+            &VectorIndexParams::with_ivf_rq_params(
+                DistanceType::Cosine,
+                IvfBuildParams {
+                    num_partitions: Some(1),
+                    sample_rate: 16,
+                    ..Default::default()
+                },
+                RQBuildParams::new(1),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let indexes = Arc::new(dataset.load_indices().await.unwrap().as_ref().clone());
+    let vector_uuid = indexes
+        .iter()
+        .find(|i| i.name == Layout::VECTOR_INDEX)
+        .unwrap()
+        .uuid
+        .to_string();
+    let dataset = Arc::new(dataset);
+
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.settings.embedding.dimensions = 0;
+    manifest.indexes = vec![fyrr_core::publication::IndexIdentity {
+        name: Layout::VECTOR_INDEX.into(),
+        uuid: vector_uuid.clone(),
+        partitions: None,
+    }];
+    let index_dir = dataset_path.join("_indices").join(&vector_uuid);
+    let mut real_files = Vec::new();
+    for entry in std::fs::read_dir(&index_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            real_files.push(fyrr_core::envelope::FileRef {
+                path: format!(
+                    "_indices/{vector_uuid}/{}",
+                    entry.file_name().to_str().unwrap()
+                ),
+                size_bytes: bytes.len() as u64,
+                digest: fyrr_core::pages::digest(&bytes),
+            });
+        }
+    }
+    assert!(!real_files.is_empty());
+    manifest.files = real_files;
+    // Underestimated manifest for the reservation: zero dimensions sets
+    // scratch=0 regardless of host CPU count, and one page of index bytes gives
+    // warm_pages = cold_pages + 1 so the opened root exceeds the budget and
+    // releases an observable excess permit.
+    let mut underestimated = manifest.clone();
+    underestimated.files = vec![fyrr_core::envelope::FileRef {
+        path: format!("_indices/{vector_uuid}/index.idx"),
+        size_bytes: crate::generation::PAGE_BYTES,
+        digest: fyrr_core::pages::digest(b""),
+    }];
+    let manifest = Arc::new(manifest);
+    let total = 128 * 1024;
+    let pool = Arc::new(tokio::sync::Semaphore::new(total));
+    let mut reader = synthetic_reader_in(
+        &scratch,
+        (dataset, &dataset_uri),
+        indexes,
+        (manifest, &underestimated),
+        1,
+        0,
+        pool.clone(),
+    )
+    .await;
+    reader.maps_enabled = true;
+    reader.generation_state = GenerationState::Serving;
+    let cold_pages = usize::try_from(
+        PreparationReservation::cold_bytes(&reader.config, &underestimated, 1)
+            .div_ceil(crate::generation::PAGE_BYTES),
+    )
+    .unwrap();
+    let warm_pages =
+        usize::try_from(reader.preparation_reservation.bytes() / crate::generation::PAGE_BYTES)
+            .unwrap();
+    assert_eq!(warm_pages, cold_pages + 1);
+    assert_eq!(pool.available_permits(), total - warm_pages);
+
+    // Sibling shares the same `vector_roots` cell and reservation.
+    let mut sibling = reader.request();
+    sibling.maps_enabled = true;
+    assert!(Arc::ptr_eq(&reader.vector_roots, &sibling.vector_roots));
+
+    let warm = reader.settle_roots().await.unwrap();
+    assert!(!warm);
+    assert!(!reader.preparation_reservation.warm());
+    assert_eq!(reader.generation_state, GenerationState::Cold);
+    assert!(!reader.maps_enabled);
+    assert!(
+        matches!(sibling.vector_roots.get(), Some(None)),
+        "over-budget roots must not be published to sibling workers"
+    );
+    assert_eq!(
+        pool.available_permits(),
+        total - cold_pages,
+        "excess warm permits return immediately while sibling still holds the shared cell"
+    );
+    assert!(
+        sibling.release_unreserved_roots(),
+        "sibling still reports the transition to Cold for scheduler readiness"
+    );
+    assert_eq!(sibling.generation_state, GenerationState::Cold);
+    assert!(!sibling.maps_enabled);
+    assert!(!sibling.release_unreserved_roots());
 }

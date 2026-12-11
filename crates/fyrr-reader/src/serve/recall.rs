@@ -70,7 +70,22 @@ pub(super) struct SampleWork {
     pub(super) cancelled: CancellationToken,
     pub(super) expires: Option<i64>,
 }
+/// Run an async recall future on a blocking thread off the scheduler loop so
+/// flat-KNN CPU scans cannot stall job intake, dispatch, cancellation, or stall
+/// detection.
+pub(super) fn spawn_sample<F, T>(future: F) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || handle.block_on(future))
+}
+
 impl SampleWork {
+    pub(super) fn spawn(self) -> tokio::task::JoinHandle<SampleResult> {
+        spawn_sample(self.run())
+    }
     pub(super) async fn run(self) -> SampleResult {
         let Self {
             mut reader,
@@ -125,5 +140,55 @@ mod tests {
         );
         recall_telemetry(1, 1, 1, Ok(json!({"recall_at_10":1.0})));
         assert_eq!(completed() - before, 1);
+    }
+
+    /// Recall work runs off the scheduler loop task on a blocking thread so
+    /// synchronous CPU scans cannot stall the loop, and cancellation wakes the
+    /// off-loop task promptly without leaking it.
+    #[tokio::test]
+    async fn sample_runs_off_scheduler_loop_and_cancels_responsively() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cpu_sample = spawn_sample(async move {
+            let _ = entered_tx.send(());
+            // Simulate a synchronous flat-KNN CPU step that blocks its thread
+            // without yielding until the foreground task makes progress.
+            release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("scheduler loop must stay responsive while recall blocks");
+            42usize
+        });
+
+        // Wait for the sample to enter its synchronous CPU step, then prove
+        // this single-threaded runtime task stays responsive while it is still
+        // blocked off-loop.
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<&str>(1);
+        tx.send("foreground").await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "foreground");
+        assert!(
+            !cpu_sample.is_finished(),
+            "recall must still be running off-loop while the foreground task makes progress"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(cpu_sample.await.unwrap(), 42);
+
+        // Cancelling the token resolves a parked off-loop sample immediately.
+        let cancelled = CancellationToken::new();
+        let token = cancelled.clone();
+        let parked = spawn_sample(async move {
+            tokio::select! { biased;
+                () = token.cancelled() => Err::<(), SampleSkip>(SampleSkip::Cancelled),
+                () = std::future::pending::<()>() => Ok(()),
+            }
+        });
+        cancelled.cancel();
+        let outcome = tokio::time::timeout(Duration::from_millis(500), parked)
+            .await
+            .expect("cancelled off-loop sample must finish promptly")
+            .unwrap();
+        assert_eq!(outcome, Err(SampleSkip::Cancelled));
     }
 }

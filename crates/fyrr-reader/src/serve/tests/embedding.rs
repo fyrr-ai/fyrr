@@ -223,15 +223,14 @@ impl ParkedEmbedding {
         self.wait_free_native().await;
     }
     async fn wait_free_native(&self) {
-        loop {
-            let parked = self.hooks.embedding_parked.notified();
-            if self.service.native_slots.available_permits() == 1 {
-                break;
+        let free = async {
+            while self.service.native_slots.available_permits() != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::timeout(Duration::from_secs(8), parked)
-                .await
-                .unwrap();
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(8), free)
+            .await
+            .unwrap();
     }
 
     async fn settled(&self, pins: usize, native: usize, admission: usize) {
@@ -386,30 +385,24 @@ async fn fetch_and_ranking_read_only_the_requested_payload_on_storage() {
     );
 }
 
-/// A request whose provider fails after another request took its native slot
-/// answers with its prepared lexical hits, in the order and under the caps it
-/// asked for, and reads nothing more: the read of its boosts and caps would
-/// wait at a gate that is never opened.
+/// A text query that gives its slot up for the provider and cannot take one
+/// back before its deadline answers `deadline_exceeded` and reads nothing
+/// more: hydration would wait at a gate that is never opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real publication, native scheduler and a provider that fails on request"]
-async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
+async fn a_query_without_its_slot_back_answers_deadline_exceeded_on_storage() {
     let fixture = ParkedEmbedding::open("10s").await;
-    let mut args: QueryRequest = serde_json::from_value(json!({
-        "query": "exactneedle", "limit": 4, "output": "metadata"
-    }))
+    let args = ToolCall::parse(
+        "search",
+        json!({"query": "exactneedle", "limit": 4, "output": "metadata"}),
+    )
     .unwrap();
-    args.members = serde_json::from_value(json!({
-        "boosts": [{"function": "recency", "attribute": "updated_at", "weight": 1000,
-            "midpoint": "1d", "origin": "2026-09-27T12:00:00Z"}],
-        "caps": [{"attribute": "author", "max": 1}]
-    }))
-    .unwrap();
-    let reply = enqueue(&fixture.service, ToolCall::Search(Box::new(args)), false).await;
+    let token = CancellationToken::new();
+    let reply = submit(&fixture.service, args, Duration::from_secs(2), &token).await;
     tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
         .await
         .unwrap();
-    // The request gives its slot up when it parks, and cannot end before the
-    // provider fails: the slot is gone and the gate is shut by then.
+    // The request gives its slot up once its lexical lane has finished.
     let taken = tokio::time::timeout(
         Duration::from_secs(8),
         fixture.service.native_slots.acquire(),
@@ -423,66 +416,15 @@ async fn a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage() {
         .enabled
         .store(true, Ordering::SeqCst);
     fixture.provider.release.close();
-    let reply = reply.await.unwrap();
-    let answer = reply.structured_content.unwrap();
-    assert_ne!(reply.is_error, Some(true), "{answer}");
-    assert_eq!(answer["metadata"]["degraded"], json!(["dense"]), "{answer}");
-    let roots: Vec<_> = answer["hits"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|hit| hit["root_id"].as_str().unwrap())
-        .collect();
-    // The newest document of each of the two authors.
-    assert_eq!(roots, ["r7", "r6"], "{answer}");
-    assert!(fixture.hooks.hydration.enabled.load(Ordering::SeqCst));
-    drop(taken);
-    fixture.close().await;
-}
-
-/// A query whose pool has no room for the lexical answer it would fall back to
-/// is not refused (`busy`): it keeps its native slot through the provider wait,
-/// so it needs no such answer, and is answered once the provider is. The pool
-/// is back where it was when it ends.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real publication, native scheduler and a gated provider"]
-async fn a_query_without_room_for_its_fallback_keeps_its_slot_on_storage() {
-    let mut fixture = ParkedEmbedding::open("10s").await;
-    // 40 MiB free: room for the provider's model check (32 MiB) and call, not
-    // for the fallback of 50 documents (50 MiB and its candidates).
-    let free = u32::try_from((40 << 20) / crate::generation::PAGE_BYTES).unwrap();
-    let available = u32::try_from(fixture.memory.available_permits()).unwrap();
-    let held = fixture
-        .memory
-        .clone()
-        .try_acquire_many_owned(available - free)
-        .unwrap();
-    let args = json!({"query": ParkedEmbedding::query(1), "limit": 50, "output": "metadata"});
-    let reply = enqueue(
-        &fixture.service,
-        ToolCall::parse("search", args).unwrap(),
-        false,
-    )
-    .await;
-    tokio::time::timeout(Duration::from_secs(8), fixture.provider.entered.notified())
-        .await
-        .expect("the query waits for the provider rather than being refused");
-    assert_eq!(
-        fixture.service.native_slots.available_permits(),
-        0,
-        "the query keeps its slot while it waits"
-    );
-    fixture.provider.release.add_permits(1);
     let reply = tokio::time::timeout(Duration::from_secs(8), reply)
         .await
         .unwrap()
         .unwrap();
     let answer = reply.structured_content.unwrap();
-    assert_ne!(reply.is_error, Some(true), "{answer}");
-    assert_eq!(answer["metadata"]["degraded"], json!([]), "{answer}");
-    assert!(!answer["hits"].as_array().unwrap().is_empty(), "{answer}");
-    drop(held);
-    fixture.embedded += 1;
+    assert_eq!(reply.is_error, Some(true), "{answer}");
+    assert_eq!(answer["code"], "deadline_exceeded", "{answer}");
+    assert!(fixture.hooks.hydration.enabled.load(Ordering::SeqCst));
+    drop(taken);
     fixture.settled(0, 1, 2).await;
     fixture.close().await;
 }
@@ -582,6 +524,9 @@ async fn parked_sub_queries_leave_the_native_slot_to_other_requests_on_storage()
     // The cache keeps the vectors of both texts.
     fixture.embedded += 2;
     fixture.settled(0, 1, 2).await;
+    // Live embedding lets twice the concurrency of copies be alive: the
+    // parked request's and the fetch's.
+    assert_eq!(fixture.hooks.copies_max.load(Ordering::SeqCst), 2);
     fixture.close().await;
 
     // A fetch that waits for the slot runs as soon as the sub-queries give it
@@ -798,7 +743,7 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
     let mut scan = reader.dataset.scan();
     scan.project(&["tokens"]).unwrap();
     scan.with_row_id()
-        .with_row_id_prefilter(reader.selected_rows().clone());
+        .with_row_id_prefilter(reader.selected_rows().as_ref().clone());
     let batch = scan.try_into_batch().await.unwrap();
     let lists = batch["tokens"]
         .as_any()
@@ -1360,8 +1305,7 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
         observations: Vec::new(),
     });
     let readiness = fixture.service.publication().await;
-    // Live embeddings reserve two drivers at concurrency one. Exercise both
-    // before the change, then verify their identities rather than assuming reuse.
+    // Two requests before the change.
     for id in 1..=2 {
         fixture.parked(id).await;
         fixture.provider.release.add_permits(1);
@@ -1446,10 +1390,6 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
             .iter()
             .filter(|state| !state.before_cleanup)
             .collect();
-        assert_ne!(completed[0].worker, completed[1].worker);
-        assert_eq!(completed[0].worker, completed[2].worker);
-        assert_eq!(completed[1].worker, completed[3].worker);
-        assert_eq!(completed[2].worker, completed[4].worker);
         assert_eq!(completed[2].head, fixture.head);
         assert!(
             !completed[2].selected,
@@ -1459,21 +1399,21 @@ async fn rerank_refresh_preserves_rebuilt_admission_on_storage() {
     assert_eq!(
         visible,
         vec![Some(0), Some(0)],
-        "both reused workers must answer successfully without retired-source rows"
+        "both later requests must answer successfully without retired-source rows"
     );
     fixture.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real S3, MCP filters and cancellation before filter installation"]
-async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
+async fn request_filters_preserve_base_admission_on_storage() {
     let mut fixture = ParkedEmbedding::open("10s").await;
     *crate::sync::lock(&fixture.hooks.admission_probe) = Some(AdmissionProbe {
         row: fixture.probe_row,
         observations: Vec::new(),
     });
     // An empty selection is a successful filtered request, not a change to
-    // the worker's base admission. It also avoids the embedding provider.
+    // the generation's base admission. It also avoids the embedding provider.
     fixture
         .wire
         .call(
@@ -1561,10 +1501,6 @@ async fn request_filters_preserve_base_admission_and_worker_reuse_on_storage() {
             .filter(|state| !state.before_cleanup)
             .collect();
         assert_eq!(completed.len(), 5);
-        assert_ne!(completed[0].worker, completed[1].worker);
-        assert_eq!(completed[0].worker, completed[2].worker);
-        assert_eq!(completed[1].worker, completed[3].worker);
-        assert_eq!(completed[2].worker, completed[4].worker);
     }
     fixture.close().await;
 }

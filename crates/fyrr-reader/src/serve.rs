@@ -16,18 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-type VersionPreparation =
-    tokio::task::JoinHandle<Result<Option<(PreparedReader, VecDeque<PreparedReader>)>>>;
+type VersionPreparation = tokio::task::JoinHandle<Result<Option<PreparedReader>>>;
 
-#[derive(Debug)]
-struct ExecutionState {
-    held: Option<tokio::sync::OwnedSemaphorePermit>,
-    provider_waiting: bool,
-    lexical_finished: bool,
-    /// The provider has answered, or failed, and the request has taken its
-    /// slot back or kept it.
-    provider_answered: bool,
-}
 /// One request's native turn. The reader and its content pin remain owned by
 /// the executing future while only this permit is released for provider wait.
 #[derive(Debug)]
@@ -36,7 +26,7 @@ pub(crate) struct ExecutionSlot {
     /// Wakes the scheduler, which dispatches pending requests with a permit
     /// given up here.
     released: Arc<tokio::sync::Notify>,
-    state: std::sync::Mutex<ExecutionState>,
+    held: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
 impl ExecutionSlot {
     fn new(
@@ -47,88 +37,72 @@ impl ExecutionSlot {
         Arc::new(Self {
             pool,
             released,
-            state: std::sync::Mutex::new(ExecutionState {
-                held: Some(held),
-                provider_waiting: false,
-                lexical_finished: false,
-                provider_answered: false,
-            }),
+            held: std::sync::Mutex::new(Some(held)),
         })
     }
-    pub(crate) fn begin_provider_wait(&self) {
-        let mut state = crate::sync::lock(&self.state);
-        state.provider_waiting = true;
-        if state.lexical_finished {
-            self.release(&mut state);
-        }
-    }
-    pub(crate) fn lexical_finished(&self) {
-        let mut state = crate::sync::lock(&self.state);
-        state.lexical_finished = true;
-        if state.provider_waiting {
-            self.release(&mut state);
-        }
-    }
     /// Gives the slot up for a provider wait during which the request runs
-    /// nothing native; `resume` takes one back before it does.
-    pub(crate) fn park(&self) {
-        let mut state = crate::sync::lock(&self.state);
-        state.provider_waiting = true;
-        self.release(&mut state);
-    }
-    /// Returns the permit before waking the scheduler, so that its dispatch
-    /// finds it free unless a resumer queued for it takes it first.
-    fn release(&self, state: &mut ExecutionState) {
-        if let Some(permit) = state.held.take() {
+    /// nothing native; `reacquire` takes one back before it does. Returns the
+    /// permit before waking the scheduler, so that its dispatch finds it free
+    /// unless a request taking one back is queued for it first.
+    pub(crate) fn release(&self) {
+        if let Some(permit) = crate::sync::lock(&self.held).take() {
             drop(permit);
             self.released.notify_one();
         }
     }
     pub(crate) fn held(&self) -> bool {
-        crate::sync::lock(&self.state).held.is_some()
+        crate::sync::lock(&self.held).is_some()
     }
-    /// Whether the provider answered before the lexical lane finished: the
-    /// slot was never given up, and no longer will be.
-    pub(crate) fn provider_answered(&self) -> bool {
-        let state = crate::sync::lock(&self.state);
-        state.provider_answered && state.held.is_some()
-    }
-    pub(crate) fn try_resume(&self) -> bool {
-        let mut state = crate::sync::lock(&self.state);
-        state.provider_waiting = false;
-        state.provider_answered = true;
-        if state.held.is_some() {
-            return true;
-        }
-        if let Ok(permit) = self.pool.clone().try_acquire_owned() {
-            state.held = Some(permit);
-            return true;
-        }
-        false
-    }
-    pub(crate) async fn resume(&self) -> Result<()> {
-        let acquire = {
-            let mut state = crate::sync::lock(&self.state);
-            state.provider_waiting = false;
-            state.provider_answered = true;
-            state.held.is_none()
-        };
-        if acquire {
+    /// Takes the slot back if it was given up. The check and the store are
+    /// two locks apart: only the request that owns the slot calls this, and
+    /// never twice at once.
+    pub(crate) async fn reacquire(&self) -> Result<()> {
+        if !self.held() {
             let permit = self.pool.clone().acquire_owned().await.map_err(|_| Busy)?;
-            crate::sync::lock(&self.state).held = Some(permit);
+            *crate::sync::lock(&self.held) = Some(permit);
         }
         Ok(())
+    }
+    /// Awaits `wait`, which runs nothing native, beside the request's native
+    /// `lane`. A lane that ends first gives the slot up for the rest of the
+    /// wait, and the slot is taken back after it; a wait that ends first keeps
+    /// the slot while the lane goes on. Returns the lane's output if it ended.
+    pub(crate) async fn wait_beside<L: Future + Unpin, W: Future>(
+        slot: Option<&Self>,
+        lane: &mut L,
+        wait: W,
+    ) -> Result<(Option<L::Output>, W::Output)> {
+        let mut wait = std::pin::pin!(wait);
+        let mut ended = None;
+        let waited = loop {
+            tokio::select! {
+                biased;
+                waited = &mut wait => break waited,
+                out = &mut *lane, if ended.is_none() => {
+                    ended = Some(out);
+                    if let Some(slot) = slot {
+                        slot.release();
+                    }
+                }
+            }
+        };
+        if ended.is_some()
+            && let Some(slot) = slot
+        {
+            slot.reacquire().await?;
+        }
+        Ok((ended, waited))
     }
 }
 /// A slot dropped with its permit, as by a request that ends while it holds
 /// the slot, wakes the scheduler as a release does.
 impl Drop for ExecutionSlot {
     fn drop(&mut self) {
-        let state = self
-            .state
+        let held = self
+            .held
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(permit) = state.held.take() {
+        if let Some(permit) = held.take() {
             drop(permit);
             self.released.notify_one();
         }
@@ -276,11 +250,17 @@ type RecordedTakes = Vec<(Vec<String>, usize)>;
 #[derive(Debug, Default)]
 pub(crate) struct TestHooks {
     pub(crate) scheduler_failed: tokio::sync::Notify,
-    pub(crate) embedding_parked: tokio::sync::Notify,
     /// Set before `start`: the scheduler's busy tick comes once an hour, so
     /// that only what wakes it dispatches a pending request.
     pub(crate) held_tick: std::sync::atomic::AtomicBool,
     pub(crate) request_finished: tokio::sync::Notify,
+    /// Holds a finished request's reader in its task, after its native slot
+    /// and transport permit are given back, before the scheduler has it.
+    pub(crate) request_return: TestGate,
+    /// The most request copies of the template seen alive at a dispatch.
+    pub(crate) copies_max: std::sync::atomic::AtomicUsize,
+    /// A dispatch found a request pending and no copy of the template free.
+    pub(crate) copy_waited: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
     pub(crate) sample_plan: std::sync::atomic::AtomicBool,
     pub(crate) completion: TestGate,
@@ -308,7 +288,6 @@ pub(crate) struct AdmissionProbe {
 #[derive(Debug)]
 struct AdmissionObservation {
     before_cleanup: bool,
-    worker: usize,
     head: fyrr_core::publication::ServingHead,
     selected: bool,
 }
@@ -318,7 +297,6 @@ impl TestHooks {
         if let Some(probe) = crate::sync::lock(&self.admission_probe).as_mut() {
             probe.observations.push(AdmissionObservation {
                 before_cleanup,
-                worker: Arc::as_ptr(&reader.mirror) as usize,
                 head: reader.head.clone(),
                 selected: reader.admission.eligible.selected(probe.row),
             });
@@ -410,7 +388,7 @@ pub(crate) async fn cache_test_enqueue_for(
             response_claims: Arc::default(),
             recall_query_index: 0,
             strong: false,
-            queued: Arc::default(),
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             timing: RequestTiming {
                 arrived: now,
                 deadline: now + within,

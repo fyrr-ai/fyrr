@@ -16,6 +16,7 @@ clap.workspace = true
 fyrr-core.workspace = true
 lance.workspace = true
 arrow-array.workspace = true
+arrow-row.workspace = true
 arrow-select.workspace = true
 arrow-schema.workspace = true
 chrono.workspace = true

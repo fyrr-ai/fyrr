@@ -401,9 +401,10 @@ A hit's `score` is its fused score, and its `query_index` names the sub-query
 that gave it most.
 
 When embedding fails for one text in `queries`, the reader can still use the
-other texts' vectors. The response reports `degraded: ["dense"]`. If the
-reader has given up its execution slot and cannot resume, it returns the
-prepared lexical results. An `exact` request requires every query vector.
+other texts' vectors. The response reports `degraded: ["dense"]`. A request
+that gives its execution slot up while it waits for the embedding provider
+answers `408 deadline_exceeded` when it cannot take a slot back before its
+deadline. An `exact` request requires every query vector.
 
 `rerank` acts on the reranker the namespace is configured with. The namespace's
 candidate count, deadline and spend limit apply as they do to any request. With

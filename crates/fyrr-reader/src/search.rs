@@ -65,11 +65,11 @@ impl DenseCompletion {
 }
 
 /// Required adapter for Lance's native prefilter ABI; no authorization logic lives here.
-struct RowAdmission(RowAddrMask);
+struct RowAdmission(Arc<RowAddrMask>);
 #[async_trait::async_trait]
 impl lance_index::prefilter::FilterLoader for RowAdmission {
     async fn load(self: Box<Self>) -> lance::Result<Arc<RowAddrMask>> {
-        Ok(Arc::new(self.0))
+        Ok(self.0)
     }
 }
 
@@ -99,6 +99,8 @@ pub(crate) struct FilterSelection {
 }
 
 /// A content pin and the authorization artifacts used to admit its queries.
+/// Not `Clone`: every copy of a generation is made by `request`, which the
+/// scheduler takes a place for among the copies its memory reservation counts.
 #[derive(Debug)]
 pub struct PreparedReader {
     #[cfg(test)]
@@ -136,12 +138,16 @@ pub struct PreparedReader {
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
-    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<VectorRoots>>,
+    // `Some(None)` records an over-budget settlement so siblings never pin roots.
+    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
     /// The content rows of this publication's version, counted once for all its
     /// workers (see `AuthorizationCache::content_rows`): a cache that drops its
     /// cell for a newer version does not make another query of this one count
     /// again.
     pub(crate) content_rows: ContentRows,
+    /// Publication-scoped full-text scan statistics, shared by this
+    /// publication's workers and dropped with them.
+    pub(crate) fts_indexes: Arc<FtsIndexCache>,
     /// The tokenizers of the publication's analyzers, shared by its workers.
     pub(crate) tokenizers: Arc<crate::excerpt::Tokenizers>,
     pub(crate) mirror: Arc<MirrorStore>,
@@ -159,6 +165,8 @@ pub struct PreparedReader {
     pub(crate) filter_selection: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
+    /// A request copy's place among the copies the scheduler keeps alive.
+    pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.
@@ -185,9 +193,6 @@ pub(crate) struct VectorRoots {
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
-    /// Excess warm permit held while degraded unreserved roots are still alive
-    /// on sibling workers; released automatically when the last owner drops them.
-    pub(crate) degraded_permit: std::sync::OnceLock<tokio::sync::OwnedSemaphorePermit>,
 }
 impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;
@@ -228,7 +233,9 @@ mod hydrate;
 pub(crate) use hydrate::ConnectorColumns;
 #[path = "reader/lexical.rs"]
 mod lexical;
-use lexical::{FUZZY_CHECKS, FuzzyRights, TextMatch};
+#[cfg(test)]
+pub(crate) use lexical::open_fts_stats;
+use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, TextMatch};
 #[path = "reader/open.rs"]
 mod open;
 #[path = "reader/query.rs"]

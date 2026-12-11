@@ -1,13 +1,19 @@
 use super::*;
 use crate::search::FilterSelection;
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::SortOptions;
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
+use lance::dataset::scanner::ColumnOrdering;
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::query::{FtsQuery, MatchQuery, Operator, PhraseQuery},
 };
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+use std::sync::Arc;
 
 /// The scalar type of a built-in field or of an attribute the namespace
 /// declares. An attribute name is a plain column name, and only a declared one
@@ -534,28 +540,54 @@ impl PreparedReader {
         contains: Option<&[Contains]>,
         phrase: Option<&Phrase>,
     ) -> Result<()> {
-        let mut queries = Vec::new();
-        for condition in contains.unwrap_or_default() {
-            queries.push(self.contains_query(condition).await?);
+        let contains = contains.unwrap_or_default();
+        // Validate every condition before any short-circuit so invalid
+        // arguments are still refused when no row is selected.
+        let mut validated = Vec::with_capacity(contains.len());
+        for condition in contains {
+            self.check_full_text(&condition.attribute)?;
+            let (text, all) = condition.text().ok_or(InvalidArgument)?;
+            validated.push((condition, text, all));
         }
-        if let Some(phrase) = phrase {
-            queries.push(self.phrase_query(phrase).await?);
+        if phrase.is_some() && !self.manifest.settings.namespace.fts_positions {
+            return Err(InvalidArgument);
         }
-        if queries.is_empty() {
+        if validated.is_empty() && phrase.is_none() {
             return Ok(());
         }
-        let mut selected = self.selected_rows().clone();
-        for scan in queries {
-            selected =
+        let mut selected = if self.selected_rows().max_len() == Some(0) {
+            std::sync::Arc::new(RowAddrMask::allow_nothing())
+        } else {
+            std::sync::Arc::clone(self.selected_rows())
+        };
+        for (condition, text, all) in validated {
+            if selected.max_len() == Some(0) {
+                break;
+            }
+            let scan = self.contains_query(condition, text, all).await?;
+            selected = std::sync::Arc::new(
                 Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
-                    .await?;
+                    .await?,
+            );
+        }
+        if let Some(phrase) = phrase
+            && selected.max_len() != Some(0)
+        {
+            let scan = self.phrase_query(phrase).await?;
+            selected = std::sync::Arc::new(
+                Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
+                    .await?,
+            );
+        }
+        if selected.max_len() == Some(0) {
+            selected = std::sync::Arc::new(RowAddrMask::allow_nothing());
         }
         self.filter_selection = Some(FilterSelection {
             predicate: self
                 .filter_selection
                 .as_ref()
                 .map_or_else(|| "true".into(), |filter| filter.predicate.clone()),
-            eligible: std::sync::Arc::new(selected),
+            eligible: selected,
             masked: true,
         });
         Ok(())
@@ -615,51 +647,17 @@ impl PreparedReader {
     }
     /// The partitions and documents of each segment of the full-text index
     /// `name` of `column`, and the rows no segment covers.
+    #[cfg(test)]
     pub(crate) async fn index_segments(
         dataset: &lance::Dataset,
         indexes: &[lance_table::format::IndexMetadata],
         name: &str,
         column: &str,
     ) -> Result<(Vec<(u64, u64)>, u64)> {
-        use lance::index::DatasetIndexInternalExt;
-        use lance_index::metrics::NoOpMetricsCollector;
-        use lance_index::scalar::inverted::InvertedIndex;
-        let segments: Vec<_> = indexes.iter().filter(|i| i.name == name).collect();
-        let mut out = Vec::with_capacity(segments.len());
-        for segment in &segments {
-            let index = dataset
-                .open_generic_index(column, &segment.uuid, &NoOpMetricsCollector)
-                .await
-                .map_err(|_| IncompatibleIndex)?;
-            let inverted = index
-                .as_any()
-                .downcast_ref::<InvertedIndex>()
-                .ok_or(IncompatibleIndex)?;
-            let documents = index
-                .statistics()
-                .ok()
-                .and_then(|statistics| statistics["num_docs"].as_u64())
-                .ok_or(IncompatibleIndex)?;
-            out.push((inverted.partition_count() as u64, documents));
-        }
-        let covered = |fragment: u64| {
-            u32::try_from(fragment).is_ok_and(|id| {
-                segments.iter().any(|segment| {
-                    segment
-                        .fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|bitmap| bitmap.contains(id))
-                })
-            })
-        };
-        let unindexed = dataset
-            .manifest()
-            .fragments
-            .iter()
-            .filter(|fragment| !covered(fragment.id))
-            .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
-            .fold(0u64, u64::saturating_add);
-        Ok((out, unindexed))
+        let cached =
+            crate::search::open_fts_stats(dataset, indexes, name, column, IncompatibleIndex)
+                .await?;
+        Ok((cached.stats, cached.unindexed))
     }
     /// The scan of a condition on the full-text index `index` of `column`,
     /// whose analyzer cuts `text` into the terms the scan looks up.
@@ -671,8 +669,17 @@ impl PreparedReader {
         text: &str,
         array: bool,
     ) -> Result<ContainsScan> {
-        let (segments, unindexed) =
-            Self::index_segments(&self.dataset, &self.indexes, index, column).await?;
+        let cached = self
+            .fts_indexes
+            .get_or_open(
+                &self.dataset,
+                &self.indexes,
+                index,
+                column,
+                IncompatibleIndex,
+            )
+            .await?;
+        let (segments, unindexed) = (cached.stats.clone(), cached.unindexed);
         let positions = if matches!(query, FtsQuery::Phrase(_)) {
             // A row is one unit of text; a term and a separator take two bytes.
             u64::from(self.manifest.chunk_profile.max_unit_bytes).div_ceil(2)
@@ -706,12 +713,9 @@ impl PreparedReader {
             .ok_or(InvalidArgument)
     }
     /// The phrase query on the index of `searchable_text`, which needs the
-    /// positions the namespace may not store.
+    /// positions the namespace may not store (`apply_contains` validates this).
     async fn phrase_query(&self, phrase: &Phrase) -> Result<ContainsScan> {
         let settings = &self.manifest.settings.namespace;
-        if !settings.fts_positions {
-            return Err(InvalidArgument);
-        }
         let query = FtsQuery::Phrase(
             PhraseQuery::new(phrase.text.clone())
                 .with_column(Some("searchable_text".into()))
@@ -729,11 +733,14 @@ impl PreparedReader {
         )
         .await
     }
-    /// The full-text query of one condition: a match query on the attribute's
-    /// index, joined by AND or OR.
-    async fn contains_query(&self, condition: &Contains) -> Result<ContainsScan> {
-        self.check_full_text(&condition.attribute)?;
-        let (text, all) = condition.text().ok_or(InvalidArgument)?;
+    /// The full-text query of one validated condition: a match query on the
+    /// attribute's index, joined by AND or OR.
+    async fn contains_query(
+        &self,
+        condition: &Contains,
+        text: &str,
+        all: bool,
+    ) -> Result<ContainsScan> {
         let query = FtsQuery::Match(
             MatchQuery::new(text.into())
                 .with_column(Some(condition.attribute.clone()))
@@ -786,12 +793,6 @@ impl PreparedReader {
         // No row mask: Lance selects the rows from the scalar indexes of the
         // predicate, which alone bounds them.
         let predicate = self.filtered_predicate(args.search.filter_tree().as_ref())?;
-        let mut scan = self.dataset.scan();
-        scan.project(&["source_id", "root_id", "record_id"])
-            .map_err(|_| IncompatibleIndex)?;
-        scan.filter(&predicate)
-            .map_err(|_| IncompatibleIndex)?
-            .with_row_id();
         // `order_by` names scalar fields only: the labels, an array attribute
         // and a `bytes` attribute are not orderable here. The document key
         // makes the order total.
@@ -810,38 +811,28 @@ impl PreparedReader {
             ordering("root_id", true),
             ordering("record_id", true),
         ]);
-        scan.order_by(Some(order)).map_err(|_| IncompatibleIndex)?;
+        let limit = args.effective_limit() as usize;
+        let offset = args.search.offset.unwrap_or(0) as usize;
+        let page_end = offset + limit;
+        // One unsorted scan keeps the first `offset + limit` documents.
+        let columns: BTreeSet<&str> = order.iter().map(|key| key.column_name.as_str()).collect();
+        let mut scan = self.dataset.scan();
+        scan.project(&columns.into_iter().collect::<Vec<_>>())
+            .map_err(|_| IncompatibleIndex)?;
+        scan.filter(&predicate)
+            .map_err(|_| IncompatibleIndex)?
+            .with_row_id();
         let mut stream = scan
             .try_into_stream()
             .await
             .map_err(|_| Self::scan_failed(&scan))?;
-        let mut selected = Vec::new();
-        let mut roots = BTreeSet::new();
-        let limit = args.effective_limit() as usize;
-        let offset = args.search.offset.unwrap_or(0) as usize;
-        'scan: while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
-            for row in 0..batch.num_rows() {
-                let source = strings(&batch, "source_id")?.value(row);
-                let root = strings(&batch, "root_id")?.value(row);
-                // The offset counts documents, not rows: a connector document
-                // has several records, so Lance's own offset would skip rows.
-                if !roots.insert((source.to_owned(), root.to_owned())) || roots.len() <= offset {
-                    continue;
-                }
-                selected.push(Candidate {
-                    row_id: ids(&batch)?.value(row),
-                    source: source.into(),
-                    root: root.into(),
-                    record: strings(&batch, "record_id")?.value(row).into(),
-                    score: 0.0,
-                    lexical: None,
-                    distance: None,
-                });
-                if selected.len() == limit {
-                    break 'scan;
-                }
-            }
+        let mut page = FirstDocuments::new(&order, page_end);
+        while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
+            page.push(&batch)?;
         }
+        // The offset counts documents, not rows: a connector document has
+        // several records.
+        let selected: Vec<Candidate> = page.kept.into_values().skip(offset).collect();
         self.admit_page(selected.iter().map(|row| row.row_id).collect());
         self.hydrate_selected(
             selected
@@ -1018,6 +1009,172 @@ impl Documents {
         self.key.extend_from_slice(source.as_bytes());
         self.key.extend_from_slice(root.as_bytes());
         !self.seen.contains(self.key.as_slice()) && self.seen.insert(self.key.as_slice().into())
+    }
+}
+
+/// The first `page_end` documents in `order` of the rows pushed to it, in
+/// whatever order the rows arrive: a document is where its first row is, and
+/// its hit is that row. A row after the last kept document is dropped, so it
+/// holds the page, not every row that matches.
+struct FirstDocuments<'a> {
+    order: &'a [ColumnOrdering],
+    page_end: usize,
+    /// Byte-comparable keys in the order Lance would sort the rows in, made
+    /// for the types of the first batch.
+    keys: Option<RowConverter>,
+    /// The kept rows by the bytes of their key, which compare as the keys do.
+    kept: BTreeMap<Arc<[u8]>, Candidate>,
+    /// The key of each kept document by the hash of the document. A document
+    /// whose hash another kept document holds is in `collided`; the kept row
+    /// tells them apart.
+    documents: HashMap<u64, Arc<[u8]>>,
+    collided: Vec<Arc<[u8]>>,
+    hasher: std::hash::RandomState,
+}
+impl<'a> FirstDocuments<'a> {
+    fn new(order: &'a [ColumnOrdering], page_end: usize) -> Self {
+        Self {
+            order,
+            page_end,
+            keys: None,
+            kept: BTreeMap::new(),
+            documents: HashMap::new(),
+            collided: Vec::new(),
+            hasher: std::hash::RandomState::new(),
+        }
+    }
+    /// The key of the kept row of the document of `source` and `root`.
+    fn kept_key(&self, hash: u64, source: &str, root: &str) -> Option<Arc<[u8]>> {
+        let same = |key: &&Arc<[u8]>| {
+            self.kept
+                .get(*key)
+                .is_some_and(|hit| hit.source == source && hit.root == root)
+        };
+        let key = self.documents.get(&hash).filter(same);
+        key.or_else(|| self.collided.iter().find(same)).cloned()
+    }
+    fn forget(&mut self, hash: u64, key: &Arc<[u8]>) {
+        if self.documents.get(&hash) == Some(key) {
+            self.documents.remove(&hash);
+        } else {
+            self.collided.retain(|other| other != key);
+        }
+    }
+    fn push(&mut self, batch: &RecordBatch) -> Result<()> {
+        let page_end = self.page_end;
+        let arrays = self
+            .order
+            .iter()
+            .map(|key| {
+                batch
+                    .column_by_name(&key.column_name)
+                    .cloned()
+                    .ok_or(PublicationRowsInvalid)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let keys: &RowConverter = match self.keys {
+            Some(ref keys) => keys,
+            None => self.keys.insert(
+                RowConverter::new(
+                    self.order
+                        .iter()
+                        .zip(&arrays)
+                        .map(|(key, array)| {
+                            SortField::new_with_options(
+                                array.data_type().clone(),
+                                SortOptions {
+                                    descending: !key.ascending,
+                                    nulls_first: key.nulls_first,
+                                },
+                            )
+                        })
+                        .collect(),
+                )
+                .map_err(|_| PublicationRowsInvalid)?,
+            ),
+        };
+        let rows = keys
+            .convert_columns(&arrays)
+            .map_err(|_| PublicationRowsInvalid)?;
+        let (sources, roots) = (strings(batch, "source_id")?, strings(batch, "root_id")?);
+        let (row_ids, records) = (ids(batch)?, strings(batch, "record_id")?);
+        let behind = |kept: &BTreeMap<Arc<[u8]>, Candidate>, key: &[u8]| {
+            kept.len() == page_end
+                && kept
+                    .last_key_value()
+                    .is_some_and(|(last, _)| key >= &**last)
+        };
+        // The rows ahead of the last kept one. A batch adds at most
+        // `page_end` documents, and only the best rows that hold them need an
+        // order: select that many rows, twice as many while they hold fewer.
+        let mut ahead: Vec<usize> = (0..batch.num_rows())
+            .filter(|row| !behind(&self.kept, rows.row(*row).as_ref()))
+            .collect();
+        let by_key = |a: &usize, b: &usize| rows.row(*a).cmp(&rows.row(*b));
+        let mut best = page_end.min(ahead.len());
+        loop {
+            if best < ahead.len() {
+                ahead.select_nth_unstable_by(best, by_key);
+            }
+            let held: HashSet<_> = ahead[..best]
+                .iter()
+                .map(|row| (sources.value(*row), roots.value(*row)))
+                .collect();
+            if held.len() >= page_end || best == ahead.len() {
+                ahead.truncate(best);
+                ahead.sort_unstable_by(by_key);
+                break;
+            }
+            best = (best * 2).min(ahead.len());
+        }
+        let mut taken = HashSet::new();
+        for row in ahead {
+            let key = rows.row(row);
+            let key = key.as_ref();
+            let (source, root) = (sources.value(row), roots.value(row));
+            // A better row of the document came first in this batch.
+            if !taken.insert((source, root)) {
+                continue;
+            }
+            if taken.len() > page_end || behind(&self.kept, key) {
+                break;
+            }
+            let hash = self.hasher.hash_one((source, root));
+            // A row of the document kept from an earlier batch.
+            if let Some(earlier) = self.kept_key(hash, source, root) {
+                if key >= &*earlier {
+                    continue;
+                }
+                self.kept.remove(&earlier);
+                self.forget(hash, &earlier);
+            }
+            let key: Arc<[u8]> = key.into();
+            match self.documents.entry(hash) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(key.clone());
+                }
+                std::collections::hash_map::Entry::Occupied(_) => self.collided.push(key.clone()),
+            }
+            self.kept.insert(
+                key,
+                Candidate {
+                    row_id: row_ids.value(row),
+                    source: source.into(),
+                    root: root.into(),
+                    record: records.value(row).into(),
+                    score: 0.0,
+                    lexical: None,
+                    distance: None,
+                },
+            );
+            if self.kept.len() > page_end
+                && let Some((dropped_key, dropped)) = self.kept.pop_last()
+            {
+                let hash = self.hasher.hash_one((&*dropped.source, &*dropped.root));
+                self.forget(hash, &dropped_key);
+            }
+        }
+        Ok(())
     }
 }
 

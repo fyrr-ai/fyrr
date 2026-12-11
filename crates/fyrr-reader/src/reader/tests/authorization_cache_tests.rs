@@ -58,6 +58,40 @@ fn authorization_cache_budget_oversized_leaves_allowance() {
         cache.budget.available_permits(),
         AUTHORIZATION_CACHE_MAX_BYTES
     );
+
+    // Non-wiping reserve: pinned entries whose permits cannot be reclaimed
+    // prevent an oversized newcomer from evicting existing entries.
+    let mut small = AuthorizationCache::with_max_bytes(100);
+    let pinned_claim = small.reserve(&key("pinned"), 60).unwrap();
+    small.insert(
+        key("pinned"),
+        CachedAdmission {
+            _cache_claim: pinned_claim,
+            admission: Arc::new(Admission::nothing()),
+        },
+    );
+    let _held = small.get(&key("pinned")).unwrap();
+    let free_claim = small.reserve(&key("free"), 30).unwrap();
+    small.insert(
+        key("free"),
+        CachedAdmission {
+            _cache_claim: free_claim,
+            admission: Arc::new(Admission::nothing()),
+        },
+    );
+    let before_estimated = small.total_estimated_bytes();
+    // 10 available + 30 reclaimable = 40 < 50: must fail without wiping `free` or `pinned`.
+    assert!(small.reserve(&key("too-big"), 50).is_none());
+    assert_eq!(small.subjects(), vec!["pinned", "free"]);
+    assert_eq!(small.total_estimated_bytes(), before_estimated);
+    // Replacing an existing key with an unsatisfiable size keeps the old entry intact.
+    assert!(small.reserve(&key("free"), 50).is_none());
+    assert_eq!(small.subjects(), vec!["pinned", "free"]);
+    // When evicting the unpinned entry DOES suffice, only `free` is evicted and `pinned` stays.
+    let fits = small.reserve(&key("fits"), 40).unwrap();
+    assert_eq!(small.subjects(), vec!["pinned"]);
+    drop(fits);
+    drop(_held);
 }
 /// A late binding has the maps of the worker that walked meanwhile.
 #[test]
@@ -84,6 +118,262 @@ fn an_entry_without_maps_does_not_replace_one_with_them() {
     assert!(Arc::ptr_eq(&cache.keep(key("one"), later.clone()), &later));
     assert!(Arc::ptr_eq(&kept(&mut cache), &later));
     assert!(Arc::ptr_eq(&cache.keep(key("two"), rows.clone()), &rows));
+    assert_eq!(cache.subjects(), vec!["one", "two"]);
+    let recomputed = |cache: &AuthorizationCache| -> usize {
+        cache
+            .iter()
+            .into_iter()
+            .map(|(k, e)| k.memory_bound() + e.estimated_private_bytes())
+            .sum()
+    };
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+
+    // O(1) LRU order and running `total_estimated_bytes` across touch, replace,
+    // subject invalidation, and `retain_content`.
+    let mut k3 = key("three");
+    k3.content = 2;
+    let routed_with_map = admission(Some(vec![PartitionMap {
+        segment: "seg".into(),
+        admitted: vec![1, 2, 3],
+        indexed_rows: 6,
+        foreign: false,
+    }]));
+    cache.keep(k3.clone(), routed_with_map);
+    assert_eq!(cache.subjects(), vec!["one", "two", "three"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Touching LRU `one` moves it to MRU without changing estimated bytes.
+    assert!(cache.get(&key("one")).is_some());
+    assert_eq!(cache.subjects(), vec!["two", "three", "one"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Replacing `two` with a routed entry moves it to MRU and updates the running total.
+    cache.keep(
+        key("two"),
+        admission(Some(vec![PartitionMap {
+            segment: "seg-two".into(),
+            admitted: vec![4, 5],
+            indexed_rows: 9,
+            foreign: false,
+        }])),
+    );
+    assert_eq!(cache.subjects(), vec!["three", "one", "two"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // Subject invalidation removes only that subject and updates the running total.
+    assert_eq!(cache.remove_subject("one").len(), 1);
+    assert_eq!(cache.subjects(), vec!["three", "two"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    // `retain_content` keeps only matching versions and releases storage when emptied.
+    cache.retain_content(2);
+    assert_eq!(cache.subjects(), vec!["three"]);
+    assert_eq!(cache.total_estimated_bytes(), recomputed(&cache));
+    cache.retain_content(99);
+    assert!(cache.is_empty());
+    assert_eq!(cache.total_estimated_bytes(), 0);
+    assert_eq!(cache.backing_capacity(), 0);
+}
+
+#[tokio::test]
+async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
+    use super::authorization::{FlightGuard, FlightKind, RouteResult};
+    use futures::FutureExt;
+    use std::sync::atomic::AtomicUsize;
+
+    let cache = Arc::new(std::sync::Mutex::new(AuthorizationCache::default()));
+    let k = key("flight");
+
+    // 1. N concurrent cold callers for the same admission key run only 1 build.
+    let builds = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let start_admission = |fail: bool| {
+        let (flight_cache, flight_key, builds, entered, mut gate) = (
+            cache.clone(),
+            k.clone(),
+            builds.clone(),
+            entered.clone(),
+            gate_rx.clone(),
+        );
+        let mut stale = None;
+        let shared = cache.lock().unwrap().admission_flights.join_or_start(
+            &k,
+            Result::is_err,
+            &mut stale,
+            move |id| {
+                async move {
+                    let mut guard = FlightGuard::new(
+                        flight_cache.clone(),
+                        flight_key.clone(),
+                        id,
+                        FlightKind::Admission,
+                    );
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    let _ = gate.wait_for(|open| *open).await;
+                    if fail {
+                        return Err(StorageUnavailable);
+                    }
+                    let admission = Arc::new(Admission::nothing());
+                    flight_cache.lock().unwrap().remove_flight(
+                        FlightKind::Admission,
+                        &flight_key,
+                        id,
+                    );
+                    guard.disarm();
+                    Ok(admission)
+                }
+                .boxed()
+            },
+        );
+        drop(stale);
+        shared
+    };
+
+    let (f0, f1, f2, f3) = (
+        start_admission(false),
+        start_admission(false),
+        start_admission(false),
+        start_admission(false),
+    );
+    let j0 = tokio::spawn(f0);
+    entered.notified().await;
+    let (j1, j2, j3) = (tokio::spawn(f1), tokio::spawn(f2), tokio::spawn(f3));
+    gate_tx.send_replace(true);
+    let results = [
+        j0.await.unwrap().unwrap(),
+        j1.await.unwrap().unwrap(),
+        j2.await.unwrap().unwrap(),
+        j3.await.unwrap().unwrap(),
+    ];
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert!(results.iter().all(|a| Arc::ptr_eq(a, &results[0])));
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    // 2. Cancelling the leader leaves sibling waiter completing; cancelling the
+    //    sole waiter removes the in-flight entry immediately.
+    gate_tx.send_replace(false);
+    builds.store(0, Ordering::SeqCst);
+    let mut leader = Box::pin(start_admission(false));
+    let sibling = start_admission(false);
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut leader => panic!("leader finished before release"),
+    }
+    drop(leader);
+    gate_tx.send_replace(true);
+    assert!(sibling.await.is_ok());
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    gate_tx.send_replace(false);
+    let mut sole = Box::pin(start_admission(false));
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut sole => panic!("sole finished before release"),
+    }
+    drop(sole);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    // 3. Errors are NOT cached: concurrent callers see the error, then retry succeeds.
+    gate_tx.send_replace(false);
+    builds.store(0, Ordering::SeqCst);
+    let e0 = tokio::spawn(start_admission(true));
+    entered.notified().await;
+    let e1 = tokio::spawn(start_admission(true));
+    gate_tx.send_replace(true);
+    assert_eq!(e0.await.unwrap().unwrap_err(), StorageUnavailable);
+    assert_eq!(e1.await.unwrap().unwrap_err(), StorageUnavailable);
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+    gate_tx.send_replace(false);
+    let retry = tokio::spawn(start_admission(false));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    assert!(retry.await.unwrap().is_ok());
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+
+    // 4. Route single-flight: coalesces, survives leader cancel, and retries errors.
+    let walks = Arc::new(AtomicUsize::new(0));
+    let start_route = |fail: bool| {
+        let (flight_cache, flight_key, walks, entered, mut gate) = (
+            cache.clone(),
+            k.clone(),
+            walks.clone(),
+            entered.clone(),
+            gate_rx.clone(),
+        );
+        let mut stale = None;
+        let shared = cache.lock().unwrap().route_flights.join_or_start(
+            &k,
+            |result| result.outcome.is_err(),
+            &mut stale,
+            move |id| {
+                async move {
+                    let mut guard = FlightGuard::new(
+                        flight_cache.clone(),
+                        flight_key.clone(),
+                        id,
+                        FlightKind::Route,
+                    );
+                    walks.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    let _ = gate.wait_for(|open| *open).await;
+                    if fail {
+                        return RouteResult {
+                            outcome: Err(PartitionMapUnavailable),
+                            fallback_probes: 16,
+                            cache_unavailable: false,
+                        };
+                    }
+                    let routed = Arc::new(Admission {
+                        maps: Some(Vec::new()),
+                        fallback_probes: 32,
+                        ..Admission::nothing()
+                    });
+                    flight_cache
+                        .lock()
+                        .unwrap()
+                        .remove_flight(FlightKind::Route, &flight_key, id);
+                    guard.disarm();
+                    RouteResult {
+                        outcome: Ok(Some(routed)),
+                        fallback_probes: 32,
+                        cache_unavailable: false,
+                    }
+                }
+                .boxed()
+            },
+        );
+        drop(stale);
+        shared
+    };
+    gate_tx.send_replace(false);
+    let mut r_leader = Box::pin(start_route(false));
+    let r_sibling = start_route(false);
+    tokio::select! {
+        () = entered.notified() => {},
+        _ = &mut r_leader => panic!("route leader finished before release"),
+    }
+    drop(r_leader);
+    gate_tx.send_replace(true);
+    let res = r_sibling.await;
+    assert_eq!(res.fallback_probes, 32);
+    assert!(res.outcome.unwrap().is_some());
+    assert_eq!(walks.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+
+    gate_tx.send_replace(false);
+    let r_err = tokio::spawn(start_route(true));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    let failed = r_err.await.unwrap();
+    assert_eq!(failed.outcome.unwrap_err(), PartitionMapUnavailable);
+    assert_eq!(failed.fallback_probes, 16);
+    assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
+    gate_tx.send_replace(false);
+    let r_ok = tokio::spawn(start_route(false));
+    entered.notified().await;
+    gate_tx.send_replace(true);
+    assert!(r_ok.await.unwrap().outcome.unwrap().is_some());
+    assert_eq!(walks.load(Ordering::SeqCst), 3);
 }
 
 /// Binds `count` subjects in turn, each charged `bytes` more than its smallest
@@ -104,7 +394,7 @@ fn fill(count: usize, bytes: usize) -> (usize, usize) {
         );
     }
     let accounted = AUTHORIZATION_CACHE_MAX_BYTES - cache.budget.available_permits();
-    (cache.entries.len(), accounted)
+    (cache.len(), accounted)
 }
 #[test]
 fn authorization_cache_holds_1024_subjects_inside_the_byte_budget() {
@@ -199,8 +489,10 @@ fn cached(
     subject: &crate::auth::AuthenticatedSubject,
 ) -> Arc<Admission> {
     let cache = cache.lock().unwrap();
-    let mut entries = cache.entries.iter();
-    let entry = entries.find(|(key, _)| key.subject == subject.key);
+    let entries = cache.iter();
+    let entry = entries
+        .into_iter()
+        .find(|(key, _)| key.subject == subject.key);
     entry.unwrap().1.admission.clone()
 }
 
@@ -234,7 +526,7 @@ async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
     let granted = reader.admission.clone();
     let rest = granted.eligible.allow_list().unwrap().clone() - &located;
     reader.admission = Arc::new(Admission {
-        eligible: RowAddrMask::from_allowed(rest),
+        eligible: Arc::new(RowAddrMask::from_allowed(rest)),
         ..Admission::nothing()
     });
     let rows = || series("fyrr_reader_filter_mask_rows_total");
@@ -280,10 +572,7 @@ async fn maps_come_with_the_first_dense_search(
     let dense = search(serde_json::json!({"vector": vector, "limit": 10}));
     let stores = || reader.dataset.session().store_registry().stats().misses;
     let built = stores();
-    let (mut first, mut second) = (
-        reader.worker().await.unwrap(),
-        reader.worker().await.unwrap(),
-    );
+    let (mut first, mut second) = (reader.request(), reader.request());
     // Workers read through the generation's Lance store: none builds one.
     assert_eq!(stores(), built);
     first.bind_subject(subject, true).await.unwrap();
@@ -313,10 +602,18 @@ async fn maps_come_with_the_first_dense_search(
     // roots take what the claim holds beyond them, so the reader itself has
     // none): the first walk reads the table and every later grant counts its
     // maps from it without a read.
-    let table_of = |roots: &Arc<tokio::sync::OnceCell<VectorRoots>>| {
-        roots.get().unwrap().table.get().cloned().flatten().unwrap()
+    let table_of = |roots: &Arc<tokio::sync::OnceCell<Option<VectorRoots>>>| {
+        roots
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap()
+            .table
+            .get()
+            .cloned()
+            .flatten()
+            .unwrap()
     };
-    let fresh = Arc::<tokio::sync::OnceCell<VectorRoots>>::default();
+    let fresh = Arc::<tokio::sync::OnceCell<Option<VectorRoots>>>::default();
     let room = reader.preparation_reservation.settled_for_test(true);
     for worker in [&mut first, &mut second] {
         worker.vector_roots = fresh.clone();
@@ -333,7 +630,15 @@ async fn maps_come_with_the_first_dense_search(
     }
     assert!(Arc::ptr_eq(&rows, &first.admission) && !first.maps_enabled);
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
-    assert!(fresh.get().unwrap().table.get().is_none());
+    assert!(
+        fresh
+            .get()
+            .and_then(Option::as_ref)
+            .unwrap()
+            .table
+            .get()
+            .is_none()
+    );
 
     // The next dense search walks, and shares what it found with a worker that
     // was bound before it.
@@ -392,8 +697,8 @@ async fn maps_come_with_the_first_dense_search(
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap(),
     ]);
     for lane in [&dense, &sub_queries] {
-        cache.lock().unwrap().entries.clear();
-        let mut worker = reader.worker().await.unwrap();
+        cache.lock().unwrap().clear();
+        let mut worker = reader.request();
         worker.vector_roots = fresh.clone();
         worker.preparation_reservation = room.clone();
         worker.bind_subject(subject, true).await.unwrap();
@@ -414,8 +719,8 @@ async fn maps_come_with_the_first_dense_search(
     }
     // A generation whose settlement kept no room for the partition table has
     // none: every grant walks by row, as on main, with the same maps and hits.
-    cache.lock().unwrap().entries.clear();
-    let mut walker = reader.worker().await.unwrap();
+    cache.lock().unwrap().clear();
+    let mut walker = reader.request();
     walker.vector_roots = Arc::default();
     walker.preparation_reservation = reader.preparation_reservation.settled_for_test(false);
     walker.bind_subject(subject, true).await.unwrap();
@@ -428,6 +733,7 @@ async fn maps_come_with_the_first_dense_search(
         walker
             .vector_roots
             .get()
+            .and_then(Option::as_ref)
             .unwrap()
             .table
             .get()
@@ -466,8 +772,8 @@ async fn maps_come_with_the_first_dense_search(
     assert_eq!(found, expected);
     // A mask build counts the rows it admits, not those its scan returned: with
     // the subject's source retired, the scan returns its rows and none counts.
-    cache.lock().unwrap().entries.clear();
-    let mut retiring = reader.worker().await.unwrap();
+    cache.lock().unwrap().clear();
+    let mut retiring = reader.request();
     let mut policy = (*retiring.policy).clone();
     policy.retired_sources.insert(
         "allowed".into(),
@@ -490,37 +796,222 @@ async fn maps_come_with_the_first_dense_search(
     retiring.bind_subject(subject, true).await.unwrap();
     assert_eq!(retiring.admission.admitted, Some(0));
     assert_eq!((value(admitted), value(built)), (before.0, before.1 + 1.0));
-    cache.lock().unwrap().entries.clear();
-    // A binding that ends after the walk of another worker keeps its maps.
-    cache.lock().unwrap().entries.clear();
-    let (mut slow, mut quick) = (
-        reader.worker().await.unwrap(),
-        reader.worker().await.unwrap(),
-    );
+    cache.lock().unwrap().clear();
+    // Concurrent cold bindings for one key coalesce into a single scan, and
+    // cancelling the leader leaves its sibling waiter completing cleanly.
+    let (mut slow, mut quick) = (reader.request(), reader.request());
+    let built_key = r#"fyrr_reader_admission_build_seconds_count{retired="0"}"#;
     let scan = &reader.test_hooks.admission_scan;
+    let builds_before = value(built_key);
     scan.enabled.store(true, Ordering::SeqCst);
-    let mut build = Box::pin(slow.bind_subject(subject, true));
+    let mut slow_build = Box::pin(slow.bind_subject(subject, true));
     tokio::select! {
         () = scan.entered.notified() => {},
-        result = &mut build => panic!("bound before it was held: {result:?}"),
+        result = &mut slow_build => panic!("bound before it was held: {result:?}"),
     }
-    quick.bind_subject(subject, true).await.unwrap();
-    quick.search(&dense).await.unwrap();
+    let mut quick_build = Box::pin(quick.bind_subject(subject, true));
+    tokio::select! {
+        biased;
+        result = &mut quick_build => panic!("sibling did not coalesce: {result:?}"),
+        () = tokio::task::yield_now() => {},
+    }
     scan.release.add_permits(1);
-    build.await.unwrap();
+    let (slow_res, quick_res) = tokio::join!(slow_build, quick_build);
+    slow_res.unwrap();
+    quick_res.unwrap();
+    assert_eq!(
+        value(built_key),
+        builds_before + 1.0,
+        "one scan for two cold bindings"
+    );
+    assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
     assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
-    assert!(slow.maps_enabled && Arc::ptr_eq(&slow.admission, &quick.admission));
-    // An entry does not lower the probes of the fallback search.
-    quick.fallback_probes = 4096;
-    quick.bind_subject(subject, true).await.unwrap();
-    assert_eq!(quick.fallback_probes, 4096);
+    // A template learns probes only from requests of its own generation: a
+    // request that finishes after a switch searched the index before.
+    let mut template = reader.request();
+    let probes = template.fallback_probes;
+    let mut older = reader.request();
+    older.generation_id = Arc::new(());
+    older.fallback_probes = probes + 4096;
+    template.learn(older);
+    assert_eq!(template.fallback_probes, probes);
+    let mut own = template.request();
+    own.fallback_probes = probes + 1;
+    template.learn(own);
+    assert_eq!(template.fallback_probes, probes + 1);
+    // A same-head request without maps never downgrades a template that already
+    // holds certified maps.
+    let mut without_maps = template.request();
+    without_maps.maps_enabled = false;
+    let had_maps = template.maps_enabled;
+    template.learn(without_maps);
+    assert_eq!(template.maps_enabled, had_maps);
+    // A listing's page stays with its request: the template keeps the
+    // admission it held (this stdio subject's mask), so no page outlives its
+    // request beside the mask the next request binds.
+    let (kept, admitted) = (template.admission.clone(), template.rows_admitted);
+    let mut listing = template.request();
+    listing.bind_subject(subject, false).await.unwrap();
+    let page = search(serde_json::json!({"order": "updated_at"}));
+    assert!(!listing.search(&page).await.unwrap().hits.is_empty());
+    assert!(!Arc::ptr_eq(&listing.admission, &kept));
+    template.learn(listing);
+    assert!(Arc::ptr_eq(&template.admission, &kept));
+    assert_eq!(template.rows_admitted, admitted);
 
-    cache.lock().unwrap().entries.clear();
-    let mut worker = reader.worker().await.unwrap();
+    // Leader cancel during cold admission build and cold route walk still
+    // completes for the sibling, starts only one flight each, performs real
+    // storage I/O after the leader resets, and never credits the cancelled
+    // worker's next request.
+    let mut cold_cfg = over_http(&reader.config);
+    cold_cfg.reader.mirror_max_bytes = 0;
+    cold_cfg.reader.mirror_path = cold_cfg
+        .reader
+        .mirror_path
+        .map(|path| format!("{path}-flight-cancel"));
+    let cold_reader = PreparedReader::open(&cold_cfg).await.unwrap();
+    let cold_cache = &cold_reader.admission_cache;
+    let cold_scan = &cold_reader.test_hooks.admission_scan;
+    let cold_walk = &cold_reader.test_hooks.partition_walk;
+    let (mut cold_slow, mut cold_quick) = (cold_reader.request(), cold_reader.request());
+    let builds_before = value(built_key);
+    let ((adm_starts_before, adm_joins_before), _) = cold_cache.lock().unwrap().flight_metrics();
+    cold_scan.enabled.store(true, Ordering::SeqCst);
+    let mut leader = Box::pin(cold_slow.bind_subject(subject, true));
+    tokio::select! {
+        () = cold_scan.entered.notified() => {},
+        result = &mut leader => panic!("leader bound before it was held: {result:?}"),
+    }
+    let mut waiter = Box::pin(cold_quick.bind_subject(subject, true));
+    while cold_cache.lock().unwrap().flight_metrics().0.1 == adm_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut waiter => panic!("waiter did not join flight: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
+    }
+    drop(leader);
+    // Simulate `cold_slow` moving on to serve another request after cancellation.
+    cold_slow.mirror.start_request(false);
+    let adm_totals_before = cold_slow.mirror.totals();
+    cold_scan.release.add_permits(1);
+    waiter.await.unwrap();
+    let adm_totals_after = cold_slow.mirror.totals();
+    assert!(
+        adm_totals_after.requests > adm_totals_before.requests,
+        "detached admission flight must read storage after leader reset ({adm_totals_before:?} -> {adm_totals_after:?})"
+    );
+    assert_eq!(
+        cold_slow.mirror.counters(),
+        Default::default(),
+        "detached flight I/O must not credit the cancelled worker's next request"
+    );
+    assert_eq!(value(built_key), builds_before + 1.0);
+    assert_eq!(
+        cold_cache.lock().unwrap().flight_metrics().0.0,
+        adm_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second admission flight"
+    );
+    assert!(Arc::ptr_eq(
+        &cold_quick.admission,
+        &cached(cold_cache, subject)
+    ));
+
+    // Concurrent cold dense searches for one key coalesce into one partition walk,
+    // and cancelling the leader does not cancel the sibling's walk or credit the
+    // leader's next request with the remaining partition reads.
+    let route_room = cold_reader.preparation_reservation.settled_for_test(true);
+    for worker in [&mut cold_slow, &mut cold_quick] {
+        worker.preparation_reservation = route_room.clone();
+        worker.bind_subject(subject, true).await.unwrap();
+        assert!(!worker.maps_enabled);
+    }
+    let walk_counts_key = r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#;
+    let walks_before = value(walk_counts_key);
+    let (_, (route_starts_before, route_joins_before)) =
+        cold_cache.lock().unwrap().flight_metrics();
+    cold_walk.enabled.store(true, Ordering::SeqCst);
+    let mut route_leader = Box::pin(cold_slow.search(&dense));
+    tokio::select! {
+        () = cold_walk.entered.notified() => {},
+        result = &mut route_leader => panic!("routed before held walk: {result:?}"),
+    }
+    let mut route_waiter = Box::pin(cold_quick.search(&dense));
+    while cold_cache.lock().unwrap().flight_metrics().1.1 == route_joins_before {
+        tokio::select! {
+            biased;
+            result = &mut route_waiter => panic!("sibling did not coalesce route: {result:?}"),
+            () = tokio::task::yield_now() => {},
+        }
+    }
+    drop(route_leader);
+    cold_slow.mirror.start_request(false);
+    let route_totals_before = cold_slow.mirror.totals();
+    cold_walk.release.add_permits(1);
+    route_waiter.await.unwrap();
+    let route_totals_after = cold_slow.mirror.totals();
+    assert!(
+        route_totals_after.requests > route_totals_before.requests,
+        "detached route flight must read storage after leader reset ({route_totals_before:?} -> {route_totals_after:?})"
+    );
+    assert_eq!(
+        cold_slow.mirror.counters(),
+        Default::default(),
+        "detached route flight I/O must not credit the cancelled worker's next request"
+    );
+    assert_eq!(
+        value(walk_counts_key),
+        walks_before + 1.0,
+        "one walk after leader cancel"
+    );
+    assert_eq!(
+        cold_cache.lock().unwrap().flight_metrics().1.0,
+        route_starts_before + 1,
+        "cancelling leader after waiter joins must not start a second route flight"
+    );
+    assert!(
+        cold_quick.maps_enabled && Arc::ptr_eq(&cold_quick.admission, &cached(cold_cache, subject))
+    );
+    // An entry does not lower the probes of the fallback search.
+    cold_quick.fallback_probes = 4096;
+    cold_quick.bind_subject(subject, true).await.unwrap();
+    assert_eq!(cold_quick.fallback_probes, 4096);
+
+    cache.lock().unwrap().clear();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     let recall = serde_json::from_value(serde_json::json!({"count": 1})).unwrap();
     assert!(worker.recall(&recall, None).await.unwrap().approximate);
     assert!(worker.maps_enabled);
+}
+
+/// Publishes the namespace's identity again under the next generation, with
+/// the same principals, and points the head at it: an identity publication
+/// alone.
+async fn publish_identity_only(config: &fyrr_core::config::Config, head: &mut ServingHead) {
+    use object_store::ObjectStoreExt;
+    let (store, storage_root) = namespace_store(config).unwrap();
+    let path = |object: &str| object_store::path::Path::from(format!("{storage_root}/{object}"));
+    let stored = store.get(&path(&head.identity.object)).await.unwrap();
+    let mut identity: serde_json::Value =
+        serde_json::from_slice(&stored.bytes().await.unwrap()).unwrap();
+    let generation = head.identity.generation + 1;
+    identity["generation"] = generation.into();
+    let bytes = serde_json::to_vec(&identity).unwrap();
+    let digest = crate::embedding::digest(&bytes);
+    head.identity = fyrr_core::publication::GenerationPointer {
+        generation,
+        object: format!("identity/{generation}-{}.json", &digest[7..]),
+        digest,
+    };
+    store
+        .put(&path(&head.identity.object), bytes.into())
+        .await
+        .unwrap();
+    store
+        .put(&path("head.json"), fyrr_core::write_contract(&*head).into())
+        .await
+        .unwrap();
 }
 
 fn over_http(config: &fyrr_core::config::Config) -> fyrr_core::config::Config {
@@ -590,7 +1081,7 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
     config.reader.mirror_max_bytes = 0;
     config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-lexical"));
     let reader = PreparedReader::open(&config).await.unwrap();
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     assert!(!worker.maps_enabled, "the request walks");
     let data = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
@@ -633,7 +1124,7 @@ async fn sub_query_stages_count_each_request_once(
     config.reader.mirror_max_bytes = 0;
     config.reader.mirror_path = (config.reader.mirror_path).map(|path| format!("{path}-stages"));
     let reader = PreparedReader::open(&config).await.unwrap();
-    let mut worker = reader.worker().await.unwrap();
+    let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let mut args: QueryRequest = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -734,7 +1225,7 @@ async fn no_claim_waits_for_a_dense_search(
         config.embedding.reader_live = !text;
         let mut reader = PreparedReader::open(&config).await.unwrap();
         with_returning_claim(&mut reader);
-        let mut worker = reader.worker().await.unwrap();
+        let mut worker = reader.request();
         worker.bind_subject(subject, true).await.unwrap();
         worker.search(&dense).await.unwrap();
         // The search opened the roots and settled the claim, which stays warm.
@@ -937,12 +1428,12 @@ async fn hold_cache_budget(
     let (budget, largest) = {
         let mut cache = cache.lock().unwrap();
         let largest = cache
-            .entries
             .iter()
+            .into_iter()
             .map(|(_, entry)| entry._cache_claim.num_permits())
             .max()
             .unwrap();
-        cache.entries.clear();
+        cache.clear();
         (cache.budget.clone(), largest)
     };
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
@@ -957,12 +1448,14 @@ async fn hold_cache_budget(
     }
     let held = {
         let cache = cache.lock().unwrap();
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.entries[0].0.subject, subjects[0].key);
-        assert_eq!(cache.entries[1].0.subject, subjects[2].key);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache.subjects(),
+            vec![subjects[0].key.clone(), subjects[2].key.clone()]
+        );
         cache
-            .entries
             .iter()
+            .into_iter()
             .map(|(_, entry)| entry.clone())
             .collect::<Vec<_>>()
     };
@@ -972,9 +1465,10 @@ async fn hold_cache_budget(
         .unwrap();
     assert_eq!(request(service, &subjects[1], args).await["hits"], exact[1]);
     assert_eq!(filters(service, &subjects[1]).await, exact_filters[1]);
-    assert!(
-        cache.lock().unwrap().entries.is_empty(),
-        "held evicted entries cannot pay for another copy"
+    assert_eq!(
+        cache.lock().unwrap().subjects(),
+        vec![subjects[0].key.clone(), subjects[2].key.clone()],
+        "held entries cannot pay for another copy, and failed reserve must not wipe them"
     );
     assert_eq!(budget.available_permits(), 0);
     assert_eq!(
@@ -1000,8 +1494,10 @@ async fn authorization_cache_budget_on_storage() {
     let config_path = std::path::PathBuf::from(std::env::var_os("FYRR_TEST_CACHE_CONFIG").unwrap());
     let config = fyrr_core::config::load(&config_path).unwrap().config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
-    // The first worker reuses the stdio subject's admission and opened version.
-    // Without a mirror, a subsequent cold read counts for its worker alone.
+    // Requests clone the generation's opened version: creating one reads
+    // nothing, and a read on the empty mirror counts for its request alone.
+    // Opening counts the content rows (#780), which reads the data files, so
+    // this reader keeps nothing in its mirror and every read is a cold one.
     {
         let mut unmirrored = config.clone();
         unmirrored.reader.mirror_max_bytes = 0;
@@ -1009,16 +1505,14 @@ async fn authorization_cache_budget_on_storage() {
             (unmirrored.reader.mirror_path).map(|path| format!("{path}-unmirrored"));
         let reader = PreparedReader::open(&unmirrored).await.unwrap();
         // The stdio subject's maps are ready before any request, in the opened
-        // reader and in its workers.
+        // reader and in its requests.
         assert!(reader.maps_enabled && reader.admission.maps.is_some());
+        assert!(reader.request().maps_enabled);
         let before = reader.mirror.totals();
-        let (first, second) = (
-            reader.worker().await.unwrap(),
-            reader.worker().await.unwrap(),
-        );
+        let (first, second) = (reader.request(), reader.request());
         assert!(first.maps_enabled);
         assert!(Arc::ptr_eq(&reader.admission, &first.admission));
-        assert_eq!(reader.mirror.totals(), before, "a worker opens no version");
+        assert_eq!(reader.mirror.totals(), before, "a request opens no version");
         assert_eq!(first.mirror.counters(), Default::default());
         let mut scan = first.dataset.scan();
         scan.project(&["root_id"]).unwrap();
@@ -1044,15 +1538,15 @@ async fn authorization_cache_budget_on_storage() {
     a_walk_past_its_deadline_publishes_no_maps(&config, &subjects[0]).await;
     a_lexical_failure_answers_before_a_stalled_walk(&config, &subjects[0]).await;
     sub_query_stages_count_each_request_once(&config, &subjects[0]).await;
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let service = crate::serve::start(reader).await.unwrap();
     filters(&service, &subjects[0]).await;
     assert!(
         cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .all(|(key, _)| key.subject != subjects[0].key),
         "a count builds no row mask"
     );
@@ -1092,7 +1586,10 @@ async fn authorization_cache_budget_on_storage() {
     .await;
     held_boundary(&hooks.completion, &mut second).await;
     assert_eq!(budget.available_permits(), 0);
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert_eq!(
+        cache.lock().unwrap().subjects(),
+        vec![subjects[2].key.clone(), subjects[0].key.clone()]
+    );
 
     // Publish an actual native increment while old requests and cache entries remain held.
     let root = config_path.parent().unwrap();
@@ -1140,7 +1637,7 @@ async fn authorization_cache_budget_on_storage() {
         current["metadata"]["publication_id"],
         manifest.publication_id
     );
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert!(cache.lock().unwrap().is_empty());
     drop(remainder);
     drop(held);
     drop(pressure);
@@ -1153,11 +1650,110 @@ async fn authorization_cache_budget_on_storage() {
         cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .any(|(key, _)| key.subject == subjects[0].key
                 && key.content == manifest.lance_version)
     );
+
+    // An identity publication alone. The requests after it find the identity
+    // that the first one read and the generation learned: twenty requests of
+    // one subject build its mask once, not once each.
+    publish_identity_only(&config, &mut head).await;
+    service.refresh().await.unwrap();
+    for subject in &mut subjects {
+        subject.identity = Some(head.identity.clone());
+    }
+    let builds = || {
+        series("fyrr_reader_admission_build_seconds_count")
+            .values()
+            .map(|count| count.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let built = builds();
+    // A request's generation learns once the scheduler has its reader back.
+    let _ = futures::FutureExt::now_or_never(hooks.request_finished.notified());
+    for _ in 0..20 {
+        assert_eq!(
+            request(&service, &subjects[0], &args).await["hits"],
+            exact[0]
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            hooks.request_finished.notified(),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(builds() - built, 1, "one mask for twenty requests");
+
+    // A stdio reader whose subject's mask the cache cannot hold. After an
+    // identity publication alone its generation keeps the mask the first
+    // search certified with the new head, as a worker kept it, also when a
+    // listing, which builds no mask, read the new head first: the searches
+    // after it build none.
+    {
+        let mut template = PreparedReader::open(&config).await.unwrap();
+        template.admission_cache =
+            Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(1)));
+        assert!(template.rows_admitted && template.config.reader.http.is_none());
+        publish_identity_only(&config, &mut head).await;
+        template
+            .head_cache
+            .read_fresh(template.control_store.as_ref(), &template.control_root)
+            .await
+            .unwrap();
+        let built = builds();
+        let listing = serde_json::from_value(serde_json::json!({"order": "updated_at"})).unwrap();
+        let mut copy = template.request();
+        copy.search(&listing).await.unwrap();
+        template.learn(copy);
+        assert_eq!(template.head.identity, head.identity);
+        let mut answers = Vec::new();
+        for _ in 0..5 {
+            let mut copy = template.request();
+            answers.push(copy.search(&args).await.unwrap().hits.len());
+            template.learn(copy);
+        }
+        assert!(
+            answers.iter().all(|hits| *hits == answers[0]),
+            "{answers:?}"
+        );
+        assert_eq!(builds() - built, 1, "one stdio mask for five searches");
+        assert!(template.rows_admitted);
+
+        // A request whose refresh takes a newer head and then fails its
+        // authorization check (here: content the head no longer names) keeps
+        // the mask of the older head. The template takes the newer head
+        // without that mask.
+        publish_identity_only(&config, &mut head).await;
+        template
+            .head_cache
+            .read_fresh(template.control_store.as_ref(), &template.control_root)
+            .await
+            .unwrap();
+        let mut failed = template.request();
+        let mut manifest = (*failed.manifest).clone();
+        manifest.publication_id = "another publication".into();
+        manifest.sequence += 1;
+        failed.manifest = Arc::new(manifest);
+        assert!(failed.refresh_authorization().await.is_err());
+        assert_eq!(failed.head.identity, head.identity);
+        assert!(
+            failed.rows_admitted,
+            "the failed refresh kept the older mask"
+        );
+        template.learn(failed);
+        assert_eq!(template.head.identity, head.identity);
+        assert!(
+            !template.rows_admitted,
+            "a mask taken for a head it was not certified with"
+        );
+    }
+    service.refresh().await.unwrap();
+    for subject in &mut subjects {
+        subject.identity = Some(head.identity.clone());
+    }
 
     // Hold after real retrieval, and a listing between its scan and the take of
     // its page; publish a revoke, then permit the final live recheck.
@@ -1165,7 +1761,7 @@ async fn authorization_cache_budget_on_storage() {
         .authorization_output
         .enabled
         .store(true, Ordering::SeqCst);
-    cache.lock().unwrap().entries.clear();
+    cache.lock().unwrap().clear();
     let mut revoked = cache_test_enqueue(
         &service,
         ToolCall::Search(Box::new(args)),
@@ -1200,7 +1796,7 @@ async fn authorization_cache_budget_on_storage() {
             "authorization_unavailable"
         );
     }
-    assert!(cache.lock().unwrap().entries.is_empty());
+    assert!(cache.lock().unwrap().is_empty());
     assert_eq!(budget.available_permits(), AUTHORIZATION_CACHE_MAX_BYTES);
     hooks.cache_warming.enabled.store(false, Ordering::SeqCst);
     hooks.cache_warming.release.add_permits(1);
@@ -1209,6 +1805,8 @@ async fn authorization_cache_budget_on_storage() {
 /// A mask build of a deleted namespace that ends after the reader opened the one
 /// created in its place, at the same Lance version and under equal identity and
 /// policy generations, does not admit that namespace's rows.
+/// Then a request of the older generation of that namespace, finished after a
+/// newer one opened, leaves the newer one its own mask.
 #[tokio::test]
 #[ignore = "real writer publication supplied by the dense_path mask fixture"]
 async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
@@ -1240,7 +1838,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         api_key: None,
         expires: fyrr_core::clock::now().timestamp() + 3600,
     };
-    let mut worker = old.worker().await.unwrap();
+    let mut worker = old.request();
     hooks.admission_scan.enabled.store(true, Ordering::SeqCst);
     let mut build = Box::pin(worker.bind_subject(&subject, true));
     tokio::select! {
@@ -1296,12 +1894,12 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         old.admission_cache
             .lock()
             .unwrap()
-            .entries
             .iter()
+            .into_iter()
             .any(|(key, _)| key.subject == subject.key),
         "the held build cached its mask"
     );
-    let mut worker = new.worker().await.unwrap();
+    let mut worker = new.request();
     worker.bind_subject(&subject, true).await.unwrap();
     let args = serde_json::from_value(serde_json::json!({
         "query": "fixture document", "limit": 10, "output": "metadata"
@@ -1309,4 +1907,49 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     .unwrap();
     let hits = worker.search(&args).await.unwrap().hits;
     assert!(hits.is_empty(), "{hits:?}");
+
+    // A finished request of an older generation teaches a newer one of the
+    // same namespace nothing. A stdio request binds no subject: a mask the
+    // newer generation kept from it would serve the newer version's requests
+    // under equal identity and policy, and admit none of the rows published
+    // since. The stdio readers read `allowed` and none of `denied`.
+    drop((worker, new, old));
+    let stdio = fyrr_core::config::load(&path).unwrap().config;
+    let older = PreparedReader::open(&stdio).await.unwrap();
+    let mut finished = older.request();
+    let hits = finished.search(&args).await.unwrap().hits;
+    assert!(hits.is_empty(), "{hits:?}");
+    assert!(finished.rows_admitted, "the request built its mask");
+    writer(&path, &["writer", "sync", "allowed"]);
+    writer(&path, &["writer", "commit"]);
+    let (store, root) = namespace_store(&stdio).unwrap();
+    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
+        .await
+        .unwrap();
+    let mut newer = PreparedReader::open_shared(
+        &stdio,
+        Some((
+            (store, root),
+            Arc::downgrade(&older.native_session),
+            older.mirror.clone(),
+            older.admission_cache.clone(),
+            older.query_embeddings.clone(),
+            older.policy_cache.clone(),
+            older.identity_cache.clone(),
+            older.head_cache.clone(),
+            head,
+        )),
+        older.preparation_budget.clone(),
+        AUTHORIZATION_CACHE_MAX_BYTES,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(newer.manifest.incarnation, older.manifest.incarnation);
+    assert_ne!(newer.manifest.lance_version, older.manifest.lance_version);
+    assert_eq!(newer.head.identity, older.head.identity);
+    assert_eq!(newer.head.policy, older.head.policy);
+    newer.learn(finished);
+    let hits = newer.request().search(&args).await.unwrap().hits;
+    assert!(!hits.is_empty(), "the newer version kept the older mask");
 }

@@ -40,32 +40,13 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     let template = reader;
     // Each refresh lays the namespace's settings over the process configuration again.
     let config = template.process_config.as_ref().clone();
-    let mut idle = VecDeque::new();
-    for _ in 0..worker_count {
-        idle.push_back(template.worker().await?);
-    }
     let (sender, input) = mpsc::channel::<Job>(cap * 2);
     let publication = Arc::new(tokio::sync::RwLock::new(template.readiness_state()));
     let served = publication.clone();
-    let context = PreparationContext {
-        policy_cache: template.policy_cache.clone(),
-        identity_cache: template.identity_cache.clone(),
-        head_cache: template.head_cache.clone(),
-        control_backend: template.control_backend.clone(),
-        control_root: template.control_root.clone(),
-        reranker: template.reranker.clone(),
-        #[cfg(test)]
-        test_hooks: template.test_hooks.clone(),
-        config: config.clone(),
-        mirror: template.mirror.clone(),
-        query_embeddings: template.query_embeddings.clone(),
-        cache: template.admission_cache.clone(),
-        budget: template.preparation_budget.clone(),
-    };
+    let context = PreparationContext::from_reader(&template, config.clone());
     let overtaken = template.head_cache.past(template.manifest.sequence);
     // A newer publication met by the open may have revoked rows of this one.
     let first_check = overtaken.then_some(Duration::from_secs(1));
-    let template = Some(template);
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
     let (prewarm, prewarm_asked) = mpsc::channel::<Instant>(1);
     std::thread::spawn(move || {
@@ -88,83 +69,14 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             .build()
             .unwrap_or_else(|error| panic!("reader runtime: {error:?}"));
         runtime.block_on(async move {
-            let interval = config
-                .reader
-                .version_check_interval
-                .as_duration()
-                .min(Duration::from_secs(30));
-            let started = Instant::now();
-            let next_check = started + first_check.map_or(interval, |d| d.min(interval));
-            let warm_cancel = CancellationToken::new();
-            let next_warm = Instant::now();
-            #[cfg(test)]
-            let held_tick = context
-                .test_hooks
-                .held_tick
-                .load(std::sync::atomic::Ordering::SeqCst);
-            #[cfg(not(test))]
-            let held_tick = false;
-            let warm_loss = if template
-                .as_ref()
-                .is_some_and(|r| !r.preparation_reservation.warm())
-            {
-                Some("memory_budget")
-            } else {
-                None
-            };
-            Scheduler {
+            Scheduler::new(
                 context,
                 config,
-                interval,
-                next_check,
-                alive: (started, fyrr_core::clock::now()),
-                check_started: started,
-                checked: None,
-                stalled: None,
+                first_check,
                 sleeps,
-                dormant: false,
-                woke: None,
-                last_request: started,
                 prewarm_asked,
-                prewarm: None,
-                warm_cancel,
-                next_warm,
-                warm_loss,
                 room,
-                room_made: false,
-                preparation: None,
-                warming: None,
-                warm_delay: Duration::from_secs(30),
-                handover: false,
-                reported_reserved: None,
-                reported_at: None,
-                unreported: false,
-                running: FuturesUnordered::new(),
-                sample_cancel: CancellationToken::new(),
-                successful_dense: 0,
-                selected_samples: 0,
-                completed_samples: 0,
-                pending: VecDeque::new(),
-                hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                    .unwrap_or_else(|error| panic!("signal: {error:?}")),
-                tick: {
-                    let mut tick = if held_tick {
-                        let period = Duration::from_secs(3600);
-                        tokio::time::interval_at(Instant::now() + period, period)
-                    } else {
-                        tokio::time::interval(TICK)
-                    };
-                    // A process that did not run passes once, not once per missed tick.
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    tick
-                },
-                asleep: None,
-                eof: false,
-                reload_reply: None,
-                reload_force: false,
                 native_slots,
-                released: Arc::default(),
-                idle,
                 template,
                 input,
                 control,
@@ -172,8 +84,8 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
                 worker_count,
                 cap,
                 #[cfg(test)]
-                sample_events: observed_samples,
-            }
+                observed_samples,
+            )
             .run()
             .await;
         });
@@ -257,6 +169,9 @@ struct Scheduler {
     preparation: Option<VersionPreparation>,
     warming: Option<(Arc<()>, VersionPreparation)>,
     warm_cancel: CancellationToken,
+    /// A foreground request needed the warming copy's permit: yields warming
+    /// with `Busy` without aborting any concurrent version check.
+    warm_yield: CancellationToken,
     next_warm: Instant,
     warm_delay: Duration,
     warm_loss: Option<&'static str>,
@@ -286,22 +201,144 @@ struct Scheduler {
     native_slots: Arc<tokio::sync::Semaphore>,
     /// A request gave its native permit up (for a provider wait or on drop).
     released: Arc<tokio::sync::Notify>,
-    idle: VecDeque<PreparedReader>,
+    /// The request copies of the template that may be alive at once, the
+    /// `worker_count` the generation's memory reservation counts besides the
+    /// template. A copy holds its permit until it is dropped, also while its
+    /// finished result waits in `running` and while it serves a recall sample.
+    copies: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    copies_total: usize,
     template: Option<PreparedReader>,
     input: mpsc::Receiver<Job>,
     control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
     served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
-    worker_count: usize,
     cap: usize,
     #[cfg(test)]
     sample_events: tokio::sync::broadcast::Sender<Value>,
 }
 
+impl PreparationContext {
+    fn from_reader(template: &PreparedReader, config: fyrr_core::config::Config) -> Self {
+        Self {
+            policy_cache: template.policy_cache.clone(),
+            identity_cache: template.identity_cache.clone(),
+            head_cache: template.head_cache.clone(),
+            control_backend: template.control_backend.clone(),
+            control_root: template.control_root.clone(),
+            reranker: template.reranker.clone(),
+            #[cfg(test)]
+            test_hooks: template.test_hooks.clone(),
+            config,
+            mirror: template.mirror.clone(),
+            query_embeddings: template.query_embeddings.clone(),
+            cache: template.admission_cache.clone(),
+            budget: template.preparation_budget.clone(),
+        }
+    }
+}
+
 impl Scheduler {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        context: PreparationContext,
+        config: fyrr_core::config::Config,
+        first_check: Option<Duration>,
+        sleeps: bool,
+        prewarm_asked: mpsc::Receiver<Instant>,
+        room: Option<Room>,
+        native_slots: Arc<tokio::sync::Semaphore>,
+        template: PreparedReader,
+        input: mpsc::Receiver<Job>,
+        control: mpsc::Receiver<oneshot::Sender<Result<Value>>>,
+        served: Arc<tokio::sync::RwLock<crate::readiness::Readiness>>,
+        worker_count: usize,
+        cap: usize,
+        #[cfg(test)] sample_events: tokio::sync::broadcast::Sender<Value>,
+    ) -> Self {
+        let interval = config
+            .reader
+            .version_check_interval
+            .as_duration()
+            .min(Duration::from_secs(30));
+        let started = Instant::now();
+        let next_check = started + first_check.map_or(interval, |d| d.min(interval));
+        #[cfg(test)]
+        let held_tick = context
+            .test_hooks
+            .held_tick
+            .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        let held_tick = false;
+        let warm_loss = (!template.preparation_reservation.warm()).then_some("memory_budget");
+        let mut tick = if held_tick {
+            let period = Duration::from_secs(3600);
+            tokio::time::interval_at(Instant::now() + period, period)
+        } else {
+            tokio::time::interval(TICK)
+        };
+        // A process that did not run passes once, not once per missed tick.
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            context,
+            config,
+            interval,
+            next_check,
+            alive: (started, fyrr_core::clock::now()),
+            check_started: started,
+            checked: None,
+            stalled: None,
+            sleeps,
+            dormant: false,
+            woke: None,
+            last_request: started,
+            prewarm_asked,
+            prewarm: None,
+            warm_cancel: CancellationToken::new(),
+            warm_yield: CancellationToken::new(),
+            next_warm: started,
+            warm_loss,
+            room,
+            room_made: false,
+            preparation: None,
+            warming: None,
+            warm_delay: Duration::from_secs(30),
+            handover: false,
+            reported_reserved: None,
+            reported_at: None,
+            unreported: false,
+            running: FuturesUnordered::new(),
+            sample_cancel: CancellationToken::new(),
+            successful_dense: 0,
+            selected_samples: 0,
+            completed_samples: 0,
+            pending: VecDeque::new(),
+            hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .unwrap_or_else(|error| panic!("signal: {error:?}")),
+            tick,
+            asleep: None,
+            eof: false,
+            reload_reply: None,
+            reload_force: false,
+            native_slots,
+            released: Arc::default(),
+            copies: Arc::new(tokio::sync::Semaphore::new(worker_count)),
+            #[cfg(test)]
+            copies_total: worker_count,
+            template: Some(template),
+            input,
+            control,
+            served,
+            cap,
+            #[cfg(test)]
+            sample_events,
+        }
+    }
     async fn run(mut self) {
-        // Only one recall can run at a time. Keep its inferred future type in
-        // this scope so sampling needs no additional box or spawned task.
-        let mut sampling = FuturesUnordered::new();
+        // Only one recall can run at a time. Run it on a blocking thread off
+        // this loop so flat-KNN CPU scans cannot stall job intake, dispatch,
+        // cancellation, or stall detection.
+        let mut sampling: FuturesUnordered<tokio::task::JoinHandle<SampleResult>> =
+            FuturesUnordered::new();
         loop {
             let now = Instant::now();
             self.notice_stall(now);
@@ -342,18 +379,7 @@ impl Scheduler {
                 ));
                 self.reported_reserved = Some(reserved);
             }
-            if let Some(reader) = &mut self.template {
-                reader.expire_pin();
-                if reader.release_unreserved_roots() {
-                    // Only a version check sets or clears a failed check.
-                    let mut served = self.served.write().await;
-                    let failed = served.check_failed;
-                    *served = reader.readiness_state();
-                    served.check_failed = failed;
-                    drop(served);
-                    self.warm_loss = Some("memory_budget");
-                }
-            }
+            self.release_template_roots().await;
             if self.handover
                 && self.running.is_empty()
                 && sampling_idle
@@ -361,8 +387,8 @@ impl Scheduler {
                 && self.preparation.is_none()
             {
                 if self.template.take().is_some() {
-                    self.idle.clear();
-                    crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    let removed = crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    drop(removed);
                     self.next_check = now;
                 }
                 if now >= self.next_check {
@@ -379,19 +405,20 @@ impl Scheduler {
             }
             // Warming downloads nothing while a request holds a pin of the
             // mirror (see `prewarm`), including one that outlives its query.
-            if !self.handover
-                && !self.dormant
-                && self.preparation.is_none()
-                && self.warming.is_none()
-                && self.context.mirror.requests() == 0
-                && now >= self.next_warm
+            if self.should_warm(now)
                 && let Some(reader) = &self.template
-                && reader.generation_state != crate::generation::GenerationState::WarmReady
+                && let Ok(copy) = self.copies.clone().try_acquire_owned()
             {
                 self.warm_cancel = CancellationToken::new();
+                self.warm_yield = CancellationToken::new();
                 self.warming = Some((
                     reader.generation_id.clone(),
-                    prepare_warm(reader, self.warm_cancel.clone()),
+                    prepare_warm(
+                        reader,
+                        copy,
+                        self.warm_cancel.clone(),
+                        self.warm_yield.clone(),
+                    ),
                 ));
             }
             if self.eof
@@ -423,9 +450,6 @@ impl Scheduler {
                 }
             }
             self.pending = retained;
-            for reader in &mut self.idle {
-                reader.release_unreserved_roots();
-            }
             self.dispatch(now);
             if self.eof && self.pending.is_empty() && self.running.is_empty() && sampling.is_empty()
             {
@@ -462,22 +486,18 @@ impl Scheduler {
                     if self.warming.is_some() => self.on_warmed(warmed).await,
                 Some(result) = self.running.next(), if !self.running.is_empty() => {
                     let Ok(result) = result else {
-                        // Publish failure before dropping readers and native sessions:
-                        // their cleanup can delay destruction of the input receiver.
-                        self.input.close();
-                        self.served.write().await.ready = false;
-                        #[cfg(test)]
-                        self.context.test_hooks.scheduler_failed.notify_one();
-                        emit(format_args!(
-                            "telemetry reader_scheduler=unavailable reason=request_task_failed"
-                        ));
+                        self.fail("request_task_failed").await;
                         break;
                     };
                     if let Some(work) = self.on_finished(result, sampling.is_empty()) {
-                        sampling.push(work.run());
+                        sampling.push(work.spawn());
                     }
                 },
                 Some(result) = sampling.next(), if !sampling.is_empty() => {
+                    let Ok(result) = result else {
+                        self.fail("recall_task_failed").await;
+                        break;
+                    };
                     self.on_sample(result);
                 },
                 job = self.input.recv(), if !self.eof && self.pending.len() < self.cap => {
@@ -485,6 +505,54 @@ impl Scheduler {
                 },
             }
         }
+    }
+    async fn fail(&mut self, reason: &str) {
+        // Publish failure before dropping readers and native sessions:
+        // their cleanup can delay destruction of the input receiver.
+        self.input.close();
+        self.sample_cancel.cancel();
+        self.warm_cancel.cancel();
+        self.served.write().await.ready = false;
+        #[cfg(test)]
+        self.context.test_hooks.scheduler_failed.notify_one();
+        emit(format_args!(
+            "telemetry reader_scheduler=unavailable reason={reason}"
+        ));
+    }
+    async fn release_template_roots(&mut self) {
+        if let Some(reader) = &mut self.template {
+            reader.expire_pin();
+            if reader.release_unreserved_roots() {
+                // Only a version check sets or clears a failed check; sequential
+                // handover keeps readiness false until the replacement activates.
+                let mut served = self.served.write().await;
+                let failed = served.check_failed;
+                *served = reader.readiness_state();
+                served.check_failed = failed;
+                if self.handover {
+                    served.ready = false;
+                }
+                drop(served);
+                self.warm_loss = Some("memory_budget");
+            }
+        }
+    }
+    /// Whether `reader` can still be warmed to `WarmReady`. A generation whose
+    /// warm estimate failed settlement cannot upgrade and is not retried.
+    fn can_warm(reader: &PreparedReader) -> bool {
+        reader.generation_state != crate::generation::GenerationState::WarmReady
+            && reader.preparation_reservation.estimate_valid()
+    }
+    fn should_warm(&self, now: Instant) -> bool {
+        !self.handover
+            && !self.dormant
+            && self.pending.is_empty()
+            && self.running.is_empty()
+            && self.preparation.is_none()
+            && self.warming.is_none()
+            && self.context.mirror.requests() == 0
+            && now >= self.next_warm
+            && self.template.as_ref().is_some_and(Self::can_warm)
     }
     /// Whether the loop has work that needs it to pass every tick: a request
     /// pending or running, a recall sample, a check, a warming, a prewarm, a
@@ -501,11 +569,7 @@ impl Scheduler {
     }
     /// Whether a warming of the template is due, pins aside.
     fn warm_due(&self, now: Instant) -> bool {
-        !self.dormant
-            && now >= self.next_warm
-            && self.template.as_ref().is_some_and(|reader| {
-                reader.generation_state != crate::generation::GenerationState::WarmReady
-            })
+        !self.dormant && now >= self.next_warm && self.template.as_ref().is_some_and(Self::can_warm)
     }
     /// When an idle loop must pass next: unless dormant, at its idle tick and
     /// its next version check; when it falls dormant; when a warming is due;
@@ -518,10 +582,7 @@ impl Scheduler {
             (!self.dormant).then_some(self.next_check),
             (self.sleeps && !self.dormant).then_some(self.last_request + self.interval),
             template
-                .is_some_and(|reader| {
-                    !self.dormant
-                        && reader.generation_state != crate::generation::GenerationState::WarmReady
-                })
+                .is_some_and(|reader| !self.dormant && Self::can_warm(reader))
                 .then_some(self.next_warm),
             template
                 .and_then(PreparedReader::pin_expires_in)
@@ -602,12 +663,20 @@ impl Scheduler {
         // The oldest request that no longer waits for a check: one with
         // little time must not expire behind one that can wait longer.
         while !self.handover
-            && !self.idle.is_empty()
+            && let Some(template) = &self.template
             && let Some(next) = self
                 .pending
                 .iter()
                 .position(|job| !self.awaits_check(job, now))
         {
+            let Ok(copy) = self.copies.clone().try_acquire_owned() else {
+                if self.warming.is_some() {
+                    self.warm_yield.cancel();
+                }
+                #[cfg(test)]
+                self.context.test_hooks.copy_waited.notify_one();
+                break;
+            };
             let Ok(permit) = self.native_slots.clone().try_acquire_owned() else {
                 break;
             };
@@ -624,8 +693,15 @@ impl Scheduler {
                 _ => 0,
             };
             job.recall_query_index = query_index;
-            let Some(mut reader) = self.idle.pop_front() else {
-                unreachable!("dispatch requires an idle worker");
+            let mut reader = template.request();
+            reader.copy_claim = Some(Arc::new(copy));
+            #[cfg(test)]
+            let hooks = {
+                // Every copy alive holds one of the permits, this one's too.
+                let live = self.copies_total - self.copies.available_permits();
+                (self.context.test_hooks.copies_max)
+                    .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
+                self.context.test_hooks.clone()
             };
             reader.execution_slot = Some(ExecutionSlot::new(
                 self.native_slots.clone(),
@@ -679,7 +755,10 @@ impl Scheduler {
                         }
                     }
                     timing.authorization_build_us = reader.admission_build_us;
-                    execute(reader, job, timing).await
+                    let finished = execute(reader, job, timing).await;
+                    #[cfg(test)]
+                    hooks.request_return.wait_once().await;
+                    finished
                 })
             }));
         }
@@ -692,16 +771,17 @@ impl Scheduler {
             self.reload_force = false;
         }
     }
-    /// A prewarm ends once the version it asked for is warm, and no later than
-    /// its time is up.
+    /// A prewarm ends once the version it asked for is warm (or cannot warm),
+    /// and no later than its time is up.
     fn end_prewarm(&mut self, now: Instant) {
-        let warm = !self.dormant
+        let settled = !self.dormant
             && self.preparation.is_none()
             && self.warming.is_none()
-            && self.template.as_ref().is_some_and(|reader| {
-                reader.generation_state == crate::generation::GenerationState::WarmReady
-            });
-        if warm || self.prewarm.is_some_and(|until| now >= until) {
+            && self
+                .template
+                .as_ref()
+                .is_some_and(|reader| !Self::can_warm(reader));
+        if settled || self.prewarm.is_some_and(|until| now >= until) {
             self.prewarm = None;
         }
     }
@@ -758,13 +838,15 @@ impl Scheduler {
             self.woke = None;
         }
         match prepared {
-            Ok(Ok(Some((new, workers)))) => {
+            Ok(Ok(Some(new))) => {
                 // Serving readiness retains the last active state
                 // across a drain; abandoned preparations never log it.
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm_cancel.cancel();
-                self.idle = workers;
                 let reader = self.template.insert(new);
+                let removed = crate::sync::lock(&self.context.cache)
+                    .retain_content(reader.manifest.lance_version);
+                drop(removed);
                 self.context.adopt(reader);
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.head_cache.past(reader.manifest.sequence) {
@@ -847,15 +929,16 @@ impl Scheduler {
         let mut asked = false;
         if !cut_off {
             match warmed {
-                Ok(Ok(Some((new, workers))))
+                Ok(Ok(Some(mut new)))
                     if self.template.as_ref().is_some_and(|r| {
                         Arc::ptr_eq(&r.generation_id, &source_id)
                             && r.manifest.sequence == new.manifest.sequence
                     }) =>
                 {
                     new.report_cache_degradation(self.served.read().await.cache_degraded);
-                    self.idle = workers;
+                    let old_copy = new.copy_claim.take();
                     let reader = self.template.insert(new);
+                    drop(old_copy);
                     self.context.adopt(reader);
                     // Warming never sets or clears a failed check.
                     let mut served = self.served.write().await;
@@ -948,7 +1031,7 @@ impl Scheduler {
                 .is_ok()
     }
     fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
-        let (mut reader, dense) = result;
+        let (reader, dense) = result;
         self.last_request = Instant::now();
         if let Some((completion, expires)) = dense {
             self.successful_dense += 1;
@@ -994,9 +1077,8 @@ impl Scheduler {
                 }
             }
         }
-        reader.release_unreserved_roots();
-        if self.can_idle_worker(&reader) {
-            self.idle.push_back(reader);
+        if let Some(template) = &mut self.template {
+            template.learn(reader);
         }
         #[cfg(test)]
         self.context.test_hooks.request_finished.notify_one();
@@ -1004,7 +1086,7 @@ impl Scheduler {
         None
     }
     fn on_sample(&mut self, sample: SampleResult) {
-        let (mut reader, result, expires) = sample;
+        let (reader, result, expires) = sample;
 
         // Foreground arrival or activation may race a ready reference.
         // Only the scheduler records measurements, after these checks.
@@ -1032,18 +1114,9 @@ impl Scheduler {
             self.completed_samples += 1;
         }
         self.report_sample(result);
-        reader.release_unreserved_roots();
-        if self.can_idle_worker(&reader) {
-            self.idle.push_back(reader);
+        if let Some(template) = &mut self.template {
+            template.learn(reader);
         }
-    }
-    fn can_idle_worker(&self, reader: &PreparedReader) -> bool {
-        !self.handover
-            && self.idle.len() < self.worker_count
-            && self
-                .template
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.generation_id, &reader.generation_id))
     }
     /// Notes that a request arrived, which ends the dormancy.
     fn wake(&mut self) {
@@ -1054,15 +1127,17 @@ impl Scheduler {
         }
     }
     fn on_job(&mut self, job: Option<Job>) {
-        self.sample_cancel.cancel();
         let Some(job) = job else {
+            self.sample_cancel.cancel();
             self.eof = true;
             return;
         };
-        // Taken also when its caller already answered it: it then leaves at
-        // the next sweep.
-        job.queued
-            .store(false, std::sync::atomic::Ordering::Release);
+        // Ignore a job whose caller already answered it in the channel before
+        // cancelling recall, waking a dormant namespace, or scheduling a check.
+        if !job.queued.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        self.sample_cancel.cancel();
         self.wake();
         #[cfg(feature = "test-store")]
         if crate::storage::test_store::version_check()
@@ -1107,5 +1182,484 @@ mod accounting_tests {
         assert!(!accounting_due(Some(now), now));
         assert!(!accounting_due(Some(now), now + ACCOUNTING_INTERVAL / 2));
         assert!(accounting_due(Some(now), now + ACCOUNTING_INTERVAL));
+    }
+
+    fn parse_fixture<T: serde::de::DeserializeOwned>(json: &str) -> T {
+        serde_json::from_str(json).unwrap()
+    }
+
+    struct LocalPublication {
+        _dir: crate::test_support::TempDir,
+        store: Arc<dyn object_store::ObjectStore>,
+        root: object_store::path::Path,
+        config: fyrr_core::config::Config,
+        head: fyrr_core::publication::ServingHead,
+        manifest: fyrr_core::publication::ContentManifest,
+    }
+
+    impl LocalPublication {
+        async fn create(label: &str) -> Self {
+            use arrow_array::{RecordBatch, RecordBatchIterator};
+            use arrow_schema::{DataType, Field, Schema};
+            use object_store::ObjectStoreExt;
+
+            let dir = crate::test_support::TempDir::lance_pin(label);
+            let store_root = dir.join("store");
+            crate::mirror::MirrorStore::private_directory(&store_root).unwrap();
+            let ns_root = store_root.join("namespaces/acme");
+            std::fs::create_dir_all(&ns_root).unwrap();
+            let dataset_path = ns_root.join("dataset.lance");
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "source_id",
+                DataType::Utf8,
+                false,
+            )]));
+            let dataset = lance::Dataset::write(
+                RecordBatchIterator::new(vec![Ok(RecordBatch::new_empty(schema.clone()))], schema),
+                dataset_path.to_str().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            let lance_version = dataset.version().version;
+
+            let now_utc = fyrr_core::clock::now();
+            let mut head: fyrr_core::publication::ServingHead = parse_fixture(include_str!(
+                "../../../../fixtures/contracts/serving-head/head.json"
+            ));
+            head.incarnation = format!("sched-{label}-{}", std::process::id());
+            head.content.as_mut().unwrap().lance_version = lance_version;
+            head.content.as_mut().unwrap().committed_at = now_utc;
+
+            let mut policy: fyrr_core::publication::PolicyArtifact = parse_fixture(include_str!(
+                "../../../../fixtures/contracts/policy-artifact/valid.json"
+            ));
+            policy.generation = head.policy.generation;
+            policy.settings.namespace.attributes.clear();
+            policy.settings.namespace.vectors.clear();
+            policy.settings.namespace.write_api.as_mut().unwrap().open = true;
+            let policy_bytes = fyrr_core::write_contract(&policy);
+
+            let mut identity: fyrr_core::identity::IdentityArtifact = parse_fixture(include_str!(
+                "../../../../fixtures/contracts/identity-artifact/artifact.json"
+            ));
+            let principal = identity.principals[0].key.clone();
+            identity.subjects.push(fyrr_core::identity::SubjectBinding {
+                subject: principal.clone(),
+                principal,
+            });
+            let identity_bytes = fyrr_core::write_contract(&identity);
+
+            head.policy.digest = crate::embedding::digest(&policy_bytes);
+            head.identity.digest = crate::embedding::digest(&identity_bytes);
+
+            let mut manifest: fyrr_core::publication::ContentManifest = parse_fixture(
+                include_str!("../../../../fixtures/contracts/content-manifest/manifest.json"),
+            );
+            manifest.incarnation = head.incarnation.clone();
+            manifest.lance_version = lance_version;
+            manifest.committed_at = now_utc;
+            manifest.lineage.base_version = lance_version - 1;
+            manifest.lineage.transactions[0].version = lance_version;
+            manifest.policy.digest = head.policy.digest.clone();
+            manifest.identity.digest = head.identity.digest.clone();
+            manifest.settings = policy.settings.clone();
+            manifest.indexes.retain(|i| i.name == "readers_idx");
+            manifest.files = std::fs::read_dir(dataset_path.join("_versions"))
+                .unwrap()
+                .filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.extension().is_some_and(|e| e == "manifest").then(|| {
+                        let bytes = std::fs::read(&path).unwrap();
+                        fyrr_core::envelope::FileRef {
+                            path: format!(
+                                "_versions/{}",
+                                path.file_name().unwrap().to_str().unwrap()
+                            ),
+                            size_bytes: bytes.len() as u64,
+                            digest: fyrr_core::pages::digest(&bytes),
+                        }
+                    })
+                })
+                .collect();
+
+            let config = fyrr_core::config::parse(&format!(
+                "[namespace]\nname='acme'\n\
+                 [storage]\nuri='file://{}'\n\
+                 [embedding]\nendpoint='https://cache.invalid'\n\
+                 [reader]\nmirror_path='{}'\n\
+                 [reader.http]\nlisten='127.0.0.1:0'\npublic_url='https://reader.invalid/mcp'\n",
+                store_root.display(),
+                dir.join("mirror").display(),
+            ))
+            .unwrap()
+            .config;
+
+            let (store, root) = crate::storage::namespace_store(&config).unwrap();
+            for (rel, bytes) in [
+                (head.policy.object.as_str(), policy_bytes),
+                (head.identity.object.as_str(), identity_bytes),
+                (
+                    head.content.as_ref().unwrap().manifest.as_str(),
+                    fyrr_core::write_contract(&manifest),
+                ),
+                ("head.json", fyrr_core::write_contract(&head)),
+            ] {
+                store
+                    .put(
+                        &object_store::path::Path::from(format!("{root}/{rel}")),
+                        bytes.into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            Self {
+                _dir: dir,
+                store,
+                root,
+                config,
+                head,
+                manifest,
+            }
+        }
+
+        async fn put_head(&self, head: &fyrr_core::publication::ServingHead) {
+            use object_store::ObjectStoreExt;
+            self.store
+                .put(
+                    &self.root.clone().join("head.json"),
+                    fyrr_core::write_contract(head).into(),
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn open_reader(&self) -> PreparedReader {
+            PreparedReader::open(&self.config).await.unwrap()
+        }
+
+        fn subject(&self) -> crate::auth::AuthenticatedSubject {
+            crate::auth::AuthenticatedSubject {
+                read_storage: false,
+                key: "key:ecc32707a296a7fde094dd0e5f5e052bf011711f7d465a9aa9795bd86bc166d1".into(),
+                identity: Some(self.head.identity.clone()),
+                api_key: None,
+                expires: fyrr_core::clock::now().timestamp() + 3600,
+            }
+        }
+    }
+
+    fn scheduler_for(reader: PreparedReader) -> (Scheduler, mpsc::Sender<Job>) {
+        let cap = reader.config.reader.concurrency;
+        let worker_count = crate::generation::PreparationReservation::worker_count(&reader.config);
+        let config = reader.process_config.as_ref().clone();
+        let context = PreparationContext::from_reader(&reader, config.clone());
+        let (sender, input) = mpsc::channel::<Job>(cap * 2);
+        let (_, control) = mpsc::channel(1);
+        let (_, prewarm_asked) = mpsc::channel(1);
+        let served = Arc::new(tokio::sync::RwLock::new(reader.readiness_state()));
+        let scheduler = Scheduler::new(
+            context,
+            config,
+            None,
+            true,
+            prewarm_asked,
+            None,
+            Arc::new(tokio::sync::Semaphore::new(cap)),
+            reader,
+            input,
+            control,
+            served,
+            worker_count,
+            cap,
+            tokio::sync::broadcast::channel(16).0,
+        );
+        (scheduler, sender)
+    }
+
+    fn degrade_estimate(scheduler: &Scheduler) {
+        let res = &scheduler.template.as_ref().unwrap().preparation_reservation;
+        let (warm, _excess) = res.settle(res.bytes() + 1, 0).unwrap();
+        assert!(!warm && !res.estimate_valid());
+    }
+
+    #[tokio::test]
+    async fn handover_preserves_ready_false_when_unreserved_roots_release() {
+        let fixture = LocalPublication::create("handover-ready").await;
+        let mut reader = fixture.open_reader().await;
+        reader.generation_state = crate::generation::GenerationState::WarmReady;
+        let (mut scheduler, _tx) = scheduler_for(reader);
+
+        scheduler
+            .on_prepared(Ok(Err(PreparationBudgetExhausted)))
+            .await;
+        assert!(scheduler.handover && !scheduler.served.read().await.ready);
+
+        degrade_estimate(&scheduler);
+        scheduler.release_template_roots().await;
+        let served = scheduler.served.read().await.clone();
+        assert_eq!(served.state, crate::generation::GenerationState::Cold);
+        assert!(!served.ready, "handover must keep ready=false");
+
+        // Control: outside handover, ready stays true and check_failed is preserved.
+        let mut control_reader = fixture.open_reader().await;
+        control_reader.generation_state = crate::generation::GenerationState::WarmReady;
+        let (mut control, _tx2) = scheduler_for(control_reader);
+        control.served.write().await.check_failed = true;
+        degrade_estimate(&control);
+        control.release_template_roots().await;
+        let served = control.served.read().await.clone();
+        assert_eq!(served.state, crate::generation::GenerationState::Cold);
+        assert!(served.ready && served.check_failed);
+    }
+
+    #[tokio::test]
+    async fn failed_preparation_preserves_live_authorization_cache_and_activation_evicts_old() {
+        let fixture = LocalPublication::create("deferred-retain").await;
+        let reader = fixture.open_reader().await;
+        let mut worker = reader.request();
+        let subject = fixture.subject();
+        worker.bind_subject(&subject, true).await.unwrap();
+        let cached = worker.admission.clone();
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert!(Arc::ptr_eq(&worker.admission, &cached));
+
+        let (mut scheduler, _tx) = scheduler_for(reader);
+        let mut broken = fixture.head.clone();
+        let pointer = broken.content.as_mut().unwrap();
+        pointer.sequence += 1;
+        pointer.lance_version += 1;
+        pointer.publication_id = "pub-000043".into();
+        pointer.manifest = "publications/pub-000043.json".into();
+        fixture.put_head(&broken).await;
+
+        let prepared = prepare_version(
+            &scheduler.context,
+            scheduler.template.as_ref(),
+            Trigger::Reload,
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(prepared, Ok(Err(_))), "{prepared:?}");
+        scheduler.on_prepared(prepared).await;
+
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert!(
+            Arc::ptr_eq(&worker.admission, &cached),
+            "live cached admission must survive failed preparation"
+        );
+
+        // Activating a new generation evicts old-version cache entries.
+        fixture.put_head(&fixture.head).await;
+        let mut next = fixture.open_reader().await;
+        let mut manifest = (*next.manifest).clone();
+        manifest.lance_version += 1;
+        next.manifest = Arc::new(manifest);
+        scheduler.on_prepared(Ok(Ok(Some(next)))).await;
+        worker.bind_subject(&subject, true).await.unwrap();
+        assert!(
+            !Arc::ptr_eq(&worker.admission, &cached),
+            "activation must evict old-version admissions"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_job_ignores_already_answered_dead_job() {
+        let fixture = LocalPublication::create("dead-job").await;
+        let (mut scheduler, _tx) = scheduler_for(fixture.open_reader().await);
+        let past = Instant::now() - Duration::from_secs(60);
+        let future = Instant::now() + Duration::from_secs(60);
+        scheduler.dormant = true;
+        scheduler.last_request = past;
+        scheduler.next_check = future;
+        scheduler.woke = None;
+
+        let make_job = |queued: bool| {
+            let (reply, _rx) = oneshot::channel();
+            let now = Instant::now();
+            let permit = Arc::new(
+                Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
+            Job {
+                request: ToolCall::Report,
+                reply,
+                sent: crate::response_budget::Sent::Json,
+                timing: RequestTiming {
+                    arrived: now,
+                    deadline: now + Duration::from_secs(10),
+                    cancelled: CancellationToken::new(),
+                    authorization_build_us: 0,
+                },
+                subject: None,
+                _permit: permit,
+                response_claims: Arc::default(),
+                recall_query_index: 0,
+                strong: true,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(queued)),
+            }
+        };
+
+        scheduler.on_job(Some(make_job(false)));
+        assert!(!scheduler.sample_cancel.is_cancelled());
+        assert!(scheduler.dormant && scheduler.woke.is_none());
+        assert_eq!(
+            (scheduler.last_request, scheduler.next_check),
+            (past, future)
+        );
+        assert!(scheduler.pending.is_empty());
+
+        scheduler.on_job(Some(make_job(true)));
+        assert!(scheduler.sample_cancel.is_cancelled() && scheduler.woke.is_some());
+        assert!(scheduler.next_check < future && scheduler.pending.len() == 1);
+
+        scheduler.sample_cancel = CancellationToken::new();
+        scheduler.on_job(None);
+        assert!(scheduler.sample_cancel.is_cancelled() && scheduler.eof);
+    }
+
+    #[tokio::test]
+    async fn invalid_warm_estimate_stops_prepare_warm_retries_and_timers() {
+        let fixture = LocalPublication::create("invalid-estimate").await;
+        let mut reader = fixture.open_reader().await;
+        reader.generation_state = crate::generation::GenerationState::Serving;
+        let (mut scheduler, _tx) = scheduler_for(reader);
+        let now = Instant::now();
+        scheduler.next_warm = now - Duration::from_secs(1);
+
+        assert!(scheduler.should_warm(now) && scheduler.warm_due(now));
+        assert_eq!(scheduler.timer(now), Some(scheduler.next_warm));
+
+        degrade_estimate(&scheduler);
+        scheduler.release_template_roots().await;
+        assert!(!scheduler.should_warm(now) && !scheduler.warm_due(now));
+        assert!(scheduler.timer(now).is_some_and(|at| at > now));
+        scheduler.prewarm = Some(now + Duration::from_secs(30));
+        scheduler.end_prewarm(now);
+        assert!(scheduler.prewarm.is_none());
+
+        // Control: Cold with a valid estimate (memory_budget pressure) still retries warming.
+        let cold_pages = usize::try_from(
+            crate::generation::PreparationReservation::cold_bytes(
+                &fixture.config,
+                &fixture.manifest,
+                0,
+            )
+            .div_ceil(crate::generation::PAGE_BYTES),
+        )
+        .unwrap();
+        let mut cold_reader = fixture.open_reader().await;
+        cold_reader.preparation_reservation = crate::generation::PreparationReservation::acquire(
+            &fixture.config,
+            &fixture.manifest,
+            0,
+            Arc::new(tokio::sync::Semaphore::new(cold_pages)),
+        )
+        .unwrap();
+        cold_reader.generation_state = crate::generation::GenerationState::Cold;
+        assert!(cold_reader.preparation_reservation.estimate_valid());
+        let (mut cold_scheduler, _tx2) = scheduler_for(cold_reader);
+        cold_scheduler.next_warm = now - Duration::from_secs(1);
+        assert!(cold_scheduler.should_warm(now) && cold_scheduler.warm_due(now));
+    }
+
+    #[tokio::test]
+    async fn prepare_warm_keeps_copy_claim_until_activation() {
+        let fixture = LocalPublication::create("warm-copy-claim").await;
+        let reader = fixture.open_reader().await;
+        assert!(reader.preparation_reservation.warm());
+        let (mut scheduler, _tx) = scheduler_for(reader);
+        let total = scheduler.copies_total;
+        let source_id = scheduler.template.as_ref().unwrap().generation_id.clone();
+        let copy = scheduler.copies.clone().try_acquire_owned().unwrap();
+        let handle = prepare_warm(
+            scheduler.template.as_ref().unwrap(),
+            copy,
+            CancellationToken::new(),
+            CancellationToken::new(),
+        );
+        scheduler.warming = Some((source_id, handle));
+        let warmed = (&mut scheduler.warming.as_mut().unwrap().1).await;
+        assert!(
+            matches!(warmed, Ok(Ok(Some(_)))),
+            "expected successful warm completion"
+        );
+        assert_eq!(
+            scheduler.copies.available_permits(),
+            total - 1,
+            "warming copy must keep its permit past upgrade() until on_warmed swaps template"
+        );
+        scheduler.on_warmed(warmed).await;
+        assert_eq!(
+            scheduler.copies.available_permits(),
+            total,
+            "on_warmed must release the warming copy permit after replacing template"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warming_yields_its_copy_to_a_request_at_concurrency_one() {
+        let fixture = LocalPublication::create("warm-yield-concurrency-one").await;
+        let mut config = fixture.config.clone();
+        config.reader.concurrency = 1;
+        config.embedding.reader_live = false;
+        let reader = PreparedReader::open(&config).await.unwrap();
+        assert_eq!(
+            crate::generation::PreparationReservation::worker_count(&config),
+            1
+        );
+        let hooks = reader.test_hooks.clone();
+        hooks
+            .cache_warming
+            .enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let service = start(reader).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.cache_warming.entered.notified(),
+        )
+        .await
+        .expect("warming starts and holds the sole copy permit");
+
+        let caller = service.clone();
+        let subject = fixture.subject();
+        let answer = tokio::spawn(async move {
+            caller
+                .call_json(
+                    ToolCall::Report,
+                    Some(subject),
+                    Instant::now(),
+                    Arc::default(),
+                    false,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), hooks.warming_busy.notified())
+            .await
+            .expect("warming yields its copy permit with Busy");
+        let report = tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("foreground request completes while cache_warming is still gated")
+            .unwrap();
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(
+            hooks.copies_max.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        hooks
+            .cache_warming
+            .enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        hooks.cache_warming.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while service.publication().await["warm_ready"] != true {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("warming resumes and reaches warm_ready after the request finishes");
     }
 }

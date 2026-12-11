@@ -140,14 +140,14 @@ pub(super) fn shortlisted(
 /// fragment, which `row_addrs` does not list. Counted from the bitmaps, not
 /// row by row (#919).
 pub(super) fn selected_unindexed(unindexed: &RowAddrTreeMap, selected: &RowAddrMask) -> u64 {
-    if unindexed.row_addrs().is_none() {
+    if unindexed.iter().next().is_none() || unindexed.row_addrs().is_none() {
         return 0;
     }
     let count = |rows: RowAddrTreeMap| RowAddrMask::from_allowed(rows).max_len();
     let counted = match selected {
-        RowAddrMask::AllowList(allowed) => count(unindexed.clone() & allowed),
+        RowAddrMask::AllowList(allowed) => count(unindexed.intersection(allowed)),
         RowAddrMask::BlockList(blocked) => count(unindexed.clone())
-            .zip(count(unindexed.clone() & blocked))
+            .zip(count(unindexed.intersection(blocked)))
             .map(|(all, blocked)| all - blocked),
     };
     counted.unwrap_or_else(|| {
@@ -649,7 +649,7 @@ impl PreparedReader {
                 .prefilter(true)
                 .with_row_id();
             if self.filter_selection.as_ref().is_some_and(|f| f.masked) {
-                scan.with_row_id_prefilter(self.selected_rows().clone());
+                scan.with_row_id_prefilter(self.selected_rows().as_ref().clone());
             }
             scan.batch_size(batch_rows);
             scan.batch_readahead(FLAT_READAHEAD);
@@ -732,7 +732,7 @@ impl PreparedReader {
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
             indexes.as_ref(),
-            Some(Box::new(RowAdmission(self.selected_rows().clone()))),
+            Some(Box::new(RowAdmission(Arc::clone(self.selected_rows())))),
         ));
         let mut candidates = std::collections::HashMap::<u64, f32>::new();
         let metric = self.config.namespace.settings.dense_metric;
@@ -742,7 +742,11 @@ impl PreparedReader {
             .as_deref()
             .filter(|_| self.maps_enabled)
             .ok_or(PartitionMapUnavailable)?;
-        let roots = self.vector_roots.get().ok_or(PartitionMapUnavailable)?;
+        let roots = self
+            .vector_roots
+            .get()
+            .and_then(Option::as_ref)
+            .ok_or(PartitionMapUnavailable)?;
         if roots.len() != maps.len() {
             return Err(PartitionMapUnavailable);
         }
@@ -807,28 +811,36 @@ impl PreparedReader {
             let index = index.clone();
             // A segment whose files hold rows another segment answers for admits only its own
             // fragments, so that those rows take no place in its candidates.
-            let prefilter = match self
-                .indexes
-                .iter()
-                .find(|segment| map.foreign && segment.uuid.to_string() == map.segment())
-                .and_then(|segment| segment.fragment_bitmap.as_ref())
-            {
-                Some(coverage) => {
-                    let mut own = RowAddrTreeMap::new();
-                    for fragment in coverage {
-                        own.insert_fragment(fragment);
+            let prefilter = if map.foreign {
+                let mut uuid_buf = [0u8; 36];
+                match self
+                    .indexes
+                    .iter()
+                    .find(|segment| {
+                        segment.uuid.hyphenated().encode_lower(&mut uuid_buf) == map.segment()
+                    })
+                    .and_then(|segment| segment.fragment_bitmap.as_ref())
+                {
+                    Some(coverage) => {
+                        let mut own = RowAddrTreeMap::new();
+                        for fragment in coverage {
+                            own.insert_fragment(fragment);
+                        }
+                        Arc::new(DatasetPreFilter::new(
+                            self.dataset.clone(),
+                            indexes.as_ref(),
+                            Some(Box::new(RowAdmission(Arc::new(
+                                self.selected_rows()
+                                    .as_ref()
+                                    .clone()
+                                    .intersect(RowAddrMask::from_allowed(own)),
+                            )))),
+                        ))
                     }
-                    Arc::new(DatasetPreFilter::new(
-                        self.dataset.clone(),
-                        indexes.as_ref(),
-                        Some(Box::new(RowAdmission(
-                            self.selected_rows()
-                                .clone()
-                                .intersect(RowAddrMask::from_allowed(own)),
-                        ))),
-                    ))
+                    None => prefilter.clone(),
                 }
-                None => prefilter.clone(),
+            } else {
+                prefilter.clone()
             };
             Ok(async move {
                 let batches = index

@@ -327,8 +327,7 @@
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_longest_lists_a_caller_may_read_on_storage": {"tier": "quick", "seconds": 20},
       "full:fyrr:test:integration/dense_path::embedding::tools_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage": {"tier": "quick", "seconds": 10},
       "full:fyrr:test:integration/dense_path::embedding::tools_fetch_and_ranking_bound_payload_reads_on_storage": {"tier": "quick", "seconds": 5},
-      "full:fyrr:test:integration/dense_path::embedding::tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {"tier": "quick", "seconds": 5},
-      "full:fyrr:test:integration/dense_path::embedding::tools_a_query_without_room_for_its_fallback_keeps_its_slot_on_storage": {"tier": "quick", "seconds": 5},
+      "full:fyrr:test:integration/dense_path::embedding::tools_a_query_without_its_slot_back_answers_deadline_exceeded_on_storage": {"tier": "quick", "seconds": 5},
       "full:fyrr:test:integration/dense_path::embedding::tools_embedding_wait_revocation_on_storage": {"tier": "quick", "seconds": 7.738},
       "full:fyrr:test:integration/dense_path::embedding::tools_policy_change_before_a_cancellation_on_storage": {"tier": "quick", "seconds": 2.858},
       "full:fyrr:test:integration/dense_path::rerank::tools_rerank_revoke_before_body_emission_sends_no_text_on_storage": {"tier": "quick", "seconds": 13.604},
@@ -381,16 +380,10 @@
         "tier": "quick",
         "parents": ["full:fyrr:test:integration/dense_path::embedding::tools_fetch_and_ranking_bound_payload_reads_on_storage"]
       },
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_degraded_answer_reads_nothing_on_a_parked_slot_on_storage": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_query_without_its_slot_back_answers_deadline_exceeded_on_storage": {
         "tier": "quick",
         "parents": [
-          "full:fyrr:test:integration/dense_path::embedding::tools_degraded_answer_reads_nothing_on_a_parked_slot_on_storage"
-        ]
-      },
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::a_query_without_room_for_its_fallback_keeps_its_slot_on_storage": {
-        "tier": "quick",
-        "parents": [
-          "full:fyrr:test:integration/dense_path::embedding::tools_a_query_without_room_for_its_fallback_keeps_its_slot_on_storage"
+          "full:fyrr:test:integration/dense_path::embedding::tools_a_query_without_its_slot_back_answers_deadline_exceeded_on_storage"
         ]
       },
       "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::embedding_wait_revocation_refuses_old_authorization_on_storage": {
@@ -552,7 +545,7 @@
           "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"
         ]
       },
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::recall_sampler_cancellation_during_native_scan_reuses_worker": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::recall_sampler_cancellation_during_native_scan_leaves_foreground_work": {
         "tier": "full",
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_writer_embedding_512_batches_restart_mcp_recall_and_routing_on_storage"
@@ -700,6 +693,8 @@
       "full:fyrr:test:integration/dense_path::http_mcp::tools_first_admission_past_the_deadline_answers_deadline_exceeded_on_storage": {"tier": "quick", "seconds": 9.725},
       "full:fyrr:test:integration/dense_path::http_mcp::tools_taken_request_is_answered_by_the_scheduler_after_its_deadline_on_storage": {"tier": "quick", "seconds": 10},
       "full:fyrr:test:integration/dense_path::http_mcp::tools_queued_request_is_answered_at_its_deadline_on_storage": {"tier": "quick", "seconds": 10},
+      "full:fyrr:test:integration/dense_path::http_mcp::tools_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage": {"tier": "quick", "seconds": 10},
+      "full:fyrr:test:integration/dense_path::http_mcp::tools_warming_copy_counts_until_its_reservation_is_taken_on_storage": {"tier": "quick", "seconds": 10},
       "full:fyrr:test:integration/dense_path::http_mcp::tools_open_under_way_is_not_an_open_namespace_on_storage": {"tier": "quick", "seconds": 10}
     },
     "children": {
@@ -725,6 +720,18 @@
         "tier": "quick",
         "parents": [
           "full:fyrr:test:integration/dense_path::http_mcp::tools_queued_request_is_answered_at_its_deadline_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::a_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::http_mcp::tools_finished_request_holds_its_copy_until_the_scheduler_has_it_on_storage"
+        ]
+      },
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::a_warming_copy_counts_until_its_reservation_is_taken_on_storage": {
+        "tier": "quick",
+        "parents": [
+          "full:fyrr:test:integration/dense_path::http_mcp::tools_warming_copy_counts_until_its_reservation_is_taken_on_storage"
         ]
       },
       "full:fyrr-reader:lib:fyrr_reader/http::scheduler_tests::an_open_under_way_is_not_an_open_namespace_on_storage": {
@@ -829,7 +836,7 @@
       "full:fyrr:test:integration/dense_path::embedding::tools_request_filters_preserve_base_admission_on_storage": {"tier": "quick", "seconds": 8.522}
     },
     "children": {
-      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::request_filters_preserve_base_admission_and_worker_reuse_on_storage": {
+      "full:fyrr-reader:lib:fyrr_reader/serve::tests::embedding::request_filters_preserve_base_admission_on_storage": {
         "tier": "quick",
         "parents": [
           "full:fyrr:test:integration/dense_path::embedding::tools_request_filters_preserve_base_admission_on_storage"

@@ -22,6 +22,10 @@ metrics_listen = "127.0.0.1:{port2}"
 match = '^query \| answer\.metadata\.telemetry\.(stage_)?s3_'
 why = "the reader's prewarm races the first query: main against main reads 29 to 31 objects for it"
 
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=1025 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=1001 accounted_bytes=2764 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=713 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[
@@ -43,8 +47,8 @@ snapshot = false
 [[step]]
 name = "two more documents"
 input = { epoch = 2, content = [[
-    { id = "c", revision = "r1", texts = ["fixture document 2"] },
-    { id = "d", revision = "r1", texts = ["fixture document 3"] },
+    { id = "c", revision = "r1", texts = ["fixture document 2", "c part 1", "c part 2", "c part 3", "c part 4"] },
+    { id = "d", revision = "r1", texts = ["fixture document 3", "d part 1", "d part 2", "d part 3", "d part 4", "d part 5", "d part 6", "d part 7", "d part 8", "d part 9", "d part 10", "d part 11"] },
   ]], permissions = [[
     { id = "c", revision = "p1", readers = ["grp:group"] },
     { id = "d", revision = "p1", readers = ["grp:group"] },
@@ -89,6 +93,15 @@ snapshot = false
 [[step]]
 name = "list every row"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { limit = 10, output = "metadata", consistency = "strong", deadline_ms = 120000, order_by = [{ field = "root_id", direction = "asc" }] }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] } }
+requests = "local"
+ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
+snapshot = false
+
+# #1077: a page in the default order, past the first document, of documents
+# with one, five and twelve records.
+[[step]]
+name = "list a page of the newest"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { order = "updated_at", limit = 2, offset = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 }, metrics = { port = 2, prefixes = ["fyrr_reader_mirror_", "fyrr_reader_object_store_"] }, want = 200 }
 requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false

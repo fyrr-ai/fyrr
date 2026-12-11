@@ -213,7 +213,12 @@ async fn delete_namespace(
     })
     .await
     .map_err(|_| ApiError::UNAVAILABLE)?;
-    Ok((StatusCode::OK, Json(result?)).into_response())
+    let _ = result?;
+    Ok((
+        StatusCode::OK,
+        Json(fyrr_core::http_api::DeleteNamespaceResponse { deleted: true }),
+    )
+        .into_response())
 }
 
 /// `PATCH /v1/namespaces/{namespace}` with `read_only`: freezes the namespace

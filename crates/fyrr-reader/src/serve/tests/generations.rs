@@ -21,7 +21,7 @@ async fn generation_inflight_pin_and_mirror_eviction_on_real_s3() {
                 response_claims: Arc::default(),
                 recall_query_index: 0,
                 strong: false,
-                queued: Arc::default(),
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 _permit: Arc::new(service.slots.clone().try_acquire_owned().unwrap()),
                 timing: RequestTiming {
                     arrived: now,

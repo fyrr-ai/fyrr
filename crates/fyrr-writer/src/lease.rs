@@ -400,6 +400,11 @@ impl LeaseGuard {
         Ok(state.held.document.clone())
     }
 
+    /// [`head`](Self::head) without its copy: that this holder still holds it.
+    pub(crate) async fn check(&self) -> Result<()> {
+        self.live(&mut *self.state.lock().await)
+    }
+
     /// [`head`](Self::head), and the stored head still names this holder: a
     /// clock that disagrees with the next holder's cannot keep a lease that
     /// storage gave to another. It returns the stored head.
