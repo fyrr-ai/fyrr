@@ -388,7 +388,7 @@ impl Task {
         let (overdue, next_step) = (run.overdue(), run.next_step());
         let stop = self.shared.stop.load(Ordering::Acquire);
         let waits = stop || crate::write_api::schema_change_waits() || self.queue.waits();
-        (!written && waits)
+        (!written && (waits || self.queue.in_gap(&self.name)))
             || self.queue.passed()
             || (written && !overdue && !next_step)
             // Another process has the lease, which a write of this one is to get next.
@@ -1419,11 +1419,12 @@ pub(super) mod tests {
         assert!(matches!(reply2a.await, Ok(Ok(_))));
 
         tokio::time::pause();
-        for _ in 0..24 {
-            tokio::time::advance(Duration::from_millis(400)).await;
+        let seed_end = Instant::now();
+        while seed_end.elapsed() + Duration::from_millis(500) < crate::commit::TURN {
+            tokio::time::advance(Duration::from_millis(200)).await;
             task2.queue.end_after(&name2, false, Duration::ZERO);
         }
-        tokio::time::advance(Duration::from_millis(450)).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         tokio::time::resume();
 
         task2.note(&Due {
@@ -1462,7 +1463,24 @@ pub(super) mod tests {
             ),
             "full GAP must start after maintenance finishes, not during it: due={due_after:?}, now={after_maintain:?}"
         );
-        // Verify a peer process can acquire the lease immediately during that free GAP.
+        // During the active GAP, background maintenance (`granted` / `Event::Tick`)
+        // must also stay denied even with an empty local write queue.
+        task2.note(&Due {
+            step: true,
+            run: None,
+            incarnation: head2.incarnation.clone(),
+        });
+        assert!(
+            task2.denied(false),
+            "maintenance must stay denied during GAP"
+        );
+        let gap_permit = shared2.scheduler.maintain(&name2).unwrap();
+        assert!(!task2.granted(gap_permit).await);
+        assert!(
+            task2.run.is_some(),
+            "granted() must yield instead of running maintenance during GAP"
+        );
+        // Sanity check: the lease is free immediately during the GAP.
         let peer_lease = crate::lease::LeaseGuard::acquire(&target2).await.unwrap();
         peer_lease.release().await.unwrap();
 

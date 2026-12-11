@@ -251,6 +251,14 @@ impl Queue {
         due
     }
 
+    /// Whether `namespace` is currently in its post-turn free `GAP` reserved
+    /// for another writer process, even when no local write is waiting.
+    pub(crate) fn in_gap(&self, namespace: &str) -> bool {
+        self.turns
+            .get(namespace)
+            .is_some_and(|turn| turn.gap && Instant::now() < turn.due)
+    }
+
     /// Whether there is a namespace to go to, now or after its gap.
     pub(crate) fn waits(&mut self) -> bool {
         self.take_in();

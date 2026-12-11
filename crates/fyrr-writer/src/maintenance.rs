@@ -342,8 +342,9 @@ impl Boundaries<'_> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
     GoesOn,
-    /// At its end: a step-only turn finished its joins, or a version cleanup
-    /// left something and got no further.
+    /// At its end without completing this run: the incarnation changed, another
+    /// process completed maintenance, a step-only turn finished its joins, or a
+    /// version cleanup left something and got no further.
     Ended,
     Completed,
 }
