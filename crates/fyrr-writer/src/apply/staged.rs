@@ -688,13 +688,15 @@ mod tests {
     use lance::table::format::{DataFile, DeletionFile, DeletionFileType};
 
     /// `valid_vector` agrees with the copy that `stored_values` makes, for f32 and
-    /// f16 rows that are valid, zero, not finite, null or of another length.
+    /// f16 rows that are valid, zero, not finite, null, out of f16's range or of
+    /// another length, in whole arrays and in slices that start past row 0.
     #[test]
     fn valid_vector_agrees_with_stored_values() {
         use arrow_array::builder::{FixedSizeListBuilder, Float16Builder, Float32Builder};
         use std::sync::Arc;
-        let rows: [&[Option<f32>]; 6] = [
+        let rows: [&[Option<f32>]; 7] = [
             &[Some(0.5), Some(0.0), Some(-1.0)],
+            &[Some(0.25), Some(-2.0), Some(0.0)],
             &[Some(0.0), Some(-0.0), Some(0.0)],
             &[Some(1.0), Some(f32::NAN), Some(1.0)],
             &[Some(f32::INFINITY), Some(1.0), Some(1.0)],
@@ -711,8 +713,9 @@ mod tests {
             f32s.append(true);
             f16s.append(true);
         }
-        for vectors in [Arc::new(f32s.finish()), Arc::new(f16s.finish())] {
-            let vectors = vectors.slice(1, rows.len() - 1);
+        let (f32s, f16s) = (f32s.finish(), f16s.finish());
+        let arrays = [&f32s, &f16s].map(|a| [a.clone(), a.slice(1, rows.len() - 1)]);
+        for vectors in arrays.into_iter().flatten() {
             let field = arrow_schema::Field::new("vector", vectors.data_type().clone(), true);
             let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
             let batch = RecordBatch::try_new(schema, vec![Arc::new(vectors.clone())]).unwrap();
