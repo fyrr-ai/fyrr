@@ -3,11 +3,13 @@
 //! reads they came from have been made again after the copy.
 use super::*;
 use crate::membership::entry;
+use crate::secrets::SecretBytes;
 use fyrr_core::config::{PermissionsMode, SourceConfig};
 use fyrr_core::connector::{ConnectorBatch, STATE_SOURCE_PREFIX};
 use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
 use fyrr_core::limits::{Json, digest_json};
-use fyrr_core::secret::{EncryptedSecret, ciphertext_max};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The source of a required read; none for the directory's.
 fn source_of(entry: &str) -> Option<&str> {
@@ -74,13 +76,39 @@ impl Form {
     }
 }
 
-/// One verified carried object retained from [`Carried::checked`] so
-/// [`Carried::write`] writes it directly without re-reading or re-verifying
-/// the source.
+/// Total verified bytes [`Carried`] may retain across `deep_clone`. Any
+/// additional objects are wiped immediately after verification and reloaded
+/// once during [`Carried::write`], bounding memory on namespaces with many
+/// large snapshots.
+const RETAINED_PLAIN_BUDGET: usize = 32 * 1024 * 1024;
+
+/// Total sealed bytes below which [`Carried::write`] seals objects
+/// concurrently; larger batches seal sequentially to bound transient AEAD +
+/// JSON expansion memory.
+const CONCURRENT_SEAL_BUDGET: usize = 4 * 1024 * 1024;
+
+/// Verified payload of a carried object: either kept in memory (wiped on drop
+/// via [`SecretBytes`]) within [`RETAINED_PLAIN_BUDGET`], or dropped after
+/// verification and re-read from the source on demand during [`Carried::write`].
+enum CarriedPayload {
+    Retained(SecretBytes<Vec<u8>>),
+    Reload { digest: String },
+}
+
+/// One verified carried object tracked from [`Carried::checked`] through
+/// [`Carried::write`].
 struct CarriedObject {
     form: Form,
     object: String,
-    bytes: Vec<u8>,
+    payload: CarriedPayload,
+}
+
+fn try_reserve(remaining: &AtomicUsize, len: usize) -> bool {
+    remaining
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            cur.checked_sub(len)
+        })
+        .is_ok()
 }
 
 /// The carried inputs, with every object they name, each read and checked once.
@@ -99,8 +127,20 @@ impl Carried {
         root: &Path,
         inputs: Vec<IdentityInput>,
     ) -> Result<Self> {
-        let mut loaded =
-            crate::io::bounded(inputs.iter().enumerate(), |(index, input)| async move {
+        Self::checked_with_budget(from, store, root, inputs, RETAINED_PLAIN_BUDGET).await
+    }
+
+    async fn checked_with_budget(
+        from: &Config,
+        store: &dyn ObjectStore,
+        root: &Path,
+        inputs: Vec<IdentityInput>,
+        budget: usize,
+    ) -> Result<Self> {
+        let remaining = Arc::new(AtomicUsize::new(budget));
+        let mut loaded = crate::io::bounded(inputs.iter().enumerate(), |(index, input)| {
+            let remaining = remaining.clone();
+            async move {
                 let form = Form::of(input);
                 let (plain, state) =
                     read(from, store, root, form, &input.object, &input.digest).await?;
@@ -108,20 +148,37 @@ impl Carried {
                 if let Some(state) = state {
                     let (state_plain, _) =
                         read(from, store, root, Form::State, &state.object, &state.digest).await?;
+                    let payload = if try_reserve(&remaining, state_plain.len()) {
+                        CarriedPayload::Retained(state_plain)
+                    } else {
+                        drop(state_plain);
+                        CarriedPayload::Reload {
+                            digest: state.digest,
+                        }
+                    };
                     group.push(CarriedObject {
                         form: Form::State,
                         object: state.object,
-                        bytes: state_plain,
+                        payload,
                     });
                 }
+                let payload = if try_reserve(&remaining, plain.len()) {
+                    CarriedPayload::Retained(plain)
+                } else {
+                    drop(plain);
+                    CarriedPayload::Reload {
+                        digest: input.digest.clone(),
+                    }
+                };
                 group.push(CarriedObject {
                     form,
                     object: input.object.clone(),
-                    bytes: plain,
+                    payload,
                 });
                 Ok((index, group))
-            })
-            .await?;
+            }
+        })
+        .await?;
         loaded.sort_by_key(|(index, _)| *index);
         let objects = loaded.into_iter().flat_map(|(_, group)| group).collect();
         Ok(Self { inputs, objects })
@@ -141,28 +198,76 @@ impl Carried {
     }
 
     /// Writes each verified object into the copy at its path, sealed again with
-    /// `to`'s key. Both `put_immutable_bytes` and `secrets::put_plaintext` use
-    /// `PutMode::Create` and verify on readback only if the object already
-    /// existed (for example after an S3 5xx retry).
-    pub(super) async fn write(self, to: (&Config, &dyn ObjectStore, &Path)) -> Result<()> {
-        let (to, store, root) = to;
-        crate::io::bounded(self.objects, |item| async move {
-            let path = Path::from(format!("{root}/{}", item.object));
-            if item.form == Form::Grants {
-                super::put_immutable_bytes(store, &path, item.bytes).await
-            } else {
-                crate::secrets::put_plaintext(to, store, &path, &item.bytes, item.form.max()).await
+    /// `to`'s key. Objects that exceeded [`RETAINED_PLAIN_BUDGET`] are reloaded
+    /// from `from` right before writing and wiped immediately on drop. Both
+    /// `put_immutable_bytes` and `secrets::put_plaintext` use `PutMode::Create`
+    /// and verify on readback only if the object already existed (for example
+    /// after an S3 5xx retry).
+    pub(super) async fn write(
+        self,
+        from: (&Config, &dyn ObjectStore, &Path),
+        to: (&Config, &dyn ObjectStore, &Path),
+    ) -> Result<()> {
+        let mut sealed_bytes = 0usize;
+        let mut has_reload = false;
+        for item in &self.objects {
+            if item.form != Form::Grants {
+                match &item.payload {
+                    CarriedPayload::Retained(bytes) => {
+                        sealed_bytes = sealed_bytes.saturating_add(bytes.len());
+                    }
+                    CarriedPayload::Reload { .. } => has_reload = true,
+                }
             }
-        })
-        .await
-        .map(drop)
+        }
+        if has_reload || sealed_bytes > CONCURRENT_SEAL_BUDGET {
+            for item in self.objects {
+                write_one(item, from, to).await?;
+            }
+            Ok(())
+        } else {
+            crate::io::bounded(self.objects, |item| write_one(item, from, to))
+                .await
+                .map(drop)
+        }
+    }
+}
+
+async fn write_one(
+    item: CarriedObject,
+    from: (&Config, &dyn ObjectStore, &Path),
+    to: (&Config, &dyn ObjectStore, &Path),
+) -> Result<()> {
+    let (from_cfg, from_store, from_root) = from;
+    let (to_cfg, to_store, to_root) = to;
+    let bytes = match item.payload {
+        CarriedPayload::Retained(bytes) => bytes,
+        CarriedPayload::Reload { digest } => {
+            let (reloaded, _) = read(
+                from_cfg,
+                from_store,
+                from_root,
+                item.form,
+                &item.object,
+                &digest,
+            )
+            .await?;
+            reloaded
+        }
+    };
+    let path = Path::from(format!("{to_root}/{}", item.object));
+    if item.form == Form::Grants {
+        super::put_immutable_bytes(to_store, &path, bytes.0.clone()).await
+    } else {
+        crate::secrets::put_plaintext(to_cfg, to_store, &path, &bytes, item.form.max()).await
     }
 }
 
 /// The bytes of a carried object as its reader takes them, the plaintext of a
-/// sealed one, once they match `digest`. One that is gone was collected after
-/// the source changed. For [`Form::Directory`], also returns any SCIM state
-/// pointer parsed from the snapshot so callers do not parse it a second time.
+/// sealed one (wrapped in [`SecretBytes`] so it is wiped on drop), once they
+/// match `digest`. One that is gone was collected after the source changed.
+/// For [`Form::Directory`], also returns any SCIM state pointer parsed from
+/// the snapshot so callers do not parse it a second time.
 async fn read(
     config: &Config,
     store: &dyn ObjectStore,
@@ -170,7 +275,7 @@ async fn read(
     form: Form,
     object: &str,
     digest: &str,
-) -> Result<(Vec<u8>, Option<DirectoryStatePointer>)> {
+) -> Result<(SecretBytes<Vec<u8>>, Option<DirectoryStatePointer>)> {
     let path = Path::from(format!("{root}/{object}"));
     let map_store = |error: object_store::Error| match error {
         object_store::Error::NotFound { .. } => WriterError::CopySourceChanged,
@@ -178,15 +283,17 @@ async fn read(
     };
     let get = store.get(&path).await.map_err(map_store)?;
     let bytes = if form == Form::Grants {
-        get.bytes().await.map_err(map_store)?.to_vec()
+        SecretBytes::new(get.bytes().await.map_err(map_store)?.to_vec())
     } else {
-        if get.meta.size > ciphertext_max(form.max()) {
-            return Err(WriterError::EncryptedInputInvalid);
-        }
-        let raw = get.bytes().await.map_err(map_store)?;
-        let envelope: EncryptedSecret =
-            fyrr_core::parse_contract(&raw).map_err(|_| WriterError::EncryptedInputInvalid)?;
-        crate::secrets::open(config, &path, &envelope)?
+        let envelope = crate::secrets::parse_sealed(get, form.max())
+            .await
+            .map_err(|error| match error {
+                WriterError::Storage(crate::StorageCause::NotFound) => {
+                    WriterError::CopySourceChanged
+                }
+                other => other,
+            })?;
+        SecretBytes::new(crate::secrets::open(config, &path, &envelope)?)
     };
     let mut state = None;
     let valid = match form {
@@ -658,7 +765,10 @@ mod tests {
         let carried = Carried::checked(&config, &source, &root, vec![input.clone()])
             .await
             .unwrap();
-        carried.write((&config, &dest, &root)).await.unwrap();
+        carried
+            .write((&config, &source, &root), (&config, &dest, &root))
+            .await
+            .unwrap();
 
         dest_inner
             .put(&path, b"different".to_vec().into())
@@ -668,7 +778,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            carried.write((&config, &dest, &root)).await.unwrap_err(),
+            carried
+                .write((&config, &source, &root), (&config, &dest, &root))
+                .await
+                .unwrap_err(),
             WriterError::ImmutableObjectConflict
         );
     }
@@ -814,10 +927,13 @@ mod tests {
                 read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
             },
         ];
-        let carried = Carried::checked(&from, &source, &root, inputs)
+        let carried = Carried::checked(&from, &source, &root, inputs.clone())
             .await
             .unwrap();
-        carried.write((&to, &dest, &root)).await.unwrap();
+        carried
+            .write((&from, &source, &root), (&to, &dest, &root))
+            .await
+            .unwrap();
 
         assert_eq!(src_heads.load(Ordering::SeqCst), 0);
         assert_eq!(src_gets.load(Ordering::SeqCst), 3);
@@ -863,7 +979,7 @@ mod tests {
         // Oversized sealed object is rejected by metadata before streaming its body.
         let oversized = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get(
             |_inner, location, _options| async move {
-                let size = ciphertext_max(Form::Members.max()) + 1;
+                let size = fyrr_core::secret::ciphertext_max(Form::Members.max()) + 1;
                 let body = futures::stream::poll_fn(|_| -> std::task::Poll<Option<_>> {
                     panic!("oversized sealed body was streamed")
                 })
@@ -895,6 +1011,91 @@ mod tests {
                 .await
                 .err(),
             Some(WriterError::EncryptedInputInvalid)
+        );
+
+        // Under-reported meta.size cannot bypass the streaming size cap: the
+        // reader aborts as soon as streamed chunks cross ciphertext_max without
+        // polling further chunks.
+        let trailing_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lying_store = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+            let trailing_polled = trailing_polled.clone();
+            move |_inner, location, _options| {
+                let trailing_polled = trailing_polled.clone();
+                async move {
+                    let limit = fyrr_core::secret::ciphertext_max(Form::Members.max()) as usize;
+                    let chunk_a = axum::body::Bytes::from(vec![b'a'; limit]);
+                    let chunk_b = axum::body::Bytes::from(vec![b'b'; 1]);
+                    let step = Arc::new(AtomicUsize::new(0));
+                    let body = futures::stream::poll_fn(move |_| {
+                        match step.fetch_add(1, Ordering::SeqCst) {
+                            0 => std::task::Poll::Ready(Some(Ok(chunk_a.clone()))),
+                            1 => std::task::Poll::Ready(Some(Ok(chunk_b.clone()))),
+                            _ => {
+                                trailing_polled.store(true, Ordering::SeqCst);
+                                std::task::Poll::Ready(None)
+                            }
+                        }
+                    })
+                    .boxed();
+                    Ok(object_store::GetResult {
+                        payload: object_store::GetResultPayload::Stream(body),
+                        meta: object_store::ObjectMeta {
+                            location,
+                            last_modified: fyrr_core::clock::now(),
+                            size: 10,
+                            e_tag: None,
+                            version: None,
+                        },
+                        range: 0..10,
+                        attributes: Default::default(),
+                        extensions: Default::default(),
+                    })
+                }
+            }
+        });
+        assert_eq!(
+            Carried::checked(&from, &lying_store, &root, vec![members_input.clone()])
+                .await
+                .err(),
+            Some(WriterError::EncryptedInputInvalid)
+        );
+        assert!(
+            !trailing_polled.load(Ordering::SeqCst),
+            "oversized stream must stop before polling trailing chunks"
+        );
+
+        // Objects exceeding RETAINED_PLAIN_BUDGET drop plaintext during check
+        // and reload once during write, keeping memory bounded across deep_clone.
+        let spill_dst: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let spill_carried =
+            Carried::checked_with_budget(&from, source_inner.as_ref(), &root, inputs, 0)
+                .await
+                .unwrap();
+        assert!(
+            spill_carried
+                .objects
+                .iter()
+                .all(|o| matches!(o.payload, CarriedPayload::Reload { .. })),
+            "all objects over zero budget must drop plaintext until write"
+        );
+        spill_carried
+            .write(
+                (&from, source_inner.as_ref(), &root),
+                (&to, spill_dst.as_ref(), &root),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::secrets::read_bytes(&to, spill_dst.as_ref(), &members_path, Form::Members.max())
+                .await
+                .unwrap(),
+            members_plain
+        );
+        assert_eq!(
+            crate::secrets::read_bytes(&to, spill_dst.as_ref(), &state_path, Form::State.max())
+                .await
+                .unwrap(),
+            state_plain
         );
 
         // Digest mismatch on valid sealed object returns MembershipSnapshotInvalid.

@@ -846,14 +846,19 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     let mut keepalive = Some(keepalive);
     let result: Result<ContentManifest> = async {
         claim.check_live().await?;
-        let cloned = pinned
+        let Ok(cloned) = pinned
             .deep_clone(
                 &dataset_uri(&destination),
                 manifest.lance_version,
                 Some(store_params(&destination)?),
             )
             .await
-            .map_err(|_| WriterError::StorageUnavailable)?;
+        else {
+            // Preserve `CopyIncomplete` diagnostics when a pure API copy
+            // skipped `row_sources` and failed on a missing source file.
+            whole(&manifest, source_store.as_ref(), &source_root).await?;
+            return Err(WriterError::StorageUnavailable);
+        };
         // The source may have removed a file of this version while Lance listed
         // the others; a version that is not whole is never published.
         claim.check_live().await?;
@@ -867,7 +872,12 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         }
         claim.check_live().await?;
         if let Some(carried) = carried {
-            carried.write((&destination, store.as_ref(), &root)).await?;
+            carried
+                .write(
+                    (&source, source_store.as_ref(), &source_root),
+                    (&destination, store.as_ref(), &root),
+                )
+                .await?;
         }
         claim.check_live().await?;
         let mut created = new_head(
@@ -1383,20 +1393,27 @@ mod tests {
             .unwrap();
 
         let read_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let read_arrived = Arc::new(AtomicUsize::new(0));
         let read_inflight = Arc::new(AtomicUsize::new(0));
         let read_peak = Arc::new(AtomicUsize::new(0));
         let source = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
-            let (barrier, inflight, peak) = (
+            let (barrier, arrived, inflight, peak) = (
                 read_barrier.clone(),
+                read_arrived.clone(),
                 read_inflight.clone(),
                 read_peak.clone(),
             );
             move |inner, location, options| {
-                let (barrier, inflight, peak) = (barrier.clone(), inflight.clone(), peak.clone());
+                let (barrier, arrived, inflight, peak) = (
+                    barrier.clone(),
+                    arrived.clone(),
+                    inflight.clone(),
+                    peak.clone(),
+                );
                 async move {
                     let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(cur, Ordering::SeqCst);
-                    if cur <= 2 {
+                    if arrived.fetch_add(1, Ordering::SeqCst) < 2 {
                         let _ =
                             tokio::time::timeout(std::time::Duration::from_secs(2), barrier.wait())
                                 .await;
@@ -1445,20 +1462,27 @@ mod tests {
             .unwrap();
         let write_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let write_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let write_arrived = Arc::new(AtomicUsize::new(0));
         let write_inflight = Arc::new(AtomicUsize::new(0));
         let write_peak = Arc::new(AtomicUsize::new(0));
         let dest = fyrr_reader::storage::hooked::Hooked::new(write_inner.clone()).on_put({
-            let (barrier, inflight, peak) = (
+            let (barrier, arrived, inflight, peak) = (
                 write_barrier.clone(),
+                write_arrived.clone(),
                 write_inflight.clone(),
                 write_peak.clone(),
             );
             move |inner, location, payload, options| {
-                let (barrier, inflight, peak) = (barrier.clone(), inflight.clone(), peak.clone());
+                let (barrier, arrived, inflight, peak) = (
+                    barrier.clone(),
+                    arrived.clone(),
+                    inflight.clone(),
+                    peak.clone(),
+                );
                 async move {
                     let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(cur, Ordering::SeqCst);
-                    if cur <= 2 {
+                    if arrived.fetch_add(1, Ordering::SeqCst) < 2 {
                         let _ =
                             tokio::time::timeout(std::time::Duration::from_secs(2), barrier.wait())
                                 .await;

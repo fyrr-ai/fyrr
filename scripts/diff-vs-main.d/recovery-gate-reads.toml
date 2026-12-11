@@ -89,5 +89,41 @@ match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[expect]]
-match = '^copy \| (request (GET ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0|GET ok members/incremental-1-\{hex\}\.json: 2 -> 1|HEAD ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0|HEAD ok members/incremental-1-\{hex\}\.json: 2 -> 0)|requests by kind (GET copy:members: 1 -> 0|GET members: 2 -> 1|HEAD copy:members: 1 -> 0|HEAD members: 2 -> 0))$'
-why = "copy reads each sealed carried input once with a single bounded GET (no HEAD) and reuses the verified plaintext instead of re-reading source and destination (#1211)"
+match = '^copy \| request HEAD ok members/incremental-1-\{hex\}\.json: 2 -> 0$'
+why = "copy reads sealed carried inputs with a single bounded GET instead of HEAD before GET (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| request GET ok members/incremental-1-\{hex\}\.json: 2 -> 1$'
+why = "copy reuses verified carried plaintext instead of re-reading source during write (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| request HEAD ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0$'
+why = "copy writes carried inputs directly with PutMode::Create without destination HEAD (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| request GET ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0$'
+why = "copy writes carried inputs directly with PutMode::Create without destination readback (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| requests by kind HEAD members: 2 -> 0$'
+why = "copy reads sealed carried inputs with a single bounded GET instead of HEAD before GET (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| requests by kind GET members: 2 -> 1$'
+why = "copy reuses verified carried plaintext instead of re-reading source during write (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| requests by kind HEAD copy:members: 1 -> 0$'
+why = "copy writes carried inputs directly with PutMode::Create without destination HEAD (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| requests by kind GET copy:members: 1 -> 0$'
+why = "copy writes carried inputs directly with PutMode::Create without destination readback (#1211)"
+required = true

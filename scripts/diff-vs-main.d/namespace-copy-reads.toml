@@ -110,5 +110,11 @@ match = '^(write 1 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[expect]]
-match = '^copy \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 5|requests by kind GET dataset\.lance: 123 -> 112)$'
+match = '^copy \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 5$'
 why = "copy skips the row_sources dataset scan on pure write API namespaces (#1211)"
+required = true
+
+[[expect]]
+match = '^copy \| requests by kind GET dataset\.lance: 123 -> 112$'
+why = "copy skips the row_sources dataset scan on pure write API namespaces (#1211)"
+required = true
