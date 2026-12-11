@@ -39,7 +39,13 @@ fn wipe_bytes(bytes: &mut [u8]) {
 }
 
 /// RAII guard that wipes its byte buffer on drop, including early `?` returns.
-struct SecretBytes<T: AsMut<[u8]>>(T);
+pub(crate) struct SecretBytes<T: AsMut<[u8]>>(pub(crate) T);
+
+impl<T: AsMut<[u8]>> SecretBytes<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(value)
+    }
+}
 
 impl<T: AsRef<[u8]> + AsMut<[u8]>> std::ops::Deref for SecretBytes<T> {
     type Target = [u8];
@@ -151,12 +157,38 @@ async fn sealed(store: &dyn ObjectStore, path: &Path, max: u64) -> Result<Encryp
     parse_sealed(store.get(path).await?, max).await
 }
 /// The envelope of a sealed object of at most `max` plaintext bytes: a larger
-/// one is refused by its size, before it is read.
-async fn parse_sealed(object: object_store::GetResult, max: u64) -> Result<EncryptedSecret> {
-    if object.meta.size > ciphertext_max(max) {
+/// one is refused by its metadata size before streaming, and again on each
+/// streamed chunk so a store that under-reports `meta.size` cannot exceed
+/// `ciphertext_max(max)`.
+pub(crate) async fn parse_sealed(
+    object: object_store::GetResult,
+    max: u64,
+) -> Result<EncryptedSecret> {
+    use futures::TryStreamExt;
+    let limit = ciphertext_max(max);
+    if object.meta.size > limit || object.range.end.saturating_sub(object.range.start) > limit {
         return Err(WriterError::EncryptedInputInvalid);
     }
-    parse_contract(&object.bytes().await?).map_err(|_| WriterError::EncryptedInputInvalid)
+    let raw = if matches!(object.payload, object_store::GetResultPayload::File(_, _)) {
+        // LocalFileSystem's `into_stream()` loops empty chunks on premature EOF
+        // in object_store 0.14.2; read bounded local files directly via `bytes()`.
+        let bytes = object.bytes().await?;
+        if bytes.len() as u64 > limit {
+            return Err(WriterError::EncryptedInputInvalid);
+        }
+        bytes.to_vec()
+    } else {
+        let mut raw = Vec::new();
+        let mut stream = object.into_stream();
+        while let Some(chunk) = stream.try_next().await? {
+            if (raw.len() as u64).saturating_add(chunk.len() as u64) > limit {
+                return Err(WriterError::EncryptedInputInvalid);
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        raw
+    };
+    parse_contract(&raw).map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// The plaintext of a sealed object of at most `max` bytes.
 pub async fn read_bytes(

@@ -25,7 +25,9 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
     fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    LeaseGuard::with(config, |lease| async move {
+    // Recovery only publishes identity (and an empty SCIM directory snapshot),
+    // never content, so no background sidecar scan is needed or depended on.
+    LeaseGuard::with_unscanned(config, |lease| async move {
         let mut current = identity(config, &lease.head().await?).await?;
         if !crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY) {
             return Err(WriterError::RecoveryNotPending);
@@ -94,7 +96,9 @@ pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::
     fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    LeaseGuard::with(config, |lease| async move {
+    // Recovery only publishes identity (and an empty SCIM directory snapshot),
+    // never content, so no background sidecar scan is needed or depended on.
+    LeaseGuard::with_unscanned(config, |lease| async move {
         let current = identity(config, &lease.head().await?).await?;
         let gate = current.closed().ok_or(WriterError::RecoveryNotPending)?;
         let inputs = accepted_inputs(crate::membership::inputs(&current)?, gate)?;
@@ -272,5 +276,120 @@ mod tests {
             accepted_inputs(&fresh, &unread).unwrap_err(),
             WriterError::NewerReleaseRequired
         );
+    }
+
+    /// Recovery commands publish identity only (never content) and acquire the
+    /// lease with `with_unscanned`, so they do not trigger background sidecar
+    /// scans for published content files.
+    #[tokio::test]
+    async fn recovery_commands_do_not_trigger_background_sidecar_scans() {
+        use object_store::ObjectStoreExt;
+
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_RECOVERY_KEY".into(), "ab".repeat(32));
+        });
+
+        for confirm in [true, false] {
+            let name = if confirm {
+                "recovery-confirm-unscanned"
+            } else {
+                "recovery-accept-unscanned"
+            };
+            let (mut config, root) = crate::lease::tests::created(name).await;
+            config.identity.directory.provider = DirectoryProvider::Scim;
+            config.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+                env: "FYRR_RECOVERY_KEY".into(),
+            });
+            let (store, ns) = namespace_store(&config).unwrap();
+            let mut head = fyrr_reader::storage::optional_head(&config)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Write a published content manifest naming a file above SIDECAR_MIN_BYTES
+            // without a sidecar, so `LeaseGuard::with` would scan and write one.
+            let data = vec![b'x'; fyrr_core::pages::SIDECAR_MIN_BYTES as usize + 1];
+            let data_rel = "data/0.lance";
+            store
+                .put(
+                    &object_store::path::Path::from(format!("{ns}/dataset.lance/{data_rel}")),
+                    data.clone().into(),
+                )
+                .await
+                .unwrap();
+            let mut manifest: fyrr_core::publication::ContentManifest = fyrr_core::parse_contract(
+                include_bytes!("../../../fixtures/contracts/content-manifest/manifest.json"),
+            )
+            .unwrap();
+            manifest.namespace = name.into();
+            manifest.incarnation = head.incarnation.clone();
+            manifest.files = vec![fyrr_core::envelope::FileRef {
+                path: data_rel.into(),
+                size_bytes: data.len() as u64,
+                digest: fyrr_core::pages::digest(&data),
+            }];
+            let manifest_rel = "publications/pub-000042.json";
+            let manifest_bytes = fyrr_core::write_contract(&manifest);
+            store
+                .put(
+                    &object_store::path::Path::from(format!("{ns}/{manifest_rel}")),
+                    manifest_bytes.into(),
+                )
+                .await
+                .unwrap();
+
+            // Put a closed recovery gate on identity generation 2 and point head at it.
+            let mut id = identity(&config, &head).await.unwrap().as_ref().clone();
+            id.generation = 2;
+            id.inputs = Some(Vec::new());
+            id.recovery = Some(Recovery {
+                rights_as_of: chrono::DateTime::UNIX_EPOCH,
+                copied_at: chrono::DateTime::UNIX_EPOCH,
+                carried: Some(Vec::new()),
+                required: BTreeSet::from([fyrr_core::identity::RECOVERY_DIRECTORY.into()]),
+                cleared: BTreeSet::new(),
+                drop: BTreeSet::new(),
+                accepted_at: None,
+            });
+            head.identity = crate::prepare::put_generation(store.as_ref(), &ns, "identity", 2, &id)
+                .await
+                .unwrap();
+            head.recovering = true;
+            head.content = Some(fyrr_core::publication::ContentPointer {
+                publication_id: manifest.publication_id.clone(),
+                sequence: manifest.sequence,
+                lance_version: manifest.lance_version,
+                manifest: manifest_rel.into(),
+                committed_at: manifest.committed_at,
+            });
+            store
+                .put(
+                    &ns.clone().join("head.json"),
+                    fyrr_core::write_contract(&head).into(),
+                )
+                .await
+                .unwrap();
+
+            let target = crate::sidecars::Target::of(&config, &head.incarnation).unwrap();
+            if confirm {
+                let out = confirm_directory(&config).await.unwrap();
+                assert_eq!(out["recovering"], false);
+            } else {
+                let out = accept_backup_rights(&config).await.unwrap();
+                assert_eq!(out["accepted"], true);
+            }
+            // Yield once so any spawned `after_acquire` task would have registered and run.
+            tokio::task::yield_now().await;
+            let tally = crate::sidecars::finished(&target).await;
+            assert_eq!(
+                tally.written, 0,
+                "recovery must not start background sidecar scans (confirm={confirm})"
+            );
+            assert!(
+                !root.join("namespaces").join(name).join("pages").exists(),
+                "no sidecar written under pages/ (confirm={confirm})"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 }

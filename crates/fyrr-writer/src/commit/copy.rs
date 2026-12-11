@@ -625,6 +625,40 @@ fn resolved(root: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| root.to_owned())
 }
 
+/// Whether the source namespace can contain only write API rows (and writer
+/// state rows), making the full `row_sources` dataset scan unnecessary because
+/// [`inputs::recovery`] strips `_api` and `_state:*` from `origins`.
+///
+/// Creation-time policy fixes `write_api` for a namespace's lifetime and the
+/// committer refuses connector envelopes when `write_api` is set; the extra
+/// checks on retired sources, fixed grants, configs, cursors, chains, carried
+/// inputs and any closed recovery gate guard against any non-API origin ever
+/// being missed.
+fn is_pure_api_namespace(
+    policy: &PolicyArtifact,
+    source: &Config,
+    destination: &Config,
+    cursors: &[(String, CursorState)],
+    manifest: &ContentManifest,
+    carried: &[IdentityInput],
+    identity: &IdentityArtifact,
+) -> bool {
+    policy.settings.namespace.write_api.is_some()
+        && policy.retired_sources.is_empty()
+        && policy.fixed_grants.is_empty()
+        && source.sources.is_empty()
+        && destination.sources.is_empty()
+        && cursors.is_empty()
+        && manifest
+            .chains
+            .keys()
+            .all(|source_id| source_id == fyrr_core::connector::API_SOURCE_ID)
+        && carried
+            .iter()
+            .all(|input| input.kind == IdentityInputKind::Directory)
+        && identity.closed().is_none_or(|gate| gate.drop.is_empty())
+}
+
 /// Copies the namespace `from` into the storage of `to`, under the same name:
 /// the hashes in its rows are keyed by the name, so no other name would find
 /// them.
@@ -708,16 +742,28 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     // IDs of the next writes must exceed, read after the version was pinned so
     // that they are not behind it.
     let cursors = read_cursors(source_store.as_ref(), &source_root).await?;
-    let scanned = std::time::Instant::now();
-    // A scan that fails on a file of this version that is not whole says so.
-    let rows = match inputs::row_sources(&pinned).await {
-        Ok(rows) => rows,
-        Err(error) => {
-            whole(&manifest, source_store.as_ref(), &source_root).await?;
-            return Err(error);
-        }
+    let (rows, origin_scan_seconds) = if is_pure_api_namespace(
+        &policy,
+        &source,
+        &destination,
+        &cursors,
+        &manifest,
+        &carried.inputs,
+        &identity,
+    ) {
+        (BTreeSet::new(), 0.0)
+    } else {
+        let scanned = std::time::Instant::now();
+        // A scan that fails on a file of this version that is not whole says so.
+        let rows = match inputs::row_sources(&pinned).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                whole(&manifest, source_store.as_ref(), &source_root).await?;
+                return Err(error);
+            }
+        };
+        (rows, scanned.elapsed().as_secs_f64())
     };
-    let origin_scan_seconds = scanned.elapsed().as_secs_f64();
     let recovery = inputs::recovery(
         &destination,
         inputs::Held {
@@ -786,7 +832,8 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         },
     };
     // A gate that opens at once refers to nothing it carried.
-    let carrying = new_identity.recovery.is_some() && !carried.inputs.is_empty();
+    let carried =
+        (new_identity.recovery.is_some() && !carried.inputs.is_empty()).then_some(carried);
     let credentials = source_store
         .list(Some(&source_root.clone().join("credentials")))
         .try_fold(0u64, |count, _| async move { Ok(count + 1) })
@@ -799,14 +846,19 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     let mut keepalive = Some(keepalive);
     let result: Result<ContentManifest> = async {
         claim.check_live().await?;
-        let cloned = pinned
+        let Ok(cloned) = pinned
             .deep_clone(
                 &dataset_uri(&destination),
                 manifest.lance_version,
                 Some(store_params(&destination)?),
             )
             .await
-            .map_err(|_| WriterError::StorageUnavailable)?;
+        else {
+            // Preserve `CopyIncomplete` diagnostics when a pure API copy
+            // skipped `row_sources` and failed on a missing source file.
+            whole(&manifest, source_store.as_ref(), &source_root).await?;
+            return Err(WriterError::StorageUnavailable);
+        };
         // The source may have removed a file of this version while Lance listed
         // the others; a version that is not whole is never published.
         claim.check_live().await?;
@@ -819,10 +871,10 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             return Err(WriterError::NamespaceExists);
         }
         claim.check_live().await?;
-        if carrying {
+        if let Some(carried) = carried {
             carried
                 .write(
-                    (from, source_store.as_ref(), &source_root),
+                    (&source, source_store.as_ref(), &source_root),
                     (&destination, store.as_ref(), &root),
                 )
                 .await?;
@@ -877,36 +929,15 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
 
         // The cursors' positions are dropped: a source reads again from the start,
         // never past what the copy does not hold.
-        for (relative, mut state) in cursors {
-            claim.check_live().await?;
-            state.cursor = None;
-            // The envelopes are not copied: no chain, and nothing applied, in the copy.
-            state.last = None;
-            // Behind a recovery gate, the cursor's next holder, like the head's,
-            // writes above every epoch the source wrote under, its own cursor's
-            // too: maintenance then finds each carried members part older than
-            // the copy's cursor once no identity names it.
-            let source_epoch = state.lease.as_ref().map_or(0, |lease| lease.epoch);
-            state.lease = match &recovery {
-                Some(_) => Some(Lease {
-                    holder: String::new(),
-                    epoch: copied_cursor_epoch(epoch, source_epoch)?,
-                    expires_at: chrono::DateTime::UNIX_EPOCH,
-                }),
-                None => None,
-            };
-            state.updated_at = chrono::DateTime::UNIX_EPOCH;
-            // No members are applied in the copy: its first read replaces none.
-            if state.kind == SyncKind::Members {
-                state.completed_generation = state.rejection_generation;
-            }
-            put_immutable_bytes(
-                store.as_ref(),
-                &Path::from(format!("{root}/{relative}")),
-                write_contract(&state),
-            )
-            .await?;
-        }
+        write_cursors(
+            store.as_ref(),
+            &root,
+            cursors,
+            recovery.is_some(),
+            epoch,
+            claim.as_ref(),
+        )
+        .await?;
 
         // Check the source incarnation while keepalive is still renewing the
         // destination claim, then stop keepalive and perform a final renewing
@@ -987,25 +1018,76 @@ async fn whole(manifest: &ContentManifest, store: &dyn ObjectStore, root: &Path)
     .map(drop)
 }
 
-/// The cursors of the namespace at `root`, by their path under it.
+/// The cursors of the namespace at `root`, by their path under it, read with
+/// bounded concurrency and returned in deterministic path order.
 async fn read_cursors(store: &dyn ObjectStore, root: &Path) -> Result<Vec<(String, CursorState)>> {
-    let mut cursors = Vec::new();
+    let mut locations = Vec::new();
     let mut listed = store.list(Some(&root.clone().join("cursors")));
     while let Some(object) = listed.try_next().await? {
         // A cursor that is being written has a temporary name of its own.
-        if !object.location.as_ref().ends_with(".json") {
-            continue;
+        if object.location.as_ref().ends_with(".json") {
+            locations.push(object.location);
         }
-        let bytes = store.get(&object.location).await?.bytes().await?;
+    }
+    locations.sort();
+    let mut cursors = crate::io::bounded(locations, |location| async move {
+        let bytes = store.get(&location).await?.bytes().await?;
         let mut state: CursorState =
             fyrr_core::parse_contract(&bytes).map_err(|_| WriterError::CursorInvalid)?;
         state.schema_version = rewritten::<CursorState>(state.schema_version)?;
-        cursors.push((
-            fyrr_reader::storage::relative_path(&object.location, root),
-            state,
+        Ok((fyrr_reader::storage::relative_path(&location, root), state))
+    })
+    .await?;
+    cursors.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(cursors)
+}
+
+/// Writes the copy's reset cursors under `root` with bounded concurrency,
+/// checking the destination claim before each write and joining admitted writes
+/// before returning any failure.
+async fn write_cursors(
+    store: &dyn ObjectStore,
+    root: &Path,
+    cursors: Vec<(String, CursorState)>,
+    recovery: bool,
+    epoch: u64,
+    claim: &CopyClaimGuard,
+) -> Result<()> {
+    let mut prepared = Vec::with_capacity(cursors.len());
+    for (relative, mut state) in cursors {
+        state.cursor = None;
+        // The envelopes are not copied: no chain, and nothing applied, in the copy.
+        state.last = None;
+        // Behind a recovery gate, the cursor's next holder, like the head's,
+        // writes above every epoch the source wrote under, its own cursor's
+        // too: maintenance then finds each carried members part older than
+        // the copy's cursor once no identity names it.
+        let source_epoch = state.lease.as_ref().map_or(0, |lease| lease.epoch);
+        state.lease = if recovery {
+            Some(Lease {
+                holder: String::new(),
+                epoch: copied_cursor_epoch(epoch, source_epoch)?,
+                expires_at: chrono::DateTime::UNIX_EPOCH,
+            })
+        } else {
+            None
+        };
+        state.updated_at = chrono::DateTime::UNIX_EPOCH;
+        // No members are applied in the copy: its first read replaces none.
+        if state.kind == SyncKind::Members {
+            state.completed_generation = state.rejection_generation;
+        }
+        prepared.push((
+            Path::from(format!("{root}/{relative}")),
+            write_contract(&state),
         ));
     }
-    Ok(cursors)
+    crate::io::bounded(prepared, |(path, bytes)| async move {
+        claim.check_live().await?;
+        put_immutable_bytes(store, &path, bytes).await
+    })
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]
@@ -1263,5 +1345,356 @@ mod tests {
         assert!(store.head(&claim_path).await.is_err());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cursors_read_and_write_concurrently_and_pure_api_guard_rejects_connector_signals() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = Path::from("namespaces/copy-cursors");
+        let source_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mk_cursor = |source: &str, kind: SyncKind, epoch: u64| CursorState {
+            schema_version: fyrr_core::connector::CURSOR_CONTRACT_VERSION,
+            namespace: "copy-cursors".into(),
+            source_id: source.into(),
+            kind,
+            cursor: Some("tok".into()),
+            sequence: 7,
+            rejection_generation: 2,
+            updated_at: fyrr_core::clock::now(),
+            lease: Some(Lease {
+                holder: "src".into(),
+                epoch,
+                expires_at: fyrr_core::clock::now(),
+            }),
+            last: None,
+            completed_generation: 5,
+        };
+        let specs = [
+            ("cursors/z-members.json", "z", SyncKind::Members, 12),
+            ("cursors/a-content.json", "a", SyncKind::Content, 3),
+            ("cursors/m-permissions.json", "m", SyncKind::Permissions, 9),
+        ];
+        for (rel, src, kind, epoch) in specs {
+            source_inner
+                .put(
+                    &Path::from(format!("{root}/{rel}")),
+                    write_contract(&mk_cursor(src, kind, epoch)).into(),
+                )
+                .await
+                .unwrap();
+        }
+        source_inner
+            .put(
+                &Path::from(format!("{root}/cursors/tmp-in-flight.tmp")),
+                b"ignored".to_vec().into(),
+            )
+            .await
+            .unwrap();
+
+        let read_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let read_arrived = Arc::new(AtomicUsize::new(0));
+        let read_inflight = Arc::new(AtomicUsize::new(0));
+        let read_peak = Arc::new(AtomicUsize::new(0));
+        let source = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+            let (barrier, arrived, inflight, peak) = (
+                read_barrier.clone(),
+                read_arrived.clone(),
+                read_inflight.clone(),
+                read_peak.clone(),
+            );
+            move |inner, location, options| {
+                let (barrier, arrived, inflight, peak) = (
+                    barrier.clone(),
+                    arrived.clone(),
+                    inflight.clone(),
+                    peak.clone(),
+                );
+                async move {
+                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    if arrived.fetch_add(1, Ordering::SeqCst) < 2 {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), barrier.wait())
+                                .await;
+                    }
+                    let res = inner.get_opts(&location, options).await;
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            }
+        });
+        let cursors = read_cursors(&source, &root).await.unwrap();
+        assert!(
+            read_peak.load(Ordering::SeqCst) >= 2,
+            "cursors read concurrently"
+        );
+        let names: Vec<&str> = cursors.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "cursors/a-content.json",
+                "cursors/m-permissions.json",
+                "cursors/z-members.json",
+            ]
+        );
+
+        // Invalid cursor fails fast with CursorInvalid.
+        source_inner
+            .put(
+                &Path::from(format!("{root}/cursors/bad.json")),
+                b"not-json".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_cursors(source_inner.as_ref(), &root)
+                .await
+                .unwrap_err(),
+            WriterError::CursorInvalid
+        );
+
+        // Concurrent cursor writes preserve reset invariants and honor claim liveness.
+        let (config, tmp_root) = crate::lease::tests::local_config("copy-cursors");
+        let (claim_store, claim_root) = namespace_store(&config).unwrap();
+        let (claim, keepalive) = prepare_destination(&config, claim_store, &claim_root)
+            .await
+            .unwrap();
+        let write_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let write_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let write_arrived = Arc::new(AtomicUsize::new(0));
+        let write_inflight = Arc::new(AtomicUsize::new(0));
+        let write_peak = Arc::new(AtomicUsize::new(0));
+        let dest = fyrr_reader::storage::hooked::Hooked::new(write_inner.clone()).on_put({
+            let (barrier, arrived, inflight, peak) = (
+                write_barrier.clone(),
+                write_arrived.clone(),
+                write_inflight.clone(),
+                write_peak.clone(),
+            );
+            move |inner, location, payload, options| {
+                let (barrier, arrived, inflight, peak) = (
+                    barrier.clone(),
+                    arrived.clone(),
+                    inflight.clone(),
+                    peak.clone(),
+                );
+                async move {
+                    let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    if arrived.fetch_add(1, Ordering::SeqCst) < 2 {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), barrier.wait())
+                                .await;
+                    }
+                    let res = inner.put_opts(&location, payload, options).await;
+                    inflight.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            }
+        });
+        write_cursors(&dest, &root, cursors.clone(), true, 10, claim.as_ref())
+            .await
+            .unwrap();
+        assert!(
+            write_peak.load(Ordering::SeqCst) >= 2,
+            "cursors written concurrently"
+        );
+        let written = read_cursors(write_inner.as_ref(), &root).await.unwrap();
+        assert_eq!(written.len(), 3);
+        for (_, state) in &written {
+            assert_eq!(state.cursor, None);
+            assert_eq!(state.last, None);
+            assert_eq!(state.updated_at, chrono::DateTime::UNIX_EPOCH);
+            let expected_epoch = if state.source_id == "z" { 12 } else { 10 };
+            assert_eq!(state.lease.as_ref().unwrap().epoch, expected_epoch);
+            if state.kind == SyncKind::Members {
+                assert_eq!(state.completed_generation, state.rejection_generation);
+            }
+        }
+        keepalive.stop().await.unwrap();
+        claim.release().await;
+        assert_eq!(
+            write_cursors(
+                write_inner.as_ref(),
+                &root,
+                cursors,
+                false,
+                1,
+                claim.as_ref()
+            )
+            .await
+            .unwrap_err(),
+            WriterError::LeaseLost
+        );
+        std::fs::remove_dir_all(tmp_root).unwrap();
+
+        // Pure API namespace guard: true only when write_api is enabled and no connector
+        // signal exists anywhere in policy, configs, cursors, manifest, carried inputs or gate.
+        let mut policy: PolicyArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../../fixtures/contracts/policy-artifact/valid.json"
+        ))
+        .unwrap();
+        let mut manifest: ContentManifest = fyrr_core::parse_contract(include_bytes!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        manifest.chains.clear();
+        let identity: IdentityArtifact = fyrr_core::parse_contract(include_bytes!(
+            "../../../../fixtures/contracts/identity-artifact/artifact.json"
+        ))
+        .unwrap();
+        let api_cfg = fyrr_core::config::parse(
+            "[namespace]\nname='acme'\n[namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file:///acme'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap()
+        .config;
+        let dir_input = IdentityInput {
+            kind: IdentityInputKind::Directory,
+            id: "scim".into(),
+            object: "directory/1-a.json".into(),
+            digest: "sha256:0".into(),
+            read_at: chrono::DateTime::UNIX_EPOCH,
+        };
+        assert!(is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            std::slice::from_ref(&dir_input),
+            &identity,
+        ));
+
+        let mut no_api = policy.clone();
+        no_api.settings.namespace.write_api = None;
+        assert!(!is_pure_api_namespace(
+            &no_api,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[],
+            &identity
+        ));
+
+        let mut retired = policy.clone();
+        retired.retired_sources.insert(
+            "s".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: chrono::DateTime::UNIX_EPOCH,
+                purged_at: None,
+            },
+        );
+        assert!(!is_pure_api_namespace(
+            &retired,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[],
+            &identity
+        ));
+
+        policy.fixed_grants.insert("s".into(), vec!["tok".into()]);
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[],
+            &identity
+        ));
+        policy.fixed_grants.clear();
+
+        let with_source = fyrr_core::config::parse(
+            "[namespace]\nname='acme'\n[storage]\nuri='file:///acme'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='docs'\ntype='test'\npermissions='fixed'\nreaders=['staff']\n",
+        )
+        .unwrap()
+        .config;
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &with_source,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[],
+            &identity
+        ));
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &with_source,
+            &[],
+            &manifest,
+            &[],
+            &identity
+        ));
+
+        let one_cursor = [(
+            "cursors/docs-content.json".into(),
+            mk_cursor("docs", SyncKind::Content, 1),
+        )];
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &one_cursor,
+            &manifest,
+            &[],
+            &identity
+        ));
+
+        let mut conn_manifest = manifest.clone();
+        conn_manifest
+            .chains
+            .insert("docs".into(), Default::default());
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &conn_manifest,
+            &[],
+            &identity
+        ));
+
+        let src_input = IdentityInput {
+            kind: IdentityInputKind::Source,
+            ..dir_input
+        };
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[src_input],
+            &identity
+        ));
+
+        let mut gated = identity.clone();
+        gated.recovery = Some(Recovery {
+            rights_as_of: chrono::DateTime::UNIX_EPOCH,
+            copied_at: chrono::DateTime::UNIX_EPOCH,
+            carried: Some(Vec::new()),
+            required: BTreeSet::from(["docs:permissions".into()]),
+            cleared: BTreeSet::new(),
+            drop: BTreeSet::from(["docs".into()]),
+            accepted_at: None,
+        });
+        assert!(!is_pure_api_namespace(
+            &policy,
+            &api_cfg,
+            &api_cfg,
+            &[],
+            &manifest,
+            &[],
+            &gated
+        ));
     }
 }
