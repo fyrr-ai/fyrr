@@ -465,23 +465,23 @@ impl CursorLease {
         held.status = CursorStatus::Lost;
         released.map_err(|_| WriterError::SyncLeaseLost)
     }
+    async fn renew_once(&self) -> bool {
+        let mut held = self.held.lock().await;
+        if held.status != CursorStatus::Live {
+            return false;
+        }
+        let (store, ttl) = (self.store.as_ref(), self.ttl);
+        let renewed = held.held.live(ttl) && held.held.renew(store, &self.path, ttl).await.is_ok();
+        if !renewed {
+            held.status = CursorStatus::Lost;
+        }
+        renewed
+    }
     pub(crate) fn keepalive(self: &Arc<Self>) -> crate::lease::Renewal {
         let lease = self.clone();
         crate::lease::Renewal::spawn(self.ttl / 3, move || {
             let lease = lease.clone();
-            async move {
-                let mut held = lease.held.lock().await;
-                if held.status != CursorStatus::Live {
-                    return false;
-                }
-                let (store, ttl) = (lease.store.as_ref(), lease.ttl);
-                let renewed =
-                    held.held.live(ttl) && held.held.renew(store, &lease.path, ttl).await.is_ok();
-                if !renewed {
-                    held.status = CursorStatus::Lost;
-                }
-                renewed
-            }
+            async move { lease.renew_once().await }
         })
     }
 }
@@ -502,6 +502,10 @@ pub fn initial_cursor(config: &Config, source: &str, kind: SyncKind) -> CursorSt
         completed_generation: 0,
     }
 }
+
+#[cfg(test)]
+#[path = "sync_lease_sim_tests.rs"]
+mod sim_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

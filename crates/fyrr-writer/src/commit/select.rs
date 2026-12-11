@@ -12,11 +12,21 @@ use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
 pub(crate) async fn commit_group(
     config: &Config,
-    mut pending: Vec<PreparedEnvelope>,
+    pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
     policy: &PolicyArtifact,
 ) -> Result<Vec<PreparedEnvelope>> {
     let taken = taken(config, head).await?;
+    select_group(config, pending, head, policy, &taken)
+}
+
+pub(crate) fn select_group(
+    config: &Config,
+    mut pending: Vec<PreparedEnvelope>,
+    head: &ServingHead,
+    policy: &PolicyArtifact,
+    taken: &super::Taken,
+) -> Result<Vec<PreparedEnvelope>> {
     let published = &taken.open_rejections;
     // A replacement that is pending replaces a rejection for the order of its key.
     let reads: Vec<_> = pending.iter().collect();
@@ -763,3 +773,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "select_sim_tests.rs"]
+mod sim_tests;

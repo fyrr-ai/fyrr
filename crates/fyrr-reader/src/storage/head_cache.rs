@@ -644,9 +644,34 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
                 }
                 Err(_) => {}
             }
+        } else if let (Ok(head), Some(held)) = (&outcome, &state.held)
+            && let (Some(incoming), Some(current)) = (
+                (head.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<fyrr_core::publication::ServingHead>(),
+                (held.head.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<fyrr_core::publication::ServingHead>(),
+            )
+            && incoming.incarnation == current.incarnation
+            && serving_head_newer(incoming, current)
+        {
+            // A read started earlier that landed after a newer publication or
+            // revocation in the same incarnation proves `state.held` is stale;
+            // drop it so later checks never keep serving the older head.
+            state.held = None;
         }
         (started, outcome)
     }
+}
+
+fn serving_head_newer(
+    incoming: &fyrr_core::publication::ServingHead,
+    current: &fyrr_core::publication::ServingHead,
+) -> bool {
+    let incoming_seq = incoming.content.as_ref().map_or(0, |c| c.sequence);
+    let current_seq = current.content.as_ref().map_or(0, |c| c.sequence);
+    incoming_seq > current_seq
+        || incoming.identity.generation > current.identity.generation
+        || incoming.policy.generation > current.policy.generation
 }
 
 /// The artifact `pointer` names, read and checked against its digest once: a
@@ -1179,3 +1204,7 @@ pub(super) fn hold_in(
 ) {
     held.insert(key, bytes, value);
 }
+
+#[cfg(test)]
+#[path = "head_cache_sim_tests.rs"]
+mod sim_tests;

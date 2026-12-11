@@ -8,6 +8,10 @@ compile_error!("test-clock must not be enabled in shipping builds");
 
 /// The real wall clock, with a forward-only offset in instrumented test builds.
 pub fn now() -> DateTime<Utc> {
+    #[cfg(any(test, feature = "test-clock"))]
+    if let Some(virtual_now) = test_clock::virtual_now() {
+        return virtual_now;
+    }
     #[allow(clippy::disallowed_methods)]
     let real: DateTime<Utc> = std::time::SystemTime::now().into();
     #[cfg(feature = "test-clock")]
@@ -19,7 +23,7 @@ pub fn now() -> DateTime<Utc> {
 }
 
 #[cfg(feature = "test-clock")]
-pub use test_clock::{advance, park, parked, resume};
+pub use test_clock::{VirtualClock, advance, park, parked, resume};
 
 /// Whether a test parks the background loop `name` at this turn boundary: the
 /// caller waits here, between two turns, while it is `true`. Only instrumented
@@ -55,11 +59,66 @@ pub const PARKS: bool = cfg!(feature = "test-clock");
 
 #[cfg(any(test, feature = "test-clock"))]
 mod test_clock {
+    use chrono::{DateTime, TimeDelta, Utc};
+    use std::cell::Cell;
     use std::io;
+    use std::marker::PhantomData;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
+
+    thread_local! {
+        static VIRTUAL_NOW: Cell<Option<DateTime<Utc>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn virtual_now() -> Option<DateTime<Utc>> {
+        VIRTUAL_NOW.with(Cell::get)
+    }
+
+    /// Thread-local virtual wall clock for deterministic in-process tests.
+    /// Restores the previous clock state on drop; `!Send` so it stays on the
+    /// current-thread test runtime that installed it.
+    #[cfg_attr(not(feature = "test-clock"), allow(dead_code))]
+    #[derive(Debug)]
+    pub struct VirtualClock {
+        previous: Option<DateTime<Utc>>,
+        _local: PhantomData<Rc<()>>,
+    }
+
+    #[cfg_attr(not(feature = "test-clock"), allow(dead_code))]
+    impl VirtualClock {
+        pub fn start(at: DateTime<Utc>) -> Self {
+            let previous = VIRTUAL_NOW.with(|cell| cell.replace(Some(at)));
+            Self {
+                previous,
+                _local: PhantomData,
+            }
+        }
+
+        pub fn now(&self) -> DateTime<Utc> {
+            VIRTUAL_NOW.with(Cell::get).unwrap_or(DateTime::UNIX_EPOCH)
+        }
+
+        pub fn set(&self, at: DateTime<Utc>) {
+            VIRTUAL_NOW.with(|cell| cell.set(Some(at)));
+        }
+
+        pub fn advance(&self, delta: TimeDelta) {
+            VIRTUAL_NOW.with(|cell| {
+                if let Some(current) = cell.get() {
+                    cell.set(Some(current + delta));
+                }
+            });
+        }
+    }
+
+    impl Drop for VirtualClock {
+        fn drop(&mut self) {
+            VIRTUAL_NOW.with(|cell| cell.set(self.previous));
+        }
+    }
 
     #[cfg(feature = "test-clock")]
     static OFFSET: AtomicI64 = AtomicI64::new(0);

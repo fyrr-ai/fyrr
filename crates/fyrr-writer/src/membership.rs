@@ -1336,6 +1336,10 @@ pub(crate) async fn container_grants_of(
 }
 
 #[cfg(test)]
+#[path = "membership_sim_tests.rs"]
+mod sim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
