@@ -6,10 +6,10 @@ use chrono::{DateTime, Utc};
 use fyrr_core::config::{Config, is_namespace_name};
 use fyrr_core::limits::{Json, VERSION_GRACE, json_len};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
-use fyrr_reader::storage::{deployment_root, head_in, list_namespaces, namespace_store};
+use fyrr_reader::storage::{deployment_root, list_namespaces, namespace_store, optional_head};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// A namespace whose maintenance is due.
@@ -20,15 +20,8 @@ pub(crate) struct Found {
     pub(crate) completed: Option<DateTime<Utc>>,
 }
 
-/// Concurrent namespace looks during one sweep batch.
-const CONCURRENCY: usize = 4;
-/// Maximum monotonic sleep chunk in production so wall-clock jumps (NTP step
-/// or VM resume) are noticed within a minute without polling every second.
-const WALL_CLOCK_POLL: std::time::Duration = std::time::Duration::from_secs(60);
-/// Poll interval used only in `test-clock` builds when `FYRR_TEST_CLOCK_FILE`
-/// is set, where a test can jump wall time without advancing Tokio's monotonic
-/// clock.
-const TEST_CLOCK_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How often the wall clock is read to know whether the next look is due.
+const CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 /// Maximum cached immutable manifests held by the sweep task across passes,
 /// kept separate from `commit`'s `TAKEN` cache so sweeping a large deployment
 /// never evicts active namespaces.
@@ -120,52 +113,28 @@ enum Look {
     Unreachable,
 }
 
-fn test_clock_active() -> bool {
-    fyrr_core::clock::PARKS && std::env::var_os("FYRR_TEST_CLOCK_FILE").is_some()
-}
-
-fn next_wait(last: DateTime<Utc>, poll_test_clock: bool) -> std::time::Duration {
-    let remaining = match age(last) {
-        // A clock stepped back leaves `last` in the future: run now.
-        None => return std::time::Duration::ZERO,
-        Some(elapsed) => VERSION_GRACE.saturating_sub(elapsed),
-    };
-    if poll_test_clock {
-        remaining.min(TEST_CLOCK_POLL)
-    } else {
-        remaining.min(WALL_CLOCK_POLL)
-    }
-}
-
 /// Looks at the namespaces of the deployment at the start and then once per `VERSION_GRACE` of
-/// the wall clock: nothing is due by age sooner. Scans in small bounded batches of `CONCURRENCY`
-/// namespaces so no in-flight storage read stays unpolled while `found.send()` waits on the
-/// committer.
+/// the wall clock: nothing is due by age sooner. It reads no further ahead than the committer
+/// takes what it finds.
 pub(crate) async fn run(config: Config, found: mpsc::Sender<Found>) {
-    let cache = Mutex::new(ManifestCache::default());
+    let mut timer = tokio::time::interval(CHECK);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last: Option<DateTime<Utc>> = None;
+    let mut cache = ManifestCache::default();
     loop {
-        if found.is_closed() {
-            return;
+        timer.tick().await;
+        // A clock stepped back leaves the last time in the future.
+        if last.is_some_and(|at| age(at).is_some_and(|age| age < VERSION_GRACE)) {
+            continue;
         }
-        let started = fyrr_core::clock::now();
-        pass(&config, &found, &cache).await;
-        loop {
-            let wait = next_wait(started, test_clock_active());
-            if wait.is_zero() {
-                break;
-            }
-            let deadline = tokio::time::Instant::now() + wait;
-            tokio::select! {
-                () = found.closed() => return,
-                () = tokio::time::sleep_until(deadline) => {}
-            }
-        }
+        last = Some(fyrr_core::clock::now());
+        pass(&config, &found, &mut cache).await;
     }
 }
 
 /// What cannot be read is looked at again the next time.
 #[allow(clippy::print_stderr)]
-async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &Mutex<ManifestCache>) {
+async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &mut ManifestCache) {
     let names = match list(config).await {
         Ok(names) => names,
         Err(error) => {
@@ -177,36 +146,22 @@ async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &Mutex<Manife
             return;
         }
     };
-    let targets: Vec<String> = names
-        .into_iter()
-        // The timer of the committer judges the configured namespace.
-        .filter(|name| *name != config.namespace.name && is_namespace_name(name))
-        .collect();
-    {
-        let live: HashSet<&str> = targets.iter().map(String::as_str).collect();
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain_namespaces(&live);
-    }
+    cache.retain_namespaces(&names.iter().map(String::as_str).collect());
     let (mut unread, mut unreachable) = (0, 0);
-    for chunk in targets.chunks(CONCURRENCY) {
-        let results =
-            futures::future::join_all(chunk.iter().map(|name| async move {
-                look(&crate::write_api::named(config, name), cache).await
-            }))
-            .await;
-        for result in results {
-            match result {
-                Ok(Look::NotDue) => {}
-                Ok(Look::Due(of)) => {
-                    if found.send(of).await.is_err() {
-                        return;
-                    }
+    for name in names {
+        // The timer of the committer judges the configured namespace.
+        if name == config.namespace.name || !is_namespace_name(&name) {
+            continue;
+        }
+        match look(&crate::write_api::named(config, &name), cache).await {
+            Ok(Look::NotDue) => {}
+            Ok(Look::Due(of)) => {
+                if found.send(of).await.is_err() {
+                    return;
                 }
-                Ok(Look::Unreachable) => unreachable += 1,
-                Err(_) => unread += 1,
             }
+            Ok(Look::Unreachable) => unreachable += 1,
+            Err(_) => unread += 1,
         }
     }
     if unread > 0 || unreachable > 0 {
@@ -227,12 +182,12 @@ async fn list(config: &Config) -> Result<Vec<String>> {
 /// One that is being written is not looked at, nor is one that this process
 /// cannot maintain: of connector sources, which it does not know, or of a newer
 /// release.
-async fn look(config: &Config, cache: &Mutex<ManifestCache>) -> Result<Look> {
-    let (store, root) = namespace_store(config)?;
-    let Some(head) = head_in(store.as_ref(), &root).await? else {
+async fn look(config: &Config, cache: &mut ManifestCache) -> Result<Look> {
+    let Some(head) = optional_head(config).await? else {
         return Ok(Look::NotDue);
     };
-    look_in(config, store.as_ref(), &root, &head, Some(cache)).await
+    let (store, root) = namespace_store(config)?;
+    look_in(config, store.as_ref(), &root, &head, cache).await
 }
 
 async fn look_in(
@@ -240,7 +195,7 @@ async fn look_in(
     store: &dyn object_store::ObjectStore,
     root: &object_store::path::Path,
     head: &ServingHead,
-    cache: Option<&Mutex<ManifestCache>>,
+    cache: &mut ManifestCache,
 ) -> Result<Look> {
     let name = &config.namespace.name;
     let leased = head.lease.as_ref();
@@ -253,13 +208,7 @@ async fn look_in(
     let Some(pointer) = &head.content else {
         return Ok(Look::NotDue);
     };
-    let cached = cache.and_then(|cache| {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name, &head.incarnation, &pointer.manifest)
-    });
-    let manifest = match cached {
+    let manifest = match cache.get(name, &head.incarnation, &pointer.manifest) {
         Some(manifest) => manifest,
         None => {
             let read = match crate::commit::rewritable_manifest(store, root, head).await {
@@ -267,17 +216,12 @@ async fn look_in(
                 Ok(None) | Err(WriterError::NewerReleaseRequired) => return Ok(Look::NotDue),
                 Err(error) => return Err(error),
             };
-            if let Some(cache) = cache {
-                cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        name.clone(),
-                        head.incarnation.clone(),
-                        pointer.manifest.clone(),
-                        read.clone(),
-                    );
-            }
+            cache.insert(
+                name.clone(),
+                head.incarnation.clone(),
+                pointer.manifest.clone(),
+                read.clone(),
+            );
             read
         }
     };
@@ -324,7 +268,6 @@ async fn look_in(
 mod tests {
     use super::*;
     use fyrr_core::attributes::AttributeIndex;
-    use fyrr_reader::storage::optional_head;
     use std::sync::atomic::AtomicBool;
 
     /// `sweep::look` must evaluate `due(&config, &manifest)` against `head.policy`
@@ -371,10 +314,10 @@ mod tests {
                 async move { inner.get_opts(&path, options).await }
             }
         });
-        let cache = Mutex::new(ManifestCache::default());
+        let mut cache = ManifestCache::default();
         // Cold manifest cache, warm policy cache (populated by `maintain`): 1 manifest GET, 0 policy GET.
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &maintained_head, Some(&cache))
+            look_in(&config, &hooked, &ns_root, &maintained_head, &mut cache)
                 .await
                 .unwrap(),
             Look::NotDue
@@ -388,7 +331,7 @@ mod tests {
         assert!(warm_policy[0].contains("/publications/"));
         // Subsequent look with unchanged head hits both manifest and policy cache: 0 GETs.
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &maintained_head, Some(&cache))
+            look_in(&config, &hooked, &ns_root, &maintained_head, &mut cache)
                 .await
                 .unwrap(),
             Look::NotDue
@@ -402,7 +345,7 @@ mod tests {
         let mut cold_head = maintained_head.clone();
         cold_head.incarnation = format!("{}-cold", maintained_head.incarnation);
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &cold_head, Some(&cache))
+            look_in(&config, &hooked, &ns_root, &cold_head, &mut cache)
                 .await
                 .unwrap(),
             Look::NotDue
@@ -416,7 +359,7 @@ mod tests {
         assert!(cold.iter().any(|p| p.contains("/policy/")));
         // Second look under that same incarnation hits both caches: 0 GETs.
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &cold_head, Some(&cache))
+            look_in(&config, &hooked, &ns_root, &cold_head, &mut cache)
                 .await
                 .unwrap(),
             Look::NotDue
@@ -443,7 +386,7 @@ mod tests {
         })
         .await
         .unwrap();
-        match look(&config, &cache).await.unwrap() {
+        match look(&config, &mut cache).await.unwrap() {
             Look::Due(found) => assert!(found.due.step, "new attribute index must set due.step"),
             _ => panic!("expected Look::Due for newly enabled attribute index"),
         }
@@ -451,7 +394,10 @@ mod tests {
         // Case 3: maintenance builds the index, then a schema change switches its
         // analyzer to English -> sweep::look must detect the stale analyzer.
         crate::maintenance::maintain(&config).await.unwrap();
-        assert!(matches!(look(&config, &cache).await.unwrap(), Look::NotDue));
+        assert!(matches!(
+            look(&config, &mut cache).await.unwrap(),
+            Look::NotDue
+        ));
         crate::commit::change_schema(&config, |_, current| {
             let mut next = current.clone();
             next.namespace.attribute_indexes.insert(
@@ -469,7 +415,7 @@ mod tests {
         })
         .await
         .unwrap();
-        match look(&config, &cache).await.unwrap() {
+        match look(&config, &mut cache).await.unwrap() {
             Look::Due(found) => assert!(found.due.step, "changed analyzer must set due.step"),
             _ => panic!("expected Look::Due for changed attribute analyzer"),
         }
@@ -477,32 +423,10 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// `next_wait` sleeps the full remaining `VERSION_GRACE` in production, wakes
-    /// immediately on backward clock step or elapsed `VERSION_GRACE`, and caps to
-    /// `TEST_CLOCK_POLL` only when polling an external test clock. `sweep::run`
-    /// exits promptly when the `found` receiver closes while sleeping, and
-    /// `sweep::pass` scans multiple namespaces concurrently in listing order.
+    /// The manifest cache keeps existing entries when full, and `sweep::run`
+    /// sends what it finds in listing order through main's capacity-1 channel.
     #[tokio::test]
-    async fn run_waits_full_grace_exits_on_shutdown_and_scans_ordered() {
-        let now = fyrr_core::clock::now();
-        let prod = next_wait(now, false);
-        assert_eq!(
-            prod, WALL_CLOCK_POLL,
-            "production wait must cap at WALL_CLOCK_POLL ({WALL_CLOCK_POLL:?}), got {prod:?}"
-        );
-        assert_eq!(next_wait(now, true), TEST_CLOCK_POLL);
-        assert_eq!(
-            next_wait(now + chrono::Duration::seconds(60), false),
-            std::time::Duration::ZERO
-        );
-        assert_eq!(
-            next_wait(
-                now - chrono::Duration::from_std(VERSION_GRACE).unwrap(),
-                false
-            ),
-            std::time::Duration::ZERO
-        );
-
+    async fn cache_keeps_existing_entries_and_run_sends_in_listing_order() {
         // Cyclic full-deployment sweeps over more than MANIFEST_CACHE_MAX
         // namespaces keep deterministic K/N cache hits instead of thrashing to 0%.
         let sample_manifest: Arc<ContentManifest> = Arc::new(
@@ -561,7 +485,7 @@ mod tests {
             assert!(matches!(reply.await, Ok(Ok(_))));
         }
 
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(run(config.clone(), tx));
         let mut seen = Vec::new();
         for _ in names {
@@ -572,12 +496,7 @@ mod tests {
             seen.push(found.namespace);
         }
         assert_eq!(seen, names);
-        // Dropping receiver cancels the 1-hour sleep immediately.
-        drop(rx);
-        tokio::time::timeout(std::time::Duration::from_secs(2), task)
-            .await
-            .expect("sweep::run must exit promptly when channel closes")
-            .unwrap();
+        task.abort();
 
         std::fs::remove_dir_all(root).unwrap();
     }
