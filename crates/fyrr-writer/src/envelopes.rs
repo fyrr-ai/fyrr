@@ -129,7 +129,7 @@ impl crate::commit::Link for StatusLink {
 enum ReadStatus {
     Ok {
         unresolved: Option<StatusLink>,
-        quarantined: Vec<String>,
+        quarantined: BTreeMap<String, u64>,
     },
     Unreadable(Option<String>),
 }
@@ -157,63 +157,47 @@ async fn read_status_envelope(
             let body: &PreparedEnvelope = &envelope;
             StatusLink::from(body)
         });
-    let quarantined = match &envelope.payload {
-        EnvelopePayload::Content(payload) => payload
-            .quarantined
-            .iter()
-            .map(|entry| entry.reason.clone())
-            .collect(),
-        _ => Vec::new(),
-    };
+    let mut quarantined = BTreeMap::new();
+    if let EnvelopePayload::Content(payload) = &envelope.payload {
+        for entry in &payload.quarantined {
+            *quarantined.entry(entry.reason.clone()).or_default() += 1;
+        }
+    }
     Ok(ReadStatus::Ok {
         unresolved,
         quarantined,
     })
 }
 
-/// Reads one listing page of envelopes with bounded concurrency and in-flight
-/// byte budget, returning results in exact input order.
+/// Reads one listing page of envelopes in byte-bounded batches of at most
+/// `CONCURRENCY` using `FuturesOrdered`, returning results in exact input
+/// order and cancelling remaining in-flight reads in the batch on the earliest
+/// error.
 async fn read_status_page(
     store: &dyn ObjectStore,
     objects: &[object_store::ObjectMeta],
     namespace: &str,
     taken: &crate::commit::Taken,
 ) -> Result<Vec<ReadStatus>> {
-    let mut results: Vec<Option<Result<ReadStatus>>> = (0..objects.len()).map(|_| None).collect();
-    let mut in_flight = futures::stream::FuturesUnordered::new();
+    let mut ordered = Vec::with_capacity(objects.len());
     let mut next = 0usize;
-    let mut in_flight_bytes = 0u64;
-    let mut failed = false;
-    while next < objects.len() || !in_flight.is_empty() {
-        while !failed
-            && next < objects.len()
-            && in_flight.len() < crate::io::CONCURRENCY
-            && (in_flight.is_empty()
-                || in_flight_bytes.saturating_add(objects[next].size)
+    while next < objects.len() {
+        let mut batch = futures::stream::FuturesOrdered::new();
+        let mut batch_bytes = 0u64;
+        while next < objects.len()
+            && batch.len() < crate::io::CONCURRENCY
+            && (batch.is_empty()
+                || batch_bytes.saturating_add(objects[next].size)
                     <= fyrr_core::limits::MAX_ENVELOPE_BYTES)
         {
-            let index = next;
-            let size = objects[index].size;
-            let path = &objects[index].location;
+            let path = &objects[next].location;
+            batch_bytes = batch_bytes.saturating_add(objects[next].size);
             next += 1;
-            in_flight_bytes = in_flight_bytes.saturating_add(size);
-            in_flight.push(async move {
-                let outcome = read_status_envelope(store, path, namespace, taken).await;
-                (index, size, outcome)
-            });
+            batch.push_back(read_status_envelope(store, path, namespace, taken));
         }
-        let Some((index, size, outcome)) = in_flight.next().await else {
-            break;
-        };
-        in_flight_bytes -= size;
-        if outcome.is_err() {
-            failed = true;
+        while let Some(outcome) = batch.next().await {
+            ordered.push(outcome?);
         }
-        results[index] = Some(outcome);
-    }
-    let mut ordered = Vec::with_capacity(objects.len());
-    for outcome in results.into_iter().flatten() {
-        ordered.push(outcome?);
     }
     Ok(ordered)
 }
@@ -274,8 +258,8 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
                     if let Some(link) = link {
                         unresolved.insert(link.id.clone(), link);
                     }
-                    for reason in quarantined {
-                        *quarantine.entry(reason).or_default() += 1;
+                    for (reason, count) in quarantined {
+                        *quarantine.entry(reason).or_default() += count;
                     }
                 }
             }
@@ -1721,25 +1705,31 @@ mod tests {
         assert_eq!(read_big.len(), 4);
         assert_eq!(peak.load(Ordering::SeqCst), 1);
 
-        // Storage error stops further admissions and returns error.
+        // Storage error on index 0 (even when slow and later reads finish immediately)
+        // never opens a second batch (> CONCURRENCY GETs) and cancels stalled later
+        // futures in the same batch immediately on failure.
         let calls = Arc::new(AtomicUsize::new(0));
-        let failing = fyrr_reader::storage::hooked::Hooked::new(inner).on_get({
+        let failing = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
             let calls = calls.clone();
             move |store, path, options| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    if path.as_ref().contains("02-") {
+                    if path.as_ref().contains("00-") {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                         return Err(object_store::Error::Generic {
                             store: "test",
                             source: "boom".into(),
                         });
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    if path.as_ref().contains("01-") {
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
                     store.get_opts(&path, options).await
                 }
             }
         });
+        let started = std::time::Instant::now();
         assert_eq!(
             read_status_page(&failing, &objects, "ns", &taken)
                 .await
@@ -1747,9 +1737,15 @@ mod tests {
             Some(WriterError::StorageUnavailable)
         );
         assert!(
-            calls.load(Ordering::SeqCst) <= crate::io::CONCURRENCY,
-            "error in first window must not admit remaining page objects"
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "earliest-index error must cancel stalled later GETs instead of draining them"
         );
+        assert!(
+            calls.load(Ordering::SeqCst) <= crate::io::CONCURRENCY,
+            "slow error on index 0 must not admit objects beyond the first batch (got {} calls)",
+            calls.load(Ordering::SeqCst)
+        );
+        let _ = inner;
     }
 
     #[tokio::test]

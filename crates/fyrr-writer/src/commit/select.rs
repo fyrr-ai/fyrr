@@ -7,7 +7,8 @@ use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::*;
 use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, json_len};
 use fyrr_core::publication::*;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
 pub(crate) async fn commit_group(
     config: &Config,
@@ -202,8 +203,11 @@ fn select_from_sorted(
     let mut head_idx = 0usize;
     let mut run_end = 0usize;
     let mut run_kind: Option<SyncKind> = None;
-    let mut round: VecDeque<VecDeque<usize>> = VecDeque::new();
-    let mut next_round: VecDeque<VecDeque<usize>> = VecDeque::new();
+    let mut source_queues: HashMap<String, VecDeque<usize>> = HashMap::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut taken_in_round: HashSet<String> = HashSet::new();
+    let mut round: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
+    let mut next_round: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
     let mut unit_slots: Vec<usize> = Vec::new();
 
     // Select at most one envelope per source per round. A document stays whole.
@@ -223,75 +227,62 @@ fn select_from_sorted(
         if !group.is_empty() && kind != group[0].kind {
             break;
         }
-        if run_kind != Some(kind)
-            || (round.is_empty() && next_round.is_empty() && head_idx >= run_end)
-        {
+        if run_kind != Some(kind) {
+            source_queues.clear();
+            queued.clear();
+            taken_in_round.clear();
             round.clear();
             next_round.clear();
             run_kind = Some(kind);
             run_end = head_idx;
-            let mut last_source: Option<&str> = None;
-            while run_end < n {
-                let Some(envelope) = slots[run_end].as_ref() else {
-                    run_end += 1;
-                    continue;
-                };
-                if envelope.kind != kind {
-                    break;
-                }
-                if last_source == Some(envelope.source_id.as_str()) {
-                    round
-                        .back_mut()
-                        .unwrap_or_else(|| unreachable!("last_source matches back queue"))
-                        .push_back(run_end);
-                } else {
-                    last_source = Some(envelope.source_id.as_str());
-                    let mut q = VecDeque::new();
-                    q.push_back(run_end);
-                    round.push_back(q);
-                }
-                run_end += 1;
-            }
-        } else if run_end < n && slots[run_end].is_none() {
-            // Only reachable if a previous unit took the slot that ended the run.
-            while run_end < n {
-                let Some(envelope) = slots[run_end].as_ref() else {
-                    run_end += 1;
-                    continue;
-                };
-                if envelope.kind != kind {
-                    break;
-                }
-                let src = envelope.source_id.as_str();
-                if let Some(existing) = round.iter_mut().chain(next_round.iter_mut()).find(|q| {
-                    q.front()
-                        .and_then(|&i| slots[i].as_ref())
-                        .is_some_and(|e| e.source_id == src)
-                }) {
-                    existing.push_back(run_end);
-                } else {
-                    let mut q = VecDeque::new();
-                    q.push_back(run_end);
-                    round.push_back(q);
-                }
-                run_end += 1;
-            }
         }
-        let mut src_queue = loop {
-            if let Some(mut q) = round.pop_front() {
+        if run_end < head_idx {
+            run_end = head_idx;
+        }
+        while run_end < n {
+            let Some(envelope) = slots[run_end].as_ref() else {
+                run_end += 1;
+                continue;
+            };
+            if envelope.kind != kind {
+                break;
+            }
+            let src = envelope.source_id.clone();
+            source_queues
+                .entry(src.clone())
+                .or_default()
+                .push_back(run_end);
+            if queued.insert(src.clone()) {
+                if taken_in_round.contains(&src) {
+                    next_round.push(Reverse((run_end, src)));
+                } else {
+                    round.push(Reverse((run_end, src)));
+                }
+            }
+            run_end += 1;
+        }
+        let picked = loop {
+            if let Some(Reverse((idx, src))) = round.pop() {
+                if slots[idx].is_some() {
+                    break Some((idx, src));
+                }
+                let q = source_queues.entry(src.clone()).or_default();
                 while q.front().is_some_and(|&i| slots[i].is_none()) {
                     q.pop_front();
                 }
-                if !q.is_empty() {
-                    break q;
+                if let Some(&next_idx) = q.front() {
+                    round.push(Reverse((next_idx, src)));
+                } else {
+                    queued.remove(&src);
                 }
             } else if !next_round.is_empty() {
                 std::mem::swap(&mut round, &mut next_round);
+                taken_in_round.clear();
             } else {
-                break VecDeque::new();
+                break None;
             }
         };
-        let Some(position) = src_queue.pop_front() else {
+        let Some((position, picked_src)) = picked else {
             continue;
         };
         // A permission read is published whole: its oldest unpublished read,
@@ -422,11 +413,18 @@ fn select_from_sorted(
         bytes = bytes.saturating_add(next_bytes);
         envelopes += next_envelopes;
         take_slots(&mut slots, &unit_slots, &mut group);
-        while src_queue.front().is_some_and(|&i| slots[i].is_none()) {
-            src_queue.pop_front();
-        }
-        if !src_queue.is_empty() {
-            next_round.push_back(src_queue);
+        taken_in_round.insert(picked_src.clone());
+        if let Some(q) = source_queues.get_mut(&picked_src) {
+            while q.front().is_some_and(|&i| slots[i].is_none()) {
+                q.pop_front();
+            }
+            if let Some(&next_idx) = q.front() {
+                next_round.push(Reverse((next_idx, picked_src)));
+            } else {
+                queued.remove(&picked_src);
+            }
+        } else {
+            queued.remove(&picked_src);
         }
         // A final listing can derive a full bounded group of deletes.
         if !fits || kind == SyncKind::Reconcile {
@@ -707,6 +705,7 @@ mod tests {
         let small = base_envelope(SyncKind::Content, "a", 1);
         let big = base_envelope(SyncKind::Content, "b", 1);
         let (_, small_bytes) = envelope_work(&config, &small).unwrap();
+        let default_max_bytes = config.writer.commit.group_max_bytes;
         config.writer.commit.group_max_bytes =
             fyrr_core::units::ByteSize::bytes(small_bytes.saturating_sub(1).max(1));
         let over_first = vec![small.clone(), big.clone()];
@@ -730,6 +729,37 @@ mod tests {
         assert_eq!(
             ids_of(select_from_sorted(&config, pre_first.clone(), &no_content_head).unwrap()),
             ids_of(reference_select(&config, pre_first, &no_content_head).unwrap())
+        );
+
+        // 6. Cross-kind `part_before` removing the boundary between two runs of the
+        //    same kind still remembers that the first source already took its turn
+        //    in the current round (picks B1 before A3).
+        config.writer.commit.group_max_bytes = default_max_bytes;
+        let mut a1 = base_envelope(SyncKind::Permissions, "alpha", 1);
+        set_complete(&mut a1, true);
+        let mut a2 = base_envelope(SyncKind::Members, "alpha", 2);
+        if let EnvelopePayload::Members(ref mut p) = a2.payload {
+            p.part = 1;
+            p.last = true;
+        }
+        a2.previous = Some(a1.envelope_id.clone());
+        let mut a3 = base_envelope(SyncKind::Permissions, "alpha", 3);
+        set_complete(&mut a3, true);
+        let mut b1 = base_envelope(SyncKind::Permissions, "beta", 1);
+        set_complete(&mut b1, true);
+        let cross_kind_order = vec![a1.clone(), a2.clone(), a3.clone(), b1.clone()];
+        let got_cross =
+            select_from_sorted(&config, cross_kind_order.clone(), &published_head).unwrap();
+        let want_cross = reference_select(&config, cross_kind_order, &published_head).unwrap();
+        assert_eq!(ids_of(got_cross.clone()), ids_of(want_cross));
+        assert_eq!(
+            ids_of(got_cross),
+            vec![
+                a1.envelope_id,
+                a2.envelope_id,
+                b1.envelope_id,
+                a3.envelope_id
+            ]
         );
     }
 }
