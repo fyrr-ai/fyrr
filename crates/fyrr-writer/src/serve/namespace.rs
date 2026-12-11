@@ -535,6 +535,7 @@ impl Task {
                 .collect(),
             Round::Pause => Vec::new(),
         };
+        let mut ended = Vec::new();
         for config in namespaces {
             let name = &config.namespace.name;
             let began = std::time::Instant::now();
@@ -591,7 +592,11 @@ impl Task {
                 return true;
             }
             if matches!(round, Round::Writes) {
-                self.queue.end(name, failed);
+                if failed {
+                    self.queue.end(name, true);
+                } else {
+                    ended.push(name.clone());
+                }
             }
         }
         // One API publication at a time, not one publication and the turn after it.
@@ -600,8 +605,18 @@ impl Task {
             timers.ticks.send_modify(|ticks| *ticks += 1);
         }
         let written = matches!(round, Round::Writes);
+        let maintain_started = Instant::now();
         self.maintain(written).await;
-        stop.load(Ordering::Acquire)
+        let maintain_elapsed = maintain_started.elapsed();
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        if written {
+            for name in ended {
+                self.queue.end_after(&name, false, maintain_elapsed);
+            }
+        }
+        false
     }
 
     /// A round of its writes that only gives back a lease asked for, no write to its namespace
@@ -1302,9 +1317,11 @@ pub(super) mod tests {
         );
     }
 
-    /// `Task::round` ends the write turn before running maintenance, so maintenance duration is
-    /// not charged against `TURN` and does not inject a spurious 550 ms `GAP`.
-    #[tokio::test(start_paused = true)]
+    /// `Task::round` excludes maintenance duration from `TURN` (so maintenance
+    /// never injects a spurious 550 ms `GAP`), while starting a full free `GAP`
+    /// only *after* maintenance finishes when the write turn itself exhausted
+    /// `TURN` (so a peer writer can acquire the lease during the pause).
+    #[tokio::test]
     async fn maintenance_duration_is_not_charged_to_the_write_turn() {
         let (target, root) = api_namespace("turn-accounting").await;
         let name = target.namespace.name.clone();
@@ -1327,11 +1344,12 @@ pub(super) mod tests {
             .unwrap()
             .unwrap();
         // Make maintenance overdue so `self.maintain(true)` enters `maintenance::turn(...)`.
-        task.note(&Due {
+        let overdue = Due {
             step: false,
             run: Some(fyrr_core::clock::now() - chrono::TimeDelta::hours(2)),
             incarnation: head.incarnation.clone(),
-        });
+        };
+        task.note(&overdue);
         let (write, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
         assert!(writes.send(write).is_ok());
         let permit = shared
@@ -1339,26 +1357,119 @@ pub(super) mod tests {
             .publication(&name, &shared.stop_admin)
             .await
             .unwrap();
-        // `round` drops `permit` right before entering `self.maintain(true)`. Advance virtual
-        // time past `TURN` while maintenance runs so charging maintenance to `TURN` injects `GAP`.
+        // `round` drops `permit` right before entering `self.maintain(true)`. Pause and advance
+        // virtual time past `TURN` only while maintenance runs (avoiding paused-clock auto-advance
+        // on `Renewal`'s timer during `direct`'s blocking Lance I/O).
         let probe = async {
             let _ = shared
                 .scheduler
                 .publication("probe", &shared.stop_admin)
                 .await;
+            tokio::time::pause();
             tokio::time::advance(crate::commit::TURN + Duration::from_secs(1)).await;
+            tokio::time::resume();
         };
         let (stopped, ()) = tokio::join!(task.round(Round::Writes, Some(permit), None), probe);
         assert!(!stopped);
         assert!(matches!(reply.await, Ok(Ok(_))));
-        let due = task.queue.due_of(&name);
-        task.queue.close().await;
-        let _ = std::fs::remove_dir_all(root);
         assert!(
-            due.turn.is_none_or(|at| at <= Instant::now()),
-            "maintenance time injected a spurious GAP: due={due:?}, now={:?}",
+            task.run.is_none(),
+            "overdue maintenance turn must actually run during the round"
+        );
+        let due = task.queue.due_of(&name);
+        assert!(
+            due.turn.is_some_and(|at| at <= Instant::now()),
+            "maintenance time injected a spurious GAP or dropped the active turn: due={due:?}, now={:?}",
             Instant::now()
         );
+
+        // Part 2: when the write turn itself has accumulated `TURN` of active write time
+        // and maintenance runs after it for longer than `GAP`, the full `GAP` must begin
+        // *after* maintenance finishes so a peer writer can acquire the lease during the pause.
+        let (target2, root2) = api_namespace("turn-accounting-gap").await;
+        let name2 = target2.namespace.name.clone();
+        let config2 = crate::write_api::named(&target2, "configured");
+        let shared2 = tests::shared(&config2);
+        let (writes2, queue2) = Queue::new();
+        let mut task2 = Task {
+            shared: shared2.clone(),
+            name: name2.clone(),
+            queue: queue2,
+            run: None,
+            swept: None,
+            place: None,
+            defer_pull: false,
+            received: 0,
+            pins: crate::commit::Pins::default(),
+        };
+        let head2 = fyrr_reader::storage::optional_head(&target2)
+            .await
+            .unwrap()
+            .unwrap();
+        // Seed the write turn with one non-overdue write (leaving `maintenance_completed_at`
+        // unset so the second write's overdue maintenance runs).
+        let (write2a, reply2a) = crate::commit::direct::tests::write(&target2, &head2.incarnation);
+        assert!(writes2.send(write2a).is_ok());
+        let permit2a = shared2
+            .scheduler
+            .publication(&name2, &shared2.stop_admin)
+            .await
+            .unwrap();
+        assert!(!task2.round(Round::Writes, Some(permit2a), None).await);
+        assert!(matches!(reply2a.await, Ok(Ok(_))));
+
+        tokio::time::pause();
+        for _ in 0..24 {
+            tokio::time::advance(Duration::from_millis(400)).await;
+            task2.queue.end_after(&name2, false, Duration::ZERO);
+        }
+        tokio::time::advance(Duration::from_millis(450)).await;
+        tokio::time::resume();
+
+        task2.note(&Due {
+            step: false,
+            run: Some(fyrr_core::clock::now() - chrono::TimeDelta::hours(2)),
+            incarnation: head2.incarnation.clone(),
+        });
+        let (write2b, reply2b) = crate::commit::direct::tests::write(&target2, &head2.incarnation);
+        assert!(writes2.send(write2b).is_ok());
+        let permit2b = shared2
+            .scheduler
+            .publication(&name2, &shared2.stop_admin)
+            .await
+            .unwrap();
+        let probe2 = async {
+            let _ = shared2
+                .scheduler
+                .publication("probe2", &shared2.stop_admin)
+                .await;
+            tokio::time::pause();
+            tokio::time::advance(crate::commit::GAP + Duration::from_millis(200)).await;
+            tokio::time::resume();
+        };
+        let (stopped2, ()) = tokio::join!(task2.round(Round::Writes, Some(permit2b), None), probe2);
+        assert!(!stopped2);
+        assert!(matches!(reply2b.await, Ok(Ok(_))));
+        assert!(
+            task2.run.is_none(),
+            "overdue maintenance turn must actually run during the second round"
+        );
+        let after_maintain = Instant::now();
+        let due_after = task2.queue.due_of(&name2);
+        assert!(
+            due_after.turn.is_some_and(
+                |at| at >= after_maintain + crate::commit::GAP - Duration::from_millis(50)
+            ),
+            "full GAP must start after maintenance finishes, not during it: due={due_after:?}, now={after_maintain:?}"
+        );
+        // Verify a peer process can acquire the lease immediately during that free GAP.
+        let peer_lease = crate::lease::LeaseGuard::acquire(&target2).await.unwrap();
+        peer_lease.release().await.unwrap();
+
+        task.queue.close().await;
+        task2.queue.close().await;
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
     }
 
     /// A `due.step = true` (`due.run = None`) run stays single-step on `Round::Pause` and

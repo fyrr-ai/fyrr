@@ -16,7 +16,8 @@ pub(crate) struct Scheduler {
     /// Its writes are published by its own task, which takes no publication permit.
     configured: String,
     state: std::sync::Mutex<State>,
-    /// Every change of `state`, and every lease asked for that became ready.
+    /// Publication-queue changes and asked-lease readiness notifications.
+    /// Maintenance waiters each listen on their own per-place [`Notify`].
     changed: Arc<Notify>,
 }
 

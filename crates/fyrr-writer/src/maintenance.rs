@@ -112,6 +112,10 @@ pub(crate) struct Run {
     /// of the fragments there are then.
     join: bool,
     joins: Option<u64>,
+    /// Whether a full maintenance run (not just a crowded-index / missing-index
+    /// step) has been started for this incarnation. Sticky across turns so
+    /// clearing `_deletions/` mid-run does not downgrade the run to step-only.
+    full: bool,
     /// Since when the run is due.
     since: Option<chrono::DateTime<Utc>>,
     /// It read the history to its end, or as far as this manifest.
@@ -233,6 +237,7 @@ impl Run {
         // What is written here is maintained like any other.
         self.idle = None;
         self.step = due.step;
+        self.full |= due.run.is_some();
         self.since = match (self.since, due.run) {
             (Some(since), Some(run)) => Some(since.min(run)),
             (_, run) => run,
@@ -286,7 +291,7 @@ impl Run {
     /// Whether only a bounded step (crowded index merge or missing attribute
     /// index, and its follow-up joins) is due, not a full maintenance run.
     pub(crate) fn step_only(&self) -> bool {
-        self.since.is_none()
+        !self.full
     }
 
     /// Whether it is a maintenance interval late: it then goes before the writes.
@@ -298,8 +303,8 @@ impl Run {
 
 /// How long an overdue turn ignores waiting writes before yielding at the next
 /// step boundary: long enough to make multi-step progress against continuous
-/// writes, and short enough that even a full `step_max_duration` step started
-/// just before it stays well below the write API's 600 s answer deadline.
+/// writes, and short enough that at the default 300 s `step_max_duration` a
+/// turn stays well below the write API's 600 s answer deadline.
 const OVERDUE_TURN: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn overdue_first(step_max: std::time::Duration) -> std::time::Duration {
@@ -337,7 +342,8 @@ impl Boundaries<'_> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Outcome {
     GoesOn,
-    /// At its end, with a version cleanup that left something and got no further.
+    /// At its end: a step-only turn finished its joins, or a version cleanup
+    /// left something and got no further.
     Ended,
     Completed,
 }
@@ -345,7 +351,10 @@ pub(crate) enum Outcome {
 /// `fyrr writer maintain`: the turns of one run, with a gap between them for a process that
 /// waits for the lease.
 pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
-    let mut run = Run::default();
+    let mut run = Run {
+        full: true,
+        ..Run::default()
+    };
     loop {
         match turn(config, &mut run, false, &mut || false).await {
             Ok(Outcome::GoesOn) => {}
@@ -1244,5 +1253,48 @@ mod merge_run_tests {
         assert!(!small.step());
         tokio::time::advance(Duration::from_millis(1400)).await;
         assert!(small.step());
+    }
+
+    /// Once a full maintenance run starts (`due.run = Some`), a subsequent
+    /// publication whose manifest has `due.run = None` (e.g. after compaction
+    /// cleared `_deletions/`) must not downgrade the in-flight run to `step_only`
+    /// or end it prematurely before cleanup and `maintenance_completed_at`.
+    #[tokio::test]
+    async fn full_run_stays_full_when_due_run_clears_mid_flight() {
+        use super::{Due, Run};
+        let (config, root) = crate::lease::tests::created("sticky-full").await;
+        let head = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut run = Run::default();
+        run.note(&Due {
+            step: false,
+            run: Some(fyrr_core::clock::now()),
+            incarnation: head.incarnation.clone(),
+        });
+        assert!(!run.step_only());
+        run.note(&Due {
+            step: true,
+            run: None,
+            incarnation: head.incarnation.clone(),
+        });
+        assert!(
+            !run.step_only(),
+            "clearing due.run mid-flight must not downgrade a full run to step_only"
+        );
+        let outcome = super::turn(&config, &mut run, true, &mut || false)
+            .await
+            .unwrap();
+        assert_eq!(outcome, super::Outcome::GoesOn);
+
+        // A new incarnation with only `step = true` resets `full` and stays step-only.
+        run.note(&Due {
+            step: true,
+            run: None,
+            incarnation: "other-incarnation".into(),
+        });
+        assert!(run.step_only());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
