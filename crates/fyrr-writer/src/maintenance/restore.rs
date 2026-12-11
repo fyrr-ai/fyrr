@@ -330,7 +330,7 @@ pub(super) async fn restore_held(
         .iter()
         .find(|m| m.publication_id == publication)
         .filter(|m| {
-            age(m.committed_at).is_some_and(|age| age < config.writer.purge_window.as_duration())
+            age(m.committed_at).is_none_or(|age| age < config.writer.purge_window.as_duration())
         })
         .ok_or(WriterError::RestoreHorizonExpired)?;
     let mut dataset = pinned(config, &head)
@@ -439,6 +439,81 @@ mod tests {
         assert!(present(false, None).await.unwrap());
         let latest = lance::Dataset::open(&uri).await.unwrap();
         assert_eq!(latest.versions().await.unwrap().len(), versions);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Forward clock skew on a publishing writer must not cause `restore_held` to
+    /// falsely reject a publication whose `committed_at` is in the future, while
+    /// an expired publication is still rejected with `RestoreHorizonExpired`.
+    #[tokio::test]
+    async fn restore_held_accepts_future_skewed_publication_timestamp() {
+        let (config, root) = crate::lease::tests::created("clock-skew-restore").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let mut head = lease.head().await.unwrap();
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        let now = fyrr_core::clock::now();
+        let purge_window =
+            chrono::Duration::from_std(config.writer.purge_window.as_duration()).unwrap();
+        manifest.namespace = config.namespace.name.clone();
+        manifest.incarnation = head.incarnation.clone();
+        manifest.previous_publication_id = None;
+        manifest.sequence = 1;
+        manifest.publication_id = format!("pub-{}", "1".repeat(32));
+        manifest.committed_at = now - purge_window - chrono::Duration::minutes(1);
+        let expired_id = manifest.publication_id.clone();
+        let expired_path = format!("publications/{expired_id}.json");
+        store
+            .put(
+                &Path::from(format!("{ns}/{expired_path}")),
+                fyrr_core::write_contract(&manifest).into(),
+            )
+            .await
+            .unwrap();
+
+        let mut future = manifest;
+        future.previous_publication_id = Some(expired_id.clone());
+        future.sequence = 2;
+        future.publication_id = format!("pub-{}", "2".repeat(32));
+        future.committed_at = now + chrono::Duration::minutes(10);
+        let future_id = future.publication_id.clone();
+        let future_path = format!("publications/{future_id}.json");
+        store
+            .put(
+                &Path::from(format!("{ns}/{future_path}")),
+                fyrr_core::write_contract(&future).into(),
+            )
+            .await
+            .unwrap();
+
+        head.content = Some(ContentPointer {
+            publication_id: future_id.clone(),
+            sequence: future.sequence,
+            lance_version: future.lance_version,
+            manifest: future_path,
+            committed_at: future.committed_at,
+        });
+        lease.publish(head).await.unwrap();
+
+        assert_eq!(
+            restore_held(&config, &lease, &expired_id)
+                .await
+                .unwrap_err(),
+            WriterError::RestoreHorizonExpired
+        );
+        // Past the purge-window filter, `restore_held` proceeds to open the
+        // absent dataset (`StorageUnavailable`), never failing with
+        // `RestoreHorizonExpired`.
+        let err = restore_held(&config, &lease, &future_id).await.unwrap_err();
+        assert_eq!(
+            err,
+            WriterError::StorageUnavailable,
+            "future-skewed publication must pass the horizon check and hit missing dataset"
+        );
+        lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

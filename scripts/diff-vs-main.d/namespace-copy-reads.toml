@@ -100,3 +100,7 @@ why = "the bytes of the source's files vary between runs; every other field but 
 [[expect]]
 match = '^copy \| (request GET ok copy:dataset\.lance/_indices/\{uuid\}/(index|auxiliary)\.idx: |requests by kind GET copy:dataset\.lance: )'
 why = "no vector segment opened for its partition count (#756)"
+
+[[expect]]
+match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1|GET not_found copy:head\.json: 1 -> 2)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1|GET copy:head\.json: 1 -> 2))$'
+why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, post-clone head check, final deletion-fence check, and conditional If-Match release (#1207)"
