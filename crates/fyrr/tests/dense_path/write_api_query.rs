@@ -80,6 +80,24 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         (200, json!({"upserted": 3000, "deleted": 0}))
     );
     let expected: Vec<String> = (0..75).map(|n| format!("r{:04}", n * 3)).collect();
+    let exact = json!({"vector": vec![0.5; 16], "exact": true, "limit": 75, "output": "metadata"});
+    // Without a mirror a wider retry can cost extra object-store reads.
+    let cold = root.join("cold.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &cold,
+        text.replace_exactly("[embedding]\n", "[embedding]\ndimensions = 16\n", 1)
+            .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1),
+    )
+    .unwrap();
+    let cold = super::http_reader::Reader::start_http(&cold, &root).await;
+    let answer = ask(&cold, exact.clone()).await;
+    assert_eq!(roots(&answer), expected);
+    assert_eq!(
+        answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
+        76 + 152 + 304
+    );
+    drop(cold);
     let reader = warm_reader(&config, &root, 16).await;
     let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
     assert_eq!(found, expected, "{telemetry}");
@@ -89,6 +107,13 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     assert!(
         telemetry.get("dense_tie_bound_hits").is_none(),
         "{telemetry}"
+    );
+    // With the data mirrored, resolve the same tie in one more scan.
+    let answer = ask(&reader, exact).await;
+    assert_eq!(roots(&answer), expected);
+    assert_eq!(
+        answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
+        76 + 304
     );
     // A fused answer holds as many hits as the limit asks for, too.
     let fused = async |limit: usize| {
