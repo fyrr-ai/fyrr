@@ -92,11 +92,11 @@ pub(crate) fn publishes(envelope: &PreparedEnvelope) -> bool {
 }
 
 /// The chains the committer walks for an envelope of `kind`: its own, and the
-/// permissions chain of its source for content and a listing, so that they
-/// never publish while its tail is missing. The
-/// configuration does not decide it: a committer that does not list the
-/// source walks the chain the publication applied all the same. A listing finds
-/// no rows to delete before the first content, so no rights decide it there.
+/// permissions and members chains of its source so that nothing publishes while
+/// an authorization chain's tail is missing. The configuration does not decide
+/// it: a committer that does not list the source walks the chains the
+/// publication applied all the same. A listing finds no rows to delete before
+/// the first content, so no rights decide it there.
 pub(crate) fn chains_of(
     kind: SyncKind,
     source: &str,
@@ -105,6 +105,11 @@ pub(crate) fn chains_of(
     let mut found = vec![(source.to_owned(), kind)];
     if kind == SyncKind::Content || kind == SyncKind::Reconcile && head.content.is_some() {
         found.push((source.to_owned(), SyncKind::Permissions));
+    }
+    if matches!(kind, SyncKind::Content | SyncKind::Permissions)
+        || kind == SyncKind::Reconcile && head.content.is_some()
+    {
+        found.push((source.to_owned(), SyncKind::Members));
     }
     found
 }
@@ -145,13 +150,14 @@ pub(crate) async fn named_by(
     Ok(named)
 }
 
-/// The content and permissions chains of each configured source.
+/// The content, permissions and members chains of each configured source.
 pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
     config
         .sources
         .iter()
         .flat_map(|source| {
-            [SyncKind::Content, SyncKind::Permissions].map(|kind| (source.id.clone(), kind))
+            [SyncKind::Content, SyncKind::Permissions, SyncKind::Members]
+                .map(|kind| (source.id.clone(), kind))
         })
         .collect()
 }
@@ -489,4 +495,139 @@ pub(crate) async fn delivered_since_read(
         }
     }
     Ok(delivered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prepare::put_immutable;
+    use fyrr_core::write_contract;
+
+    /// `chains_of` and `every_chain` include `SyncKind::Members`, so a missing
+    /// sole `last` members envelope blocks pending content and permissions
+    /// envelopes of that source, while a non-members source is unaffected.
+    #[tokio::test]
+    async fn missing_sole_last_members_envelope_blocks_pending_envelopes() {
+        let (mut config, root) = crate::lease::tests::local_config("chain-members-missing");
+        let (store, ns) = namespace_store(&config).unwrap();
+        let head = crate::lease::tests::put_head(&config).await;
+        config.sources.push(fyrr_core::config::SourceConfig {
+            id: "source".into(),
+            provider: "local_files".into(),
+            permissions: fyrr_core::config::PermissionsMode::Sync,
+            readers: Vec::new(),
+            settings: Default::default(),
+            scope: Default::default(),
+            intervals: Default::default(),
+            row_error: None,
+            retention_days: None,
+        });
+        assert!(
+            chains_of(SyncKind::Content, "source", &head)
+                .contains(&("source".into(), SyncKind::Members))
+        );
+        assert!(
+            chains_of(SyncKind::Permissions, "source", &head)
+                .contains(&("source".into(), SyncKind::Members))
+        );
+        assert!(every_chain(&config).contains(&("source".into(), SyncKind::Members)));
+
+        let policy = PolicyArtifact {
+            fixed_grants: Default::default(),
+            row_acl_sequence: None,
+            retired_sources: Default::default(),
+            read_only: false,
+            schema_version: <PolicyArtifact as fyrr_core::Contract>::VERSION,
+            namespace: config.namespace.name.clone(),
+            generation: 1,
+            settings: crate::commit::namespace_settings(&config),
+        };
+        let make = |kind: SyncKind, sequence: u64| {
+            let path = crate::repo().join(format!(
+                "fixtures/contracts/prepared-envelope/{}.json",
+                kind.as_str()
+            ));
+            let mut env: PreparedEnvelope =
+                fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+            env.namespace.clone_from(&config.namespace.name);
+            env.source_id = "source".into();
+            env.rejection_generation = 0;
+            env.cursor.start = None;
+            env.sequence = sequence;
+            env.lease_generation = 1;
+            env.previous = None;
+            env.envelope_id =
+                leased_envelope_id(&env.namespace, "source", env.kind, sequence, 0, None, 1);
+            env
+        };
+        let content = make(SyncKind::Content, 1);
+        let perms = make(SyncKind::Permissions, 1);
+        for env in [&content, &perms] {
+            put_immutable(
+                store.as_ref(),
+                &ns.clone()
+                    .join("envelopes")
+                    .join(format!("{}.json", env.envelope_id)),
+                env,
+            )
+            .await
+            .unwrap();
+            let mut state = crate::prepare::initial_cursor(&config, "source", env.kind);
+            state.sequence = 1;
+            state.last = Some(LastEnvelope {
+                sequence: 1,
+                id: env.envelope_id.clone(),
+            });
+            store
+                .put(
+                    &crate::sync_lease::cursor_path(&ns, "source", env.kind),
+                    write_contract(&state).into(),
+                )
+                .await
+                .unwrap();
+        }
+        let taken = Taken::default();
+        let unreadable = BTreeSet::new();
+        // Without a members cursor, a non-members source lets content and permissions pass.
+        let allowed = confirmed(
+            &config,
+            &head,
+            Some(&policy),
+            vec![content.clone(), perms.clone()],
+            &unreadable,
+            &taken,
+        )
+        .await
+        .unwrap();
+        assert_eq!(allowed.len(), 2);
+
+        // A members cursor whose sole `last` envelope is missing from storage blocks both.
+        let missing = make(SyncKind::Members, 1);
+        let mut members_cursor =
+            crate::prepare::initial_cursor(&config, "source", SyncKind::Members);
+        members_cursor.sequence = 1;
+        members_cursor.last = Some(LastEnvelope {
+            sequence: 1,
+            id: missing.envelope_id,
+        });
+        store
+            .put(
+                &crate::sync_lease::cursor_path(&ns, "source", SyncKind::Members),
+                write_contract(&members_cursor).into(),
+            )
+            .await
+            .unwrap();
+        let blocked = confirmed(
+            &config,
+            &head,
+            Some(&policy),
+            vec![content, perms],
+            &unreadable,
+            &taken,
+        )
+        .await
+        .unwrap();
+        assert!(blocked.is_empty(), "expected both blocked, got {blocked:?}");
+        std::fs::remove_dir_all(root).ok();
+    }
 }

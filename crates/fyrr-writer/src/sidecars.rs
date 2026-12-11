@@ -1150,32 +1150,34 @@ pub(crate) async fn repair(config: &Config) -> Result<serde_json::Value> {
                 held => break held?,
             }
         };
-        let scanned = async {
-            let head = held.lease().head().await?;
-            if incarnation.get_or_insert_with(|| head.incarnation.clone()) != &head.incarnation {
-                return Err(WriterError::NamespaceDeleting);
-            }
-            let target = Target::of(config, &head.incarnation)?;
-            let Some(pointer) = &head.content else {
-                return Ok((target, Vec::new(), Vec::new(), None));
-            };
-            let manifest = fyrr_reader::storage::read_manifest(
-                target.store.as_ref(),
-                &target.root,
-                &pointer.manifest,
-            )
+        let current_incarnation = &mut incarnation;
+        let (target, mut missing, present, manifest) = held
+            .with(|lease| async move {
+                let head = lease.head().await?;
+                if current_incarnation.get_or_insert_with(|| head.incarnation.clone())
+                    != &head.incarnation
+                {
+                    return Err(WriterError::NamespaceDeleting);
+                }
+                let target = Target::of(config, &head.incarnation)?;
+                let Some(pointer) = &head.content else {
+                    return Ok((target, Vec::new(), Vec::new(), None));
+                };
+                let manifest = fyrr_reader::storage::read_manifest(
+                    target.store.as_ref(),
+                    &target.root,
+                    &pointer.manifest,
+                )
+                .await?;
+                let (missing, present) = listed(&target, &manifest).await?;
+                let owned = |file: &FileRef| file.clone();
+                let present = (present.into_iter())
+                    .map(|(file, key)| (owned(file), key))
+                    .collect::<Vec<_>>();
+                let missing = missing.into_iter().map(owned).collect();
+                Ok((target, missing, present, Some(pointer.manifest.clone())))
+            })
             .await?;
-            let (missing, present) = listed(&target, &manifest).await?;
-            let owned = |file: &FileRef| file.clone();
-            let present = (present.into_iter())
-                .map(|(file, key)| (owned(file), key))
-                .collect::<Vec<_>>();
-            let missing = missing.into_iter().map(owned).collect();
-            Ok((target, missing, present, Some(pointer.manifest.clone())))
-        }
-        .await;
-        held.release().await?;
-        let (target, mut missing, present, manifest) = scanned?;
         // Each publication's first look reads every sidecar whole; one that
         // a job wrote since was checked as it was written.
         if manifest.is_some() && manifest != checked {
@@ -1247,3 +1249,95 @@ async fn until(done: impl Fn(&State) -> bool) {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    use fyrr_core::publication::{ContentPointer, Lease};
+    use fyrr_reader::storage::namespace_store;
+
+    /// When the scan body inside `repair` fails AND lease release also fails
+    /// (e.g. another holder stole the lease), `Held::with` preserves the body
+    /// error instead of masking it with `LeaseLost`.
+    #[tokio::test]
+    async fn repair_preserves_body_error_when_release_fails() {
+        let _serial = tests::SERIAL.lock().await;
+        let (config, root) = crate::lease::tests::created("sidecar-repair-body-err").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let mut head: ServingHead =
+            fyrr_reader::storage::read_contract(store.as_ref(), &ns.clone().join("head.json"))
+                .await
+                .unwrap();
+        let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        manifest.namespace.clone_from(&config.namespace.name);
+        manifest.incarnation.clone_from(&head.incarnation);
+        manifest.files = vec![FileRef {
+            path: "data/a.lance".into(),
+            size_bytes: SIDECAR_MIN_BYTES + 1,
+            digest: fyrr_core::pages::digest(&[1u8; 8]),
+        }];
+        let manifest_path = format!("publications/{}.json", manifest.publication_id);
+        store
+            .put(
+                &Path::from(format!("{ns}/{manifest_path}")),
+                fyrr_core::write_contract(&manifest).into(),
+            )
+            .await
+            .unwrap();
+        head.content = Some(ContentPointer {
+            publication_id: manifest.publication_id.clone(),
+            sequence: manifest.sequence,
+            lance_version: manifest.lance_version,
+            manifest: manifest_path,
+            committed_at: manifest.committed_at,
+        });
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                fyrr_core::write_contract(&head).into(),
+            )
+            .await
+            .unwrap();
+        let target = Target::of(&config, &head.incarnation).unwrap();
+        let hold = tests::Hold::at(&target.space, tests::Stage::List);
+        let repairing = tokio::spawn({
+            let config = config.clone();
+            async move { repair(&config).await }
+        });
+        hold.reached().await;
+        // Steal the lease so `held.release()` fails with `LeaseLost`, and make
+        // the `pages` directory unreadable to `store.list` via a broken symlink
+        // so the scan body fails with a storage error.
+        let mut stolen = head.clone();
+        stolen.lease = Some(Lease {
+            holder: "other-holder".into(),
+            epoch: 99,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::seconds(300),
+        });
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                fyrr_core::write_contract(&stolen).into(),
+            )
+            .await
+            .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let pages_dir = root.join("namespaces/sidecar-repair-body-err/pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+        std::fs::set_permissions(&pages_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked_by_perms = std::fs::read_dir(&pages_dir).is_err();
+        hold.open();
+        let err = repairing.await.unwrap().unwrap_err();
+        let _ = std::fs::set_permissions(&pages_dir, std::fs::Permissions::from_mode(0o755));
+        if blocked_by_perms {
+            assert!(
+                err.is_storage_unavailable(),
+                "expected scan storage error preserved over LeaseLost, got {err:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

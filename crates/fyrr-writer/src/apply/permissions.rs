@@ -28,6 +28,14 @@ pub(crate) async fn permissions(
     let EnvelopePayload::Permissions(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
+    let mut seen = BTreeSet::new();
+    if payload
+        .documents
+        .iter()
+        .any(|d| !seen.insert(d.root_id.as_str()))
+    {
+        return Err(WriterError::EnvelopeInvalid);
+    }
     let roots = payload
         .documents
         .iter()
@@ -73,9 +81,11 @@ pub(crate) async fn permissions(
     }
     // The rows of the changed roots, a page of roots at a time.
     for page in writes.chunks(256) {
-        let mut of_root: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut of_root: BTreeMap<&str, usize> = BTreeMap::new();
         for (at, (root, ..)) in page.iter().enumerate() {
-            of_root.entry(root.as_str()).or_default().push(at);
+            if of_root.insert(root.as_str(), at).is_some() {
+                return Err(WriterError::EnvelopeInvalid);
+            }
         }
         let roots: Vec<String> = of_root.keys().map(|root| (*root).to_owned()).collect();
         let mut scan = dataset.scan();
@@ -93,24 +103,23 @@ pub(crate) async fn permissions(
         {
             for row in 0..rows.num_rows() {
                 let root = strings(&rows, "root_id")?.value(row);
-                for &at in of_root.get(root).ok_or(WriterError::ChangedRowsInvalid)? {
-                    let (_, state) = &page[at];
-                    let permission = state
-                        .permission
-                        .as_ref()
-                        .ok_or(WriterError::ChangedRowsInvalid)?;
-                    found[at] = true;
-                    let tokens = if strings(&rows, "source_id")?.value(row)
-                        == state_source(&envelope.source_id)
-                    {
-                        Vec::new()
-                    } else {
-                        effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
-                    };
-                    steps
-                        .push(config, with_state(&rows.slice(row, 1), state, &tokens)?)
-                        .await?;
-                }
+                let &at = of_root.get(root).ok_or(WriterError::ChangedRowsInvalid)?;
+                let (_, state) = &page[at];
+                let permission = state
+                    .permission
+                    .as_ref()
+                    .ok_or(WriterError::ChangedRowsInvalid)?;
+                found[at] = true;
+                let tokens = if strings(&rows, "source_id")?.value(row)
+                    == state_source(&envelope.source_id)
+                {
+                    Vec::new()
+                } else {
+                    effective_readers(own_readers(&rows, row)?.as_deref(), &permission.readers)
+                };
+                steps
+                    .push(config, with_state(&rows.slice(row, 1), state, &tokens)?)
+                    .await?;
             }
         }
         for ((root, state), found) in page.iter().zip(found) {
@@ -134,4 +143,62 @@ pub(crate) async fn permissions(
         deleted(&envelope.source_id, &changed),
         steps.finish(config).await?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::RecordBatchIterator;
+
+    /// A permissions envelope naming the same `root_id` twice is refused cleanly
+    /// as `envelope_invalid` instead of staging duplicate rows.
+    #[tokio::test]
+    async fn duplicate_root_id_in_permissions_payload_is_refused() {
+        let (config, root) = crate::lease::tests::created("perm-dup").await;
+        let state = super::super::DocumentState::default();
+        let row = marker_row(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            "one",
+            "doc-1",
+            &state,
+        )
+        .unwrap();
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(row.clone())], row.schema()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+        let mut envelope: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        envelope.source_id = "one".into();
+        if let EnvelopePayload::Permissions(payload) = &mut envelope.payload {
+            payload.documents.truncate(1);
+            payload.documents[0].root_id = "doc-1".into();
+            payload.documents[0].permission_revision = "p1".into();
+            payload.documents[0].containers.clear();
+        } else {
+            unreachable!()
+        }
+        // Valid single-root envelope applies cleanly.
+        assert_eq!(
+            permissions(&config, &dataset, &envelope, 2).await.err(),
+            None
+        );
+        // Duplicate `root_id` is refused before scanning or staging duplicate rows.
+        if let EnvelopePayload::Permissions(payload) = &mut envelope.payload {
+            let mut second = payload.documents[0].clone();
+            second.permission_revision = "p2".into();
+            payload.documents.push(second);
+        }
+        assert_eq!(
+            permissions(&config, &dataset, &envelope, 2).await.err(),
+            Some(WriterError::EnvelopeInvalid)
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

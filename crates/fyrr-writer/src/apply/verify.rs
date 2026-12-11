@@ -170,6 +170,7 @@ pub(crate) async fn verify_publication(
                         continue;
                     }
                     if current.deleted
+                        || current.content_purged
                         || strings(&batch, "searchable_text")?.value(row).is_empty()
                         || current.revision.as_deref()
                             != Some(strings(&batch, "source_revision")?.value(row))
@@ -178,54 +179,256 @@ pub(crate) async fn verify_publication(
                     }
                 }
             }
-            for (envelope, document) in page.iter().flat_map(|root| &named[root.as_str()]) {
-                let found = found.get(&document.root_id);
-                if document.intent == DocumentIntent::Replace {
-                    match found {
-                        Some(Found { state, records, .. })
-                            if state.publication_sequence == sequence
-                                && !state.deleted
-                                // A purged document stays its marker, whatever
-                                // the stale content says: it has no rows to count.
-                                && !state.content_purged =>
-                        {
-                            // The rows are of the last change that wrote any,
-                            // whatever the others of this publication said.
-                            let key = (source_id.to_owned(), document.root_id.clone());
-                            if written
-                                .rows
-                                .get(&key)
-                                .is_some_and(|rows| *rows as usize != records.len())
+            for seen in found.values() {
+                if !seen.markers.is_empty() && !seen.records.is_empty() {
+                    return Err(WriterError::TombstoneInvalid);
+                }
+                if seen.markers.len() > 1 {
+                    return Err(WriterError::DuplicateChangedRows);
+                }
+            }
+            for root in page {
+                let docs = &named[root.as_str()];
+                let found = found.get(root.as_str());
+                for (at, (envelope, document)) in docs.iter().enumerate() {
+                    if document.intent == DocumentIntent::Replace {
+                        match found {
+                            Some(Found { state, records, .. })
+                                if state.publication_sequence == sequence
+                                    && !state.deleted
+                                    // A purged document stays its marker, whatever
+                                    // the stale content says: it has no rows to count.
+                                    && !state.content_purged =>
                             {
+                                // The rows are of the last change that wrote any,
+                                // whatever the others of this publication said.
+                                let key = (source_id.to_owned(), document.root_id.clone());
+                                if written
+                                    .rows
+                                    .get(&key)
+                                    .is_some_and(|rows| *rows as usize != records.len())
+                                {
+                                    return Err(WriterError::ChangedRowsInvalid);
+                                }
+                            }
+                            None if !rejected.contains(&envelope.envelope_id) => {
                                 return Err(WriterError::ChangedRowsInvalid);
                             }
+                            _ => {}
                         }
-                        None if !rejected.contains(&envelope.envelope_id) => {
-                            return Err(WriterError::ChangedRowsInvalid);
+                    } else if document.intent == DocumentIntent::Delete
+                        && document.condition.is_none()
+                        && !rejected.contains(&envelope.envelope_id)
+                    {
+                        let replaced_later = docs[at + 1..]
+                            .iter()
+                            .any(|(_, later)| later.intent == DocumentIntent::Replace);
+                        match found {
+                            None => return Err(WriterError::TombstoneInvalid),
+                            Some(Found {
+                                state,
+                                markers,
+                                records,
+                                ..
+                            }) if !replaced_later => {
+                                let stale_order = document
+                                    .revision_order
+                                    .zip(state.revision_order)
+                                    .is_some_and(|(incoming, applied)| {
+                                        incoming < applied
+                                            || (incoming == applied && !state.content_purged)
+                                    });
+                                if !stale_order
+                                    && (!state.deleted
+                                        || state.publication_sequence != sequence
+                                        || markers.len() != 1
+                                        || !records.is_empty())
+                                {
+                                    return Err(WriterError::TombstoneInvalid);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
-                }
-                // The revision is of the request: no other wrote the document since.
-                if (document.patch.is_some() || document.condition.is_some())
-                    && !written
-                        .skipped
-                        .contains(&(envelope.envelope_id.clone(), document.root_id.clone()))
-                    && found.is_some_and(|Found { state, .. }| {
-                        state.revision == document.source_revision
-                            && !state.content_purged
-                            && state.deleted == (document.intent == DocumentIntent::Delete)
-                    })
-                {
-                    let applied = applied.entry(envelope.envelope_id.clone()).or_default();
-                    *match document.intent {
-                        DocumentIntent::Patch => &mut applied.patched,
-                        DocumentIntent::Delete => &mut applied.deleted,
-                        _ => &mut applied.upserted,
-                    } += 1;
+                    // The revision is of the request: no other wrote the document since.
+                    if (document.patch.is_some() || document.condition.is_some())
+                        && !written
+                            .skipped
+                            .contains(&(envelope.envelope_id.clone(), document.root_id.clone()))
+                        && found.is_some_and(|Found { state, .. }| {
+                            state.revision == document.source_revision
+                                && !state.content_purged
+                                && state.deleted == (document.intent == DocumentIntent::Delete)
+                        })
+                    {
+                        let applied = applied.entry(envelope.envelope_id.clone()).or_default();
+                        *match document.intent {
+                            DocumentIntent::Patch => &mut applied.patched,
+                            DocumentIntent::Delete => &mut applied.deleted,
+                            _ => &mut applied.upserted,
+                        } += 1;
+                    }
                 }
             }
         }
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apply::marker_row;
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use fyrr_core::config::DenseElement;
+    use std::sync::Arc;
+
+    /// `verify_publication` refuses coexisting marker and content rows for the
+    /// same root, as well as missing or unapplied unconditional `Delete` tombstones.
+    #[tokio::test]
+    async fn verify_publication_checks_markers_and_delete_tombstones() {
+        let directory = std::env::temp_dir().join(format!(
+            "fyrr-verify-markers-deletes-{}",
+            std::process::id()
+        ));
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='verify-md'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            directory.display()
+        ))
+        .unwrap()
+        .config;
+        let path = crate::repo().join("fixtures/contracts/prepared-envelope/content.json");
+        let base: PreparedEnvelope =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let make_envelope = |id: &str, root: &str, intent: DocumentIntent, conditional: bool| {
+            let mut envelope = base.clone();
+            envelope.source_id = "one".into();
+            envelope.envelope_id = id.into();
+            if let EnvelopePayload::Content(payload) = &mut envelope.payload {
+                payload.documents.truncate(1);
+                payload.documents[0].root_id = root.into();
+                payload.documents[0].intent = intent;
+                payload.documents[0].revision_order = None;
+                payload.documents[0].records = u32::from(intent == DocumentIntent::Replace);
+                payload.documents[0].condition = conditional.then(|| {
+                    serde_json::from_value(serde_json::json!({
+                        "field": "status",
+                        "op": "eq",
+                        "value": "archived"
+                    }))
+                    .unwrap()
+                });
+            }
+            envelope
+        };
+        let row = |source: &str, root: &str, state: &DocumentState, set: &[(&str, &str)]| {
+            let row = marker_row(8, DenseElement::F32, source, root, state).unwrap();
+            let mut columns = row.columns().to_vec();
+            for (name, value) in [("source_id", source), ("searchable_text", "text")]
+                .iter()
+                .chain(set)
+            {
+                let at = row.schema().index_of(name).unwrap();
+                columns[at] = Arc::new(StringArray::from(vec![*value]));
+            }
+            RecordBatch::try_new(row.schema(), columns).unwrap()
+        };
+        let verify =
+            async |rows: &[RecordBatch], changes: &[PreparedEnvelope], written: &Written| {
+                std::fs::remove_dir_all(&directory).ok();
+                let schema = rows[0].schema();
+                let batch = arrow_select::concat::concat_batches(&schema, rows).unwrap();
+                let dataset = Dataset::write(
+                    RecordBatchIterator::new([Ok(batch)], schema),
+                    directory.to_str().unwrap(),
+                    None,
+                )
+                .await
+                .unwrap();
+                verify_publication(&config, &dataset, changes, 7, &[], written)
+                    .await
+                    .err()
+            };
+        let marker = state_source("one");
+        let live = DocumentState {
+            revision: Some("r1".into()),
+            publication_sequence: 7,
+            ..Default::default()
+        };
+        let deleted = DocumentState {
+            deleted: true,
+            ..live.clone()
+        };
+        let replace = make_envelope("e-rep", "doc-1", DocumentIntent::Replace, false);
+        let delete = make_envelope("e-del", "doc-1", DocumentIntent::Delete, false);
+        let cond_delete = make_envelope("e-cdel", "doc-1", DocumentIntent::Delete, true);
+        let mut written = Written::default();
+        written.rows.insert(("one".into(), "doc-1".into()), 1);
+
+        // Coexisting marker + content rows for the same root must fail.
+        let coexisting = [
+            row("one", "doc-1", &live, &[]),
+            row(&marker, "doc-1", &live, &[("searchable_text", "")]),
+        ];
+        assert_eq!(
+            verify(&coexisting, std::slice::from_ref(&replace), &written).await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Unconditional delete with no tombstone row (`found == None`) must fail.
+        let other_root = [row("one", "doc-other", &live, &[])];
+        assert_eq!(
+            verify(
+                &other_root,
+                std::slice::from_ref(&delete),
+                &Written::default()
+            )
+            .await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Unconditional delete that left a live content row behind must fail.
+        let still_live = [row("one", "doc-1", &live, &[])];
+        assert_eq!(
+            verify(
+                &still_live,
+                std::slice::from_ref(&delete),
+                &Written::default()
+            )
+            .await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Valid delete tombstone passes.
+        let tombstone = [row(&marker, "doc-1", &deleted, &[("searchable_text", "")])];
+        assert_eq!(
+            verify(
+                &tombstone,
+                std::slice::from_ref(&delete),
+                &Written::default()
+            )
+            .await,
+            None
+        );
+
+        // Conditional delete that matched nothing (`found == None`) passes.
+        assert_eq!(
+            verify(
+                &other_root,
+                std::slice::from_ref(&cond_delete),
+                &Written::default()
+            )
+            .await,
+            None
+        );
+
+        // Delete superseded by a later Replace in the same publication passes.
+        assert_eq!(
+            verify(&still_live, &[delete, replace], &written).await,
+            None
+        );
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
 }
