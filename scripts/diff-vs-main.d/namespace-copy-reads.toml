@@ -102,5 +102,5 @@ match = '^copy \| (request GET ok copy:dataset\.lance/_indices/\{uuid\}/(index|a
 why = "no vector segment opened for its partition count (#756)"
 
 [[expect]]
-match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1))$'
-why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, final deletion-fence check, and conditional If-Match release (#1207)"
+match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1|GET not_found copy:head\.json: 1 -> 2)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1|GET copy:head\.json: 1 -> 2))$'
+why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, post-clone head check, final deletion-fence check, and conditional If-Match release (#1207)"

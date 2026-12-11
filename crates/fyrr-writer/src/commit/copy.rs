@@ -124,14 +124,14 @@ fn copy_claim_locally_live(state: &HeldCopyClaim, ttl: std::time::Duration) -> b
         && fyrr_core::clock::now() + margin_chrono < state.claim.expires_at
 }
 
-/// Atomically claims `COPY_CLAIM` under `root`, returning `(held, took_over_expired)`.
-/// Adopts our own record if an S3 5xx retry turned a committed PUT into `412`,
-/// and takes over an expired claim via CAS `PutMode::Update`.
+/// Atomically claims `COPY_CLAIM` under `root`. Adopts our own record if an S3
+/// 5xx retry turned a committed PUT into `412`, and takes over an expired claim
+/// via CAS `PutMode::Update`.
 async fn acquire_copy_claim(
     namespace: &str,
     store: &dyn ObjectStore,
     root: &Path,
-) -> Result<(HeldCopyClaim, bool)> {
+) -> Result<HeldCopyClaim> {
     let mut nonce = [0; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
         .map_err(|_| WriterError::RuntimeUnavailable)?;
@@ -151,7 +151,7 @@ async fn acquire_copy_claim(
         )
         .await
         {
-            Ok(held) => return Ok((held, false)),
+            Ok(held) => return Ok(held),
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
@@ -169,15 +169,12 @@ async fn acquire_copy_claim(
                 if existing.version == 1 && existing.namespace == namespace {
                     // An S3 retry on 5xx can turn our own committed Create into 412.
                     if existing.holder == holder && existing.expires_at > fyrr_core::clock::now() {
-                        return Ok((
-                            HeldCopyClaim {
-                                claim: existing,
-                                version: existing_version,
-                                since,
-                                lost: false,
-                            },
-                            false,
-                        ));
+                        return Ok(HeldCopyClaim {
+                            claim: existing,
+                            version: existing_version,
+                            since,
+                            lost: false,
+                        });
                     }
                     if existing.expires_at > fyrr_core::clock::now() {
                         return Err(WriterError::NamespaceDeleting);
@@ -194,7 +191,7 @@ async fn acquire_copy_claim(
                     )
                     .await
                     {
-                        Ok(held) => return Ok((held, true)),
+                        Ok(held) => return Ok(held),
                         Err(
                             object_store::Error::Precondition { .. }
                             | object_store::Error::AlreadyExists { .. },
@@ -206,15 +203,12 @@ async fn acquire_copy_claim(
                                 && after.holder == holder
                                 && after.expires_at > fyrr_core::clock::now()
                             {
-                                return Ok((
-                                    HeldCopyClaim {
-                                        claim: after,
-                                        version: after_version,
-                                        since: takeover_since,
-                                        lost: false,
-                                    },
-                                    true,
-                                ));
+                                return Ok(HeldCopyClaim {
+                                    claim: after,
+                                    version: after_version,
+                                    since: takeover_since,
+                                    lost: false,
+                                });
                             }
                             return Err(WriterError::NamespaceDeleting);
                         }
@@ -295,9 +289,9 @@ async fn release_copy_claim(
             state.lost = true;
             return;
         }
-        Err(_) => {
-            // Conditional delete unsupported or synthetic in-memory store:
-            // conditionally expire our exact version instead of unconditional DELETE.
+        Err(object_store::Error::NotSupported { .. }) => {
+            // Conditional delete unsupported: conditionally expire our exact version
+            // instead of issuing an unconditional DELETE.
             let _ = put_copy_claim(
                 store,
                 path,
@@ -307,6 +301,10 @@ async fn release_copy_claim(
                 object_store::PutMode::Update(state.version.clone()),
             )
             .await;
+        }
+        Err(_) => {
+            // Transient transport or permission error: leave the claim to expire
+            // naturally rather than issuing another unconditional or overwriting request.
         }
     }
     state.lost = true;
@@ -326,22 +324,18 @@ impl CopyClaimGuard {
         config: &Config,
         store: Arc<dyn ObjectStore>,
         root: Path,
-    ) -> Result<(Arc<Self>, bool)> {
+    ) -> Result<Arc<Self>> {
         let ttl = fyrr_reader::storage::lease_ttl();
         let path = root.clone().join(COPY_CLAIM);
-        let (held, took_over_expired) =
-            acquire_copy_claim(&config.namespace.name, store.as_ref(), &root).await?;
-        Ok((
-            Arc::new(Self {
-                config: config.clone(),
-                store,
-                root,
-                path,
-                ttl,
-                held: tokio::sync::Mutex::new(held),
-            }),
-            took_over_expired,
-        ))
+        let held = acquire_copy_claim(&config.namespace.name, store.as_ref(), &root).await?;
+        Ok(Arc::new(Self {
+            config: config.clone(),
+            store,
+            root,
+            path,
+            ttl,
+            held: tokio::sync::Mutex::new(held),
+        }))
     }
 
     fn keepalive(self: &Arc<Self>) -> crate::lease::Renewal {
@@ -404,40 +398,10 @@ impl CopyClaimGuard {
     }
 }
 
-/// Removes one stale debris object while the destination claim is live; on S3
-/// deletes conditionally by the listed `UpdateVersion` so a stalled copy can
-/// never delete a newer version written by a later copy (local storage stores
-/// conditional tags only on control objects, not Lance data files).
-async fn delete_stale(
-    destination: &Config,
-    store: &dyn ObjectStore,
-    claim: &CopyClaimGuard,
-    path: &Path,
-    relative: &str,
-    version: &object_store::UpdateVersion,
-) -> Result<()> {
-    claim.check_live().await?;
-    if matches!(
-        destination.storage.backend(),
-        Some(StorageBackend::S3 { .. })
-    ) && version.e_tag.is_some()
-    {
-        match fyrr_reader::storage::delete_if_match(destination, relative, version).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => return Ok(()),
-            Err(object_store::Error::Precondition { .. }) => return Err(WriterError::LeaseLost),
-            Err(object_store::Error::NotSupported { .. }) => {
-                claim.check_live().await?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    remove(store, path).await
-}
-
 /// Claims the destination prefix (starting keepalive immediately) and removes
 /// debris of an earlier interrupted copy, refusing if a live namespace, active
 /// copy, in-flight `create` (`identity/`/`policy/` without copy debris),
-/// deletion fence or foreign object occupies it.
+/// deletion fence, active conditional-delete probe or foreign object occupies it.
 async fn prepare_destination(
     destination: &Config,
     store: Arc<dyn ObjectStore>,
@@ -449,12 +413,11 @@ async fn prepare_destination(
     {
         return Err(WriterError::NamespaceExists);
     }
-    let (claim, took_over_expired) =
-        CopyClaimGuard::acquire(destination, store.clone(), root.clone()).await?;
+    let claim = CopyClaimGuard::acquire(destination, store.clone(), root.clone()).await?;
     let keepalive = claim.keepalive();
     let head_path = root.clone().join("head.json");
     let prepare = async {
-        let mut stale: Vec<(Path, String, object_store::UpdateVersion)> = Vec::new();
+        let mut stale: Vec<(Path, String)> = Vec::new();
         let mut present = store.list(Some(root));
         while let Some(object) = present.try_next().await? {
             if object.location == claim.path {
@@ -464,30 +427,40 @@ async fn prepare_destination(
                 return Err(WriterError::NamespaceExists);
             }
             let relative = fyrr_reader::storage::relative_path(&object.location, root);
+            // A crashed S3 conditional-delete probe can leave a `.conditional-delete-probe-*`
+            // marker directly under `root`; clean it once older than a full claim TTL so it
+            // cannot wedge future retries, while leaving fresh probes untouched.
+            let stale_probe = relative.starts_with(".conditional-delete-probe-")
+                && chrono::Duration::from_std(claim.ttl)
+                    .is_ok_and(|ttl| object.last_modified + ttl < fyrr_core::clock::now());
             if !DEBRIS.iter().any(|dir| relative.starts_with(dir))
                 && !crate::sidecars::is_sidecar(&relative)
+                && !stale_probe
             {
                 return Err(WriterError::NamespaceDeleting);
             }
-            let version = crate::lease::version_of(&object);
-            stale.push((object.location, relative, version));
+            stale.push((object.location, relative));
         }
         // `create_new` holds no claim (preserving zero extra requests on
         // namespace creation and Write API auto-create) and writes only
         // `identity/` and `policy/` before `head.json`, whereas `copy` always
-        // writes `dataset.lance/` first. Refuse without deleting when only
-        // `identity/`/`policy/` are present and we did not take over an
-        // expired copy claim, so `copy` can never leave a concurrent `create`
-        // with a dangling `head.json`.
+        // writes `dataset.lance/` first. Refuse without deleting whenever only
+        // `identity/`/`policy/` are present without copy-only debris — even
+        // after taking over an expired claim — so `copy` can never leave an
+        // in-flight `create` with a dangling `head.json`.
         let has_create_files = stale
             .iter()
-            .any(|(_, rel, _)| rel.starts_with("identity/") || rel.starts_with("policy/"));
+            .any(|(_, rel)| rel.starts_with("identity/") || rel.starts_with("policy/"));
         let has_copy_only_debris = stale
             .iter()
-            .any(|(_, rel, _)| COPY_ONLY_DEBRIS.iter().any(|dir| rel.starts_with(dir)));
-        if !took_over_expired && has_create_files && !has_copy_only_debris {
+            .any(|(_, rel)| COPY_ONLY_DEBRIS.iter().any(|dir| rel.starts_with(dir)));
+        if has_create_files && !has_copy_only_debris {
             return Err(WriterError::NamespaceDeleting);
         }
+        // Delete `identity/` and `policy/` first so a partially interrupted
+        // cleanup never strips `dataset.lance/` while leaving only
+        // `identity/`/`policy/` behind.
+        stale.sort_by_key(|(_, rel)| !(rel.starts_with("identity/") || rel.starts_with("policy/")));
         if !stale.is_empty() {
             for batch in stale.chunks(crate::io::CONCURRENCY) {
                 claim.check_live().await?;
@@ -497,8 +470,9 @@ async fn prepare_destination(
                 {
                     return Err(WriterError::NamespaceExists);
                 }
-                crate::io::bounded(batch, |(path, relative, version)| {
-                    delete_stale(destination, store.as_ref(), &claim, path, relative, version)
+                crate::io::bounded(batch, |(path, _)| async {
+                    claim.check_live().await?;
+                    remove(store.as_ref(), path).await
                 })
                 .await?;
             }
@@ -813,9 +787,16 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             .map_err(|_| WriterError::StorageUnavailable)?;
         // The source may have removed a file of this version while Lance listed
         // the others; a version that is not whole is never published.
+        claim.check_live().await?;
         whole(&manifest, store.as_ref(), &root).await?;
 
         claim.check_live().await?;
+        if fyrr_reader::storage::head_in(store.as_ref(), &root)
+            .await?
+            .is_some()
+        {
+            return Err(WriterError::NamespaceExists);
+        }
         if carrying {
             carried
                 .write(
@@ -1173,22 +1154,63 @@ mod tests {
         assert!(store.head(&ns.clone().join(COPY_CLAIM)).await.is_err());
 
         // Reverse direction: if an in-flight `create_new` has written
-        // `identity/` and/or `policy/` without copy-only debris or an expired
-        // copy claim, `prepare_destination` refuses without deleting them and
-        // releases its own claim.
+        // `identity/` and/or `policy/` without copy-only debris,
+        // `prepare_destination` refuses without deleting them — even when
+        // taking over an expired copy claim — and releases its own claim.
         let id_file = Path::from(format!("{ns}/identity/1-abcd.json"));
         let policy_file = Path::from(format!("{ns}/policy/1-ef01.json"));
         store.put(&id_file, "{}".into()).await.unwrap();
         store.put(&policy_file, "{}".into()).await.unwrap();
+        for with_expired_claim in [false, true] {
+            if with_expired_claim {
+                store
+                    .put(
+                        &ns.clone().join(COPY_CLAIM),
+                        serde_json::to_vec(&expired).unwrap().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                prepare_destination(&config, store.clone(), &ns).await.err(),
+                Some(WriterError::NamespaceDeleting)
+            );
+            assert!(store.head(&id_file).await.is_ok());
+            assert!(store.head(&policy_file).await.is_ok());
+            assert!(store.head(&ns.clone().join(COPY_CLAIM)).await.is_err());
+        }
+        store.delete(&id_file).await.unwrap();
+        store.delete(&policy_file).await.unwrap();
+
+        // A fresh `.conditional-delete-probe-*` refuses copy, whereas one
+        // older than a full claim TTL is cleaned up so a crashed probe never
+        // wedges retries.
+        let probe_rel = ".conditional-delete-probe-999-1-0";
+        let probe_path = ns.clone().join(probe_rel);
+        store.put(&probe_path, "probe".into()).await.unwrap();
         assert_eq!(
             prepare_destination(&config, store.clone(), &ns).await.err(),
             Some(WriterError::NamespaceDeleting)
         );
-        assert!(store.head(&id_file).await.is_ok());
-        assert!(store.head(&policy_file).await.is_ok());
-        assert!(store.head(&ns.clone().join(COPY_CLAIM)).await.is_err());
-        store.delete(&id_file).await.unwrap();
-        store.delete(&policy_file).await.unwrap();
+        assert!(store.head(&probe_path).await.is_ok());
+        let probe_disk = root
+            .join("namespaces")
+            .join(&config.namespace.name)
+            .join(probe_rel);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&probe_disk)
+            .unwrap()
+            .set_modified(std::time::SystemTime::from(
+                fyrr_core::clock::now() - chrono::Duration::seconds(120),
+            ))
+            .unwrap();
+        let (claim_probe, keepalive_probe) = prepare_destination(&config, store.clone(), &ns)
+            .await
+            .unwrap();
+        keepalive_probe.stop().await.unwrap();
+        assert!(store.head(&probe_path).await.is_err());
+        claim_probe.release().await;
 
         // S3 5xx retry ambiguity: Create commits on storage, returns 412;
         // `acquire_copy_claim` adopts our own claim instead of returning `NamespaceDeleting`.
@@ -1211,11 +1233,9 @@ mod tests {
                 }
             }),
         );
-        let (mut adopted, took_over) =
-            acquire_copy_claim(&config.namespace.name, flaky.as_ref(), &ns)
-                .await
-                .unwrap();
-        assert!(!took_over);
+        let mut adopted = acquire_copy_claim(&config.namespace.name, flaky.as_ref(), &ns)
+            .await
+            .unwrap();
         assert!(store.head(&claim_path).await.is_ok());
         release_copy_claim(&config, store.as_ref(), &claim_path, &mut adopted).await;
         assert!(store.head(&claim_path).await.is_err());
