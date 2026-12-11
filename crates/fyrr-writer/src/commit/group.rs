@@ -1007,23 +1007,113 @@ mod tests {
 
         // 3. First-pub API path (`verified_fragments: None`): transient
         // unreadability inside `apply::content` returns `StorageUnavailable`
-        // for retry instead of routing to `unread`. Replacing the staged file
-        // with a directory yields `EISDIR` deterministically even as root.
+        // for retry instead of routing to `unread`.
+        #[derive(Debug)]
+        struct FailingGets;
+        #[derive(Debug)]
+        struct FailingGetsStore(std::sync::Arc<dyn object_store::ObjectStore>);
+        impl std::fmt::Display for FailingGetsStore {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "FailingGets({})", self.0)
+            }
+        }
+        #[async_trait::async_trait]
+        impl object_store::ObjectStore for FailingGetsStore {
+            async fn put_opts(
+                &self,
+                location: &object_store::path::Path,
+                payload: object_store::PutPayload,
+                opts: object_store::PutOptions,
+            ) -> object_store::Result<object_store::PutResult> {
+                self.0.put_opts(location, payload, opts).await
+            }
+            async fn put_multipart_opts(
+                &self,
+                location: &object_store::path::Path,
+                opts: object_store::PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+                self.0.put_multipart_opts(location, opts).await
+            }
+            async fn get_opts(
+                &self,
+                _location: &object_store::path::Path,
+                _options: object_store::GetOptions,
+            ) -> object_store::Result<object_store::GetResult> {
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "transient unavailable".into(),
+                })
+            }
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<
+                    'static,
+                    object_store::Result<object_store::path::Path>,
+                >,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+            {
+                self.0.delete_stream(locations)
+            }
+            fn list(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+            {
+                self.0.list(prefix)
+            }
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&object_store::path::Path>,
+            ) -> object_store::Result<object_store::ListResult> {
+                self.0.list_with_delimiter(prefix).await
+            }
+            async fn copy_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::CopyOptions,
+            ) -> object_store::Result<()> {
+                self.0.copy_opts(from, to, options).await
+            }
+            async fn rename_opts(
+                &self,
+                from: &object_store::path::Path,
+                to: &object_store::path::Path,
+                options: object_store::RenameOptions,
+            ) -> object_store::Result<()> {
+                self.0.rename_opts(from, to, options).await
+            }
+        }
+        impl lance::io::WrappingObjectStore for FailingGets {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: std::sync::Arc<dyn object_store::ObjectStore>,
+            ) -> std::sync::Arc<dyn object_store::ObjectStore> {
+                std::sync::Arc::new(FailingGetsStore(original))
+            }
+            fn wrap_paginated(
+                &self,
+                _store_prefix: &str,
+                original: std::sync::Arc<dyn object_store::list::PaginatedListStore>,
+            ) -> Option<std::sync::Arc<dyn object_store::list::PaginatedListStore>> {
+                Some(original)
+            }
+        }
+
         let api = fyrr_core::connector::API_SOURCE_ID;
-        let (api_env, api_path) =
-            staged_envelope(&config, staged_row(&config, api, "r1", "first")).await;
-        let api_file = dataset_dir.join(&api_path);
-        let saved_api = std::fs::read(&api_file).unwrap();
+        let (api_env, _) = staged_envelope(&config, staged_row(&config, api, "r1", "first")).await;
         let mut state = crate::apply::StepState::read(&config, &published, &[&api_env])
             .await
             .unwrap();
-        std::fs::remove_file(&api_file).unwrap();
-        std::fs::create_dir(&api_file).unwrap();
+        let failing = published
+            .with_object_store_wrappers([std::sync::Arc::new(FailingGets)
+                as std::sync::Arc<dyn lance::io::WrappingObjectStore>]);
         let mut rej = Vec::new();
         let mut written = crate::apply::Written::default();
         let err = crate::apply::content(
             &config,
-            &published,
+            &failing,
             &api_env,
             None,
             &mut state,
@@ -1032,120 +1122,200 @@ mod tests {
             &mut written,
         )
         .await;
-        std::fs::remove_dir(&api_file).unwrap();
-        std::fs::write(&api_file, saved_api).unwrap();
         assert_eq!(
             err.err().map(WriterError::as_str),
             Some("storage_unavailable")
         );
         assert!(rej.is_empty(), "{rej:?}");
 
-        // 4. Multi-group warm commit verifies a later group only after the
-        // earlier group commits (never reusing a pre-commit hash across an
-        // `apply_staged` write), both for `[X1, X2]` and `[X1, X2, Y]`.
+        // 4. Pinned scan refuses an object atomically replaced AFTER
+        // `verify_deferred` — both within a single `[X, Y]` step and across
+        // `[X1, X2]` conflict groups — even when the replacement is a valid
+        // readable Lance file carrying identical keys and source_revision.
+        let swap_atomic = |src: &std::path::Path, dst: &std::path::Path| {
+            let tmp = dst.with_extension("swap");
+            std::fs::copy(src, &tmp).unwrap();
+            std::fs::rename(&tmp, dst).unwrap();
+        };
         let head = lease.head().await.unwrap();
         let mut work = native::ContentWork::open(&config, &lease, &head, false)
             .await
             .unwrap();
-        let (x1, x1_path) = staged_envelope(&config, staged_row(&config, "g", "x", "v1")).await;
-        let (x2, x2_path) = staged_envelope(&config, staged_row(&config, "g", "x", "v2")).await;
-        let (_, x2_tampered) =
-            staged_envelope(&config, staged_row(&config, "g", "x", "tampered")).await;
-        let (x1, x2) = (chain_env(x1, "g", 1), chain_env(x2, "g", 2));
-        let mut cursor = 0;
+        let (x_ok, _) = staged_envelope(&config, staged_row(&config, "g", "x", "x-ok")).await;
+        let (y_ok, y_path) = staged_envelope(&config, staged_row(&config, "g", "y", "y-ok")).await;
+        let (_, y_tampered) =
+            staged_envelope(&config, staged_row(&config, "g", "y", "y-tampered")).await;
+        let (x_ok, y_ok) = (chain_env(x_ok, "g", 1), chain_env(y_ok, "g", 2));
         let mut step_rej = Vec::new();
         let mut step_def = crate::apply::DeferredFiles::default();
-        let batch_two = [&x1, &x2];
-        let (reads_step1, step1, frags1) = crate::prepare::STREAMED_DIGEST_READS
-            .scope(std::cell::RefCell::new(Vec::new()), async {
-                let (step, frags) = native::next_warm_step(
-                    &config,
-                    &lease,
-                    &batch_two,
-                    &mut cursor,
-                    false,
-                    &mut step_rej,
-                    &mut step_def,
-                )
-                .await
-                .unwrap();
-                let reads = crate::prepare::STREAMED_DIGEST_READS.with(|r| r.borrow().clone());
-                (reads, step, frags)
-            })
-            .await;
-        assert_eq!(step1.len(), 1);
-        assert!(reads_step1.iter().any(|p| p.ends_with(&x1_path)));
-        assert!(
-            !reads_step1.iter().any(|p| p.ends_with(&x2_path)),
-            "later group must not be hashed before earlier group commits: {reads_step1:?}"
-        );
-        work.apply_step(&step1, frags1, 9, &mut step_rej)
+        let mut pinned = BTreeMap::new();
+        {
+            let ds = work.dataset.as_ref().unwrap();
+            for env in [&x_ok, &y_ok] {
+                let v =
+                    crate::apply::verify_deferred(&config, ds, env, &mut step_rej, &mut step_def)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                pinned.insert(env.envelope_id.as_str(), v);
+            }
+        }
+        // Replace Y after both X and Y were verified, before `apply_step` scans.
+        swap_atomic(&dataset_dir.join(&y_tampered), &dataset_dir.join(&y_path));
+        work.apply_step(&[&x_ok, &y_ok], &mut pinned, 9, &mut step_rej)
             .await
             .unwrap();
-        // Swap X2's file after Step 1 committed with a readable file that has
-        // identical root_id/record_id/source_revision but tampered text.
-        std::fs::copy(dataset_dir.join(&x2_tampered), dataset_dir.join(&x2_path)).unwrap();
-        let (step2, _) = native::next_warm_step(
-            &config,
-            &lease,
-            &batch_two,
-            &mut cursor,
-            false,
-            &mut step_rej,
-            &mut step_def,
-        )
-        .await
-        .unwrap();
-        assert!(step2.is_empty(), "swapped X2 must be rejected after Step 1");
-        assert!(step_def.refused.contains(&x2.envelope_id));
-
-        // Same mid-commit swap when a non-conflicting Y follows X2 so X2 was
-        // peek-verified at the group boundary: peeked fragments are discarded
-        // and Step 2 re-verifies X2 fresh, rejecting the swap while applying Y.
-        let (p1, _) = staged_envelope(&config, staged_row(&config, "g2", "px", "p1")).await;
-        let (p2, p2_path) = staged_envelope(&config, staged_row(&config, "g2", "px", "p2")).await;
-        let (_, p2_tampered) =
-            staged_envelope(&config, staged_row(&config, "g2", "px", "p2-bad")).await;
-        let (py, _) = staged_envelope(&config, staged_row(&config, "g2", "py", "py-ok")).await;
-        let (p1, p2, py) = (
-            chain_env(p1, "g2", 1),
-            chain_env(p2, "g2", 2),
-            chain_env(py, "g2", 3),
+        assert!(pinned.is_empty());
+        assert!(
+            step_rej.contains(&y_ok.envelope_id),
+            "replaced Y must be rejected by pinned scan: {step_rej:?}"
         );
-        let batch_three = [&p1, &p2, &py];
-        let mut cursor3 = 0;
-        let mut rej3 = Vec::new();
-        let mut def3 = crate::apply::DeferredFiles::default();
-        let (s1, f1) = native::next_warm_step(
-            &config,
-            &lease,
-            &batch_three,
-            &mut cursor3,
-            false,
-            &mut rej3,
-            &mut def3,
-        )
-        .await
-        .unwrap();
-        assert_eq!(s1.len(), 1);
-        assert_eq!(s1[0].envelope_id, p1.envelope_id);
-        work.apply_step(&s1, f1, 9, &mut rej3).await.unwrap();
-        std::fs::copy(dataset_dir.join(&p2_tampered), dataset_dir.join(&p2_path)).unwrap();
-        let (s2, f2) = native::next_warm_step(
-            &config,
-            &lease,
-            &batch_three,
-            &mut cursor3,
-            false,
-            &mut rej3,
-            &mut def3,
-        )
-        .await
-        .unwrap();
-        assert!(def3.refused.contains(&p2.envelope_id));
-        assert_eq!(s2.len(), 1);
-        assert_eq!(s2[0].envelope_id, py.envelope_id);
-        work.apply_step(&s2, f2, 9, &mut rej3).await.unwrap();
+        assert!(!step_rej.contains(&x_ok.envelope_id));
+        let ds_after = work.dataset.as_ref().unwrap();
+        let mut scan_y = ds_after.scan();
+        scan_y.filter("root_id = 'y'").unwrap();
+        assert_eq!(scan_y.try_into_batch().await.unwrap().num_rows(), 0);
+        let mut scan_x = ds_after.scan();
+        scan_x.filter("root_id = 'x'").unwrap();
+        let rows_x = scan_x.try_into_batch().await.unwrap();
+        assert_eq!(rows_x.num_rows(), 1);
+        assert_eq!(
+            crate::apply::strings(&rows_x, "searchable_text")
+                .unwrap()
+                .value(0),
+            "x-ok"
+        );
+
+        // Multi-group swap: X1 and X2 share root `gx`; both are verified upfront,
+        // Group 1 writes X1, then X2 is replaced before Group 2 scans X2.
+        let (x1, _) = staged_envelope(&config, staged_row(&config, "g2", "gx", "v1")).await;
+        let (x2, x2_path) = staged_envelope(&config, staged_row(&config, "g2", "gx", "v2")).await;
+        let (_, x2_tampered) =
+            staged_envelope(&config, staged_row(&config, "g2", "gx", "v2-tampered")).await;
+        let (x1, x2) = (chain_env(x1, "g2", 1), chain_env(x2, "g2", 2));
+        let mut rej2 = Vec::new();
+        let mut def2 = crate::apply::DeferredFiles::default();
+        let mut pinned2 = BTreeMap::new();
+        {
+            let ds = work.dataset.as_ref().unwrap();
+            for env in [&x1, &x2] {
+                let v = crate::apply::verify_deferred(&config, ds, env, &mut rej2, &mut def2)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                pinned2.insert(env.envelope_id.as_str(), v);
+            }
+        }
+        work.apply_step(&[&x1], &mut pinned2, 9, &mut rej2)
+            .await
+            .unwrap();
+        swap_atomic(&dataset_dir.join(&x2_tampered), &dataset_dir.join(&x2_path));
+        work.apply_step(&[&x2], &mut pinned2, 9, &mut rej2)
+            .await
+            .unwrap();
+        assert!(pinned2.is_empty());
+        assert!(
+            rej2.contains(&x2.envelope_id),
+            "replaced X2 must be rejected after Group 1: {rej2:?}"
+        );
+        let mut scan_gx = work.dataset.as_ref().unwrap().scan();
+        scan_gx.filter("root_id = 'gx'").unwrap();
+        let rows_gx = scan_gx.try_into_batch().await.unwrap();
+        assert_eq!(rows_gx.num_rows(), 1);
+        assert_eq!(
+            crate::apply::strings(&rows_gx, "searchable_text")
+                .unwrap()
+                .value(0),
+            "v1"
+        );
+
+        // 5. Warm API commits reject tampered conditional envelopes BEFORE
+        // grouping and keep conflict keys across conditional boundaries,
+        // matching `main`'s Update transaction boundaries.
+        let mut api_config = config.clone();
+        api_config.namespace.settings.write_api = Some(fyrr_core::config::WriteApiSettings {
+            text_attribute: "text".into(),
+            open: true,
+        });
+        let api_env_for = |mut env: PreparedEnvelope, seq: u64, cond: bool| {
+            env.source_id = api.into();
+            env.sequence = seq;
+            if cond && let EnvelopePayload::Content(p) = &mut env.payload {
+                p.documents[0].expected_prior_revision = Some("rev-0".into());
+            }
+            env.envelope_id = fyrr_core::envelope::leased_envelope_id(
+                &env.namespace,
+                api,
+                env.kind,
+                seq,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            env
+        };
+        let (ax, _) = staged_envelope(&api_config, staged_row(&api_config, api, "ax", "x")).await;
+        let (ay_bad, ay_bad_path) =
+            staged_envelope(&api_config, staged_row(&api_config, api, "ay", "y")).await;
+        let (az, _) = staged_envelope(&api_config, staged_row(&api_config, api, "az", "z")).await;
+        std::fs::remove_file(dataset_dir.join(&ay_bad_path)).unwrap();
+        let (ax, ay_bad, az) = (
+            api_env_for(ax, 1, false),
+            api_env_for(ay_bad, 2, true),
+            api_env_for(az, 3, false),
+        );
+        let mut work_a = native::ContentWork::open(&api_config, &lease, &head, false)
+            .await
+            .unwrap();
+        let before_a = work_a.lineage.transactions.len();
+        let (mut rej_a, mut def_a) = (Vec::new(), crate::apply::DeferredFiles::default());
+        work_a
+            .apply_groups(&[], &[&ax, &ay_bad, &az], 10, &mut rej_a, Some(&mut def_a))
+            .await
+            .unwrap();
+        assert_eq!(rej_a, vec![ay_bad.envelope_id.clone()]);
+        assert_eq!(work_a.lineage.transactions.len() - before_a, 1);
+
+        let (bx1, _) = staged_envelope(&api_config, staged_row(&api_config, api, "bx", "1")).await;
+        let (by, _) = staged_envelope(&api_config, staged_row(&api_config, api, "by", "y")).await;
+        let (bz, _) = staged_envelope(&api_config, staged_row(&api_config, api, "bz", "z")).await;
+        let (bx2, _) = staged_envelope(&api_config, staged_row(&api_config, api, "bx", "2")).await;
+        let (mut bx1, by, bz, mut bx2) = (
+            api_env_for(bx1, 4, false),
+            api_env_for(by, 5, true),
+            api_env_for(bz, 6, false),
+            api_env_for(bx2, 7, false),
+        );
+        if let EnvelopePayload::Content(p) = &mut bx1.payload {
+            p.documents[0].revision_order = Some(1);
+        }
+        if let EnvelopePayload::Content(p) = &mut bx2.payload {
+            p.documents[0].intent = DocumentIntent::Delete;
+            p.documents[0].records = 0;
+            p.documents[0].source_revision = Some("rev-2".into());
+            p.documents[0].revision_order = Some(2);
+            p.fragments.clear();
+        }
+        let mut work_b = native::ContentWork::open(&api_config, &lease, &head, false)
+            .await
+            .unwrap();
+        let before_b = work_b.lineage.transactions.len();
+        let (mut rej_b, mut def_b) = (Vec::new(), crate::apply::DeferredFiles::default());
+        work_b
+            .apply_groups(
+                &[],
+                &[&bx1, &by, &bz, &bx2],
+                11,
+                &mut rej_b,
+                Some(&mut def_b),
+            )
+            .await
+            .unwrap();
+        // `by` fails its expected_prior_revision check (refused, 0 rows written,
+        // no Update), while `bx1`, `bz`, and `bx2` stay in three separate Updates
+        // so `bz` and `bx2` are never merged across the conflict with `bx1`.
+        assert_eq!(rej_b, vec![by.envelope_id.clone()]);
+        assert_eq!(work_b.lineage.transactions.len() - before_b, 3);
 
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();

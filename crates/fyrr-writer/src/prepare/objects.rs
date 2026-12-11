@@ -129,18 +129,42 @@ tokio::task_local! {
     pub(crate) static STREAMED_DIGEST_READS: std::cell::RefCell<Vec<String>>;
 }
 
-/// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
-/// read with one `GET` and hashed part by part. A read that ends before the length the `GET` answered
-/// fails, as a whole read of it did.
-pub(crate) async fn streamed_digest(
+/// Object-store identity captured from the `GET` that computed a staged file's
+/// digest, used to pin subsequent reads to the exact same object version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectPin {
+    pub(crate) e_tag: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) size: u64,
+}
+
+/// The digest ([`fyrr_core::pages`]), length, and version identity of the
+/// object at `location`, read with one `GET` and hashed part by part. A read
+/// that ends before the length the `GET` answered fails, as a whole read did.
+pub(crate) async fn streamed_digest_pinned(
     store: &dyn ObjectStore,
     location: &Path,
-) -> object_store::Result<(String, u64)> {
+) -> object_store::Result<(String, u64, ObjectPin)> {
     use futures::TryStreamExt;
     #[cfg(test)]
     let _ = STREAMED_DIGEST_READS.try_with(|reads| reads.borrow_mut().push(location.to_string()));
     let read = store.get(location).await?;
     let expected = read.range.end - read.range.start;
+    if read.range.start != 0 || expected != read.meta.size {
+        return Err(object_store::Error::Generic {
+            store: "fyrr staged file",
+            source: format!(
+                "unexpected range {:?} for {} byte object",
+                read.range, read.meta.size
+            )
+            .into(),
+        });
+    }
+    let pin = ObjectPin {
+        e_tag: read.meta.e_tag.clone(),
+        version: read.meta.version.clone(),
+        size: expected,
+    };
     let short = |read: u64| object_store::Error::Generic {
         store: "fyrr staged file",
         source: format!("{read} of {expected} bytes read").into(),
@@ -189,5 +213,15 @@ pub(crate) async fn streamed_digest(
     if read != expected {
         return Err(short(read));
     }
-    Ok((digest, read))
+    Ok((digest, read, pin))
+}
+
+/// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
+/// read with one `GET` and hashed part by part.
+pub(crate) async fn streamed_digest(
+    store: &dyn ObjectStore,
+    location: &Path,
+) -> object_store::Result<(String, u64)> {
+    let (digest, size, _) = streamed_digest_pinned(store, location).await?;
+    Ok((digest, size))
 }

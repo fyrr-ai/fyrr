@@ -106,34 +106,29 @@ impl<'a> ContentWork<'a> {
             }
         }
         // On a warm commit (`deferred` is `Some` and `dataset` is `Some`),
-        // form and verify one `apply_staged` step at a time so no later step's
-        // staged file is verified before an earlier step commits, while keeping
-        // row scanning per-envelope inside `StepState::runs`.
-        if self.dataset.is_some()
-            && let Some(deferred) = deferred
+        // verify each content envelope's staged files before forming conflict
+        // groups and API steps so invalid/unread envelopes never alter group or
+        // step boundaries, while pinning every verified file's `(e_tag,
+        // version, size)` so Lance's scan refuses any object replaced later.
+        let mut verified_fragments = BTreeMap::new();
+        let verified_content: Vec<&PreparedEnvelope> = if let (Some(ds), Some(deferred)) =
+            (&self.dataset, deferred)
         {
-            let api = config.namespace.settings.write_api.is_some();
-            let mut cursor = 0;
-            while cursor < content_envelopes.len() {
-                let (step, verified_fragments) = next_warm_step(
-                    config,
-                    lease,
-                    content_envelopes,
-                    &mut cursor,
-                    api,
-                    rejected,
-                    deferred,
-                )
-                .await?;
-                if step.is_empty() {
-                    continue;
+            let mut kept = Vec::with_capacity(content_envelopes.len());
+            for &envelope in content_envelopes {
+                lease.head().await?;
+                if let Some(verified) =
+                    crate::apply::verify_deferred(config, ds, envelope, rejected, deferred).await?
+                {
+                    verified_fragments.insert(envelope.envelope_id.as_str(), verified);
+                    kept.push(envelope);
                 }
-                self.apply_step(&step, verified_fragments, sequence, rejected)
-                    .await?;
             }
-            return Ok(());
-        }
-        let groups = super::accept::content_groups(content_envelopes);
+            kept
+        } else {
+            content_envelopes.to_vec()
+        };
+        let groups = super::accept::content_groups(&verified_content);
         let mut created = false;
         for group in groups {
             if group.is_empty() {
@@ -148,7 +143,7 @@ impl<'a> ContentWork<'a> {
             if self.dataset.is_some() {
                 let api = config.namespace.settings.write_api.is_some();
                 for step in api_steps(&group, api) {
-                    self.apply_step(step, BTreeMap::new(), sequence, rejected)
+                    self.apply_step(step, &mut verified_fragments, sequence, rejected)
                         .await?;
                 }
                 continue;
@@ -186,6 +181,7 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(fragments).await?;
             }
         }
+        debug_assert!(verified_fragments.is_empty());
         // Every request of a first publication was refused: nothing exists to
         // publish, as when a first bulk is rejected.
         if created
@@ -200,7 +196,7 @@ impl<'a> ContentWork<'a> {
     pub(super) async fn apply_step(
         &mut self,
         step: &[&PreparedEnvelope],
-        mut verified_fragments: BTreeMap<&str, Vec<lance::table::format::Fragment>>,
+        verified_fragments: &mut BTreeMap<&str, crate::apply::VerifiedFragments>,
         sequence: u64,
         rejected: &mut Vec<String>,
     ) -> Result<()> {
@@ -238,7 +234,6 @@ impl<'a> ContentWork<'a> {
                 fragments.extend(rows);
             }
         }
-        debug_assert!(verified_fragments.is_empty());
         roots.retain(|_, roots| !roots.is_empty());
         let keys = roots
             .iter()
@@ -401,113 +396,6 @@ impl<'a> ContentWork<'a> {
         }
         Ok(())
     }
-}
-
-pub(super) type WarmStep<'a> = (
-    Vec<&'a PreparedEnvelope>,
-    BTreeMap<&'a str, Vec<lance::table::format::Fragment>>,
-);
-
-/// Builds the next warm `apply_staged` step from `content_envelopes[*cursor..]`,
-/// verifying each envelope's staged files only as its own step is about to run.
-/// Never carries a verified `Fragment` across an `apply_staged` commit: if a
-/// root-conflicting boundary envelope is peek-verified to see whether a later
-/// non-conflicting envelope can stay in the current step, a valid peek result
-/// is discarded so the next step verifies it fresh after this step commits.
-pub(super) async fn next_warm_step<'a>(
-    config: &Config,
-    lease: &LeaseGuard,
-    content_envelopes: &[&'a PreparedEnvelope],
-    cursor: &mut usize,
-    api: bool,
-    rejected: &mut Vec<String>,
-    deferred: &mut crate::apply::DeferredFiles,
-) -> Result<WarmStep<'a>> {
-    let mut step = Vec::new();
-    let mut verified_fragments = BTreeMap::new();
-    let mut keys = std::collections::BTreeSet::<(&str, &str)>::new();
-    while *cursor < content_envelopes.len() {
-        let envelope = content_envelopes[*cursor];
-        let EnvelopePayload::Content(payload) = &envelope.payload else {
-            *cursor += 1;
-            continue;
-        };
-        let env_reads_stored = api && reads_stored(envelope);
-        if step.is_empty() {
-            *cursor += 1;
-            lease.head().await?;
-            let Some(fragments) =
-                crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
-            else {
-                continue;
-            };
-            verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
-            step.push(envelope);
-            if env_reads_stored {
-                break;
-            }
-            keys.extend(
-                payload
-                    .documents
-                    .iter()
-                    .map(|d| (envelope.source_id.as_str(), d.root_id.as_str())),
-            );
-            continue;
-        }
-        if env_reads_stored {
-            break;
-        }
-        let root_conflicts = payload
-            .documents
-            .iter()
-            .any(|d| keys.contains(&(envelope.source_id.as_str(), d.root_id.as_str())));
-        if !root_conflicts {
-            *cursor += 1;
-            lease.head().await?;
-            if let Some(fragments) =
-                crate::apply::verify_deferred(config, envelope, rejected, deferred).await?
-            {
-                keys.extend(
-                    payload
-                        .documents
-                        .iter()
-                        .map(|d| (envelope.source_id.as_str(), d.root_id.as_str())),
-                );
-                verified_fragments.insert(envelope.envelope_id.as_str(), fragments);
-                step.push(envelope);
-            }
-            continue;
-        }
-        // Only peek-verify a root-conflicting boundary envelope if a later
-        // envelope before the next `reads_stored` barrier could still join this
-        // step when the boundary envelope is invalid/unread.
-        let later_can_join = content_envelopes[*cursor + 1..]
-            .iter()
-            .take_while(|later| !(api && reads_stored(later)))
-            .any(|later| {
-                let EnvelopePayload::Content(p) = &later.payload else {
-                    return false;
-                };
-                !p.documents
-                    .iter()
-                    .any(|d| keys.contains(&(later.source_id.as_str(), d.root_id.as_str())))
-            });
-        if !later_can_join {
-            break;
-        }
-        lease.head().await?;
-        if crate::apply::verify_deferred(config, envelope, rejected, deferred)
-            .await?
-            .is_none()
-        {
-            *cursor += 1;
-            continue;
-        }
-        // Valid boundary envelope: leave `*cursor` here and discard the peeked
-        // fragments so the next step verifies them fresh after this step commits.
-        break;
-    }
-    Ok((step, verified_fragments))
 }
 
 /// The changes of a group: one for a connector group; for the API, one for

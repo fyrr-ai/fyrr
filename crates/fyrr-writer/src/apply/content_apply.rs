@@ -153,25 +153,28 @@ pub(crate) struct DeferredFiles {
     pub(crate) refused: Vec<String>,
 }
 
-/// Verifies the staged files of one content `envelope` on a warm commit whose
-/// `accept::refusal` skipped `verify_files`. Runs before conflict grouping,
-/// `check_table`, and `same_profile` (matching `refusal` -> `content` ordering
-/// on a first publication) without buffering Arrow batches across steps.
+/// Verifies the staged files of one content `envelope` through `dataset`'s
+/// `ObjectStore` on a warm commit whose `accept::refusal` skipped
+/// `verify_files`. Runs before conflict grouping, `check_table`, and
+/// `same_profile` (matching `refusal` -> `content` ordering on a first
+/// publication) and captures each file's `(e_tag, version, size)` pin so
+/// [`content`] binds its Lance scan to the exact verified object version.
 ///
 /// An API write's transient `StorageUnavailable` is recorded in
-/// `deferred.unread`, and any `verify_files` refusal is recorded in both
-/// `rejected` and `deferred.refused`.
+/// `deferred.unread`, and any other refusal is recorded in both `rejected` and
+/// `deferred.refused`.
 pub(crate) async fn verify_deferred(
     config: &Config,
+    dataset: &Dataset,
     envelope: &PreparedEnvelope,
     rejected: &mut Vec<String>,
     deferred: &mut DeferredFiles,
-) -> Result<Option<Vec<Fragment>>> {
+) -> Result<Option<super::VerifiedFragments>> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    match verify_files(config, envelope, payload, false).await {
-        Ok(fragments) => Ok(Some(fragments)),
+    match super::verify_files_in(dataset, envelope, payload, false).await {
+        Ok(verified) => Ok(Some(verified)),
         Err(error)
             if error.is_storage_unavailable()
                 && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>
@@ -190,19 +193,20 @@ pub(crate) async fn verify_deferred(
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// are not copied; native delete vectors and new fragments share one Update.
-/// `verified_fragments` carries fragments already bound by [`verify_deferred`]
-/// on a warm commit; when `None` (a first publication or direct call), this
-/// call runs [`verified_staged`] and propagates `StorageUnavailable` to retry.
-/// A refusal of the envelope adds its ID to `rejected` and gives no rows; the
-/// documents it replaces and those its filters may write in place of a change
-/// are added to `written`. Returns the roots it changes, the fragments of their
-/// new rows and whether it narrows who reads them.
+/// `verified_fragments` carries fragments and object-version pins already bound
+/// by [`verify_deferred`] on a warm commit; when `None` (a first publication or
+/// direct call), this call runs [`verified_staged`] and propagates
+/// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
+/// `rejected` and gives no rows; the documents it replaces and those its
+/// filters may write in place of a change are added to `written`. Returns the
+/// roots it changes, the fragments of their new rows and whether it narrows who
+/// reads them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
-    verified_fragments: Option<Vec<Fragment>>,
+    verified_fragments: Option<super::VerifiedFragments>,
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
@@ -217,9 +221,9 @@ pub(crate) async fn content(
         return Ok((Vec::new(), Vec::new(), false));
     }
     let staged_res = match verified_fragments {
-        Some(fragments) => {
+        Some(verified) => {
             super::staged::verified_staged_fragments(
-                config, dataset, envelope, payload, fragments, false,
+                config, dataset, envelope, payload, verified, false,
             )
             .await
         }

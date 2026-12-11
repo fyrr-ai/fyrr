@@ -24,7 +24,10 @@ use objects::DIGEST_CHUNK_BYTES;
 #[cfg(test)]
 pub(crate) use objects::STREAMED_DIGEST_READS;
 pub use objects::put_immutable;
-pub(crate) use objects::{bind_files, generation_object, put_generation, streamed_digest};
+pub(crate) use objects::{
+    ObjectPin, bind_files, generation_object, put_generation, streamed_digest,
+    streamed_digest_pinned,
+};
 use page::content_page;
 pub(crate) use page::texts_to_embed;
 pub(crate) use permissions::PermissionRepeats;
