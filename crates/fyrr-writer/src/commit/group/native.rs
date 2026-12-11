@@ -111,23 +111,30 @@ impl<'a> ContentWork<'a> {
         // step boundaries, while pinning every verified file's `(e_tag,
         // version, size)` so Lance's scan refuses any object replaced later.
         let mut verified_fragments = BTreeMap::new();
-        let verified_content: Vec<&PreparedEnvelope> = if let (Some(ds), Some(deferred)) =
-            (&self.dataset, deferred)
-        {
-            let mut kept = Vec::with_capacity(content_envelopes.len());
-            for &envelope in content_envelopes {
-                lease.head().await?;
-                if let Some(verified) =
-                    crate::apply::verify_deferred(config, ds, envelope, rejected, deferred).await?
-                {
-                    verified_fragments.insert(envelope.envelope_id.as_str(), verified);
-                    kept.push(envelope);
+        let verified_content: Vec<&PreparedEnvelope> =
+            if let (Some(ds), Some(deferred)) = (&self.dataset, deferred) {
+                let mut scratch = crate::apply::StagedScratch::default();
+                let mut kept = Vec::with_capacity(content_envelopes.len());
+                for &envelope in content_envelopes {
+                    lease.head().await?;
+                    if let Some(verified) = crate::apply::verify_deferred(
+                        config,
+                        ds,
+                        envelope,
+                        &mut scratch,
+                        rejected,
+                        deferred,
+                    )
+                    .await?
+                    {
+                        verified_fragments.insert(envelope.envelope_id.as_str(), verified);
+                        kept.push(envelope);
+                    }
                 }
-            }
-            kept
-        } else {
-            content_envelopes.to_vec()
-        };
+                kept
+            } else {
+                content_envelopes.to_vec()
+            };
         let groups = super::accept::content_groups(&verified_content);
         let mut created = false;
         for group in groups {

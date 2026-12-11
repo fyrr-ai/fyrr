@@ -167,14 +167,18 @@ pub(crate) async fn verify_deferred(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    scratch: &mut super::StagedScratch,
     rejected: &mut Vec<String>,
     deferred: &mut DeferredFiles,
 ) -> Result<Option<super::VerifiedFragments>> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    match super::verify_files_in(config, dataset, envelope, payload, false).await {
+    match super::verify_files_in(config, dataset, envelope, payload, false, scratch).await {
         Ok(verified) => Ok(Some(verified)),
+        // Local scratch exhaustion or I/O failure must abort and retry the
+        // commit tick rather than permanently rejecting a valid envelope.
+        Err(error) if error == crate::scratch::ERROR => Err(WriterError::StorageUnavailable),
         Err(error)
             if error.is_storage_unavailable()
                 && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>

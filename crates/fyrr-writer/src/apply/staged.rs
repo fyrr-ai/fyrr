@@ -112,22 +112,58 @@ pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -
     }
     Ok(())
 }
+/// Single shared unlinked scratch file for one commit batch's staged byte
+/// copies, so verifying many envelopes holds at most one file descriptor total.
+#[derive(Debug, Default)]
+pub(crate) struct StagedScratch {
+    file: Option<Arc<std::fs::File>>,
+    next_offset: u64,
+}
+
+impl StagedScratch {
+    async fn file(&mut self, config: &Config) -> Result<Arc<std::fs::File>> {
+        if let Some(file) = &self.file {
+            return Ok(file.clone());
+        }
+        let scratch_config = config.clone();
+        let file =
+            tokio::task::spawn_blocking(move || crate::scratch::unlinked_file(&scratch_config))
+                .await
+                .map_err(|_| crate::scratch::ERROR)?
+                .map_err(|_| crate::scratch::ERROR)?;
+        let file = Arc::new(file);
+        self.file = Some(file.clone());
+        Ok(file)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_file(file: std::fs::File) -> Self {
+        Self {
+            file: Some(Arc::new(file)),
+            next_offset: 0,
+        }
+    }
+}
+
 /// Verified staged file pin: maps a content-addressed virtual Lance path back
 /// to the real storage location together with the exact object identity and
-/// unlinked private copy captured by the digest `GET`.
+/// byte slice in the commit's shared unlinked scratch copy.
 #[derive(Debug)]
 struct PinnedFile {
     real_location: Path,
     pin: ObjectPin,
     verified: Arc<std::fs::File>,
+    copy_offset: u64,
 }
 
 /// Staged Lance fragments together with per-file version pins and verified byte
-/// copies captured by the `GET` that checked their digests. Each fragment's
-/// data-file path is aliased to `<digest-hex>-<name>` so Lance's session
-/// `FileMetadataCache` cannot serve metadata cached from another version of the
-/// same storage path, while [`PinnedReads`] translates requests back to the
-/// real storage path and verifies metadata and bytes on every read.
+/// slices captured by the `GET` that checked their digests. Each fragment's
+/// data-file path is aliased to `<digest-hex>..<name>` (which `staged_name`
+/// rejects, keeping the virtual namespace strictly disjoint from real staged
+/// files) so Lance's session `FileMetadataCache` cannot serve metadata cached
+/// from another version of the same storage path, while [`PinnedReads`]
+/// translates requests back to the real storage path and verifies metadata and
+/// bytes on every read.
 #[derive(Debug)]
 pub(crate) struct VerifiedFragments {
     fragments: Vec<Fragment>,
@@ -136,15 +172,16 @@ pub(crate) struct VerifiedFragments {
 
 /// Verifies `payload`'s staged files through `dataset`'s own `ObjectStore` and
 /// returns aliased fragments along with each file's `(e_tag, version, size)`
-/// pin and unlinked verified copy so [`verified_staged_fragments`] binds the
-/// Lance scan to the exact verified object bytes and isolates
-/// `FileMetadataCache` by digest.
+/// pin and verified slice inside `scratch`. Returns [`crate::scratch::ERROR`]
+/// on any local scratch failure (so callers retry rather than rejecting a
+/// valid connector envelope).
 pub(crate) async fn verify_files_in(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
     retry: bool,
+    scratch: &mut StagedScratch,
 ) -> Result<VerifiedFragments> {
     let mut fragments = check_fragments(payload)?;
     let store = dataset
@@ -164,22 +201,26 @@ pub(crate) async fn verify_files_in(
                 return Err(WriterError::ChangedRowsInvalid);
             };
             let real_location = data_dir.clone().join(name);
-            let scratch_config = config.clone();
-            let copy =
-                tokio::task::spawn_blocking(move || crate::scratch::unlinked_file(&scratch_config))
-                    .await
-                    .map_err(|_| unread(envelope, retry))?
-                    .map_err(|_| unread(envelope, retry))?;
-            let (file_digest, size_bytes, pin, copy) =
-                crate::prepare::streamed_digest_pinned(store.as_ref(), &real_location, Some(copy))
-                    .await
-                    .map_err(|error| match error {
-                        object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
-                        _ => unread(envelope, retry),
-                    })?;
-            let Some(copy) = copy else {
-                return Err(unread(envelope, retry));
-            };
+            let copy_file = scratch.file(config).await?;
+            let copy_offset = scratch.next_offset;
+            let (file_digest, size_bytes, pin) = crate::prepare::streamed_digest_pinned(
+                store.as_ref(),
+                &real_location,
+                Some((copy_file.clone(), copy_offset)),
+            )
+            .await
+            .map_err(|error| match error {
+                object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
+                object_store::Error::Generic { store, .. }
+                    if store == crate::prepare::SCRATCH_COPY_STORE =>
+                {
+                    crate::scratch::ERROR
+                }
+                _ => unread(envelope, retry),
+            })?;
+            scratch.next_offset = copy_offset
+                .checked_add(size_bytes)
+                .ok_or(crate::scratch::ERROR)?;
             // Fail closed if storage returns neither an ETag nor a version ID,
             // since conditional requests could not be bound to the verified version.
             if pin.e_tag.is_none() && pin.version.is_none() {
@@ -191,16 +232,26 @@ pub(crate) async fn verify_files_in(
                 size_bytes,
                 digest: file_digest.clone(),
             });
-            verified_files.push((name.to_owned(), real_location, file_digest, pin, copy));
+            verified_files.push((
+                name.to_owned(),
+                real_location,
+                file_digest,
+                pin,
+                copy_file,
+                copy_offset,
+            ));
         }
         if files != fragment.files || fragment.digest != fyrr_reader::embedding::digest(&bound) {
             return Err(WriterError::ChangedRowsInvalid);
         }
-        for (lance_file, (name, real_location, file_digest, pin, copy)) in
+        for (lance_file, (name, real_location, file_digest, pin, copy_file, copy_offset)) in
             lance_fragment.files.iter_mut().zip(verified_files)
         {
             let hex = file_digest.strip_prefix("sha256:").unwrap_or(&file_digest);
-            let virtual_name = format!("{hex}-{name}");
+            // `staged_name` rejects any name containing `..`, so `<hex>..<name>`
+            // is strictly disjoint from all real staged data paths while
+            // remaining a valid single `PathPart` segment for Lance's cache key.
+            let virtual_name = format!("{hex}..{name}");
             let virtual_location = data_dir.clone().join(virtual_name.as_str());
             if let Some(previous) = pins.get(&virtual_location) {
                 if previous.real_location != real_location || previous.pin != pin {
@@ -212,7 +263,8 @@ pub(crate) async fn verify_files_in(
                     PinnedFile {
                         real_location,
                         pin,
-                        verified: Arc::new(copy),
+                        verified: copy_file,
+                        copy_offset,
                     },
                 );
             }
@@ -342,7 +394,12 @@ impl ObjectStore for PinnedReadsStore {
             });
         }
         let verified = pinned.verified.clone();
-        let offset = range.start;
+        let offset = pinned.copy_offset.checked_add(range.start).ok_or_else(|| {
+            object_store::Error::Generic {
+                store: crate::prepare::SCRATCH_COPY_STORE,
+                source: "staged scratch copy offset overflow".into(),
+            }
+        })?;
         let location_str = location.to_string();
         let matched = tokio::task::spawn_blocking(move || {
             use std::os::unix::fs::FileExt;
@@ -350,14 +407,14 @@ impl ObjectStore for PinnedReadsStore {
             verified
                 .read_exact_at(&mut expected, offset)
                 .map_err(|error| object_store::Error::Generic {
-                    store: "fyrr staged copy",
+                    store: crate::prepare::SCRATCH_COPY_STORE,
                     source: Box::new(error),
                 })?;
             Ok::<_, object_store::Error>((expected.as_slice() == bytes.as_ref(), bytes))
         })
         .await
         .map_err(|error| object_store::Error::Generic {
-            store: "fyrr staged copy",
+            store: crate::prepare::SCRATCH_COPY_STORE,
             source: Box::new(error),
         })??;
         let (same, bytes) = matched;
@@ -471,9 +528,40 @@ fn is_precondition(error: &lance::Error) -> bool {
     }
 }
 
+fn is_scratch_copy_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
+            return is_scratch_copy_error(lance_err);
+        }
+        if let Some(object_store::Error::Generic { store, .. }) =
+            err.downcast_ref::<object_store::Error>()
+            && *store == crate::prepare::SCRATCH_COPY_STORE
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn is_scratch_copy_error(error: &lance::Error) -> bool {
+    match error {
+        lance::Error::IO { source, .. } => is_scratch_copy_cause(source.as_ref()),
+        lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
+            is_scratch_copy_cause(error.as_ref())
+        }
+        lance::Error::Shared { source } => is_scratch_copy_error(source),
+        _ => std::error::Error::source(error).is_some_and(is_scratch_copy_cause),
+    }
+}
+
 fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> WriterError {
+    // Local scratch-copy failure: abort and retry the tick rather than rejecting.
+    if is_scratch_copy_error(&error) {
+        WriterError::StorageUnavailable
     // Deleted or replaced after its digest was verified: refuse this envelope alone.
-    if crate::commit::is_not_found(&error) || is_precondition(&error) {
+    } else if crate::commit::is_not_found(&error) || is_precondition(&error) {
         WriterError::ChangedRowsInvalid
     } else {
         unread(envelope, retry)
@@ -556,7 +644,16 @@ pub(crate) async fn verified_staged(
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    let verified = verify_files_in(config, dataset, envelope, payload, retry).await?;
+    let mut scratch = StagedScratch::default();
+    let verified = verify_files_in(config, dataset, envelope, payload, retry, &mut scratch)
+        .await
+        .map_err(|error| {
+            if error == crate::scratch::ERROR {
+                WriterError::StorageUnavailable
+            } else {
+                error
+            }
+        })?;
     verified_staged_fragments(config, dataset, envelope, payload, verified, retry).await
 }
 
@@ -862,7 +959,7 @@ mod tests {
         let mut copy_file = crate::scratch::unlinked_file(&config).unwrap();
         std::io::Write::write_all(&mut copy_file, b"hello").unwrap();
         let copy_file = Arc::new(copy_file);
-        let virt = Path::from("data/hex-a.lance");
+        let virt = Path::from("data/hex..a.lance");
         let real = Path::from("data/a.lance");
 
         // With ETag + version: request omits `options.version`, still checks `meta.version`.
@@ -884,6 +981,7 @@ mod tests {
                     size: 5,
                 },
                 verified: copy_file.clone(),
+                copy_offset: 0,
             },
         );
         let pinned_store = PinnedReadsStore {
@@ -933,6 +1031,7 @@ mod tests {
                     size: 5,
                 },
                 verified: copy_file,
+                copy_offset: 0,
             },
         );
         let pinned_ver_only = PinnedReadsStore {

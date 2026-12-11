@@ -25,7 +25,7 @@ use objects::DIGEST_CHUNK_BYTES;
 pub(crate) use objects::STREAMED_DIGEST_READS;
 pub use objects::put_immutable;
 pub(crate) use objects::{
-    ObjectPin, bind_files, generation_object, put_generation, streamed_digest,
+    ObjectPin, SCRATCH_COPY_STORE, bind_files, generation_object, put_generation, streamed_digest,
     streamed_digest_pinned,
 };
 use page::content_page;

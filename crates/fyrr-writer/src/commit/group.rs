@@ -1151,12 +1151,19 @@ mod tests {
         let mut pinned = BTreeMap::new();
         {
             let ds = work.dataset.as_ref().unwrap();
+            let mut scratch = crate::apply::StagedScratch::default();
             for env in [&x_ok, &y_ok] {
-                let v =
-                    crate::apply::verify_deferred(&config, ds, env, &mut step_rej, &mut step_def)
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let v = crate::apply::verify_deferred(
+                    &config,
+                    ds,
+                    env,
+                    &mut scratch,
+                    &mut step_rej,
+                    &mut step_def,
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 pinned.insert(env.envelope_id.as_str(), v);
             }
         }
@@ -1198,11 +1205,19 @@ mod tests {
         let mut pinned2 = BTreeMap::new();
         {
             let ds = work.dataset.as_ref().unwrap();
+            let mut scratch = crate::apply::StagedScratch::default();
             for env in [&x1, &x2] {
-                let v = crate::apply::verify_deferred(&config, ds, env, &mut rej2, &mut def2)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let v = crate::apply::verify_deferred(
+                    &config,
+                    ds,
+                    env,
+                    &mut scratch,
+                    &mut rej2,
+                    &mut def2,
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 pinned2.insert(env.envelope_id.as_str(), v);
             }
         }
@@ -1344,11 +1359,18 @@ mod tests {
         let mut pinned_ip = BTreeMap::new();
         {
             let ds = work_ip.dataset.as_ref().unwrap();
-            let v =
-                crate::apply::verify_deferred(&api_config, ds, &ip_env, &mut rej_ip, &mut def_ip)
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let mut scratch = crate::apply::StagedScratch::default();
+            let v = crate::apply::verify_deferred(
+                &api_config,
+                ds,
+                &ip_env,
+                &mut scratch,
+                &mut rej_ip,
+                &mut def_ip,
+            )
+            .await
+            .unwrap()
+            .unwrap();
             pinned_ip.insert(ip_env.envelope_id.as_str(), v);
         }
         {
@@ -1418,6 +1440,34 @@ mod tests {
                 .unwrap()
                 .value(0),
             "beta-2"
+        );
+
+        // 8. Local scratch failure (e.g. unwritable scratch fd / ENOSPC) on a
+        // valid connector envelope aborts with retryable `StorageUnavailable`
+        // instead of rejecting the connector envelope with `ChangedRowsInvalid`.
+        let (sc_env, _) = staged_envelope(&config, staged_row(&config, "sc", "sr", "valid")).await;
+        let sc_env = chain_env(sc_env, "sc", 1);
+        let ro_null = std::fs::File::open("/dev/null").unwrap();
+        let mut bad_scratch = crate::apply::StagedScratch::from_file(ro_null);
+        let (mut sc_rej, mut sc_def) = (Vec::new(), crate::apply::DeferredFiles::default());
+        let sc_err = crate::apply::verify_deferred(
+            &config,
+            &shared_ds,
+            &sc_env,
+            &mut bad_scratch,
+            &mut sc_rej,
+            &mut sc_def,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(sc_err, WriterError::StorageUnavailable);
+        assert!(sc_rej.is_empty(), "{sc_rej:?}");
+        assert!(sc_def.refused.is_empty(), "{:?}", sc_def.refused);
+        assert!(
+            !root
+                .join("namespaces/staged-conn/rejections")
+                .join(format!("{}.json", sc_env.envelope_id))
+                .exists()
         );
 
         lease.release().await.unwrap();
