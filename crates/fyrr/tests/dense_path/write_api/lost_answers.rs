@@ -32,7 +32,7 @@ async fn identity_write_api_answers_from_a_publication_whose_answer_was_lost_on_
     let patch = json!({"patches": [{"id": "d", "owner": "ann"}],
         "conditions": {"d": {"field": "owner", "op": "eq", "value": null}}});
     let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &patch), async {
-        tokio::task::block_in_place(|| gate.entered());
+        gate.entered_async().await;
         gate.release();
     });
     assert_eq!(
@@ -91,7 +91,7 @@ async fn identity_write_api_counts_what_its_own_publication_applied_on_storage()
             "deletes": ["gone"],
             "conditions": {"a": free, "b": free, "c": free, "gone": free}});
         let (answer, ()) = tokio::join!(writer.post(ADMIN_KEY, "dense-fixture", &claim), async {
-            tokio::task::block_in_place(|| gate.entered());
+            gate.entered_async().await;
             // The lease of the writer runs out.
             fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
             let other = another(&config, &root, address, "other").await;
@@ -161,7 +161,7 @@ async fn lost_head(written: bool, meanwhile: Meanwhile) {
         let file = storage(&config).join("dataset.lance/data").join(gone);
         std::fs::rename(&file, file.with_extension("gone")).unwrap();
         lease.release().await.unwrap();
-        tokio::task::block_in_place(|| gate.entered());
+        gate.entered_async().await;
         if meanwhile != Meanwhile::Nothing {
             fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();
             let other = another(&config, &root, address, "other").await;

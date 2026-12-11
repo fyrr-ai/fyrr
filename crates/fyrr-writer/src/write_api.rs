@@ -60,6 +60,8 @@ use schema::{
 
 /// How long the body may stay silent while it is received.
 const BODY_IDLE: Duration = Duration::from_secs(30);
+/// How long receiving the entire body may take, even if chunks keep trickling in.
+const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most a row, or the settings of a request, may take of the body before it
 /// is read as a tree: a row holds a text of 16 KiB and attributes of 4 KiB each.
 pub(crate) const ROW_MAX_BYTES: usize = 1 << 20;
@@ -87,7 +89,8 @@ pub(crate) struct WriteApi {
     queue: UnboundedSender<Write>,
     /// The bodies in preparation, from their receipt until their rows are
     /// written, take the units of their length: together at most one body of the
-    /// largest size is in memory. A body without a length takes them all.
+    /// largest size is in memory. A body without a length takes them all while
+    /// it is received, then keeps only the units of the bytes read.
     bytes: Arc<Semaphore>,
     /// The units of a body of the largest size.
     units: u32,
@@ -495,9 +498,12 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         ))
         .await
         .map_err(|_| ApiError::UNAVAILABLE)?;
-    // It arrives where it took the one slot before.
-    let turn = api.order.arrive(namespace);
-    let bytes = read_body(request.into_body(), length, max).await?;
+    let turn = api.order.arrive(&config.namespace.name);
+    let mut bytes = read_body(request.into_body(), length, max).await?;
+    // Trim excess Vec capacity before releasing surplus byte units so held
+    // permits always cover the buffer's actual heap allocation during parsing.
+    bytes.shrink_to_fit();
+    let room = shrink_room(room, bytes.capacity() as u64, api.units);
     // Parsed off the runtime; the body's bytes are gone once its rows exist.
     // The units go with the parse and come back with it: a caller that goes
     // away does not let other bodies in while this one is still in memory.
@@ -585,21 +591,43 @@ async fn authorize(
     }
 }
 
-/// The body, counted as it is received: past `max` it is refused at once.
+/// The body, counted as it is received: past `max` it is refused at once, and
+/// both per-chunk silence ([`BODY_IDLE`]) and total receipt ([`BODY_TIMEOUT`])
+/// are bounded.
 async fn read_body(body: Body, length: Option<u64>, max: u64) -> Result<Vec<u8>, ApiError> {
-    let mut bytes = Vec::with_capacity(crate::narrow_usize(length.unwrap_or(0).min(max)));
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = tokio::time::timeout(BODY_IDLE, stream.next())
+    let read = async {
+        let mut bytes = Vec::with_capacity(crate::narrow_usize(length.unwrap_or(0).min(max)));
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = tokio::time::timeout(BODY_IDLE, stream.next())
+            .await
+            .map_err(|_| ApiError::REQUEST_TIMEOUT)?
+        {
+            let chunk = chunk.map_err(|_| ApiError::BODY_INVALID)?;
+            if bytes.len() as u64 + chunk.len() as u64 > max {
+                return Err(ApiError::BODY_TOO_LARGE);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    };
+    tokio::time::timeout(BODY_TIMEOUT, read)
         .await
         .map_err(|_| ApiError::REQUEST_TIMEOUT)?
+}
+
+/// Releases excess [`WriteApi::bytes`] permits once the body's actual size is known.
+fn shrink_room(
+    mut room: OwnedSemaphorePermit,
+    actual_bytes: u64,
+    all_units: u32,
+) -> OwnedSemaphorePermit {
+    let keep = units(Some(actual_bytes.div_ceil(UNIT)), u64::from(all_units)) as usize;
+    if let Some(excess) = room.num_permits().checked_sub(keep)
+        && excess > 0
     {
-        let chunk = chunk.map_err(|_| ApiError::BODY_INVALID)?;
-        if bytes.len() as u64 + chunk.len() as u64 > max {
-            return Err(ApiError::BODY_TOO_LARGE);
-        }
-        bytes.extend_from_slice(&chunk);
+        drop(room.split(excess));
     }
-    Ok(bytes)
+    room
 }
 
 /// What an admitted request holds, or may take, while it is prepared.
@@ -660,6 +688,199 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A trickle sender that keeps resetting `BODY_IDLE` is still cut off at
+    /// `BODY_TIMEOUT`, while a silent sender still times out at `BODY_IDLE`.
+    #[tokio::test(start_paused = true)]
+    async fn a_trickle_body_hits_the_total_body_timeout() {
+        let trickle = futures::stream::unfold((), |()| async {
+            tokio::time::sleep(BODY_IDLE - Duration::from_secs(1)).await;
+            Some((
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"a")),
+                (),
+            ))
+        });
+        let started = tokio::time::Instant::now();
+        let error = read_body(Body::from_stream(trickle), None, 1024)
+            .await
+            .expect_err("trickle sender must time out");
+        assert_eq!(error, ApiError::REQUEST_TIMEOUT);
+        assert_eq!(started.elapsed(), BODY_TIMEOUT);
+
+        let silent = futures::stream::pending::<std::io::Result<axum::body::Bytes>>();
+        let started = tokio::time::Instant::now();
+        let error = read_body(Body::from_stream(silent), None, 1024)
+            .await
+            .expect_err("silent sender must time out");
+        assert_eq!(error, ApiError::REQUEST_TIMEOUT);
+        assert_eq!(started.elapsed(), BODY_IDLE);
+    }
+
+    /// Test fixture with a published write API key on local storage.
+    async fn write_api_fixture(name: &str) -> (Config, std::path::PathBuf, Arc<WriteApi>, String) {
+        use object_store::ObjectStoreExt;
+        let (mut config, root) = crate::lease::tests::local_config(name);
+        config.namespace.settings.write_api =
+            Some(serde_json::from_value(json!({"open": true})).unwrap());
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        let secret = format!("fyrr_key_{}", "1".repeat(64));
+        let subject = fyrr_reader::storage::api_key_deployment_hash(&config, &secret).unwrap();
+        let artifact = ApiKeysArtifact {
+            schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+            keys: vec![fyrr_core::identity::ApiKeyGrant {
+                subject,
+                roles: vec![ApiKeyRole::Write],
+                namespace_prefix: None,
+            }],
+        };
+        let (store, store_root) = fyrr_reader::storage::namespace_store(&config).unwrap();
+        let path = fyrr_reader::storage::deployment_root(&store_root)
+            .join(fyrr_reader::storage::API_KEYS_FILE);
+        store
+            .put(&path, fyrr_core::write_contract(&artifact).into())
+            .await
+            .unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = Arc::new(WriteApi::new(
+            tx,
+            config.writer.envelope_max_bytes().as_u64(),
+        ));
+        (config, root, api, secret)
+    }
+
+    fn write_request(
+        namespace: &str,
+        secret: &str,
+        content_length: Option<usize>,
+        body: Body,
+    ) -> Request {
+        let mut builder = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/v1/namespaces/{namespace}/documents"))
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(len) = content_length {
+            builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+        }
+        builder.body(body).unwrap()
+    }
+
+    /// A chunked request without `Content-Length` reserves all `api.bytes`
+    /// while reading, trims excess buffer capacity, and releases only the
+    /// surplus units above the multi-unit body's allocation after `read_body`.
+    #[tokio::test]
+    async fn a_chunked_body_releases_excess_byte_units_after_read() {
+        let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
+        // Hold `api.gate` exclusively so `execute` pauses before dropping `room`.
+        let gate = api.gate.clone().write_owned().await;
+        // 3 chunks totaling 2,551 bytes (3 KiB units, > 1) so a bug that always
+        // shrinks down to 1 permit fails.
+        let chunk_a = axum::body::Bytes::from_static(b"{\"upserts\":[{\"id\":\"a\",\"text\":\"");
+        let chunk_b = axum::body::Bytes::from(vec![b'x'; 2500]);
+        let chunk_c = axum::body::Bytes::from_static(b"\",\"vector\":[1.0]}]}");
+        let body_len = (chunk_a.len() + chunk_b.len() + chunk_c.len()) as u64;
+        let expected_kept = body_len.div_ceil(UNIT) as usize;
+        assert_eq!(expected_kept, 3);
+        let chunks =
+            futures::stream::iter([Ok::<_, std::io::Error>(chunk_a), Ok(chunk_b), Ok(chunk_c)]);
+        let request = write_request("chunked-shrink", &secret, None, Body::from_stream(chunks));
+        let task = tokio::spawn({
+            let (api, config) = (api.clone(), config.clone());
+            async move { accept(&api, &config, request).await }
+        });
+        // Wait until `accept` has read the body, shrunk `room`, and entered `execute`
+        // (waiting on `api.gate`), leaving `room` held at `expected_kept` units.
+        let expected_available = api.units as usize - expected_kept;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.bytes.available_permits() != expected_available {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("chunked request did not shrink its bytes permit to the body's unit count");
+        assert_eq!(api.bytes.available_permits(), expected_available);
+        task.abort();
+        drop(gate);
+        api.finish().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Per #840, `order.arrive` is taken on byte-room acquisition so a sibling
+    /// write waits while an earlier upload is in flight, and proceeds as soon as
+    /// the stalled upload fails or disconnects (bounded by `BODY_TIMEOUT`).
+    #[tokio::test]
+    async fn a_stalled_upload_releases_order_turn_on_disconnect() {
+        let (config, root, api, secret) = write_api_fixture("slow-upload").await;
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let (sent_first, first_received) = tokio::sync::oneshot::channel::<()>();
+        let slow_stream = futures::stream::unfold(
+            (Some(sent_first), Some(fail_rx)),
+            |(first, fail)| async move {
+                if let Some(tx) = first {
+                    let _ = tx.send(());
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{\"upserts\":")),
+                        (None, fail),
+                    ))
+                } else if let Some(rx) = fail {
+                    let _ = rx.await;
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "disconnect",
+                        )),
+                        (None, None),
+                    ))
+                } else {
+                    None
+                }
+            },
+        );
+        let slow = write_request(
+            "slow-upload",
+            &secret,
+            Some(100),
+            Body::from_stream(slow_stream),
+        );
+        let slow_task = tokio::spawn({
+            let (api, config) = (api.clone(), config.clone());
+            async move { accept(&api, &config, slow).await }
+        });
+        first_received.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while api.bytes.available_permits() == api.units as usize {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("slow request did not enter read_body");
+
+        // A sibling write to the same namespace waits behind the earlier turn
+        // while the upload is open, then completes once the stalled body errors.
+        let sibling = write_request("slow-upload", &secret, Some(2), Body::from("{}"));
+        let sibling_task = tokio::spawn({
+            let (api, config) = (api.clone(), config.clone());
+            async move { accept(&api, &config, sibling).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !sibling_task.is_finished(),
+            "sibling write bypassed earlier request's arrival order"
+        );
+        let _ = fail_tx.send(());
+        let slow_err = tokio::time::timeout(Duration::from_secs(10), slow_task)
+            .await
+            .expect("disconnected upload did not finish")
+            .unwrap();
+        assert_eq!(slow_err.err(), Some(ApiError::BODY_INVALID));
+        let sibling_result = tokio::time::timeout(Duration::from_secs(10), sibling_task)
+            .await
+            .expect("sibling write remained stuck after stalled upload disconnected")
+            .unwrap();
+        assert_eq!(sibling_result.err(), Some(ApiError::EMPTY_REQUEST));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A namespace or root of an earlier fyrr is a permanent refusal: a client

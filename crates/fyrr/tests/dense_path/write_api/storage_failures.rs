@@ -167,7 +167,7 @@ async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_remov
             Ok((409, json!({"error": "namespace_read_only"}))),
             "the answer waits"
         );
-        tokio::task::block_in_place(|| gate.entered());
+        gate.entered_async().await;
         let stopping = Instant::now();
         Command::new("kill")
             .args(["-TERM", &writer.child.id().to_string()])
@@ -327,7 +327,7 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
                 enqueued(&writer, &config, before.len(), 2).await;
                 lease.release().await.unwrap();
                 if lost.is_some() {
-                    tokio::task::block_in_place(|| gate.entered());
+                    gate.entered_async().await;
                 }
                 if takeover {
                     fyrr_core::clock::advance(Duration::from_secs(120)).unwrap();

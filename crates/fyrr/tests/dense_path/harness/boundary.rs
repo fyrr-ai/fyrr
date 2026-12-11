@@ -96,10 +96,16 @@ impl Drop for ProxyGuard {
 
 pub(super) type BoundaryHook = Arc<dyn Fn(&str, &[u8], bool) -> bool + Send + Sync>;
 
+struct GateEntered {
+    body: Mutex<Option<Vec<u8>>>,
+    sync: std::sync::Condvar,
+    async_wait: tokio::sync::Notify,
+}
+
 /// One acknowledged request, with a watchdog on both sides of the boundary.
 /// Drop this guard before the proxy so a failed assertion releases its worker.
 pub(super) struct RequestGate {
-    entered: std::sync::mpsc::Receiver<Vec<u8>>,
+    entered: Arc<GateEntered>,
     release: std::sync::mpsc::SyncSender<()>,
 }
 
@@ -120,13 +126,23 @@ impl RequestGate {
         matches: impl Fn(&str, &[u8], bool) -> bool + Send + Sync + 'static,
         reject: bool,
     ) -> (Self, BoundaryHook) {
-        let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+        let entered = Arc::new(GateEntered {
+            body: Mutex::new(None),
+            sync: std::sync::Condvar::new(),
+            async_wait: tokio::sync::Notify::new(),
+        });
+        let entered_hook = entered.clone();
         let (release, release_rx) = std::sync::mpsc::sync_channel(1);
         let release_rx = Mutex::new(release_rx);
         let fired = AtomicBool::new(false);
         let hook = Arc::new(move |request: &str, body: &[u8], after: bool| {
             if matches(request, body, after) && !fired.swap(true, Ordering::SeqCst) {
-                entered_tx.send(body.to_vec()).expect("gate observer");
+                {
+                    let mut slot = entered_hook.body.lock().unwrap();
+                    *slot = Some(body.to_vec());
+                    entered_hook.sync.notify_one();
+                    entered_hook.async_wait.notify_one();
+                }
                 release_rx
                     .lock()
                     .unwrap()
@@ -140,9 +156,38 @@ impl RequestGate {
     }
 
     pub(super) fn entered(&self) -> Vec<u8> {
-        self.entered
-            .recv_timeout(Duration::from_secs(120))
-            .expect("request gate entry watchdog")
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let mut slot = self.entered.body.lock().unwrap();
+        loop {
+            if let Some(body) = slot.take() {
+                return body;
+            }
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("request gate entry watchdog");
+            let (guard, timeout) = self.entered.sync.wait_timeout(slot, remaining).unwrap();
+            slot = guard;
+            if timeout.timed_out() && slot.is_none() {
+                panic!("request gate entry watchdog: Timeout");
+            }
+        }
+    }
+
+    /// Async wait for [`Self::entered`]: safe inside `tokio::join!` alongside a
+    /// sibling future on the same task (unlike `block_in_place`).
+    pub(super) async fn entered_async(&self) -> Vec<u8> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let notified = self.entered.async_wait.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(body) = self.entered.body.lock().unwrap().take() {
+                return body;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("request gate entry watchdog");
+        }
     }
 
     pub(super) fn release(&self) {

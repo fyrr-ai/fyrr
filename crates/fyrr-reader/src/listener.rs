@@ -14,23 +14,13 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 /// a loaded host, on which a stop and a drain can take a second (#399 N130).
 #[cfg(test)]
 pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
-/// How long the reader's connections in flight may finish once it stops.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
+/// How long a listener's connections in flight may finish once it stops.
+pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
 
-/// How a listener serves the connections it accepts.
-#[derive(Clone, Copy, Debug)]
-pub enum Connections {
-    /// The reader's: HTTP/1 with its header bounds, at most `MAX_CONNECTIONS`
-    /// at a time, and at most [`DRAIN_TIMEOUT`] to finish once stopped.
-    Reader,
-    /// As `axum::serve` serves them: hyper's automatic builder with its
-    /// defaults, any number at a time, each finishing once stopped however
-    /// long it takes.
-    Axum,
-}
-
-/// Serves `router` on `listener` until `stop` is cancelled, its connections
-/// as `connections` says. A failed accept never ends it: a peer that left
+/// Serves `router` on `listener` until `stop` is cancelled, using bounded
+/// HTTP/1 connections with header limits, a header read timeout, at most
+/// `MAX_CONNECTIONS` concurrent sockets, and at most [`DRAIN_TIMEOUT`] to
+/// finish once stopped. A failed accept never ends it: a peer that left
 /// before its accept is skipped, and any other error is logged with `name`
 /// and retried after [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop`
 /// is cancelled the listener closes and the connections in flight end
@@ -39,14 +29,12 @@ pub async fn serve(
     name: &'static str,
     listener: tokio::net::TcpListener,
     router: Router,
-    connections: Connections,
     stop: CancellationToken,
 ) {
     serve_from(
         name,
         move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
         router,
-        connections,
         stop,
     )
     .await;
@@ -55,12 +43,30 @@ pub async fn serve(
 /// [`serve`] on the sockets `accept` yields.
 pub(crate) async fn serve_from(
     name: &'static str,
-    mut accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
+    accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
     router: Router,
-    kind: Connections,
     stop: CancellationToken,
 ) {
-    let sockets = std::sync::Arc::new(tokio::sync::Semaphore::new(crate::http::MAX_CONNECTIONS));
+    serve_bounded(
+        name,
+        accept,
+        router,
+        stop,
+        crate::http::MAX_CONNECTIONS,
+        DRAIN_TIMEOUT,
+    )
+    .await;
+}
+
+async fn serve_bounded(
+    name: &'static str,
+    mut accept: impl FnMut(&mut Context<'_>) -> Poll<std::io::Result<tokio::net::TcpStream>>,
+    router: Router,
+    stop: CancellationToken,
+    max_connections: usize,
+    drain_timeout: Duration,
+) {
+    let sockets = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -102,56 +108,22 @@ pub(crate) async fn serve_from(
                 }
             }
         };
-        match kind {
-            Connections::Reader => {
-                let Ok(permit) = sockets.clone().try_acquire_owned() else {
-                    continue;
-                };
-                connections.spawn(crate::http::serve_connection(
-                    socket,
-                    router.clone(),
-                    stop.clone(),
-                    permit,
-                ));
-            }
-            Connections::Axum => {
-                connections.spawn(serve_axum_connection(socket, router.clone(), stop.clone()));
-            }
-        }
+        let Ok(permit) = sockets.clone().try_acquire_owned() else {
+            continue;
+        };
+        connections.spawn(crate::http::serve_connection(
+            socket,
+            router.clone(),
+            stop.clone(),
+            permit,
+        ));
     }
     // The listener closes before the drain: no new connection waits on it.
     drop(accept);
     let finish = async { while connections.join_next().await.is_some() {} };
-    match kind {
-        Connections::Reader => {
-            if tokio::time::timeout(DRAIN_TIMEOUT, finish).await.is_err() {
-                connections.abort_all();
-            }
-        }
-        Connections::Axum => finish.await,
+    if tokio::time::timeout(drain_timeout, finish).await.is_err() {
+        connections.abort_all();
     }
-}
-
-/// One connection as `axum::serve` serves it, ending gracefully once `stop`
-/// is cancelled.
-async fn serve_axum_connection(
-    socket: tokio::net::TcpStream,
-    router: Router,
-    stop: CancellationToken,
-) {
-    let builder =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-    let connection = builder.serve_connection_with_upgrades(
-        hyper_util::rt::TokioIo::new(socket),
-        hyper_util::service::TowerToHyperService::new(router),
-    );
-    tokio::pin!(connection);
-    tokio::select! {
-        _ = connection.as_mut() => return,
-        () = stop.cancelled() => {},
-    }
-    connection.as_mut().graceful_shutdown();
-    let _ = connection.await;
 }
 
 #[cfg(test)]
@@ -184,11 +156,6 @@ mod tests {
     /// the port.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_request_after_an_accept_error_is_answered() {
-        for kind in [Connections::Reader, Connections::Axum] {
-            answered_after_an_accept_error(kind).await;
-        }
-    }
-    async fn answered_after_an_accept_error(kind: Connections) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let (fault, accept) = faulty(listener, tokio::sync::mpsc::unbounded_channel().0);
@@ -197,7 +164,6 @@ mod tests {
             "test",
             accept,
             Router::new().route("/", get(|| async { "ok" })),
-            kind,
             stop.clone(),
         ));
         // No idle connection, so every request needs a new accept.
@@ -232,11 +198,6 @@ mod tests {
     /// once, and the loop still waits for the request in flight.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stop_during_the_pause_drains_the_connection_in_flight() {
-        for kind in [Connections::Reader, Connections::Axum] {
-            stop_during_the_pause(kind).await;
-        }
-    }
-    async fn stop_during_the_pause(kind: Connections) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/");
@@ -257,7 +218,7 @@ mod tests {
                 }
             }),
         );
-        let task = tokio::spawn(serve_from("test", accept, router, kind, stop.clone()));
+        let task = tokio::spawn(serve_from("test", accept, router, stop.clone()));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = tokio::spawn({
             let (client, url) = (client.clone(), url.clone());
@@ -290,5 +251,113 @@ mod tests {
             stopped.elapsed() < ACCEPT_BACKOFF,
             "the stop waited for the pause"
         );
+    }
+
+    /// Connections past the bound are dropped, a hung request is aborted at
+    /// the drain timeout, and incomplete HTTP/1 headers time out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connections_and_shutdown_drain_and_slow_headers_are_bounded() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/");
+        let stop = CancellationToken::new();
+        let (entered, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let held = release.clone();
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let (entered, held) = (entered.clone(), held.clone());
+                async move {
+                    entered.send(()).unwrap();
+                    if let Ok(permit) = held.acquire().await {
+                        permit.forget();
+                    }
+                    "ok"
+                }
+            }),
+        );
+        let task = tokio::spawn(serve_bounded(
+            "test",
+            move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
+            router,
+            stop.clone(),
+            2,
+            Duration::from_millis(100),
+        ));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        // Fill both connection slots.
+        let r1 = tokio::spawn({
+            let (client, url) = (client.clone(), url.clone());
+            async move { client.get(&url).send().await?.text().await }
+        });
+        let r2 = tokio::spawn({
+            let (client, url) = (client.clone(), url.clone());
+            async move { client.get(&url).send().await?.text().await }
+        });
+        entered_rx.recv().await.unwrap();
+        entered_rx.recv().await.unwrap();
+        // A third connection exceeds the cap and is dropped without entering the handler.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
+                .await
+                .expect("third connection entered the handler instead of being dropped")
+                .is_err()
+        );
+        assert!(entered_rx.try_recv().is_err());
+        release.add_permits(2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), r1)
+                .await
+                .expect("first connection timed out")
+                .unwrap()
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(10), r2)
+                .await
+                .expect("second connection timed out")
+                .unwrap()
+                .unwrap(),
+            "ok"
+        );
+        // Let the closed sockets finish tearing down before opening the slow-header test.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Partial HTTP/1 headers are closed by the 5 s header read timeout, not
+        // dropped immediately at the connection cap.
+        let began = std::time::Instant::now();
+        let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(10), slow.read(&mut buf))
+            .await
+            .expect("header read timeout did not fire")
+            .unwrap();
+        assert_eq!(n, 0, "slow header connection was not closed");
+        assert!(
+            began.elapsed() >= Duration::from_secs(4),
+            "slow header connection closed before header timeout ({:?})",
+            began.elapsed()
+        );
+
+        // A hung request in flight is aborted once `drain_timeout` elapses.
+        let _hung = tokio::spawn({
+            let (client, url) = (client.clone(), url.clone());
+            async move { client.get(&url).send().await }
+        });
+        entered_rx.recv().await.unwrap();
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("shutdown hung past drain timeout")
+            .unwrap();
     }
 }

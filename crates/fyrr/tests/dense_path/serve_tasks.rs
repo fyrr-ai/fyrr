@@ -95,7 +95,7 @@ async fn serve_tasks_publish_in_the_order_the_writes_were_accepted_on_storage() 
     let writer = &held.writer;
     let gate = &held.gate;
     let later = async {
-        tokio::task::block_in_place(|| gate.entered());
+        gate.entered_async().await;
         let names = ["shop-c", "shop-a", "shop-b"].into_iter().enumerate();
         let posts = futures::future::join_all(names.map(async |(n, name)| {
             // Each is handed to the committer before the next comes.
@@ -128,7 +128,7 @@ async fn serve_tasks_publish_in_the_order_the_writes_were_accepted_on_storage() 
 async fn serve_tasks_a_stop_settles_every_namespace_on_storage() {
     let mut held = held().await;
     let waiting = async {
-        tokio::task::block_in_place(|| held.gate.entered());
+        held.gate.entered_async().await;
         let stop = async {
             tokio::time::sleep(Duration::from_millis(800)).await;
             Command::new("kill")

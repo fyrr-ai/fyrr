@@ -1215,7 +1215,6 @@ pub(crate) async fn serve_once_published(config: &fyrr_core::config::Config) -> 
             "reader",
             |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
             router,
-            crate::listener::Connections::Reader,
             stop.clone(),
         );
         tokio::pin!(waiting);
@@ -1443,14 +1442,7 @@ pub(crate) async fn accept(
             metrics.abort();
         }
     });
-    crate::listener::serve(
-        "reader",
-        listener,
-        router,
-        crate::listener::Connections::Reader,
-        stop,
-    )
-    .await;
+    crate::listener::serve("reader", listener, router, stop).await;
     if failed.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(TransportUnavailable);
     }
