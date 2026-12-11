@@ -105,3 +105,31 @@ why = "a configured source is known without a read (#912 W5-13)"
 [[expect]]
 match = '^(commit the reads \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27|commit the reads \| requests by kind GET dataset\.lance: 74 -> 71|commit it after the purge \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit it after the purge \| requests by kind GET dataset\.lance: 79 -> 78)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+# One data file per commit step (#1096): what is published, its rows, versions
+# and envelopes, and what is served stay main's; the data files, the fragments
+# and the data requests of a step of several envelopes are fewer.
+
+[[expect]]
+match = '^(?:commit the reads|retire allowed) \| state\.history: (.*)"#2 v21 rows=11 files=67 deletions=0(.*) -> \1"#2 v21 rows=11 files=65 deletions=0\2$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:purge denied|an idle commit after the purge) \| state\.history: (.*)"#2 v21 rows=11 files=67 deletions=0(.*)"#3 v22 rows=7 files=66 deletions=0(.*) -> \1"#2 v21 rows=11 files=65 deletions=0\2"#3 v22 rows=7 files=64 deletions=0\3$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit it after the purge) \| state\.history: (.*)"#2 v21 rows=11 files=67 deletions=0(.*)"#3 v22 rows=7 files=66 deletions=0(.*)"#4 v24 rows=8 files=97 deletions=0(.*) -> \1"#2 v21 rows=11 files=65 deletions=0\2"#3 v22 rows=7 files=64 deletions=0\3"#4 v24 rows=8 files=95 deletions=0\4$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit the reads|retire allowed|purge denied|an idle commit after the purge|commit it after the purge) \| state\.status\.fragments: (4 -> 2|5 -> 3)$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^(?:commit the reads|status after the purge) \| (request (GET|PUT) ok dataset\.lance/(data/\{hex\}\.lance|_deletions/\S+)|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "fewer data files to write, then to read (#1096)"
+
+[[expect]]
+match = '^(?:status after the purge) \| report\[0\]: (\{.*"fragments": )\d+(, .*\}) -> \1\d+\2$'
+why = "writer status counts one fragment per step (#1096)"

@@ -919,11 +919,15 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
     }
     assert!(all.iter().all(|run| run.most_of_one <= 3), "{all:?}");
     assert!(all.iter().all(|run| run.sidecar_deletes == 2), "{all:?}");
-    // Measured: 26, 27, 34 and 35 manifests; 300, 94, 354 and 143 version reads.
+    // Measured: 25, 44, 33 and 52 manifests; 278, 280, 330 and 329 version reads.
     // One manifest read of each is the sidecar scan's (#105): a new process
     // reads the served manifest once to find files without a sidecar.
+    // The second run still compacts (#1096): each publication leaves one
+    // fragment, and Lance joins fragments only within one index segment
+    // (`compaction_tasks`), so they join in the run after the one that merges
+    // the index segments.
     assert!(
-        short_first.manifests <= 26 && long_settled.manifests <= 35,
+        short_first.manifests <= 26 && long_settled.manifests <= 52,
         "{all:?}"
     );
     assert!(
@@ -931,7 +935,7 @@ async fn a_maintenance_run_reads_each_publication_once_on_storage() {
         "{all:?}"
     );
     assert!(
-        short_settled.versions <= 94 && long_settled.versions <= 143,
+        short_settled.versions <= 280 && long_settled.versions <= 329,
         "{all:?}"
     );
 }

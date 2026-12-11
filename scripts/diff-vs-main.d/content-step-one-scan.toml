@@ -9,6 +9,18 @@
 match = '^commit the eight \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
 why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
 
+[[expect]]
+match = '^commit the eight \| (request PUT ok dataset\.lance/data/\{hex\}\.lance|requests by kind PUT dataset\.lance): \d+ -> \d+$'
+why = "a step writes the rows of its envelopes as one data file, not one each (#1096)"
+
+[[expect]]
+match = '^commit the eight \| state\.status\.fragments: 9 -> 5$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^commit the eight \| state\.history: \[(.*)"#5 v25 rows=12 files=102 (deletions=1 [^"]*)"\] -> \[\1"#5 v25 rows=12 files=98 \2"\]$'
+why = "the same publication with four data files fewer (#1096)"
+
 [fixture]
 documents = 2
 # A provider that declares it states no revision order: the read's last change wins.
