@@ -478,6 +478,7 @@ fn schema_message(kind: &jsonschema::error::ValidationErrorKind) -> String {
 }
 
 const MAX_SECRET_VISITS: usize = 4096;
+const MAX_VISITS_PER_NODE: usize = 16;
 
 /// Traverse schema and actual values together, retaining array indices.
 /// Unsupported schema applicators fail closed instead of missing a secret.
@@ -489,8 +490,9 @@ fn secret_values<'a>(
     depth: usize,
     out: &mut Vec<(String, &'a Value)>,
 ) -> Result<(), ()> {
-    let mut visits = 0;
-    secret_values_in(root, schema, value, path, depth, &mut visits, out)
+    let mut remaining = MAX_SECRET_VISITS
+        .saturating_add(json_node_count(value).saturating_mul(MAX_VISITS_PER_NODE));
+    secret_values_in(root, schema, value, path, depth, &mut remaining, out)
 }
 
 fn secret_values_in<'a>(
@@ -499,27 +501,28 @@ fn secret_values_in<'a>(
     value: &'a Value,
     path: &str,
     depth: usize,
-    visits: &mut usize,
+    remaining: &mut usize,
     out: &mut Vec<(String, &'a Value)>,
 ) -> Result<(), ()> {
     if depth > 64 {
         return Err(());
     }
-    *visits += 1;
-    if *visits > MAX_SECRET_VISITS {
+    let Some(next) = remaining.checked_sub(1) else {
         return Err(());
-    }
+    };
+    *remaining = next;
     // Schemas with no secret annotations need no secret traversal.
     if depth == 0 && !contains_secret(schema) {
         return Ok(());
     }
+    // Any nested `$id` changes JSON Schema `$ref` base resolution relative to
+    // `root.pointer`, including when a `$ref` jumps through an ancestor carrying `$id`.
+    if depth == 0 && has_nested_id(root, true) {
+        return Err(());
+    }
     let Some(schema) = schema.as_object() else {
         return if schema.is_boolean() { Ok(()) } else { Err(()) };
     };
-    // A nested `$id` changes `$ref` base resolution relative to `root.pointer`.
-    if depth > 0 && schema.contains_key("$id") {
-        return Err(());
-    }
     if schema.get(SECRET_MARK) == Some(&Value::Bool(true)) {
         out.push((path.to_owned(), value));
         return Ok(());
@@ -532,7 +535,7 @@ fn secret_values_in<'a>(
             .filter(|p| !p.contains('%'))
             .ok_or(())?;
         let target = root.pointer(pointer).ok_or(())?;
-        secret_values_in(root, target, value, path, depth + 1, visits, out)?;
+        secret_values_in(root, target, value, path, depth + 1, remaining, out)?;
     }
     for keyword in [
         "allOf",
@@ -564,7 +567,7 @@ fn secret_values_in<'a>(
     }
     if let Some(any_of) = schema.get("anyOf") {
         let branch = nullable_any_of(any_of).ok_or(())?;
-        secret_values_in(root, branch, value, path, depth + 1, visits, out)?;
+        secret_values_in(root, branch, value, path, depth + 1, remaining, out)?;
     }
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, child) in properties {
@@ -575,7 +578,7 @@ fn secret_values_in<'a>(
                     value,
                     &format!("{path}.{key}"),
                     depth + 1,
-                    visits,
+                    remaining,
                     out,
                 )?;
             }
@@ -591,12 +594,35 @@ fn secret_values_in<'a>(
                 value,
                 &format!("{path}[{index}]"),
                 depth + 1,
-                visits,
+                remaining,
                 out,
             )?;
         }
     }
     Ok(())
+}
+
+fn has_nested_id(schema: &Value, is_root: bool) -> bool {
+    match schema {
+        Value::Object(object) => {
+            (!is_root && object.contains_key("$id"))
+                || object.values().any(|value| has_nested_id(value, false))
+        }
+        Value::Array(values) => values.iter().any(|value| has_nested_id(value, false)),
+        _ => false,
+    }
+}
+
+fn json_node_count(value: &Value) -> usize {
+    match value {
+        Value::Object(object) => object
+            .values()
+            .fold(1usize, |acc, v| acc.saturating_add(json_node_count(v))),
+        Value::Array(values) => values
+            .iter()
+            .fold(1usize, |acc, v| acc.saturating_add(json_node_count(v))),
+        _ => 1,
+    }
 }
 
 /// Unwraps a nullable `anyOf` (`[T, {"type": "null"}]` in either order) to `T`.
@@ -1277,6 +1303,78 @@ mod tests {
             .is_err(),
             "nested $id must fail closed"
         );
+        // A `$ref` pointer jumping through an ancestor carrying `$id` must also fail closed.
+        let bypassed_id = json!({
+            "type": "object",
+            "$defs": {
+                "Z": {"type": "string"},
+                "Sub": {
+                    "$id": "https://example.test/sub.json",
+                    "$defs": {
+                        "Z": {"type": "string", "x-fyrr-secret": true},
+                        "Y": {"type": "object", "properties": {"tok": {"$ref": "#/$defs/Z"}}}
+                    }
+                }
+            },
+            "properties": {"a": {"$ref": "#/$defs/Sub/$defs/Y"}}
+        });
+        assert!(
+            secret_values(
+                &bypassed_id,
+                &bypassed_id,
+                &json!({"a": {"tok": "plaintext"}}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "$ref bypassing ancestor $id must fail closed"
+        );
+        // A root `$id` with finite recursion via `$ref: "#"` must still succeed and find secrets.
+        let root_id_rec = json!({
+            "$id": "https://example.test/root.json",
+            "type": "object",
+            "properties": {
+                "tok": {"type": "string", "x-fyrr-secret": true},
+                "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}
+            }
+        });
+        let rec_val = json!({"tok": "a", "child": {"tok": "b", "child": null}});
+        let mut rec_found = Vec::new();
+        secret_values(
+            &root_id_rec,
+            &root_id_rec,
+            &rec_val,
+            "settings",
+            0,
+            &mut rec_found,
+        )
+        .unwrap();
+        assert_eq!(rec_found.len(), 2, "{rec_found:?}");
+        // Large legitimate arrays (> MAX_SECRET_VISITS items) scale with instance size.
+        let large_schema = json!({
+            "type": "object",
+            "$defs": {"Item": {"type": "string"}},
+            "properties": {
+                "tok": {"type": "string", "x-fyrr-secret": true},
+                "paths": {"type": "array", "items": {"$ref": "#/$defs/Item"}}
+            }
+        });
+        let large_val = json!({
+            "tok": "secret",
+            "paths": vec!["a"; 5000]
+        });
+        let mut large_found = Vec::new();
+        secret_values(
+            &large_schema,
+            &large_schema,
+            &large_val,
+            "settings",
+            0,
+            &mut large_found,
+        )
+        .unwrap();
+        assert_eq!(large_found.len(), 1, "{large_found:?}");
         let pct_ref = json!({
             "type": "object",
             "$defs": {"My Token": {"type": "string", "x-fyrr-secret": true}},
