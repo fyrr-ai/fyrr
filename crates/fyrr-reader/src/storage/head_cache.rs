@@ -240,9 +240,16 @@ impl<T> ArtifactCache<T> {
 #[derive(Debug, Clone)]
 pub(crate) struct HeadCache<T = fyrr_core::publication::ServingHead> {
     pub(super) max_age: std::time::Duration,
+    /// Test-store mode (`# fyrr-test-head-check = every`) that forces a storage
+    /// read on every `read()` / `held()` call while still enforcing `max_age`
+    /// on pure in-memory checks (`held_in_memory()` / `has_held_in_memory()`).
+    force_read: bool,
     /// The object read under the root given to each call.
     file: &'static str,
     state: Arc<std::sync::Mutex<HeadState<T>>>,
+    /// Optional wakeup notified when `held()` / `held_in_memory()` finds no
+    /// young copy (e.g. after a host freeze/suspend). Never reads storage.
+    stale_wake: Option<Arc<tokio::sync::Notify>>,
 }
 #[derive(Debug)]
 struct HeadState<T> {
@@ -257,6 +264,9 @@ struct HeadState<T> {
     /// The shared read in flight and when it was started. Its task removes
     /// it when it ends, so a finished read is never handed to a later check.
     reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
+    /// Single-flight fresh read in flight for `consistency: "strong"` callers
+    /// (preserves `held` on error).
+    strong_reading: Option<(tokio::time::Instant, SharedHeadRead<T>)>,
 }
 impl<T> Default for HeadState<T> {
     fn default() -> Self {
@@ -265,6 +275,7 @@ impl<T> Default for HeadState<T> {
             latest_incarnation: None,
             latest: None,
             reading: None,
+            strong_reading: None,
         }
     }
 }
@@ -301,7 +312,9 @@ impl HeadCache {
         let cache = Self::new(config);
         {
             let mut state = crate::sync::lock(&cache.state);
-            state.latest_incarnation = Some(head.incarnation.clone());
+            if !cache.force_read {
+                state.latest_incarnation = Some(head.incarnation.clone());
+            }
             state.held = Some(HeldHead {
                 started,
                 started_at,
@@ -312,6 +325,9 @@ impl HeadCache {
     }
     /// Whether the held head names a later publication than `sequence`.
     pub(crate) fn past(&self, sequence: u64) -> bool {
+        if self.force_read {
+            return false;
+        }
         let state = crate::sync::lock(&self.state);
         let live = state.held.as_ref().and_then(|h| h.head.content.as_ref());
         live.is_some_and(|live| live.sequence > sequence)
@@ -328,19 +344,79 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
 
     /// A cache of `file`, aged as the head is.
     pub(crate) fn for_file(config: &Config, file: &'static str) -> Self {
-        #[cfg(feature = "test-store")]
-        if test_store::head_check_every() {
-            return Self::with_file(std::time::Duration::ZERO, file);
-        }
         let interval = config.reader.version_check_interval.as_duration();
-        Self::with_file(2 * interval.min(Self::CHECK_INTERVAL_MAX), file)
-    }
-    pub(crate) fn with_file(max_age: std::time::Duration, file: &'static str) -> Self {
+        let max_age = 2 * interval.min(Self::CHECK_INTERVAL_MAX);
+        #[cfg(feature = "test-store")]
+        let force_read = test_store::head_check_every();
+        #[cfg(not(feature = "test-store"))]
+        let force_read = false;
         Self {
             max_age,
+            force_read,
             file,
             state: Arc::default(),
+            stale_wake: None,
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_file(max_age: std::time::Duration, file: &'static str) -> Self {
+        let force_read = max_age.is_zero();
+        let max_age = if force_read {
+            2 * Self::CHECK_INTERVAL_MAX
+        } else {
+            max_age
+        };
+        Self {
+            max_age,
+            force_read,
+            file,
+            state: Arc::default(),
+            stale_wake: None,
+        }
+    }
+    /// Attaches a wakeup notified when `held()` or `held_in_memory()` finds no
+    /// young copy.
+    pub(crate) fn with_stale_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
+        self.stale_wake = Some(wake);
+        self
+    }
+    /// Whether this cache reads storage on every check (`# fyrr-test-head-check = every`).
+    pub(crate) fn reads_every_check(&self) -> bool {
+        self.force_read
+    }
+    /// Ages the held copy's wall-clock timestamp by `by`, simulating a host
+    /// freeze/suspend where the monotonic clock stood still.
+    #[cfg(test)]
+    pub(crate) fn age_wall_clock(&self, by: chrono::TimeDelta) {
+        let mut state = crate::sync::lock(&self.state);
+        if let Some(held) = state.held.as_mut() {
+            held.started_at -= by;
+        }
+    }
+    /// Whether an in-memory held copy is present and younger than `max_age`,
+    /// without notifying `stale_wake` or reading storage.
+    pub(crate) fn has_held_in_memory(&self) -> bool {
+        let state = crate::sync::lock(&self.state);
+        state.held.as_ref().is_some_and(|held| self.young(held))
+    }
+    /// The last held copy without reading storage: must be younger than
+    /// `max_age` on both monotonic and wall clocks. Notifies `stale_wake` when
+    /// an aged or missing copy is observed.
+    pub(crate) fn held_in_memory(&self) -> Option<Arc<T>> {
+        let held = {
+            let state = crate::sync::lock(&self.state);
+            state
+                .held
+                .as_ref()
+                .filter(|held| self.young(held))
+                .map(|held| held.head.clone())
+        };
+        if held.is_none()
+            && let Some(wake) = &self.stale_wake
+        {
+            wake.notify_one();
+        }
+        held
     }
     fn young(&self, held: &HeldHead<T>) -> bool {
         let wall = fyrr_core::clock::now().signed_duration_since(held.started_at);
@@ -362,7 +438,7 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         root: &Path,
         read: &mut bool,
     ) -> Result<Arc<T>, StorageError> {
-        if self.max_age.is_zero() {
+        if self.force_read {
             *read = true;
             return read_contract(store.as_ref(), &root.clone().join(self.file))
                 .await
@@ -436,18 +512,88 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
         store: &dyn ObjectStore,
         root: &Path,
     ) -> Result<Arc<T>, StorageError> {
-        if self.max_age.is_zero() {
-            return read_contract(store, &root.clone().join(self.file))
-                .await
-                .map(Arc::new);
+        if self.force_read {
+            return self.fresh(store, root).await.1;
         }
-        let state = crate::sync::lock(&self.state);
-        state
-            .held
-            .as_ref()
-            .filter(|held| self.young(held))
-            .map(|held| held.head.clone())
+        self.held_in_memory()
             .ok_or(StorageError::StorageUnavailable)
+    }
+    /// Coalesced single-flight fresh read for `consistency: "strong"` callers:
+    /// returns the held copy if a read that started at or after `arrived`
+    /// already succeeded and is still young; otherwise shares an in-flight
+    /// strong read or starts one on its own task. Updates `held` on success,
+    /// and on error returns `Err` to the callers of this read without clearing
+    /// an otherwise-young `held` copy.
+    pub(crate) async fn read_strong(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        root: &Path,
+        arrived: tokio::time::Instant,
+    ) -> Result<Arc<T>, StorageError> {
+        loop {
+            let (wait_only, reading) = {
+                let mut state = crate::sync::lock(&self.state);
+                if !self.force_read
+                    && let Some(held) = state.held.as_ref()
+                    && held.started >= arrived
+                    && self.young(held)
+                {
+                    return Ok(held.head.clone());
+                }
+                match &state.strong_reading {
+                    Some((started, reading)) if *started >= arrived => (false, reading.clone()),
+                    Some((_, reading)) => (true, reading.clone()),
+                    None => {
+                        let started = tokio::time::Instant::now();
+                        let (cache, store, root) = (self.clone(), store.clone(), root.clone());
+                        let task = tokio::spawn(async move {
+                            let outcome = cache.fresh_inner(store.as_ref(), &root, false).await;
+                            let mut state = crate::sync::lock(&cache.state);
+                            if state
+                                .strong_reading
+                                .as_ref()
+                                .is_some_and(|(at, _)| *at == started)
+                            {
+                                state.strong_reading = None;
+                            }
+                            outcome
+                        });
+                        let reading =
+                            futures::FutureExt::shared(futures::FutureExt::boxed(async move {
+                                task.await
+                                    .unwrap_or((started, Err(StorageError::StorageUnavailable)))
+                            }));
+                        state.strong_reading = Some((started, reading.clone()));
+                        (false, reading)
+                    }
+                }
+            };
+            let (read_started, outcome) = reading.clone().await;
+            let mut state = crate::sync::lock(&self.state);
+            if state
+                .strong_reading
+                .as_ref()
+                .is_some_and(|(_, current)| current.ptr_eq(&reading))
+            {
+                state.strong_reading = None;
+            }
+            if wait_only {
+                continue;
+            }
+            return match (&outcome, state.held.as_ref()) {
+                (Err(err), _) => Err(*err),
+                (Ok(_), Some(held)) if held.started >= read_started && self.young(held) => {
+                    Ok(held.head.clone())
+                }
+                (Ok(_), _) if state.latest.is_some_and(|latest| latest > read_started) => {
+                    Err(StorageError::StorageUnavailable)
+                }
+                (Ok(_), Some(held)) if held.started == read_started => {
+                    Err(StorageError::StorageUnavailable)
+                }
+                (Ok(head), _) => Ok(head.clone()),
+            };
+        }
     }
     /// Reads the head from storage and holds it for the checks of requests.
     /// A version check, a refresh, SIGHUP and the opening of a generation
@@ -462,27 +608,42 @@ impl<T: Contract + Clone + Send + Sync + 'static> HeadCache<T> {
     }
     /// `read_fresh` with the instant its read started.
     async fn fresh(&self, store: &dyn ObjectStore, root: &Path) -> HeadRead<T> {
+        self.fresh_inner(store, root, true).await
+    }
+    async fn fresh_inner(
+        &self,
+        store: &dyn ObjectStore,
+        root: &Path,
+        clear_on_err: bool,
+    ) -> HeadRead<T> {
         let (started, started_at) = (tokio::time::Instant::now(), fyrr_core::clock::now());
-        let outcome = read_contract(store, &root.clone().join(self.file))
+        let outcome = read_contract::<T>(store, &root.clone().join(self.file))
             .await
             .map(Arc::new);
-        if self.max_age.is_zero() {
-            return (started, outcome);
-        }
         let mut state = crate::sync::lock(&self.state);
         if state.latest.is_none_or(|latest| latest <= started) {
-            state.latest = Some(started);
-            if let Ok(head) = &outcome
-                && let Some(serving) = (head.as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<fyrr_core::publication::ServingHead>()
-            {
-                state.latest_incarnation = Some(serving.incarnation.clone());
+            match &outcome {
+                Ok(head) => {
+                    state.latest = Some(started);
+                    if !self.force_read
+                        && let Some(serving) = (head.as_ref() as &dyn std::any::Any)
+                            .downcast_ref::<fyrr_core::publication::ServingHead>(
+                        )
+                    {
+                        state.latest_incarnation = Some(serving.incarnation.clone());
+                    }
+                    state.held = Some(HeldHead {
+                        started,
+                        started_at,
+                        head: head.clone(),
+                    });
+                }
+                Err(_) if clear_on_err => {
+                    state.latest = Some(started);
+                    state.held = None;
+                }
+                Err(_) => {}
             }
-            state.held = outcome.as_ref().ok().map(|head| HeldHead {
-                started,
-                started_at,
-                head: head.clone(),
-            });
         }
         (started, outcome)
     }

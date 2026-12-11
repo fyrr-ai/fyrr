@@ -19,6 +19,46 @@ const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_IN_FLIGHT: usize = 4;
 
+/// Re-checks the held API-key grant (pure in-memory, 0 storage reads) and the
+/// namespace serving head right before candidate text is emitted to a reranker.
+async fn verify_rerank_authorization(
+    store: &Arc<dyn object_store::ObjectStore>,
+    root: &object_store::path::Path,
+    admitted: &fyrr_core::publication::ServingHead,
+    heads: &crate::storage::HeadCache,
+    namespace: &str,
+    api_key_grant: Option<&crate::auth::ApiKeyGrantCheck>,
+    refused_guard: &AtomicBool,
+) -> Result<()> {
+    #[cfg(feature = "test-store")]
+    crate::storage::test_store::boundary::request_boundary("RERANK", "body-authorization")
+        .await
+        .map_err(|_| StorageUnavailable)?;
+    if let Some(grant) = api_key_grant
+        && grant.verify().is_err()
+    {
+        refused_guard.store(true, Ordering::Release);
+        return Err(AuthorizationUnavailable);
+    }
+    let current = heads.read(store, root).await?;
+    // A changed grant snapshot drops the entire candidate payload:
+    // no text from the old admission is sent, including revoked rows.
+    if current.namespace != namespace
+        || current.policy != admitted.policy
+        || current.identity != admitted.identity
+    {
+        refused_guard.store(true, Ordering::Release);
+        return Err(AuthorizationUnavailable);
+    }
+    if let Some(grant) = api_key_grant
+        && grant.verify().is_err()
+    {
+        refused_guard.store(true, Ordering::Release);
+        return Err(AuthorizationUnavailable);
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub(crate) struct Reranker {
     client: crate::provider::RuntimeHttp,
@@ -441,10 +481,23 @@ async fn rerank_inner(
         ));
         return Ok(true);
     };
+    let api_key_grant = reader.api_key_grant.clone();
+    if let Some(grant) = &api_key_grant
+        && grant.verify().is_err()
+    {
+        refused_admission.store(true, Ordering::Release);
+        return Err(AuthorizationUnavailable);
+    }
     if reader.refresh_authorization().await? {
         return Err(AuthorizationUnavailable);
     }
     let documents = prepare_rerank_documents(reader, queries, ranked, config, column).await?;
+    if let Some(grant) = &api_key_grant
+        && grant.verify().is_err()
+    {
+        refused_admission.store(true, Ordering::Release);
+        return Err(AuthorizationUnavailable);
+    }
     if reader.refresh_authorization().await? {
         return Err(AuthorizationUnavailable);
     }
@@ -458,27 +511,20 @@ async fn rerank_inner(
             let admitted = reader.head.clone();
             let heads = reader.head_cache.clone();
             let config_snapshot = reader.config.clone();
+            let api_key_check = api_key_grant.clone();
             let refused = refused_admission.clone();
             let refused_guard = refused.clone();
             let authorization = async move {
-                #[cfg(feature = "test-store")]
-                crate::storage::test_store::boundary::request_boundary(
-                    "RERANK",
-                    "body-authorization",
+                verify_rerank_authorization(
+                    &store,
+                    &root,
+                    &admitted,
+                    &heads,
+                    &config_snapshot.namespace.name,
+                    api_key_check.as_ref(),
+                    &refused_guard,
                 )
                 .await
-                .map_err(|_| StorageUnavailable)?;
-                let current = heads.read(&store, &root).await?;
-                // A changed grant snapshot drops the entire candidate payload:
-                // no text from the old admission is sent, including revoked rows.
-                if current.namespace != config_snapshot.namespace.name
-                    || current.policy != admitted.policy
-                    || current.identity != admitted.identity
-                {
-                    refused_guard.store(true, Ordering::Release);
-                    return Err(AuthorizationUnavailable);
-                }
-                Ok(())
             };
             let work = reader
                 .authorization()
@@ -598,3 +644,278 @@ async fn prepare_rerank_documents(
 #[cfg(test)]
 #[path = "rerank/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod api_key_tests {
+    use super::*;
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use fyrr_core::config::ApiKeyRole;
+    use fyrr_core::identity::{API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact};
+    use fyrr_core::publication::ContentManifest;
+    use fyrr_core::write_contract;
+    use lance::Dataset;
+    use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
+    use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Revoking or narrowing an API key in `api-keys.json` (with an unchanged
+    /// namespace `head.json`) through the real `rerank` -> `rerank_inner` ->
+    /// `verify_rerank_authorization` path aborts the rerank body stream before
+    /// sending any candidate document text, with zero extra `api-keys.json`
+    /// reads; and pre-dispatch revocation refuses before opening any connection.
+    #[tokio::test]
+    async fn rerank_inner_rejects_narrowed_api_key_without_sending_text() {
+        let scratch = crate::test_support::TempDir::lance_pin("rerank-api-key");
+        let manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, false),
+            Field::new("record_id", DataType::Utf8, false),
+            Field::new("searchable_text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["src"])),
+                Arc::new(StringArray::from(vec!["root-1"])),
+                Arc::new(StringArray::from(vec!["rec-1"])),
+                Arc::new(StringArray::from(vec!["secret candidate text"])),
+            ],
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &format!("memory://rerank-api-key-{}", std::process::id()),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut reader =
+            crate::search::synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
+        reader.head.namespace = reader.config.namespace.name.clone();
+        reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0])));
+        reader.reranker = Some(Arc::new(Reranker::new().unwrap()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());
+        let rerank_config: RerankConfig = serde_json::from_value(serde_json::json!({
+            "endpoint": endpoint,
+            "model": "test",
+            "candidates": 1,
+            "weight": 1.0,
+            "deadline": "10s",
+            "spend_limit_microusd": 100,
+            "max_call_cost_microusd": 10
+        }))
+        .unwrap();
+        Arc::make_mut(&mut reader.config).namespace.rerank = Some(rerank_config);
+
+        let remote = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("namespace");
+        remote
+            .put(
+                &root.clone().join("head.json"),
+                write_contract(&reader.head).into(),
+            )
+            .await
+            .unwrap();
+
+        let head_reads = Arc::new(AtomicUsize::new(0));
+        let api_keys_reads = Arc::new(AtomicUsize::new(0));
+        let pause_on_head = Arc::new(AtomicUsize::new(0));
+        let paused = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hooked = crate::storage::hooked::Hooked::new(remote.clone()).on_get({
+            let (head_reads, api_keys_reads, pause_on_head, paused, release) = (
+                head_reads.clone(),
+                api_keys_reads.clone(),
+                pause_on_head.clone(),
+                paused.clone(),
+                release.clone(),
+            );
+            move |inner, location, options| {
+                let (head_reads, api_keys_reads, pause_on_head, paused, release) = (
+                    head_reads.clone(),
+                    api_keys_reads.clone(),
+                    pause_on_head.clone(),
+                    paused.clone(),
+                    release.clone(),
+                );
+                async move {
+                    if location.as_ref().ends_with("api-keys.json") {
+                        api_keys_reads.fetch_add(1, Ordering::SeqCst);
+                    } else if location.as_ref().ends_with("head.json") {
+                        let nth = head_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                        let target = pause_on_head.load(Ordering::SeqCst);
+                        if target != 0 && nth == target {
+                            paused.notify_one();
+                            release.notified().await;
+                        }
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        let store: Arc<dyn ObjectStore> = Arc::new(hooked);
+        reader.control_store = store.clone();
+        reader.control_root = root.clone();
+        reader.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
+
+        let hash = format!("key:{}", "3".repeat(64));
+        let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(
+            std::time::Duration::from_secs(60),
+            crate::storage::API_KEYS_FILE,
+        );
+        let keys_root = Path::from("");
+        let publish_keys = |roles: &[ApiKeyRole]| {
+            let bytes = write_contract(&ApiKeysArtifact {
+                schema_version: API_KEYS_CONTRACT_VERSION,
+                keys: vec![ApiKeyGrant {
+                    subject: hash.clone(),
+                    roles: roles.to_vec(),
+                    namespace_prefix: None,
+                }],
+            });
+            let remote = remote.clone();
+            async move {
+                remote
+                    .put(&Path::from("api-keys.json"), bytes.into())
+                    .await
+                    .unwrap();
+            }
+        };
+        publish_keys(&[ApiKeyRole::Read]).await;
+        api_keys
+            .read_fresh(store.as_ref(), &keys_root)
+            .await
+            .unwrap();
+
+        reader.api_key_grant = Some(crate::auth::ApiKeyGrantCheck::new(
+            api_keys.clone(),
+            hash.clone(),
+            &[ApiKeyRole::Read],
+            &[],
+            reader.config.namespace.name.clone(),
+        ));
+
+        let candidate = || Candidate {
+            row_id: 0,
+            source: "src".into(),
+            root: "root-1".into(),
+            record: "rec-1".into(),
+            score: 0.5,
+            lexical: None,
+            distance: None,
+        };
+
+        // 1. Positive control: valid API key sends candidate text and scores normally.
+        let server_once = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut total = Vec::new();
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                total.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&total).contains("secret candidate text") {
+                    break;
+                }
+            }
+            let body = r#"{"data":[{"index":0,"relevance_score":0.9}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            (listener, String::from_utf8_lossy(&total).into_owned())
+        });
+        let mut ranked = vec![vec![candidate()]];
+        let mut telemetry = Telemetry::default();
+        assert!(
+            !rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry)
+                .await
+                .unwrap()
+        );
+        let (listener, first_payload) = server_once.await.unwrap();
+        assert!(first_payload.contains("secret candidate text"));
+
+        // 2. Late revocation inside `verify_rerank_authorization` (after TCP
+        // connect, before any body bytes are emitted, with unchanged `head.json`):
+        // pause on the 3rd head read of this call (calls 1 & 2 are the two
+        // `refresh_authorization` reads in `rerank_inner`; call 3 is inside
+        // `verify_rerank_authorization` in the body stream).
+        let target_head = head_reads.load(Ordering::SeqCst) + 3;
+        pause_on_head.store(target_head, Ordering::SeqCst);
+        let server_revoked = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.read_to_end(&mut received),
+            )
+            .await;
+            (listener, String::from_utf8_lossy(&received).into_owned())
+        });
+        let mut ranked = vec![vec![candidate()]];
+        let mut telemetry = Telemetry::default();
+        let (outcome, reads_after_refresh) = tokio::join!(
+            rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), paused.notified())
+                    .await
+                    .expect("rerank pauses inside verify_rerank_authorization");
+                publish_keys(&[ApiKeyRole::Write]).await;
+                api_keys
+                    .read_fresh(store.as_ref(), &keys_root)
+                    .await
+                    .unwrap();
+                let count = api_keys_reads.load(Ordering::SeqCst);
+                release.notify_one();
+                count
+            }
+        );
+        assert_eq!(outcome, Err(AuthorizationUnavailable));
+        assert!(
+            ranked[0].is_empty(),
+            "refused rerank must clear candidate rows"
+        );
+        assert_eq!(
+            api_keys_reads.load(Ordering::SeqCst),
+            reads_after_refresh,
+            "body-stream API-key re-check must not read api-keys.json from storage"
+        );
+        let (listener, revoked_payload) = server_revoked.await.unwrap();
+        assert!(
+            !revoked_payload.contains("secret candidate text"),
+            "narrowed API key text must never leave the reader: {revoked_payload:?}"
+        );
+        assert!(
+            !revoked_payload.contains("needle"),
+            "narrowed API key query must never leave the reader: {revoked_payload:?}"
+        );
+
+        // 3. Pre-dispatch revocation: already-narrowed key fails before any
+        // `head.json` read or TCP connection.
+        pause_on_head.store(0, Ordering::SeqCst);
+        let heads_before = head_reads.load(Ordering::SeqCst);
+        let keys_before = api_keys_reads.load(Ordering::SeqCst);
+        let mut ranked = vec![vec![candidate()]];
+        let mut telemetry = Telemetry::default();
+        assert_eq!(
+            rerank(&mut reader, &["needle"], &mut ranked, None, &mut telemetry).await,
+            Err(AuthorizationUnavailable)
+        );
+        assert_eq!(head_reads.load(Ordering::SeqCst), heads_before);
+        assert_eq!(api_keys_reads.load(Ordering::SeqCst), keys_before);
+        drop(listener);
+    }
+}

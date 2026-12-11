@@ -2068,7 +2068,8 @@ async fn namespaces_opened_by_path_stay_inside_the_mirror_budget() {
 #[ignore = "real writer, HTTP MCP executable and local storage; scripts/ci"]
 async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     let key = Key::new("nm-slow-q7x", "FYRR_TEST_API_KEY_SLOW", 41, "usr:u1");
-    let deployment = Deployment::new().await;
+    let mut deployment = Deployment::new().await;
+    deployment.without_directory();
     let published = deployment.publish(&[&key], &[&key], "");
     assert!(published.status.success(), "{}", report(&published));
     // A slow start: the reader's first read of the published keys is held
@@ -2124,6 +2125,267 @@ async fn a_reader_is_ready_only_once_it_holds_the_published_keys() {
     reader.stop().await;
     drop(gate);
     drop(proxy);
+
+    // API-key-only readiness, SIGHUP, `consistency: "strong"`, and in-flight
+    // API-key grant narrowing (0 extra `api-keys.json` reads on completion).
+    let cfg = fyrr_core::config::load(&deployment.worker).unwrap().config;
+    let storage_root = PathBuf::from(cfg.storage.uri.strip_prefix("file://").unwrap());
+    let keys_file = storage_root.join("api-keys.json");
+    let away_file = storage_root.join("api-keys.away.json");
+
+    let api_keys_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hold_data = super::boundary::Hold::default();
+    let count_hook: super::boundary::BoundaryHook = {
+        let api_keys_reads = api_keys_reads.clone();
+        std::sync::Arc::new(move |request, _, after| {
+            if !after && request.starts_with("GET ") && request.contains("/api-keys.json ") {
+                api_keys_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            false
+        })
+    };
+    let stop_proxy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (endpoint, proxy2) = super::boundary::proxy_at_boundary(
+        "local-storage".into(),
+        stop_proxy.clone(),
+        hold_data.hook(count_hook),
+    );
+    let long_cfg = deployment.root.join("long-interval.toml");
+    let shipped = std::fs::read_to_string(deployment.shipped()).unwrap();
+    let mirror = PathBuf::from(cfg.reader.mirror_path.as_ref().unwrap());
+    let cold_mirror = deployment.root.join("cold-mirror");
+    std::fs::write(
+        &long_cfg,
+        shipped
+            .replace_exactly("local-storage", &endpoint, 1)
+            .replace_exactly(
+                &format!("mirror_path = \"{}\"", mirror.display()),
+                &format!("mirror_path = \"{}\"", cold_mirror.display()),
+                1,
+            )
+            .replace_exactly("[reader]", "[reader]\nversion_check_interval = '30s'", 1),
+    )
+    .unwrap();
+
+    // 1. In API-key-only mode, `/readyz` fails closed (503 authorization_unavailable)
+    // while `api-keys.json` is absent, and becomes 200 on SIGHUP once restored.
+    std::fs::rename(&keys_file, &away_file).unwrap();
+    let mut reader = Reader::spawn_http(&long_cfg, &deployment.root);
+    wait_until_async(
+        "readyz answers 503 authorization_unavailable without api-keys.json",
+        Duration::from_secs(60),
+        Duration::from_millis(100),
+        async || {
+            assert!(reader.exited().is_none(), "{}", reader.stderr_text());
+            let Ok(resp) = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+            else {
+                return Err("not listening yet".to_owned());
+            };
+            let status = resp.status().as_u16();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            if status == 503 && body == json!({"error": "authorization_unavailable"}) {
+                Ok(())
+            } else {
+                Err(format!("{status} {body}"))
+            }
+        },
+    )
+    .await;
+    // Restore `api-keys.json` and send SIGHUP: readiness must recover promptly
+    // (well under the 30 s periodic tick, so it cannot pass via the tick).
+    std::fs::rename(&away_file, &keys_file).unwrap();
+    let reads_before_hup = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+    let hup_sent = tokio::time::Instant::now();
+    reader.signal("HUP");
+    wait_until_async(
+        "readyz becomes 200 promptly after SIGHUP reloads api-keys.json",
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+        async || {
+            let resp = reader
+                .client
+                .get(format!("{}/readyz", reader.base))
+                .send()
+                .await
+                .unwrap();
+            let status = resp.status().as_u16();
+            (status == 200).then_some(()).ok_or(status)
+        },
+    )
+    .await;
+    assert!(
+        hup_sent.elapsed() < Duration::from_secs(10),
+        "SIGHUP must recover readiness well under the 30 s tick (took {:?})",
+        hup_sent.elapsed()
+    );
+    assert!(
+        api_keys_reads.load(std::sync::atomic::Ordering::SeqCst) > reads_before_hup,
+        "SIGHUP must trigger an api-keys.json GET"
+    );
+
+    // 2. `consistency: "strong"`:
+    //   (a) unknown `fyrr_...` key fails with 401 and performs 0 `GET api-keys.json`;
+    //   (b) failed `strong` read returns 503 `storage_unavailable` to the strong
+    //       request WITHOUT clearing the young held copy (so default requests
+    //       and `/readyz` continue succeeding without SIGHUP);
+    //   (c) narrowing an admitted key is observed immediately on `strong`.
+    let strong_query = |token: String| {
+        let client = reader.client.clone();
+        let url = format!(
+            "{}/v1/namespaces/{}/query",
+            reader.base, deployment.namespace
+        );
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({"query":"fixture query","sources":["incremental"],"limit":5,"consistency":"strong"}))
+                .send()
+                .await
+                .unwrap();
+            (
+                resp.status().as_u16(),
+                resp.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    };
+    let reads_before_unknown = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        strong_query(secret(99)).await,
+        (401, json!({"error": "unauthorized"}))
+    );
+    assert_eq!(
+        api_keys_reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before_unknown,
+        "unknown API key with consistency=strong must perform 0 GET api-keys.json"
+    );
+    // Failed strong read: strong request gets 503, while default query and
+    // `/readyz` keep succeeding from the young held copy without SIGHUP.
+    std::fs::rename(&keys_file, &away_file).unwrap();
+    assert_eq!(
+        strong_query(key.secret.clone()).await,
+        (503, json!({"error": "storage_unavailable"}))
+    );
+    let (default_status, default_body) =
+        path_query(&reader, &key.secret, &deployment.namespace).await;
+    assert_eq!(
+        default_status, 200,
+        "default query must still succeed after failed strong read: {default_body}"
+    );
+    let readyz_status = reader
+        .client
+        .get(format!("{}/readyz", reader.base))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(
+        readyz_status, 200,
+        "/readyz must stay 200 after a failed strong read preserves the young held copy"
+    );
+    std::fs::rename(&away_file, &keys_file).unwrap();
+
+    // Narrow an admitted key and immediately send `strong`: rejected without waiting 30 s.
+    let narrowed = Key {
+        extra: "roles=['write']".into(),
+        ..Key::new("nm-slow-q7x", "FYRR_TEST_API_KEY_SLOW", 41, "usr:u1")
+    };
+    assert!(deployment.keys(&[&narrowed]).status.success());
+    assert_eq!(
+        strong_query(key.secret.clone()).await,
+        (403, json!({"error": "forbidden"}))
+    );
+    // Restore the key and reload via SIGHUP (since the narrowed grant is now
+    // held and `strong` admits against the held copy first).
+    assert!(deployment.keys(&[&key]).status.success());
+    reader.signal("HUP");
+    wait_until_async(
+        "SIGHUP restores read grant for subsequent strong query",
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+        async || {
+            let (status, body) = strong_query(key.secret.clone()).await;
+            (status == 200).then_some(()).ok_or((status, body))
+        },
+    )
+    .await;
+
+    // 3. In-flight API-key narrowing: hold a fetch on a cold sibling namespace
+    // mid-read, narrow the key in `api-keys.json` (without `writer commit`, so
+    // `head.json`/`identity`/`policy` are unchanged), reload via SIGHUP, and
+    // release -> request fails closed with 503 authorization_unavailable and 0
+    // extra `api-keys.json` reads.
+    let inflight_ns = deployment.sibling("inflight", &[&key]);
+    hold_data.set(&format!("/{inflight_ns}/dataset.lance/data/"));
+    let mut in_flight = tokio::spawn({
+        let client = reader.client.clone();
+        let url = format!("{}/v1/namespaces/{inflight_ns}/fetch", reader.base);
+        let secret = key.secret.clone();
+        let doc = deployment.doc(1);
+        async move {
+            let resp = client
+                .post(url)
+                .bearer_auth(secret)
+                .json(&json!({"source_id":"incremental","root_id":doc,"deadline_ms":60_000}))
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .unwrap();
+            (
+                resp.status().as_u16(),
+                resp.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        }
+    });
+    tokio::select! {
+        () = hold_data.entered() => {},
+        early = &mut in_flight => panic!("in-flight fetch ended before data read: {early:?}"),
+    }
+    assert!(deployment.keys(&[&narrowed]).status.success());
+    let reads_before_hup = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+    reader.signal("HUP");
+    wait_until_async(
+        "SIGHUP reloads narrowed api-keys.json while fetch is in flight",
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        async || {
+            let count = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+            (count > reads_before_hup).then_some(()).ok_or(count)
+        },
+    )
+    .await;
+    // Wait briefly for the reader to finish storing the parsed keys, then
+    // snapshot the count before releasing the in-flight request.
+    wait_until_async(
+        "reader observes narrowed key",
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        async || {
+            let (status, _) = path_query(&reader, &key.secret, &deployment.namespace).await;
+            (status == 403).then_some(()).ok_or(status)
+        },
+    )
+    .await;
+    let reads_before_release = api_keys_reads.load(std::sync::atomic::Ordering::SeqCst);
+    hold_data.release();
+    assert_eq!(
+        in_flight.await.unwrap(),
+        (503, json!({"error": "authorization_unavailable"}))
+    );
+    assert_eq!(
+        api_keys_reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before_release,
+        "completion re-check must not read api-keys.json from storage"
+    );
+
+    stop_proxy.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.stop().await;
+    drop(proxy2);
 }
 
 /// Storage that cannot be read is no statement about the caller: an API key is
@@ -2206,6 +2468,17 @@ async fn unreadable_storage_is_told_to_api_keys_alone() {
         );
     }
     assert_eq!(path_query(&reader, &bound, named).await.0, 200);
+    // OIDC is configured alongside API keys: `/readyz` stays 200 while
+    // `api-keys.json` is unreadable so OIDC availability is unaffected.
+    let ready_status = reader
+        .client
+        .get(format!("{}/readyz", reader.base))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(ready_status, 200);
     std::fs::rename(&away, &keys).unwrap();
     settled(200).await;
 

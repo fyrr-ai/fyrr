@@ -42,6 +42,53 @@ impl Admission {
             .await?;
         Ok(())
     }
+    /// For a `consistency: "strong"` API-key request already admitted against
+    /// the held copy and rate-limited: performs a coalesced single-flight fresh
+    /// read of `api-keys.json` (preserving an otherwise-young held copy on
+    /// storage error) and re-verifies `roles`, `also`, and `name` against that
+    /// freshly read artifact.
+    pub(super) async fn verify_strong_api_key(
+        &self,
+        subject: &crate::auth::AuthenticatedSubject,
+        roles: &[ApiKeyRole],
+        also: &[ApiKeyRole],
+        name: &str,
+        arrived: tokio::time::Instant,
+    ) -> Result<(), ReaderError> {
+        let Some(hash) = subject.api_key_hash() else {
+            return Ok(());
+        };
+        let keys = if self.api_keys.reads_every_check() {
+            // `grant()` already performed a fresh read after the request arrived.
+            self.api_keys.held_in_memory().ok_or(StorageUnavailable)?
+        } else {
+            self.api_keys
+                .read_strong(&self.store, &self.keys_root, arrived)
+                .await
+                .map_err(|_| StorageUnavailable)?
+        };
+        let grant = keys.grant(hash).ok_or(Unauthorized)?;
+        if grant.allows(roles, Some(name)) && (also.is_empty() || grant.allows(also, Some(name))) {
+            Ok(())
+        } else {
+            Err(Forbidden)
+        }
+    }
+    /// Shared handle to the deployment's `api-keys.json` cache for pure
+    /// in-memory in-flight grant re-checks.
+    pub(super) fn api_keys(&self) -> crate::storage::HeadCache<ApiKeysArtifact> {
+        self.api_keys.clone()
+    }
+    /// Whether this process holds a fresh in-memory copy of `api-keys.json`,
+    /// with no storage read (notifies the background refresh loop if stale).
+    pub(super) fn holds_api_keys(&self) -> bool {
+        self.api_keys.held_in_memory().is_some()
+    }
+    /// Same as [`Self::holds_api_keys`] without notifying `stale_wake` (used
+    /// inside the refresh loop itself to avoid self-rearming).
+    pub(super) fn has_fresh_api_keys(&self) -> bool {
+        self.api_keys.has_held_in_memory()
+    }
     /// The identity `pointer` names if this process holds it, for readiness:
     /// never a read of storage, and never stalled behind an in-flight download.
     pub(super) async fn held_identity(
@@ -131,7 +178,7 @@ impl Admission {
         roles: &[ApiKeyRole],
         namespace: Option<&str>,
     ) -> Result<Option<String>, ReaderError> {
-        let Some(hash) = &subject.api_key else {
+        let Some(hash) = subject.api_key_hash() else {
             return if roles.contains(&ApiKeyRole::Read) {
                 Ok(None)
             } else {
@@ -156,10 +203,30 @@ impl Admission {
     ) -> Result<Vec<String>, ReaderError> {
         let scope = self.scope(subject, LIST_ROLES).await?;
         let prefixes: Vec<&str> = prefix.into_iter().chain(scope.as_deref()).collect();
-        Ok(
-            crate::storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes)
-                .await?,
-        )
+        let listed =
+            crate::storage::list_namespaces(self.store.as_ref(), &self.keys_root, &prefixes).await;
+        if let Some(hash) = subject.api_key_hash() {
+            let keys = self
+                .api_keys
+                .held_in_memory()
+                .ok_or(AuthorizationUnavailable)?;
+            let grant = keys.grant(hash).ok_or(AuthorizationUnavailable)?;
+            let scope_covered = grant
+                .namespace_prefix
+                .as_deref()
+                .is_none_or(|required| prefixes.iter().any(|p| p.starts_with(required)));
+            if !grant.allows(LIST_ROLES, None) || !scope_covered {
+                return Err(AuthorizationUnavailable);
+            }
+            if let Ok(names) = &listed
+                && names
+                    .iter()
+                    .any(|name| !grant.allows(LIST_ROLES, Some(name)))
+            {
+                return Err(AuthorizationUnavailable);
+            }
+        }
+        Ok(listed?)
     }
     /// Admits `subject` to a route that needs one of `roles` in the namespace
     /// this admission serves (see [`Self::grant`]). The last value says whether
@@ -470,7 +537,7 @@ mod tests {
     async fn published_api_keys_decide_roles_namespaces_and_age() {
         let mut test = Fixture::new().await;
         let hash = format!("key:{}", "8".repeat(64));
-        test.subject.api_key = Some(hash.clone());
+        test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
         let publish = |keys: Vec<ApiKeyGrant>| {
             let bytes = write_contract(&ApiKeysArtifact {
                 schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
@@ -542,7 +609,7 @@ mod tests {
 
         // A copy older than two intervals is never read for a request: it is
         // refused without a read of storage until the loop reads again.
-        test.subject.api_key = Some(hash.clone());
+        test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
         test.admission.api_keys = crate::storage::HeadCache::with_file(
             std::time::Duration::from_millis(10),
             crate::storage::API_KEYS_FILE,
@@ -575,6 +642,290 @@ mod tests {
             test.authorize_role(ApiKeyRole::Read).await.unwrap_err(),
             StorageUnavailable
         );
+    }
+
+    /// In-flight API-key grant checks (`ApiKeyGrantCheck` / `grant_still_valid`)
+    /// reject revoked, narrowed, expired, or missing held keys with zero
+    /// storage reads.
+    #[tokio::test]
+    async fn in_flight_api_key_grant_recheck_uses_no_storage_reads() {
+        let mut test = Fixture::new().await;
+        let hash = format!("key:{}", "7".repeat(64));
+        let publish = |keys: Vec<ApiKeyGrant>| {
+            let bytes = write_contract(&ApiKeysArtifact {
+                schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+                keys,
+            });
+            let remote = test.remote.clone();
+            async move {
+                remote
+                    .put(&Path::from("api-keys.json"), bytes.into())
+                    .await
+                    .unwrap();
+            }
+        };
+        let grant = |roles: &[ApiKeyRole], prefix: Option<&str>| ApiKeyGrant {
+            subject: hash.clone(),
+            roles: roles.to_vec(),
+            namespace_prefix: prefix.map(str::to_owned),
+        };
+        publish(vec![grant(
+            &[ApiKeyRole::Admin, ApiKeyRole::Read],
+            Some("ac"),
+        )])
+        .await;
+        test.admission.refresh_api_keys().await.unwrap();
+        let check = crate::auth::ApiKeyGrantCheck::new(
+            test.admission.api_keys(),
+            hash.clone(),
+            &[ApiKeyRole::Admin],
+            &[ApiKeyRole::Read],
+            "acme".into(),
+        );
+        test.subject.api_key = Some(crate::auth::ApiKeyAuth {
+            hash: hash.clone(),
+            grant: Some(check.clone()),
+        });
+        let now = fyrr_core::clock::now().timestamp();
+        let before = test.mirror.totals().requests;
+        assert!(test.subject.grant_still_valid(now));
+        assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
+
+        // Narrow roles (remove `admin`), reload: in-flight check fails closed with 0 reads.
+        publish(vec![grant(&[ApiKeyRole::Read], Some("ac"))]).await;
+        test.admission.refresh_api_keys().await.unwrap();
+        let before = test.mirror.totals().requests;
+        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(check.verify(), Err(AuthorizationUnavailable));
+        assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
+
+        // Narrow `namespace_prefix`, reload: fails closed with 0 reads.
+        publish(vec![grant(
+            &[ApiKeyRole::Admin, ApiKeyRole::Read],
+            Some("other"),
+        )])
+        .await;
+        test.admission.refresh_api_keys().await.unwrap();
+        let before = test.mirror.totals().requests;
+        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
+
+        // Restore grant, then simulate wall-clock expiry past max_age: fails closed with 0 reads.
+        publish(vec![grant(
+            &[ApiKeyRole::Admin, ApiKeyRole::Read],
+            Some("ac"),
+        )])
+        .await;
+        test.admission.refresh_api_keys().await.unwrap();
+        assert!(test.subject.grant_still_valid(now));
+        test.admission
+            .api_keys
+            .age_wall_clock(chrono::TimeDelta::seconds(65));
+        let before = test.mirror.totals().requests;
+        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
+
+        // Removed key after reload: fails closed with 0 reads.
+        publish(Vec::new()).await;
+        test.admission.refresh_api_keys().await.unwrap();
+        let before = test.mirror.totals().requests;
+        assert!(!test.subject.grant_still_valid(now));
+        assert_eq!(test.mirror.totals().requests, before, "zero storage reads");
+    }
+
+    /// Wall-clock thaw wakes `run_api_keys_refresh` immediately (without
+    /// waiting for the 30 s monotonic tick), failed refreshes are coalesced
+    /// behind `wake_cooldown`, and aborting the task stops it cleanly.
+    #[tokio::test]
+    async fn api_keys_refresh_recovers_on_wall_clock_thaw_and_coalesces_failures() {
+        let mut test = Fixture::new().await;
+        let hash = format!("key:{}", "5".repeat(64));
+        test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let api_keys = crate::storage::HeadCache::with_file(
+            std::time::Duration::from_secs(60),
+            crate::storage::API_KEYS_FILE,
+        )
+        .with_stale_wake(wake.clone());
+        let admission = Arc::new(Admission::new(
+            test.admission.store.clone(),
+            test.admission.root.clone(),
+            test.admission.cached_identity.clone(),
+            test.admission.heads.clone(),
+            api_keys.clone(),
+        ));
+        let bytes = write_contract(&ApiKeysArtifact {
+            schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+            keys: vec![ApiKeyGrant {
+                subject: hash.clone(),
+                roles: vec![ApiKeyRole::Read],
+                namespace_prefix: None,
+            }],
+        });
+        test.remote
+            .put(&Path::from("api-keys.json"), bytes.into())
+            .await
+            .unwrap();
+        admission.refresh_api_keys().await.unwrap();
+        assert!(admission.holds_api_keys());
+        let started = tokio::time::Instant::now();
+        let hangup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap();
+        // Simulate a 65 s wall-clock jump (host freeze/suspend) where the
+        // monotonic clock barely moved and the 30 s tick is still ~30 s away.
+        let before_freeze = (
+            started,
+            fyrr_core::clock::now() - chrono::TimeDelta::seconds(65),
+        );
+        let task = tokio::spawn(crate::http::run_api_keys_refresh(
+            admission.clone(),
+            std::time::Duration::from_secs(30),
+            started,
+            before_freeze,
+            wake,
+            hangup,
+            std::time::Duration::from_secs(5),
+        ));
+        api_keys.age_wall_clock(chrono::TimeDelta::seconds(65));
+        assert_eq!(
+            admission
+                .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+                .await,
+            Err(StorageUnavailable)
+        );
+        // The wakeup must recover immediately without waiting 30 s.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !admission.has_fresh_api_keys() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("wall-clock thaw refreshes api-keys.json immediately");
+        admission
+            .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+            .await
+            .unwrap();
+
+        // When storage fails, repeated stale requests within `wake_cooldown`
+        // must not trigger a storage GET storm.
+        test.remote
+            .delete(&Path::from("api-keys.json"))
+            .await
+            .unwrap();
+        assert!(admission.refresh_api_keys().await.is_err());
+        assert!(!admission.holds_api_keys());
+        let before = test.mirror.totals().requests;
+        for _ in 0..20 {
+            assert_eq!(
+                admission
+                    .grant(&test.subject, &[ApiKeyRole::Read], "acme")
+                    .await,
+                Err(StorageUnavailable)
+            );
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            test.mirror.totals().requests - before <= 1,
+            "coalesced wakeups read storage at most once inside cooldown (saw {})",
+            test.mirror.totals().requests - before
+        );
+
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    /// Revoking or narrowing an API key's `namespace_prefix` while
+    /// `GET /v1/namespaces` is listing rejects with `AuthorizationUnavailable`
+    /// BEFORE returning `TooManyNamespaces` (so count overflow is never leaked).
+    #[tokio::test]
+    async fn namespaces_rechecks_grant_and_prefix_before_returning_too_many() {
+        let mut test = Fixture::new().await;
+        let hash = format!("key:{}", "4".repeat(64));
+        test.subject.api_key = Some(crate::auth::ApiKeyAuth::new(hash.clone()));
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hooked = crate::storage::hooked::Hooked::new(test.remote.clone())
+            .on_list_with_delimiter({
+                let (entered, release, gated) = (entered.clone(), release.clone(), gated.clone());
+                move |inner, prefix| {
+                    let (entered, release, gated) =
+                        (entered.clone(), release.clone(), gated.clone());
+                    async move {
+                        if gated.load(std::sync::atomic::Ordering::SeqCst) {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        let mut result = inner.list_with_delimiter(prefix.as_ref()).await?;
+                        // Exceed `MAX_NAMESPACES` under `"a-"` so `list_namespaces`
+                        // returns `Err(TooManyNamespaces)`.
+                        result.common_prefixes = (0..=fyrr_core::limits::listing::MAX_NAMESPACES)
+                            .map(|i| Path::from(format!("namespaces/a-{i:04}")))
+                            .collect();
+                        Ok(result)
+                    }
+                }
+            });
+        let admission = Admission::new(
+            Arc::new(hooked),
+            Path::from("namespaces/acme"),
+            Default::default(),
+            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60)),
+            crate::storage::HeadCache::with_file(
+                std::time::Duration::from_secs(60),
+                crate::storage::API_KEYS_FILE,
+            ),
+        );
+        let publish = |keys: Vec<ApiKeyGrant>| {
+            let bytes = write_contract(&ApiKeysArtifact {
+                schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+                keys,
+            });
+            let remote = test.remote.clone();
+            async move {
+                remote
+                    .put(&Path::from("api-keys.json"), bytes.into())
+                    .await
+                    .unwrap();
+            }
+        };
+        let list_grant = |prefix: Option<&str>| ApiKeyGrant {
+            subject: hash.clone(),
+            roles: vec![ApiKeyRole::List],
+            namespace_prefix: prefix.map(str::to_owned),
+        };
+
+        // Control: key remains valid and covers the scope -> `TooManyNamespaces`.
+        publish(vec![list_grant(None)]).await;
+        admission.refresh_api_keys().await.unwrap();
+        assert_eq!(
+            admission.namespaces(&test.subject, None).await,
+            Err(TooManyNamespaces)
+        );
+
+        // Case 1: key is revoked while listing -> `AuthorizationUnavailable`.
+        gated.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (result, ()) = tokio::join!(admission.namespaces(&test.subject, None), async {
+            entered.notified().await;
+            publish(Vec::new()).await;
+            admission.refresh_api_keys().await.unwrap();
+            release.notify_one();
+        });
+        assert_eq!(result, Err(AuthorizationUnavailable));
+
+        // Case 2: key's `namespace_prefix` is narrowed from `"a"` to `"acme"`
+        // while listing with query prefix `"a"` -> `AuthorizationUnavailable`.
+        publish(vec![list_grant(Some("a"))]).await;
+        admission.refresh_api_keys().await.unwrap();
+        let (result, ()) = tokio::join!(admission.namespaces(&test.subject, Some("a")), async {
+            entered.notified().await;
+            publish(vec![list_grant(Some("acme"))]).await;
+            admission.refresh_api_keys().await.unwrap();
+            release.notify_one();
+        });
+        assert_eq!(result, Err(AuthorizationUnavailable));
     }
 
     #[tokio::test]

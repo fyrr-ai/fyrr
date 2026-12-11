@@ -555,9 +555,11 @@ async fn warming_fills_the_vector_index_files_before_the_others() {
         std::fs::read_to_string(&config).unwrap()
     );
     std::fs::write(&config, &text).unwrap();
+    let key = format!("fyrr_key_{:064}", 6);
     success(&config, &["writer", "namespace", "create"]);
     sync_texts(&config, &root, &[("kept.txt", KEPT)]);
-    success(&config, &["writer", "commit"]);
+    with_budget_key(&config, &["writer", "commit"], &key);
+    with_budget_key(&config, &["writer", "keys"], &key);
     let (_, manifest) = super::hosts::publication(&config).await;
     let vector = manifest
         .indexes

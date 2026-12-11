@@ -167,6 +167,9 @@ pub struct PreparedReader {
     pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
     /// A request copy's place among the copies the scheduler keeps alive.
     pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// In-memory API-key grant check for the request currently running on this
+    /// reader copy (set before tool execution and cleared immediately after).
+    pub(crate) api_key_grant: Option<crate::auth::ApiKeyGrantCheck>,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.
@@ -264,6 +267,8 @@ pub use verification::{attribute_indexes, verify_indices};
 #[cfg(test)]
 #[path = "reader/tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::synthetic_reader;
 
 #[cfg(test)]
 #[path = "reader/tests/fts_partition_tests.rs"]

@@ -174,7 +174,12 @@ plan for:
   `POST /admin/refresh` start a check at once. An HTTP JSON request with
   `consistency: "strong"` starts one too and is answered only after it, so it
   sees a revocation published before it arrived; if the check fails it
-  answers `503 storage_unavailable`.
+  answers `503 storage_unavailable`. A reader that declares API keys refreshes
+  `api-keys.json` on the same schedule, on `SIGHUP` and `POST /admin/refresh`,
+  on a coalesced wakeup when the held copy goes stale, and on a
+  `consistency: "strong"` request from an admitted API key; a failed `strong`
+  read answers `503 storage_unavailable` without clearing an otherwise-young
+  held copy.
 - A namespace opened by its request path that has served no request for one
   check interval stops its version checks and any cache fill and makes no
   storage request. Its next request reads the head first and is answered from

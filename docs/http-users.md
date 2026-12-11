@@ -289,7 +289,10 @@ requests get `503 authorization_unavailable`.
   them, `429 rate_limited`.
 - `GET /readyz` is 200 when the reader can serve, else 503. It reads no
   storage: it answers from the head the last version check read, and is 503
-  once a check fails or that head is two check intervals old. With the public
+  once a check fails or that head is two check intervals old. When API keys
+  are the sole configured authentication method (no OIDC), `/readyz` also
+  requires a fresh in-memory copy of `api-keys.json` and answers `503
+  authorization_unavailable` without one. With the public
   `Host` the body names the serving publication; with any other `Host`, as
   health probes send it, the body is empty. Until the namespace has a first
   content publication, the reader answers every request, `/readyz` included,

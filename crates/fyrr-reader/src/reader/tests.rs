@@ -2187,7 +2187,7 @@ fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
     );
 }
 
-async fn synthetic_reader(
+pub(crate) async fn synthetic_reader(
     scratch: &std::path::Path,
     dataset: Arc<Dataset>,
     indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
@@ -2205,6 +2205,30 @@ async fn synthetic_reader(
         Arc::new(tokio::sync::Semaphore::new(128 * 1024)),
     )
     .await
+}
+
+impl PreparedReader {
+    /// Marks `eligible` rows as admitted for an HTTP principal under the
+    /// current head identity in unit tests.
+    pub(crate) fn admit_synthetic_rows(&mut self, eligible: RowAddrMask) {
+        self.head.policy.generation = self.policy.generation;
+        self.head.identity.generation = self.identity.generation;
+        let principal = self.identity.principals[0].key.clone();
+        self.scope.begin(&crate::auth::AuthenticatedSubject {
+            key: principal.clone(),
+            expires: i64::MAX,
+            identity: Some(self.head.identity.clone()),
+            api_key: None,
+            read_storage: false,
+        });
+        self.scope.resolve(principal);
+        self.scope.admitted(self.head.identity.clone());
+        self.admission = Arc::new(Admission {
+            eligible: Arc::new(eligible),
+            ..Admission::nothing()
+        });
+        self.rows_admitted = true;
+    }
 }
 
 async fn synthetic_reader_in(
@@ -2295,6 +2319,7 @@ async fn synthetic_reader_in(
         response_claim: None,
         execution_slot: None,
         copy_claim: None,
+        api_key_grant: None,
     }
 }
 

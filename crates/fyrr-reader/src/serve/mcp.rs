@@ -110,6 +110,11 @@ pub(super) async fn execute(
         Err(DeadlineExceeded)
     } else {
         let granted = grant(&reader.head);
+        reader.api_key_grant = job
+            .subject
+            .as_ref()
+            .and_then(|s| s.api_key.as_ref())
+            .and_then(|k| k.grant.clone());
         let work = async {
             #[cfg(test)]
             reader.test_hooks.native_work.wait_once().await;
@@ -144,22 +149,14 @@ pub(super) async fn execute(
             }
         };
         let result = bounded(&context, work).await;
+        reader.api_key_grant = None;
         // A request its deadline stopped is answered now; its cleanup runs
         // once it is answered (#399 N126).
         stopped = matches!(result, Err(DeadlineExceeded));
         settle(&mut reader, granted, result).await
     };
-    let outcome =
-        if job.subject.as_ref().is_some_and(|s| {
-            !crate::auth::unexpired(s.expires, fyrr_core::clock::now().timestamp())
-        }) {
-            Err(AuthorizationUnavailable)
-        } else {
-            outcome
-        };
     #[cfg(test)]
     reader.test_hooks.completion.wait().await;
-    let successful = outcome.is_ok() && !context.cancelled.is_cancelled();
     let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.response_claim.take();
     let result = outcome.and_then(|answer| match answer {
@@ -180,6 +177,16 @@ pub(super) async fn execute(
             Ok(value)
         }
     });
+    let result = if job
+        .subject
+        .as_ref()
+        .is_some_and(|s| !s.grant_still_valid(fyrr_core::clock::now().timestamp()))
+    {
+        Err(AuthorizationUnavailable)
+    } else {
+        result
+    };
+    let successful = result.is_ok() && !context.cancelled.is_cancelled();
     #[cfg(test)]
     reader.test_hooks.observe_admission(&reader, false);
     let sent = job.reply.send(result).is_ok();
@@ -516,4 +523,184 @@ pub(crate) fn tool_response(
     // Preserve the original wire contract; SDK builders default to an explicit result type.
     value.result_type = None;
     Ok(value.into())
+}
+
+#[cfg(test)]
+mod completion_grant_tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use fyrr_core::config::ApiKeyRole;
+    use fyrr_core::identity::{API_KEYS_CONTRACT_VERSION, ApiKeyGrant, ApiKeysArtifact};
+    use fyrr_core::publication::ContentManifest;
+    use fyrr_core::write_contract;
+    use lance::Dataset;
+    use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Revoking or narrowing an API key while paused at the `completion` hook
+    /// (after tool execution, right before transport handoff) rejects delivery
+    /// with `AuthorizationUnavailable` and zero extra storage reads.
+    #[tokio::test]
+    async fn completion_hook_rechecks_api_key_grant_right_before_reply_send() {
+        let scratch = crate::test_support::TempDir::lance_pin("mcp-completion-grant");
+        let manifest: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values([0]))],
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &format!("memory://mcp-completion-grant-{}", std::process::id()),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut reader =
+            crate::search::synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
+
+        let remote = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("namespace");
+        remote
+            .put(
+                &root.clone().join("head.json"),
+                write_contract(&reader.head).into(),
+            )
+            .await
+            .unwrap();
+        let gets = Arc::new(AtomicUsize::new(0));
+        let hooked = crate::storage::hooked::Hooked::new(remote.clone()).on_get({
+            let gets = gets.clone();
+            move |inner, location, options| {
+                let gets = gets.clone();
+                async move {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+        let store: Arc<dyn ObjectStore> = Arc::new(hooked);
+        reader.control_store = store.clone();
+        reader.control_root = root.clone();
+        reader.head_cache =
+            crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60));
+        reader
+            .head_cache
+            .read_fresh(store.as_ref(), &root)
+            .await
+            .unwrap();
+
+        let hash = format!("key:{}", "2".repeat(64));
+        let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(
+            std::time::Duration::from_secs(60),
+            crate::storage::API_KEYS_FILE,
+        );
+        let keys_root = Path::from("");
+        let publish_keys = |roles: &[ApiKeyRole]| {
+            let bytes = write_contract(&ApiKeysArtifact {
+                schema_version: API_KEYS_CONTRACT_VERSION,
+                keys: vec![ApiKeyGrant {
+                    subject: hash.clone(),
+                    roles: roles.to_vec(),
+                    namespace_prefix: None,
+                }],
+            });
+            let remote = remote.clone();
+            async move {
+                remote
+                    .put(&Path::from("api-keys.json"), bytes.into())
+                    .await
+                    .unwrap();
+            }
+        };
+        publish_keys(&[ApiKeyRole::List]).await;
+        api_keys
+            .read_fresh(store.as_ref(), &keys_root)
+            .await
+            .unwrap();
+
+        let subject = crate::auth::AuthenticatedSubject {
+            key: hash.clone(),
+            expires: i64::MAX,
+            identity: None,
+            api_key: Some(crate::auth::ApiKeyAuth {
+                hash: hash.clone(),
+                grant: Some(crate::auth::ApiKeyGrantCheck::new(
+                    api_keys.clone(),
+                    hash.clone(),
+                    &[ApiKeyRole::Admin, ApiKeyRole::List],
+                    &[],
+                    reader.config.namespace.name.clone(),
+                )),
+            }),
+            read_storage: false,
+        };
+        let make_job = |subject: crate::auth::AuthenticatedSubject| {
+            let (reply, rx) = oneshot::channel();
+            let now = Instant::now();
+            let sem = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = Arc::new(sem.try_acquire_owned().unwrap());
+            let make_timing = || RequestTiming {
+                arrived: now,
+                deadline: now + Duration::from_secs(10),
+                cancelled: CancellationToken::new(),
+                authorization_build_us: 0,
+            };
+            let job = Job {
+                request: ToolCall::Report,
+                reply,
+                sent: crate::response_budget::Sent::Json,
+                timing: make_timing(),
+                subject: Some(subject),
+                _permit: permit,
+                response_claims: Arc::default(),
+                recall_query_index: 0,
+                strong: false,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            (job, make_timing(), rx)
+        };
+
+        // Control: valid API key delivers the report and clears `reader.api_key_grant`.
+        let (job, timing, rx) = make_job(subject.clone());
+        let (reader, _) = execute(reader, job, timing).await;
+        assert!(rx.await.unwrap().is_ok());
+        assert!(reader.api_key_grant.is_none());
+
+        // Pause right at `completion`, revoke the key in `api-keys.json`, and
+        // release: delivery must fail with `AuthorizationUnavailable` and 0
+        // extra storage reads.
+        let hooks = reader.test_hooks.clone();
+        hooks.completion.enabled.store(true, Ordering::SeqCst);
+        let (job, timing, rx) = make_job(subject);
+        let ((reader, _), gets_before_release) =
+            tokio::join!(execute(reader, job, timing), async {
+                tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
+                    .await
+                    .expect("execute reaches completion hook");
+                publish_keys(&[ApiKeyRole::Write]).await;
+                api_keys
+                    .read_fresh(store.as_ref(), &keys_root)
+                    .await
+                    .unwrap();
+                let count = gets.load(Ordering::SeqCst);
+                hooks.completion.enabled.store(false, Ordering::SeqCst);
+                hooks.completion.release.add_permits(1);
+                count
+            });
+        assert_eq!(rx.await.unwrap(), Err(AuthorizationUnavailable));
+        assert!(reader.api_key_grant.is_none());
+        assert_eq!(
+            gets.load(Ordering::SeqCst),
+            gets_before_release,
+            "final completion check must perform 0 extra storage reads"
+        );
+    }
 }
