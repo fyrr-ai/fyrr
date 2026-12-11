@@ -1935,10 +1935,7 @@
             "description": "The row's key in the namespace."
           },
           "readers": {
-            "type": [
-              "array",
-              "null"
-            ],
+            "type": "array",
             "items": {
               "type": "string"
             },

@@ -9,6 +9,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- Writes refuse `datetime` attributes with a leap second or a year outside
+  0000–9999 in UTC, as filters do. The writer checks stored reconcile listings
+  against the connector's ID and count limits before applying deletes.
+  OpenAPI and the TypeScript client now describe `readers` on a write row
+  as optional but never null, matching the writer.
+
 - Non-SCIM routes on the writer listener (`/admin/*` and unknown paths) now answer
   `application/json` with `{"error":"<code>"}` (`ErrorBody`) on errors (including
   `Allow: GET` on `405` for `/admin/status`, `WWW-Authenticate: Bearer` on `401`,

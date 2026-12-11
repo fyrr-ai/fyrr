@@ -1006,10 +1006,26 @@ mod tests {
                 set: Map::from_iter([("price".into(), json!(2))]),
             }),
         };
-        ROWS_LEFT.set(10);
-        let payload: Payload =
-            serde_json::from_value(serde_json::to_value(&request).expect("request JSON"))
-                .expect("the route parses the documented request");
+        let mut body = serde_json::to_value(&request).unwrap();
+        let condition = json!({"not": {"and": [
+            {"field":"price","op":"lt","value":{"row":"price"}},
+            {"field":"price","op":"gt","value":0}
+        ]}});
+        body["conditions"]["a"] = condition.clone();
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let payload = parsed(&bytes).unwrap();
+        let documented: WriteRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(documented).unwrap(), body);
+        assert_eq!(payload.conditions["a"], condition);
+        assert!(serde_json::from_value::<Filter>(condition).is_err());
+        for invalid in [
+            json!({"row": 1}),
+            json!({"row": "price", "extra": 0}),
+            json!({"row": ""}),
+        ] {
+            body["conditions"]["a"]["not"]["and"][0]["value"] = invalid;
+            assert!(serde_json::from_value::<WriteRequest>(body.clone()).is_err());
+        }
         assert_eq!(
             (
                 payload.upserts.0.len(),

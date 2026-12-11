@@ -445,11 +445,12 @@ impl Contract for ConnectorBatch {
                 SyncKind::Members
             }
             BatchBody::Listing(listing) => {
-                check_id("listing_id", &listing.listing_id)?;
-                if listing.complete && !listing.last {
-                    return Err("listing: only the final part can be complete".into());
-                }
-                check_ids("root_ids", &listing.root_ids, MAX_ROOT_IDS)?;
+                check_listing(
+                    &listing.listing_id,
+                    listing.last,
+                    listing.complete,
+                    &listing.root_ids,
+                )?;
                 SyncKind::Reconcile
             }
         };
@@ -586,6 +587,20 @@ fn check_revision(field: &str, value: &str) -> Result<(), String> {
 const MAX_CONTAINERS: usize = 16_384;
 /// Root ids in one part of a reconcile listing.
 const MAX_ROOT_IDS: usize = 16_384;
+
+/// A stored listing must meet the same bounds as the batch that supplied it.
+pub(crate) fn check_listing(
+    listing_id: &str,
+    last: bool,
+    complete: bool,
+    root_ids: &[String],
+) -> Result<(), String> {
+    check_id("listing_id", listing_id)?;
+    if complete && !last {
+        return Err("listing: only the final part can be complete".into());
+    }
+    check_ids("root_ids", root_ids, MAX_ROOT_IDS)
+}
 
 fn check_ids(field: &str, values: &[String], max: usize) -> Result<(), String> {
     check_count(field, values.len(), max)?;

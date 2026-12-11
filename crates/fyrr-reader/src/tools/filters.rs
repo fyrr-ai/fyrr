@@ -2,8 +2,7 @@ use super::*;
 use crate::search::FilterSelection;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::SortOptions;
-use chrono::{DateTime, Datelike, Timelike, Utc};
-use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_uuid};
+use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_datetime, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance::dataset::scanner::ColumnOrdering;
 use lance_index::scalar::{
@@ -267,12 +266,7 @@ fn literal(kind: AttributeType, value: &Value) -> Result<String> {
             ))
         }
         (AttributeType::Datetime, Value::String(text)) => {
-            let time = DateTime::parse_from_rfc3339(text).map_err(|_| InvalidArgument)?;
-            let time = time.with_timezone(&Utc);
-            // Lance plans neither leap seconds nor years outside 0000..=9999.
-            if time.nanosecond() >= 1_000_000_000 || !(0..=9999).contains(&time.year()) {
-                return Err(InvalidArgument);
-            }
+            let time = parse_datetime(text).ok_or(InvalidArgument)?;
             Ok(format!(
                 // Microseconds, as stored: a bare literal is nanoseconds and
                 // overflows past the year 2262.

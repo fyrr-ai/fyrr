@@ -222,4 +222,19 @@ fn every_request_body_of_the_http_api_names_all_of_its_members() {
         }
     }
     assert_eq!(closed.len(), 7, "{closed:?}");
+    let row = jsonschema::validator_for(&spec["components"]["schemas"]["WriteRow"]).unwrap();
+    for (value, valid) in [
+        (serde_json::json!({"id":"a"}), true),
+        (
+            serde_json::json!({"id":"a","readers":[],"vector":null}),
+            true,
+        ),
+        (serde_json::json!({"id":"a","readers":null}), false),
+    ] {
+        assert_eq!(row.is_valid(&value), valid, "{value}");
+        assert_eq!(
+            serde_json::from_value::<fyrr_core::http_api::WriteRow>(value).is_ok(),
+            valid
+        );
+    }
 }

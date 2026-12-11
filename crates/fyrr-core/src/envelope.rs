@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{INPUT_TYPE_MAX_BYTES, PREFIX_MAX_BYTES, embedding_role_fits};
-use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind};
+use crate::connector::{ContainerGrant, CursorStep, DocumentPermission, SyncKind, check_listing};
 use crate::limits::{
     Json, MAX_REVISION_BYTES, check_digest, check_id, check_object_key, check_text, digest_json,
 };
@@ -538,9 +538,12 @@ impl Contract for PreparedEnvelope {
                 SyncKind::Members
             }
             EnvelopePayload::Reconcile(listing) => {
-                if listing.complete && !listing.last {
-                    return Err("only the final listing part can be complete".into());
-                }
+                check_listing(
+                    &listing.listing_id,
+                    listing.last,
+                    listing.complete,
+                    &listing.root_ids,
+                )?;
                 SyncKind::Reconcile
             }
         };

@@ -477,7 +477,7 @@ export interface WriteRow {
   /** The row's key in the namespace. */
   id: string;
   /** `usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`). */
-  readers?: string[] | null;
+  readers?: string[];
   /** The vector of the row's text, of the namespace's dimension. */
   vector?: number[] | null;
   [key: string]: unknown;

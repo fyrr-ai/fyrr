@@ -112,7 +112,9 @@ A namespace can declare up to 128 typed attributes when it is created. The
 types are `string`, `int` (64-bit signed), `uint` (64-bit unsigned), `float`
 (64-bit), `bool`, `datetime` (UTC microseconds, like `updated_at`), `uuid`
 (8-4-4-4-12 hexadecimal digits in requests, either case; stored in 16 bytes)
-and `bytes` (base64 in requests, at most 4096 characters). An array is
+and `bytes` (base64 in requests, at most 4096 characters). A `datetime` is an
+RFC 3339 string whose year in UTC is 0000–9999. Leap seconds are refused.
+An array is
 `{ array = "<type>" }` of any type but `bytes`: a JSON array of values of that
 type, none of them `null`. These types are declared: only a `string`, `int`,
 `float` or `bool`, or an array of one of them, is
