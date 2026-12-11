@@ -87,6 +87,20 @@ impl<'a> DirectoryResolver<'a> {
     }
 }
 
+/// Upper bound on graph traversal work during group or container expansion.
+pub(crate) const EXPANSION_LIMIT: usize = 10_000_000;
+
+/// `instant` advanced by `skew`, saturating at the end of time.
+pub(crate) fn add_skew(
+    instant: chrono::DateTime<chrono::Utc>,
+    skew: std::time::Duration,
+) -> chrono::DateTime<chrono::Utc> {
+    chrono::TimeDelta::from_std(skew)
+        .ok()
+        .and_then(|skew| instant.checked_add_signed(skew))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+}
+
 /// Expand nested memberships. Dangling/inactive members grant nothing; cycles terminate.
 pub(crate) fn expand(
     groups: &BTreeMap<&str, &[String]>,
@@ -99,7 +113,7 @@ pub(crate) fn expand(
         let mut seen = BTreeSet::new();
         while let Some(member) = pending.pop() {
             work += 1;
-            if work > 10_000_000 {
+            if work > EXPANSION_LIMIT {
                 return Err(WriterError::MembershipExpansionLimit);
             }
             if !seen.insert(member) {
@@ -253,8 +267,20 @@ pub(crate) async fn prepare(
     snapshot
         .validate()
         .map_err(|_| WriterError::DirectorySnapshotInvalid)?;
-    if snapshot.namespace != config.namespace.name || snapshot.built_at > fyrr_core::clock::now() {
+    let now = fyrr_core::clock::now();
+    if snapshot.namespace != config.namespace.name || snapshot.built_at > now {
         return Err(WriterError::DirectorySnapshotInvalid);
+    }
+    if let Some(made_at) = made_at {
+        let skew = match config.identity.directory.provider {
+            fyrr_core::config::DirectoryProvider::Snapshot => {
+                config.identity.directory.max_clock_skew.as_duration()
+            }
+            _ => std::time::Duration::ZERO,
+        };
+        if made_at > add_skew(now, skew) {
+            return Err(WriterError::DirectorySnapshotInvalid);
+        }
     }
 
     let (store, root) = namespace_store(config)?;
@@ -314,19 +340,11 @@ pub(crate) async fn prepare(
     }
     let epoch = lease.holder().epoch;
     let object = format!("directory/{epoch}-{}.json", &hash[7..]);
-    crate::secrets::put(
-        config,
-        store.as_ref(),
-        &Path::from(format!("{root}/{object}")),
-        snapshot,
-        config.identity.max_snapshot_bytes.as_u64(),
-    )
-    .await?;
     inputs.retain(|i| i.kind != IdentityInputKind::Directory);
     inputs.push(IdentityInput {
         kind: IdentityInputKind::Directory,
         id: snapshot.provider.clone(),
-        object,
+        object: object.clone(),
         digest: hash.clone(),
         read_at: snapshot.built_at,
     });
@@ -345,8 +363,9 @@ pub(crate) async fn prepare(
     )
     .await?;
     // Equal content returned above: `inputs` hold the new directory object, so
-    // the identity differs from the current one. Its snapshot is the one just
-    // written, which is not read back.
+    // the identity differs from the current one. Build membership from the
+    // in-memory snapshot before sealing it so a refused build leaves no
+    // orphaned directory object.
     let next = crate::membership::build(
         config,
         &inputs,
@@ -356,6 +375,14 @@ pub(crate) async fn prepare(
         configured,
         epoch,
         Some((snapshot, &hash, clears)),
+    )
+    .await?;
+    crate::secrets::put(
+        config,
+        store.as_ref(),
+        &Path::from(format!("{root}/{object}")),
+        snapshot,
+        config.identity.max_snapshot_bytes.as_u64(),
     )
     .await?;
     head.identity =
@@ -570,5 +597,51 @@ mod tests {
             assert!(holds_all(&wider), "{context}: active {active:?}: {wider:?}");
             assert_eq!(result, closure(&groups, &users), "{context}");
         }
+    }
+
+    /// A directory snapshot whose membership expansion is refused leaves no
+    /// orphaned sealed snapshot object in storage.
+    #[tokio::test]
+    async fn rejected_membership_build_leaves_no_orphaned_directory_object() {
+        use futures::TryStreamExt;
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_DIR_ORPHAN_ENC_KEY".into(), "ab".repeat(32));
+        });
+        let (mut config, root_dir) = crate::lease::tests::local_config("dir-no-orphan");
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        config.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_DIR_ORPHAN_ENC_KEY".into(),
+        });
+        crate::commit::create(&config).await.unwrap();
+        let hasher = Hasher::new(&config);
+        let tokens: Vec<String> = (0..260)
+            .map(|n| hasher.principal("tok", &format!("grp:g{n}")).unwrap())
+            .collect();
+        let mut snapshot = crate::directory_pull::base(&config, "snapshot");
+        snapshot.groups = tokens
+            .iter()
+            .map(|token| DirectoryGroup {
+                token: token.clone(),
+                members: tokens.clone(),
+            })
+            .collect();
+        let result = crate::lease::LeaseGuard::with_unscanned(&config, |lease| {
+            let config = &config;
+            let snapshot = &snapshot;
+            async move { prepare(config, snapshot, &lease, None, None).await }
+        })
+        .await;
+        assert_eq!(result.err(), Some(WriterError::MembershipExpansionLimit));
+        let (store, root) = namespace_store(&config).unwrap();
+        let objects: Vec<_> = store
+            .list(Some(&Path::from(format!("{root}/directory"))))
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(
+            objects.is_empty(),
+            "rejected build left orphaned directory objects: {objects:?}"
+        );
+        std::fs::remove_dir_all(root_dir).ok();
     }
 }
