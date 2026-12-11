@@ -75,12 +75,20 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
                 Err(_) => continue,
             }
         } else {
-            // Foreign boot or PID namespace: reap only after 24 h so crashed
-            // dirs across container restarts do not leak forever while live
-            // peers sharing TMPDIR stay untouched.
-            let stale = meta
-                .modified()
-                .ok()
+            // Foreign boot or PID namespace: reap only after 24 h of inactivity
+            // across the directory and its direct entries so crashed dirs across
+            // container restarts do not leak forever while active peers stay safe.
+            let mut newest = meta.modified().ok();
+            if let Ok(entries) = std::fs::read_dir(entry.path()) {
+                for child in entries.flatten() {
+                    if let Ok(child_meta) = child.metadata()
+                        && let Ok(modified) = child_meta.modified()
+                    {
+                        newest = Some(newest.map_or(modified, |prev| prev.max(modified)));
+                    }
+                }
+            }
+            let stale = newest
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age >= STALE_FOREIGN_SCRATCH_AGE);
             if !stale {

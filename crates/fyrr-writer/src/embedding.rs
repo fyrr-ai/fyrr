@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::StreamExt;
+use ring::rand::{SecureRandom, SystemRandom};
 
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
@@ -564,8 +565,8 @@ fn temp_file_is_stale(name: &str, metadata: &fs::Metadata, current_scope: Option
     let Some(rest) = name.strip_prefix('.') else {
         return false;
     };
-    let parts: Vec<_> = rest.splitn(3, '-').collect();
-    if parts.len() == 3
+    let parts: Vec<_> = rest.splitn(4, '-').collect();
+    if parts.len() >= 3
         && let Some(scope) = current_scope
         && parts[0] == scope
         && let Ok(pid) = parts[1].parse::<u32>()
@@ -685,17 +686,24 @@ impl LocalCache {
         self.trim(size)?;
         let scope = crate::scratch::process_scope();
         let label = scope.as_deref().unwrap_or("unscoped");
-        let temporary = self
-            .root
-            .join(format!(".{label}-{}-{}", std::process::id(), key));
+        let mut nonce = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        let temporary = self.root.join(format!(
+            ".{label}-{}-{}-{}",
+            std::process::id(),
+            hex::encode(nonce),
+            key
+        ));
         let path = self.root.join(key);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
         let result: Result<()> = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             file.write_all(CACHE_MAGIC)
                 .and_then(|()| file.write_all(&dimensions.to_le_bytes()))
                 .and_then(|()| file.write_all(hash.as_bytes()))

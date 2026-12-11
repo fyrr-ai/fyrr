@@ -939,4 +939,23 @@ mod report_tests {
             assert!(report(value.clone()).is_none(), "{value}");
         }
     }
+
+    #[test]
+    fn report_from_rejects_empty_wrong_kind_and_free_text_worker_reports() {
+        use std::os::unix::process::ExitStatusExt;
+        let ok_status = std::process::ExitStatus::from_raw(0);
+        for payload in [
+            b"".as_slice(),
+            br#"{"kinds":[],"error":"private-sentinel-text"}"#.as_slice(),
+            br#"{"kinds":[{"kind":"reconcile","stats":{"batches":0,"upserts":0,"deletes":0,"sections":0,"text_bytes":0,"oversized":0,"permission_documents":0,"container_grants":0,"users":0,"groups":0,"listed_root_ids":0,"listing_complete":false,"cursor_advanced":false},"error":null}],"error":null}"#.as_slice(),
+        ] {
+            let outcome = Outcome::Exited {
+                status: ok_status,
+                result: payload.to_vec(),
+            };
+            let report = report_from(&outcome, &[SyncKind::Content]);
+            assert_eq!(report.error, Some(Diagnostic::InvalidReport));
+            assert!(report.kinds.is_empty());
+        }
+    }
 }
