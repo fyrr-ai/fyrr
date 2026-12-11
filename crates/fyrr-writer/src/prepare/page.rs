@@ -292,25 +292,30 @@ async fn embed_sources(
         };
         let inputs: Vec<&str> = missing.iter().map(|&row| texts.value(row)).collect();
         let vectors = cache.embed(&inputs).await?;
-        if vectors.len() != missing.len() {
+        if vectors.len() != missing.len() || vectors.iter().any(|v| v.len() != dimensions as usize)
+        {
             return Err(WriterError::EmbeddingBatchInvalid);
         }
-        let mut rows: Vec<Option<Vec<f32>>> = (0..current.len())
-            .map(|row| {
-                (!current.is_null(row))
-                    .then(|| fyrr_reader::embedding::stored_values(current.value(row).as_ref()))
-                    .flatten()
-            })
-            .collect();
-        for (row, vector) in missing.into_iter().zip(vectors) {
-            rows[row] = Some(vector);
-        }
-        let column = nullable_vector_column(
-            config.namespace.settings.dense_element,
-            dimensions,
-            rows.iter().map(Option::as_deref),
-        );
-        filled[at].1 = column;
+        let element = config.namespace.settings.dense_element;
+        filled[at].1 =
+            super::table::fill_vector_column(element, dimensions, current, &missing, &vectors)
+                .unwrap_or_else(|| {
+                    let mut rows: Vec<Option<Vec<f32>>> = (0..current.len())
+                        .map(|row| {
+                            (!current.is_null(row))
+                                .then(|| {
+                                    fyrr_reader::embedding::stored_values(
+                                        current.value(row).as_ref(),
+                                    )
+                                })
+                                .flatten()
+                        })
+                        .collect();
+                    for (row, vector) in missing.into_iter().zip(vectors) {
+                        rows[row] = Some(vector);
+                    }
+                    nullable_vector_column(element, dimensions, rows.iter().map(Option::as_deref))
+                });
     }
     Ok(filled)
 }
@@ -324,10 +329,11 @@ struct DocumentRows<'a> {
     map: Option<Vec<u8>>,
     section_ids: Vec<String>,
     silent: bool,
-    /// The stored metadata of every row of the document, but for what is the
-    /// row's own: its record revision, text size and own readers. None of a
-    /// change without sections, which has no rows.
-    base: Option<serde_json::Value>,
+    /// The pre-serialized JSON prefix of every row's metadata (`{...,"_fyrr":{...}`
+    /// without its closing `}`), leaving only what is the row's own: its record
+    /// revision, text size and own readers. None for a change without sections,
+    /// which has no rows.
+    base: Option<String>,
     /// The reader tokens of the sections that state no readers of their own.
     tokens: Option<Vec<String>>,
 }
@@ -458,8 +464,7 @@ impl<'a> DocumentRows<'a> {
                 tokens: None,
             });
         }
-        let mut base = serde_json::to_value(&common).map_err(|_| WriterError::DocumentInvalid)?;
-        base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
+        let state = crate::apply::DocumentState {
             revision: change.source_revision.clone(),
             revision_order: change.revision_order,
             deleted: false,
@@ -478,8 +483,20 @@ impl<'a> DocumentRows<'a> {
                     containers: change.containers.clone(),
                 })
             },
-        })
-        .map_err(|_| WriterError::DocumentInvalid)?;
+        };
+        let mut base_bytes = match &common {
+            Some(common) => serde_json::to_vec(common).map_err(|_| WriterError::DocumentInvalid)?,
+            None => b"{}".to_vec(),
+        };
+        if base_bytes.pop() != Some(b'}') {
+            return Err(WriterError::DocumentInvalid);
+        }
+        if base_bytes.len() > 1 {
+            base_bytes.push(b',');
+        }
+        base_bytes.extend_from_slice(br#""_fyrr":"#);
+        serde_json::to_writer(&mut base_bytes, &state).map_err(|_| WriterError::DocumentInvalid)?;
+        let base = String::from_utf8(base_bytes).map_err(|_| WriterError::DocumentInvalid)?;
         let tokens = if change.sections.iter().any(|s| s.readers.is_none()) {
             let mut tokens = section_tokens(page, &change.readers)?;
             for container in &change.containers {
@@ -508,23 +525,34 @@ impl<'a> DocumentRows<'a> {
         tokens: &[String],
         own: bool,
     ) -> Result<String> {
+        use std::io::Write as _;
         let source = page.source;
         let change = self.change;
-        let mut value = self.base.clone().ok_or(WriterError::DocumentInvalid)?;
-        value["_fyrr_record_revision"] = fyrr_core::limits::record_revision(
+        let base = self.base.as_deref().ok_or(WriterError::DocumentInvalid)?;
+        let record_revision = fyrr_core::limits::record_revision(
             &source.id,
             &change.root_id,
             records.last().ok_or(WriterError::DocumentInvalid)?,
             text,
-        )
-        .into();
-        value["_fyrr_text_utf8_bytes"] = (text.len() as u64).into();
-        if source.permissions != PermissionsMode::Fixed && own {
+        );
+        let include_own = source.permissions != PermissionsMode::Fixed && own;
+        let extra = 160 + if include_own { tokens.len() * 74 } else { 0 };
+        let mut out = Vec::with_capacity(base.len() + extra);
+        out.extend_from_slice(base.as_bytes());
+        out.extend_from_slice(br#","_fyrr_record_revision":""#);
+        out.extend_from_slice(record_revision.as_bytes());
+        out.extend_from_slice(br#"","_fyrr_text_utf8_bytes":"#);
+        let _ = write!(out, "{}", text.len() as u64);
+        if include_own {
             // The section's own statement, kept so that its row stays
             // within it whenever the document's readers change.
-            value[crate::apply::OWN_READERS] = serde_json::json!(tokens);
+            out.extend_from_slice(br#",""#);
+            out.extend_from_slice(crate::apply::OWN_READERS.as_bytes());
+            out.extend_from_slice(br#"":"#);
+            serde_json::to_writer(&mut out, tokens).map_err(|_| WriterError::DocumentInvalid)?;
         }
-        Ok(value.to_string())
+        out.push(b'}');
+        String::from_utf8(out).map_err(|_| WriterError::DocumentInvalid)
     }
 }
 /// The reader tokens of a section that states `readers`: the source's where
@@ -948,5 +976,142 @@ mod tests {
                 .unwrap_err(),
             WriterError::PreparedRowsInvalid
         );
+    }
+
+    /// Pre-serialized `DocumentRows::metadata` is byte-for-byte identical to
+    /// cloning a `serde_json::Value` tree for every chunk across ASCII,
+    /// non-ASCII, escaped strings, silent/fixed/sync modes, own readers and
+    /// missing metadata.
+    #[test]
+    fn document_rows_metadata_matches_value_serialization() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='meta-eq'\n[storage]\nuri='file:///nonexistent'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={env='PATH'}\n\
+             [[sources]]\nid='sync-src'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n\
+             [[sources]]\nid='fixed-src'\ntype='test'\npermissions='fixed'\n\
+             readers=['grp:fixed']\n",
+        )
+        .unwrap()
+        .config;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (root, staged) = (Path::from("meta-eq"), Arc::default());
+        let hasher = fyrr_reader::storage::Hasher::new(&config);
+
+        let reference = |page: &Page<'_>,
+                         rows: &DocumentRows<'_>,
+                         record: &str,
+                         text: &str,
+                         tokens: &[String],
+                         own: bool| {
+            let mut base = serde_json::to_value(&rows.common).unwrap();
+            base["_fyrr"] = serde_json::to_value(crate::apply::DocumentState {
+                revision: rows.change.source_revision.clone(),
+                revision_order: rows.change.revision_order,
+                deleted: false,
+                content_purged: false,
+                delete_sequence: None,
+                publication_sequence: page
+                    .base_head
+                    .as_ref()
+                    .map_or(1, |b| b.content_sequence + 1),
+                permission: if rows.silent {
+                    None
+                } else {
+                    Some(crate::apply::PermissionState {
+                        revision: rows.change.permission_revision.clone(),
+                        readers: page
+                            .tokens
+                            .readers(&rows.change.readers, &rows.change.containers)
+                            .unwrap(),
+                        containers: rows.change.containers.clone(),
+                    })
+                },
+            })
+            .unwrap();
+            base["_fyrr_record_revision"] = fyrr_core::limits::record_revision(
+                &page.source.id,
+                &rows.change.root_id,
+                record,
+                text,
+            )
+            .into();
+            base["_fyrr_text_utf8_bytes"] = (text.len() as u64).into();
+            if page.source.permissions != PermissionsMode::Fixed && own {
+                base[crate::apply::OWN_READERS] = serde_json::json!(tokens);
+            }
+            base.to_string()
+        };
+
+        let rich: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert",
+            "root_id": "doc/ž",
+            "source_revision": "r1\"\\é",
+            "revision_order": 7,
+            "permission_revision": "p1",
+            "metadata": {
+                "source_uri": "https://example.test/ž\"\\a\nb",
+                "source_type": "note",
+                "title": "Žluťoučký 中文",
+                "author": "alice",
+                "team": "eng",
+                "project": "core",
+                "status": "open",
+                "labels": ["a\"b", "č"],
+                "created_at": "2026-01-02T03:04:05.123456Z",
+                "updated_at": "2026-01-03T04:05:06.654321Z"
+            },
+            "readers": ["usr:a", "grp:b"],
+            "containers": ["folder/č"],
+            "sections": [
+                {"text": "chunk 1 ž", "location": {"kind": "heading", "label": "a"}},
+                {"text": "chunk 2 中文", "location": {"kind": "heading", "label": "b"}, "readers": ["usr:a"]}
+            ]
+        }))
+        .unwrap();
+        let silent_change: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert",
+            "root_id": "doc-silent",
+            "source_revision": "r2",
+            "metadata": {"source_uri": "u", "source_type": "t"},
+            "sections": [{"text": "quiet"}]
+        }))
+        .unwrap();
+        let mut no_meta = silent_change.clone();
+        no_meta.metadata = None;
+
+        for (source_idx, permission_stream, change) in [
+            (0, true, &rich),
+            (1, false, &rich),
+            (0, true, &silent_change),
+            (0, true, &no_meta),
+        ] {
+            let source = &config.sources[source_idx];
+            let page = Page {
+                config: &config,
+                source,
+                tokens: crate::apply::SourceTokens::new(&config, &hasher, &source.id),
+                store: &store,
+                root: &root,
+                base_head: &None,
+                permission_stream,
+                attributes: &[],
+                staged: &staged,
+            };
+            let rows = DocumentRows::new(&page, change).unwrap();
+            let tokens = vec!["tok:a".to_owned(), "tok:ž\"\\".to_owned()];
+            for own in [false, true] {
+                let record = "rec:0".to_owned();
+                let text = "text žluťoučký 中文";
+                assert_eq!(
+                    rows.metadata(&page, std::slice::from_ref(&record), text, &tokens, own)
+                        .unwrap(),
+                    reference(&page, &rows, &record, text, &tokens, own),
+                    "source={} own={own}",
+                    source.id
+                );
+            }
+        }
     }
 }
