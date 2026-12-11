@@ -18,7 +18,7 @@ use revisions::{
     source_counts,
 };
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 mod callbacks;
 mod content;
@@ -272,7 +272,6 @@ impl Preparation<'_> {
             config.clone(),
         ));
         let revision_batches = preparation.revision_stream(&dataset, &revisions)?;
-        let callback_failure = Arc::new(Mutex::new(None));
         let stats = preparation.read(
             &mut state,
             ReadContext {
@@ -286,7 +285,6 @@ impl Preparation<'_> {
                 dataset: &dataset,
                 pending: revisions,
                 revisions: revision_batches,
-                failure: &callback_failure,
             },
             embedding,
         )?;
@@ -381,11 +379,10 @@ impl Preparation<'_> {
         } else {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
-        let callback_failure = view.failure;
+        let mut callbacks = RevisionCallbacks::new(self.rt, view);
         let outcome = (|| -> Result<KindStats> {
             let mut host =
                 Host::start(self.credentials).map_err(|_| WriterError::ProviderFailure)?;
-            let mut callbacks = RevisionCallbacks::new(self.rt, view);
             let limits = crate::batch::Limits::for_source(self.config, self.source);
             let source_json = crate::sync::source_json(self.source, limits);
             // shortcut: a members snapshot is held whole until the provider read
@@ -474,7 +471,7 @@ impl Preparation<'_> {
                 },
             )?;
             // A caught callback failure still forbids a complete read.
-            if let Some(code) = *crate::lock(callback_failure) {
+            if let Some(code) = callbacks.failure() {
                 return Err(code);
             }
             // A read that replaces one that may hold a removal is a whole snapshot too.
@@ -501,7 +498,7 @@ impl Preparation<'_> {
             self.members_end(&held, state, context)?;
             Ok(checker.stats)
         })();
-        if let Some(code) = *crate::lock(callback_failure) {
+        if let Some(code) = callbacks.failure() {
             return Err(code);
         }
         outcome

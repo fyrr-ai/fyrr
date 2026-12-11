@@ -123,12 +123,6 @@ mod admin;
 mod scim;
 mod write_api;
 
-/// Callback failure state cannot be recovered after a panic while updating it.
-#[allow(clippy::expect_used)]
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().expect("callback failure lock")
-}
-
 // Native IDs and wire positions retain their established low-bit encodings.
 #[allow(clippy::cast_possible_truncation)]
 fn narrow_u32(value: u64) -> u32 {

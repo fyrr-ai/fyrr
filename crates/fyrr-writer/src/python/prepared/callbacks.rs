@@ -15,7 +15,7 @@ pub(super) struct RevisionCallbacks<'a> {
     dataset: Option<Arc<lance::Dataset>>,
     pending: Arc<PendingRevisions>,
     revisions: RevisionStream,
-    failure: &'a revisions::RevisionFailure,
+    failure: Option<WriterError>,
 }
 
 impl<'a> RevisionCallbacks<'a> {
@@ -25,15 +25,20 @@ impl<'a> RevisionCallbacks<'a> {
             dataset: view.dataset.clone(),
             pending: view.pending,
             revisions: view.revisions,
-            failure: view.failure,
+            failure: None,
         }
+    }
+
+    /// The failure a callback kept, if any.
+    pub(super) fn failure(&self) -> Option<WriterError> {
+        self.failure
     }
 }
 
 impl Revisions for RevisionCallbacks<'_> {
     fn lookup(&mut self, roots: &[String]) -> Option<BTreeMap<String, String>> {
         if roots.len() > MAX_ROOTS {
-            *crate::lock(self.failure) = Some(WriterError::HostCallbackFailed);
+            self.failure = Some(WriterError::HostCallbackFailed);
             return None;
         }
         match self.rt.block_on(lookup_revisions(
@@ -48,7 +53,7 @@ impl Revisions for RevisionCallbacks<'_> {
                     .collect(),
             ),
             Err(code) => {
-                *crate::lock(self.failure) = Some(code);
+                self.failure = Some(code);
                 None
             }
         }
@@ -60,7 +65,7 @@ impl Revisions for RevisionCallbacks<'_> {
                 Some(Ok(rows)) if rows.is_empty() => {}
                 Some(Ok(rows)) => return Some(rows),
                 Some(Err(code)) => {
-                    *crate::lock(self.failure) = Some(code);
+                    self.failure = Some(code);
                     return None;
                 }
                 None => return Some(Vec::new()),
