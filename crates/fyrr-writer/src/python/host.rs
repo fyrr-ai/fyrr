@@ -584,7 +584,7 @@ impl Drop for Host {
                 &mut self.descendants,
                 host_pid,
                 host_start,
-                None,
+                Some(Instant::now() + KILL_WAIT),
             );
             let _ = self.stream.shutdown(Shutdown::Write);
             let grace = if self.broken {

@@ -76,17 +76,30 @@ fn reap_dead_commands(base: &Path, current_scope: Option<&str>) -> Result<()> {
             }
         } else {
             // Foreign boot or PID namespace: reap only after 24 h of inactivity
-            // across the directory and its direct entries so crashed dirs across
-            // container restarts do not leak forever while active peers stay safe.
+            // across the directory and all direct entries; fail closed if any
+            // entry or metadata cannot be inspected.
             let mut newest = meta.modified().ok();
-            if let Ok(entries) = std::fs::read_dir(entry.path()) {
-                for child in entries.flatten() {
-                    if let Ok(child_meta) = child.metadata()
-                        && let Ok(modified) = child_meta.modified()
-                    {
-                        newest = Some(newest.map_or(modified, |prev| prev.max(modified)));
-                    }
-                }
+            let Ok(entries) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            let mut inspected_all = true;
+            for child in entries {
+                let Ok(child) = child else {
+                    inspected_all = false;
+                    break;
+                };
+                let Ok(child_meta) = child.metadata() else {
+                    inspected_all = false;
+                    break;
+                };
+                let Ok(modified) = child_meta.modified() else {
+                    inspected_all = false;
+                    break;
+                };
+                newest = Some(newest.map_or(modified, |prev| prev.max(modified)));
+            }
+            if !inspected_all {
+                continue;
             }
             let stale = newest
                 .and_then(|modified| now.duration_since(modified).ok())

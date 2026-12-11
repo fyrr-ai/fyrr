@@ -145,7 +145,7 @@ impl Drop for WorkerCleanup {
     fn drop(&mut self) {
         let deadline = Instant::now() + WORKER_CLEANUP_TIMEOUT;
         loop {
-            let children = direct_children_of(std::process::id());
+            let children = direct_children_of(std::process::id(), Some(deadline));
             if children.is_empty() {
                 break;
             }
@@ -295,20 +295,19 @@ fn unblock_terminate() {
     }
 }
 
-/// `(ppid, pgrp, sid, starttime)` from `/proc/<pid>/stat`, or `None` if gone.
-fn proc_stat(pid: u32) -> Option<(u32, u32, u32, u64)> {
+/// `(ppid, pgrp, starttime)` from `/proc/<pid>/stat`, or `None` if gone.
+fn proc_stat(pid: u32) -> Option<(u32, u32, u64)> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
     let ppid: u32 = fields.nth(1)?.parse().ok()?;
     let pgrp: u32 = fields.next()?.parse().ok()?;
-    let sid: u32 = fields.next()?.parse().ok()?;
-    let starttime: u64 = fields.nth(15)?.parse().ok()?;
-    Some((ppid, pgrp, sid, starttime))
+    let starttime: u64 = fields.nth(16)?.parse().ok()?;
+    Some((ppid, pgrp, starttime))
 }
 
 /// Start time of `pid` from `/proc/<pid>/stat`, or `None` if gone.
 pub(crate) fn proc_starttime(pid: u32) -> Option<u64> {
-    proc_stat(pid).map(|(_, _, _, start)| start)
+    proc_stat(pid).map(|(_, _, start)| start)
 }
 
 /// Delivers `signal` to `pid` only if it still has `expected_start`, using a
@@ -329,7 +328,7 @@ fn signal_verified(pid: u32, expected_start: u64, signal: libc::c_int) {
     {
         // SAFETY: `raw_fd` was just returned by `SYS_pidfd_open`.
         let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        if proc_stat(pid).is_some_and(|(_, _, _, start)| start == expected_start) {
+        if proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start) {
             // SAFETY: `owned` is a valid pidfd, `signal` is a valid POSIX signal,
             // `info` is null and `flags` is 0.
             unsafe {
@@ -372,16 +371,25 @@ fn child_exited_unreaped(pid: u32) -> io::Result<bool> {
     }
 }
 
-fn direct_children_of(pid: u32) -> Vec<u32> {
+fn direct_children_of(pid: u32, deadline: Option<Instant>) -> Vec<u32> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Vec::new();
+    }
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     for task in tasks.flatten() {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break;
+        }
         let Ok(text) = std::fs::read_to_string(task.path().join("children")) else {
             continue;
         };
         for child in text.split_whitespace() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return found;
+            }
             if let Ok(child_pid) = child.parse::<u32>() {
                 found.push(child_pid);
             }
@@ -401,7 +409,7 @@ pub(crate) fn extend_descendants_verified(
     let Some(expected_root) = root_start else {
         return;
     };
-    if !proc_stat(root_pid).is_some_and(|(_, _, _, start)| start == expected_root) {
+    if !proc_stat(root_pid).is_some_and(|(_, _, start)| start == expected_root) {
         return;
     }
     let mut stack = vec![(root_pid, expected_root)];
@@ -410,49 +418,48 @@ pub(crate) fn extend_descendants_verified(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        if !proc_stat(current).is_some_and(|(_, _, _, start)| start == current_start) {
+        if !proc_stat(current).is_some_and(|(_, _, start)| start == current_start) {
             continue;
         }
-        for child in direct_children_of(current) {
+        for child in direct_children_of(current, deadline) {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return;
             }
             if !visited.insert(child) {
                 continue;
             }
-            if let Some((ppid, _, _, child_start)) = proc_stat(child)
+            if let Some((ppid, _, child_start)) = proc_stat(child)
                 && ppid == current
             {
-                collected.entry(child).or_insert(child_start);
+                // Always update with the verified live start time so a recycled
+                // PID cannot retain a stale start time from an earlier child.
+                collected.insert(child, child_start);
                 stack.push((child, child_start));
             }
         }
     }
 }
 
-/// Collects direct children of `supervisor_pid` orphaned by a worker's exit:
-/// either members of `worker_pid`'s process group or `setsid`-detached
-/// descendants (whose session differs from `supervisor_sid` and that started
-/// at or after `worker_start`), plus their verified subtrees.
-fn extend_reparented_orphans(
+/// Collects direct children of `supervisor_pid` belonging to `worker_pid`'s
+/// process group (for example a Python host reparented to this subreaper after
+/// the worker crashed) and walks their verified subtrees (including any
+/// `setsid`-detached grandchildren). Never matches unrelated children of the
+/// supervisor regardless of their session.
+fn extend_children_in_pgrp(
     collected: &mut BTreeMap<u32, u64>,
     supervisor_pid: u32,
     worker_pid: u32,
-    supervisor_sid: Option<u32>,
-    worker_start: Option<u64>,
     deadline: Option<Instant>,
 ) {
-    for child in direct_children_of(supervisor_pid) {
+    for child in direct_children_of(supervisor_pid, deadline) {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        if let Some((ppid, pgrp, sid, start)) = proc_stat(child)
+        if let Some((ppid, pgrp, start)) = proc_stat(child)
             && ppid == supervisor_pid
-            && (pgrp == worker_pid
-                || (supervisor_sid.is_some_and(|s| sid != s)
-                    && worker_start.is_some_and(|ws| start >= ws)))
+            && pgrp == worker_pid
         {
-            collected.entry(child).or_insert(start);
+            collected.insert(child, start);
             extend_descendants_verified(collected, child, Some(start), deadline);
         }
     }
@@ -471,20 +478,20 @@ pub(crate) fn kill_verified_descendants(
         if deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
-        if !proc_stat(current).is_some_and(|(_, _, _, start)| start == current_start) {
+        if !proc_stat(current).is_some_and(|(_, _, start)| start == current_start) {
             continue;
         }
-        for child in direct_children_of(current) {
+        for child in direct_children_of(current, deadline) {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 break 'walk;
             }
             if !visited.insert(child) {
                 continue;
             }
-            if let Some((ppid, _, _, child_start)) = proc_stat(child)
+            if let Some((ppid, _, child_start)) = proc_stat(child)
                 && ppid == current
             {
-                descendants.entry(child).or_insert(child_start);
+                descendants.insert(child, child_start);
                 stack.push((child, child_start));
             }
         }
@@ -538,7 +545,6 @@ impl Outcome {
 pub(crate) struct Running {
     child: Child,
     child_start: Option<u64>,
-    supervisor_sid: Option<u32>,
     descendants: BTreeMap<u32, u64>,
     stream: UnixStream,
     result: Vec<u8>,
@@ -557,7 +563,6 @@ impl Running {
         set_child_subreaper(Some(Pid::INIT))?;
         let (stream, child_end) = UnixStream::pair()?;
         stream.set_nonblocking(true)?;
-        let supervisor_sid = proc_stat(std::process::id()).map(|(_, _, sid, _)| sid);
         let mut cmd = command(job)?;
         let child = cmd
             .stdin(Stdio::from(OwnedFd::from(child_end)))
@@ -577,7 +582,6 @@ impl Running {
         Ok(Self {
             child,
             child_start,
-            supervisor_sid,
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
@@ -630,6 +634,11 @@ impl Running {
             return Err(io::ErrorKind::InvalidData.into());
         }
         if !self.reaped {
+            // Prune already-exited descendants so long syncs do not accumulate
+            // dead PIDs, then refresh the live verified subtree.
+            self.descendants.retain(|&pid, &mut expected_start| {
+                proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start)
+            });
             extend_descendants_verified(
                 &mut self.descendants,
                 self.child.id(),
@@ -662,8 +671,8 @@ impl Running {
     }
 
     /// Freezes newly discovered descendants (including `setsid`-detached ones
-    /// and reparented orphans) so they cannot fork grandchildren while we stop
-    /// them, bounded by `self.deadline`.
+    /// and reparented group members) so they cannot fork grandchildren while we
+    /// stop them, bounded by `self.deadline`.
     fn freeze_descendants(&mut self) {
         let worker_pid = self.child.id();
         let mut stopped = BTreeSet::new();
@@ -675,12 +684,10 @@ impl Running {
                 self.child_start,
                 Some(self.deadline),
             );
-            extend_reparented_orphans(
+            extend_children_in_pgrp(
                 &mut self.descendants,
                 std::process::id(),
                 worker_pid,
-                self.supervisor_sid,
-                self.child_start,
                 Some(self.deadline),
             );
             for (&pid, &expected_start) in &self.descendants {
@@ -729,14 +736,12 @@ impl Running {
                 }
             }
         };
-        // Re-scan once for any group member or detached child reparented to
-        // this subreaper right as the worker died.
-        extend_reparented_orphans(
+        // Re-scan once for any group member reparented to this subreaper right
+        // as the worker died.
+        extend_children_in_pgrp(
             &mut self.descendants,
             std::process::id(),
             worker_pid,
-            self.supervisor_sid,
-            self.child_start,
             Some(self.deadline),
         );
         kill_verified_descendants(&mut self.descendants, Some(self.deadline));
@@ -751,14 +756,14 @@ impl Running {
                 self.reaped = true;
             }
             self.descendants.retain(|&pid, &mut expected_start| {
-                if !proc_stat(pid).is_some_and(|(_, _, _, start)| start == expected_start) {
+                if !proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start) {
                     return false;
                 }
                 signal_verified(pid, expected_start, libc::SIGKILL);
                 if let Some(raw) = Pid::from_raw(pid as i32) {
                     let _ = waitpid(Some(raw), WaitOptions::NOHANG);
                 }
-                proc_stat(pid).is_some_and(|(_, _, _, start)| start == expected_start)
+                proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start)
             });
             if self.reaped && self.descendants.is_empty() {
                 return Ok(());
@@ -774,10 +779,10 @@ impl Running {
     }
 
     /// Freezes and collects the worker's own descendant tree (including
-    /// `setsid`-detached children and reparented orphans), kills them and the
-    /// worker's process group using verified pidfds, and reaps only the worker
-    /// and its own verified descendants — never unrelated children of this
-    /// process.
+    /// `setsid`-detached children and reparented group members), kills them and
+    /// the worker's process group using verified pidfds, and reaps only the
+    /// worker and its own verified descendants — never unrelated children of
+    /// this process.
     fn cleanup(&mut self) -> io::Result<()> {
         if self.cleaned {
             return Ok(());
@@ -790,12 +795,10 @@ impl Running {
             self.freeze_descendants();
         }
         self.kill_group();
-        extend_reparented_orphans(
+        extend_children_in_pgrp(
             &mut self.descendants,
             std::process::id(),
             worker_pid,
-            self.supervisor_sid,
-            self.child_start,
             Some(self.deadline),
         );
         kill_verified_descendants(&mut self.descendants, Some(self.deadline));
@@ -838,12 +841,9 @@ mod tests {
 
     #[test]
     fn proc_stat_matches_current_process() {
-        let (ppid, pgrp, sid, start) = proc_stat(std::process::id()).unwrap();
+        let (ppid, pgrp, start) = proc_stat(std::process::id()).unwrap();
         assert_eq!(ppid, getppid().unwrap().as_raw_nonzero().get() as u32);
         assert_eq!(pgrp, getpgrp().as_raw_nonzero().get() as u32);
-        #[allow(unsafe_code)]
-        let expected_sid = unsafe { libc::getsid(0) } as u32;
-        assert_eq!(sid, expected_sid);
         assert!(start > 0);
     }
 
@@ -852,7 +852,6 @@ mod tests {
         set_child_subreaper(Some(Pid::INIT)).unwrap();
         let python = crate::repo().join("connectors/.venv/bin/python");
         assert!(python.exists(), "run scripts/doctor");
-        let supervisor_sid = proc_stat(std::process::id()).map(|(_, _, sid, _)| sid);
 
         // 1. Valid report sent over the private anonymous pair (no abstract socket).
         let (stream, child_end) = UnixStream::pair().unwrap();
@@ -871,7 +870,6 @@ mod tests {
         let running = Running {
             child,
             child_start,
-            supervisor_sid,
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
@@ -920,7 +918,6 @@ time.sleep(60)
         let running = Running {
             child,
             child_start,
-            supervisor_sid,
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
@@ -952,32 +949,62 @@ time.sleep(60)
         set_child_subreaper(Some(Pid::INIT)).unwrap();
         let python = crate::repo().join("connectors/.venv/bin/python");
         assert!(python.exists(), "run scripts/doctor");
-        let supervisor_sid = proc_stat(std::process::id()).map(|(_, _, sid, _)| sid);
 
-        for detached in [false, true] {
-            let (stream, child_end) = UnixStream::pair().unwrap();
-            stream.set_nonblocking(true).unwrap();
-            let pid_file = std::env::temp_dir().join(format!(
-                "fyrr-worker-abort-test-{}-{detached}.pid",
-                std::process::id()
-            ));
-            let script = r#"
+        // Covers: (1) direct child in worker pgrp; (2) setsid grandchild under
+        // a reparented host in worker pgrp; (3) direct setsid child observed by
+        // `poll()` before worker SIGKILL.
+        let cases = [
+            (
+                "same-pgrp",
+                r#"
 import os, signal, subprocess, sys
-detached = sys.argv[2] == "true"
-child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=detached)
+child = subprocess.Popen(["/bin/sleep", "60"])
 with open(sys.argv[1], "w") as f:
     f.write(str(child.pid))
 os.kill(os.getpid(), signal.SIGKILL)
-"#;
+"#,
+            ),
+            (
+                "host-detached",
+                r#"
+import os, signal, subprocess, sys, time
+host_script = '''
+import subprocess, sys, time
+c = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+with open(sys.argv[1], "w") as f:
+    f.write(str(c.pid))
+time.sleep(60)
+'''
+subprocess.Popen([sys.executable, "-P", "-c", host_script, sys.argv[1]])
+while not os.path.exists(sys.argv[1]) or os.path.getsize(sys.argv[1]) == 0:
+    time.sleep(0.005)
+os.kill(os.getpid(), signal.SIGKILL)
+"#,
+            ),
+            (
+                "observed-detached",
+                r#"
+import os, signal, subprocess, sys, time
+child = subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
+with open(sys.argv[1], "w") as f:
+    f.write(str(child.pid))
+time.sleep(0.06)
+os.kill(os.getpid(), signal.SIGKILL)
+"#,
+            ),
+        ];
+
+        for (label, script) in cases {
+            let (stream, child_end) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let pid_file = std::env::temp_dir().join(format!(
+                "fyrr-worker-abort-test-{}-{label}.pid",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&pid_file);
             let mut cmd = Command::new(&python);
             let child = cmd
-                .args([
-                    "-P",
-                    "-c",
-                    script,
-                    pid_file.to_str().unwrap(),
-                    if detached { "true" } else { "false" },
-                ])
+                .args(["-P", "-c", script, pid_file.to_str().unwrap()])
                 .stdin(Stdio::from(OwnedFd::from(child_end)))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -989,7 +1016,6 @@ os.kill(os.getpid(), signal.SIGKILL)
             let running = Running {
                 child,
                 child_start,
-                supervisor_sid,
                 descendants: BTreeMap::new(),
                 stream,
                 result: Vec::new(),
@@ -1012,7 +1038,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             let _ = std::fs::remove_file(&pid_file);
             assert!(
                 proc_stat(grandchild_pid).is_none(),
-                "surviving descendant (detached={detached}) {grandchild_pid} was not killed/reaped after worker SIGKILL"
+                "surviving descendant ({label}) {grandchild_pid} was not killed/reaped after worker SIGKILL"
             );
         }
     }
@@ -1026,9 +1052,24 @@ os.kill(os.getpid(), signal.SIGKILL)
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let mut innocent_detached_cmd = Command::new("/bin/sleep");
+        innocent_detached_cmd
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[allow(unsafe_code)]
+        unsafe {
+            innocent_detached_cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut innocent_detached = innocent_detached_cmd.spawn().unwrap();
         let (stream, _child_end) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let supervisor_sid = proc_stat(std::process::id()).map(|(_, _, sid, _)| sid);
         let worker_child = Command::new("/bin/sleep")
             .arg("60")
             .stdin(Stdio::null())
@@ -1042,7 +1083,6 @@ os.kill(os.getpid(), signal.SIGKILL)
         let mut running = Running {
             child: worker_child,
             child_start,
-            supervisor_sid,
             descendants: BTreeMap::new(),
             stream,
             result: Vec::new(),
@@ -1060,8 +1100,8 @@ os.kill(os.getpid(), signal.SIGKILL)
         let error = running.cleanup().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 
-        // Now perform actual cleanup of the worker and verify the non-worker
-        // child survives untouched.
+        // Now perform actual cleanup of the worker and verify both non-worker
+        // children (including one in its own session) survive untouched.
         running.group_killed = false;
         running.deadline = Instant::now() + Duration::from_secs(5);
         running.cleanup().unwrap();
@@ -1069,7 +1109,13 @@ os.kill(os.getpid(), signal.SIGKILL)
             innocent.try_wait().unwrap().is_none(),
             "cleanup killed an unrelated non-worker child process"
         );
+        assert!(
+            innocent_detached.try_wait().unwrap().is_none(),
+            "cleanup killed an unrelated setsid direct child process"
+        );
         let _ = innocent.kill();
         let _ = innocent.wait();
+        let _ = innocent_detached.kill();
+        let _ = innocent_detached.wait();
     }
 }

@@ -946,7 +946,6 @@ mod report_tests {
         let ok_status = std::process::ExitStatus::from_raw(0);
         for payload in [
             b"".as_slice(),
-            br#"{"kinds":[],"error":"private-sentinel-text"}"#.as_slice(),
             br#"{"kinds":[{"kind":"reconcile","stats":{"batches":0,"upserts":0,"deletes":0,"sections":0,"text_bytes":0,"oversized":0,"permission_documents":0,"container_grants":0,"users":0,"groups":0,"listed_root_ids":0,"listing_complete":false,"cursor_advanced":false},"error":null}],"error":null}"#.as_slice(),
         ] {
             let outcome = Outcome::Exited {
@@ -957,5 +956,33 @@ mod report_tests {
             assert_eq!(report.error, Some(Diagnostic::InvalidReport));
             assert!(report.kinds.is_empty());
         }
+        // On a failing worker (exit status 1), a valid closed diagnostic is
+        // accepted while free-text error strings are refused and mapped to
+        // `WorkerFailure` with no provider text preserved.
+        let fail_status = std::process::ExitStatus::from_raw(1 << 8);
+        let valid_fail = report_from(
+            &Outcome::Exited {
+                status: fail_status,
+                result: br#"{"kinds":[],"error":"provider_failure"}"#.to_vec(),
+            },
+            &[SyncKind::Content],
+        );
+        assert_eq!(valid_fail.error, Some(Diagnostic::ProviderFailure));
+        let free_text = report_from(
+            &Outcome::Exited {
+                status: fail_status,
+                result: br#"{"kinds":[],"error":"private-sentinel-text"}"#.to_vec(),
+            },
+            &[SyncKind::Content],
+        );
+        assert_eq!(free_text.error, Some(Diagnostic::WorkerFailure));
+        assert!(free_text.kinds.is_empty());
+        assert!(
+            !free_text
+                .error
+                .unwrap()
+                .to_string()
+                .contains("private-sentinel-text")
+        );
     }
 }
