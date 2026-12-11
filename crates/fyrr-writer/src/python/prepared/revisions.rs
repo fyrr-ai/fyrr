@@ -4,13 +4,10 @@ use arrow_array::{Array, StringArray};
 
 pub(super) type RevisionStream = futures::stream::BoxStream<'static, Result<Vec<(String, String)>>>;
 
-pub(super) type RevisionFailure = Arc<Mutex<Option<WriterError>>>;
-
 pub(super) struct RevisionView<'a> {
     pub(super) dataset: &'a Option<Arc<lance::Dataset>>,
     pub(super) pending: Arc<PendingRevisions>,
     pub(super) revisions: RevisionStream,
-    pub(super) failure: &'a RevisionFailure,
 }
 
 use crate::scratch::index::{Evidence, Index};
