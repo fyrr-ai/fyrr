@@ -4,7 +4,6 @@ use crate::{Result, WriterError};
 
 use super::{append_indexes, lineage, publish};
 use crate::{apply, commit, lease::LeaseGuard};
-use arrow_array::Array;
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::publication::ServingHead;
@@ -110,7 +109,8 @@ pub(super) async fn denied_roots(
 
 /// What is left of the documents in `roots`, scanned in one batched pass and
 /// added to `steps`: each root's readable rows, or its `content_purged` state
-/// marker when no row of it remains readable.
+/// marker when no row of it remains readable. The readable rows come in scan
+/// order, then the markers in the order of `roots`.
 pub(super) async fn purged(
     config: &Config,
     dataset: &Dataset,
@@ -118,8 +118,9 @@ pub(super) async fn purged(
     roots: &[String],
     steps: &mut apply::Steps,
 ) -> Result<()> {
+    // The state of each root's first row, and whether any row of it is readable.
+    #[derive(Default)]
     struct RootProgress {
-        seen_state: bool,
         state: Option<apply::DocumentState>,
         readable: bool,
     }
@@ -143,13 +144,7 @@ pub(super) async fn purged(
         .enumerate()
         .map(|(at, root)| (root.as_str(), at))
         .collect();
-    let mut progress: Vec<RootProgress> = (0..roots.len())
-        .map(|_| RootProgress {
-            seen_state: false,
-            state: None,
-            readable: false,
-        })
-        .collect();
+    let mut progress: Vec<RootProgress> = roots.iter().map(|_| Default::default()).collect();
     while let Some(rows) = stream
         .try_next()
         .await
@@ -159,26 +154,16 @@ pub(super) async fn purged(
         // The first row of a run of readable rows.
         let mut run = None;
         for row in 0..rows.num_rows() {
-            if root_ids.is_null(row) {
-                return Err(WriterError::ChangedRowsInvalid);
-            }
             let Some(&at) = by_root.get(root_ids.value(row)) else {
                 return Err(WriterError::ChangedRowsInvalid);
             };
             let entry = &mut progress[at];
-            if !entry.seen_state {
-                let state = apply::state(&rows, row)?;
-                entry.seen_state = true;
-                if !entry.readable {
-                    entry.state = Some(state);
-                }
+            if entry.state.is_none() {
+                entry.state = Some(apply::state(&rows, row)?);
             }
             // A partial section revoke retains admitted chunks and their canonical state.
             let admitted = !fixed && apply::has_readers(&rows, row)?;
-            if admitted {
-                entry.readable = true;
-                entry.state = None;
-            }
+            entry.readable |= admitted;
             match (admitted, run) {
                 (true, None) => run = Some(row),
                 (false, Some(start)) => {

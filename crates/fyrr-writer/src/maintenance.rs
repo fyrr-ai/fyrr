@@ -539,28 +539,20 @@ async fn turn_held(
     }
     // What this turn writes is compacted, too: nothing else is written meanwhile.
     let mut written = None;
-    // Once `purge_denied` finds no denied rows in this turn, our own compaction
-    // rewrites cannot introduce any; re-check immediately if authorization drains
-    // or the served head/policy moves unexpectedly.
-    let mut purged_at: Option<(
-        Option<fyrr_core::publication::ContentPointer>,
-        GenerationPointer,
-    )> = None;
+    // Once `purge_denied` finds no denied rows, the compaction this turn writes under
+    // its exclusive lease adds none: it purges again only after authorization drains
+    // or a recovery.
+    let mut purged = false;
     while !run.compacted {
-        let drained = commit::drain_authorization(config, lease, log_read).await?;
+        if commit::drain_authorization(config, lease, log_read).await? > 0 {
+            purged = false;
+        }
         let head = lease.head().await?;
         if head.content.is_none() {
             break;
         }
-        if drained > 0
-            || purged_at
-                .as_ref()
-                .is_none_or(|(content, policy)| *content != head.content || *policy != head.policy)
-        {
-            purged_at = None;
-        }
         let mut dataset = pinned(config, &head).await?;
-        if purged_at.is_none() {
+        if !purged {
             let most = (PURGE_ROOTS >> run.purge_narrowed).max(1);
             let purge = purge_denied(config, lease, &head, &mut dataset, most);
             match within_step(config, purge).await {
@@ -570,9 +562,7 @@ async fn turn_held(
                     }
                     continue;
                 }
-                Ok(false) => {
-                    purged_at = Some((head.content.clone(), head.policy.clone()));
-                }
+                Ok(false) => purged = true,
                 // Fewer roots fit; one that does not fails the run, as it did alone. The attempt
                 // was a step: a write that waits goes first at the same boundaries as before.
                 Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
@@ -595,13 +585,7 @@ async fn turn_held(
         let most = if run.narrow { 1 } else { INDEX_SEGMENT_LIMIT };
         let step = Box::pin(compact_step(config, lease, dataset, head, &old, true, most));
         match within_step(config, step).await {
-            Ok(true) => {
-                run.compaction_steps += 1;
-                if purged_at.is_some() {
-                    let after = lease.head().await?;
-                    purged_at = Some((after.content, after.policy));
-                }
-            }
+            Ok(true) => run.compaction_steps += 1,
             Ok(false) => {
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
@@ -611,14 +595,14 @@ async fn turn_held(
             // gets past the compaction wherever those fit.
             Err(WriterError::MaintenanceStepDeadline) if !run.narrow => {
                 command_recover(config, lease, run, log_read).await?;
-                purged_at = None;
+                purged = false;
                 run.narrow = true;
             }
             // A join is optional: the merges and the cleanup do not wait for it. Deleted rows must
             // leave storage, so a run that cannot rewrite their fragment does not complete.
             Err(WriterError::MaintenanceStepDeadline) if !deletions => {
                 command_recover(config, lease, run, log_read).await?;
-                purged_at = None;
+                purged = false;
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
             }
@@ -956,6 +940,7 @@ mod purge_tests {
         // Batched multi-root purge: handles non-ASCII and single-quote root IDs,
         // keeps admitted rows for partially-readable roots, emits markers for
         // wholly-unreadable sync and fixed roots, and fails when a root is absent.
+        // Kept rows come in scan order and the markers after them, in `roots` order.
         std::fs::remove_dir_all(&directory).ok();
         let multi_config = fyrr_core::config::parse(&format!(
             "[namespace]\nname='purge'\n[storage]\nuri='file://{}'\n\
@@ -992,13 +977,32 @@ mod purge_tests {
             }
             RecordBatch::try_new(row.schema(), columns).unwrap()
         };
+        // The root, revision and `content_purged` of each row held, in order.
+        let written = |steps: &apply::Steps| -> Vec<(String, Option<String>, bool)> {
+            let mut out = Vec::new();
+            for batch in steps.held() {
+                let roots = apply::strings(batch, "root_id").unwrap();
+                for row in 0..batch.num_rows() {
+                    let state = apply::state(batch, row).unwrap();
+                    out.push((
+                        roots.value(row).to_owned(),
+                        state.revision,
+                        state.content_purged,
+                    ));
+                }
+            }
+            out
+        };
         let r_partial = "root'é-partial".to_owned();
+        let r_partial_2 = "root'é-partial-2".to_owned();
         let r_denied = "root'é-denied".to_owned();
         let r_fixed = "root'é-fixed".to_owned();
         let batch_rows = vec![
             make_row("one", &r_partial, &[], "rev-p"),
             make_row("one", &r_partial, &["tok:a"], "rev-p"),
             make_row("one", &r_denied, &[], "rev-d"),
+            make_row("one", &r_partial_2, &["tok:a"], "rev-q"),
+            make_row("one", &r_partial_2, &[], "rev-q"),
             make_row("one", &r_denied, &[], "rev-d"),
             make_row("fixed-denied", &r_fixed, &["tok:a"], "rev-f"),
         ];
@@ -1017,14 +1021,20 @@ mod purge_tests {
             &multi_config,
             &dataset,
             &multi_config.sources[0],
-            &[r_partial.clone(), r_denied.clone()],
+            &[r_denied.clone(), r_partial_2.clone(), r_partial.clone()],
             &mut steps,
         )
         .await
         .unwrap();
-        let left = steps.finish(&multi_config).await.unwrap();
-        let total: usize = left.iter().map(|f| f.physical_rows.unwrap()).sum();
-        assert_eq!(total, 2, "1 admitted row for partial + 1 marker for denied");
+        let revision = |r: &str| Some(r.to_owned());
+        assert_eq!(
+            written(&steps),
+            [
+                (r_partial.clone(), revision("rev-p"), false),
+                (r_partial_2.clone(), revision("rev-q"), false),
+                (r_denied.clone(), revision("rev-d"), true),
+            ]
+        );
 
         // Fixed source projects only root_id/metadata_json and emits a marker even
         // when stored rows had readers.
@@ -1038,11 +1048,9 @@ mod purge_tests {
         )
         .await
         .unwrap();
-        let fixed_left = fixed_steps.finish(&multi_config).await.unwrap();
-        let fixed_total: usize = fixed_left.iter().map(|f| f.physical_rows.unwrap()).sum();
         assert_eq!(
-            fixed_total, 1,
-            "fixed source emits one content_purged marker"
+            written(&fixed_steps),
+            [(r_fixed.clone(), revision("rev-f"), true)]
         );
 
         // Missing root fails cleanly with ChangedRowsInvalid.

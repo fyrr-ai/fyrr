@@ -223,6 +223,12 @@ impl Steps {
         Ok(())
     }
 
+    /// The rows held and not yet written, in the order they were pushed.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> &[RecordBatch] {
+        &self.rows
+    }
+
     /// Writes the step held and gives the fragments of every step.
     pub(crate) async fn finish(mut self, config: &Config) -> Result<Vec<Fragment>> {
         self.fragments
