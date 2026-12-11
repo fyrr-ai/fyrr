@@ -438,9 +438,10 @@ mod tests {
 
         tokio::time::pause();
 
-        // Case 1: delay before CAS (`commit::publish` awaits `lease.head()` while
-        // `lease.state` is locked across the step deadline) -> cancelled cleanly
-        // with `MaintenanceStepDeadline` and zero head CAS started.
+        // Case 1: delay inside `lease.publish(head)` before `self.write` (`checked: None`
+        // runs `write_manifest` + `verify_lineage` + enters `lease.publish`, then blocks on
+        // `self.state.lock()` across the step deadline) -> cancelled cleanly with
+        // `MaintenanceStepDeadline` and zero head CAS started.
         let held_state = lease.lock_state_for_test().await;
         let work = crate::maintenance::lineage(&lease, &head);
         let pre_cas = within_step(
@@ -451,10 +452,7 @@ mod tests {
                 &dataset,
                 head.clone(),
                 work,
-                crate::commit::PublishOptions {
-                    checked: Some((&pointer, &served)),
-                    ..crate::commit::PublishOptions::default()
-                },
+                crate::commit::PublishOptions::default(),
             ),
         )
         .await;
@@ -463,11 +461,38 @@ mod tests {
         assert_eq!(
             cas_puts.load(Ordering::SeqCst),
             0,
-            "delay before CAS must not start a late head.json publish"
+            "delay before self.write inside lease.publish must not start a late head.json publish"
         );
 
-        // Case 2: delay during CAS (`lease.publish(head)` sleeps 5 s > 2 s step
-        // deadline) -> critical section protects the in-flight CAS to completion.
+        // Case 2: under a fresh lease epoch (matching a retry after Case 1's
+        // cancelled step), delay during CAS (`lease.publish(head)`'s `self.write`
+        // sleeps 5 s > 2 s step deadline) -> critical section protects the
+        // in-flight CAS to completion.
+        tokio::time::resume();
+        let _ = lease.release().await;
+        cas_puts.store(0, Ordering::SeqCst);
+        let mut lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
+        crate::lease::LeaseGuard::swap_store(&mut lease, |inner| {
+            let cas_puts = cas_puts.clone();
+            let cas_delay = cas_delay.clone();
+            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+                move |inner, path, payload, options| {
+                    let cas_puts = cas_puts.clone();
+                    let delay = cas_delay.load(Ordering::SeqCst);
+                    async move {
+                        if path.as_ref().ends_with("/head.json") {
+                            cas_puts.fetch_add(1, Ordering::SeqCst);
+                            if delay {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        }
+                        inner.put_opts(&path, payload, options).await
+                    }
+                },
+            ))
+        });
+        let head = lease.head().await.unwrap();
+        tokio::time::pause();
         cas_delay.store(true, Ordering::SeqCst);
         let work = crate::maintenance::lineage(&lease, &head);
         let published = within_step(

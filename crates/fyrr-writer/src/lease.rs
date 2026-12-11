@@ -479,6 +479,10 @@ impl LeaseGuard {
         let mut state = self.state.lock().await;
         self.live(&mut state)?;
         head.lease = state.held.document.lease.clone();
+        // Enter the uncancellable critical section immediately before the head
+        // CAS write so slow flushes or lock waits past a maintenance step
+        // deadline can still cancel without starting a late CAS.
+        let _publishing = crate::maintenance::enter_critical()?;
         self.write(&mut state, head, HeadWriteStage::Publish)
             .await?;
         state.published = true;

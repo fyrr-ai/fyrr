@@ -603,37 +603,53 @@ async fn discard_purged_within(
         .collect();
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
     let outcome: Result<(bool, bool)> = async {
-        let mut retired = Vec::new();
-        let mut progress = false;
+        let mut non_content = Vec::new();
+        let mut content = Vec::new();
         for (path, envelope) in purged {
-            if let EnvelopePayload::Content(payload) = &envelope.payload {
-                // A refused envelope stays in the log with any name: a name the
-                // committer does not take never stops the purge and is left in place.
-                let files: Vec<_> = payload
-                    .fragments
-                    .iter()
-                    .flat_map(|fragment| &fragment.files)
-                    .filter(|file| {
-                        crate::apply::staged_name(&file.path).is_some()
-                            && !named.contains(&file.path)
-                    })
-                    .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
-                    .collect();
-                let (gone, done) =
-                    delete_checked_chunks(lease, store.as_ref(), &files, deadline).await?;
-                progress |= gone > 0;
-                // The envelope is the retry index for these retired fragments.
-                // Persist their disappearance before removing that index entry.
-                durability.finish().await?;
-                if !done {
-                    return Ok((progress, false));
-                }
+            match envelope.payload {
+                EnvelopePayload::Content(payload) => content.push((path, payload)),
+                _ => non_content.push(path),
             }
-            retired.push(path);
         }
-        let (gone, done) = delete_checked_chunks(lease, store.as_ref(), &retired, deadline).await?;
+        let mut progress = false;
+        let (gone, done) =
+            delete_checked_chunks(lease, store.as_ref(), &non_content, deadline).await?;
         progress |= gone > 0;
-        Ok((progress, done))
+        if !done {
+            return Ok((progress, false));
+        }
+        for (path, payload) in content {
+            // A refused envelope stays in the log with any name: a name the
+            // committer does not take never stops the purge and is left in place.
+            let files: Vec<_> = payload
+                .fragments
+                .iter()
+                .flat_map(|fragment| &fragment.files)
+                .filter(|file| {
+                    crate::apply::staged_name(&file.path).is_some() && !named.contains(&file.path)
+                })
+                .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                .collect();
+            let (gone, done) =
+                delete_checked_chunks(lease, store.as_ref(), &files, deadline).await?;
+            progress |= gone > 0;
+            // The envelope is the retry index for these retired fragments.
+            // Persist their disappearance before removing that index entry,
+            // and delete each completed index entry immediately so partial
+            // passes shrink the backlog monotonically instead of repeating.
+            durability.finish().await?;
+            if !done {
+                return Ok((progress, false));
+            }
+            let (gone, done) =
+                delete_checked_chunks(lease, store.as_ref(), std::slice::from_ref(&path), deadline)
+                    .await?;
+            progress |= gone > 0;
+            if !done {
+                return Ok((progress, false));
+            }
+        }
+        Ok((progress, true))
     }
     .await;
     match outcome {
@@ -1255,40 +1271,52 @@ mod tests {
         assert_eq!(second_deleted, 1);
         assert!(second_complete);
 
-        // Takeover check on BOTH regular expired envelopes and envelopes of an
-        // already-purged source (including its staged data file via `discard_purged_within`).
-        store.put(&old_path, old_bytes.into()).await.unwrap();
-        let mut content_env: PreparedEnvelope = serde_json::from_str(include_str!(
-            "../../../fixtures/contracts/prepared-envelope/content.json"
-        ))
-        .unwrap();
-        content_env.namespace = config.namespace.name.clone();
-        content_env.source_id = "purged-src".into();
-        content_env.sequence = 1;
-        content_env.envelope_id = leased_envelope_id(
-            &content_env.namespace,
-            &content_env.source_id,
-            content_env.kind,
-            content_env.sequence,
-            content_env.rejection_generation,
-            content_env.cursor.start.as_deref(),
-            content_env.lease_generation,
-        );
-        let staged_rel = "data/staged-purged-src.lance";
-        if let EnvelopePayload::Content(ref mut payload) = content_env.payload
-            && let Some(fragment) = payload.fragments.first_mut()
-            && let Some(file) = fragment.files.first_mut()
-        {
-            file.path = staged_rel.into();
-        }
-        let staged_path = ns.clone().join("dataset.lance").join(staged_rel);
-        store.put(&staged_path, "bytes".into()).await.unwrap();
-        let purged_env_path = ns
-            .clone()
-            .join("envelopes")
-            .join(format!("{}.json", content_env.envelope_id));
+        // 1. Purged-source content envelopes: takeover stops before deleting
+        //    the staged file (`data/...` key built identically to production) or
+        //    envelope; once a valid lease runs, multiple partial deadline passes
+        //    strictly drain the backlog by deleting each completed retry index.
+        let make_purged_content = |seq: u64, staged_rel: &str| {
+            let mut env: PreparedEnvelope = serde_json::from_str(include_str!(
+                "../../../fixtures/contracts/prepared-envelope/content.json"
+            ))
+            .unwrap();
+            env.namespace = config.namespace.name.clone();
+            env.source_id = "purged-src".into();
+            env.sequence = seq;
+            env.envelope_id = leased_envelope_id(
+                &env.namespace,
+                &env.source_id,
+                env.kind,
+                env.sequence,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            if let EnvelopePayload::Content(ref mut payload) = env.payload
+                && let Some(fragment) = payload.fragments.first_mut()
+                && let Some(file) = fragment.files.first_mut()
+            {
+                file.path = staged_rel.into();
+            }
+            let env_path = ns
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", env.envelope_id));
+            let staged_path = Path::from(format!("{ns}/dataset.lance/{staged_rel}"));
+            (env, env_path, staged_path)
+        };
+        let (content1, purged_env1, staged_path1) =
+            make_purged_content(1, "data/staged-purged-1.lance");
+        let (content2, purged_env2, staged_path2) =
+            make_purged_content(2, "data/staged-purged-2.lance");
+        store.put(&staged_path1, "bytes1".into()).await.unwrap();
+        store.put(&staged_path2, "bytes2".into()).await.unwrap();
         store
-            .put(&purged_env_path, write_contract(&content_env).into())
+            .put(&purged_env1, write_contract(&content1).into())
+            .await
+            .unwrap();
+        store
+            .put(&purged_env2, write_contract(&content2).into())
             .await
             .unwrap();
         let head_now = lease.head().await.unwrap();
@@ -1306,14 +1334,18 @@ mod tests {
             .await
             .unwrap();
 
-        let mut stolen = lease.head().await.unwrap();
+        let valid_head = lease.head().await.unwrap();
+        let mut stolen = valid_head.clone();
         stolen.lease = Some(fyrr_core::publication::Lease {
             holder: format!("holder-{}", "b".repeat(32)),
             epoch: lease.holder().epoch + 1,
             expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
         });
         store
-            .put(&ns.join("head.json"), write_contract(&stolen).into())
+            .put(
+                &ns.clone().join("head.json"),
+                write_contract(&stolen).into(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1321,18 +1353,96 @@ mod tests {
             WriterError::LeaseLost
         );
         assert!(
-            store.head(&staged_path).await.is_ok(),
-            "purged source's staged data file must not be deleted after storage lease takeover"
+            store.head(&staged_path1).await.is_ok() && store.head(&purged_env1).await.is_ok(),
+            "purged source's staged file and envelope must survive after storage takeover"
+        );
+
+        // Restore valid lease under a hooked store: advance paused time past the
+        // step deadline on the 3rd `GET head.json` (right after envelope 1's staged
+        // file + retry index are deleted, before envelope 2 begins). Pass 1 must
+        // remove envelope 1 + staged_path1 and return `complete = false`; pass 2
+        // must drain envelope 2 + staged_path2 and return `complete = true`.
+        let mut clean_head = valid_head;
+        clean_head.lease = None;
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                write_contract(&clean_head).into(),
+            )
+            .await
+            .unwrap();
+        let mut paced_config = config.clone();
+        paced_config.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_secs(1);
+        let mut paced_lease = crate::lease::LeaseGuard::acquire(&paced_config)
+            .await
+            .unwrap();
+        let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::lease::LeaseGuard::swap_store(&mut paced_lease, |inner| {
+            let head_reads = head_reads.clone();
+            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+                move |inner, path, options| {
+                    let head_reads = head_reads.clone();
+                    async move {
+                        let res = inner.get_opts(&path, options).await;
+                        if path.as_ref().ends_with("/head.json")
+                            && head_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2
+                        {
+                            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+                        }
+                        res
+                    }
+                },
+            ))
+        });
+        tokio::time::pause();
+        let (_, _, pass1_complete) = cleanup_held(&paced_config, &paced_lease).await.unwrap();
+        assert!(
+            !pass1_complete,
+            "first partial purge pass must stop on deadline before the second envelope"
         );
         assert!(
-            store.head(&purged_env_path).await.is_ok(),
-            "purged source's envelope must not be deleted after storage lease takeover"
+            store.head(&staged_path1).await.is_err() && store.head(&purged_env1).await.is_err(),
+            "first purged envelope and its staged file must be removed immediately"
+        );
+        assert!(
+            store.head(&staged_path2).await.is_ok() && store.head(&purged_env2).await.is_ok(),
+            "second purged envelope must remain for the next pass"
+        );
+        let (_, _, pass2_complete) = cleanup_held(&paced_config, &paced_lease).await.unwrap();
+        assert!(
+            pass2_complete,
+            "second pass must drain the remaining purged backlog"
+        );
+        assert!(
+            store.head(&staged_path2).await.is_err() && store.head(&purged_env2).await.is_err(),
+            "second purged envelope and its staged file must be removed on pass 2"
+        );
+        tokio::time::resume();
+
+        // 2. With no purged envelopes remaining, verify storage takeover also stops
+        //    regular expired-envelope deletion (`cleanup_held` delete loop).
+        store.put(&old_path, old_bytes.into()).await.unwrap();
+        let mut stolen2 = paced_lease.head().await.unwrap();
+        stolen2.lease = Some(fyrr_core::publication::Lease {
+            holder: format!("holder-{}", "c".repeat(32)),
+            epoch: paced_lease.holder().epoch + 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
+        });
+        store
+            .put(&ns.join("head.json"), write_contract(&stolen2).into())
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup_held(&config, &paced_lease).await.unwrap_err(),
+            WriterError::LeaseLost
         );
         assert!(
             store.head(&old_path).await.is_ok(),
             "expired envelope must not be deleted after storage lease takeover"
         );
         let _ = lease.release().await;
+        let _ = paced_lease.release().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1468,33 +1468,70 @@ mod merge_run_tests {
             "HeadMoved during cleanup must not stamp maintenance_completed_at"
         );
 
-        // Case 2: restore `head.json` and run phase 2 (`superseded_history`) with an
-        // expired step deadline -> returns `MaintenanceStepDeadline`, leaves
-        // `run.cleanup == 2`, and does not stamp `maintenance_completed_at`.
+        // Case 2: restore `head.json` and trigger the step deadline *inside phase 1
+        // deletion* (`orphan_sidecars` -> `delete_each` -> `held_in_storage()`, after
+        // `retained_kept` has succeeded) -> returns `MaintenanceStepDeadline`, leaves
+        // `run.cleanup == 1`, leaves `orphan` and `staging_file` on disk, and does
+        // not stamp `maintenance_completed_at`.
+        let mut clean_head = head.clone();
+        clean_head.lease = None;
         store
             .put(
                 &ns.clone().join("head.json"),
-                fyrr_core::write_contract(&head).into(),
+                fyrr_core::write_contract(&clean_head).into(),
             )
             .await
             .unwrap();
-        let mut zero_step = config.clone();
-        zero_step.writer.maintenance.step_max_duration =
-            fyrr_core::units::ConfigDuration::from_secs(0);
-        run.cleanup = 2;
+        let mut deadline_config = config.clone();
+        deadline_config.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_secs(1);
+        let mut deadline_lease = LeaseGuard::acquire(&deadline_config).await.unwrap();
+        let fired = std::sync::Arc::new(AtomicBool::new(false));
+        LeaseGuard::swap_store(&mut deadline_lease, |inner| {
+            let fired = fired.clone();
+            std::sync::Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+                move |inner, path, options| {
+                    let fired = fired.clone();
+                    async move {
+                        let res = inner.get_opts(&path, options).await;
+                        if path.as_ref().ends_with("/head.json")
+                            && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            tokio::time::advance(Duration::from_secs(2)).await;
+                        }
+                        res
+                    }
+                },
+            ))
+        });
+        tokio::time::pause();
+        run.cleanup = 1;
         let err = Box::pin(turn_held(
-            &zero_step,
-            &lease,
+            &deadline_config,
+            &deadline_lease,
             &mut run,
             &mut turn,
             &mut log_read,
         ))
         .await
         .unwrap_err();
+        tokio::time::resume();
+        assert!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            "deadline must fire during phase 1 cleanup's held_in_storage check, not in retained_kept"
+        );
         assert_eq!(err, WriterError::MaintenanceStepDeadline);
         assert_eq!(
-            run.cleanup, 2,
-            "deadline during cleanup must leave run.cleanup un-advanced"
+            run.cleanup, 1,
+            "deadline during phase 1 cleanup must leave run.cleanup un-advanced"
+        );
+        assert!(
+            orphan.exists(),
+            "orphan sidecar must not be deleted after deadline fires in held_in_storage"
+        );
+        assert!(
+            staging_file.exists(),
+            "local_staging must not run after phase 1 cleanup hits deadline"
         );
         let manifest = commit::previous_manifest(store.as_ref(), &ns, &head)
             .await
@@ -1504,6 +1541,7 @@ mod merge_run_tests {
             manifest.maintenance_completed_at.is_none(),
             "deadline during cleanup must not stamp maintenance_completed_at"
         );
+        let _ = deadline_lease.release().await;
 
         // Case 3: once unobstructed under a fresh lease, `turn_held` completes cleanup
         // from phase 1 and stamps `maintenance_completed_at`.

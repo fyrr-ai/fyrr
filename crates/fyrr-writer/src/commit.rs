@@ -343,11 +343,15 @@ pub(crate) async fn drain_authorization(
         if remaining.is_empty() {
             return Ok(groups);
         }
-        let policy = crate::envelopes::discard_purged(config, lease).await?;
         let head = lease.head().await?;
         if head.content.is_none() {
             return Ok(groups);
         }
+        // Read policy directly without running unbounded `discard_purged`: purged
+        // envelopes are already ignored as `Dead` by `commit_group` and deleted
+        // under `StepDeadline` + `held_in_storage()` during maintenance cleanup.
+        let (store, root) = namespace_store(config)?;
+        let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
         let group = commit_group(config, remaining, &head, &policy).await?;
         if group.is_empty() {
             return Ok(groups);
