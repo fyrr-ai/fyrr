@@ -3,9 +3,8 @@
 use crate::maintenance::{Due, age, due};
 use crate::{Result, WriterError};
 use chrono::{DateTime, Utc};
-use futures::StreamExt;
 use fyrr_core::config::{Config, is_namespace_name};
-use fyrr_core::limits::VERSION_GRACE;
+use fyrr_core::limits::{Json, VERSION_GRACE, json_len};
 use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
 use fyrr_reader::storage::{deployment_root, head_in, list_namespaces, namespace_store};
 use std::borrow::Cow;
@@ -21,11 +20,14 @@ pub(crate) struct Found {
     pub(crate) completed: Option<DateTime<Utc>>,
 }
 
-/// Concurrent namespace looks during one sweep pass.
+/// Concurrent namespace looks during one sweep batch.
 const CONCURRENCY: usize = 4;
+/// Maximum monotonic sleep chunk in production so wall-clock jumps (NTP step
+/// or VM resume) are noticed within a minute without polling every second.
+const WALL_CLOCK_POLL: std::time::Duration = std::time::Duration::from_secs(60);
 /// Poll interval used only in `test-clock` builds when `FYRR_TEST_CLOCK_FILE`
 /// is set, where a test can jump wall time without advancing Tokio's monotonic
-/// clock. Production builds sleep the full remaining `VERSION_GRACE`.
+/// clock.
 const TEST_CLOCK_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// Maximum cached immutable manifests held by the sweep task across passes,
 /// kept separate from `commit`'s `TAKEN` cache so sweeping a large deployment
@@ -39,29 +41,25 @@ struct CachedManifest {
     manifest_object: String,
     manifest: Arc<ContentManifest>,
     bytes: usize,
-    seq: u64,
 }
 
 #[derive(Default)]
 struct ManifestCache {
     entries: HashMap<String, CachedManifest>,
     total_bytes: usize,
-    seq: u64,
 }
 
 impl ManifestCache {
     fn get(
-        &mut self,
+        &self,
         namespace: &str,
         incarnation: &str,
         manifest_object: &str,
     ) -> Option<Arc<ContentManifest>> {
-        let entry = self.entries.get_mut(namespace)?;
+        let entry = self.entries.get(namespace)?;
         if entry.incarnation != incarnation || entry.manifest_object != manifest_object {
             return None;
         }
-        self.seq = self.seq.wrapping_add(1);
-        entry.seq = self.seq;
         Some(entry.manifest.clone())
     }
 
@@ -79,23 +77,14 @@ impl ManifestCache {
         if bytes > MANIFEST_CACHE_ENTRY_MAX {
             return;
         }
-        while !self.entries.is_empty()
-            && (self.entries.len() >= MANIFEST_CACHE_MAX
-                || self.total_bytes + bytes > MANIFEST_CACHE_BYTES_MAX)
+        // Keep existing live namespaces when full instead of LRU-evicting them:
+        // a cyclic full-deployment scan over N > K namespaces then retains K/N
+        // deterministic hits per pass instead of thrashing to 0% hit rate.
+        if self.entries.len() >= MANIFEST_CACHE_MAX
+            || self.total_bytes.saturating_add(bytes) > MANIFEST_CACHE_BYTES_MAX
         {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.seq)
-                .map(|(name, _)| name.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            }
+            return;
         }
-        self.seq = self.seq.wrapping_add(1);
         self.total_bytes += bytes;
         self.entries.insert(
             namespace,
@@ -104,7 +93,6 @@ impl ManifestCache {
                 manifest_object,
                 manifest,
                 bytes,
-                seq: self.seq,
             },
         );
     }
@@ -121,34 +109,7 @@ impl ManifestCache {
 }
 
 fn manifest_bytes(manifest: &ContentManifest) -> usize {
-    std::mem::size_of::<ContentManifest>()
-        + manifest
-            .files
-            .iter()
-            .map(|f| {
-                std::mem::size_of::<fyrr_core::envelope::FileRef>() + f.path.len() + f.digest.len()
-            })
-            .sum::<usize>()
-        + manifest
-            .envelope_ids
-            .iter()
-            .map(|s| std::mem::size_of::<String>() + s.len())
-            .sum::<usize>()
-        + manifest
-            .open_rejections
-            .iter()
-            .map(|s| std::mem::size_of::<String>() + s.len())
-            .sum::<usize>()
-        + manifest
-            .lineage
-            .transactions
-            .iter()
-            .map(|t| {
-                std::mem::size_of::<fyrr_core::publication::LineageTransaction>()
-                    + t.transaction_id.len()
-            })
-            .sum::<usize>()
-        + std::mem::size_of_val(manifest.indexes.as_slice())
+    std::mem::size_of::<ContentManifest>() + json_len(manifest, Json::Compact)
 }
 
 /// What a look at one namespace found.
@@ -172,13 +133,14 @@ fn next_wait(last: DateTime<Utc>, poll_test_clock: bool) -> std::time::Duration 
     if poll_test_clock {
         remaining.min(TEST_CLOCK_POLL)
     } else {
-        remaining
+        remaining.min(WALL_CLOCK_POLL)
     }
 }
 
 /// Looks at the namespaces of the deployment at the start and then once per `VERSION_GRACE` of
-/// the wall clock: nothing is due by age sooner. It reads no further ahead than the committer
-/// takes what it finds.
+/// the wall clock: nothing is due by age sooner. Scans in small bounded batches of `CONCURRENCY`
+/// namespaces so no in-flight storage read stays unpolled while `found.send()` waits on the
+/// committer.
 pub(crate) async fn run(config: Config, found: mpsc::Sender<Found>) {
     let cache = Mutex::new(ManifestCache::default());
     loop {
@@ -228,19 +190,23 @@ async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &Mutex<Manife
             .retain_namespaces(&live);
     }
     let (mut unread, mut unreachable) = (0, 0);
-    let mut looks = futures::stream::iter(targets)
-        .map(|name| async move { look(&crate::write_api::named(config, &name), cache).await })
-        .buffered(CONCURRENCY);
-    while let Some(result) = looks.next().await {
-        match result {
-            Ok(Look::NotDue) => {}
-            Ok(Look::Due(of)) => {
-                if found.send(of).await.is_err() {
-                    return;
+    for chunk in targets.chunks(CONCURRENCY) {
+        let results =
+            futures::future::join_all(chunk.iter().map(|name| async move {
+                look(&crate::write_api::named(config, name), cache).await
+            }))
+            .await;
+        for result in results {
+            match result {
+                Ok(Look::NotDue) => {}
+                Ok(Look::Due(of)) => {
+                    if found.send(of).await.is_err() {
+                        return;
+                    }
                 }
+                Ok(Look::Unreachable) => unreachable += 1,
+                Err(_) => unread += 1,
             }
-            Ok(Look::Unreachable) => unreachable += 1,
-            Err(_) => unread += 1,
         }
     }
     if unread > 0 || unreachable > 0 {
@@ -520,9 +486,9 @@ mod tests {
     async fn run_waits_full_grace_exits_on_shutdown_and_scans_ordered() {
         let now = fyrr_core::clock::now();
         let prod = next_wait(now, false);
-        assert!(
-            prod > TEST_CLOCK_POLL * 10 && prod <= VERSION_GRACE,
-            "production wait must sleep ~VERSION_GRACE, got {prod:?}"
+        assert_eq!(
+            prod, WALL_CLOCK_POLL,
+            "production wait must cap at WALL_CLOCK_POLL ({WALL_CLOCK_POLL:?}), got {prod:?}"
         );
         assert_eq!(next_wait(now, true), TEST_CLOCK_POLL);
         assert_eq!(
@@ -535,6 +501,36 @@ mod tests {
                 false
             ),
             std::time::Duration::ZERO
+        );
+
+        // Cyclic full-deployment sweeps over more than MANIFEST_CACHE_MAX
+        // namespaces keep deterministic K/N cache hits instead of thrashing to 0%.
+        let sample_manifest: Arc<ContentManifest> = Arc::new(
+            serde_json::from_str(include_str!(
+                "../../../fixtures/contracts/content-manifest/manifest.json"
+            ))
+            .unwrap(),
+        );
+        let mut cyclic = ManifestCache::default();
+        let total = MANIFEST_CACHE_MAX + 10;
+        for i in 0..total {
+            cyclic.insert(
+                format!("ns-{i}"),
+                "inc-1".into(),
+                "publications/p1.json".into(),
+                sample_manifest.clone(),
+            );
+        }
+        let hits = (0..total)
+            .filter(|i| {
+                cyclic
+                    .get(&format!("ns-{i}"), "inc-1", "publications/p1.json")
+                    .is_some()
+            })
+            .count();
+        assert_eq!(
+            hits, MANIFEST_CACHE_MAX,
+            "keep-existing cache must retain MANIFEST_CACHE_MAX hits across cyclic scans"
         );
 
         let (_, root) = crate::lease::tests::local_config("sweep-primary");

@@ -1372,8 +1372,8 @@ impl ObjectStore for CountingStore {
 }
 
 /// Pre-stream checks avoid wasted I/O:
-/// - `stream_once` drops immediately when the namespace is gone without reading
-///   the file or opening a multipart upload;
+/// - `stream_once` drops immediately when the namespace is cancelled without
+///   reading the file or opening a multipart upload;
 /// - `from_file` rejects `meta.size != size` without streaming bytes or opening
 ///   a multipart upload;
 /// - `copy_into` opens `Sink` lazily so a missing or wrong-size source sidecar
@@ -1389,7 +1389,7 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
     let path = "data/lazy.lance";
     let key = sidecar_key(path, &digest).unwrap();
 
-    // 1. `stream_once` when namespace head is gone: 0 data GETs, 0 multipart opens.
+    // 1. `stream_once` when namespace is cancelled: 0 data GETs, 0 multipart opens.
     let store = Arc::new(CountingStore::new());
     let root = Path::from("gone-ns");
     store
@@ -1406,6 +1406,7 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
         incarnation: "inc-1".to_owned(),
         space: "memory/gone-ns".to_owned(),
     };
+    cancel(&target);
     let job = Job {
         target,
         path: path.to_owned(),
@@ -1417,6 +1418,9 @@ async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
     assert_eq!(stream_once(&job, false).await, Ok(Some(Outcome::Dropped)));
     assert_eq!(store.data_gets.load(SeqCst), 0);
     assert_eq!(store.multipart_opens.load(SeqCst), 0);
+    state()
+        .cancelled
+        .remove(&("memory/gone-ns".to_owned(), "inc-1".to_owned()));
 
     // 2. `from_file` with `meta.size != size`: 0 stream polls, 0 multipart opens.
     let truncated = Path::from(format!("{root}/dataset.lance/data/short.lance"));

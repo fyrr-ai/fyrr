@@ -1,0 +1,104 @@
+# #1211 item 4: `sweep::pass` looks at the deployment's namespaces in batches
+# of 4 concurrent looks (main: one at a time) and keeps the manifests it read
+# for later passes. The first pass reads what main reads, finds the same
+# namespaces due and hands them to the router in listing order.
+#
+# A first service, without maintenance, publishes to six namespaces that were
+# never maintained, more than one batch. The second service's sweep finds every
+# one due at once; their idle runs then maintain them. Every storage request of
+# the second service's life and its log are compared. A warm pass (one GET of
+# `head.json` per namespace instead of two) needs a second pass, one
+# `VERSION_GRACE` later; `local storage: idle writer` counts it.
+
+[fixture]
+sources = false
+config = { worker = "[writer.serve]\nmaintenance = true\n", commit = "[writer.serve]\nmaintenance = false\n" }
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "namespace create"
+run = ["writer", "namespace", "create"]
+snapshot = false
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "seed service"
+host = "commit"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-1"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-1/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-1", text = "idle 1", vector = { "$vector" = 1 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-2"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-2/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-2", text = "idle 2", vector = { "$vector" = 2 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-3"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-3/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-3", text = "idle 3", vector = { "$vector" = 3 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-4"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-4/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-4", text = "idle 4", vector = { "$vector" = 4 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-5"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-5/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-5", text = "idle 5", vector = { "$vector" = 5 } }] } }
+snapshot = false
+
+[[step]]
+name = "a write to diff-idle-6"
+http = { method = "POST", path = "/v1/namespaces/diff-idle-6/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "idle-6", text = "idle 6", vector = { "$vector" = 6 } }] } }
+snapshot = false
+
+[[step]]
+name = "stop seed service"
+stop = "writer"
+snapshot = false
+ignore_messages = ['^writer_service event=idle$']
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "let the sweep and the idle runs end"
+sleep = 30
+snapshot = false
+
+# Every storage request of the second service's life, the sweep's looks and the
+# idle runs of the six namespaces included, and its log.
+[[step]]
+name = "stop writer"
+stop = "writer"
+requests = true
+snapshot_parts = ["history"]
+ignore_messages = ['^writer_service event=idle$']

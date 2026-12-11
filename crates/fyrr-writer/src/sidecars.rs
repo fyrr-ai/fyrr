@@ -110,8 +110,8 @@ fn part_bytes() -> usize {
 ///   it fits one part), otherwise one part;
 /// - every level above 0 at its full length ([`Table::keeping_sized`]) and the
 ///   trailer;
-/// - level 0 between two takes, and the vector a take hands over: one feed
-///   each.
+/// - level 0 between feeds, reusing its allocated buffer via [`Table::clear_level0`]
+///   (bounded by one feed).
 ///
 /// Checking a sidecar compares what it reads against those computed levels
 /// and holds nothing more ([`from_sidecar`]), so checking a sidecar and
@@ -612,6 +612,29 @@ impl State {
         }
     }
 
+    fn prune_cancelled(&mut self) {
+        let max = state_map_max();
+        if self.cancelled.len() <= max {
+            return;
+        }
+        let active: HashSet<(&str, &str)> = self
+            .queued
+            .iter()
+            .map(|(s, inc, _, _)| (s.as_str(), inc.as_str()))
+            .collect();
+        let mut evictable: Vec<((String, String), u64)> = self
+            .cancelled
+            .iter()
+            .filter(|((s, inc), _)| !active.contains(&(s.as_str(), inc.as_str())))
+            .map(|(k, &touched)| (k.clone(), touched))
+            .collect();
+        evictable.sort_by_key(|(_, touched)| *touched);
+        let drop_count = self.cancelled.len().saturating_sub(max);
+        for (key, _) in evictable.into_iter().take(drop_count) {
+            self.cancelled.remove(&key);
+        }
+    }
+
     fn record_cancelled(&mut self, space: String, incarnation: String) {
         let seq = self.next_seq();
         let key = (space, incarnation);
@@ -619,25 +642,8 @@ impl State {
             *touched = seq;
             return;
         }
-        let max = state_map_max();
-        while self.cancelled.len() >= max {
-            let Some(oldest) = self
-                .cancelled
-                .iter()
-                .filter(|((s, inc), _)| {
-                    !self
-                        .queued
-                        .iter()
-                        .any(|(qs, qinc, _, _)| qs == s && qinc == inc)
-                })
-                .min_by_key(|(_, touched)| *touched)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.cancelled.remove(&oldest);
-        }
         self.cancelled.insert(key, seq);
+        self.prune_cancelled();
     }
 
     fn record_scanned(&mut self, space: String, now: Instant) {
@@ -817,6 +823,7 @@ fn ended(job: &Job, outcome: Outcome) {
             Outcome::FileGone | Outcome::RetryExhausted | Outcome::Stopped => tally.failed += 1,
         }
         state.prune_idle_tallies(&job.target.space);
+        state.prune_cancelled();
     }
     fyrr_reader::metrics::add(&SIDECARS, &[("outcome", outcome.as_str())], 1);
     match outcome {
@@ -896,7 +903,7 @@ async fn streamed(job: &Job, whole: bool) -> Option<Outcome> {
 }
 
 async fn stream_once(job: &Job, whole: bool) -> std::result::Result<Option<Outcome>, ()> {
-    if job.cancelled() || gone(&job.target).await.map_err(drop)? {
+    if job.cancelled() {
         return Ok(Some(Outcome::Dropped));
     }
     let store = job.target.store.as_ref();
@@ -1047,6 +1054,8 @@ impl Drop for Scanning {
                 tally.running = tally.running.saturating_sub(1);
                 if *tally == Tally::default() {
                     state.tallies.remove(&self.0);
+                } else if tally.running == 0 {
+                    state.prune_idle_tallies("");
                 }
             }
         }
