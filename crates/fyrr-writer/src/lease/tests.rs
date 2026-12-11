@@ -642,8 +642,9 @@ async fn a_publication_does_not_extend_the_namespace_lease_on_local_storage() {
 
 /// A cursor that replaces a lost one is written under the namespace lease. Its writes
 /// are answered 20 s late, and at 30 s another process takes that lease over, so the
-/// release after the cursor write fails: the acquisition answers that failure and gives
-/// the cursor lease it took back, so that the next one takes it.
+/// release after the cursor write fails: the acquisition answers that failure and deletes
+/// the replacement cursor it created so no stale cursor remains behind the new holder;
+/// once the other holder releases the namespace lease, the next acquisition succeeds.
 #[tokio::test(start_paused = true)]
 async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_storage() {
     use crate::sync_lease::CursorLease;
@@ -676,9 +677,17 @@ async fn a_cursor_lease_whose_namespace_release_fails_is_given_back_on_local_sto
     );
     let other = other.unwrap();
     assert_eq!(taken.err(), Some(WriterError::LeaseLost));
+    assert_eq!(
+        CursorLease::peek(&config, source, kind).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        CursorLease::acquire(&config, source, kind).await.err(),
+        Some(WriterError::CommitterBusy)
+    );
+    other.release().await.unwrap();
     let next = CursorLease::acquire(&config, source, kind).await;
     assert!(next.is_ok(), "{:?}", next.err());
-    other.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

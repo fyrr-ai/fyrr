@@ -88,3 +88,7 @@ host = "commit"
 storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
 run = ["writer", "commit"]
 snapshot_parts = ["history","rows"]
+
+[[expect]]
+match = '^sync permissions across a purge > writer source purge incremental --confirm \| (request (GET ok dataset\.lance/_versions/23\.manifest: 8 -> 7|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 9 -> 8|HEAD ok dataset\.lance/_versions/23\.manifest: 6 -> 5)|requests by kind (GET dataset\.lance: 19 -> 18|HEAD dataset\.lance: 23 -> 21))$'
+why = "source::purge opens the pinned dataset once and reuses it across row count and row deletion (#1209)"

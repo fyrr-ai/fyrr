@@ -15,6 +15,10 @@ why = "main fails both steps with publication_invalid; here they commit and repo
 match = '^purge incremental \| (request GET ok envelopes/env:(allowed|denied)/[^:]+: 1 -> 0|requests by kind GET envelopes: 13 -> 9)$'
 why = "an envelope of another source is not read (#912 W5-13)"
 
+[[expect]]
+match = '^purge incremental \| (request (GET ok dataset\.lance/_versions/23\.manifest: 8 -> 7|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 9 -> 8|HEAD ok dataset\.lance/_versions/23\.manifest: 6 -> 5)|requests by kind (GET dataset\.lance: 19 -> 18|HEAD dataset\.lance: 23 -> 21))$'
+why = "source::purge opens the pinned dataset once and reuses it across row count and row deletion (#1209)"
+
 [fixture]
 documents = 4
 
