@@ -347,24 +347,14 @@ pub(crate) async fn drain_authorization(
         if head.content.is_none() {
             return Ok(groups);
         }
-        // Read policy directly without running unbounded `discard_purged`: skip
-        // envelopes of already-purged sources here (avoiding rejection markers
-        // in `commit_group`) and leave their deletion to `envelopes::cleanup_held`
-        // under `StepDeadline` + `held_in_storage()`.
+        // Read policy directly without running unbounded `discard_purged`:
+        // `remaining` keeps `main`'s drain order (`commit_one` refuses any
+        // purged-source authorization envelopes as `source_retired`, matching
+        // `purge-recover-deletes`), while deleting the purged envelopes stays
+        // in deadline-bounded maintenance cleanup (`discard_purged_within`
+        // under `StepDeadline` + `held_in_storage()`).
         let (store, root) = namespace_store(config)?;
         let policy = rewritable_policy(config, store.as_ref(), &root, &head).await?;
-        let remaining: Vec<_> = remaining
-            .into_iter()
-            .filter(|e| {
-                !policy
-                    .retired_sources
-                    .get(&e.source_id)
-                    .is_some_and(|retired| retired.purged_at.is_some())
-            })
-            .collect();
-        if remaining.is_empty() {
-            return Ok(groups);
-        }
         let group = commit_group(config, remaining, &head, &policy).await?;
         if group.is_empty() {
             return Ok(groups);
@@ -1238,8 +1228,8 @@ mod chain_tests {
         let drained = drain(&config, false, &lease, None, &mut Read::default()).await;
         assert!(drained.is_ok(), "{drained:?}");
 
-        // `drain_authorization` must ignore authorization envelopes of an already-purged
-        // source without writing rejection markers or running unbounded `discard_purged`.
+        // `drain_authorization` must leave purged-source envelope deletion to
+        // deadline-bounded `cleanup_held` while keeping `main`'s drain order.
         let now = fyrr_core::clock::now();
         let mut head = lease.head().await.unwrap();
         let mut policy = rewritable_policy(&config, store.as_ref(), &ns, &head)
@@ -1260,6 +1250,8 @@ mod chain_tests {
         .unwrap();
         manifest.namespace = config.namespace.name.clone();
         manifest.incarnation = head.incarnation.clone();
+        manifest.chunk_profile = crate::prepare::chunk_identity();
+        manifest.settings.embedding = fyrr_reader::embedding::identity(&config.embedding);
         let manifest_rel = format!("publications/{}.json", manifest.publication_id);
         store
             .put(
@@ -1300,14 +1292,14 @@ mod chain_tests {
             .put(&perm_path, write_contract(&perm).into())
             .await
             .unwrap();
-        let groups = drain_authorization(&config, &lease, &mut Read::default())
-            .await
-            .unwrap();
-        assert_eq!(groups, 0);
-        assert!(
-            lease.head().await.unwrap().rejected_envelope_ids.is_empty(),
-            "drain_authorization must not reject envelopes of a purged source"
-        );
+        // `drain_authorization` reads policy directly without running unbounded
+        // `discard_purged` (leaving purged envelope deletion to deadline-bounded
+        // `cleanup_held`) while keeping `main`'s drain order into `commit_one`
+        // (verified by `purge-recover-deletes`). With pre-schema-change `config`,
+        // `commit_one` fails with `NamespaceSettingsFixed`, proving `perm` entered
+        // `commit_group` -> `commit_one` without `discard_purged` deleting it.
+        let res = drain_authorization(&config, &lease, &mut Read::default()).await;
+        assert_eq!(res.err(), Some(WriterError::NamespaceSettingsFixed));
         assert!(
             store.head(&perm_path).await.is_ok(),
             "drain_authorization must leave purged envelope deletion to cleanup_held"
