@@ -1103,12 +1103,18 @@ repeat such a write by themselves. A
 request that was answered `200` is never refused later. A key revoked after a
 request was accepted does not cancel it.
 
+Every non-SCIM route of the writer listener (`/v1/*`, `/admin/*` and unknown
+paths) answers errors as `application/json` with `{"error":"<code>"}`
+(`WWW-Authenticate: Bearer` on `401`, `Retry-After: 1` on retryable `503`).
+Only `/scim/v2/*` answers RFC 7644 SCIM error bodies (`application/scim+json`,
+`urn:ietf:params:scim:api:messages:2.0:Error`).
+
 | Code | Status | When |
 | --- | --- | --- |
-| `unauthorized` | `401` | No API key, or a key that is not among the published keys. |
+| `unauthorized` | `401` | No API key or operator token, or a credential that does not match. |
 | `forbidden` | `403` | The key lacks the `write` role or its `namespace_prefix` excludes the namespace, or the request sets `conditions`, `delete_where` or `patch_where` and the key lacks the `admin` role. |
-| `not_found` | `404` | `{namespace}` is not a namespace name, or the process has no `[namespace.write_api]`; for a `PATCH` of a namespace, also a namespace that does not exist. |
-| `method_not_allowed` | `405` | A method that `/v1/namespaces/{namespace}` of the administration listener does not serve (it serves `PATCH` and `DELETE`), or a write route that is not `POST`. |
+| `not_found` | `404` | `{namespace}` is not a namespace name, the process has no `[namespace.write_api]`, an unknown path on the writer listener (outside `/v1/*`, `/admin/status` and `/scim/v2/*`), or for a `PATCH` of a namespace, a namespace that does not exist. |
+| `method_not_allowed` | `405` | A method that `/v1/namespaces/{namespace}` (`PATCH` and `DELETE`), `/admin/status` (`GET`), or a write route (`POST`) does not serve. |
 | `request_timeout` | `408` | The body of the request stopped arriving: the idle limit of the write route, 5 seconds for the body of `PATCH` and `DELETE` of a namespace. |
 | `unsupported_media_type` | `415` | Not `application/json`, or a `Content-Encoding`. |
 | `body_too_large`, `too_many_rows`, `row_too_large` (1 MiB), `settings_too_large` (64 KiB), `text_too_large`, `document_too_large`, `request_too_large` | `413` | A limit above. |

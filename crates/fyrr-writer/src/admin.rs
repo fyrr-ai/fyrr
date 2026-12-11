@@ -41,6 +41,25 @@ fn token_tag(value: &str) -> Result<hmac::Tag> {
     }
     Ok(hmac::sign(&token_key(), value.as_bytes()))
 }
+fn bearer_matches(expected: Option<&hmac::Tag>, headers: &axum::http::HeaderMap) -> bool {
+    matches!(
+        (expected, fyrr_reader::bearer(headers)),
+        (Some(tag), Some(value)) if hmac::verify(&token_key(), value.as_bytes(), tag.as_ref()).is_ok()
+    )
+}
+async fn read_body<E>(
+    request: Request,
+    limit: usize,
+    too_large: E,
+    timeout: E,
+) -> std::result::Result<axum::body::Bytes, E> {
+    let read = axum::body::to_bytes(request.into_body(), limit);
+    match tokio::time::timeout(std::time::Duration::from_secs(5), read).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(too_large),
+        Err(_) => Err(timeout),
+    }
+}
 /// The answer to a failed SCIM request, and one log line with its closed code
 /// and, once the route names it, the kind of resource: never an identity, an
 /// address, a token or a body.
@@ -55,16 +74,7 @@ fn failed(resource: Option<&str>, error: ScimError) -> Response {
     );
     self::error(error)
 }
-/// [`failed`] on a SCIM route, the answer alone on any other. Only an
-/// authenticated request gets here.
-fn failed_on(path: &str, error: ScimError) -> Response {
-    if path.starts_with("/scim/v2/") {
-        failed(None, error)
-    } else {
-        self::error(error)
-    }
-}
-/// The answer to a failed request.
+/// The answer to a failed SCIM request.
 fn error(error: ScimError) -> Response {
     let mut body = json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":error.status.to_string(),"detail":"Request could not be applied"});
     if matches!(
@@ -150,16 +160,14 @@ async fn admitted(
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return Err(ApiError::BUSY);
     };
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        axum::body::to_bytes(request.into_body(), 4096),
+    let bytes = read_body(
+        request,
+        4096,
+        ApiError::BODY_TOO_LARGE,
+        ApiError::REQUEST_TIMEOUT,
     )
-    .await
-    {
-        Ok(Ok(bytes)) => Ok((permit, bytes)),
-        Ok(Err(_)) => Err(ApiError::BODY_TOO_LARGE),
-        Err(_) => Err(ApiError::REQUEST_TIMEOUT),
-    }
+    .await?;
+    Ok((permit, bytes))
 }
 
 /// `DELETE /v1/namespaces/{namespace}`: deletes the namespace and its data. It
@@ -265,31 +273,43 @@ async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
             None => ApiError::NOT_FOUND.response(),
         };
     }
-    let expected = if path.starts_with("/scim/v2/") {
-        state.scim.as_ref()
-    } else if path.starts_with("/admin/") {
-        Some(&state.operator)
-    } else {
-        return error(ScimError::new(404, "notFound"));
-    };
-    let supplied = fyrr_reader::bearer(request.headers());
-    if !matches!((expected,supplied),(Some(tag),Some(value)) if hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
-    {
-        // Unauthenticated, it is no SCIM request: nothing is logged, so that
-        // a caller without a token cannot fill the log.
-        return error(ScimError::new(401, "unauthorized"));
+    if path.starts_with("/admin/") {
+        if !bearer_matches(Some(&state.operator), request.headers()) {
+            return ApiError::UNAUTHORIZED.response();
+        }
+        let Ok(_permit) = state.capacity.clone().try_acquire_owned() else {
+            return ApiError::BUSY.response();
+        };
+        return match (path.as_str(), request.method()) {
+            ("/admin/status", &axum::http::Method::GET) => {
+                match crate::envelopes::status(&state.config).await {
+                    Ok(v) => Json(v).into_response(),
+                    Err(e) => ApiError::from(e).response(),
+                }
+            }
+            ("/admin/status", _) => ApiError::METHOD_NOT_ALLOWED.response(),
+            _ => ApiError::NOT_FOUND.response(),
+        };
     }
-    let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
-        return failed_on(&path, ScimError::new(503, "temporarilyUnavailable"));
-    };
-    process_request(State(state), request, permit).await
+    if let Some(tail) = path.strip_prefix("/scim/v2/") {
+        if !bearer_matches(state.scim.as_ref(), request.headers()) {
+            // Unauthenticated, it is no SCIM request: nothing is logged, so that
+            // a caller without a token cannot fill the log.
+            return error(ScimError::new(401, "unauthorized"));
+        }
+        let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
+            return failed(None, ScimError::new(503, "temporarilyUnavailable"));
+        };
+        return process_scim(state, request, tail.to_owned(), permit).await;
+    }
+    ApiError::NOT_FOUND.response()
 }
-async fn process_request(
-    State(state): State<Arc<AdminState>>,
+async fn process_scim(
+    state: Arc<AdminState>,
     request: Request,
+    tail: String,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
-    let path = request.uri().path().to_owned();
     let method = request.method().as_str().to_owned();
     let uri = request.uri().clone();
     let version = request
@@ -302,26 +322,17 @@ async fn process_request(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    if path.len() > 4096
+    if request.uri().path().len() > 4096
         || version.as_ref().is_some_and(|v| v.len() > 256)
         || idempotency.as_ref().is_some_and(|v| v.len() > 256)
     {
-        return failed_on(&path, ScimError::new(400, "invalidSyntax"));
-    }
-    if method == "GET" && path == "/admin/status" {
-        return match crate::envelopes::status(&state.config).await {
-            Ok(v) => reply(200, v),
-            Err(e) => error(e.into()),
-        };
+        return failed(None, ScimError::new(400, "invalidSyntax"));
     }
     if method == "GET"
-        && let Some(response) = discovery(&path)
+        && let Some(response) = discovery(&tail)
     {
         return response;
     }
-    let Some(tail) = path.strip_prefix("/scim/v2/") else {
-        return error(ScimError::new(404, "notFound"));
-    };
     let mut parts = tail.split('/');
     let users = match parts.next() {
         Some("Users") => true,
@@ -333,76 +344,69 @@ async fn process_request(
     if parts.next().is_some() || id.as_ref().is_some_and(|s| s.is_empty() || s.len() > 256) {
         return failed(resource, ScimError::new(404, "notFound"));
     }
-    if method == "GET" {
-        return read_resources(&state.config, users, id, uri).await;
-    }
-    if !state.config.writer.serve.committer {
-        return failed(resource, ScimError::new(503, "temporarilyUnavailable"));
-    }
-    if method == "POST" && id.is_some() || method != "POST" && id.is_none() {
-        return failed(resource, ScimError::new(405, "invalidSyntax"));
-    }
-    if method != "POST" && version.is_none() {
-        return failed(resource, ScimError::new(428, "preconditionRequired"));
-    }
-    if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
-        return failed(resource, ScimError::new(405, "invalidSyntax"));
-    }
-    if method != "DELETE"
-        && !request
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| {
-                s.split(';').next().is_some_and(|v| {
-                    matches!(v.trim(), "application/json" | "application/scim+json")
-                })
-            })
-    {
-        return failed(resource, ScimError::new(415, "invalidSyntax"));
-    }
-    let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        axum::body::to_bytes(request.into_body(), 1024 * 1024),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(_)) => return failed(resource, ScimError::new(413, "tooLarge")),
-        Err(_) => return failed(resource, ScimError::new(408, "invalidSyntax")),
-    };
-    let body = if method == "DELETE" {
-        Value::Null
+    let answer: std::result::Result<Response, ScimError> = if method == "GET" {
+        read_resources(&state.config, users, id, uri).await
     } else {
-        match serde_json::from_slice(&bytes) {
-            Ok(v) => v,
-            Err(_) => return failed(resource, ScimError::new(400, "invalidSyntax")),
-        }
-    };
-    // Keep the lease lifecycle, and the request's capacity, alive even if the
-    // client closes its connection.
-    let config = state.config.clone();
-    let result = tokio::spawn(async move {
-        let _permit = permit;
-        crate::scim::mutate(
-            &config,
-            Mutation {
+        async {
+            if !state.config.writer.serve.committer {
+                return Err(ScimError::new(503, "temporarilyUnavailable"));
+            }
+            if method == "POST" && id.is_some() || method != "POST" && id.is_none() {
+                return Err(ScimError::new(405, "invalidSyntax"));
+            }
+            if method != "POST" && version.is_none() {
+                return Err(ScimError::new(428, "preconditionRequired"));
+            }
+            if !matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
+                return Err(ScimError::new(405, "invalidSyntax"));
+            }
+            if method != "DELETE"
+                && !request
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| {
+                        s.split(';').next().is_some_and(|v| {
+                            matches!(v.trim(), "application/json" | "application/scim+json")
+                        })
+                    })
+            {
+                return Err(ScimError::new(415, "invalidSyntax"));
+            }
+            let bytes = read_body(
+                request,
+                1024 * 1024,
+                ScimError::new(413, "tooLarge"),
+                ScimError::new(408, "invalidSyntax"),
+            )
+            .await?;
+            let body = if method == "DELETE" {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| ScimError::new(400, "invalidSyntax"))?
+            };
+            // Keep the lease lifecycle, and the request's capacity, alive even if the
+            // client closes its connection.
+            let config = state.config.clone();
+            let mutation = Mutation {
                 users,
                 method,
                 id,
                 version,
                 idempotency,
                 body,
-            },
-        )
+            };
+            let (status, body) = tokio::spawn(async move {
+                let _permit = permit;
+                crate::scim::mutate(&config, mutation).await
+            })
+            .await
+            .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))??;
+            Ok(reply(status, body))
+        }
         .await
-    })
-    .await;
-    match result {
-        Ok(Ok((status, body))) => reply(status, body),
-        Ok(Err(e)) => failed(resource, e),
-        Err(_) => failed(resource, ScimError::new(503, "temporarilyUnavailable")),
-    }
+    };
+    answer.unwrap_or_else(|e| failed(resource, e))
 }
 
 pub(crate) async fn start(
@@ -511,28 +515,28 @@ async fn serve_admin(
 }
 use object_store::path::Path;
 
-fn discovery(path: &str) -> Option<Response> {
-    if path == "/scim/v2/ServiceProviderConfig" {
+fn discovery(tail: &str) -> Option<Response> {
+    if tail == "ServiceProviderConfig" {
         return Some(reply(
             200,
             json!({"schemas":["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],"patch":{"supported":true},"bulk":{"supported":false,"maxOperations":0,"maxPayloadSize":0},"filter":{"supported":true,"maxResults":1000},"changePassword":{"supported":false},"sort":{"supported":false},"etag":{"supported":true},"authenticationSchemes":[{"type":"oauthbearertoken","name":"Provider bearer token","description":"Bearer secret over TLS","primary":true}]}),
         ));
     }
-    if path == "/scim/v2/ResourceTypes" {
+    if tail == "ResourceTypes" {
         return Some(reply(
             200,
             json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":2,"startIndex":1,"itemsPerPage":2,"Resources":[{"id":"User","name":"User","endpoint":"/Users","schema":crate::scim::USER_SCHEMA,"schemaExtensions":[{"schema":crate::scim::IDENTITY_EXTENSION,"required":false}]},{"id":"Group","name":"Group","endpoint":"/Groups","schema":crate::scim::GROUP_SCHEMA}]}),
         ));
     }
-    if path.starts_with("/scim/v2/Schemas") {
+    if tail.starts_with("Schemas") {
         let schemas = crate::scim::schemas();
-        if path == "/scim/v2/Schemas" {
+        if tail == "Schemas" {
             return Some(reply(
                 200,
                 json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":schemas.len(),"startIndex":1,"itemsPerPage":schemas.len(),"Resources":schemas}),
             ));
         }
-        if let Some(id) = path.strip_prefix("/scim/v2/Schemas/") {
+        if let Some(id) = tail.strip_prefix("Schemas/") {
             return Some(
                 schemas
                     .into_iter()
@@ -551,47 +555,37 @@ async fn read_resources(
     users: bool,
     id: Option<String>,
     uri: axum::http::Uri,
-) -> Response {
-    let resource = Some(if users { "users" } else { "groups" });
+) -> std::result::Result<Response, ScimError> {
     if let Some(id) = id {
-        return match crate::scim::resource(config, users, &id).await {
-            Ok(Some(v)) => reply(200, crate::scim::response(&v, users)),
-            Ok(None) => failed(resource, ScimError::new(404, "notFound")),
-            Err(e) => failed(resource, e),
-        };
+        let v = crate::scim::resource(config, users, &id)
+            .await?
+            .ok_or(ScimError::new(404, "notFound"))?;
+        return Ok(reply(200, crate::scim::response(&v, users)));
     }
-    let mut resources = match crate::scim::resources(config, users).await {
-        Ok(v) => v,
-        Err(e) => return failed(resource, e),
-    };
+    let mut resources = crate::scim::resources(config, users).await?;
     let mut start = 1usize;
     let mut count = 100usize;
-    let Ok(query) = reqwest::Url::parse(&format!("http://localhost{uri}")) else {
-        return failed(resource, ScimError::new(400, "invalidSyntax"));
-    };
+    let query = reqwest::Url::parse(&format!("http://localhost{uri}"))
+        .map_err(|_| ScimError::new(400, "invalidSyntax"))?;
     for (key, value) in query.query_pairs() {
         match key.as_ref() {
             "startIndex" => match value.parse::<usize>() {
                 Ok(v) if v > 0 => start = v,
-                _ => return failed(resource, ScimError::new(400, "invalidValue")),
+                _ => return Err(ScimError::new(400, "invalidValue")),
             },
             "count" => match value.parse::<usize>() {
                 Ok(v) if v <= 1000 => count = v,
-                _ => return failed(resource, ScimError::new(400, "tooMany")),
+                _ => return Err(ScimError::new(400, "tooMany")),
             },
             "filter" => {
-                let Some((field, expected)) = value
-                    .split_once(" eq \"")
-                    .and_then(|(f, v)| v.strip_suffix('"').map(|v| (f, v)))
-                else {
-                    return failed(resource, ScimError::new(400, "invalidFilter"));
-                };
+                let (field, expected) =
+                    crate::scim::eq_filter(&value).ok_or(ScimError::new(400, "invalidFilter"))?;
                 let field = match field.to_ascii_lowercase().as_str() {
                     "username" if users => "userName",
                     "displayname" => "displayName",
                     "id" => "id",
                     "externalid" => "externalId",
-                    _ => return failed(resource, ScimError::new(400, "invalidFilter")),
+                    _ => return Err(ScimError::new(400, "invalidFilter")),
                 };
                 resources.retain(|v| {
                     v[field]
@@ -599,7 +593,7 @@ async fn read_resources(
                         .is_some_and(|s| s.eq_ignore_ascii_case(expected))
                 });
             }
-            _ => return failed(resource, ScimError::new(400, "invalidValue")),
+            _ => return Err(ScimError::new(400, "invalidValue")),
         }
     }
     // Filters read stored attributes, which `response` keeps; it adds `meta`.
@@ -610,10 +604,10 @@ async fn read_resources(
         .take(count)
         .map(|v| crate::scim::response(v, users))
         .collect();
-    reply(
+    Ok(reply(
         200,
         json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],"totalResults":total,"startIndex":start,"itemsPerPage":page.len(),"Resources":page}),
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -771,5 +765,122 @@ mod tests {
             .await
             .expect("shutdown hung past drain timeout on stuck permit")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_scim_routes_answer_error_body_and_scim_routes_answer_scim_error() {
+        let (config, _root) = crate::lease::tests::local_config("admin-error-bodies");
+        let op = "operator-token-of-sixteen-bytes";
+        let scim = "scim-token-of-sixteen-bytes-ok";
+        let state = Arc::new(AdminState {
+            config,
+            operator: token_tag(op).unwrap(),
+            scim: Some(token_tag(scim).unwrap()),
+            capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+            write: None,
+            keys: PublishedKeys::default(),
+        });
+        let send = |method: &str, path: &str, token: Option<&str>| {
+            let state = state.clone();
+            let mut builder = axum::http::Request::builder().method(method).uri(path);
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            async move {
+                let res = handle(State(state), req).await;
+                let status = res.status().as_u16();
+                let header_str = |name| {
+                    res.headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                };
+                let content_type = header_str(header::CONTENT_TYPE);
+                let www_auth = header_str(header::WWW_AUTHENTICATE);
+                let retry_after = header_str(header::RETRY_AFTER);
+                let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, content_type, www_auth, retry_after, body)
+            }
+        };
+        let api = |status: u16, code: &str, www: Option<&str>, retry: Option<&str>| {
+            (
+                status,
+                Some("application/json".into()),
+                www.map(str::to_owned),
+                retry.map(str::to_owned),
+                json!({"error": code}),
+            )
+        };
+        let scim_err = |status: u16, www: Option<&str>| {
+            (
+                status,
+                Some("application/scim+json".into()),
+                www.map(str::to_owned),
+                None,
+                json!({
+                    "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
+                    "status": status.to_string(),
+                    "detail": "Request could not be applied"
+                }),
+            )
+        };
+        for (method, path, token, want) in [
+            ("GET", "/unknown", None, api(404, "not_found", None, None)),
+            (
+                "GET",
+                "/admin/status",
+                None,
+                api(401, "unauthorized", Some("Bearer"), None),
+            ),
+            (
+                "GET",
+                "/admin/status",
+                Some(scim),
+                api(401, "unauthorized", Some("Bearer"), None),
+            ),
+            (
+                "GET",
+                "/admin/unknown",
+                Some(op),
+                api(404, "not_found", None, None),
+            ),
+            (
+                "POST",
+                "/admin/status",
+                Some(op),
+                api(405, "method_not_allowed", None, None),
+            ),
+            (
+                "GET",
+                "/admin/status",
+                Some(op),
+                api(503, "unavailable", None, Some("1")),
+            ),
+            ("GET", "/scim/v2/Users", None, scim_err(401, Some("Bearer"))),
+            ("GET", "/scim/v2/Unknown", Some(scim), scim_err(404, None)),
+        ] {
+            assert_eq!(send(method, path, token).await, want, "{method} {path}");
+        }
+
+        // Exhausted capacity: `/admin/*` answers `503 busy` with `Retry-After: 1`,
+        // while `/scim/v2/*` answers a SCIM 503 error.
+        let _full = state
+            .capacity
+            .clone()
+            .acquire_many_owned(ADMIN_CAPACITY)
+            .await
+            .unwrap();
+        assert_eq!(
+            send("GET", "/admin/status", Some(op)).await,
+            api(503, "busy", None, Some("1"))
+        );
+        assert_eq!(
+            send("GET", "/scim/v2/Users", Some(scim)).await,
+            scim_err(503, None)
+        );
     }
 }
