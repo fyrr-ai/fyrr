@@ -16,15 +16,41 @@ pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_secs(5);
 /// How long a listener's connections in flight may finish once it stops.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(302);
+/// Static headers-only `HEAD` response written when a listener's connection cap
+/// is already active.
+const BUSY_HEAD_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "Content-Type: application/json\r\n",
+    "Retry-After: 1\r\n",
+    "Connection: close\r\n",
+    "Content-Length: 16\r\n",
+    "\r\n",
+)
+.as_bytes();
+/// Static response written when a listener's connection cap is already active.
+const BUSY_RESPONSE: &[u8] = concat!(
+    "HTTP/1.1 503 Service Unavailable\r\n",
+    "Content-Type: application/json\r\n",
+    "Retry-After: 1\r\n",
+    "Connection: close\r\n",
+    "Content-Length: 16\r\n",
+    "\r\n",
+    "{\"error\":\"busy\"}"
+)
+.as_bytes();
+const _: () = assert!(b"{\"error\":\"busy\"}".len() == 16);
+/// How long a saturated listener waits for a request line and to send a busy
+/// response before dropping the excess socket.
+const BUSY_REJECT_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Serves `router` on `listener` until `stop` is cancelled, using bounded
 /// HTTP/1 connections with header limits, a header read timeout, at most
-/// `MAX_CONNECTIONS` concurrent sockets, and at most [`DRAIN_TIMEOUT`] to
-/// finish once stopped. A failed accept never ends it: a peer that left
-/// before its accept is skipped, and any other error is logged with `name`
-/// and retried after [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop`
-/// is cancelled the listener closes and the connections in flight end
-/// gracefully.
+/// `MAX_CONNECTIONS` active handlers (plus up to `MAX_CONNECTIONS` short-lived
+/// `503` rejection writers), and at most [`DRAIN_TIMEOUT`] to finish once
+/// stopped. A failed accept never ends it: a peer that left before its accept
+/// is skipped, and any other error is logged with `name` and retried after
+/// [`ACCEPT_BACKOFF`], which `stop` cuts short. Once `stop` is cancelled the
+/// listener closes and the connections in flight end gracefully.
 pub async fn serve(
     name: &'static str,
     listener: tokio::net::TcpListener,
@@ -67,6 +93,7 @@ async fn serve_bounded(
     drain_timeout: Duration,
 ) {
     let sockets = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let busy_writers = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
     let mut connections = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -109,6 +136,9 @@ async fn serve_bounded(
             }
         };
         let Ok(permit) = sockets.clone().try_acquire_owned() else {
+            if let Ok(busy_permit) = busy_writers.clone().try_acquire_owned() {
+                connections.spawn(reject_busy(socket, stop.clone(), busy_permit));
+            }
             continue;
         };
         connections.spawn(crate::http::serve_connection(
@@ -123,6 +153,63 @@ async fn serve_bounded(
     let finish = async { while connections.join_next().await.is_some() {} };
     if tokio::time::timeout(drain_timeout, finish).await.is_err() {
         connections.abort_all();
+    }
+}
+
+/// Writes a bounded static `503 Service Unavailable` response for a connection
+/// accepted while a listener's connection cap is already active.
+async fn reject_busy(
+    mut socket: tokio::net::TcpStream,
+    stop: CancellationToken,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let reject = async {
+        // Wait for the client to start its request line so HTTP/1.1 clients do
+        // not reject an unsolicited response, and read up to the first space or
+        // 5 bytes so `HEAD ` is detected even across split TCP reads.
+        let mut prefix = [0u8; 8];
+        let mut filled = 0;
+        while filled < 5
+            && !prefix[..filled]
+                .iter()
+                .any(|b| matches!(b, b' ' | b'\r' | b'\n'))
+        {
+            match socket.read(&mut prefix[filled..]).await {
+                Ok(0) if filled == 0 => return,
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(_) => return,
+            }
+        }
+        // Drain already-buffered request bytes without blocking so closing the
+        // socket sends a clean FIN rather than RST without letting a keep-alive
+        // peer pin `_permit` for `BUSY_REJECT_TIMEOUT`.
+        let mut drain = [0u8; 1024];
+        for _ in 0..64 {
+            if !matches!(socket.try_read(&mut drain), Ok(1..)) {
+                break;
+            }
+        }
+        let response = if prefix[..filled].starts_with(b"HEAD ") {
+            BUSY_HEAD_RESPONSE
+        } else {
+            BUSY_RESPONSE
+        };
+        if socket.write_all(response).await.is_err() {
+            return;
+        }
+        let _ = socket.shutdown().await;
+        for _ in 0..8 {
+            if !matches!(socket.try_read(&mut drain), Ok(1..)) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {},
+        _ = tokio::time::timeout(BUSY_REJECT_TIMEOUT, reject) => {},
     }
 }
 
@@ -253,7 +340,7 @@ mod tests {
         );
     }
 
-    /// Connections past the bound are dropped, a hung request is aborted at
+    /// Connections past the bound receive 503 busy, a hung request is aborted at
     /// the drain timeout, and incomplete HTTP/1 headers time out.
     #[tokio::test(flavor = "multi_thread")]
     async fn connections_and_shutdown_drain_and_slow_headers_are_bounded() {
@@ -303,14 +390,65 @@ mod tests {
         });
         entered_rx.recv().await.unwrap();
         entered_rx.recv().await.unwrap();
-        // A third connection exceeds the cap and is dropped without entering the handler.
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
-                .await
-                .expect("third connection entered the handler instead of being dropped")
-                .is_err()
+        // A third connection exceeds the cap and receives 503 busy without entering the handler.
+        let busy = tokio::time::timeout(Duration::from_secs(10), client.get(&url).send())
+            .await
+            .expect("third connection entered the handler instead of being rejected")
+            .expect("third connection was dropped instead of receiving 503 busy");
+        assert_eq!(busy.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(
+            busy.headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(busy.text().await.unwrap(), r#"{"error":"busy"}"#);
+        assert!(entered_rx.try_recv().is_err());
+
+        // A `HEAD` request over the cap (even split across TCP writes) receives
+        // 503 with `Content-Length: 16` and zero body bytes on the wire.
+        let mut head = tokio::net::TcpStream::connect(addr).await.unwrap();
+        head.set_nodelay(true).unwrap();
+        head.write_all(b"HE").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        head.write_all(b"AD / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), head.read_to_end(&mut raw))
+            .await
+            .expect("HEAD over cap timed out")
+            .unwrap();
+        assert_eq!(
+            raw.as_slice(),
+            BUSY_HEAD_RESPONSE,
+            "HEAD over cap must receive headers with Content-Length: 16 and zero body bytes"
         );
         assert!(entered_rx.try_recv().is_err());
+
+        // A silent client over the cap times out cleanly at `BUSY_REJECT_TIMEOUT`
+        // without hanging `stop` or entering the handler.
+        let silent_began = std::time::Instant::now();
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut silent_buf = [0u8; 16];
+        let silent_n = tokio::time::timeout(Duration::from_secs(5), silent.read(&mut silent_buf))
+            .await
+            .expect("silent client over cap did not time out")
+            .unwrap();
+        assert_eq!(silent_n, 0, "silent client over cap must be closed cleanly");
+        assert!(
+            silent_began.elapsed() >= BUSY_REJECT_TIMEOUT / 2,
+            "silent client closed before BUSY_REJECT_TIMEOUT ({:?})",
+            silent_began.elapsed()
+        );
+        assert!(entered_rx.try_recv().is_err());
+
         release.add_permits(2);
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(10), r1)

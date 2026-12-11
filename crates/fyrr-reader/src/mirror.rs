@@ -171,6 +171,15 @@ pub(crate) struct IoSnapshot {
     pub(crate) bytes: u64,
     pub(crate) hits: u64,
 }
+impl IoSnapshot {
+    pub(crate) fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_sub(earlier.requests),
+            bytes: self.bytes.saturating_sub(earlier.bytes),
+            hits: self.hits.saturating_sub(earlier.hits),
+        }
+    }
+}
 
 /// Remote requests, remote bytes and local mirror hits.
 #[derive(Debug, Default)]
@@ -1157,6 +1166,20 @@ impl MirrorStore {
     }
     pub(crate) fn counters(&self) -> IoSnapshot {
         self.counters.read().expect("counter scope lock").snapshot()
+    }
+    /// Credit `delta` recorded on a shared mirror handle (such as `vector_roots`)
+    /// to the calling request's counters alone; `shared.totals` and Prometheus
+    /// metrics were already incremented once when the underlying read ran.
+    pub(crate) fn add_request_counters(&self, delta: IoSnapshot) {
+        if delta == IoSnapshot::default() {
+            return;
+        }
+        let counters = self.counters.read().expect("counter scope lock");
+        counters
+            .requests
+            .fetch_add(delta.requests, Ordering::Relaxed);
+        counters.bytes.fetch_add(delta.bytes, Ordering::Relaxed);
+        counters.hits.fetch_add(delta.hits, Ordering::Relaxed);
     }
     fn target(&self) -> &dyn ObjectStore {
         let Some(target) = self.target.as_deref() else {

@@ -34,6 +34,10 @@ pub fn native_store_params(
     mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
 ) -> lance_io::object_store::ObjectStoreParams {
     let mirror = diagnostics::native_wrapper(mirror);
+    // A reader-only build enforces read-only at the ObjectStore boundary even
+    // when a native Lance handle is opened without a MirrorStore (e.g. unmirrored).
+    #[cfg(not(feature = "writer-support"))]
+    let mirror = Some(read_only_native_wrapper(mirror));
     // A writer process records what it writes through Lance.
     #[cfg(feature = "writer-support")]
     let mirror = match (super::written::wrapper(), mirror) {
@@ -50,6 +54,39 @@ pub fn native_store_params(
         object_store_wrapper: mirror,
         ..Default::default()
     }
+}
+
+#[cfg(not(feature = "writer-support"))]
+fn read_only_native_wrapper(
+    mirror: Option<Arc<dyn lance_io::object_store::WrappingObjectStore>>,
+) -> Arc<dyn lance_io::object_store::WrappingObjectStore> {
+    type Wrapper = Arc<dyn lance_io::object_store::WrappingObjectStore>;
+    type WeakWrapper = std::sync::Weak<dyn lance_io::object_store::WrappingObjectStore>;
+    type WrapperCache = std::collections::HashMap<usize, (WeakWrapper, WeakWrapper)>;
+
+    static CHAINED: std::sync::OnceLock<std::sync::Mutex<WrapperCache>> =
+        std::sync::OnceLock::new();
+
+    let read_only = super::stores::read_only_wrapper();
+    let Some(mirror) = mirror else {
+        return read_only;
+    };
+    let mut cache = crate::sync::lock(CHAINED.get_or_init(Default::default));
+    cache.retain(|_, (_, wrapped)| wrapped.strong_count() > 0);
+    let key = Arc::as_ptr(&mirror) as *const () as usize;
+    if let Some((orig, wrapped)) = cache.get(&key)
+        && let Some(wrapped) = wrapped.upgrade()
+        && orig
+            .upgrade()
+            .is_some_and(|orig| Arc::ptr_eq(&orig, &mirror))
+    {
+        return wrapped;
+    }
+    let wrapped: Wrapper = Arc::new(lance_io::object_store::ChainedWrappingObjectStore::new(
+        vec![read_only, Arc::clone(&mirror)],
+    ));
+    cache.insert(key, (Arc::downgrade(&mirror), Arc::downgrade(&wrapped)));
+    wrapped
 }
 
 /// The Lance URI of the namespace's dataset. A local dataset uses Lance's
@@ -271,4 +308,154 @@ pub fn coverage(
         .filter(|i| i.name == name)
         .flat_map(|i| i.fragment_bitmap.iter().flat_map(|bitmap| bitmap.iter()))
         .collect()
+}
+
+#[cfg(all(test, not(feature = "writer-support")))]
+mod read_only_tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::{StreamExt, stream};
+    use lance_io::object_store::WrappingObjectStore;
+    use object_store::{
+        CopyOptions, Error, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
+        PutPayload, memory::InMemory, path::Path,
+    };
+
+    #[derive(Debug)]
+    struct DummyPaginated;
+    #[async_trait::async_trait]
+    impl object_store::list::PaginatedListStore for DummyPaginated {
+        async fn list_paginated(
+            &self,
+            _: Option<&str>,
+            _: object_store::list::PaginatedListOptions,
+        ) -> object_store::Result<object_store::list::PaginatedListResult> {
+            unimplemented!()
+        }
+    }
+
+    #[derive(Debug)]
+    struct PassThroughWrapper;
+    impl WrappingObjectStore for PassThroughWrapper {
+        fn wrap(&self, _: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+            original
+        }
+        fn wrap_paginated(
+            &self,
+            _: &str,
+            original: Arc<dyn object_store::list::PaginatedListStore>,
+        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+            Some(original)
+        }
+    }
+
+    async fn assert_refuses_mutations(store: &dyn ObjectStore) {
+        let target = Path::from("ro-probe.json");
+        let other = Path::from("ro-other.json");
+        assert!(matches!(
+            store
+                .put_opts(
+                    &target,
+                    PutPayload::from_static(b"{}"),
+                    PutOptions::default(),
+                )
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .put_multipart_opts(&target, PutMultipartOptions::default())
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        let target_for_delete = target.clone();
+        let deleted: Vec<object_store::Result<Path>> = store
+            .delete_stream(stream::once(async move { Ok(target_for_delete) }).boxed())
+            .collect()
+            .await;
+        assert_eq!(deleted.len(), 1);
+        assert!(matches!(deleted[0], Err(Error::NotSupported { .. })));
+        assert!(matches!(
+            store.delete(&target).await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store
+                .copy_opts(&target, &other, CopyOptions::default())
+                .await,
+            Err(Error::NotSupported { .. })
+        ));
+        assert!(matches!(
+            store.rename(&target, &other).await,
+            Err(Error::NotSupported { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unmirrored_and_composed_native_stores_refuse_mutations_in_reader_only_build() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values([1]))],
+        )
+        .unwrap();
+        let uri = format!("memory://ro-unmirrored-{}", std::process::id());
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let loaded = fyrr_core::config::parse(
+            "[namespace]\nname='ro-unmirrored'\n[storage]\nuri='file:///tmp'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap();
+        let options = loaded
+            .config
+            .storage
+            .object_store_options(&fyrr_core::config::ProcessEnvironment)
+            .unwrap();
+        let ro = unmirrored(&dataset, options).await.unwrap();
+        let store = ro.object_store(None).await.unwrap();
+        assert_refuses_mutations(store.inner.as_ref()).await;
+
+        // Composed `[read_only, mirror]` preserves Arc identity across calls,
+        // preserves paginated listing, still allows reads, and refuses mutations.
+        let inner_wrapper: Arc<dyn WrappingObjectStore> = Arc::new(PassThroughWrapper);
+        let first = native_store_params(Some(Arc::clone(&inner_wrapper)))
+            .object_store_wrapper
+            .unwrap();
+        let second = native_store_params(Some(Arc::clone(&inner_wrapper)))
+            .object_store_wrapper
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "composed read-only wrapper must preserve Arc identity across calls"
+        );
+        assert!(
+            first
+                .wrap_paginated("mem", Arc::new(DummyPaginated))
+                .is_some(),
+            "composed read-only wrapper must preserve paginated listing"
+        );
+        let backing = Arc::new(InMemory::new());
+        let readable = Path::from("existing.json");
+        backing
+            .put(&readable, PutPayload::from_static(b"ok"))
+            .await
+            .unwrap();
+        let composed = first.wrap("mem", backing);
+        let bytes = composed
+            .get(&readable)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), b"ok");
+        assert_refuses_mutations(composed.as_ref()).await;
+    }
 }

@@ -190,6 +190,9 @@ pub(crate) fn column<'a, T: Array + 'static>(
 #[derive(Debug)]
 pub(crate) struct VectorRoots {
     pub(crate) segments: Vec<Arc<dyn VectorIndex>>,
+    /// Dedicated mirror handle shared by all operations on `segments` so no
+    /// worker's live request counters are ever pinned to shared roots.
+    pub(crate) mirror: MirrorStore,
     /// `None` when the table cannot stand for the row-by-row walk (see
     /// [`row_masks::SegmentTable::add`]): every grant then walks by row.
     pub(crate) table: tokio::sync::OnceCell<Option<Arc<Vec<row_masks::SegmentTable>>>>,
@@ -198,6 +201,28 @@ impl std::ops::Deref for VectorRoots {
     type Target = Vec<Arc<dyn VectorIndex>>;
     fn deref(&self) -> &Self::Target {
         &self.segments
+    }
+}
+
+/// Coarse I/O presence collector passed to Lance vector-index reads on shared
+/// `VectorRoots`, so pure Lance `index_cache` hits (`read_iops() == 0`) always
+/// attribute 0 even under concurrent cold misses on the same generation.
+pub(crate) struct DenseSearchMetrics(lance_io::scheduler::IoStats);
+impl DenseSearchMetrics {
+    pub(crate) fn new() -> Self {
+        Self(lance_io::scheduler::IoStats::new())
+    }
+
+    pub(crate) fn read_iops(&self) -> u64 {
+        self.0.snapshot().iops
+    }
+}
+impl lance_index::metrics::MetricsCollector for DenseSearchMetrics {
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {}
+    fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+        Some(self.0.clone())
     }
 }
 
