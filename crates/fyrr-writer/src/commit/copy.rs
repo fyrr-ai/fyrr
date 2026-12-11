@@ -359,13 +359,29 @@ impl CopyClaimGuard {
         .is_ok()
     }
 
-    /// Aborts early if keepalive lost the claim or the local safety margin expired.
-    async fn check_live(&self) -> Result<()> {
+    /// Returns the remaining time before our local safety margin (`ttl / 3`
+    /// before expiry) elapses, or `LeaseLost` if the claim is no longer live.
+    async fn remaining_margin(&self) -> Result<std::time::Duration> {
         let mut state = self.held.lock().await;
         if !copy_claim_locally_live(&state, self.ttl) {
             state.lost = true;
             return Err(WriterError::LeaseLost);
         }
+        let wall_left = (state.claim.expires_at - fyrr_core::clock::now())
+            .to_std()
+            .unwrap_or(std::time::Duration::ZERO);
+        let mono_left = self.ttl.saturating_sub(state.since.elapsed());
+        let left = wall_left.min(mono_left).saturating_sub(self.ttl / 3);
+        if left.is_zero() {
+            state.lost = true;
+            return Err(WriterError::LeaseLost);
+        }
+        Ok(left)
+    }
+
+    /// Aborts early if keepalive lost the claim or the local safety margin expired.
+    async fn check_live(&self) -> Result<()> {
+        let _ = self.remaining_margin().await?;
         Ok(())
     }
 
@@ -428,11 +444,12 @@ async fn prepare_destination(
             }
             let relative = fyrr_reader::storage::relative_path(&object.location, root);
             // A crashed S3 conditional-delete probe can leave a `.conditional-delete-probe-*`
-            // marker directly under `root`; clean it once older than a full claim TTL so it
-            // cannot wedge future retries, while leaving fresh probes untouched.
+            // marker directly under `root`; clean it once older than 2 × claim TTL (leaving
+            // headroom for client/server clock skew above the probe's 15 s timeout), while
+            // leaving fresh probes untouched.
             let stale_probe = relative.starts_with(".conditional-delete-probe-")
-                && chrono::Duration::from_std(claim.ttl)
-                    .is_ok_and(|ttl| object.last_modified + ttl < fyrr_core::clock::now());
+                && chrono::Duration::from_std(claim.ttl * 2)
+                    .is_ok_and(|age| object.last_modified + age < fyrr_core::clock::now());
             if !DEBRIS.iter().any(|dir| relative.starts_with(dir))
                 && !crate::sidecars::is_sidecar(&relative)
                 && !stale_probe
@@ -457,12 +474,15 @@ async fn prepare_destination(
         if has_create_files && !has_copy_only_debris {
             return Err(WriterError::NamespaceDeleting);
         }
-        // Delete `identity/` and `policy/` first so a partially interrupted
-        // cleanup never strips `dataset.lance/` while leaving only
-        // `identity/`/`policy/` behind.
-        stale.sort_by_key(|(_, rel)| !(rel.starts_with("identity/") || rel.starts_with("policy/")));
-        if !stale.is_empty() {
-            for batch in stale.chunks(crate::io::CONCURRENCY) {
+        // Delete all `identity/` and `policy/` objects in their own phase
+        // BEFORE deleting any `dataset.lance/` or other copy-only debris, so a
+        // partial failure within a batch can never remove the last copy-only
+        // file while leaving `identity/`/`policy/` stranded alone.
+        let (create_debris, rest_debris): (Vec<_>, Vec<_>) = stale
+            .into_iter()
+            .partition(|(_, rel)| rel.starts_with("identity/") || rel.starts_with("policy/"));
+        for phase in [create_debris, rest_debris] {
+            for batch in phase.chunks(crate::io::CONCURRENCY) {
                 claim.check_live().await?;
                 if fyrr_reader::storage::head_in(store.as_ref(), root)
                     .await?
@@ -471,8 +491,10 @@ async fn prepare_destination(
                     return Err(WriterError::NamespaceExists);
                 }
                 crate::io::bounded(batch, |(path, _)| async {
-                    claim.check_live().await?;
-                    remove(store.as_ref(), path).await
+                    let budget = claim.remaining_margin().await?;
+                    tokio::time::timeout(budget, remove(store.as_ref(), path))
+                        .await
+                        .map_err(|_| WriterError::LeaseLost)?
                 })
                 .await?;
             }
@@ -790,13 +812,13 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         claim.check_live().await?;
         whole(&manifest, store.as_ref(), &root).await?;
 
-        claim.check_live().await?;
         if fyrr_reader::storage::head_in(store.as_ref(), &root)
             .await?
             .is_some()
         {
             return Err(WriterError::NamespaceExists);
         }
+        claim.check_live().await?;
         if carrying {
             carried
                 .write(
@@ -1202,7 +1224,7 @@ mod tests {
             .open(&probe_disk)
             .unwrap()
             .set_modified(std::time::SystemTime::from(
-                fyrr_core::clock::now() - chrono::Duration::seconds(120),
+                fyrr_core::clock::now() - chrono::Duration::seconds(180),
             ))
             .unwrap();
         let (claim_probe, keepalive_probe) = prepare_destination(&config, store.clone(), &ns)
