@@ -75,3 +75,11 @@ requests = false
 [[expect]]
 match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
 why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
+
+[[expect]]
+match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1))$'
+why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, final deletion-fence check, and conditional If-Match release (#1207)"
+
+[[expect]]
+match = '^(permissions|listing|members) on the copy \| (request GET not_found|requests by kind GET) (copy:\.namespace-delete\.json: 0 -> 2|\{unresolved\}: 2 -> 0)$'
+why = "the 2 existing GET not_found probes of copy:.namespace-delete.json are now resolved from the copy step's key map instead of {unresolved} (#1207)"

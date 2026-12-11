@@ -504,13 +504,14 @@ mod tests {
                 .unwrap_err(),
             WriterError::RestoreHorizonExpired
         );
-        // Past the purge-window filter, `restore_held` proceeds to open the dataset
-        // (absent here -> `StorageUnavailable`), never failing with `RestoreHorizonExpired`.
+        // Past the purge-window filter, `restore_held` proceeds to open the
+        // absent dataset (`StorageUnavailable`), never failing with
+        // `RestoreHorizonExpired`.
         let err = restore_held(&config, &lease, &future_id).await.unwrap_err();
-        assert_ne!(
+        assert_eq!(
             err,
-            WriterError::RestoreHorizonExpired,
-            "future-skewed publication must not be rejected as expired"
+            WriterError::StorageUnavailable,
+            "future-skewed publication must pass the horizon check and hit missing dataset"
         );
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();

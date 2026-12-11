@@ -150,11 +150,12 @@ async fn create_new(
     };
     // A deletion that removed the head may still be removing objects, and a new
     // head would be removed with them: run the deletion again first. Any other
-    // object under the prefix, the fence included, refuses the creation. The
-    // objects of this creation are tolerated, so that it can be repeated after
-    // an interruption or run concurrently. So are sidecars, which a job of the
-    // deleted namespace may write late: without a head they are removed, and
-    // the prefix is listed again before the head is written.
+    // object under the prefix, a deletion fence or an in-flight copy claim
+    // included, refuses the creation. The objects of this creation are
+    // tolerated, so that it can be repeated after an interruption or run
+    // concurrently. So are sidecars, which a job of the deleted namespace may
+    // write late: without a head they are removed, and the prefix is listed
+    // again before the head is written.
     let own: Vec<_> = [
         crate::prepare::generation_object("identity", 1, &identity).0,
         crate::prepare::generation_object("policy", 1, &policy).0,
@@ -163,15 +164,19 @@ async fn create_new(
     .into_iter()
     .map(|object| Path::from(format!("{root}/{object}")))
     .collect();
-    let mut debris = clear_to_create(store, root, &own).await?;
     let mut passes = 0;
-    while !debris.is_empty() {
-        if passes >= MAX_DEBRIS_PASSES {
-            return Err(WriterError::NamespaceDeleting);
+    loop {
+        match clear_to_create(store, root, &own).await? {
+            ClearToCreate::HeadExists => return Err(WriterError::ImmutableObjectConflict),
+            ClearToCreate::Sidecars(debris) if debris.is_empty() => break,
+            ClearToCreate::Sidecars(debris) => {
+                if passes >= MAX_DEBRIS_PASSES {
+                    return Err(WriterError::NamespaceDeleting);
+                }
+                passes += 1;
+                crate::io::bounded(&debris, |path| remove(store, path)).await?;
+            }
         }
-        passes += 1;
-        crate::io::bounded(&debris, |path| remove(store, path)).await?;
-        debris = clear_to_create(store, root, &own).await?;
     }
     let head = new_head(config, store, root, &identity, &policy).await?;
     put_immutable(store, &root.clone().join("head.json"), &head).await
@@ -182,16 +187,28 @@ fn sidecar(location: &Path, root: &Path) -> bool {
     crate::sidecars::is_sidecar(&fyrr_reader::storage::relative_path(location, root))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ClearToCreate {
+    /// No live `head.json` was listed; remove these headless sidecars first.
+    Sidecars(Vec<Path>),
+    /// A live `head.json` was listed; route straight to `repeat_create`.
+    HeadExists,
+}
+
 /// The sidecars under `root` that a creation removes first, read from one
-/// whole listing: none when it holds a head. Any object that is neither one of
-/// `own` nor a sidecar refuses the creation.
-async fn clear_to_create(store: &dyn ObjectStore, root: &Path, own: &[Path]) -> Result<Vec<Path>> {
+/// whole listing: [`ClearToCreate::HeadExists`] when it holds a head. Any
+/// object that is neither one of `own` nor a sidecar refuses the creation.
+async fn clear_to_create(
+    store: &dyn ObjectStore,
+    root: &Path,
+    own: &[Path],
+) -> Result<ClearToCreate> {
     let listed: Vec<_> = store.list(Some(root)).try_collect().await?;
     if listed
         .iter()
         .any(|object| object.location == root.clone().join("head.json"))
     {
-        return Ok(Vec::new());
+        return Ok(ClearToCreate::HeadExists);
     }
     let mut debris = Vec::new();
     for object in listed.iter().map(|object| &object.location) {
@@ -201,7 +218,7 @@ async fn clear_to_create(store: &dyn ObjectStore, root: &Path, own: &[Path]) -> 
             return Err(WriterError::NamespaceDeleting);
         }
     }
-    Ok(debris)
+    Ok(ClearToCreate::Sidecars(debris))
 }
 
 /// Writes generation 1 of the identity and policy of a new namespace, and
@@ -795,6 +812,7 @@ async fn purge(
     }
     let fence = root.clone().join(DELETE_FENCE);
     let head_path = root.clone().join("head.json");
+    let claim_path = root.clone().join(super::copy::COPY_CLAIM);
     let mut settled = false;
     let mut last = Vec::new();
     let mut sidecar_passes = 0;
@@ -820,6 +838,12 @@ async fn purge(
                     WriterError::NamespaceDeleting
                 },
             );
+        }
+        // Refuse to purge objects under an active in-flight copy claim.
+        if rest.contains(&claim_path)
+            && super::copy::copy_claim_active(&config.namespace.name, store, &claim_path).await?
+        {
+            return Err(WriterError::NamespaceDeleting);
         }
         // A sidecar needs no export, and one that a job wrote late is removed
         // like any other, also once the prefix has settled.
@@ -851,10 +875,16 @@ async fn purge(
             sidecar_passes += 1;
         }
         // The fence before every `CONCURRENCY` deletes, as many as a run
-        // may send after another has taken the name.
+        // may send after another has taken the name. For a debris fence, also
+        // verify no concurrent creation published `head.json` after the listing.
         for batch in rest.chunks(crate::io::CONCURRENCY) {
             if !fence_held(config, store, root, &held).await? {
                 return fence_removed(config).await;
+            }
+            if fence_record.incarnation.is_empty()
+                && fyrr_reader::storage::head_in(store, root).await?.is_some()
+            {
+                return Err(WriterError::NamespaceChanged);
             }
             crate::io::delete_all(store, batch.iter().cloned()).await?;
         }
@@ -1395,11 +1425,12 @@ pub(crate) mod tests {
         let own = [ns.clone().join("head.json")];
         assert_eq!(
             clear_to_create(store.as_ref(), &ns, &own).await.unwrap(),
-            std::slice::from_ref(&sidecar)
+            ClearToCreate::Sidecars(vec![sidecar])
         );
         store.put(&own[0], "{}".into()).await.unwrap();
         // Even non-`own`, non-sidecar objects beside a live head must not be
-        // treated as `NamespaceDeleting`, so idempotent concurrent creates work.
+        // treated as `NamespaceDeleting`, so idempotent concurrent creates route
+        // directly to `repeat_create` without writing orphan artifacts.
         store
             .put(
                 &Path::from(format!("{ns}/dataset.lance/data/a.lance")),
@@ -1407,11 +1438,9 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            clear_to_create(store.as_ref(), &ns, &own)
-                .await
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            clear_to_create(store.as_ref(), &ns, &own).await.unwrap(),
+            ClearToCreate::HeadExists
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1497,15 +1526,38 @@ pub(crate) mod tests {
         );
         std::fs::remove_dir_all(root).unwrap();
 
-        // 2. `purge` itself refuses to delete a live head under a debris fence or mismatched fence.
+        // 2. `purge` itself refuses to delete a live head under a debris fence,
+        // mismatched fence (`NamespaceChanged`), or same-incarnation active-lease fence (`NamespaceDeleting`).
         let (config, root) = crate::lease::tests::created("purge-live-head").await;
         let (store, ns) = namespace_store(&config).unwrap();
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let live_head = lease.head().await.unwrap();
+        let live_lease = live_head.lease.as_ref().unwrap().clone();
         let live_data = Path::from(format!("{ns}/data/live.bin"));
         store.put(&live_data, "live".into()).await.unwrap();
-        for (incarnation, epoch) in [("", 0_u64), (&"f".repeat(32), 1_u64)] {
+        for (incarnation, holder, epoch, expected) in [
+            (
+                "",
+                format!("holder-{}", "0".repeat(32)),
+                0_u64,
+                WriterError::NamespaceChanged,
+            ),
+            (
+                &"f".repeat(32),
+                format!("holder-{}", "0".repeat(32)),
+                1_u64,
+                WriterError::NamespaceChanged,
+            ),
+            (
+                live_head.incarnation.as_str(),
+                live_lease.holder.clone(),
+                live_lease.epoch,
+                WriterError::NamespaceDeleting,
+            ),
+        ] {
             let fence = serde_json::json!({
                 "version": 1, "namespace": config.namespace.name, "incarnation": incarnation,
-                "holder": format!("holder-{}", "0".repeat(32)), "epoch": epoch,
+                "holder": holder, "epoch": epoch,
             });
             store
                 .put(
@@ -1516,7 +1568,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(
                 purge(&config, store.as_ref(), &ns, None).await.unwrap_err(),
-                WriterError::NamespaceChanged
+                expected
             );
             assert!(
                 fyrr_reader::storage::head_in(store.as_ref(), &ns)
@@ -1526,6 +1578,56 @@ pub(crate) mod tests {
             );
             assert!(store.head(&live_data).await.is_ok());
         }
+        lease.release().await.unwrap();
+
+        // 3. If `head.json` appears AFTER `purge`'s listing under a debris fence,
+        // the per-batch head check stops deletion before any object is removed.
+        let head_path = ns.clone().join("head.json");
+        let saved_head = store.get(&head_path).await.unwrap().bytes().await.unwrap();
+        store.delete(&head_path).await.unwrap();
+        let fence = serde_json::json!({
+            "version": 1, "namespace": config.namespace.name, "incarnation": "",
+            "holder": format!("holder-{}", "0".repeat(32)), "epoch": 0_u64,
+        });
+        let fence_path = ns.clone().join(DELETE_FENCE);
+        store
+            .put(&fence_path, serde_json::to_vec(&fence).unwrap().into())
+            .await
+            .unwrap();
+        let fence_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let racing = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_get({
+            let (fence_reads, head_path, fence_path, saved_head) = (
+                fence_reads.clone(),
+                head_path.clone(),
+                fence_path.clone(),
+                saved_head,
+            );
+            move |inner, location, options| {
+                let (fence_reads, head_path, fence_path, saved_head) = (
+                    fence_reads.clone(),
+                    head_path.clone(),
+                    fence_path.clone(),
+                    saved_head.clone(),
+                );
+                async move {
+                    let result = inner.get_opts(&location, options).await;
+                    // 1st GET: `deletion_fence`; 2nd GET: loop-head `fence_held`
+                    // (before `store.list`); 3rd GET: per-batch `fence_held`
+                    // (after `store.list`, right before `delete_all`).
+                    if location == fence_path
+                        && fence_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 3
+                    {
+                        let _ = inner.put(&head_path, saved_head.into()).await;
+                    }
+                    result
+                }
+            }
+        });
+        assert_eq!(
+            purge(&config, &racing, &ns, None).await.unwrap_err(),
+            WriterError::NamespaceChanged
+        );
+        assert!(store.head(&live_data).await.is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
