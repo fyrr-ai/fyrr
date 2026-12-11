@@ -326,15 +326,23 @@ impl Table {
         self.kept.is_some()
     }
 
-    /// Takes the entries of level 0 kept so far, so that a sidecar streams
-    /// level 0 as it is built: [`Table::finish_levels`] and
-    /// [`Table::finish_sidecar`] then hold only the entries kept after it.
-    pub fn take_level0(&mut self) -> Vec<u8> {
+    /// The entries of level 0 kept so far. Pair with [`Table::clear_level0`] to
+    /// stream level 0 as it is built while reusing its buffer capacity across
+    /// chunks; [`Table::finish_levels`] and [`Table::finish_sidecar`] then hold
+    /// only the entries kept after the last clear.
+    pub fn level0(&self) -> &[u8] {
         self.kept
-            .as_mut()
-            .and_then(|kept| kept.first_mut())
-            .map(std::mem::take)
-            .unwrap_or_default()
+            .as_deref()
+            .and_then(|kept| kept.first())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Clears the entries of level 0 kept so far without releasing its buffer
+    /// capacity, so subsequent updates reuse the allocation.
+    pub fn clear_level0(&mut self) {
+        if let Some(level0) = self.kept.as_mut().and_then(|kept| kept.first_mut()) {
+            level0.clear();
+        }
     }
 
     /// Bytes allocated for the levels kept so far.
