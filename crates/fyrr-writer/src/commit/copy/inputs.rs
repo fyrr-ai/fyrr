@@ -1016,10 +1016,13 @@ mod tests {
         // Under-reported meta.size cannot bypass the streaming size cap: the
         // reader aborts as soon as streamed chunks cross ciphertext_max without
         // polling further chunks.
+        let chunks_read = Arc::new(AtomicUsize::new(0));
         let trailing_polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let lying_store = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+            let chunks_read = chunks_read.clone();
             let trailing_polled = trailing_polled.clone();
             move |_inner, location, _options| {
+                let chunks_read = chunks_read.clone();
                 let trailing_polled = trailing_polled.clone();
                 async move {
                     let limit = fyrr_core::secret::ciphertext_max(Form::Members.max()) as usize;
@@ -1028,8 +1031,14 @@ mod tests {
                     let step = Arc::new(AtomicUsize::new(0));
                     let body = futures::stream::poll_fn(move |_| {
                         match step.fetch_add(1, Ordering::SeqCst) {
-                            0 => std::task::Poll::Ready(Some(Ok(chunk_a.clone()))),
-                            1 => std::task::Poll::Ready(Some(Ok(chunk_b.clone()))),
+                            0 => {
+                                chunks_read.fetch_add(1, Ordering::SeqCst);
+                                std::task::Poll::Ready(Some(Ok(chunk_a.clone())))
+                            }
+                            1 => {
+                                chunks_read.fetch_add(1, Ordering::SeqCst);
+                                std::task::Poll::Ready(Some(Ok(chunk_b.clone())))
+                            }
                             _ => {
                                 trailing_polled.store(true, Ordering::SeqCst);
                                 std::task::Poll::Ready(None)
@@ -1058,6 +1067,11 @@ mod tests {
                 .await
                 .err(),
             Some(WriterError::EncryptedInputInvalid)
+        );
+        assert_eq!(
+            chunks_read.load(Ordering::SeqCst),
+            2,
+            "first chunk exactly at ciphertext_max must pass and the +1 byte second chunk must reject"
         );
         assert!(
             !trailing_polled.load(Ordering::SeqCst),

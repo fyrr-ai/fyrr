@@ -166,17 +166,28 @@ pub(crate) async fn parse_sealed(
 ) -> Result<EncryptedSecret> {
     use futures::TryStreamExt;
     let limit = ciphertext_max(max);
-    if object.meta.size > limit {
+    if object.meta.size > limit || object.range.end.saturating_sub(object.range.start) > limit {
         return Err(WriterError::EncryptedInputInvalid);
     }
-    let mut raw = Vec::new();
-    let mut stream = object.into_stream();
-    while let Some(chunk) = stream.try_next().await? {
-        if (raw.len() as u64).saturating_add(chunk.len() as u64) > limit {
+    let raw = if matches!(object.payload, object_store::GetResultPayload::File(_, _)) {
+        // LocalFileSystem's `into_stream()` loops empty chunks on premature EOF
+        // in object_store 0.14.2; read bounded local files directly via `bytes()`.
+        let bytes = object.bytes().await?;
+        if bytes.len() as u64 > limit {
             return Err(WriterError::EncryptedInputInvalid);
         }
-        raw.extend_from_slice(&chunk);
-    }
+        bytes.to_vec()
+    } else {
+        let mut raw = Vec::new();
+        let mut stream = object.into_stream();
+        while let Some(chunk) = stream.try_next().await? {
+            if (raw.len() as u64).saturating_add(chunk.len() as u64) > limit {
+                return Err(WriterError::EncryptedInputInvalid);
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        raw
+    };
     parse_contract(&raw).map_err(|_| WriterError::EncryptedInputInvalid)
 }
 /// The plaintext of a sealed object of at most `max` bytes.
