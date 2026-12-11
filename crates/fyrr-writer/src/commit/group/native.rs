@@ -91,6 +91,7 @@ impl<'a> ContentWork<'a> {
         groups: Vec<Vec<&PreparedEnvelope>>,
         sequence: u64,
         rejected: &mut Vec<String>,
+        unread: &mut Vec<String>,
     ) -> Result<()> {
         let config = self.config;
         let lease = self.lease;
@@ -140,6 +141,7 @@ impl<'a> ContentWork<'a> {
                                 &mut state,
                                 sequence,
                                 rejected,
+                                unread,
                                 &mut self.written,
                             )
                             .await?;
@@ -543,8 +545,9 @@ mod tests {
             .await
             .unwrap();
         let mut rejected = Vec::new();
+        let mut unread = Vec::new();
         let applied = work
-            .apply_groups(&[], vec![vec![&envelope]], 1, &mut rejected)
+            .apply_groups(&[], vec![vec![&envelope]], 1, &mut rejected, &mut unread)
             .await;
         assert_eq!(
             applied.err(),

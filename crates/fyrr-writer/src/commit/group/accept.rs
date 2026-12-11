@@ -272,6 +272,14 @@ pub(super) async fn refusal(
                 if p.embedding != identity(&config.embedding) || p.chunk_profile != chunk_identity()
                 {
                     Some("envelope_profile_mismatch")
+                } else if head.content.is_some() {
+                    // Once content is published, `apply::content` binds the
+                    // staged files by digest right before scanning them; here
+                    // only fragment metadata is judged so each file is fetched
+                    // and hashed once per commit.
+                    crate::apply::check_fragments(p)
+                        .err()
+                        .map(WriterError::as_str)
                 } else {
                     crate::apply::verify_files(config, envelope, p, false)
                         .await

@@ -419,3 +419,7 @@ snapshot_parts = ["history", "settings", "rows"]
 [[expect]]
 match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 11 -> 10)$'
 why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
+
+[[expect]]
+match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

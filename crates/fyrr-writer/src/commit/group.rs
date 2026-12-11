@@ -65,7 +65,7 @@ pub(crate) async fn commit_as(
     if current_policy.settings != namespace_settings(config) {
         return Err(WriterError::NamespaceSettingsFixed);
     }
-    let (envelopes, judged) = accept::judge(
+    let (mut envelopes, judged) = accept::judge(
         config,
         &head,
         &current_policy,
@@ -75,7 +75,11 @@ pub(crate) async fn commit_as(
         outcome,
     )
     .await?;
-    let rejected = &mut outcome.rejected;
+    let Outcome {
+        rejected,
+        unread,
+        applied: outcome_applied,
+    } = outcome;
     stage(stage_timings, "envelopes", preparation_start);
     let grants_start = std::time::Instant::now();
     // What the head was, before the grants of these envelopes were prepared.
@@ -131,8 +135,15 @@ pub(crate) async fn commit_as(
         .iter()
         .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
         .collect();
-    work.apply_groups(&non_content, groups, sequence, rejected)
+    work.apply_groups(&non_content, groups, sequence, rejected, unread)
         .await?;
+    // An API write whose staged file could not be read ends unpublished here,
+    // just as when `accept_envelopes` found it unread.
+    envelopes.retain(|e| !unread.contains(&e.envelope_id));
+    let non_content: Vec<_> = envelopes
+        .iter()
+        .filter(|e| !matches!(e.payload, EnvelopePayload::Content(_)))
+        .collect();
     // An envelope refused while it was applied is rejected, never applied.
     let mut applied = envelopes
         .iter()
@@ -157,7 +168,18 @@ pub(crate) async fn commit_as(
         listed,
         ..
     } = work;
-    let content_changed = !envelopes.is_empty() || !lineage.transactions.is_empty();
+    if applied.is_empty()
+        && lineage.transactions.is_empty()
+        && on_chains(rejected) == head.rejected_envelope_ids
+        && (!policy_changed || head.content.is_none())
+    {
+        if identity_changed || policy_changed {
+            head.updated_at = fyrr_core::clock::now();
+            lease.publish(head.clone()).await?;
+        }
+        return Ok(head.content.map_or(0, |p| p.lance_version));
+    }
+    let content_changed = !applied.is_empty() || !lineage.transactions.is_empty();
     let verify_start = std::time::Instant::now();
     let verified = match &dataset {
         Some(dataset) if content_changed => {
@@ -179,7 +201,7 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
-    outcome.applied = counted;
+    *outcome_applied = counted;
     // A listing that applied every delete it derives clears what a recovery
     // gate waits for of it, in the publication that serves those deletes.
     if configures {
@@ -591,6 +613,107 @@ mod tests {
         assert_eq!(rows(&kept).await, Ok(1));
         assert_eq!(rows(&changed).await, Err(WriterError::ChangedRowsInvalid));
         assert_eq!(rows(&gone).await, Err(WriterError::ChangedRowsInvalid));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Once content is published, `accept::refusal` checks only fragment
+    /// metadata so each staged file is fetched and hashed once per commit (in
+    /// `apply::content` right before the scan), while a first publication still
+    /// verifies staged files at acceptance; a warm commit whose only API write
+    /// has a missing staged file rejects it without advancing the publication.
+    #[tokio::test]
+    async fn warm_commit_hashes_staged_files_once_and_refuses_missing_without_publishing() {
+        let (_, root) = crate::lease::tests::local_config("staged-once");
+        let config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='staged-once'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [identity]\nhashing_key={{env='PATH'}}\n\
+             [namespace.write_api]\nopen=true\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        crate::commit::create(&config).await.unwrap();
+        let api = fyrr_core::connector::API_SOURCE_ID;
+        let (seed, _) = staged_envelope(&config, staged_row(&config, api, "d", "seed")).await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let before_head = lease.head().await.unwrap();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let policy = rewritable_policy(&config, store.as_ref(), &ns, &before_head)
+            .await
+            .unwrap();
+        let fences = RejectionFences::new(&[]);
+
+        // Before first content: a missing staged file is refused at acceptance.
+        let (gone_first, gone_first_path) =
+            staged_envelope(&config, staged_row(&config, api, "d", "text")).await;
+        let dataset_dir = root.join("namespaces/staged-once/dataset.lance");
+        std::fs::remove_file(dataset_dir.join(&gone_first_path)).unwrap();
+        assert_eq!(
+            accept::refusal(&config, &before_head, &policy, &fences, &gone_first)
+                .await
+                .unwrap(),
+            Some(WriterError::ChangedRowsInvalid.as_str())
+        );
+
+        // Publish the first content so `head.content.is_some()`.
+        commit_one(&config, false, &lease, vec![seed], &mut Outcome::default())
+            .await
+            .unwrap();
+        let published_head = lease.head().await.unwrap();
+        let seq = published_head.content.as_ref().unwrap().sequence;
+
+        // Warm commit: `accept::refusal` does not read the missing staged file,
+        // still refuses a fragment whose Lance metadata names another file, and
+        // `commit_one` rejects the missing staged file at apply time without
+        // publishing a new sequence.
+        let (mut bad_meta, _) =
+            staged_envelope(&config, staged_row(&config, api, "d", "text")).await;
+        if let EnvelopePayload::Content(p) = &mut bad_meta.payload {
+            p.fragments[0].lance_fragment["files"][0]["path"] = serde_json::json!("other.lance");
+        }
+        assert_eq!(
+            accept::refusal(&config, &published_head, &policy, &fences, &bad_meta)
+                .await
+                .unwrap(),
+            Some(WriterError::ChangedRowsInvalid.as_str())
+        );
+
+        let (mut gone_warm, gone_warm_path) =
+            staged_envelope(&config, staged_row(&config, api, "d", "text")).await;
+        gone_warm.envelope_id = format!("env-{}", "1".repeat(32));
+        std::fs::remove_file(dataset_dir.join(&gone_warm_path)).unwrap();
+        assert_eq!(
+            accept::refusal(&config, &published_head, &policy, &fences, &gone_warm)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let mut outcome = Outcome::default();
+        commit_one(
+            &config,
+            false,
+            &lease,
+            vec![gone_warm.clone()],
+            &mut outcome,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.rejected, vec![gone_warm.envelope_id]);
+        assert_eq!(
+            lease
+                .head()
+                .await
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap()
+                .sequence,
+            seq
+        );
+        lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

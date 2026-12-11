@@ -23,6 +23,22 @@ fn unread(envelope: &PreparedEnvelope, retry: bool) -> WriterError {
         false => WriterError::ChangedRowsInvalid,
     }
 }
+/// Parses every fragment of `payload` and checks that Lance reads only the
+/// files it bound: no other data file, no base path, no deletion file and no
+/// overlay. Reads nothing from storage.
+pub(crate) fn check_fragments(payload: &ContentPayload) -> Result<Vec<Fragment>> {
+    let mut fragments = Vec::with_capacity(payload.fragments.len());
+    for fragment in &payload.fragments {
+        let lance: Fragment = serde_json::from_value(fragment.lance_fragment.clone())
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        if !reads_only(&lance, &fragment.files) {
+            return Err(WriterError::ChangedRowsInvalid);
+        }
+        fragments.push(lance);
+    }
+    Ok(fragments)
+}
+
 /// The Lance fragments of `payload`, after checking that its files are those it
 /// bound and that Lance reads only them: no other data file, no base path, no
 /// deletion file and no overlay. The fragments are judged on their parsed
@@ -34,13 +50,8 @@ pub(crate) async fn verify_files(
     retry: bool,
 ) -> Result<Vec<Fragment>> {
     let (store, root) = namespace_store(config)?;
-    let mut fragments = Vec::with_capacity(payload.fragments.len());
+    let fragments = check_fragments(payload)?;
     for fragment in &payload.fragments {
-        let lance: Fragment = serde_json::from_value(fragment.lance_fragment.clone())
-            .map_err(|_| WriterError::ChangedRowsInvalid)?;
-        if !reads_only(&lance, &fragment.files) {
-            return Err(WriterError::ChangedRowsInvalid);
-        }
         let paths: Vec<_> = fragment
             .files
             .iter()
@@ -57,7 +68,6 @@ pub(crate) async fn verify_files(
         if files != fragment.files || fragment.digest != binding {
             return Err(WriterError::ChangedRowsInvalid);
         }
-        fragments.push(lance);
     }
     Ok(fragments)
 }
@@ -102,43 +112,30 @@ fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> 
     }
 }
 
-/// The staged rows of `payload`, read when the commit applies an envelope it
-/// accepted: its files are bound by digest again right before the scan, so
-/// that a file changed or gone since its acceptance refuses the envelope.
-async fn fragment_rows(
+/// The staged rows of `fragments` — which [`verify_files`] must have just
+/// bound — verified against `envelope` and `payload` on both publication paths.
+/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
+pub(crate) async fn verified_staged_fragments(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
+    fragments: Vec<Fragment>,
     retry: bool,
 ) -> Result<RecordBatch> {
-    let fragments = verify_files(config, envelope, payload, retry).await?;
-    if fragments.is_empty() {
-        return Ok(RecordBatch::new_empty(crate::prepare::schema(
+    let staged = if fragments.is_empty() {
+        RecordBatch::new_empty(crate::prepare::schema(
             config.embedding.dimensions,
             config.namespace.settings.dense_element,
-        )));
-    }
-    dataset
-        .scan()
-        .with_fragments(fragments)
-        .try_into_batch()
-        .await
-        .map_err(|error| scan_error(error, envelope, retry))
-}
-
-/// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
-/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
-pub(crate) async fn verified_staged(
-    config: &Config,
-    dataset: &Dataset,
-    envelope: &PreparedEnvelope,
-    retry: bool,
-) -> Result<RecordBatch> {
-    let EnvelopePayload::Content(payload) = &envelope.payload else {
-        return Err(WriterError::EnvelopeInvalid);
+        ))
+    } else {
+        dataset
+            .scan()
+            .with_fragments(fragments)
+            .try_into_batch()
+            .await
+            .map_err(|error| scan_error(error, envelope, retry))?
     };
-    let staged = fragment_rows(config, dataset, envelope, payload, retry).await?;
     let documents: BTreeMap<_, _> = payload
         .documents
         .iter()
@@ -174,6 +171,21 @@ pub(crate) async fn verified_staged(
         return Err(WriterError::ChangedRowsInvalid);
     }
     Ok(staged)
+}
+
+/// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
+/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
+pub(crate) async fn verified_staged(
+    config: &Config,
+    dataset: &Dataset,
+    envelope: &PreparedEnvelope,
+    retry: bool,
+) -> Result<RecordBatch> {
+    let EnvelopePayload::Content(payload) = &envelope.payload else {
+        return Err(WriterError::EnvelopeInvalid);
+    };
+    let fragments = verify_files(config, envelope, payload, retry).await?;
+    verified_staged_fragments(config, dataset, envelope, payload, fragments, retry).await
 }
 
 /// Whether the stored vector of `row` has the namespace's dimension, only finite

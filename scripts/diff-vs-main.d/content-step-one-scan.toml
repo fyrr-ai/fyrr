@@ -54,3 +54,7 @@ snapshot = false
 name = "commit the eight"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(commit a to d \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit a to d \| requests by kind GET dataset\.lance: 101 -> 100)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

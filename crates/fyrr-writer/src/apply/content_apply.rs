@@ -145,10 +145,12 @@ fn written_again(documents: &[EnvelopeDocument]) -> BTreeSet<&str> {
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// are not copied; native delete vectors and new fragments share one Update.
-/// A refusal of the envelope adds its ID to `rejected` and gives no rows; the
-/// documents it replaces and those its filters may write in place of a change
-/// are added to `written`. Returns the roots it changes, the fragments of their
-/// new rows and whether it narrows who reads them.
+/// A refusal of the envelope adds its ID to `rejected` and gives no rows; an API
+/// write whose staged file cannot be read adds its ID to `unread` and gives no
+/// rows; the documents it replaces and those its filters may write in place of a
+/// change are added to `written`. Returns the roots it changes, the fragments of
+/// their new rows and whether it narrows who reads them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
@@ -156,6 +158,7 @@ pub(crate) async fn content(
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
+    unread: &mut Vec<String>,
     written: &mut Written,
 ) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
@@ -166,14 +169,31 @@ pub(crate) async fn content(
         reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
         return Ok((Vec::new(), Vec::new(), false));
     }
-    let staged = match verified_staged(config, dataset, envelope, false).await {
-        Ok(rows) => rows,
+    let fragments = match verify_files(config, envelope, payload, false).await {
+        Ok(fragments) => fragments,
+        Err(error)
+            if error.is_storage_unavailable()
+                && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>
+        {
+            unread.push(envelope.envelope_id.clone());
+            return Ok((Vec::new(), Vec::new(), false));
+        }
         Err(error) if error.is_storage_unavailable() => return Err(error),
         Err(reason) => {
             reject(config, envelope, reason.as_str(), rejected).await?;
             return Ok((Vec::new(), Vec::new(), false));
         }
     };
+    let staged =
+        match verified_staged_fragments(config, dataset, envelope, payload, fragments, false).await
+        {
+            Ok(rows) => rows,
+            Err(error) if error.is_storage_unavailable() => return Err(error),
+            Err(reason) => {
+                reject(config, envelope, reason.as_str(), rejected).await?;
+                return Ok((Vec::new(), Vec::new(), false));
+            }
+        };
     // The one-row slices of an API envelope leave out the attribute columns,
     // which are taken whole at the end.
     let typed = staged.clone();

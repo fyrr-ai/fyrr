@@ -42,7 +42,10 @@ pub(crate) use row_state::{
     with_typed,
 };
 pub use row_state::{SourceTokens, state, state_source, strings, tokens};
-pub(crate) use staged::{check_table, staged_name, valid_vector, verified_staged, verify_files};
+pub(crate) use staged::{
+    check_fragments, check_table, staged_name, valid_vector, verified_staged,
+    verified_staged_fragments, verify_files,
+};
 #[cfg(test)]
 pub(crate) use steps::STEP_ROWS;
 pub(crate) use steps::{
