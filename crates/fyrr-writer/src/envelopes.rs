@@ -1709,20 +1709,20 @@ mod tests {
         // never opens a second batch (> CONCURRENCY GETs) and cancels stalled later
         // futures in the same batch immediately on failure.
         let calls = Arc::new(AtomicUsize::new(0));
-        let failing = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
+        let failing = fyrr_reader::storage::hooked::Hooked::new(inner).on_get({
             let calls = calls.clone();
             move |store, path, options| {
                 let calls = calls.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    if path.as_ref().contains("00-") {
+                    if path.filename().is_some_and(|name| name.starts_with("01-")) {
                         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                         return Err(object_store::Error::Generic {
                             store: "test",
                             source: "boom".into(),
                         });
                     }
-                    if path.as_ref().contains("01-") {
+                    if path.filename().is_some_and(|name| name.starts_with("02-")) {
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     }
                     store.get_opts(&path, options).await
@@ -1745,7 +1745,6 @@ mod tests {
             "slow error on index 0 must not admit objects beyond the first batch (got {} calls)",
             calls.load(Ordering::SeqCst)
         );
-        let _ = inner;
     }
 
     #[tokio::test]
