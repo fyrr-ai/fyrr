@@ -7,7 +7,7 @@ use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::*;
 use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, json_len};
 use fyrr_core::publication::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 pub(crate) async fn commit_group(
     config: &Config,
@@ -39,7 +39,7 @@ pub(crate) async fn commit_group(
             .any(|e| matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()));
     let rotation = head.content.as_ref().map_or(0, |p| p.sequence);
     // Rotate source order using the published sequence; no separate fairness state.
-    let order: std::collections::BTreeMap<_, _> = pending
+    let order: HashMap<String, usize> = pending
         .iter()
         .map(|e| e.source_id.clone())
         .collect::<BTreeSet<_>>()
@@ -54,8 +54,15 @@ pub(crate) async fn commit_group(
     // Keep age priorities fixed while the sorter compares envelopes. Each source
     // and kind takes the priority of its oldest envelope, so sequence orders it,
     // and an older envelope keeps its place among the other keys.
+    let mut min_rejected_gen: HashMap<(&str, SyncKind), u32> = HashMap::new();
+    for at in unresolved.iter().filter_map(|id| chain_position(id)) {
+        min_rejected_gen
+            .entry((at.source_id, at.kind))
+            .and_modify(|min| *min = (*min).min(at.rejection_generation))
+            .or_insert(at.rejection_generation);
+    }
     let now = fyrr_core::clock::now();
-    let mut oldest = std::collections::BTreeMap::new();
+    let mut oldest: HashMap<(usize, SyncKind), (u64, u8)> = HashMap::new();
     for e in &pending {
         let priority = if e.kind.is_authorization()
             && (now - e.created_at)
@@ -63,13 +70,9 @@ pub(crate) async fn commit_group(
                 .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
         {
             0
-        } else if unresolved
-            .iter()
-            .filter_map(|id| chain_position(id))
-            .any(|at| {
-                (at.source_id, at.kind) == (e.source_id.as_str(), e.kind)
-                    && e.rejection_generation > at.rejection_generation
-            })
+        } else if min_rejected_gen
+            .get(&(e.source_id.as_str(), e.kind))
+            .is_some_and(|&min| e.rejection_generation > min)
         {
             1
         } else {
@@ -80,17 +83,20 @@ pub(crate) async fn commit_group(
                 fyrr_core::connector::SyncKind::Content => 5,
             }
         };
+        let src = order[&e.source_id];
         let first = oldest
-            .entry((e.source_id.clone(), e.kind))
+            .entry((src, e.kind))
             .or_insert((e.sequence, priority));
         if e.sequence < first.0 {
             *first = (e.sequence, priority);
         }
     }
-    pending.sort_by_key(|e| {
+    let shift = crate::narrow_usize(rotation) % count;
+    pending.sort_by_cached_key(|e| {
+        let src = order[&e.source_id];
         (
-            oldest[&(e.source_id.clone(), e.kind)].1,
-            (order[&e.source_id] + count - (crate::narrow_usize(rotation) % count)) % count,
+            oldest[&(src, e.kind)].1,
+            (src + count - shift) % count,
             e.sequence,
         )
     });
@@ -118,47 +124,271 @@ pub(crate) async fn commit_group(
     } else {
         Vec::new()
     };
+    let mut group = select_from_sorted(config, pending, head)?;
+    group.extend(waiting);
+    Ok(group)
+}
+
+enum SlotIndex {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+fn take_slots(
+    slots: &mut [Option<PreparedEnvelope>],
+    indices: &[usize],
+    out: &mut Vec<PreparedEnvelope>,
+) {
+    if indices.len() == 1 {
+        if let Some(envelope) = slots[indices[0]].take() {
+            out.push(envelope);
+        }
+        return;
+    }
+    let start = out.len();
+    for &idx in indices {
+        if let Some(envelope) = slots[idx].take() {
+            out.push(envelope);
+        }
+    }
+    out[start..].sort_by_key(|e| e.sequence);
+}
+
+/// Selects one bounded commit group from `pending` (already sorted by priority,
+/// rotated source order, and sequence) in O(N) amortized time without
+/// re-partitioning `pending`.
+fn select_from_sorted(
+    config: &Config,
+    pending: Vec<PreparedEnvelope>,
+    head: &ServingHead,
+) -> Result<Vec<PreparedEnvelope>> {
+    let n = pending.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<String, SlotIndex> = HashMap::with_capacity(n);
+    let mut by_part_before: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut perm_by_source: HashMap<String, VecDeque<usize>> = HashMap::new();
+    for (idx, envelope) in pending.iter().enumerate() {
+        match by_id.get_mut(&envelope.envelope_id) {
+            None => {
+                by_id.insert(envelope.envelope_id.clone(), SlotIndex::One(idx));
+            }
+            Some(SlotIndex::One(first)) => {
+                let first = *first;
+                by_id.insert(
+                    envelope.envelope_id.clone(),
+                    SlotIndex::Many(vec![first, idx]),
+                );
+            }
+            Some(SlotIndex::Many(list)) => list.push(idx),
+        }
+        if let Some(before) = group::part_before(envelope) {
+            by_part_before.entry(before.clone()).or_default().push(idx);
+        }
+        if envelope.kind == SyncKind::Permissions {
+            perm_by_source
+                .entry(envelope.source_id.clone())
+                .or_default()
+                .push_back(idx);
+        }
+    }
+    let mut slots: Vec<Option<PreparedEnvelope>> = pending.into_iter().map(Some).collect();
     let weighs = |e: &PreparedEnvelope| head.content.is_some() || publishes(e);
     let mut group: Vec<PreparedEnvelope> = Vec::new();
     let mut rows = 0u64;
     let mut bytes = 0u64;
-    let mut envelopes = 0;
-    let mut sources = BTreeSet::new();
+    let mut envelopes = 0u64;
+    let mut head_idx = 0usize;
+    let mut run_end = 0usize;
+    let mut run_kind: Option<SyncKind> = None;
+    let mut round: VecDeque<VecDeque<usize>> = VecDeque::new();
+    let mut next_round: VecDeque<VecDeque<usize>> = VecDeque::new();
+    let mut unit_slots: Vec<usize> = Vec::new();
+
     // Select at most one envelope per source per round. A document stays whole.
     // A round takes only from the leading run of one kind: never an envelope
     // past one of another kind that goes before it.
-    while !pending.is_empty() {
-        let kind = pending[0].kind;
-        let position = pending
-            .iter()
-            .take_while(|e| e.kind == kind)
-            .position(|e| !sources.contains(&e.source_id));
-        let Some(position) = position else {
-            sources.clear();
-            continue;
-        };
+    loop {
+        while head_idx < n && slots[head_idx].is_none() {
+            head_idx += 1;
+        }
+        if head_idx >= n {
+            break;
+        }
+        let kind = slots[head_idx]
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("head_idx points to an untaken slot"))
+            .kind;
         if !group.is_empty() && kind != group[0].kind {
             break;
         }
+        if run_kind != Some(kind)
+            || (round.is_empty() && next_round.is_empty() && head_idx >= run_end)
+        {
+            round.clear();
+            next_round.clear();
+            run_kind = Some(kind);
+            run_end = head_idx;
+            let mut last_source: Option<&str> = None;
+            while run_end < n {
+                let Some(envelope) = slots[run_end].as_ref() else {
+                    run_end += 1;
+                    continue;
+                };
+                if envelope.kind != kind {
+                    break;
+                }
+                if last_source == Some(envelope.source_id.as_str()) {
+                    round
+                        .back_mut()
+                        .unwrap_or_else(|| unreachable!("last_source matches back queue"))
+                        .push_back(run_end);
+                } else {
+                    last_source = Some(envelope.source_id.as_str());
+                    let mut q = VecDeque::new();
+                    q.push_back(run_end);
+                    round.push_back(q);
+                }
+                run_end += 1;
+            }
+        } else if run_end < n && slots[run_end].is_none() {
+            // Only reachable if a previous unit took the slot that ended the run.
+            while run_end < n {
+                let Some(envelope) = slots[run_end].as_ref() else {
+                    run_end += 1;
+                    continue;
+                };
+                if envelope.kind != kind {
+                    break;
+                }
+                let src = envelope.source_id.as_str();
+                if let Some(existing) = round.iter_mut().chain(next_round.iter_mut()).find(|q| {
+                    q.front()
+                        .and_then(|&i| slots[i].as_ref())
+                        .is_some_and(|e| e.source_id == src)
+                }) {
+                    existing.push_back(run_end);
+                } else {
+                    let mut q = VecDeque::new();
+                    q.push_back(run_end);
+                    round.push_back(q);
+                }
+                run_end += 1;
+            }
+        }
+        let mut src_queue = loop {
+            if let Some(mut q) = round.pop_front() {
+                while q.front().is_some_and(|&i| slots[i].is_none()) {
+                    q.pop_front();
+                }
+                if !q.is_empty() {
+                    break q;
+                }
+            } else if !next_round.is_empty() {
+                std::mem::swap(&mut round, &mut next_round);
+            } else {
+                break VecDeque::new();
+            }
+        };
+        let Some(position) = src_queue.pop_front() else {
+            continue;
+        };
         // A permission read is published whole: its oldest unpublished read,
         // the parts and the envelope that ends it, is one unit of the group. The
         // parts of a listing or of a members snapshot that wait are judged
         // together the same way.
-        let mut unit = if kind == SyncKind::Permissions {
-            read_of(&pending, &pending[position].source_id)
-        } else {
-            vec![pending[position].envelope_id.clone()]
-        };
-        for envelope in &pending {
-            if group::part_before(envelope) == unit.last() {
-                unit.push(envelope.envelope_id.clone());
+        unit_slots.clear();
+        {
+            let mut unit_ids: Vec<&str> = if kind == SyncKind::Permissions {
+                let source = slots[position]
+                    .as_ref()
+                    .unwrap_or_else(|| unreachable!("position points to an untaken slot"))
+                    .source_id
+                    .as_str();
+                let mut ids = Vec::new();
+                if let Some(perm_q) = perm_by_source.get_mut(source) {
+                    while perm_q.front().is_some_and(|&i| slots[i].is_none()) {
+                        perm_q.pop_front();
+                    }
+                    for &idx in perm_q.iter() {
+                        let Some(envelope) = slots[idx].as_ref() else {
+                            continue;
+                        };
+                        ids.push(envelope.envelope_id.as_str());
+                        if crate::apply::complete_read(envelope) {
+                            break;
+                        }
+                    }
+                }
+                ids
+            } else {
+                vec![
+                    slots[position]
+                        .as_ref()
+                        .unwrap_or_else(|| unreachable!("position points to an untaken slot"))
+                        .envelope_id
+                        .as_str(),
+                ]
+            };
+            if !by_part_before.is_empty() {
+                let mut min_idx = 0usize;
+                while let Some(&last_id) = unit_ids.last() {
+                    let Some(candidates) = by_part_before.get(last_id) else {
+                        break;
+                    };
+                    let start = candidates.partition_point(|&i| i < min_idx);
+                    let Some(&next_idx) = candidates[start..].iter().find(|&&i| slots[i].is_some())
+                    else {
+                        break;
+                    };
+                    unit_ids.push(
+                        slots[next_idx]
+                            .as_ref()
+                            .unwrap_or_else(|| unreachable!("next_idx points to an untaken slot"))
+                            .envelope_id
+                            .as_str(),
+                    );
+                    min_idx = next_idx + 1;
+                }
+            }
+            if unit_ids.len() == 1
+                && let Some(SlotIndex::One(idx)) = by_id.get(unit_ids[0])
+            {
+                if slots[*idx].is_some() {
+                    unit_slots.push(*idx);
+                }
+            } else {
+                for id in &unit_ids {
+                    match by_id.get(*id) {
+                        Some(SlotIndex::One(idx)) => {
+                            if slots[*idx].is_some() {
+                                unit_slots.push(*idx);
+                            }
+                        }
+                        Some(SlotIndex::Many(list)) => {
+                            for &idx in list {
+                                if slots[idx].is_some() {
+                                    unit_slots.push(idx);
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                unit_slots.sort_unstable();
+                unit_slots.dedup();
             }
         }
-        let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) = (0u64, 0u64, 0, false);
-        for envelope in pending
-            .iter()
-            .filter(|e| unit.contains(&e.envelope_id) && weighs(e))
-        {
+        let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) =
+            (0u64, 0u64, 0u64, false);
+        for &idx in &unit_slots {
+            let envelope = slots[idx]
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("unit_slots holds untaken slots"));
+            if !weighs(envelope) {
+                continue;
+            }
             let (work, size) = envelope_work(config, envelope)?;
             over |= work > fyrr_reader::storage::group_max_rows()
                 || size > config.writer.commit.group_max_bytes.as_u64();
@@ -171,8 +401,8 @@ pub(crate) async fn commit_group(
             // rejected (envelope_bounds_exceeded), with the rest of its read; its source
             // re-fetches it through the current bounded preparer. The group applies no
             // content; CAS publishes the rejection.
-            if !group.iter().any(weighs) {
-                group.extend(take(&mut pending, &unit));
+            if envelopes == 0 {
+                take_slots(&mut slots, &unit_slots, &mut group);
             }
             break;
         }
@@ -185,46 +415,25 @@ pub(crate) async fn commit_group(
             && envelopes + next_envelopes <= MAX_PENDING_CONTENT_ENVELOPES;
         // A read over the bounds of a group, each of its envelopes within them,
         // is the group alone: each envelope is applied as its own step.
-        if !fits && group.iter().any(weighs) {
+        if !fits && envelopes > 0 {
             break;
         }
         rows = rows.saturating_add(next_rows);
         bytes = bytes.saturating_add(next_bytes);
         envelopes += next_envelopes;
-        sources.insert(pending[position].source_id.clone());
-        group.extend(take(&mut pending, &unit));
+        take_slots(&mut slots, &unit_slots, &mut group);
+        while src_queue.front().is_some_and(|&i| slots[i].is_none()) {
+            src_queue.pop_front();
+        }
+        if !src_queue.is_empty() {
+            next_round.push_back(src_queue);
+        }
         // A final listing can derive a full bounded group of deletes.
         if !fits || kind == SyncKind::Reconcile {
             break;
         }
     }
-    group.extend(waiting);
     Ok(group)
-}
-
-/// The IDs of the oldest permission read of `source` in `pending`: its links
-/// up to the first that ends a read.
-pub(super) fn read_of(pending: &[PreparedEnvelope], source: &str) -> Vec<String> {
-    let mut links: Vec<_> = pending
-        .iter()
-        .filter(|e| e.kind == SyncKind::Permissions && e.source_id == source)
-        .collect();
-    links.sort_by_key(|e| e.sequence);
-    let end = links
-        .iter()
-        .position(|e| crate::apply::complete_read(e))
-        .map_or(links.len(), |i| i + 1);
-    links[..end].iter().map(|e| e.envelope_id.clone()).collect()
-}
-
-/// Takes the envelopes of `ids` out of `pending`, in sequence order.
-pub(super) fn take(pending: &mut Vec<PreparedEnvelope>, ids: &[String]) -> Vec<PreparedEnvelope> {
-    let (mut taken, rest): (Vec<_>, Vec<_>) = std::mem::take(pending)
-        .into_iter()
-        .partition(|e| ids.contains(&e.envelope_id));
-    *pending = rest;
-    taken.sort_by_key(|e| e.sequence);
-    taken
 }
 
 pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Result<(u64, u64)> {
@@ -278,4 +487,249 @@ pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Res
             json_len(&p.root_ids, Json::Compact) as u64,
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exact reference implementation of the pre-optimization selection loop
+    /// to prove bit-for-bit identical selection order, unit grouping, and
+    /// budget behavior across all edge cases.
+    fn reference_select(
+        config: &Config,
+        mut pending: Vec<PreparedEnvelope>,
+        head: &ServingHead,
+    ) -> Result<Vec<PreparedEnvelope>> {
+        let weighs = |e: &PreparedEnvelope| head.content.is_some() || publishes(e);
+        let mut group: Vec<PreparedEnvelope> = Vec::new();
+        let mut rows = 0u64;
+        let mut bytes = 0u64;
+        let mut envelopes = 0u64;
+        let mut sources = BTreeSet::new();
+        while !pending.is_empty() {
+            let kind = pending[0].kind;
+            let position = pending
+                .iter()
+                .take_while(|e| e.kind == kind)
+                .position(|e| !sources.contains(&e.source_id));
+            let Some(position) = position else {
+                sources.clear();
+                continue;
+            };
+            if !group.is_empty() && kind != group[0].kind {
+                break;
+            }
+            let mut unit = if kind == SyncKind::Permissions {
+                let mut links: Vec<_> = pending
+                    .iter()
+                    .filter(|e| {
+                        e.kind == SyncKind::Permissions
+                            && e.source_id == pending[position].source_id
+                    })
+                    .collect();
+                links.sort_by_key(|e| e.sequence);
+                let end = links
+                    .iter()
+                    .position(|e| crate::apply::complete_read(e))
+                    .map_or(links.len(), |i| i + 1);
+                links[..end].iter().map(|e| e.envelope_id.clone()).collect()
+            } else {
+                vec![pending[position].envelope_id.clone()]
+            };
+            for envelope in &pending {
+                if group::part_before(envelope) == unit.last() {
+                    unit.push(envelope.envelope_id.clone());
+                }
+            }
+            let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) =
+                (0u64, 0u64, 0u64, false);
+            for envelope in pending
+                .iter()
+                .filter(|e| unit.contains(&e.envelope_id) && weighs(e))
+            {
+                let (work, size) = envelope_work(config, envelope)?;
+                over |= work > fyrr_reader::storage::group_max_rows()
+                    || size > config.writer.commit.group_max_bytes.as_u64();
+                next_rows = next_rows.saturating_add(work);
+                next_bytes = next_bytes.saturating_add(size);
+                next_envelopes += 1;
+            }
+            let take = |pending: &mut Vec<PreparedEnvelope>, ids: &[String]| {
+                let (mut taken, rest): (Vec<_>, Vec<_>) = std::mem::take(pending)
+                    .into_iter()
+                    .partition(|e| ids.contains(&e.envelope_id));
+                *pending = rest;
+                taken.sort_by_key(|e| e.sequence);
+                taken
+            };
+            if over {
+                if !group.iter().any(weighs) {
+                    group.extend(take(&mut pending, &unit));
+                }
+                break;
+            }
+            let fits = rows
+                .checked_add(next_rows)
+                .is_some_and(|n| n <= fyrr_reader::storage::group_max_rows())
+                && bytes
+                    .checked_add(next_bytes)
+                    .is_some_and(|n| n <= config.writer.commit.group_max_bytes.as_u64())
+                && envelopes + next_envelopes <= MAX_PENDING_CONTENT_ENVELOPES;
+            if !fits && group.iter().any(weighs) {
+                break;
+            }
+            rows = rows.saturating_add(next_rows);
+            bytes = bytes.saturating_add(next_bytes);
+            envelopes += next_envelopes;
+            sources.insert(pending[position].source_id.clone());
+            group.extend(take(&mut pending, &unit));
+            if !fits || kind == SyncKind::Reconcile {
+                break;
+            }
+        }
+        Ok(group)
+    }
+
+    fn base_envelope(kind: SyncKind, source: &str, seq: u64) -> PreparedEnvelope {
+        let json = match kind {
+            SyncKind::Content => {
+                include_str!("../../../../fixtures/contracts/prepared-envelope/content.json")
+            }
+            SyncKind::Permissions => {
+                include_str!("../../../../fixtures/contracts/prepared-envelope/permissions.json")
+            }
+            SyncKind::Members => {
+                include_str!("../../../../fixtures/contracts/prepared-envelope/members.json")
+            }
+            SyncKind::Reconcile => {
+                include_str!("../../../../fixtures/contracts/prepared-envelope/reconcile.json")
+            }
+        };
+        let mut env: PreparedEnvelope = serde_json::from_str(json).unwrap();
+        env.source_id = source.into();
+        env.sequence = seq;
+        env.created_at = fyrr_core::clock::now();
+        env.envelope_id = leased_envelope_id(
+            &env.namespace,
+            &env.source_id,
+            env.kind,
+            env.sequence,
+            env.rejection_generation,
+            env.cursor.start.as_deref(),
+            env.lease_generation,
+        );
+        env
+    }
+
+    #[test]
+    fn select_from_sorted_matches_reference_across_units_budgets_and_large_pending() {
+        let (mut config, _root) = crate::lease::tests::local_config("select-equiv");
+        let head: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        let mut published_head = head.clone();
+        published_head.content = Some(ContentPointer {
+            publication_id: "pub-1".into(),
+            sequence: 3,
+            lance_version: 1,
+            manifest: "publications/pub-1.json".into(),
+            committed_at: fyrr_core::clock::now(),
+        });
+
+        let ids_of = |envelopes: Vec<PreparedEnvelope>| -> Vec<String> {
+            envelopes.into_iter().map(|e| e.envelope_id).collect()
+        };
+
+        // 1. Large multi-source round-robin content pending list (hits MAX_PENDING_CONTENT_ENVELOPES).
+        let mut large_pending = Vec::new();
+        for src_idx in 0..8 {
+            let src = format!("src-{src_idx}");
+            for seq in 1..=250u64 {
+                large_pending.push(base_envelope(SyncKind::Content, &src, seq));
+            }
+        }
+        let got = select_from_sorted(&config, large_pending.clone(), &published_head).unwrap();
+        let want = reference_select(&config, large_pending, &published_head).unwrap();
+        assert_eq!(got.len(), MAX_PENDING_CONTENT_ENVELOPES as usize);
+        assert_eq!(ids_of(got), ids_of(want));
+
+        // 2. Multi-part permission reads interleaved with Members at the same priority.
+        let set_complete = |env: &mut PreparedEnvelope, complete: bool| {
+            if let EnvelopePayload::Permissions(ref mut p) = env.payload {
+                p.complete_read = complete;
+            }
+        };
+        let mut p1 = base_envelope(SyncKind::Permissions, "alpha", 1);
+        set_complete(&mut p1, false);
+        let mut p2 = base_envelope(SyncKind::Permissions, "alpha", 3);
+        set_complete(&mut p2, true);
+        let mut p3 = base_envelope(SyncKind::Permissions, "alpha", 4);
+        set_complete(&mut p3, true);
+        let m1 = base_envelope(SyncKind::Members, "alpha", 2);
+        let mut pb = base_envelope(SyncKind::Permissions, "beta", 1);
+        set_complete(&mut pb, true);
+        let interleaved = vec![p1, m1, p2, p3, pb];
+        assert_eq!(
+            ids_of(select_from_sorted(&config, interleaved.clone(), &published_head).unwrap()),
+            ids_of(reference_select(&config, interleaved, &published_head).unwrap())
+        );
+
+        // 3. Multi-part Members and Reconcile `part_before` chains.
+        let mut r0 = base_envelope(SyncKind::Reconcile, "alpha", 1);
+        let mut r1 = base_envelope(SyncKind::Reconcile, "alpha", 2);
+        let mut r2 = base_envelope(SyncKind::Reconcile, "alpha", 3);
+        if let EnvelopePayload::Reconcile(ref mut p) = r0.payload {
+            p.part = 0;
+            p.last = false;
+        }
+        if let EnvelopePayload::Reconcile(ref mut p) = r1.payload {
+            p.part = 1;
+            p.last = false;
+        }
+        r1.previous = Some(r0.envelope_id.clone());
+        if let EnvelopePayload::Reconcile(ref mut p) = r2.payload {
+            p.part = 2;
+            p.last = true;
+        }
+        r2.previous = Some(r1.envelope_id.clone());
+        let r_other = base_envelope(SyncKind::Reconcile, "beta", 1);
+        let reconcile = vec![r0, r1, r2, r_other];
+        let got_rec = select_from_sorted(&config, reconcile.clone(), &published_head).unwrap();
+        assert_eq!(got_rec.len(), 3);
+        assert_eq!(
+            ids_of(got_rec),
+            ids_of(reference_select(&config, reconcile, &published_head).unwrap())
+        );
+
+        // 4. Byte budget & over-sized single envelope (empty group vs non-empty group).
+        let small = base_envelope(SyncKind::Content, "a", 1);
+        let big = base_envelope(SyncKind::Content, "b", 1);
+        let (_, small_bytes) = envelope_work(&config, &small).unwrap();
+        config.writer.commit.group_max_bytes =
+            fyrr_core::units::ByteSize::bytes(small_bytes.saturating_sub(1).max(1));
+        let over_first = vec![small.clone(), big.clone()];
+        assert_eq!(
+            ids_of(select_from_sorted(&config, over_first.clone(), &published_head).unwrap()),
+            ids_of(reference_select(&config, over_first, &published_head).unwrap())
+        );
+
+        // 5. Before first content (`head.content.is_none()`): non-publishing content
+        //    has zero weight (`envelopes == 0`) and does not stop a following publishing
+        //    or oversized envelope from being taken.
+        let mut empty_content = base_envelope(SyncKind::Content, "a", 1);
+        if let EnvelopePayload::Content(ref mut p) = empty_content.payload {
+            p.documents.clear();
+            p.fragments.clear();
+            p.filter_writes = None;
+        }
+        let pre_first = vec![empty_content, big];
+        let mut no_content_head = head;
+        no_content_head.content = None;
+        assert_eq!(
+            ids_of(select_from_sorted(&config, pre_first.clone(), &no_content_head).unwrap()),
+            ids_of(reference_select(&config, pre_first, &no_content_head).unwrap())
+        );
+    }
 }

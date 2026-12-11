@@ -29,36 +29,48 @@ async fn source_reads(
     policy: &fyrr_core::publication::PolicyArtifact,
 ) -> Result<Vec<serde_json::Value>> {
     let now = fyrr_core::clock::now();
-    let mut reads = Vec::new();
-    for source in config
+    let mut targets = config
         .sources
         .iter()
         .filter(|s| s.permissions == fyrr_core::config::PermissionsMode::Sync)
         .filter(|s| !policy.retired_sources.contains_key(&s.id))
-    {
-        for (kind, interval) in [
-            (SyncKind::Permissions, source.intervals.permissions),
-            (SyncKind::Members, source.intervals.members),
-        ] {
-            if interval.is_none() {
-                continue;
-            }
-            // A missing, damaged or never-completed cursor is a null read: a
-            // connector broken from the start must show up too.
-            let state =
-                match crate::sync_lease::CursorLease::peek(config, &source.id, kind).await {
-                    Ok(state) => state,
-                    Err(WriterError::CursorInvalid) => None,
-                    Err(error) => return Err(error),
-                }
-                .filter(|state| state.updated_at > chrono::DateTime::UNIX_EPOCH);
-            reads.push(serde_json::json!({
-                "source_id": source.id,
-                "kind": kind,
-                "last_read_at": state.as_ref().map(|s| s.updated_at),
-                "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
-            }));
+        .flat_map(|source| {
+            [
+                (SyncKind::Permissions, source.intervals.permissions),
+                (SyncKind::Members, source.intervals.members),
+            ]
+            .into_iter()
+            .filter_map(move |(kind, interval)| interval.map(|_| (source.id.as_str(), kind)))
+        });
+    let mut in_flight = futures::stream::FuturesOrdered::new();
+    let mut reads = Vec::new();
+    loop {
+        while in_flight.len() < crate::io::CONCURRENCY {
+            let Some((source_id, kind)) = targets.next() else {
+                break;
+            };
+            in_flight.push_back(async move {
+                // A missing, damaged or never-completed cursor is a null read: a
+                // connector broken from the start must show up too.
+                let state =
+                    match crate::sync_lease::CursorLease::peek(config, source_id, kind).await {
+                        Ok(state) => state,
+                        Err(WriterError::CursorInvalid) => None,
+                        Err(error) => return Err(error),
+                    }
+                    .filter(|state| state.updated_at > chrono::DateTime::UNIX_EPOCH);
+                Ok(serde_json::json!({
+                    "source_id": source_id,
+                    "kind": kind,
+                    "last_read_at": state.as_ref().map(|s| s.updated_at),
+                    "age_ms": state.as_ref().map(|s| (now - s.updated_at).num_milliseconds().max(0)),
+                }))
+            });
         }
+        let Some(entry) = in_flight.next().await else {
+            break;
+        };
+        reads.push(entry?);
     }
     Ok(reads)
 }
@@ -112,6 +124,100 @@ impl crate::commit::Link for StatusLink {
     }
 }
 
+/// Compact per-envelope summary extracted immediately after decoding so the
+/// full [`PreparedEnvelope`] payload is dropped before the future resolves.
+enum ReadStatus {
+    Ok {
+        unresolved: Option<StatusLink>,
+        quarantined: Vec<String>,
+    },
+    Unreadable(Option<String>),
+}
+
+async fn read_status_envelope(
+    store: &dyn ObjectStore,
+    path: &Path,
+    namespace: &str,
+    taken: &crate::commit::Taken,
+) -> Result<ReadStatus> {
+    let envelope: StatusEnvelope = match fyrr_reader::storage::read_contract(store, path).await {
+        Ok(envelope) => envelope,
+        // Attributed by the chain that names it, as the committer does.
+        Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
+            let id = crate::commit::envelope_id_of(path)
+                .filter(|id| !taken.contains(id))
+                .map(str::to_owned);
+            return Ok(ReadStatus::Unreadable(id));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    // By the decoded ID: one stored under an alias counts as it.
+    let unresolved = (!taken.contains(&envelope.envelope_id) && envelope.namespace == namespace)
+        .then(|| {
+            let body: &PreparedEnvelope = &envelope;
+            StatusLink::from(body)
+        });
+    let quarantined = match &envelope.payload {
+        EnvelopePayload::Content(payload) => payload
+            .quarantined
+            .iter()
+            .map(|entry| entry.reason.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
+    Ok(ReadStatus::Ok {
+        unresolved,
+        quarantined,
+    })
+}
+
+/// Reads one listing page of envelopes with bounded concurrency and in-flight
+/// byte budget, returning results in exact input order.
+async fn read_status_page(
+    store: &dyn ObjectStore,
+    objects: &[object_store::ObjectMeta],
+    namespace: &str,
+    taken: &crate::commit::Taken,
+) -> Result<Vec<ReadStatus>> {
+    let mut results: Vec<Option<Result<ReadStatus>>> = (0..objects.len()).map(|_| None).collect();
+    let mut in_flight = futures::stream::FuturesUnordered::new();
+    let mut next = 0usize;
+    let mut in_flight_bytes = 0u64;
+    let mut failed = false;
+    while next < objects.len() || !in_flight.is_empty() {
+        while !failed
+            && next < objects.len()
+            && in_flight.len() < crate::io::CONCURRENCY
+            && (in_flight.is_empty()
+                || in_flight_bytes.saturating_add(objects[next].size)
+                    <= fyrr_core::limits::MAX_ENVELOPE_BYTES)
+        {
+            let index = next;
+            let size = objects[index].size;
+            let path = &objects[index].location;
+            next += 1;
+            in_flight_bytes = in_flight_bytes.saturating_add(size);
+            in_flight.push(async move {
+                let outcome = read_status_envelope(store, path, namespace, taken).await;
+                (index, size, outcome)
+            });
+        }
+        let Some((index, size, outcome)) = in_flight.next().await else {
+            break;
+        };
+        in_flight_bytes -= size;
+        if outcome.is_err() {
+            failed = true;
+        }
+        results[index] = Some(outcome);
+    }
+    let mut ordered = Vec::with_capacity(objects.len());
+    for outcome in results.into_iter().flatten() {
+        ordered.push(outcome?);
+    }
+    Ok(ordered)
+}
+
 /// Counts are relative to the content_sequence pinned here, not an atomic
 /// backlog snapshot. Listing may see later arrivals; counts are exact when the
 /// namespace is quiescent, and concurrent commits can overcount pending work.
@@ -135,45 +241,42 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     let mut unreadable = BTreeSet::new();
     let mut quarantine = BTreeMap::<String, u64>::new();
     loop {
-        let mut paths = Vec::with_capacity(STATUS_PAGE_PATHS);
-        while paths.len() < STATUS_PAGE_PATHS {
+        let mut objects = Vec::with_capacity(STATUS_PAGE_PATHS);
+        while objects.len() < STATUS_PAGE_PATHS {
             let Some(object) = listing.try_next().await? else {
                 break;
             };
-            paths.push(object.location);
+            objects.push(object);
         }
-        if paths.is_empty() {
+        if objects.is_empty() {
             break;
         }
         #[cfg(test)]
-        tests::page(paths.len());
-        for path in paths {
-            // One decoded envelope at a time, and a 128-path page; ObjectStore's
-            // listing also retains its own bounded service page.
-            let envelope: StatusEnvelope =
-                match fyrr_reader::storage::read_contract(store.as_ref(), &path).await {
-                    Ok(envelope) => envelope,
-                    // Attributed by the chain that names it, as the committer does.
-                    Err(fyrr_reader::storage::StorageError::PublicationInvalid) => {
-                        envelopes += 1;
-                        let id = crate::commit::envelope_id_of(&path);
-                        if let Some(id) = id.filter(|id| !taken.contains(id)) {
-                            unreadable.insert(id.to_owned());
-                        }
-                        continue;
+        tests::page(objects.len());
+        // Bounded concurrent reads over each 128-path page, dropping each
+        // decoded envelope body before yielding its summary and replaying
+        // results in deterministic listing order.
+        for item in
+            read_status_page(store.as_ref(), &objects, &config.namespace.name, &taken).await?
+        {
+            match item {
+                ReadStatus::Unreadable(id) => {
+                    envelopes += 1;
+                    if let Some(id) = id {
+                        unreadable.insert(id);
                     }
-                    Err(error) => return Err(error.into()),
-                };
-            envelopes += 1;
-            // By the decoded ID: one stored under an alias counts as it.
-            if !taken.contains(&envelope.envelope_id) && envelope.namespace == config.namespace.name
-            {
-                let body: &PreparedEnvelope = &envelope;
-                unresolved.insert(body.envelope_id.clone(), StatusLink::from(body));
-            }
-            if let EnvelopePayload::Content(payload) = &envelope.payload {
-                for entry in &payload.quarantined {
-                    *quarantine.entry(entry.reason.clone()).or_default() += 1;
+                }
+                ReadStatus::Ok {
+                    unresolved: link,
+                    quarantined,
+                } => {
+                    envelopes += 1;
+                    if let Some(link) = link {
+                        unresolved.insert(link.id.clone(), link);
+                    }
+                    for reason in quarantined {
+                        *quarantine.entry(reason).or_default() += 1;
+                    }
                 }
             }
         }
@@ -397,6 +500,51 @@ async fn recovery_status(
     }))
 }
 
+/// Probes up to `paths.len()` old unreferenced dataset files for existence
+/// with bounded concurrency while preserving sequential result/error order.
+/// Probes `paths[0]` first so the common warning case (uncleaned old manifest)
+/// issues only a single `HEAD`, then probes the remainder concurrently.
+/// Returns `(probes_checked, warning_triggered)`.
+async fn probe_old_files(
+    store: &dyn ObjectStore,
+    paths: &[Path],
+    overflow: bool,
+) -> Result<(usize, bool)> {
+    let mut probed = 0;
+    if let Some((first, rest)) = paths.split_first() {
+        probed += 1;
+        match store.head(first).await {
+            Ok(_) => return Ok((probed, true)),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(_) => return Err(WriterError::StorageUnavailable),
+        }
+        let mut rest = rest.iter();
+        let mut in_flight = futures::stream::FuturesOrdered::new();
+        loop {
+            while in_flight.len() < crate::io::CONCURRENCY {
+                let Some(path) = rest.next() else {
+                    break;
+                };
+                in_flight.push_back(async move {
+                    match store.head(path).await {
+                        Ok(_) => Ok(true),
+                        Err(object_store::Error::NotFound { .. }) => Ok(false),
+                        Err(_) => Err(WriterError::StorageUnavailable),
+                    }
+                });
+            }
+            let Some(exists) = in_flight.next().await else {
+                break;
+            };
+            probed += 1;
+            if exists? {
+                return Ok((probed, true));
+            }
+        }
+    }
+    Ok((probed, overflow))
+}
+
 /// A bounded, conservative warning, with no source/document identifiers or counts.
 pub(crate) async fn purge_warnings(
     config: &Config,
@@ -473,19 +621,21 @@ pub(crate) async fn purge_warnings(
                 }
                 // Old payloads retained for restore also need to be removed before
                 // the deadline. Check existence, never count their rows or files.
+                let budget = 64 - probes;
+                let mut to_probe = Vec::new();
+                let mut overflow = false;
                 for file in manifest.files.iter().filter(|f| !files.contains(&f.path)) {
-                    if probes == 64 {
-                        return Ok(true);
+                    if to_probe.len() == budget {
+                        overflow = true;
+                        break;
                     }
-                    probes += 1;
-                    match store
-                        .head(&Path::from(format!("{root}/dataset.lance/{}", file.path)))
-                        .await
-                    {
-                        Ok(_) => return Ok(true),
-                        Err(object_store::Error::NotFound { .. }) => {}
-                        Err(_) => return Err(WriterError::StorageUnavailable),
-                    }
+                    to_probe.push(Path::from(format!("{root}/dataset.lance/{}", file.path)));
+                }
+                let (checked, at_risk) =
+                    probe_old_files(store.as_ref(), &to_probe, overflow).await?;
+                probes += checked;
+                if at_risk {
+                    return Ok(true);
                 }
             }
             // Maintenance deleted the history before the cut.
@@ -1451,5 +1601,258 @@ mod tests {
         let _ = lease.release().await;
         let _ = paced_lease.release().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_status_page_bounds_concurrency_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let base: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let mut objects = Vec::new();
+        let mut expected_ids = Vec::new();
+        for seq in 1..=20u64 {
+            let mut env = base.clone();
+            env.namespace = "ns".into();
+            env.sequence = seq;
+            env.envelope_id = leased_envelope_id(
+                &env.namespace,
+                &env.source_id,
+                env.kind,
+                env.sequence,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            let path = Path::from(format!("envelopes/{seq:02}-{}.json", env.envelope_id));
+            let bytes = write_contract(&env);
+            let size = bytes.len() as u64;
+            inner.put(&path, bytes.into()).await.unwrap();
+            expected_ids.push(env.envelope_id);
+            objects.push(object_store::ObjectMeta {
+                location: path,
+                last_modified: fyrr_core::clock::now(),
+                size,
+                e_tag: None,
+                version: None,
+            });
+        }
+        // Append one unreadable envelope to prove PublicationInvalid stays ordered.
+        let bad_path = Path::from("envelopes/99-bad.json");
+        inner.put(&bad_path, "not-json".into()).await.unwrap();
+        objects.push(object_store::ObjectMeta {
+            location: bad_path,
+            last_modified: fyrr_core::clock::now(),
+            size: 8,
+            e_tag: None,
+            version: None,
+        });
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
+            let active = active.clone();
+            let peak = peak.clone();
+            move |store, path, options| {
+                let active = active.clone();
+                let peak = peak.clone();
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    // Invert completion timing so later items finish before earlier ones.
+                    let delay = path
+                        .filename()
+                        .and_then(|name| name.split('-').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .map_or(0, |n| 25u64.saturating_sub(n));
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    let res = store.get_opts(&path, options).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            }
+        });
+
+        let trace = Arc::new(Mutex::new(Trace::default()));
+        TRACE.with(|slot| *slot.borrow_mut() = trace.clone());
+        let taken = crate::commit::Taken::default();
+        let read = read_status_page(&hooked, &objects, "ns", &taken)
+            .await
+            .unwrap();
+        assert_eq!(read.len(), objects.len());
+        let got_ids: Vec<String> = read
+            .iter()
+            .take(expected_ids.len())
+            .map(|item| match item {
+                ReadStatus::Ok {
+                    unresolved: Some(link),
+                    ..
+                } => link.id.clone(),
+                _ => panic!("expected unresolved envelope"),
+            })
+            .collect();
+        assert_eq!(got_ids, expected_ids);
+        assert!(matches!(
+            read.last(),
+            Some(ReadStatus::Unreadable(Some(id))) if id == "99-bad"
+        ));
+        let peak_in_flight = peak.load(Ordering::SeqCst);
+        assert!(
+            peak_in_flight > 1 && peak_in_flight <= crate::io::CONCURRENCY,
+            "expected bounded concurrency in 2..={}, got {peak_in_flight}",
+            crate::io::CONCURRENCY
+        );
+        let stats = *trace.lock().unwrap();
+        assert_eq!(stats.live, 0);
+        assert_eq!(stats.peak, 1);
+
+        // Byte budget: oversized listed objects run one at a time.
+        let mut oversized = objects[..4].to_vec();
+        for obj in &mut oversized {
+            obj.size = fyrr_core::limits::MAX_ENVELOPE_BYTES;
+        }
+        peak.store(0, Ordering::SeqCst);
+        let read_big = read_status_page(&hooked, &oversized, "ns", &taken)
+            .await
+            .unwrap();
+        assert_eq!(read_big.len(), 4);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+
+        // Storage error stops further admissions and returns error.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failing = fyrr_reader::storage::hooked::Hooked::new(inner).on_get({
+            let calls = calls.clone();
+            move |store, path, options| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if path.as_ref().contains("02-") {
+                        return Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "boom".into(),
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    store.get_opts(&path, options).await
+                }
+            }
+        });
+        assert_eq!(
+            read_status_page(&failing, &objects, "ns", &taken)
+                .await
+                .err(),
+            Some(WriterError::StorageUnavailable)
+        );
+        assert!(
+            calls.load(Ordering::SeqCst) <= crate::io::CONCURRENCY,
+            "error in first window must not admit remaining page objects"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_old_files_bounds_concurrency_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let paths: Vec<Path> = (0..20)
+            .map(|i| Path::from(format!("dataset.lance/data/{i:02}.lance")))
+            .collect();
+
+        // 1. All missing: probes run concurrently up to CONCURRENCY, overflow triggers warning.
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(0));
+        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get({
+            let active = active.clone();
+            let peak = peak.clone();
+            let count = count.clone();
+            move |store, path, options| {
+                let active = active.clone();
+                let peak = peak.clone();
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    let res = store.get_opts(&path, options).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    res
+                }
+            }
+        });
+        assert_eq!(
+            probe_old_files(&hooked, &paths, false).await.unwrap(),
+            (20, false)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 20);
+        let peak_in_flight = peak.load(Ordering::SeqCst);
+        assert!(
+            peak_in_flight > 1 && peak_in_flight <= crate::io::CONCURRENCY,
+            "expected bounded concurrency in 2..={}, got {peak_in_flight}",
+            crate::io::CONCURRENCY
+        );
+        assert_eq!(
+            probe_old_files(&hooked, &paths, true).await.unwrap(),
+            (20, true)
+        );
+
+        // 2. First file exists: issues only 1 HEAD (no extra requests over main).
+        inner.put(&paths[0], "present".into()).await.unwrap();
+        count.store(0, Ordering::SeqCst);
+        assert_eq!(
+            probe_old_files(&hooked, &paths, false).await.unwrap(),
+            (1, true)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        inner.delete(&paths[0]).await.unwrap();
+
+        // 3. Deterministic order: earlier StorageUnavailable beats later Ok(true)
+        //    even when the later probe finishes first.
+        inner.put(&paths[4], "present".into()).await.unwrap();
+        let err_before_hit = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_get(
+            |store, path, options| async move {
+                if path.as_ref().ends_with("03.lance") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    return Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "transient".into(),
+                    });
+                }
+                store.get_opts(&path, options).await
+            },
+        );
+        assert_eq!(
+            probe_old_files(&err_before_hit, &paths[..8], false)
+                .await
+                .unwrap_err(),
+            WriterError::StorageUnavailable
+        );
+
+        // 4. Deterministic order: earlier Ok(true) beats later StorageUnavailable
+        //    even when the later error finishes first.
+        let hit_before_err = fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+            |store, path, options| async move {
+                if path.as_ref().ends_with("04.lance") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if path.as_ref().ends_with("05.lance") {
+                    return Err(object_store::Error::Generic {
+                        store: "test",
+                        source: "transient".into(),
+                    });
+                }
+                store.get_opts(&path, options).await
+            },
+        );
+        assert_eq!(
+            probe_old_files(&hit_before_err, &paths[..8], false)
+                .await
+                .unwrap(),
+            (5, true)
+        );
     }
 }

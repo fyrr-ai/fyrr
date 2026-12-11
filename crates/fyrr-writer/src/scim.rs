@@ -11,7 +11,8 @@ use object_store::path::Path;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{Hash, Hasher as StdHasher};
 
 pub(crate) const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 pub(crate) const GROUP_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:Group";
@@ -89,6 +90,26 @@ fn text<'a>(resource: &'a Value, field: &str) -> Result<&'a str> {
 }
 fn clean_name(value: &str) -> String {
     value.trim().to_lowercase()
+}
+/// Compares `raw` against an already-`clean_name`d `cleaned` value with
+/// identical semantics to `clean_name(raw) == cleaned`, avoiding heap
+/// allocation except for context-sensitive Greek capital sigma (`U+03A3`).
+fn equals_cleaned(raw: &str, cleaned: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() {
+        return trimmed.len() == cleaned.len()
+            && trimmed
+                .bytes()
+                .zip(cleaned.bytes())
+                .all(|(a, b)| a.to_ascii_lowercase() == b);
+    }
+    if trimmed.contains('\u{03A3}') {
+        return trimmed.to_lowercase() == cleaned;
+    }
+    trimmed
+        .chars()
+        .flat_map(char::to_lowercase)
+        .eq(cleaned.chars())
 }
 fn is_valid_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
@@ -202,9 +223,8 @@ fn validate_with(resource: &Value, users: bool, strict_email: bool) -> Result<()
             }
         }
     }
-    if serde_json::to_vec(resource)
+    if fyrr_core::limits::try_json_len(resource)
         .map_err(|_| ScimError::new(400, "invalidSyntax"))?
-        .len()
         > 1024 * 1024
     {
         return Err(ScimError::new(413, "tooLarge"));
@@ -413,6 +433,51 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
     // strictly checked by the caller.
     normalize_with(&value, users, text(resource, "id")?, false)
 }
+/// Hashable reference to a [`serde_json::Value`] whose equality and hash match
+/// `serde_json::Value::eq` even with `preserve_order` enabled (order-independent
+/// object comparison and hashing without allocating or sorting keys).
+#[derive(Clone, Copy)]
+struct ValueKey<'a>(&'a Value);
+
+impl PartialEq for ValueKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl Eq for ValueKey<'_> {}
+impl Hash for ValueKey<'_> {
+    fn hash<H: StdHasher>(&self, state: &mut H) {
+        hash_json_value(self.0, state);
+    }
+}
+
+fn hash_json_value<H: StdHasher>(value: &Value, state: &mut H) {
+    std::mem::discriminant(value).hash(state);
+    match value {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(state),
+        Value::Number(n) => n.hash(state),
+        Value::String(s) => s.hash(state),
+        Value::Array(items) => {
+            items.len().hash(state);
+            for item in items {
+                hash_json_value(item, state);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(state);
+            let mut combined = 0u64;
+            for (k, v) in map {
+                let mut entry = std::collections::hash_map::DefaultHasher::new();
+                k.hash(&mut entry);
+                hash_json_value(v, &mut entry);
+                combined = combined.wrapping_add(entry.finish());
+            }
+            combined.hash(state);
+        }
+    }
+}
+
 fn apply(resource: &mut Value, field: &str, op: &str, item: &Value) -> Result<()> {
     if op == "remove" {
         if resource
@@ -448,10 +513,25 @@ fn apply(resource: &mut Value, field: &str, op: &str, item: &Value) -> Result<()
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or(ScimError::new(400, "invalidValue"))?;
-        for value in additions {
-            if !existing.contains(value) {
-                existing.push(value.clone());
+        if additions.len() <= 1 {
+            for value in additions {
+                if !existing.contains(value) {
+                    existing.push(value.clone());
+                }
             }
+        } else {
+            let mut seen: HashSet<ValueKey<'_>> =
+                HashSet::with_capacity(existing.len().saturating_add(additions.len()));
+            for value in existing.iter() {
+                seen.insert(ValueKey(value));
+            }
+            let mut to_add = Vec::new();
+            for value in additions {
+                if seen.insert(ValueKey(value)) {
+                    to_add.push(value.clone());
+                }
+            }
+            existing.extend(to_add);
         }
     } else {
         if item.is_null() {
@@ -528,12 +608,12 @@ impl ScimState {
                 .into_iter()
                 .flatten()
                 .filter_map(|v| v["value"].as_str())
-                .filter(|e| {
-                    corporate
-                        && is_valid_email(e)
-                        && crate::directory_pull::corporate(config, &clean_name(e))
+                .filter(|e| corporate && is_valid_email(e))
+                .filter_map(|e| {
+                    let cleaned = clean_name(e);
+                    crate::directory_pull::corporate(config, &cleaned)
+                        .then(|| hasher.principal("key", &cleaned))
                 })
-                .map(|e| hasher.principal("key", &clean_name(e)))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut subjects = Vec::new();
             for s in user
@@ -805,7 +885,7 @@ async fn build(
     // A state or snapshot over its bound would fail every change after
     // it: this one is refused for good, before anything is sealed.
     if bytes.len() as u64 > config.identity.max_state_bytes.as_u64()
-        || fyrr_core::write_contract(&snapshot).len() as u64
+        || fyrr_core::limits::json_len(&snapshot, fyrr_core::limits::Json::Contract) as u64
             > config.identity.max_snapshot_bytes.as_u64()
     {
         return Err(ScimError::new(413, "tooLarge"));
@@ -1035,11 +1115,9 @@ fn apply_mutation(
         } else {
             if request.users {
                 let target = clean_name(normalized["userName"].as_str().unwrap_or_default());
-                if let Some((_, existing)) = state
-                    .users
-                    .iter()
-                    .find(|(_, u)| clean_name(u["userName"].as_str().unwrap_or_default()) == target)
-                    && normalize_with(existing, true, "request", false)? == normalized
+                if let Some((_, existing)) = state.users.iter().find(|(_, u)| {
+                    equals_cleaned(u["userName"].as_str().unwrap_or_default(), &target)
+                }) && normalize_with(existing, true, "request", false)? == normalized
                 {
                     return Ok(MutationResult::Unchanged(response(existing, true)));
                 }
@@ -1113,10 +1191,9 @@ fn apply_mutation(
     };
     if request.users
         && value.as_ref().is_some_and(|v| {
+            let target = clean_name(v["userName"].as_str().unwrap_or_default());
             state.users.iter().any(|(other, u)| {
-                *other != id
-                    && clean_name(u["userName"].as_str().unwrap_or_default())
-                        == clean_name(v["userName"].as_str().unwrap_or_default())
+                *other != id && equals_cleaned(u["userName"].as_str().unwrap_or_default(), &target)
             })
         })
     {
@@ -2363,5 +2440,166 @@ mod tests {
         )
         .unwrap();
         assert_eq!(legacy.users.len(), 1);
+    }
+
+    #[test]
+    fn validate_size_patch_add_and_equals_cleaned_match_semantics_including_unicode() {
+        // 1. `validate_with` byte bound via `try_json_len` matches `serde_json::to_vec().len()`
+        //    at exact 1 MiB and 1 MiB + 1 boundaries, including multibyte UTF-8.
+        let mut group = json!({
+            "id": "g1",
+            "schemas": [GROUP_SCHEMA],
+            "displayName": "žluťoučký-kůň",
+            "members": []
+        });
+        let entry = json!({"value": "u0000000000000000000000000000000", "type": "User"});
+        // Grow just below 1 MiB.
+        let entry_bytes = serde_json::to_vec(&entry).unwrap().len() + 1;
+        let base_bytes = serde_json::to_vec(&group).unwrap().len();
+        let count = (1024 * 1024 - base_bytes - 64) / entry_bytes;
+        let members = group["members"].as_array_mut().unwrap();
+        for _ in 0..count {
+            members.push(entry.clone());
+        }
+        // Pad displayName to land on exact 1 MiB (1_048_576 bytes).
+        let current = serde_json::to_vec(&group).unwrap().len();
+        let pad = 1024 * 1024 - current;
+        let name = format!(
+            "{}{}",
+            group["displayName"].as_str().unwrap(),
+            "a".repeat(pad)
+        );
+        group["displayName"] = Value::String(name);
+        assert_eq!(
+            fyrr_core::limits::try_json_len(&group).unwrap(),
+            serde_json::to_vec(&group).unwrap().len()
+        );
+        assert_eq!(serde_json::to_vec(&group).unwrap().len(), 1024 * 1024);
+        assert!(validate_with(&group, false, false).is_ok());
+
+        // One extra byte exceeds 1 MiB -> 413 tooLarge.
+        let mut over = group.clone();
+        let over_name = format!("{}b", over["displayName"].as_str().unwrap());
+        over["displayName"] = Value::String(over_name);
+        assert_eq!(serde_json::to_vec(&over).unwrap().len(), 1024 * 1024 + 1);
+        let err = validate_with(&over, false, false).unwrap_err();
+        assert_eq!((err.status, err.kind), (413, "tooLarge"));
+
+        // 2. `PATCH add` deduplicates in O(M+A) preserving exact order, including
+        //    object key-order differences, duplicates within `additions`, and non-ASCII.
+        let mut existing_members: Vec<Value> = (0..2_000)
+            .map(|i| json!({"value": format!("u-{i:04}"), "type": "User"}))
+            .collect();
+        existing_members.push(json!({"value": "ž-user", "type": "User"}));
+        let group_res = normalize(
+            &json!({
+                "schemas": [GROUP_SCHEMA],
+                "displayName": "team-ž",
+                "members": existing_members
+            }),
+            false,
+            "g-patch",
+        )
+        .unwrap();
+        // Note reversed key order `{"type": "User", "value": ...}` for an existing member!
+        let mut additions = vec![
+            json!({"type": "User", "value": "u-0000"}),
+            json!({"value": "new-1", "type": "User"}),
+            json!({"type": "User", "value": "ž-user"}),
+            json!({"type": "User", "value": "new-1"}),
+            json!({"value": "new-ž", "type": "User"}),
+        ];
+        for i in 0..500 {
+            additions.push(json!({"value": format!("u-{i:04}"), "type": "User"}));
+        }
+        let patched = patch(
+            &group_res,
+            &json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{"op": "add", "path": "members", "value": additions}]
+            }),
+            false,
+        )
+        .unwrap();
+        let got_members = patched["members"].as_array().unwrap();
+        assert_eq!(got_members.len(), 2_003);
+        assert_eq!(
+            got_members[2_001],
+            json!({"type": "User", "value": "new-1"})
+        );
+        assert_eq!(
+            got_members[2_002],
+            json!({"type": "User", "value": "new-ž"})
+        );
+
+        // 3. `equals_cleaned` matches `clean_name(a) == clean_name(b)` on ASCII,
+        //    Unicode whitespace, multi-char case folding (`İ`), sharp S (`ẞ`/`ß`),
+        //    and context-sensitive Greek final sigma (`ΟΔΥΣΣΕΥΣ` -> `οδυσσευς`).
+        let samples = [
+            "",
+            "   \t\u{2003}",
+            "ada@example.test",
+            "Ada@EXAMPLE.TEST",
+            " \u{00a0}Ada@EXAMPLE.TEST\u{2003} ",
+            "ådå@example.test",
+            "ÅDÅ@EXAMPLE.TEST",
+            "  Žluťoučký@EXAMPLE.TEST ",
+            "žluťoučký@example.test",
+            "İ@example.test",
+            "i\u{0307}@example.test",
+            "ẞ@example.test",
+            "ß@example.test",
+            "ss@example.test",
+            "ΟΔΥΣΣΕΥΣ@example.test",
+            "οδυσσευς@example.test",
+            "οδυσσευσ@example.test",
+            "Σ@example.test",
+            "σ@example.test",
+            "ς@example.test",
+        ];
+        for a in samples {
+            for b in samples {
+                let cleaned_b = clean_name(b);
+                assert_eq!(
+                    equals_cleaned(a, &cleaned_b),
+                    clean_name(a) == cleaned_b,
+                    "mismatch for raw={a:?} vs target={b:?}"
+                );
+            }
+        }
+
+        // End-to-end uniqueness conflict across Unicode case variants.
+        let mut state = ScimState::default();
+        changed_value(apply_mutation(
+            &mut state,
+            &post_user(
+                json!({"schemas": [USER_SCHEMA], "userName": "ΟΔΥΣΣΕΥΣ@example.test"}),
+                None,
+            ),
+            1,
+            None,
+        ));
+        let dup_sigma = apply_mutation(
+            &mut state,
+            &post_user(
+                json!({"schemas": [USER_SCHEMA], "userName": "οδυσσευς@EXAMPLE.TEST", "displayName": "dup"}),
+                None,
+            ),
+            2,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!((dup_sigma.status, dup_sigma.kind), (409, "uniqueness"));
+        // Non-final sigma spelling is distinct under `str::to_lowercase`.
+        changed_value(apply_mutation(
+            &mut state,
+            &post_user(
+                json!({"schemas": [USER_SCHEMA], "userName": "οδυσσευσ@example.test"}),
+                None,
+            ),
+            2,
+            None,
+        ));
     }
 }
