@@ -140,7 +140,11 @@ impl Carried {
                     )
                     .await
                 {
-                    Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
+                    Ok(_)
+                    | Err(
+                        object_store::Error::AlreadyExists { .. }
+                        | object_store::Error::Precondition { .. },
+                    ) => {}
                     Err(error) => return Err(error.into()),
                 }
             } else {
@@ -608,5 +612,48 @@ mod tests {
                 "{kind:?} {fixed:?}: {gate:?}"
             );
         }
+    }
+
+    /// S3 stores may answer `PutMode::Create` on an existing object with HTTP 412
+    /// (`Precondition`) instead of `AlreadyExists`; carrying grants accepts both
+    /// and verifies the stored bytes on readback.
+    #[tokio::test]
+    async fn carried_grants_write_accepts_precondition_on_existing_object() {
+        let config = destination();
+        let envelope: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let bytes = write_contract(&envelope);
+        let digest = digest_json(&envelope, Json::Contract);
+        let object = format!("grants/1-{}.json", &digest[7..]);
+        let input = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "permissions:chat".into(),
+            object: object.clone(),
+            digest,
+            read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
+        };
+        let root = Path::from("namespaces/copied");
+        let path = Path::from(format!("{root}/{object}"));
+        let source = object_store::memory::InMemory::new();
+        source.put(&path, bytes.clone().into()).await.unwrap();
+        let dest_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        dest_inner.put(&path, bytes.into()).await.unwrap();
+        let dest = fyrr_reader::storage::hooked::Hooked::new(dest_inner).on_put(
+            |_inner, location, _payload, _options| async move {
+                Err(object_store::Error::Precondition {
+                    path: location.to_string(),
+                    source: "HTTP 412".into(),
+                })
+            },
+        );
+        let carried = Carried::checked(&config, &source, &root, vec![input])
+            .await
+            .unwrap();
+        carried
+            .write((&config, &source, &root), (&config, &dest, &root))
+            .await
+            .unwrap();
     }
 }

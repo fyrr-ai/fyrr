@@ -707,7 +707,7 @@ pub(crate) async fn cleanup_held(
         };
         if kept
             || retired.len() as u64 >= fyrr_reader::storage::group_max_rows()
-            || crate::maintenance::age(held.created_at).is_some_and(|age| age < MAX_ENVELOPE_AGE)
+            || crate::maintenance::age(held.created_at).is_none_or(|age| age < MAX_ENVELOPE_AGE)
         {
             members.extend(held.members);
             continue;
@@ -985,5 +985,87 @@ mod tests {
             serde_json::to_vec(&result).unwrap(),
         )
         .unwrap();
+    }
+
+    /// Forward clock skew on a worker must not cause `cleanup_held` to delete an
+    /// envelope whose `created_at` is in the future, while still deleting one
+    /// older than `MAX_ENVELOPE_AGE`.
+    #[tokio::test]
+    async fn cleanup_held_keeps_future_skewed_envelopes() {
+        let (config, root) = crate::lease::tests::created("clock-skew-envelopes").await;
+        let lease = crate::lease::LeaseGuard::acquire(&config).await.unwrap();
+        let (store, ns) = namespace_store(&config).unwrap();
+        let base: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        let make = |seq: u64, created_at: chrono::DateTime<Utc>| {
+            let mut env = base.clone();
+            env.namespace = config.namespace.name.clone();
+            env.sequence = seq;
+            env.created_at = created_at;
+            env.envelope_id = leased_envelope_id(
+                &env.namespace,
+                &env.source_id,
+                env.kind,
+                env.sequence,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            env
+        };
+        let now = fyrr_core::clock::now();
+        let future_env = make(1, now + chrono::Duration::minutes(10));
+        let old_env = make(
+            2,
+            now - chrono::Duration::from_std(MAX_ENVELOPE_AGE).unwrap()
+                - chrono::Duration::minutes(1),
+        );
+        let watermark_env = make(3, now);
+        let future_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", future_env.envelope_id));
+        let old_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", old_env.envelope_id));
+        let watermark_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", watermark_env.envelope_id));
+        store
+            .put(&future_path, write_contract(&future_env).into())
+            .await
+            .unwrap();
+        store
+            .put(&old_path, write_contract(&old_env).into())
+            .await
+            .unwrap();
+        store
+            .put(&watermark_path, write_contract(&watermark_env).into())
+            .await
+            .unwrap();
+        let mut head = lease.head().await.unwrap();
+        head.rejected_envelope_ids = vec![
+            future_env.envelope_id,
+            old_env.envelope_id,
+            watermark_env.envelope_id,
+        ];
+        lease.publish(head).await.unwrap();
+
+        let (deleted, _) = cleanup_held(&config, &lease).await.unwrap();
+        assert_eq!(deleted, 1);
+        assert!(
+            store.head(&future_path).await.is_ok(),
+            "future-skewed envelope must not be deleted"
+        );
+        assert!(
+            store.head(&old_path).await.is_err(),
+            "expired envelope must be deleted"
+        );
+        lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
