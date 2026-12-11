@@ -539,33 +539,52 @@ async fn turn_held(
     }
     // What this turn writes is compacted, too: nothing else is written meanwhile.
     let mut written = None;
+    // Once `purge_denied` finds no denied rows in this turn, our own compaction
+    // rewrites cannot introduce any; re-check immediately if authorization drains
+    // or the served head/policy moves unexpectedly.
+    let mut purged_at: Option<(
+        Option<fyrr_core::publication::ContentPointer>,
+        GenerationPointer,
+    )> = None;
     while !run.compacted {
-        let head = boundary(config, lease, log_read).await?;
+        let drained = commit::drain_authorization(config, lease, log_read).await?;
+        let head = lease.head().await?;
         if head.content.is_none() {
             break;
         }
+        if drained > 0
+            || purged_at
+                .as_ref()
+                .is_none_or(|(content, policy)| *content != head.content || *policy != head.policy)
+        {
+            purged_at = None;
+        }
         let mut dataset = pinned(config, &head).await?;
-        let most = (PURGE_ROOTS >> run.purge_narrowed).max(1);
-        let purge = purge_denied(config, lease, &head, &mut dataset, most);
-        match within_step(config, purge).await {
-            Ok(true) => {
-                if turn.step() {
-                    return Ok(Outcome::GoesOn);
+        if purged_at.is_none() {
+            let most = (PURGE_ROOTS >> run.purge_narrowed).max(1);
+            let purge = purge_denied(config, lease, &head, &mut dataset, most);
+            match within_step(config, purge).await {
+                Ok(true) => {
+                    if turn.step() {
+                        return Ok(Outcome::GoesOn);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Ok(false) => {}
-            // Fewer roots fit; one that does not fails the run, as it did alone. The attempt
-            // was a step: a write that waits goes first at the same boundaries as before.
-            Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
-                command_recover(config, lease, run, log_read).await?;
-                run.purge_narrowed += 1;
-                if turn.step() {
-                    return Ok(Outcome::GoesOn);
+                Ok(false) => {
+                    purged_at = Some((head.content.clone(), head.policy.clone()));
                 }
-                continue;
+                // Fewer roots fit; one that does not fails the run, as it did alone. The attempt
+                // was a step: a write that waits goes first at the same boundaries as before.
+                Err(WriterError::MaintenanceStepDeadline) if most > 1 => {
+                    command_recover(config, lease, run, log_read).await?;
+                    run.purge_narrowed += 1;
+                    if turn.step() {
+                        return Ok(Outcome::GoesOn);
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         }
         let newest = newest_fragment(&dataset);
         let written = *written.get_or_insert(newest);
@@ -576,7 +595,13 @@ async fn turn_held(
         let most = if run.narrow { 1 } else { INDEX_SEGMENT_LIMIT };
         let step = Box::pin(compact_step(config, lease, dataset, head, &old, true, most));
         match within_step(config, step).await {
-            Ok(true) => run.compaction_steps += 1,
+            Ok(true) => {
+                run.compaction_steps += 1;
+                if purged_at.is_some() {
+                    let after = lease.head().await?;
+                    purged_at = Some((after.content, after.policy));
+                }
+            }
             Ok(false) => {
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
@@ -586,12 +611,14 @@ async fn turn_held(
             // gets past the compaction wherever those fit.
             Err(WriterError::MaintenanceStepDeadline) if !run.narrow => {
                 command_recover(config, lease, run, log_read).await?;
+                purged_at = None;
                 run.narrow = true;
             }
             // A join is optional: the merges and the cleanup do not wait for it. Deleted rows must
             // leave storage, so a run that cannot rewrite their fragment does not complete.
             Err(WriterError::MaintenanceStepDeadline) if !deletions => {
                 command_recover(config, lease, run, log_read).await?;
+                purged_at = None;
                 run.compacted = true;
                 (run.join, run.joins) = (false, None);
             }
@@ -916,7 +943,7 @@ mod purge_tests {
                 &config,
                 &dataset,
                 &config.sources[0],
-                &"root".into(),
+                &["root".into()],
                 &mut steps,
             )
             .await
@@ -925,7 +952,530 @@ mod purge_tests {
             let rows: usize = (left.iter()).map(|f| f.physical_rows.unwrap()).sum();
             assert_eq!(rows, kept, "{readable:?}");
         }
+
+        // Batched multi-root purge: handles non-ASCII and single-quote root IDs,
+        // keeps admitted rows for partially-readable roots, emits markers for
+        // wholly-unreadable sync and fixed roots, and fails when a root is absent.
+        std::fs::remove_dir_all(&directory).ok();
+        let multi_config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='purge'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='one'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n\
+             [[sources]]\nid='fixed-denied'\ntype='test'\npermissions='fixed'\nreaders=[]\n",
+            directory.display()
+        ))
+        .unwrap()
+        .config;
+        let make_row = |source: &str, root: &str, readers: &[&str], rev: &str| {
+            let state = apply::DocumentState {
+                revision: Some(rev.into()),
+                ..apply::DocumentState::default()
+            };
+            let row = apply::marker_row(
+                multi_config.embedding.dimensions,
+                multi_config.namespace.settings.dense_element,
+                source,
+                root,
+                &state,
+            )
+            .unwrap();
+            let r: Vec<String> = readers.iter().map(|s| (*s).to_owned()).collect();
+            let readers_col = prepare::string_lists(std::iter::once(&r[..]));
+            let set: [(&str, ArrayRef); 2] = [
+                ("source_id", Arc::new(StringArray::from(vec![source]))),
+                ("readers", Arc::new(readers_col)),
+            ];
+            let mut columns = row.columns().to_vec();
+            for (name, column) in set {
+                columns[row.schema().index_of(name).unwrap()] = column;
+            }
+            RecordBatch::try_new(row.schema(), columns).unwrap()
+        };
+        let r_partial = "root'é-partial".to_owned();
+        let r_denied = "root'é-denied".to_owned();
+        let r_fixed = "root'é-fixed".to_owned();
+        let batch_rows = vec![
+            make_row("one", &r_partial, &[], "rev-p"),
+            make_row("one", &r_partial, &["tok:a"], "rev-p"),
+            make_row("one", &r_denied, &[], "rev-d"),
+            make_row("one", &r_denied, &[], "rev-d"),
+            make_row("fixed-denied", &r_fixed, &["tok:a"], "rev-f"),
+        ];
+        let schema = batch_rows[0].schema();
+        let combined = arrow_select::concat::concat_batches(&schema, &batch_rows).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(combined)], schema),
+            directory.join("batched").to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut steps = apply::Steps::default();
+        purged(
+            &multi_config,
+            &dataset,
+            &multi_config.sources[0],
+            &[r_partial.clone(), r_denied.clone()],
+            &mut steps,
+        )
+        .await
+        .unwrap();
+        let left = steps.finish(&multi_config).await.unwrap();
+        let total: usize = left.iter().map(|f| f.physical_rows.unwrap()).sum();
+        assert_eq!(total, 2, "1 admitted row for partial + 1 marker for denied");
+
+        // Fixed source projects only root_id/metadata_json and emits a marker even
+        // when stored rows had readers.
+        let mut fixed_steps = apply::Steps::default();
+        purged(
+            &multi_config,
+            &dataset,
+            &multi_config.sources[1],
+            std::slice::from_ref(&r_fixed),
+            &mut fixed_steps,
+        )
+        .await
+        .unwrap();
+        let fixed_left = fixed_steps.finish(&multi_config).await.unwrap();
+        let fixed_total: usize = fixed_left.iter().map(|f| f.physical_rows.unwrap()).sum();
+        assert_eq!(
+            fixed_total, 1,
+            "fixed source emits one content_purged marker"
+        );
+
+        // Missing root fails cleanly with ChangedRowsInvalid.
+        let mut missing_steps = apply::Steps::default();
+        assert_eq!(
+            purged(
+                &multi_config,
+                &dataset,
+                &multi_config.sources[0],
+                &[r_denied, "missing-root".into()],
+                &mut missing_steps,
+            )
+            .await
+            .unwrap_err(),
+            WriterError::ChangedRowsInvalid
+        );
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// Within one `turn_held` compaction loop, `purge_denied` runs once across
+    /// consecutive compaction iterations when no authorization envelope drains,
+    /// and re-runs immediately on the next iteration when a permission
+    /// revocation envelope arrives and drains mid-loop.
+    #[tokio::test]
+    async fn compaction_loop_skips_redundant_purge_until_authorization_drains() {
+        use object_store::ObjectStoreExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let (_, root) = crate::lease::tests::local_config("compaction-purge-skip");
+        let mut config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='compaction-purge-skip'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [[sources]]\nid='one'\ntype='test'\npermissions='sync'\n\
+             [sources.intervals]\npermissions='5m'\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+
+        let (store, ns) = namespace_store(&config).unwrap();
+        // Seed two published fragments, each with a deletion so `run.narrow = true`
+        // performs two compaction iterations in one `turn_held` pass.
+        let make_row = |root_id: &str, readers: &[&str]| {
+            let state = apply::DocumentState {
+                revision: Some("r1".into()),
+                publication_sequence: 1,
+                permission: Some(apply::PermissionState {
+                    revision: Some("p1".into()),
+                    readers: readers.iter().map(|s| (*s).to_owned()).collect(),
+                    containers: Vec::new(),
+                }),
+                ..apply::DocumentState::default()
+            };
+            let row = apply::marker_row(
+                config.embedding.dimensions,
+                config.namespace.settings.dense_element,
+                "one",
+                root_id,
+                &state,
+            )
+            .unwrap();
+            let r: Vec<String> = readers.iter().map(|s| (*s).to_owned()).collect();
+            let readers_col = prepare::string_lists(std::iter::once(&r[..]));
+            let set: [(&str, ArrayRef); 3] = [
+                ("source_id", Arc::new(StringArray::from(vec!["one"]))),
+                (
+                    "searchable_text",
+                    Arc::new(StringArray::from(vec!["hello"])),
+                ),
+                ("readers", Arc::new(readers_col)),
+            ];
+            let mut fields: Vec<_> = row.schema().fields().iter().cloned().collect();
+            let mut columns = row.columns().to_vec();
+            for (name, column) in set {
+                columns[row.schema().index_of(name).unwrap()] = column;
+            }
+            for (name, kind) in &config.namespace.settings.attributes {
+                let dt = kind.arrow_type();
+                columns.push(arrow_array::new_null_array(&dt, 1));
+                fields.push(Arc::new(arrow_schema::Field::new(name, dt, true)));
+            }
+            RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns).unwrap()
+        };
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut work = lineage(&lease, &head);
+        let uri = fyrr_reader::storage::dataset_uri(&config);
+        let frag0 = arrow_select::concat::concat_batches(
+            &make_row("keep-0", &["tok:a"]).schema(),
+            &[
+                make_row("keep-0", &["tok:a"]),
+                make_row("del-0", &["tok:a"]),
+            ],
+        )
+        .unwrap();
+        let frag1 = arrow_select::concat::concat_batches(
+            &frag0.schema(),
+            &[
+                make_row("keep-1", &["tok:a"]),
+                make_row("del-1", &["tok:a"]),
+            ],
+        )
+        .unwrap();
+        let schema = frag0.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(frag0)], schema.clone()),
+            uri.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        commit::record_transaction(&dataset, &mut work, 0)
+            .await
+            .unwrap();
+        let before = dataset.version().version;
+        dataset
+            .append(RecordBatchIterator::new([Ok(frag1)], schema), None)
+            .await
+            .unwrap();
+        commit::record_transaction(&dataset, &mut work, before)
+            .await
+            .unwrap();
+        let vec_params = commit::vector_index_params(4, 1, 16, Default::default());
+        let scalar_params = lance_index::scalar::ScalarIndexParams::default();
+        let fts_params = lance_index::scalar::InvertedIndexParams::default().num_workers(1);
+        for (col, name, kind) in [
+            ("vector", "vector_idx", lance_index::IndexType::Vector),
+            ("readers", "readers_idx", lance_index::IndexType::LabelList),
+            ("record_id", "record_id_idx", lance_index::IndexType::BTree),
+            ("root_id", "root_id_idx", lance_index::IndexType::BTree),
+            ("source_id", "source_id_idx", lance_index::IndexType::Bitmap),
+            (
+                "source_uri",
+                "source_uri_idx",
+                lance_index::IndexType::BTree,
+            ),
+            (
+                "source_type",
+                "source_type_idx",
+                lance_index::IndexType::Bitmap,
+            ),
+            ("project", "project_idx", lance_index::IndexType::Bitmap),
+            ("author", "author_idx", lance_index::IndexType::Bitmap),
+            (
+                "updated_at",
+                "updated_at_idx",
+                lance_index::IndexType::BTree,
+            ),
+            (
+                "attributes",
+                "attributes_idx",
+                lance_index::IndexType::LabelList,
+            ),
+            (
+                "searchable_text",
+                "fts_idx",
+                lance_index::IndexType::Inverted,
+            ),
+        ] {
+            let params: &dyn lance_index::IndexParams = match name {
+                "vector_idx" => &vec_params,
+                "fts_idx" => &fts_params,
+                _ => &scalar_params,
+            };
+            let before = dataset.version().version;
+            dataset
+                .create_index(&[col], kind, Some(name.into()), params, true)
+                .await
+                .unwrap();
+            commit::record_transaction(&dataset, &mut work, before)
+                .await
+                .unwrap();
+        }
+        commit::build_attribute_indexes(
+            &config,
+            &lease,
+            &mut dataset,
+            &mut work,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let before = dataset.version().version;
+        dataset
+            .delete("root_id IN ('del-0', 'del-1')")
+            .await
+            .unwrap();
+        commit::record_transaction(&dataset, &mut work, before)
+            .await
+            .unwrap();
+        publish(&config, &lease, &dataset, head, work, false, false, None)
+            .await
+            .unwrap();
+
+        // Case 1: two compaction iterations in one turn with no authorization drain ->
+        // `purge_denied` runs only once (iteration 1), not on iteration 2 or 3.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut run = Run {
+            incarnation: lease.head().await.unwrap().incarnation,
+            full: true,
+            verified: true,
+            narrow: true,
+            cleanup: 3,
+            ..Run::default()
+        };
+        let mut log_read = commit::Read::default();
+        let mut no_waits = || false;
+        let mut turn = Boundaries {
+            began: tokio::time::Instant::now(),
+            first: Duration::ZERO,
+            one_step: false,
+            steps: 0,
+            waits: &mut no_waits,
+        };
+        let outcome = purge::PURGE_DENIED_CALLS
+            .scope(calls.clone(), async {
+                Box::pin(turn_held(
+                    &config,
+                    &lease,
+                    &mut run,
+                    &mut turn,
+                    &mut log_read,
+                ))
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(run.compaction_steps, 2);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "compaction loop must not re-run purge_denied when no authorization drained"
+        );
+        lease.release().await.unwrap();
+
+        // Case 2: seed two more fragments with deletions and inject a permissions
+        // revocation envelope for `keep-3` right when iteration 1's `compact_step`
+        // publishes. Iteration 2 must drain it and immediately re-run `purge_denied`.
+        let mut lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut work = lineage(&lease, &head);
+        let mut dataset = pinned(&config, &head).await.unwrap();
+        let extra0_row = make_row("keep-2", &["tok:a"]);
+        let schema = extra0_row.schema();
+        let extra0 = arrow_select::concat::concat_batches(
+            &schema,
+            &[extra0_row, make_row("del-2", &["tok:a"])],
+        )
+        .unwrap();
+        let extra1 = arrow_select::concat::concat_batches(
+            &schema,
+            &[
+                make_row("keep-3", &["tok:a"]),
+                make_row("del-3", &["tok:a"]),
+            ],
+        )
+        .unwrap();
+        let before = dataset.version().version;
+        dataset
+            .append(RecordBatchIterator::new([Ok(extra0)], schema.clone()), None)
+            .await
+            .unwrap();
+        commit::record_transaction(&dataset, &mut work, before)
+            .await
+            .unwrap();
+        let before = dataset.version().version;
+        dataset
+            .append(RecordBatchIterator::new([Ok(extra1)], schema), None)
+            .await
+            .unwrap();
+        commit::record_transaction(&dataset, &mut work, before)
+            .await
+            .unwrap();
+        let before = dataset.version().version;
+        dataset
+            .delete("root_id IN ('del-2', 'del-3')")
+            .await
+            .unwrap();
+        commit::record_transaction(&dataset, &mut work, before)
+            .await
+            .unwrap();
+        append_indexes(&config, &lease, &mut dataset, &mut work)
+            .await
+            .unwrap();
+        publish(&config, &lease, &dataset, head, work, false, false, None)
+            .await
+            .unwrap();
+
+        let mut revoke: fyrr_core::envelope::PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/prepared-envelope/permissions.json"
+        ))
+        .unwrap();
+        revoke.namespace.clone_from(&config.namespace.name);
+        revoke.source_id = "one".into();
+        revoke.sequence = 1;
+        revoke.lease_generation = 1;
+        revoke.created_at = fyrr_core::clock::now();
+        revoke.previous = None;
+        revoke.cursor.start = None;
+        revoke.cursor.end = "c1".into();
+        revoke.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &revoke.namespace,
+            &revoke.source_id,
+            revoke.kind,
+            revoke.sequence,
+            revoke.rejection_generation,
+            revoke.cursor.start.as_deref(),
+            revoke.lease_generation,
+        );
+        if let fyrr_core::envelope::EnvelopePayload::Permissions(payload) = &mut revoke.payload {
+            payload.complete_read = true;
+            payload.container_grants.clear();
+            payload.documents.truncate(1);
+            payload.documents[0].root_id = "keep-3".into();
+            payload.documents[0].permission_revision = "p2".into();
+            payload.documents[0].readers.clear();
+            payload.documents[0].containers.clear();
+        }
+        let revoke_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", revoke.envelope_id));
+        let revoke_bytes = fyrr_core::write_contract(&revoke);
+        let mut revoke_cursor: fyrr_core::connector::CursorState = serde_json::from_str(
+            include_str!("../../../fixtures/contracts/connector-cursor/cursor.json"),
+        )
+        .unwrap();
+        revoke_cursor.namespace.clone_from(&config.namespace.name);
+        revoke_cursor.source_id = "one".into();
+        revoke_cursor.kind = fyrr_core::connector::SyncKind::Permissions;
+        revoke_cursor.cursor = Some("c1".into());
+        revoke_cursor.sequence = revoke.sequence;
+        revoke_cursor.rejection_generation = revoke.rejection_generation;
+        revoke_cursor.lease = None;
+        revoke_cursor.last = Some(fyrr_core::connector::LastEnvelope {
+            sequence: revoke.sequence,
+            id: revoke.envelope_id.clone(),
+        });
+        let cursor_path = ns.clone().join("cursors").join("one-permissions.json");
+        let cursor_bytes = fyrr_core::write_contract(&revoke_cursor);
+        let injected = Arc::new(AtomicBool::new(false));
+        let head_puts = Arc::new(AtomicUsize::new(0));
+        LeaseGuard::swap_store(&mut lease, |inner| {
+            let injected = injected.clone();
+            let head_puts = head_puts.clone();
+            let store = store.clone();
+            let revoke_path = revoke_path.clone();
+            let revoke_bytes = revoke_bytes.clone();
+            let cursor_path = cursor_path.clone();
+            let cursor_bytes = cursor_bytes.clone();
+            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_put(
+                move |inner, path, payload, options| {
+                    let injected = injected.clone();
+                    let head_puts = head_puts.clone();
+                    let store = store.clone();
+                    let revoke_path = revoke_path.clone();
+                    let revoke_bytes = revoke_bytes.clone();
+                    let cursor_path = cursor_path.clone();
+                    let cursor_bytes = cursor_bytes.clone();
+                    async move {
+                        let res = inner.put_opts(&path, payload, options).await;
+                        if res.is_ok()
+                            && path.as_ref().ends_with("/head.json")
+                            && head_puts.fetch_add(1, Ordering::SeqCst) == 0
+                            && !injected.swap(true, Ordering::SeqCst)
+                        {
+                            store.put(&revoke_path, revoke_bytes.into()).await.unwrap();
+                            store.put(&cursor_path, cursor_bytes.into()).await.unwrap();
+                        }
+                        res
+                    }
+                },
+            ))
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut run = Run {
+            incarnation: lease.head().await.unwrap().incarnation,
+            full: true,
+            verified: true,
+            narrow: true,
+            cleanup: 3,
+            ..Run::default()
+        };
+        let mut log_read = commit::Read::default();
+        let mut no_waits = || false;
+        let mut turn = Boundaries {
+            began: tokio::time::Instant::now(),
+            first: Duration::ZERO,
+            one_step: false,
+            steps: 0,
+            waits: &mut no_waits,
+        };
+        let outcome = purge::PURGE_DENIED_CALLS
+            .scope(calls.clone(), async {
+                Box::pin(turn_held(
+                    &config,
+                    &lease,
+                    &mut run,
+                    &mut turn,
+                    &mut log_read,
+                ))
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert!(injected.load(Ordering::SeqCst));
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "drained authorization mid-compaction must re-run purge_denied immediately"
+        );
+        // Verify `keep-3` was purged to its state marker in that same turn.
+        let final_head = lease.head().await.unwrap();
+        let final_ds = pinned(&config, &final_head).await.unwrap();
+        let mut scan = final_ds.scan();
+        scan.filter(&apply::keys_filter("one", &["keep-3".into()]))
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            apply::strings(&batch, "source_id").unwrap().value(0),
+            apply::state_source("one")
+        );
+        assert!(apply::state(&batch, 0).unwrap().content_purged);
+
+        lease.release().await.unwrap();
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
