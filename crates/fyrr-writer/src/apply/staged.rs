@@ -2,7 +2,7 @@
 use super::strings;
 use crate::prepare::ObjectPin;
 use crate::{Result, WriterError};
-use arrow_array::{Array, FixedSizeListArray, RecordBatch};
+use arrow_array::{Array, FixedSizeListArray, Float16Array, Float32Array, RecordBatch};
 use futures::stream::BoxStream;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{
@@ -665,19 +665,73 @@ pub(crate) fn valid_vector(batch: &RecordBatch, row: usize, dimensions: u32) -> 
         .and_then(|a| a.as_any().downcast_ref::<FixedSizeListArray>())
         .ok_or(WriterError::ChangedRowsInvalid)?
         .value(row);
-    Ok(
-        fyrr_reader::embedding::stored_values(values.as_ref()).is_some_and(|values| {
-            values.len() == dimensions as usize
-                && values.iter().all(|v| v.is_finite())
-                && values.iter().any(|v| *v != 0.0)
-        }),
-    )
+    // What `stored_values` reads, checked in place: a copy of each row's values
+    // would cost an allocation per row.
+    if values.len() != dimensions as usize || values.null_count() > 0 {
+        return Ok(false);
+    }
+    let any = values.as_any();
+    Ok(if let Some(values) = any.downcast_ref::<Float16Array>() {
+        let values = values.values();
+        values.iter().all(|v| v.is_finite()) && values.iter().any(|v| v.to_f32() != 0.0)
+    } else if let Some(values) = any.downcast_ref::<Float32Array>() {
+        let values = values.values();
+        values.iter().all(|v| v.is_finite()) && values.iter().any(|v| *v != 0.0)
+    } else {
+        false
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lance::table::format::{DataFile, DeletionFile, DeletionFileType};
+
+    /// `valid_vector` agrees with the copy that `stored_values` makes, for f32 and
+    /// f16 rows that are valid, zero, not finite, null, out of f16's range or of
+    /// another length, in whole arrays and in slices that start past row 0.
+    #[test]
+    fn valid_vector_agrees_with_stored_values() {
+        use arrow_array::builder::{FixedSizeListBuilder, Float16Builder, Float32Builder};
+        use std::sync::Arc;
+        let rows: [&[Option<f32>]; 7] = [
+            &[Some(0.5), Some(0.0), Some(-1.0)],
+            &[Some(0.25), Some(-2.0), Some(0.0)],
+            &[Some(0.0), Some(-0.0), Some(0.0)],
+            &[Some(1.0), Some(f32::NAN), Some(1.0)],
+            &[Some(f32::INFINITY), Some(1.0), Some(1.0)],
+            &[Some(1.0), None, Some(1.0)],
+            &[Some(70000.0), Some(1.0), Some(1.0)],
+        ];
+        let mut f32s = FixedSizeListBuilder::new(Float32Builder::new(), 3);
+        let mut f16s = FixedSizeListBuilder::new(Float16Builder::new(), 3);
+        for row in rows {
+            for v in row {
+                f32s.values().append_option(*v);
+                f16s.values().append_option(v.map(half::f16::from_f32));
+            }
+            f32s.append(true);
+            f16s.append(true);
+        }
+        let (f32s, f16s) = (f32s.finish(), f16s.finish());
+        let arrays = [&f32s, &f16s].map(|a| [a.clone(), a.slice(1, rows.len() - 1)]);
+        for vectors in arrays.into_iter().flatten() {
+            let field = arrow_schema::Field::new("vector", vectors.data_type().clone(), true);
+            let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(vectors.clone())]).unwrap();
+            for dimensions in [2, 3] {
+                for row in 0..vectors.len() {
+                    let expected = fyrr_reader::embedding::stored_values(&vectors.value(row))
+                        .is_some_and(|values| {
+                            values.len() == dimensions as usize
+                                && values.iter().all(|v| v.is_finite())
+                                && values.iter().any(|v| *v != 0.0)
+                        });
+                    assert_eq!(valid_vector(&batch, row, dimensions), Ok(expected));
+                }
+            }
+        }
+    }
 
     /// Lance reads a staged fragment from the files its envelope bound, and from
     /// nothing else.

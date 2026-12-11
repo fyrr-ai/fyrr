@@ -101,8 +101,9 @@ pub(crate) async fn reconcile(
         .await
         .map_err(|_| WriterError::ChangedRowScanFailed)?
     {
+        let roots = strings(&batch, "root_id")?;
         for row in 0..batch.num_rows() {
-            let root = strings(&batch, "root_id")?.value(row);
+            let root = roots.value(row);
             let spared =
                 |delivered: &BTreeSet<String>| delivered.contains(&digest(root.as_bytes()));
             // A listed or delivered root, nearly every one, is kept without

@@ -1,0 +1,253 @@
+# #1212 item 1a: the steps a commit writes are sized per row from offsets and
+# widths, verification reads its columns once per batch, and a permissions change
+# deletes only the roots that have rows. An upsert of many multi-section documents
+# over stored ones, then a permissions change of stored roots and of roots with no
+# rows yet (their marker is written, nothing of theirs is deleted), then the first
+# content of those roots: rows, files, publications and served documents equal main's.
+# A group holds at most 200KiB: the upserts commit in several groups, and the
+# permission rewrite of 24 stored roots (96 rows) closes steps on bytes and writes
+# three fragments. A row sized differently from main changes `files=` and the
+# fragments (omitting the vector's bytes writes two). `section_readers` gives
+# each section a location: four sections without one are an invalid document.
+
+storage = ["local"]
+
+[fixture]
+documents = 2
+incremental_type = "incremental-unordered"
+config = { all = "[writer]\ndocument_max_bytes='16KiB'\n[writer.commit]\ngroup_max_bytes='200KiB'\n" }
+
+[[step]]
+name = "publish 48 documents"
+input = { epoch = 1, content = [[
+    { id = "d00", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d01", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d02", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d03", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d04", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d05", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d06", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d07", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d08", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d09", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d10", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d11", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d12", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d13", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d14", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d15", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d16", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d17", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d18", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d19", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d20", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d21", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d22", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d23", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d24", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d25", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d26", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d27", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d28", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d29", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d30", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d31", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d32", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d33", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d34", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d35", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d36", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d37", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d38", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d39", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d40", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d41", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d42", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d43", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d44", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d45", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d46", revision = "r1", texts = ["fixture document 0 part 0 r1", "fixture document 0 part 1 r1", "fixture document 0 part 2 r1", "fixture document 0 part 3 r1"], section_readers = [false, false, false, false] },
+    { id = "d47", revision = "r1", texts = ["fixture document 1 part 0 r1", "fixture document 1 part 1 r1", "fixture document 1 part 2 r1", "fixture document 1 part 3 r1"], section_readers = [false, false, false, false] },
+  ]], permissions = [[
+    { id = "d00", revision = "p1", readers = ["grp:group"] },
+    { id = "d01", revision = "p1", readers = ["grp:group"] },
+    { id = "d02", revision = "p1", readers = ["grp:group"] },
+    { id = "d03", revision = "p1", readers = ["grp:group"] },
+    { id = "d04", revision = "p1", readers = ["grp:group"] },
+    { id = "d05", revision = "p1", readers = ["grp:group"] },
+    { id = "d06", revision = "p1", readers = ["grp:group"] },
+    { id = "d07", revision = "p1", readers = ["grp:group"] },
+    { id = "d08", revision = "p1", readers = ["grp:group"] },
+    { id = "d09", revision = "p1", readers = ["grp:group"] },
+    { id = "d10", revision = "p1", readers = ["grp:group"] },
+    { id = "d11", revision = "p1", readers = ["grp:group"] },
+    { id = "d12", revision = "p1", readers = ["grp:group"] },
+    { id = "d13", revision = "p1", readers = ["grp:group"] },
+    { id = "d14", revision = "p1", readers = ["grp:group"] },
+    { id = "d15", revision = "p1", readers = ["grp:group"] },
+    { id = "d16", revision = "p1", readers = ["grp:group"] },
+    { id = "d17", revision = "p1", readers = ["grp:group"] },
+    { id = "d18", revision = "p1", readers = ["grp:group"] },
+    { id = "d19", revision = "p1", readers = ["grp:group"] },
+    { id = "d20", revision = "p1", readers = ["grp:group"] },
+    { id = "d21", revision = "p1", readers = ["grp:group"] },
+    { id = "d22", revision = "p1", readers = ["grp:group"] },
+    { id = "d23", revision = "p1", readers = ["grp:group"] },
+    { id = "d24", revision = "p1", readers = ["grp:group"] },
+    { id = "d25", revision = "p1", readers = ["grp:group"] },
+    { id = "d26", revision = "p1", readers = ["grp:group"] },
+    { id = "d27", revision = "p1", readers = ["grp:group"] },
+    { id = "d28", revision = "p1", readers = ["grp:group"] },
+    { id = "d29", revision = "p1", readers = ["grp:group"] },
+    { id = "d30", revision = "p1", readers = ["grp:group"] },
+    { id = "d31", revision = "p1", readers = ["grp:group"] },
+    { id = "d32", revision = "p1", readers = ["grp:group"] },
+    { id = "d33", revision = "p1", readers = ["grp:group"] },
+    { id = "d34", revision = "p1", readers = ["grp:group"] },
+    { id = "d35", revision = "p1", readers = ["grp:group"] },
+    { id = "d36", revision = "p1", readers = ["grp:group"] },
+    { id = "d37", revision = "p1", readers = ["grp:group"] },
+    { id = "d38", revision = "p1", readers = ["grp:group"] },
+    { id = "d39", revision = "p1", readers = ["grp:group"] },
+    { id = "d40", revision = "p1", readers = ["grp:group"] },
+    { id = "d41", revision = "p1", readers = ["grp:group"] },
+    { id = "d42", revision = "p1", readers = ["grp:group"] },
+    { id = "d43", revision = "p1", readers = ["grp:group"] },
+    { id = "d44", revision = "p1", readers = ["grp:group"] },
+    { id = "d45", revision = "p1", readers = ["grp:group"] },
+    { id = "d46", revision = "p1", readers = ["grp:group"] },
+    { id = "d47", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }, { id = "other", members = [] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit 48 documents"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "upsert 48 documents again"
+input = { epoch = 2, content = [[
+    { id = "d00", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d01", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d02", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d03", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d04", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d05", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d06", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d07", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d08", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d09", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d10", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d11", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d12", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d13", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d14", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d15", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d16", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d17", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d18", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d19", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d20", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d21", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d22", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d23", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d24", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d25", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d26", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d27", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d28", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d29", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d30", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d31", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d32", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d33", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d34", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d35", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d36", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d37", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d38", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d39", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d40", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d41", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d42", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d43", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d44", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d45", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d46", revision = "r2", texts = ["fixture document 0 part 0 r2", "fixture document 0 part 1 r2", "fixture document 0 part 2 r2", "fixture document 0 part 3 r2"], section_readers = [false, false, false, false] },
+    { id = "d47", revision = "r2", texts = ["fixture document 1 part 0 r2", "fixture document 1 part 1 r2", "fixture document 1 part 2 r2", "fixture document 1 part 3 r2"], section_readers = [false, false, false, false] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the upsert"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions of stored and absent roots"
+input = { epoch = 3, permissions = [[
+    { id = "d00", revision = "p2", readers = ["grp:other"] },
+    { id = "d01", revision = "p2", readers = ["grp:other"] },
+    { id = "d02", revision = "p2", readers = ["grp:other"] },
+    { id = "d03", revision = "p2", readers = ["grp:other"] },
+    { id = "d04", revision = "p2", readers = ["grp:other"] },
+    { id = "d05", revision = "p2", readers = ["grp:other"] },
+    { id = "d06", revision = "p2", readers = ["grp:other"] },
+    { id = "d07", revision = "p2", readers = ["grp:other"] },
+    { id = "d08", revision = "p2", readers = ["grp:other"] },
+    { id = "d09", revision = "p2", readers = ["grp:other"] },
+    { id = "d10", revision = "p2", readers = ["grp:other"] },
+    { id = "d11", revision = "p2", readers = ["grp:other"] },
+    { id = "d12", revision = "p2", readers = ["grp:other"] },
+    { id = "d13", revision = "p2", readers = ["grp:other"] },
+    { id = "d14", revision = "p2", readers = ["grp:other"] },
+    { id = "d15", revision = "p2", readers = ["grp:other"] },
+    { id = "d16", revision = "p2", readers = ["grp:other"] },
+    { id = "d17", revision = "p2", readers = ["grp:other"] },
+    { id = "d18", revision = "p2", readers = ["grp:other"] },
+    { id = "d19", revision = "p2", readers = ["grp:other"] },
+    { id = "d20", revision = "p2", readers = ["grp:other"] },
+    { id = "d21", revision = "p2", readers = ["grp:other"] },
+    { id = "d22", revision = "p2", readers = ["grp:other"] },
+    { id = "d23", revision = "p2", readers = ["grp:other"] },
+    { id = "new-a", revision = "p2", readers = ["grp:other"] },
+    { id = "new-b", revision = "p2", readers = ["grp:other"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the permissions"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "permissions of absent roots only"
+input = { epoch = 4, permissions = [[
+    { id = "new-c", revision = "p1", readers = ["grp:group"] },
+    { id = "new-d", revision = "p1", readers = ["grp:group"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit absent-only permissions"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "first content of the absent roots"
+input = { epoch = 5, content = [[
+    { id = "new-a", revision = "r1", texts = ["fixture document 0 new-a"] },
+    { id = "new-c", revision = "r1", texts = ["fixture document 1 new-c"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the first content"
+host = "commit"
+run = ["writer", "commit"]
