@@ -97,3 +97,7 @@ stop = "writer"
 [[expect]]
 match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 13 -> 12|first \| requests by kind GET dataset\.lance: 74 -> 73|seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 17 -> 16|seed \| requests by kind GET dataset\.lance: 59 -> 58)$'
 why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
+
+[[expect]]
+match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 15|seed \| requests by kind GET dataset\.lance: 58 -> 57)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -1,7 +1,9 @@
 //! The checks of what an envelope staged: its files, its table and its rows.
 use super::strings;
+use crate::prepare::ObjectPin;
 use crate::{Result, WriterError};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
+use futures::stream::BoxStream;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{
     ContentPayload, DocumentIntent, EnvelopePayload, FileRef, PreparedEnvelope,
@@ -9,9 +11,16 @@ use fyrr_core::envelope::{
 };
 use fyrr_reader::storage::namespace_store;
 use lance::Dataset;
+use lance::io::WrappingObjectStore;
 use lance::table::format::Fragment;
-use object_store::path::PathPart;
+use object_store::path::{Path, PathPart};
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
 
 /// What it means that the rows of `envelope` cannot be read now. That refuses no write
 /// of the API. A connector's envelope is refused and prepared again: it waits for days,
@@ -23,6 +32,22 @@ fn unread(envelope: &PreparedEnvelope, retry: bool) -> WriterError {
         false => WriterError::ChangedRowsInvalid,
     }
 }
+/// Parses every fragment of `payload` and checks that Lance reads only the
+/// files it bound: no other data file, no base path, no deletion file and no
+/// overlay. Reads nothing from storage.
+pub(crate) fn check_fragments(payload: &ContentPayload) -> Result<Vec<Fragment>> {
+    let mut fragments = Vec::with_capacity(payload.fragments.len());
+    for fragment in &payload.fragments {
+        let lance: Fragment = serde_json::from_value(fragment.lance_fragment.clone())
+            .map_err(|_| WriterError::ChangedRowsInvalid)?;
+        if !reads_only(&lance, &fragment.files) {
+            return Err(WriterError::ChangedRowsInvalid);
+        }
+        fragments.push(lance);
+    }
+    Ok(fragments)
+}
+
 /// The Lance fragments of `payload`, after checking that its files are those it
 /// bound and that Lance reads only them: no other data file, no base path, no
 /// deletion file and no overlay. The fragments are judged on their parsed
@@ -34,13 +59,8 @@ pub(crate) async fn verify_files(
     retry: bool,
 ) -> Result<Vec<Fragment>> {
     let (store, root) = namespace_store(config)?;
-    let mut fragments = Vec::with_capacity(payload.fragments.len());
+    let fragments = check_fragments(payload)?;
     for fragment in &payload.fragments {
-        let lance: Fragment = serde_json::from_value(fragment.lance_fragment.clone())
-            .map_err(|_| WriterError::ChangedRowsInvalid)?;
-        if !reads_only(&lance, &fragment.files) {
-            return Err(WriterError::ChangedRowsInvalid);
-        }
         let paths: Vec<_> = fragment
             .files
             .iter()
@@ -57,7 +77,6 @@ pub(crate) async fn verify_files(
         if files != fragment.files || fragment.digest != binding {
             return Err(WriterError::ChangedRowsInvalid);
         }
-        fragments.push(lance);
     }
     Ok(fragments)
 }
@@ -93,52 +112,490 @@ pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -
     }
     Ok(())
 }
+/// Single shared unlinked scratch file for one commit batch's staged byte
+/// copies, so verifying many envelopes holds at most one file descriptor total.
+#[derive(Debug, Default)]
+pub(crate) struct StagedScratch {
+    file: Option<Arc<std::fs::File>>,
+    next_offset: u64,
+}
+
+impl StagedScratch {
+    async fn file(&mut self, config: &Config) -> Result<Arc<std::fs::File>> {
+        if let Some(file) = &self.file {
+            return Ok(file.clone());
+        }
+        let scratch_config = config.clone();
+        let file =
+            tokio::task::spawn_blocking(move || crate::scratch::unlinked_file(&scratch_config))
+                .await
+                .map_err(|_| crate::scratch::ERROR)?
+                .map_err(|_| crate::scratch::ERROR)?;
+        let file = Arc::new(file);
+        self.file = Some(file.clone());
+        Ok(file)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_file(file: std::fs::File) -> Self {
+        Self {
+            file: Some(Arc::new(file)),
+            next_offset: 0,
+        }
+    }
+}
+
+/// Verified staged file pin: maps a content-addressed virtual Lance path back
+/// to the real storage location together with the exact object identity and
+/// byte slice in the commit's shared unlinked scratch copy.
+#[derive(Debug)]
+struct PinnedFile {
+    real_location: Path,
+    pin: ObjectPin,
+    verified: Arc<std::fs::File>,
+    copy_offset: u64,
+}
+
+/// Staged Lance fragments together with per-file version pins and verified byte
+/// slices captured by the `GET` that checked their digests. Each fragment's
+/// data-file path is aliased to `<digest-hex>..<name>` (which `staged_name`
+/// rejects, keeping the virtual namespace strictly disjoint from real staged
+/// files) so Lance's session `FileMetadataCache` cannot serve metadata cached
+/// from another version of the same storage path, while [`PinnedReads`]
+/// translates requests back to the real storage path and verifies metadata and
+/// bytes on every read.
+#[derive(Debug)]
+pub(crate) struct VerifiedFragments {
+    fragments: Vec<Fragment>,
+    pins: BTreeMap<Path, PinnedFile>,
+}
+
+/// Verifies `payload`'s staged files through `dataset`'s own `ObjectStore` and
+/// returns aliased fragments along with each file's `(e_tag, version, size)`
+/// pin and verified slice inside `scratch`. Returns [`crate::scratch::ERROR`]
+/// on any local scratch failure (so callers retry rather than rejecting a
+/// valid connector envelope).
+pub(crate) async fn verify_files_in(
+    config: &Config,
+    dataset: &Dataset,
+    envelope: &PreparedEnvelope,
+    payload: &ContentPayload,
+    retry: bool,
+    scratch: &mut StagedScratch,
+) -> Result<VerifiedFragments> {
+    let mut fragments = check_fragments(payload)?;
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(|_| unread(envelope, retry))?
+        .inner
+        .clone();
+    let data_dir = dataset.data_dir();
+    let mut pins: BTreeMap<Path, PinnedFile> = BTreeMap::new();
+    for (lance_fragment, fragment) in fragments.iter_mut().zip(&payload.fragments) {
+        let mut files = Vec::with_capacity(fragment.files.len());
+        let mut bound = Vec::new();
+        let mut verified_files = Vec::with_capacity(fragment.files.len());
+        for file in &fragment.files {
+            let Some(name) = staged_name(&file.path) else {
+                return Err(WriterError::ChangedRowsInvalid);
+            };
+            let real_location = data_dir.clone().join(name);
+            let copy_file = scratch.file(config).await?;
+            let copy_offset = scratch.next_offset;
+            let (file_digest, size_bytes, pin) = crate::prepare::streamed_digest_pinned(
+                store.as_ref(),
+                &real_location,
+                Some((copy_file.clone(), copy_offset)),
+            )
+            .await
+            .map_err(|error| match error {
+                object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
+                object_store::Error::Generic { store, .. }
+                    if store == crate::prepare::SCRATCH_COPY_STORE =>
+                {
+                    crate::scratch::ERROR
+                }
+                _ => unread(envelope, retry),
+            })?;
+            scratch.next_offset = copy_offset
+                .checked_add(size_bytes)
+                .ok_or(crate::scratch::ERROR)?;
+            // Fail closed if storage returns neither an ETag nor a version ID,
+            // since conditional requests could not be bound to the verified version.
+            if pin.e_tag.is_none() && pin.version.is_none() {
+                return Err(WriterError::ChangedRowsInvalid);
+            }
+            bound.extend_from_slice(file_digest.as_bytes());
+            files.push(FileRef {
+                path: file.path.clone(),
+                size_bytes,
+                digest: file_digest.clone(),
+            });
+            verified_files.push((
+                name.to_owned(),
+                real_location,
+                file_digest,
+                pin,
+                copy_file,
+                copy_offset,
+            ));
+        }
+        if files != fragment.files || fragment.digest != fyrr_reader::embedding::digest(&bound) {
+            return Err(WriterError::ChangedRowsInvalid);
+        }
+        for (lance_file, (name, real_location, file_digest, pin, copy_file, copy_offset)) in
+            lance_fragment.files.iter_mut().zip(verified_files)
+        {
+            let hex = file_digest.strip_prefix("sha256:").unwrap_or(&file_digest);
+            // `staged_name` rejects any name containing `..`, so `<hex>..<name>`
+            // is strictly disjoint from all real staged data paths while
+            // remaining a valid single `PathPart` segment for Lance's cache key.
+            let virtual_name = format!("{hex}..{name}");
+            let virtual_location = data_dir.clone().join(virtual_name.as_str());
+            if let Some(previous) = pins.get(&virtual_location) {
+                if previous.real_location != real_location || previous.pin != pin {
+                    return Err(WriterError::ChangedRowsInvalid);
+                }
+            } else {
+                pins.insert(
+                    virtual_location,
+                    PinnedFile {
+                        real_location,
+                        pin,
+                        verified: copy_file,
+                        copy_offset,
+                    },
+                );
+            }
+            lance_file.path = virtual_name;
+        }
+    }
+    Ok(VerifiedFragments { fragments, pins })
+}
+
+#[derive(Debug)]
+struct PinnedReads {
+    pins: Arc<BTreeMap<Path, PinnedFile>>,
+}
+
+impl PinnedReads {
+    fn new(pins: BTreeMap<Path, PinnedFile>) -> Self {
+        Self {
+            pins: Arc::new(pins),
+        }
+    }
+}
+
+impl WrappingObjectStore for PinnedReads {
+    fn wrap(&self, _store_prefix: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+        Arc::new(PinnedReadsStore {
+            inner: original,
+            pins: self.pins.clone(),
+        })
+    }
+
+    fn wrap_paginated(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        Some(original)
+    }
+}
+
+#[derive(Debug)]
+struct PinnedReadsStore {
+    inner: Arc<dyn ObjectStore>,
+    pins: Arc<BTreeMap<Path, PinnedFile>>,
+}
+
+impl fmt::Display for PinnedReadsStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PinnedReads({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PinnedReadsStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        mut options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let Some(pinned) = self.pins.get(location) else {
+            return self.inner.get_opts(location, options).await;
+        };
+        let pin = &pinned.pin;
+        if pin.e_tag.is_none() && pin.version.is_none() {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "missing staged file version pin".into(),
+            });
+        }
+        let is_head = options.head;
+        options.if_match = pin.e_tag.clone();
+        // Only send `version` when the store gave no ETag; on versioned S3
+        // buckets sending `versionId` requires `s3:GetObjectVersion` beyond
+        // `s3:GetObject`, whereas `If-Match` + post-GET `meta.version` and
+        // byte verification already enforce exact identity under `s3:GetObject`.
+        options.version = if pin.e_tag.is_none() {
+            pin.version.clone()
+        } else {
+            None
+        };
+        let mut got = self.inner.get_opts(&pinned.real_location, options).await?;
+        if got.meta.e_tag != pin.e_tag
+            || got.meta.version != pin.version
+            || got.meta.size != pin.size
+        {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "staged object changed after digest verification".into(),
+            });
+        }
+        got.meta.location = location.clone();
+        if is_head {
+            return Ok(got);
+        }
+        if got.range.start > got.range.end || got.range.end > pin.size {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "staged object range out of verified bounds".into(),
+            });
+        }
+        let expected_len = got.range.end - got.range.start;
+        let meta = got.meta.clone();
+        let range = got.range.clone();
+        let attributes = got.attributes.clone();
+        let extensions = got.extensions.clone();
+        let bytes = got.bytes().await?;
+        if bytes.len() as u64 != expected_len {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "staged object byte length changed after digest verification".into(),
+            });
+        }
+        let verified = pinned.verified.clone();
+        let offset = pinned.copy_offset.checked_add(range.start).ok_or_else(|| {
+            object_store::Error::Generic {
+                store: crate::prepare::SCRATCH_COPY_STORE,
+                source: "staged scratch copy offset overflow".into(),
+            }
+        })?;
+        let location_str = location.to_string();
+        let matched = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::FileExt;
+            let mut expected = vec![0u8; bytes.len()];
+            verified
+                .read_exact_at(&mut expected, offset)
+                .map_err(|error| object_store::Error::Generic {
+                    store: crate::prepare::SCRATCH_COPY_STORE,
+                    source: Box::new(error),
+                })?;
+            Ok::<_, object_store::Error>((expected.as_slice() == bytes.as_ref(), bytes))
+        })
+        .await
+        .map_err(|error| object_store::Error::Generic {
+            store: crate::prepare::SCRATCH_COPY_STORE,
+            source: Box::new(error),
+        })??;
+        let (same, bytes) = matched;
+        if !same {
+            return Err(object_store::Error::Precondition {
+                path: location_str,
+                source: "staged object bytes changed after digest verification".into(),
+            });
+        }
+        Ok(GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(futures::stream::once(
+                async move { Ok(bytes) },
+            ))),
+            meta,
+            range,
+            attributes,
+            extensions,
+        })
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<axum::body::Bytes>> {
+        if !self.pins.contains_key(location) {
+            return self.inner.get_ranges(location, ranges).await;
+        }
+        let mut out = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let got = self
+                .get_opts(
+                    location,
+                    GetOptions {
+                        range: Some(GetRange::Bounded(range.clone())),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            out.push(got.bytes().await?);
+        }
+        Ok(out)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+fn is_precondition_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
+            return is_precondition(lance_err);
+        }
+        if let Some(store_err) = err.downcast_ref::<object_store::Error>()
+            && matches!(store_err, object_store::Error::Precondition { .. })
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn is_precondition(error: &lance::Error) -> bool {
+    match error {
+        lance::Error::IO { source, .. } => is_precondition_cause(source.as_ref()),
+        lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
+            is_precondition_cause(error.as_ref())
+        }
+        lance::Error::Shared { source } => is_precondition(source),
+        _ => std::error::Error::source(error).is_some_and(is_precondition_cause),
+    }
+}
+
+fn is_scratch_copy_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
+            return is_scratch_copy_error(lance_err);
+        }
+        if let Some(object_store::Error::Generic { store, .. }) =
+            err.downcast_ref::<object_store::Error>()
+            && *store == crate::prepare::SCRATCH_COPY_STORE
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn is_scratch_copy_error(error: &lance::Error) -> bool {
+    match error {
+        lance::Error::IO { source, .. } => is_scratch_copy_cause(source.as_ref()),
+        lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
+            is_scratch_copy_cause(error.as_ref())
+        }
+        lance::Error::Shared { source } => is_scratch_copy_error(source),
+        _ => std::error::Error::source(error).is_some_and(is_scratch_copy_cause),
+    }
+}
+
 fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> WriterError {
-    // Bound just now and gone: deleted, as `verify_files` judges it.
-    if crate::commit::is_not_found(&error) {
+    // Local scratch-copy failure: abort and retry the tick rather than rejecting.
+    if is_scratch_copy_error(&error) {
+        WriterError::StorageUnavailable
+    // Deleted or replaced after its digest was verified: refuse this envelope alone.
+    } else if crate::commit::is_not_found(&error) || is_precondition(&error) {
         WriterError::ChangedRowsInvalid
     } else {
         unread(envelope, retry)
     }
 }
 
-/// The staged rows of `payload`, read when the commit applies an envelope it
-/// accepted: its files are bound by digest again right before the scan, so
-/// that a file changed or gone since its acceptance refuses the envelope.
-async fn fragment_rows(
+/// The staged rows of `verified` — which [`verify_files_in`] bound to exact
+/// object versions — verified against `envelope` and `payload` on both
+/// publication paths.
+/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
+pub(super) async fn verified_staged_fragments(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
+    verified: VerifiedFragments,
     retry: bool,
 ) -> Result<RecordBatch> {
-    let fragments = verify_files(config, envelope, payload, retry).await?;
-    if fragments.is_empty() {
-        return Ok(RecordBatch::new_empty(crate::prepare::schema(
+    let staged = if verified.fragments.is_empty() {
+        RecordBatch::new_empty(crate::prepare::schema(
             config.embedding.dimensions,
             config.namespace.settings.dense_element,
-        )));
-    }
-    dataset
-        .scan()
-        .with_fragments(fragments)
-        .try_into_batch()
-        .await
-        .map_err(|error| scan_error(error, envelope, retry))
-}
-
-/// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
-/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
-pub(crate) async fn verified_staged(
-    config: &Config,
-    dataset: &Dataset,
-    envelope: &PreparedEnvelope,
-    retry: bool,
-) -> Result<RecordBatch> {
-    let EnvelopePayload::Content(payload) = &envelope.payload else {
-        return Err(WriterError::EnvelopeInvalid);
+        ))
+    } else {
+        let pinned = dataset.with_object_store_wrappers([
+            Arc::new(PinnedReads::new(verified.pins)) as Arc<dyn WrappingObjectStore>,
+        ]);
+        pinned
+            .scan()
+            .with_fragments(verified.fragments)
+            .try_into_batch()
+            .await
+            .map_err(|error| scan_error(error, envelope, retry))?
     };
-    let staged = fragment_rows(config, dataset, envelope, payload, retry).await?;
     let documents: BTreeMap<_, _> = payload
         .documents
         .iter()
@@ -174,6 +631,30 @@ pub(crate) async fn verified_staged(
         return Err(WriterError::ChangedRowsInvalid);
     }
     Ok(staged)
+}
+
+/// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
+/// `retry`: rows that cannot be read now are `StorageUnavailable`, whatever the source.
+pub(crate) async fn verified_staged(
+    config: &Config,
+    dataset: &Dataset,
+    envelope: &PreparedEnvelope,
+    retry: bool,
+) -> Result<RecordBatch> {
+    let EnvelopePayload::Content(payload) = &envelope.payload else {
+        return Err(WriterError::EnvelopeInvalid);
+    };
+    let mut scratch = StagedScratch::default();
+    let verified = verify_files_in(config, dataset, envelope, payload, retry, &mut scratch)
+        .await
+        .map_err(|error| {
+            if error == crate::scratch::ERROR {
+                WriterError::StorageUnavailable
+            } else {
+                error
+            }
+        })?;
+    verified_staged_fragments(config, dataset, envelope, payload, verified, retry).await
 }
 
 /// Whether the stored vector of `row` has the namespace's dimension, only finite
@@ -366,6 +847,206 @@ mod tests {
             scan_error(denied, &api_envelope, false),
             WriterError::StorageUnavailable
         );
+
+        // `streamed_digest_pinned` fails cleanly (no subtraction underflow) on
+        // a reversed byte range, and `PinnedReadsStore` omits `options.version`
+        // when `e_tag` is present (avoiding `s3:GetObjectVersion`) while still
+        // checking `got.meta.version` and passing `options.version` when ETag
+        // is absent.
+        #[derive(Debug)]
+        struct MockStore {
+            body: axum::body::Bytes,
+            range: std::ops::Range<u64>,
+            meta_e_tag: Option<String>,
+            meta_version: Option<String>,
+            seen_version: std::sync::Mutex<Option<Option<String>>>,
+        }
+        impl fmt::Display for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "MockStore")
+            }
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for MockStore {
+            async fn put_opts(
+                &self,
+                _: &Path,
+                _: PutPayload,
+                _: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                unimplemented!()
+            }
+            async fn put_multipart_opts(
+                &self,
+                _: &Path,
+                _: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                *self.seen_version.lock().unwrap() = Some(options.version);
+                let body = self.body.clone();
+                Ok(GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::once(async move { Ok(body) }),
+                    )),
+                    meta: ObjectMeta {
+                        location: location.clone(),
+                        last_modified: fyrr_core::clock::now(),
+                        size: self.body.len() as u64,
+                        e_tag: self.meta_e_tag.clone(),
+                        version: self.meta_version.clone(),
+                    },
+                    range: self.range.clone(),
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+            fn delete_stream(
+                &self,
+                _: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                unimplemented!()
+            }
+            fn list(
+                &self,
+                _: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                unimplemented!()
+            }
+            async fn list_with_delimiter(
+                &self,
+                _: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                unimplemented!()
+            }
+            async fn copy_opts(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: CopyOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+            async fn rename_opts(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: RenameOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let reversed = MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 10..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: None,
+            seen_version: std::sync::Mutex::new(None),
+        };
+        let rev_err =
+            crate::prepare::streamed_digest_pinned(&reversed, &Path::from("a.lance"), None)
+                .await
+                .unwrap_err();
+        assert!(matches!(rev_err, object_store::Error::Generic { .. }));
+
+        let mut copy_file = crate::scratch::unlinked_file(&config).unwrap();
+        std::io::Write::write_all(&mut copy_file, b"hello").unwrap();
+        let copy_file = Arc::new(copy_file);
+        let virt = Path::from("data/hex..a.lance");
+        let real = Path::from("data/a.lance");
+
+        // With ETag + version: request omits `options.version`, still checks `meta.version`.
+        let mock_etag = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: Some("v1".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            virt.clone(),
+            PinnedFile {
+                real_location: real.clone(),
+                pin: ObjectPin {
+                    e_tag: Some("e1".into()),
+                    version: Some("v1".into()),
+                    size: 5,
+                },
+                verified: copy_file.clone(),
+                copy_offset: 0,
+            },
+        );
+        let pinned_store = PinnedReadsStore {
+            inner: mock_etag.clone(),
+            pins: Arc::new(pins),
+        };
+        let got = pinned_store
+            .get_opts(&virt, GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(got.bytes().await.unwrap().as_ref(), b"hello");
+        assert_eq!(*mock_etag.seen_version.lock().unwrap(), Some(None));
+
+        // Mismatched response `meta.version` fails with `Precondition`.
+        let mock_ver_mismatch = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: Some("v2".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let pinned_mismatch = PinnedReadsStore {
+            inner: mock_ver_mismatch,
+            pins: pinned_store.pins.clone(),
+        };
+        assert!(matches!(
+            pinned_mismatch.get_opts(&virt, GetOptions::default()).await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+
+        // Without ETag: request forwards `options.version`.
+        let mock_ver_only = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: None,
+            meta_version: Some("v1".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let mut ver_pins = BTreeMap::new();
+        ver_pins.insert(
+            virt.clone(),
+            PinnedFile {
+                real_location: real,
+                pin: ObjectPin {
+                    e_tag: None,
+                    version: Some("v1".into()),
+                    size: 5,
+                },
+                verified: copy_file,
+                copy_offset: 0,
+            },
+        );
+        let pinned_ver_only = PinnedReadsStore {
+            inner: mock_ver_only.clone(),
+            pins: Arc::new(ver_pins),
+        };
+        pinned_ver_only
+            .get_opts(&virt, GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            *mock_ver_only.seen_version.lock().unwrap(),
+            Some(Some("v1".into()))
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

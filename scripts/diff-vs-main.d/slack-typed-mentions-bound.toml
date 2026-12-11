@@ -54,3 +54,7 @@ name = "commit repeated sync"
 host = "commit"
 run = ["writer", "commit"]
 ignore_requests = ['auxiliary\.idx$']
+
+[[expect]]
+match = '^(commit the first sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 20 -> 19|commit the first sync \| requests by kind GET dataset\.lance: 64 -> 63)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

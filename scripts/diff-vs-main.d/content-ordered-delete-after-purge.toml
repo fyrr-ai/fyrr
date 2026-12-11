@@ -72,3 +72,7 @@ name = "commit the permissions"
 host = "commit"
 run = ["writer", "commit"]
 
+
+[[expect]]
+match = '^(commit a \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit a \| requests by kind GET dataset\.lance: 90 -> 89|commit the read \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 15|commit the read \| requests by kind GET dataset\.lance: 70 -> 69)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -142,17 +142,75 @@ fn written_again(documents: &[EnvelopeDocument]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Envelopes excluded by deferred `verify_files` on a warm commit, matching
+/// what `accept_envelopes` excludes before grouping on a first publication.
+#[derive(Debug, Default)]
+pub(crate) struct DeferredFiles {
+    /// API writes whose staged file was transiently unreadable.
+    pub(crate) unread: Vec<String>,
+    /// Envelopes refused by `verify_files` (missing, tampered, invalid
+    /// fragment metadata, or connector unread).
+    pub(crate) refused: Vec<String>,
+}
+
+/// Verifies the staged files of one content `envelope` through `dataset`'s
+/// `ObjectStore` on a warm commit whose `accept::refusal` skipped
+/// `verify_files`. Runs before conflict grouping, `check_table`, and
+/// `same_profile` (matching `refusal` -> `content` ordering on a first
+/// publication) and captures each file's `(e_tag, version, size)` pin so
+/// [`content`] binds its Lance scan to the exact verified object version.
+///
+/// An API write's transient `StorageUnavailable` is recorded in
+/// `deferred.unread`, and any other refusal is recorded in both `rejected` and
+/// `deferred.refused`.
+pub(crate) async fn verify_deferred(
+    config: &Config,
+    dataset: &Dataset,
+    envelope: &PreparedEnvelope,
+    scratch: &mut super::StagedScratch,
+    rejected: &mut Vec<String>,
+    deferred: &mut DeferredFiles,
+) -> Result<Option<super::VerifiedFragments>> {
+    let EnvelopePayload::Content(payload) = &envelope.payload else {
+        return Err(WriterError::EnvelopeInvalid);
+    };
+    match super::verify_files_in(config, dataset, envelope, payload, false, scratch).await {
+        Ok(verified) => Ok(Some(verified)),
+        // Local scratch exhaustion or I/O failure must abort and retry the
+        // commit tick rather than permanently rejecting a valid envelope.
+        Err(error) if error == crate::scratch::ERROR => Err(WriterError::StorageUnavailable),
+        Err(error)
+            if error.is_storage_unavailable()
+                && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>
+        {
+            deferred.unread.push(envelope.envelope_id.clone());
+            Ok(None)
+        }
+        Err(reason) => {
+            reject(config, envelope, reason.as_str(), rejected).await?;
+            deferred.refused.push(envelope.envelope_id.clone());
+            Ok(None)
+        }
+    }
+}
+
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// are not copied; native delete vectors and new fragments share one Update.
-/// A refusal of the envelope adds its ID to `rejected` and gives no rows; the
-/// documents it replaces and those its filters may write in place of a change
-/// are added to `written`. Returns the roots it changes, the fragments of their
-/// new rows and whether it narrows who reads them.
+/// `verified_fragments` carries fragments and object-version pins already bound
+/// by [`verify_deferred`] on a warm commit; when `None` (a first publication or
+/// direct call), this call runs [`verified_staged`] and propagates
+/// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
+/// `rejected` and gives no rows; the documents it replaces and those its
+/// filters may write in place of a change are added to `written`. Returns the
+/// roots it changes, the fragments of their new rows and whether it narrows who
+/// reads them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
+    verified_fragments: Option<super::VerifiedFragments>,
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
@@ -166,7 +224,16 @@ pub(crate) async fn content(
         reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
         return Ok((Vec::new(), Vec::new(), false));
     }
-    let staged = match verified_staged(config, dataset, envelope, false).await {
+    let staged_res = match verified_fragments {
+        Some(verified) => {
+            super::staged::verified_staged_fragments(
+                config, dataset, envelope, payload, verified, false,
+            )
+            .await
+        }
+        None => verified_staged(config, dataset, envelope, false).await,
+    };
+    let staged = match staged_res {
         Ok(rows) => rows,
         Err(error) if error.is_storage_unavailable() => return Err(error),
         Err(reason) => {

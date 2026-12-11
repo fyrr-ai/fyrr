@@ -46,3 +46,7 @@ name = "writer maintain settled"
 host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
+
+[[expect]]
+match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 65 -> 64)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

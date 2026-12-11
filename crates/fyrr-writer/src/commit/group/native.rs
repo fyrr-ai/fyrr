@@ -88,9 +88,10 @@ impl<'a> ContentWork<'a> {
     pub(super) async fn apply_groups(
         &mut self,
         non_content: &[&PreparedEnvelope],
-        groups: Vec<Vec<&PreparedEnvelope>>,
+        content_envelopes: &[&PreparedEnvelope],
         sequence: u64,
         rejected: &mut Vec<String>,
+        deferred: Option<&mut crate::apply::DeferredFiles>,
     ) -> Result<()> {
         let config = self.config;
         let lease = self.lease;
@@ -104,6 +105,37 @@ impl<'a> ContentWork<'a> {
                 }
             }
         }
+        // On a warm commit (`deferred` is `Some` and `dataset` is `Some`),
+        // verify each content envelope's staged files before forming conflict
+        // groups and API steps so invalid/unread envelopes never alter group or
+        // step boundaries, while pinning every verified file's `(e_tag,
+        // version, size)` so Lance's scan refuses any object replaced later.
+        let mut verified_fragments = BTreeMap::new();
+        let verified_content: Vec<&PreparedEnvelope> =
+            if let (Some(ds), Some(deferred)) = (&self.dataset, deferred) {
+                let mut scratch = crate::apply::StagedScratch::default();
+                let mut kept = Vec::with_capacity(content_envelopes.len());
+                for &envelope in content_envelopes {
+                    lease.head().await?;
+                    if let Some(verified) = crate::apply::verify_deferred(
+                        config,
+                        ds,
+                        envelope,
+                        &mut scratch,
+                        rejected,
+                        deferred,
+                    )
+                    .await?
+                    {
+                        verified_fragments.insert(envelope.envelope_id.as_str(), verified);
+                        kept.push(envelope);
+                    }
+                }
+                kept
+            } else {
+                content_envelopes.to_vec()
+            };
+        let groups = super::accept::content_groups(&verified_content);
         let mut created = false;
         for group in groups {
             if group.is_empty() {
@@ -115,48 +147,11 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(Vec::new()).await?;
                 created = true;
             }
-            if let Some(ds) = &mut self.dataset {
-                // No two envelopes of a group name one root: each is applied to
-                // what the group found, and the group is one change of the dataset.
-                // A write of the API that reads what is stored (a condition, a
-                // patch, a filter write, an expected prior revision) depends on the
-                // writes before it: it is a change of its own, and so is each run
-                // of the others between such writes.
+            if self.dataset.is_some() {
                 let api = config.namespace.settings.write_api.is_some();
-                // A step reads the stored state once for each run of a page of
-                // roots (#1096), and each envelope writes its own rows, as before.
                 for step in api_steps(&group, api) {
-                    let mut roots = BTreeMap::<&str, Vec<String>>::new();
-                    let mut fragments = Vec::new();
-                    for run in crate::apply::StepState::runs(step) {
-                        lease.head().await?;
-                        let mut state = crate::apply::StepState::read(config, ds, run).await?;
-                        for envelope in run {
-                            lease.head().await?;
-                            let (changed, rows, narrowed) = crate::apply::content(
-                                config,
-                                ds,
-                                envelope,
-                                &mut state,
-                                sequence,
-                                rejected,
-                                &mut self.written,
-                            )
-                            .await?;
-                            self.acl_changed |= narrowed;
-                            roots
-                                .entry(&envelope.source_id)
-                                .or_default()
-                                .extend(changed);
-                            fragments.extend(rows);
-                        }
-                    }
-                    roots.retain(|_, roots| !roots.is_empty());
-                    let keys = roots
-                        .iter()
-                        .map(|(source, roots)| crate::apply::keys_filter(source, roots))
-                        .collect();
-                    apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await?;
+                    self.apply_step(step, &mut verified_fragments, sequence, rejected)
+                        .await?;
                 }
                 continue;
             }
@@ -193,6 +188,7 @@ impl<'a> ContentWork<'a> {
                 self.overwrite(fragments).await?;
             }
         }
+        debug_assert!(verified_fragments.is_empty());
         // Every request of a first publication was refused: nothing exists to
         // publish, as when a first bulk is rejected.
         if created
@@ -202,6 +198,55 @@ impl<'a> ContentWork<'a> {
             self.dataset = None;
         }
         Ok(())
+    }
+
+    pub(super) async fn apply_step(
+        &mut self,
+        step: &[&PreparedEnvelope],
+        verified_fragments: &mut BTreeMap<&str, crate::apply::VerifiedFragments>,
+        sequence: u64,
+        rejected: &mut Vec<String>,
+    ) -> Result<()> {
+        let config = self.config;
+        let lease = self.lease;
+        let Some(ds) = &mut self.dataset else {
+            return Ok(());
+        };
+        // A step reads the stored state once for each run of a page of
+        // roots (#1096), and each envelope writes its own rows, as before.
+        let mut roots = BTreeMap::<&str, Vec<String>>::new();
+        let mut fragments = Vec::new();
+        for run in crate::apply::StepState::runs(step) {
+            lease.head().await?;
+            let mut state = crate::apply::StepState::read(config, ds, run).await?;
+            for envelope in run {
+                lease.head().await?;
+                let verified = verified_fragments.remove(envelope.envelope_id.as_str());
+                let (changed, rows, narrowed) = crate::apply::content(
+                    config,
+                    ds,
+                    envelope,
+                    verified,
+                    &mut state,
+                    sequence,
+                    rejected,
+                    &mut self.written,
+                )
+                .await?;
+                self.acl_changed |= narrowed;
+                roots
+                    .entry(&envelope.source_id)
+                    .or_default()
+                    .extend(changed);
+                fragments.extend(rows);
+            }
+        }
+        roots.retain(|_, roots| !roots.is_empty());
+        let keys = roots
+            .iter()
+            .map(|(source, roots)| crate::apply::keys_filter(source, roots))
+            .collect();
+        apply_staged(config, ds, lease, &mut self.lineage, keys, fragments).await
     }
 
     /// The table as a first publication creates it: `fragments` over the
@@ -544,7 +589,7 @@ mod tests {
             .unwrap();
         let mut rejected = Vec::new();
         let applied = work
-            .apply_groups(&[], vec![vec![&envelope]], 1, &mut rejected)
+            .apply_groups(&[], &[&envelope], 1, &mut rejected, None)
             .await;
         assert_eq!(
             applied.err(),

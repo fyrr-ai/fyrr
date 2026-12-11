@@ -79,3 +79,7 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", header
 name = "stop the writer"
 stop = "writer"
 ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]
+
+[[expect]]
+match = '^(second write \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|second write \| requests by kind GET dataset\.lance: 44 -> 43)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

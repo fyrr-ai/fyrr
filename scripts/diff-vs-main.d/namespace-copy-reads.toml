@@ -104,3 +104,7 @@ why = "no vector segment opened for its partition count (#756)"
 [[expect]]
 match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1|GET not_found copy:head\.json: 1 -> 2)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1|GET copy:head\.json: 1 -> 2))$'
 why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, post-clone head check, final deletion-fence check, and conditional If-Match release (#1207)"
+
+[[expect]]
+match = '^(write 1 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 1 \| requests by kind GET dataset\.lance: 44 -> 43|write 2 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|write 2 \| requests by kind GET dataset\.lance: 51 -> 50|write 3 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 3 \| requests by kind GET dataset\.lance: 48 -> 47|write 4 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 4 \| requests by kind GET dataset\.lance: 50 -> 49|write 5 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 5 \| requests by kind GET dataset\.lance: 52 -> 51)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

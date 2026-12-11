@@ -31,7 +31,7 @@ pub(crate) struct Applied {
     pub deleted: u64,
 }
 
-pub(crate) use content_apply::{StepState, content, content_state};
+pub(crate) use content_apply::{DeferredFiles, StepState, content, content_state, verify_deferred};
 pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;
@@ -42,7 +42,10 @@ pub(crate) use row_state::{
     with_typed,
 };
 pub use row_state::{SourceTokens, state, state_source, strings, tokens};
-pub(crate) use staged::{check_table, staged_name, valid_vector, verified_staged, verify_files};
+pub(crate) use staged::{
+    StagedScratch, VerifiedFragments, check_fragments, check_table, staged_name, valid_vector,
+    verified_staged, verify_files, verify_files_in,
+};
 #[cfg(test)]
 pub(crate) use steps::STEP_ROWS;
 pub(crate) use steps::{

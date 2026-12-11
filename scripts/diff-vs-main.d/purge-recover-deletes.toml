@@ -92,3 +92,7 @@ snapshot_parts = ["history","rows"]
 [[expect]]
 match = '^sync permissions across a purge > writer source purge incremental --confirm \| (request (GET ok dataset\.lance/_versions/23\.manifest: 8 -> 7|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 9 -> 8|HEAD ok dataset\.lance/_versions/23\.manifest: 6 -> 5)|requests by kind (GET dataset\.lance: 19 -> 18|HEAD dataset\.lance: 23 -> 21))$'
 why = "source::purge opens the pinned dataset once and reuses it across row count and row deletion (#1209)"
+
+[[expect]]
+match = '^(commit initial \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit initial \| requests by kind GET dataset\.lance: 101 -> 100|publish the modified document \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|publish the modified document \| requests by kind GET dataset\.lance: 65 -> 64|resume after the interrupted lease expires \| request GET ok dataset\.lance/data/\{hex\}\.lance: 23 -> 22|resume after the interrupted lease expires \| requests by kind GET dataset\.lance: 118 -> 117)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

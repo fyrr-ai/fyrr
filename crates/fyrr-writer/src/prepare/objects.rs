@@ -123,16 +123,58 @@ pub(crate) async fn bind_files(
 /// never held whole.
 pub(super) const DIGEST_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
-/// read with one `GET` and hashed part by part. A read that ends before the length the `GET` answered
-/// fails, as a whole read of it did.
-pub(crate) async fn streamed_digest(
+#[cfg(test)]
+tokio::task_local! {
+    /// Paths fetched by [`streamed_digest`] inside a test task.
+    pub(crate) static STREAMED_DIGEST_READS: std::cell::RefCell<Vec<String>>;
+}
+
+/// Object-store identity captured from the `GET` that computed a staged file's
+/// digest, used to pin subsequent reads to the exact same object version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectPin {
+    pub(crate) e_tag: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) size: u64,
+}
+
+/// Store tag used on `object_store::Error::Generic` when local scratch-copy
+/// I/O fails, so callers retry (`StorageUnavailable`) instead of permanently
+/// rejecting a valid connector envelope.
+pub(crate) const SCRATCH_COPY_STORE: &str = "fyrr staged copy";
+
+/// The digest ([`fyrr_core::pages`]), length, and version identity of the
+/// object at `location`, read with one `GET` and hashed part by part. When
+/// `copy` is `Some((file, offset))`, the exact verified bytes are
+/// simultaneously written at `offset` in that shared unlinked scratch file so
+/// later scans can verify byte-for-byte equality using a single file descriptor
+/// and zero heap buffering. A read that ends before the length the `GET`
+/// answered fails, as a whole read did.
+pub(crate) async fn streamed_digest_pinned(
     store: &dyn ObjectStore,
     location: &Path,
-) -> object_store::Result<(String, u64)> {
+    copy: Option<(std::sync::Arc<std::fs::File>, u64)>,
+) -> object_store::Result<(String, u64, ObjectPin)> {
     use futures::TryStreamExt;
+    #[cfg(test)]
+    let _ = STREAMED_DIGEST_READS.try_with(|reads| reads.borrow_mut().push(location.to_string()));
     let read = store.get(location).await?;
-    let expected = read.range.end - read.range.start;
+    if read.range.start != 0 || read.range.end != read.meta.size {
+        return Err(object_store::Error::Generic {
+            store: "fyrr staged file",
+            source: format!(
+                "unexpected range {:?} for {} byte object",
+                read.range, read.meta.size
+            )
+            .into(),
+        });
+    }
+    let expected = read.meta.size;
+    let pin = ObjectPin {
+        e_tag: read.meta.e_tag.clone(),
+        version: read.meta.version.clone(),
+        size: expected,
+    };
     let short = |read: u64| object_store::Error::Generic {
         store: "fyrr staged file",
         source: format!("{read} of {expected} bytes read").into(),
@@ -142,11 +184,13 @@ pub(crate) async fn streamed_digest(
             let start = read.range.start;
             tokio::task::spawn_blocking(move || {
                 use std::io::{Read, Seek, SeekFrom};
+                use std::os::unix::fs::FileExt;
                 let failed = |error: std::io::Error| object_store::Error::Generic {
                     store: "fyrr staged file",
                     source: format!("{}: {error}", path.display()).into(),
                 };
                 let mut file = file;
+                let mut dst_offset = copy.as_ref().map_or(0, |(_, off)| *off);
                 file.seek(SeekFrom::Start(start)).map_err(failed)?;
                 let mut file = file.take(expected);
                 let (mut hash, mut read) = (fyrr_core::pages::Table::new(), 0u64);
@@ -159,6 +203,14 @@ pub(crate) async fn streamed_digest(
                         Err(error) => return Err(failed(error)),
                     };
                     hash.update(&buffer[..n]);
+                    if let Some((dst, _)) = copy.as_ref() {
+                        dst.write_all_at(&buffer[..n], dst_offset)
+                            .map_err(|error| object_store::Error::Generic {
+                                store: SCRATCH_COPY_STORE,
+                                source: Box::new(error),
+                            })?;
+                        dst_offset += n as u64;
+                    }
                     read += n as u64;
                 }
                 Ok((hash.finish(), read))
@@ -170,10 +222,30 @@ pub(crate) async fn streamed_digest(
             })??
         }
         object_store::GetResultPayload::Stream(mut stream) => {
+            let mut dst_offset = copy.as_ref().map_or(0, |(_, off)| *off);
             let (mut hash, mut read) = (fyrr_core::pages::Table::new(), 0u64);
             while let Some(part) = stream.try_next().await? {
                 hash.update(&part);
-                read += part.len() as u64;
+                let part_len = part.len() as u64;
+                if let Some((dst, _)) = copy.as_ref() {
+                    let dst = dst.clone();
+                    let off = dst_offset;
+                    tokio::task::spawn_blocking(move || {
+                        use std::os::unix::fs::FileExt;
+                        dst.write_all_at(&part, off)
+                    })
+                    .await
+                    .map_err(|error| object_store::Error::Generic {
+                        store: SCRATCH_COPY_STORE,
+                        source: Box::new(error),
+                    })?
+                    .map_err(|error| object_store::Error::Generic {
+                        store: SCRATCH_COPY_STORE,
+                        source: Box::new(error),
+                    })?;
+                    dst_offset += part_len;
+                }
+                read += part_len;
             }
             (hash.finish(), read)
         }
@@ -181,5 +253,15 @@ pub(crate) async fn streamed_digest(
     if read != expected {
         return Err(short(read));
     }
-    Ok((digest, read))
+    Ok((digest, read, pin))
+}
+
+/// The digest ([`fyrr_core::pages`]) and length of the object at `location`,
+/// read with one `GET` and hashed part by part.
+pub(crate) async fn streamed_digest(
+    store: &dyn ObjectStore,
+    location: &Path,
+) -> object_store::Result<(String, u64)> {
+    let (digest, size, _) = streamed_digest_pinned(store, location, None).await?;
+    Ok((digest, size))
 }

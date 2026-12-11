@@ -60,3 +60,7 @@ host = "commit"
 run = ["writer", "maintain"]
 requests = "local"
 ignore_requests = ['^PUT ok head\.json$']
+
+[[expect]]
+match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 65 -> 64|writer maintain > commit the change \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|writer maintain > commit the change \| requests by kind GET dataset\.lance: 65 -> 64)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

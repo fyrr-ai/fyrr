@@ -127,3 +127,7 @@ run = ["writer", "commit"]
 [[expect]]
 match = '^commit the second syncs \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
 why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
+
+[[expect]]
+match = '^(commit the first syncs \| request GET ok dataset\.lance/data/\{hex\}\.lance: 61 -> 59|commit the first syncs \| requests by kind GET dataset\.lance: 138 -> 136)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"

@@ -78,3 +78,7 @@ host = "commit"
 run = ["writer", "commit"]
 # The reader warms the index in the background: its reads depend on timing.
 ignore_requests = ['auxiliary\.idx$']
+
+[[expect]]
+match = '^(commit the second sync \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit the second sync \| requests by kind GET dataset\.lance: 54 -> 53)$'
+why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
