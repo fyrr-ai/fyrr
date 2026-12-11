@@ -2822,3 +2822,214 @@ async fn an_explicitly_trained_model_replaces_the_first_and_serves_the_true_top_
     let (_, partitions) = check(dataset).await;
     assert_eq!(partitions, [PARTITIONS]);
 }
+
+/// The CPU tasks a search hands to Lance's compute pool.
+#[derive(Debug, Default)]
+struct CpuTasks(std::sync::atomic::AtomicUsize);
+impl lance_index::metrics::MetricsCollector for CpuTasks {
+    fn record_timing(&self, stage: lance_index::metrics::IndexTiming, _: std::time::Duration) {
+        if matches!(stage, lance_index::metrics::IndexTiming::CpuQueueWait) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn record_parts_loaded(&self, _: usize) {}
+    fn record_index_loads(&self, _: usize) {}
+    fn record_comparisons(&self, _: usize) {}
+}
+
+/// Only the rows of a mask, as a request's grants admit them.
+struct Admitted(RowAddrMask);
+#[async_trait::async_trait]
+impl lance_index::prefilter::FilterLoader for Admitted {
+    async fn load(self: Box<Self>) -> lance::Result<Arc<RowAddrMask>> {
+        Ok(Arc::new(self.0))
+    }
+}
+
+/// An IVF_RQ index of 1-bit codes scores the probes of one query on as many CPU
+/// tasks as its `query_parallelism` asks for, and returns the rows and distances
+/// it returns on one task, with and without a row mask (#1055). This holds for
+/// 1 bit only: with more bits Lance prunes a row by a bound against the k-th
+/// distance of each task's own heap, so tasks return other rows, and the reader
+/// scores those on one task. Lance splits a search only above a size per task
+/// that it reads once per process: a child of this test lowers it, so that a
+/// small index splits.
+#[tokio::test]
+async fn an_ivf_rq_search_scored_on_several_tasks_returns_the_rows_of_one_task() {
+    use arrow_array::{FixedSizeListArray, types::Float32Type};
+    use lance::index::{prefilter::DatasetPreFilter, vector::VectorIndexParams};
+    use lance_index::vector::{ApproxMode, Query, bq::RQBuildParams, ivf::builder::IvfBuildParams};
+    use lance_linalg::distance::DistanceType;
+    const ROOT: &str = "FYRR_TEST_SCORING_TASKS";
+    const NAME: &str = "an_ivf_rq_search_scored_on_several_tasks_returns_the_rows_of_one_task";
+    const DIM: i32 = 64;
+    const ROWS: i64 = 4000;
+    const PARTITIONS: usize = 16;
+    let Some(root) = std::env::var_os(ROOT) else {
+        let root = directory("scoring_tasks");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env(ROOT, &root)
+            .env("LANCE_IVF_SCORING_TASK_BYTES", "1")
+            .env("LANCE_CPU_THREADS", "4")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+        return;
+    };
+    // Distinct pseudo-random vectors: no two rows tie at a distance.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        f32::from(u16::try_from(state >> 48).unwrap()) / 32768.0 - 1.0
+    };
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..ROWS).map(|_| Some((0..DIM).map(|_| Some(next())).collect::<Vec<_>>())),
+        DIM,
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("vector", vectors.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..ROWS)),
+            Arc::new(vectors),
+        ],
+    )
+    .unwrap();
+    let path = Path::new(&root).join("vectors.lance");
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        path.to_str().unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::with_ivf_rq_params(
+                DistanceType::Cosine,
+                IvfBuildParams {
+                    num_partitions: Some(PARTITIONS),
+                    ..Default::default()
+                },
+                RQBuildParams::new(1),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let indices = dataset.load_indices().await.unwrap();
+    let index = dataset
+        .open_vector_index("vector", &indices[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let key: ArrayRef = Arc::new(Float32Array::from_iter_values(
+        (0..DIM).map(|d| (d as f32).sin()),
+    ));
+    // Every 10th row, as a subject that reads 10% of them.
+    let tenth: BTreeSet<u64> = {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().with_row_id();
+        let batch = scan.try_into_batch().await.unwrap();
+        let rows = batch["_rowid"]
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        rows.values().iter().copied().step_by(10).collect()
+    };
+    // The row ids and distances of a search of every partition, and the CPU
+    // tasks that scored it.
+    let search = |parallelism: i32, admitted: Option<&BTreeSet<u64>>| {
+        let (dataset, index, indices, key) = (&dataset, index.clone(), &indices, key.clone());
+        let admitted: Option<RowAddrTreeMap> = admitted.map(|rows| rows.iter().collect());
+        async move {
+            let query = Query {
+                column: "vector".into(),
+                key,
+                k: 50,
+                lower_bound: None,
+                upper_bound: None,
+                minimum_nprobes: PARTITIONS,
+                maximum_nprobes: Some(PARTITIONS),
+                search_effort: 0.5,
+                ef: None,
+                refine_factor: None,
+                metric_type: None,
+                use_index: true,
+                query_parallelism: parallelism,
+                dist_q_c: 0.0,
+                approx_mode: ApproxMode::default(),
+                rq_graph_scoring: Default::default(),
+            };
+            let (partitions, distances) = index.find_partitions(&query).unwrap();
+            assert_eq!(partitions.len(), PARTITIONS);
+            let filter = admitted.map(|rows| {
+                Box::new(Admitted(RowAddrMask::from_allowed(rows)))
+                    as Box<dyn lance_index::prefilter::FilterLoader>
+            });
+            let tasks = Arc::new(CpuTasks::default());
+            let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(
+                index
+                    .search_partitions(
+                        query,
+                        Arc::new(partitions),
+                        Arc::new(distances),
+                        0,
+                        PARTITIONS,
+                        Arc::new(DatasetPreFilter::new(dataset.clone(), indices, filter)),
+                        None,
+                        tasks.clone(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let mut found = Vec::new();
+            for batch in &batches {
+                let rows = batch["_rowid"]
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
+                let distance = batch["_distance"]
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .unwrap();
+                found.extend(
+                    rows.values()
+                        .iter()
+                        .copied()
+                        .zip(distance.values().iter().copied()),
+                );
+            }
+            // Lance answers in the order of its heap, which the split changes;
+            // the reader orders the candidates by distance and row id itself.
+            found.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            let tasks = tasks.0.load(std::sync::atomic::Ordering::Relaxed);
+            (found, tasks)
+        }
+    };
+    for admitted in [None, Some(&tenth)] {
+        let (one, one_task) = search(1, admitted).await;
+        let (four, four_tasks) = search(4, admitted).await;
+        assert_eq!(one.len(), 50);
+        // One task scores the whole search; four score it apart.
+        assert_eq!((one_task, four_tasks), (1, 4));
+        // The same rows at the same distances.
+        assert_eq!(one, four, "masked: {}", admitted.is_some());
+        let distinct: BTreeSet<u32> = one.iter().map(|(_, d)| d.to_bits()).collect();
+        assert_eq!(distinct.len(), one.len(), "no tie: {one:?}");
+        if let Some(admitted) = admitted {
+            assert!(one.iter().all(|(row, _)| admitted.contains(row)));
+        }
+    }
+}

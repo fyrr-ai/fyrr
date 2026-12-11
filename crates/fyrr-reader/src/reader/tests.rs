@@ -2065,6 +2065,45 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
     drop(std::hint::black_box(held));
 }
 
+/// The segments searched at once share the scoring tasks, at least one each, and
+/// codes of more than one bit score on one task (#1055).
+#[test]
+fn a_dense_search_scores_on_its_share_of_the_tasks_and_multi_bit_codes_on_one() {
+    use super::dense::scoring_tasks;
+    for (width, segments, bits, tasks) in [
+        (4, 0, 1, 4),
+        (4, 1, 1, 4),
+        (4, 2, 1, 2),
+        (4, 3, 1, 1),
+        (4, 4, 1, 1),
+        (4, 15, 1, 1),
+        (1, 1, 1, 1),
+        (4, 1, 2, 1),
+        (4, 1, 4, 1),
+    ] {
+        assert_eq!(
+            scoring_tasks(width, segments, bits),
+            tasks,
+            "{width} {segments} {bits}"
+        );
+    }
+    for width in 1..=4 {
+        for segments in 0..=20 {
+            for bits in 0..=16 {
+                let tasks = scoring_tasks(width, segments, bits);
+                assert!(tasks >= 1, "{width} {segments} {bits}");
+                assert!(
+                    segments.min(width) * usize::try_from(tasks).unwrap() <= width,
+                    "{width} {segments} {bits}"
+                );
+                if bits != 1 {
+                    assert_eq!(tasks, 1, "{width} {segments} {bits}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn malformed_search_batches_return_index_rows_or_search_result_invalid() {
     use arrow_schema::{DataType, Field, Schema};

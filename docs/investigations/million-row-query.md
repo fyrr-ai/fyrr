@@ -518,3 +518,45 @@ milliseconds and recall@10:
 
 Not measured: an object store, more than one client, restricted subjects whose
 rows are not an even sample.
+
+### Scoring one segment across tasks ([#1055](https://github.com/fyrr-ai/fyrr/issues/1055))
+
+fyrr installs no `RabitScanFactory` on its Lance session, so `native_rabit_scan`
+is `None` and Lance 15.0.0's `IVFIndex::search_partitions` takes the global-heap
+path, where `query.query_parallelism` caps the number of `spawn_cpu` scoring
+tasks. On a merged, one-segment IVF-RQ index (`dense_rq_bits = 1`),
+`PreparedReader::candidates` now shares the four-task budget
+(`scoring_tasks = width / segments`, clamped to `1..=4`, and `1` for multi-bit
+codes whose per-task heap pruning would drop different rows) instead of pinning
+`query_parallelism = 1` ([#1131](https://github.com/fyrr-ai/fyrr/pull/1131)).
+
+For 1-bit codes, distinct approximate distances return the same `k` nearest
+rows as single-task scoring (`candidates` orders by `(distance, row_id)`).
+However, Lance 15.0.0's `OrderedNode::cmp` and `merge_topk_heaps` compare
+distance only (no tie-breaker by row id), so an exact approximate-distance tie
+straddling the shortlist cut-off can keep a different tied row id across splits
+or core counts than `query_parallelism = 1`.
+
+Measured with `scripts/bench-scale` on a 500,000-row, 128-dimension, 1-segment
+merged namespace (`memory_max_bytes = 6 GiB`, local ext4, 12th Gen Intel Core
+i9-12900H, quiet host). Three interleaved repeats of 100 warm queries per
+subject for latency/recall (`--reuse --queries 100 --native-recall 0`), and
+three interleaved `--authorization` repeats (25 warm dense queries per subject
+per repeat) for process CPU time (`utime + stime` from `/proc/<pid>/stat`);
+the table reports the median across the three repeats (for CPU, median across
+repeats of each repeat's mean CPU ms per query). Commit `61bb1597c`
+(`query_parallelism = 1`) against `#1131` (`scoring_tasks = 4` on 1 segment):
+
+| Subject | Lane | Before p50 / p95 (ms) | After p50 / p95 (ms) | CPU / query before → after (ms) | Recall@10 of both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 100% | dense | 7.1 / 8.5 | 5.9 / 8.1 | 22.8 → 23.2 | 1.000 |
+| 10% | dense | 13.3 / 16.6 | 9.3 / 12.2 | 25.6 → 26.4 | 1.000 |
+| 1% | dense | 16.6 / 18.7 | 11.5 / 13.8 | 29.2 → 30.8 | 0.986 |
+| 100% | hybrid | 10.6 / 17.3 | 10.3 / 16.4 | | |
+| 10% | hybrid | 17.1 / 21.7 | 13.0 / 18.1 | | |
+| 1% | hybrid | 18.5 / 22.7 | 13.3 / 16.8 | | |
+
+On one merged segment, dense p50 drops 17% for 100% and 30–31% for 10% and 1%
+subjects (hybrid p50 drops 24–28% for restricted subjects), while per-query CPU
+rises 2–6% (`+1.8%` / `+3.1%` / `+5.5%`) and recall@10 is unchanged. Full-text
+latency is flat (`7.8 / 7.5 / 4.5 ms` before vs `7.5 / 7.8 / 4.4 ms` after).

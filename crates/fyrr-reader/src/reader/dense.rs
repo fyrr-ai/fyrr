@@ -86,6 +86,21 @@ pub(super) fn exact_scan_bound(selected: u64) -> Result<()> {
     Ok(())
 }
 
+/// The CPU tasks Lance scores one segment's probes on, when `segments` are
+/// searched at once on `width` tasks: a merged index on all of them, many
+/// segments on one each (#1055). Lance splits a segment's probes over its tasks
+/// only when they hold enough bytes, and for 1-bit codes keeps the same k
+/// nearest either way; only which rows of a tie at the k-th distance it keeps
+/// may differ. Codes of more bits prune a row by a bound against the k-th
+/// distance of the task's own heap, so each task prunes other rows: they score
+/// on one task.
+pub(super) fn scoring_tasks(width: usize, segments: usize, rq_bits: u8) -> i32 {
+    if rq_bits != 1 {
+        return 1;
+    }
+    i32::try_from(width / segments.clamp(1, width.max(1))).map_or(1, |tasks| tasks.max(1))
+}
+
 /// Whether the approximate distances of the ranked rows are flat: the `k`-th
 /// lies at least halfway from the best to the last of the first rescore pool.
 /// Distances that rise evenly give a quarter. The rows near a query whose own
@@ -745,6 +760,16 @@ impl PreparedReader {
         } else {
             key
         };
+        // Each root owns its search scratch. Bound simultaneous root searches
+        // and consume their results in segment order.
+        // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
+        // derive it from the warm reservation when segment counts or load change.
+        let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);
+        let scoring_tasks = scoring_tasks(
+            width,
+            maps.len(),
+            self.config.namespace.settings.dense_rq_bits,
+        );
         let searches = (0..maps.len()).map(|map_no| {
             let map = &maps[map_no];
             let index = &roots[map_no];
@@ -764,7 +789,7 @@ impl PreparedReader {
                 refine_factor: None,
                 metric_type: None,
                 use_index: true,
-                query_parallelism: 1,
+                query_parallelism: scoring_tasks,
                 dist_q_c: 0.0,
                 approx_mode: ApproxMode::default(),
                 rq_graph_scoring: Default::default(),
@@ -834,11 +859,6 @@ impl PreparedReader {
                 Ok(batches.map_err(|_| StorageUnavailable))
             })
         });
-        // Each root owns its search scratch. Bound simultaneous root searches
-        // and consume their results in segment order.
-        // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
-        // derive it from the warm reservation when segment counts or load change.
-        let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);
         let mut batches = futures::stream::iter(searches)
             .try_buffered(width)
             .try_flatten();
