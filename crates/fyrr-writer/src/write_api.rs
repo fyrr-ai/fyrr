@@ -98,9 +98,9 @@ pub(crate) struct WriteApi {
     /// A request that may change the namespace's schema, or create it, prepares
     /// alone; the others share it. Each is checked against the schema it finds.
     gate: Arc<RwLock<()>>,
-    /// The writer's embedding cache of the namespace written last and the
-    /// provider's client, kept for the process: one request at a time uses
-    /// them, the one that embeds texts.
+    /// The writer's bounded LRU of opened embedding caches and provider
+    /// clients, kept for the process: one request at a time uses them, the one
+    /// that embeds texts.
     embedding: SharedEmbedding,
     /// What the embedding calls of every request of the process reserved,
     /// against `[embedding.spend] limit_microusd`: one limit for the process.

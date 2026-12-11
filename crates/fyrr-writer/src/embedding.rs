@@ -1,6 +1,6 @@
 //! Host-local, source-lease-owned document cache for live provider vectors.
 use crate::{Result, WriterError};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -13,19 +13,32 @@ use ring::rand::{SecureRandom, SystemRandom};
 
 use fyrr_core::config::{Config, DenseElement, EmbeddingConfig};
 use fyrr_core::limits::{Json, digest_json};
-use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, digest, validate};
+use fyrr_reader::embedding::{EmbeddingClient, ProviderStats, Role, cache_key, validate};
 
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const CACHE_MAGIC: &[u8; 8] = b"FYRRWC01";
 const HEADER_BYTES: usize = 8 + 4 + 71;
+/// Maximum opened scope caches kept in one [`SharedEmbedding`].
+const MAX_SHARED_SCOPES: usize = 32;
+/// Maximum embedding provider clients kept in one [`SharedEmbedding`].
+const MAX_SHARED_CLIENTS: usize = 8;
 /// Age after which a leftover `.`-prefixed temporary file is considered stale
 /// even if its PID is no longer verifiable as dead.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 /// The embedding calls of one text that wait at once (see `embed_batches`).
 const BATCHES_AT_ONCE: usize = 4;
 
-fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> String {
-    digest(&[key.as_bytes(), &dimensions.to_le_bytes(), bytes].concat())
+fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> [u8; 71] {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(key.as_bytes());
+    context.update(&dimensions.to_le_bytes());
+    context.update(bytes);
+    let digest = context.finish();
+    let mut out = [0u8; 71];
+    out[..7].copy_from_slice(b"sha256:");
+    hex::encode_to_slice(digest.as_ref(), &mut out[7..])
+        .unwrap_or_else(|_| unreachable!("SHA-256 uses 64 hexadecimal digits"));
+    out
 }
 
 enum ScopeState {
@@ -69,75 +82,199 @@ impl std::fmt::Debug for WriterEmbedding {
     }
 }
 
-/// The opened cache of a scope and the client of the provider, which the
-/// requests of a `writer serve` process take turns at ([`WriterEmbedding::open_shared`]).
-pub(crate) struct KeptEmbedding {
-    root: PathBuf,
-    local: LocalCache,
-    /// The client, with the configuration it was made for: one that differs
-    /// makes a new one.
-    client: Option<(EmbeddingConfig, EmbeddingClient)>,
+struct Lru<K, V> {
+    entries: VecDeque<(K, V)>,
+    cap: usize,
 }
 
-impl std::fmt::Debug for KeptEmbedding {
+impl<K, V> Lru<K, V> {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get_cloned(&mut self, predicate: impl Fn(&K) -> bool) -> Option<V>
+    where
+        V: Clone,
+    {
+        let index = self.entries.iter().position(|(key, _)| predicate(key))?;
+        let entry = self.entries.remove(index)?;
+        let value = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V)
+    where
+        K: PartialEq,
+    {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == &key)
+        {
+            self.entries.remove(index);
+        } else if self.entries.len() >= self.cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
+}
+
+struct ClientKey {
+    config: EmbeddingConfig,
+    cap: Option<u64>,
+    spent: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl ClientKey {
+    fn matches(
+        &self,
+        config: &EmbeddingConfig,
+        cap: Option<u64>,
+        spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> bool {
+        self.config == *config
+            && self.cap == cap
+            && match (&self.spent, spent) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl PartialEq for ClientKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(&other.config, other.cap, &other.spent)
+    }
+}
+
+/// The opened scope caches and provider clients kept for a `writer serve`
+/// process, which requests take turns at ([`WriterEmbedding::open_shared`]).
+pub(crate) struct SharedEmbeddings {
+    scopes: Lru<PathBuf, Arc<std::sync::Mutex<LocalCache>>>,
+    clients: Lru<ClientKey, Arc<EmbeddingClient>>,
+}
+
+impl Default for SharedEmbeddings {
+    fn default() -> Self {
+        Self::with_limits(MAX_SHARED_SCOPES, MAX_SHARED_CLIENTS)
+    }
+}
+
+impl std::fmt::Debug for SharedEmbeddings {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("KeptEmbedding")
-            .field("root", &self.root)
+            .debug_struct("SharedEmbeddings")
+            .field("scopes", &self.scopes.entries.len())
+            .field("clients", &self.clients.entries.len())
             .finish_non_exhaustive()
     }
 }
 
-impl KeptEmbedding {
-    fn open(root: &Path) -> Result<Self> {
-        Ok(Self {
-            root: root.to_owned(),
-            local: LocalCache::open(root.to_owned())?,
-            client: None,
-        })
+impl SharedEmbeddings {
+    fn with_limits(max_scopes: usize, max_clients: usize) -> Self {
+        Self {
+            scopes: Lru::new(max_scopes),
+            clients: Lru::new(max_clients),
+        }
+    }
+
+    async fn local_cache(&mut self, root: &Path) -> Result<Arc<std::sync::Mutex<LocalCache>>> {
+        if let Some(cache) = self.scopes.get_cloned(|key| key.as_path() == root) {
+            return Ok(cache);
+        }
+        let opened = open_local_cache(root.to_owned()).await?;
+        let cache = Arc::new(std::sync::Mutex::new(opened));
+        self.scopes.insert(root.to_owned(), Arc::clone(&cache));
+        Ok(cache)
+    }
+
+    fn client(
+        &mut self,
+        config: &EmbeddingConfig,
+        cap: Option<u64>,
+        spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<Arc<EmbeddingClient>> {
+        if let Some(client) = self
+            .clients
+            .get_cloned(|key| key.matches(config, cap, spent))
+        {
+            return Ok(client);
+        }
+        let client = Arc::new(new_client(config, cap, spent)?);
+        self.clients.insert(
+            ClientKey {
+                config: config.clone(),
+                cap,
+                spent: spent.clone(),
+            },
+            Arc::clone(&client),
+        );
+        Ok(client)
     }
 }
 
-/// The turn on the process's cache and client: one request at a time has it.
-pub(crate) type SharedEmbedding = Arc<tokio::sync::Mutex<Option<KeptEmbedding>>>;
+/// The turn on the process's caches and clients: one request at a time has it.
+pub(crate) type SharedEmbedding = Arc<tokio::sync::Mutex<SharedEmbeddings>>;
 
 enum Slot {
     /// Opened for this pass alone.
-    Own(Box<KeptEmbedding>),
+    Own(Box<SharedEmbeddings>),
     /// The process's, taken at the first text to embed and held until
     /// [`WriterEmbedding::release`].
     Shared {
         cell: SharedEmbedding,
-        turn: Option<tokio::sync::OwnedMutexGuard<Option<KeptEmbedding>>>,
+        turn: Option<tokio::sync::OwnedMutexGuard<SharedEmbeddings>>,
     },
 }
 
 impl Slot {
-    /// The cache and client of `root`: for a shared slot, after its turn,
-    /// opened once for the process and again only for another scope.
-    async fn kept(&mut self, root: &Path) -> Result<&mut KeptEmbedding> {
-        let (cell, turn) = match self {
-            Self::Own(kept) => return Ok(kept),
-            Self::Shared { cell, turn } => (cell, turn),
-        };
-        if turn.is_none() {
-            *turn = Some(cell.clone().lock_owned().await);
+    /// The process's (or this pass's) caches and clients, waiting for a turn on
+    /// a shared slot once.
+    async fn acquire(&mut self) -> &mut SharedEmbeddings {
+        match self {
+            Self::Own(kept) => kept,
+            Self::Shared { cell, turn } => match turn {
+                Some(guard) => guard,
+                None => turn.insert(cell.clone().lock_owned().await),
+            },
         }
-        let kept = turn
-            .as_deref_mut()
-            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)?;
-        if kept.as_ref().is_none_or(|kept| kept.root != root) {
-            *kept = Some(KeptEmbedding::open(root)?);
-        }
-        kept.as_mut()
-            .ok_or(WriterError::EmbeddingLocalCacheUnavailable)
     }
+}
+
+async fn open_local_cache(root: PathBuf) -> Result<LocalCache> {
+    tokio::task::spawn_blocking(move || LocalCache::open(root))
+        .await
+        .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?
 }
 
 impl WriterEmbedding {
     pub(crate) async fn open(config: &Config, source: &str) -> Result<Self> {
-        let (root, cap) = scope(config, source)?;
-        let kept = KeptEmbedding::open(&root)?;
+        let embedding = config.embedding.clone();
+        let storage_uri = config.storage.uri.clone();
+        let storage_endpoint = config.storage.endpoint.clone();
+        let namespace = config.namespace.name.clone();
+        let source = source.to_owned();
+        let (root, cap, local) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (root, cap) = scope_for(
+                &embedding,
+                &storage_uri,
+                storage_endpoint.as_deref(),
+                &namespace,
+                &source,
+            )?;
+            let local = LocalCache::open(root.clone())?;
+            Ok((root, cap, local))
+        })
+        .await
+        .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)??;
+        let mut kept = SharedEmbeddings::with_limits(1, 1);
+        kept.scopes
+            .insert(root.clone(), Arc::new(std::sync::Mutex::new(local)));
         Ok(Self::with(
             config,
             ScopeState::Resolved { root, cap },
@@ -190,7 +327,7 @@ impl WriterEmbedding {
     }
 }
 
-fn resolve_scope<'a>(
+async fn resolve_scope<'a>(
     state: &'a mut ScopeState,
     config: &EmbeddingConfig,
 ) -> Result<(&'a Path, Option<u64>)> {
@@ -201,13 +338,22 @@ fn resolve_scope<'a>(
         source,
     } = state
     {
-        let (root, cap) = scope_for(
-            config,
-            storage_uri,
-            storage_endpoint.as_deref(),
-            namespace,
-            source,
-        )?;
+        let embedding = config.clone();
+        let storage_uri = storage_uri.clone();
+        let storage_endpoint = storage_endpoint.clone();
+        let namespace = namespace.clone();
+        let source = source.clone();
+        let (root, cap) = tokio::task::spawn_blocking(move || {
+            scope_for(
+                &embedding,
+                &storage_uri,
+                storage_endpoint.as_deref(),
+                &namespace,
+                &source,
+            )
+        })
+        .await
+        .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)??;
         *state = ScopeState::Resolved { root, cap };
     }
     match state {
@@ -218,6 +364,7 @@ fn resolve_scope<'a>(
 
 /// The cap of the process, and the cache directory of the scope of `source`,
 /// made and checked.
+#[cfg(test)]
 fn scope(config: &Config, source: &str) -> Result<(PathBuf, Option<u64>)> {
     scope_for(
         &config.embedding,
@@ -235,6 +382,8 @@ fn scope_for(
     namespace: &str,
     source: &str,
 ) -> Result<(PathBuf, Option<u64>)> {
+    #[cfg(test)]
+    tests::assert_off_test_worker();
     let cap = std::env::var("FYRR_WRITER_EMBEDDING_CAP")
         .ok()
         .map(|limit| {
@@ -282,6 +431,56 @@ fn scope_for(
     Ok((local, cap))
 }
 
+async fn read_cached_vectors(
+    local: Arc<std::sync::Mutex<LocalCache>>,
+    keys: Vec<String>,
+    dimensions: u32,
+    element: DenseElement,
+) -> Result<Vec<(String, Option<Vec<f32>>)>> {
+    tokio::task::spawn_blocking(move || {
+        let guard = local
+            .lock()
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        keys.into_iter()
+            .map(|key| {
+                let vector = read_vector(&guard.root.join(&key[7..]), dimensions, element)?;
+                Ok((key, vector))
+            })
+            .collect()
+    })
+    .await
+    .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?
+}
+
+async fn write_cached_batch(
+    local: Arc<std::sync::Mutex<LocalCache>>,
+    batch: &[(String, &str)],
+    embedded: Vec<Vec<f32>>,
+    dimensions: u32,
+    element: DenseElement,
+) -> Result<Vec<(String, Vec<f32>)>> {
+    let pairs: Vec<(String, Vec<f32>)> = batch
+        .iter()
+        .zip(embedded)
+        .map(|((key, _), vector)| (key.clone(), vector))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = local
+            .lock()
+            .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
+        for (key, vector) in &pairs {
+            // Before it is kept: a vector the namespace cannot store would
+            // fail every retry from the cache, after the provider is fixed.
+            validate(vector, dimensions, element)
+                .map_err(|_| WriterError::EmbeddingBatchInvalid)?;
+            guard.write(&key[7..], vector)?;
+        }
+        Ok(pairs)
+    })
+    .await
+    .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?
+}
+
 impl WriterEmbedding {
     pub(crate) async fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if let Some((made, _)) = self.ahead.front()
@@ -294,54 +493,63 @@ impl WriterEmbedding {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let (root, cap) = resolve_scope(&mut self.scope, &self.config)?;
-        let kept = self.slot.kept(root).await?;
-        let local = &mut kept.local;
-        let mut vectors = BTreeMap::new();
-        let mut missing = BTreeMap::new();
+        let (root, cap) = resolve_scope(&mut self.scope, &self.config).await?;
+        let local = self.slot.acquire().await.local_cache(root).await?;
         let keys = texts
             .iter()
             .map(|text| cache_key(&self.config, text, Role::Document))
             .collect::<Vec<_>>();
-        for (text, key) in texts.iter().zip(&keys) {
-            if vectors.contains_key(key) || missing.contains_key(key) {
-                continue;
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut unique_indices = Vec::with_capacity(keys.len());
+        let mut lookup_keys = Vec::with_capacity(keys.len());
+        for (index, key) in keys.iter().enumerate() {
+            if seen.insert(key.as_str()) {
+                unique_indices.push(index);
+                lookup_keys.push(key.clone());
             }
-            let vector = read_vector(
-                &local.root.join(&key[7..]),
-                self.config.dimensions,
-                self.element,
-            )?;
+        }
+        let cached = read_cached_vectors(
+            Arc::clone(&local),
+            lookup_keys,
+            self.config.dimensions,
+            self.element,
+        )
+        .await?;
+        let mut vectors = HashMap::with_capacity(unique_indices.len());
+        let mut missing = BTreeMap::new();
+        for (index, (key, vector)) in unique_indices.into_iter().zip(cached) {
             if let Some(vector) = vector {
                 self.hits += 1;
-                vectors.insert(key.clone(), vector);
+                vectors.insert(key, vector);
             } else {
                 self.misses += 1;
-                missing.insert(key.clone(), *text);
+                missing.insert(key, texts[index]);
             }
         }
         let missing = missing.into_iter().collect::<Vec<_>>();
         if missing.is_empty() {
-            return answer(&keys, &vectors);
+            return answer(&keys, vectors);
         }
-        let client = initialize_client(&self.config, cap, &self.spent, &mut kept.client)?;
+        let client = self
+            .slot
+            .acquire()
+            .await
+            .client(&self.config, cap, &self.spent)?;
         let batches = missing
             .chunks(self.config.batch_size as usize)
             .collect::<Vec<_>>();
         // Each call counts into its own slot, which outlives the calls: a
         // failure reports what the calls sent with it reserved.
         let mut stats = vec![ProviderStats::default(); batches.len()];
-        let outcome = embed_batches(client, &batches, &mut stats, |batch, embedded| {
-            for ((key, _), vector) in batch.iter().zip(embedded) {
-                // Before it is kept: a vector the namespace cannot store would
-                // fail every retry from the cache, after the provider is fixed.
-                validate(&vector, self.config.dimensions, self.element)
-                    .map_err(|_| WriterError::EmbeddingBatchInvalid)?;
-                local.write(&key[7..], &vector)?;
-                vectors.insert(key.clone(), vector);
-            }
-            Ok(())
-        })
+        let outcome = embed_batches(
+            &client,
+            &batches,
+            &mut stats,
+            &local,
+            self.config.dimensions,
+            self.element,
+            &mut vectors,
+        )
         .await;
         for call in &stats {
             self.stats.calls += call.calls;
@@ -349,7 +557,7 @@ impl WriterEmbedding {
             self.stats.reserved_microusd += call.reserved_microusd;
         }
         outcome?;
-        answer(&keys, &vectors)
+        answer(&keys, vectors)
     }
 
     /// Makes `calls` of [`Self::embed`] now, as they will be made later, with
@@ -375,29 +583,34 @@ impl WriterEmbedding {
         if self.config.endpoint.is_empty() {
             return Ok(());
         }
-        let (root, cap) = resolve_scope(&mut self.scope, &self.config)?;
-        let kept = self.slot.kept(root).await?;
-        initialize_client(&self.config, cap, &self.spent, &mut kept.client)?
+        let (root, cap) = resolve_scope(&mut self.scope, &self.config).await?;
+        let state = self.slot.acquire().await;
+        let _ = state.local_cache(root).await?;
+        let client = state.client(&self.config, cap, &self.spent)?;
+        client
             .verify_model(&mut self.stats)
             .await
             .map_err(WriterError::from)
     }
 }
 
-/// Embeds `batches`, at most `BATCHES_AT_ONCE` calls at a time, and gives
-/// each answer to `keep` as it arrives; call `n` counts into `stats[n]`. Once
-/// the provider has asked for an attempt again (429, 5xx or a transport
-/// error) the next batches go out one at a time; once a batch has failed, or
-/// `keep` refused it, none goes out, and the calls already sent finish and are
-/// kept before the first failure is returned. Each call retries on its own, so
-/// at most `BATCHES_AT_ONCE` × 4 attempts of a text are reserved at once. A
-/// client that has checked no model checks it first, once, counted into
-/// `stats[0]`, and its failure sends no batch.
-async fn embed_batches<'a, 'b>(
+/// Embeds `batches`, at most `BATCHES_AT_ONCE` calls at a time, validating and
+/// persisting each answer to `local` as it arrives; call `n` counts into
+/// `stats[n]`. Once the provider has asked for an attempt again (429, 5xx or a
+/// transport error) the next batches go out one at a time; once a batch has
+/// failed, or persisting refused it, none goes out, and the calls already sent
+/// finish and are kept before the first failure is returned. Each call retries
+/// on its own, so at most `BATCHES_AT_ONCE` × 4 attempts of a text are reserved
+/// at once. A client that has checked no model checks it first, once, counted
+/// into `stats[0]`, and its failure sends no batch.
+async fn embed_batches(
     client: &EmbeddingClient,
-    batches: &[&'a [(String, &'b str)]],
+    batches: &[&[(String, &str)]],
     stats: &mut [ProviderStats],
-    mut keep: impl FnMut(&'a [(String, &'b str)], Vec<Vec<f32>>) -> Result<()>,
+    local: &Arc<std::sync::Mutex<LocalCache>>,
+    dimensions: u32,
+    element: DenseElement,
+    vectors: &mut HashMap<String, Vec<f32>>,
 ) -> Result<()> {
     let retried = client.retried();
     // A client that has checked no model (the write API's, which no `start()`
@@ -427,11 +640,21 @@ async fn embed_batches<'a, 'b>(
         let Some((batch, embedded)) = sent.next().await else {
             break;
         };
-        if let Err(error) = embedded
-            .map_err(WriterError::from)
-            .and_then(|embedded| keep(batch, embedded))
-        {
-            failed.get_or_insert(error);
+        let kept = match embedded {
+            Ok(embedded) => {
+                write_cached_batch(Arc::clone(local), batch, embedded, dimensions, element).await
+            }
+            Err(error) => Err(WriterError::from(error)),
+        };
+        match kept {
+            Ok(pairs) => {
+                for (key, vector) in pairs {
+                    vectors.insert(key, vector);
+                }
+            }
+            Err(error) => {
+                failed.get_or_insert(error);
+            }
         }
     }
     failed.map_or(Ok(()), Err)
@@ -450,31 +673,28 @@ async fn embed_batch<'a, 'b>(
     (batch, client.embed(&input, Role::Document, stats).await)
 }
 
-/// The vectors of `keys`, in their order.
-fn answer(keys: &[String], vectors: &BTreeMap<String, Vec<f32>>) -> Result<Vec<Vec<f32>>> {
-    keys.iter()
-        .map(|key| {
-            vectors
-                .get(key)
-                .cloned()
-                .ok_or(WriterError::EmbeddingBatchInvalid)
-        })
-        .collect()
-}
-
-/// The client of `slot`, made again when it was made for another configuration.
-fn initialize_client<'a>(
-    config: &EmbeddingConfig,
-    cap: Option<u64>,
-    spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
-    slot: &'a mut Option<(EmbeddingConfig, EmbeddingClient)>,
-) -> Result<&'a EmbeddingClient> {
-    if !slot.as_ref().is_some_and(|(made, _)| made == config) {
-        *slot = Some((config.clone(), new_client(config, cap, spent)?));
+/// The vectors of `keys`, in their order, moving each vector out on its last
+/// use so unique texts avoid cloning.
+fn answer(keys: &[String], mut vectors: HashMap<String, Vec<f32>>) -> Result<Vec<Vec<f32>>> {
+    let mut remaining: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for key in keys {
+        *remaining.entry(key.as_str()).or_insert(0) += 1;
     }
-    slot.as_ref()
-        .map(|(_, client)| client)
-        .ok_or(WriterError::EmbeddingConfigurationInvalid)
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let count = remaining
+            .get_mut(key.as_str())
+            .ok_or(WriterError::EmbeddingBatchInvalid)?;
+        *count -= 1;
+        let vector = if *count == 0 {
+            vectors.remove(key)
+        } else {
+            vectors.get(key).cloned()
+        }
+        .ok_or(WriterError::EmbeddingBatchInvalid)?;
+        out.push(vector);
+    }
+    Ok(out)
 }
 
 fn new_client(
@@ -504,6 +724,8 @@ fn new_client(
 }
 
 fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Option<Vec<f32>>> {
+    #[cfg(test)]
+    tests::assert_off_test_worker();
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -536,7 +758,7 @@ fn read_vector(path: &Path, dimensions: u32, element: DenseElement) -> Result<Op
     let payload = &bytes[HEADER_BYTES..];
     if &bytes[..8] != CACHE_MAGIC
         || bytes[8..12] != dimensions.to_le_bytes()
-        || bytes[12..HEADER_BYTES] != *checksum(key, dimensions, payload).as_bytes()
+        || bytes[12..HEADER_BYTES] != checksum(key, dimensions, payload)
     {
         return Ok(None);
     }
@@ -591,6 +813,8 @@ fn temp_file_is_stale(name: &str, metadata: &fs::Metadata, current_scope: Option
 
 impl LocalCache {
     fn open(root: PathBuf) -> Result<Self> {
+        #[cfg(test)]
+        tests::assert_off_test_worker();
         let mut files = Vec::new();
         let current_scope = crate::scratch::process_scope();
         for entry in fs::read_dir(&root).map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)? {
@@ -676,10 +900,12 @@ impl LocalCache {
         Ok(())
     }
     fn write(&mut self, key: &str, vector: &[f32]) -> Result<()> {
-        let bytes = vector
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect::<Vec<_>>();
+        #[cfg(test)]
+        tests::assert_off_test_worker();
+        let mut bytes = Vec::with_capacity(vector.len() * 4);
+        for value in vector {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
         let dimensions = crate::narrow_u32(vector.len() as u64);
         let hash = checksum(key, dimensions, &bytes);
         let size = (HEADER_BYTES as u64 + bytes.len() as u64).div_ceil(4096) * 4096 + 4096;
@@ -706,7 +932,7 @@ impl LocalCache {
         let result: Result<()> = (|| {
             file.write_all(CACHE_MAGIC)
                 .and_then(|()| file.write_all(&dimensions.to_le_bytes()))
-                .and_then(|()| file.write_all(hash.as_bytes()))
+                .and_then(|()| file.write_all(&hash))
                 .and_then(|()| file.write_all(&bytes))
                 .map_err(|_| WriterError::EmbeddingLocalCacheUnavailable)?;
             #[cfg(test)]
@@ -745,8 +971,34 @@ impl LocalCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyrr_reader::embedding::digest;
+    use std::cell::Cell;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    std::thread_local! {
+        static ON_TEST_WORKER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(super) fn assert_off_test_worker() {
+        assert!(
+            !ON_TEST_WORKER.with(Cell::get),
+            "blocking local cache fs I/O ran on the Tokio worker thread"
+        );
+    }
+
+    struct TestWorkerGuard;
+    impl TestWorkerGuard {
+        fn enter() -> Self {
+            ON_TEST_WORKER.with(|flag| flag.set(true));
+            Self
+        }
+    }
+    impl Drop for TestWorkerGuard {
+        fn drop(&mut self) {
+            ON_TEST_WORKER.with(|flag| flag.set(false));
+        }
+    }
 
     pub(super) fn pause(stage: &str) {
         if std::env::var("FYRR_TEST_VECTOR_STAGE").as_deref() == Ok(stage) {
@@ -1512,6 +1764,354 @@ mod tests {
             "{stdout}{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn shared_embedding_reuses_scopes_and_client_across_namespaces_and_evicts_lru() {
+        async fn run_shared(
+            cfg: &Config,
+            lock: &SharedEmbedding,
+            spent: &Arc<std::sync::atomic::AtomicU64>,
+            texts: &[&str],
+        ) -> (Vec<Vec<f32>>, u64, u64) {
+            let mut emb =
+                WriterEmbedding::open_shared(cfg, "_api", lock.clone(), Arc::clone(spent)).unwrap();
+            let vectors = emb.embed(texts).await.unwrap();
+            let stats = (emb.hits, emb.misses);
+            emb.release();
+            (vectors, stats.0, stats.1)
+        }
+
+        let scratch = Scratch::new();
+        let zero = |_, _| Answer::After(std::time::Duration::ZERO, 200);
+        let (ep1, seen1) = provider(|_| 200, zero).await;
+        let (ep2, seen2) = provider(|_| 200, zero).await;
+        let (ep3, seen3) = provider(|_| 200, zero).await;
+        let ns_config = |namespace: &str, endpoint: &str| {
+            fyrr_core::config::parse(&format!(
+                "[namespace]\nname='{namespace}'\n[storage]\nuri='file://{0}/storage'\n\
+                 [embedding]\nendpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\n\
+                 batch_size=32\nspend={{limit_microusd=1000,max_call_microusd=1}}\n\
+                 local_cache='{0}/cache'\n",
+                scratch.0.display()
+            ))
+            .unwrap()
+            .config
+        };
+        let (cfg_a, cfg_b, cfg_c) = (
+            ns_config("ns-a", &ep1),
+            ns_config("ns-b", &ep1),
+            ns_config("ns-c", &ep1),
+        );
+        let lock: SharedEmbedding =
+            Arc::new(tokio::sync::Mutex::new(SharedEmbeddings::with_limits(2, 2)));
+        let spent = Arc::default();
+        let scope_label = crate::scratch::process_scope().unwrap_or_else(|| "unscoped".into());
+        let plant_dead_temp = |root: &Path, fill: &str| {
+            let path = root.join(format!(".{scope_label}-{}-{}", u32::MAX, fill.repeat(64)));
+            fs::write(&path, b"").unwrap();
+            path
+        };
+
+        // Open ns-a: opens cache and verifies model once.
+        assert_eq!(
+            run_shared(&cfg_a, &lock, &spent, &["chunk 1"]).await.0,
+            [[2.0; 512]]
+        );
+        assert_eq!(seen1.catalogs.load(Ordering::SeqCst), 1);
+        let dead_a = plant_dead_temp(&scope(&cfg_a, "_api").unwrap().0, "a");
+
+        // Switch to ns-b: opens ns-b cache, reuses verified client (no extra catalog call).
+        assert_eq!(
+            run_shared(&cfg_b, &lock, &spent, &["chunk 2"]).await.0,
+            [[3.0; 512]]
+        );
+        assert_eq!(seen1.catalogs.load(Ordering::SeqCst), 1);
+        let dead_b = plant_dead_temp(&scope(&cfg_b, "_api").unwrap().0, "b");
+
+        // Switch back to ns-a: cache stays open (dead_a kept), client reused, ns-a becomes MRU.
+        let (vecs, hits, misses) = run_shared(&cfg_a, &lock, &spent, &["chunk 1", "chunk 3"]).await;
+        assert_eq!(vecs, vec![vec![2.0; 512], vec![4.0; 512]]);
+        assert_eq!(
+            (hits, misses, seen1.catalogs.load(Ordering::SeqCst)),
+            (1, 1, 1)
+        );
+        assert!(dead_a.exists(), "ns-a cache was reopened after switch");
+
+        // Exceed scope bound (2) with ns-c: evicts LRU ns-b, preserves MRU ns-a.
+        assert_eq!(
+            run_shared(&cfg_c, &lock, &spent, &["chunk 4"]).await.0,
+            [[5.0; 512]]
+        );
+        assert_eq!(lock.lock().await.scopes.entries.len(), 2);
+
+        // MRU ns-a stayed open; LRU ns-b was evicted and reopens (reaping dead_b) while reusing client.
+        assert_eq!(
+            run_shared(&cfg_a, &lock, &spent, &["chunk 1"]).await.0,
+            [[2.0; 512]]
+        );
+        assert!(dead_a.exists(), "MRU ns-a was evicted unexpectedly");
+        assert_eq!(
+            run_shared(&cfg_b, &lock, &spent, &["chunk 2"]).await.0,
+            [[3.0; 512]]
+        );
+        assert!(!dead_b.exists(), "evicted LRU ns-b was not reopened");
+        assert_eq!(seen1.catalogs.load(Ordering::SeqCst), 1);
+
+        // Client LRU bound (2): ep2 enters, ep1 hit makes ep1 MRU, ep3 evicts LRU ep2.
+        let (cfg_a_ep2, cfg_a_ep3) = (ns_config("ns-a", &ep2), ns_config("ns-a", &ep3));
+        assert_eq!(
+            run_shared(&cfg_a_ep2, &lock, &spent, &["chunk 10"]).await.0,
+            [[11.0; 512]]
+        );
+        assert_eq!(
+            (
+                seen2.catalogs.load(Ordering::SeqCst),
+                lock.lock().await.clients.entries.len()
+            ),
+            (1, 2)
+        );
+        assert_eq!(
+            run_shared(&cfg_a, &lock, &spent, &["chunk 11"]).await.0,
+            [[12.0; 512]]
+        );
+        assert_eq!(
+            run_shared(&cfg_a_ep3, &lock, &spent, &["chunk 12"]).await.0,
+            [[13.0; 512]]
+        );
+        assert_eq!(
+            (
+                seen3.catalogs.load(Ordering::SeqCst),
+                lock.lock().await.clients.entries.len()
+            ),
+            (1, 2)
+        );
+
+        // ep1 stayed cached (1 catalog); ep2 was evicted and re-verifies (2 catalogs).
+        assert_eq!(
+            run_shared(&cfg_a, &lock, &spent, &["chunk 13"]).await.0,
+            [[14.0; 512]]
+        );
+        assert_eq!(seen1.catalogs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            run_shared(&cfg_a_ep2, &lock, &spent, &["chunk 14"]).await.0,
+            [[15.0; 512]]
+        );
+        assert_eq!(seen2.catalogs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn checksum_matches_concat_digest_and_answer_moves_unique_vectors() {
+        let cases: [(&str, u32, Vec<u8>); 4] = [
+            (&"a".repeat(64), 512, vec![0x5a; 2048]),
+            ("", 0, Vec::new()),
+            ("klíč-é-中文-😀", u32::MAX, b"\0\xffpayload".to_vec()),
+            (&"0".repeat(64), 1, vec![1, 2, 3, 4]),
+        ];
+        for (key, dims, payload) in cases {
+            let expected = digest(&[key.as_bytes(), &dims.to_le_bytes(), &payload].concat());
+            let actual = checksum(key, dims, &payload);
+            assert_eq!(std::str::from_utf8(&actual).unwrap(), expected);
+        }
+
+        // All-unique keys move vectors out without cloning.
+        let v1 = vec![1.0_f32, 2.0];
+        let v2 = vec![3.0_f32, 4.0];
+        let v3 = vec![5.0_f32, 6.0];
+        let ptrs = [v1.as_ptr(), v2.as_ptr(), v3.as_ptr()];
+        let mut map = HashMap::new();
+        map.insert("k1".to_owned(), v1);
+        map.insert("k2".to_owned(), v2);
+        map.insert("k3".to_owned(), v3);
+        let keys = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
+        let out = answer(&keys, map).unwrap();
+        assert_eq!(out, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]]);
+        for (index, vector) in out.iter().enumerate() {
+            assert_eq!(
+                vector.as_ptr(),
+                ptrs[index],
+                "unique key {index} was cloned"
+            );
+        }
+
+        // Duplicate keys clone earlier uses and move the last use (and unique keys).
+        let dup = vec![7.0_f32, 8.0];
+        let uniq = vec![9.0_f32, 10.0];
+        let dup_ptr = dup.as_ptr();
+        let uniq_ptr = uniq.as_ptr();
+        let mut map = HashMap::new();
+        map.insert("k1".to_owned(), dup);
+        map.insert("k2".to_owned(), uniq);
+        let keys = vec![
+            "k1".to_owned(),
+            "k2".to_owned(),
+            "k1".to_owned(),
+            "k1".to_owned(),
+        ];
+        let out = answer(&keys, map).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                vec![7.0, 8.0],
+                vec![9.0, 10.0],
+                vec![7.0, 8.0],
+                vec![7.0, 8.0],
+            ]
+        );
+        assert_eq!(out[1].as_ptr(), uniq_ptr);
+        assert_eq!(out[3].as_ptr(), dup_ptr);
+        assert_ne!(out[0].as_ptr(), dup_ptr);
+        assert_ne!(out[2].as_ptr(), dup_ptr);
+
+        assert_eq!(
+            answer(&["missing".to_owned()], HashMap::new()),
+            Err(WriterError::EmbeddingBatchInvalid)
+        );
+        assert_eq!(
+            answer(
+                &["missing".to_owned(), "missing".to_owned()],
+                HashMap::new()
+            ),
+            Err(WriterError::EmbeddingBatchInvalid)
+        );
+        assert_eq!(answer(&[], HashMap::new()), Ok(Vec::new()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_cache_async_fs_io_runs_off_tokio_worker() {
+        let scratch = Scratch::new();
+        let (endpoint, _) = provider(
+            |_| 200,
+            |_, _| Answer::After(std::time::Duration::ZERO, 200),
+        )
+        .await;
+        let config = scratch_config(
+            &scratch,
+            &format!(
+                "endpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\nbatch_size=32\n\
+                 spend={{limit_microusd=1000,max_call_microusd=1}}"
+            ),
+        );
+        let _worker = TestWorkerGuard::enter();
+        let mut own = WriterEmbedding::open(&config, "source").await.unwrap();
+        own.start().await.unwrap();
+        assert_eq!(
+            own.embed(&["chunk 1", "chunk 2"]).await.unwrap(),
+            vec![vec![2.0; 512], vec![3.0; 512]]
+        );
+        assert_eq!(
+            own.embed(&["chunk 1", "chunk 2"]).await.unwrap(),
+            vec![vec![2.0; 512], vec![3.0; 512]]
+        );
+
+        let lock = SharedEmbedding::default();
+        let mut shared =
+            WriterEmbedding::open_shared(&config, "_api", lock, Arc::default()).unwrap();
+        assert_eq!(shared.embed(&["chunk 3"]).await.unwrap(), [[4.0; 512]]);
+        assert_eq!(shared.embed(&["chunk 3"]).await.unwrap(), [[4.0; 512]]);
+        shared.release();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_embedding_survives_mid_io_and_mid_provider_cancellation() {
+        let scratch = Scratch::new();
+        let (endpoint, seen) = provider(
+            |_| 200,
+            |arrival, _| {
+                if arrival == 1 {
+                    Answer::After(std::time::Duration::from_secs(5), 200)
+                } else {
+                    Answer::After(std::time::Duration::ZERO, 200)
+                }
+            },
+        )
+        .await;
+        let config = scratch_config(
+            &scratch,
+            &format!(
+                "endpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\nbatch_size=32\n\
+                 spend={{limit_microusd=1000,max_call_microusd=1}}"
+            ),
+        );
+        let lock = SharedEmbedding::default();
+        let spent = Arc::default();
+
+        // Warm scope and cache "chunk 1".
+        let mut first =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        assert_eq!(first.embed(&["chunk 1"]).await.unwrap(), [[2.0; 512]]);
+        first.release();
+
+        // Cancel a request while its `spawn_blocking` read is blocked on the scope's LocalCache mutex.
+        let (root, _) = scope(&config, "_api").unwrap();
+        let scope_label = crate::scratch::process_scope().unwrap_or_else(|| "unscoped".into());
+        let dead = root.join(format!(".{scope_label}-{}-{}", u32::MAX, "d".repeat(64)));
+        fs::write(&dead, b"").unwrap();
+        let local = lock
+            .lock()
+            .await
+            .scopes
+            .get_cloned(|key| key.as_path() == root)
+            .unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocker = std::thread::spawn(move || {
+            let _guard = local.lock().unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+
+        let mut cancelled_io =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        let io_task = tokio::spawn(async move { cancelled_io.embed(&["chunk 1"]).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lock.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled_io never acquired SharedEmbedding"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        io_task.abort();
+        let _ = io_task.await;
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+        assert_eq!(
+            lock.lock().await.scopes.entries.len(),
+            1,
+            "mid-I/O cancellation lost the scope entry"
+        );
+
+        // Cancel a second request mid-provider HTTP call (arrival 1 sleeps 5s).
+        let mut cancelled_http =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        let http_task = tokio::spawn(async move { cancelled_http.embed(&["chunk 2"]).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while seen.arrivals.load(Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled_http never reached provider"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        http_task.abort();
+        let _ = http_task.await;
+
+        // Subsequent request finds SharedEmbedding unlocked and LocalCache intact (not reopened).
+        let mut after =
+            WriterEmbedding::open_shared(&config, "_api", lock.clone(), Arc::clone(&spent))
+                .unwrap();
+        assert_eq!(after.embed(&["chunk 1"]).await.unwrap(), [[2.0; 512]]);
+        assert_eq!((after.hits, after.misses), (1, 0));
+        assert!(dead.exists(), "LocalCache was reopened after cancellation");
+        assert_eq!(after.embed(&["chunk 3"]).await.unwrap(), [[4.0; 512]]);
+        after.release();
+        assert_eq!(lock.lock().await.scopes.entries.len(), 1);
     }
 
     #[tokio::test]
