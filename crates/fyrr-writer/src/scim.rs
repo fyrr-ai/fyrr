@@ -397,12 +397,25 @@ impl ScimState {
             crate::secrets::DIRECTORY_READ_MAX,
         )
         .await?;
+        Self::checked(state, &pointer.digest)
+    }
+    /// `state` as read, checked: its digest, `digest`, is of the JSON it
+    /// parses to, and each resource is valid.
+    fn checked(mut state: Self, digest: &str) -> Result<Self> {
         if fyrr_reader::embedding::digest(
             &serde_json::to_vec(&state)
                 .map_err(|_| ScimError::new(503, "temporarilyUnavailable"))?,
-        ) != pointer.digest
+        ) != digest
         {
             return Err(ScimError::new(503, "temporarilyUnavailable"));
+        }
+        // A user's deletion by an earlier release stored `"members": null`
+        // in each group without members: such a group is read without them,
+        // and the next change stores it so.
+        for group in state.groups.values_mut().filter_map(Value::as_object_mut) {
+            if group.get("members").is_some_and(Value::is_null) {
+                group.remove("members");
+            }
         }
         for value in state.users.values() {
             validate(value, true)?;
@@ -848,7 +861,9 @@ fn apply_mutation(
         resources.remove(&id);
         state.replays.retain(|_, resource| resource != &id);
         for group in state.groups.values_mut() {
-            if let Some(members) = group["members"].as_array_mut() {
+            // Not `group["members"]`, which would add `"members": null` to a
+            // group without members, a value no read accepts.
+            if let Some(members) = group.get_mut("members").and_then(Value::as_array_mut) {
                 let prior = members.len();
                 members.retain(|m| m["value"].as_str() != Some(&id));
                 if members.len() != prior {
@@ -866,6 +881,58 @@ fn apply_mutation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A user's deletion leaves a group without members as it was, and a
+    /// state that an earlier release stored with `"members": null` in such a
+    /// group is read without them.
+    #[test]
+    fn a_user_s_deletion_leaves_a_group_without_members_as_it_was() {
+        let mut state = ScimState::default();
+        let post = |users: bool, body: Value| Mutation {
+            users,
+            method: "POST".into(),
+            id: None,
+            version: None,
+            idempotency: None,
+            body,
+        };
+        let created = |result: Result<MutationResult>| match result.unwrap() {
+            MutationResult::Changed(Some(value)) => value,
+            _ => panic!("a POST creates a resource"),
+        };
+        let user = created(apply_mutation(
+            &mut state,
+            &post(
+                true,
+                json!({"schemas":[USER_SCHEMA],"userName":"gone@example.test"}),
+            ),
+            1,
+        ));
+        let group = created(apply_mutation(
+            &mut state,
+            &post(
+                false,
+                json!({"schemas":[GROUP_SCHEMA],"displayName":"empty"}),
+            ),
+            2,
+        ));
+        let delete = Mutation {
+            method: "DELETE".into(),
+            id: Some(user["id"].as_str().unwrap().to_owned()),
+            version: Some(etag(&user)),
+            ..post(true, Value::Null)
+        };
+        apply_mutation(&mut state, &delete, 3).unwrap();
+        let id = group["id"].as_str().unwrap();
+        assert_eq!(state.groups[id], group);
+
+        // A state an earlier release stored with `"members": null` in such a
+        // group is read without them.
+        state.groups.get_mut(id).unwrap()["members"] = Value::Null;
+        let digest = fyrr_reader::embedding::digest(&serde_json::to_vec(&state).unwrap());
+        let read = ScimState::checked(state, &digest).unwrap();
+        assert_eq!(read.groups[id], group);
+    }
 
     /// A change whose head write failed is published when the head that the
     /// release wrote back holds another identity than the one it read, is
