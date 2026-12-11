@@ -461,6 +461,18 @@ async fn file_inventory(
                 .collect()
         })
         .unwrap_or_default();
+    // The recorder keys an object by the path Lance wrote it at.
+    let data = dataset.data_dir();
+    let lance_root = data
+        .as_ref()
+        .strip_suffix("/data")
+        .ok_or(WriterError::FileInventoryUnavailable)?;
+    let manifest_path = dataset
+        .manifest_location()
+        .path
+        .as_ref()
+        .strip_prefix(&format!("{lance_root}/"))
+        .ok_or(WriterError::FileInventoryUnavailable)?;
     let mut new_paths = Vec::new();
     if previous_manifest.is_none() {
         let objects: Vec<_> = store
@@ -478,11 +490,7 @@ async fn file_inventory(
         }
     } else {
         let mut paths = fyrr_reader::storage::data_paths(dataset);
-        let manifest_path = &dataset.manifest_location().path;
-        paths.insert(fyrr_reader::storage::relative_path(
-            manifest_path,
-            &dataset_root,
-        ));
+        paths.insert(manifest_path.to_owned());
         if let Some(transaction) = &dataset.manifest().transaction_file {
             paths.insert(format!("_transactions/{transaction}"));
         }
@@ -512,10 +520,9 @@ async fn file_inventory(
         }
     }
     let referenced = fyrr_reader::storage::data_paths(dataset);
-    let manifest_path = dataset.manifest_location().path.to_string();
     let published = |path: &str| {
         referenced.contains(path)
-            || manifest_path.ends_with(&format!("/{path}"))
+            || path == manifest_path
             || dataset
                 .manifest()
                 .transaction_file
@@ -552,12 +559,6 @@ async fn file_inventory(
         })
         .map(|file| (file.path.as_str(), file))
         .collect();
-    // The recorder keys an object by the path Lance wrote it at.
-    let data = dataset.data_dir();
-    let lance_root = data
-        .as_ref()
-        .strip_suffix("/data")
-        .ok_or(WriterError::FileInventoryUnavailable)?;
     let mut unknown = Vec::new();
     // What a copy's source records for a file it reads back.
     let mut expected = HashMap::new();
@@ -863,5 +864,56 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A stray `<v>.manifest` at the dataset root shares a suffix with
+    /// `_versions/<v>.manifest`, but only the exact relative manifest path is
+    /// included in the publication inventory.
+    #[tokio::test]
+    async fn file_inventory_matches_exact_relative_manifest_path() {
+        let directory =
+            std::env::temp_dir().join(format!("inventory-manifest-path-{}", std::process::id()));
+        std::fs::remove_dir_all(&directory).ok();
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![1]))])
+            .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema),
+            directory.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let store = object_store::memory::InMemory::new();
+        let root = Path::from("namespaces/inventory-exact");
+        let data_path = fyrr_reader::storage::data_paths(&dataset)
+            .into_iter()
+            .next()
+            .unwrap();
+        let manifest_name = dataset
+            .manifest_location()
+            .path
+            .filename()
+            .unwrap()
+            .to_owned();
+        let real_manifest = format!("_versions/{manifest_name}");
+        for rel in [
+            data_path.as_str(),
+            real_manifest.as_str(),
+            manifest_name.as_str(),
+        ] {
+            let location = Path::from(format!("{root}/dataset.lance/{rel}"));
+            store.put(&location, vec![1u8, 2, 3].into()).await.unwrap();
+        }
+        let files = file_inventory(&store, &root, &dataset, None, &[], &[], &[], None, None)
+            .await
+            .unwrap();
+        let paths: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(real_manifest.as_str()), "{paths:?}");
+        assert!(
+            !paths.contains(manifest_name.as_str()),
+            "root suffix-colliding manifest must not be inventoried: {paths:?}"
+        );
+        std::fs::remove_dir_all(&directory).ok();
     }
 }

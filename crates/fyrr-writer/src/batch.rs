@@ -8,7 +8,6 @@ use crate::{Result, WriterError};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int64Type, TimestampMicrosecondType, UInt32Type};
 use arrow_array::{Array, ArrayRef, ListArray, RecordBatch, StringArray, StructArray};
-use arrow_schema::DataType;
 use chrono::{DateTime, Utc};
 use fyrr_core::connector::{
     BatchBody, ChangeOp, ConnectorBatch, DocumentChange, DocumentMetadata, Location, Section,
@@ -236,12 +235,18 @@ impl BatchChecker {
                     return Err("a listing starts at part 0".into());
                 }
                 let at = (listing.listing_id.clone(), listing.part);
-                if self.listing.take().is_some_and(|next| next != at) {
+                if self.listing.as_ref().is_some_and(|next| next != &at) {
                     return Err("a listing part does not follow the one before it".into());
                 }
-                if !listing.last {
-                    self.listing = Some((at.0, at.1.saturating_add(1)));
-                }
+                let next_listing = if listing.last {
+                    None
+                } else {
+                    let next =
+                        at.1.checked_add(1)
+                            .ok_or("a listing part number overflows u32")?;
+                    Some((at.0, next))
+                };
+                self.listing = next_listing;
                 self.stats.listed_root_ids += listing.root_ids.len() as u64;
                 self.stats.listing_complete = listing.last && listing.complete;
             }
@@ -261,11 +266,15 @@ impl BatchChecker {
             )
             .into());
         }
+        let mut upserts = 0u64;
+        let mut deletes = 0u64;
+        let mut oversized = 0u64;
+        let mut sections = 0u64;
         let mut batch_bytes = 0u64;
         for change in changes {
             match change.op {
-                ChangeOp::Upsert => self.stats.upserts += 1,
-                ChangeOp::Delete => self.stats.deletes += 1,
+                ChangeOp::Upsert => upserts += 1,
+                ChangeOp::Delete => deletes += 1,
             }
             let bytes: u64 = change
                 .sections
@@ -273,10 +282,10 @@ impl BatchChecker {
                 .map(|section| section.text.len() as u64)
                 .sum();
             if bytes > self.limits.document_max_bytes {
-                self.stats.oversized += 1;
+                oversized += 1;
             }
-            self.stats.sections += change.sections.len() as u64;
-            batch_bytes += bytes;
+            sections += change.sections.len() as u64;
+            batch_bytes = batch_bytes.saturating_add(bytes);
         }
         if batch_bytes > self.limits.max_bytes {
             return Err(format!(
@@ -285,6 +294,10 @@ impl BatchChecker {
             )
             .into());
         }
+        self.stats.upserts += upserts;
+        self.stats.deletes += deletes;
+        self.stats.oversized += oversized;
+        self.stats.sections += sections;
         self.stats.text_bytes += batch_bytes;
         Ok(())
     }
@@ -471,7 +484,9 @@ impl<'a> Sections<'a> {
                 field("location_label")?.as_ref(),
                 "sections[].location_label",
             )?,
-            index: field("location_index")?.as_primitive::<UInt32Type>(),
+            index: field("location_index")?
+                .as_primitive_opt::<UInt32Type>()
+                .ok_or("field sections[].location_index is not uint32")?,
             readers: StringLists::new(
                 lists(field("readers")?.as_ref(), "sections[].readers")?,
                 "sections[].readers",
@@ -516,7 +531,9 @@ impl<'a> Columns<'a> {
             op: text("op")?,
             root_id: text("root_id")?,
             source_revision: text("source_revision")?,
-            revision_order: column(rows, "revision_order")?.as_primitive::<Int64Type>(),
+            revision_order: column(rows, "revision_order")?
+                .as_primitive_opt::<Int64Type>()
+                .ok_or("field revision_order is not int64")?,
             expected_prior_revision: text("expected_prior_revision")?,
             permission_revision: text("permission_revision")?,
             readers: list("readers")?,
@@ -649,10 +666,9 @@ impl<'a> Columns<'a> {
 }
 
 fn instant(array: &dyn Array, row: usize, field: &str) -> Result<Option<DateTime<Utc>>, String> {
-    if !matches!(array.data_type(), DataType::Timestamp(..)) {
-        return Err(format!("field {field} is not a timestamp"));
-    }
-    let values = array.as_primitive::<TimestampMicrosecondType>();
+    let values = array
+        .as_primitive_opt::<TimestampMicrosecondType>()
+        .ok_or_else(|| format!("field {field} is not a microsecond timestamp"))?;
     if values.is_null(row) {
         return Ok(None);
     }
@@ -665,9 +681,8 @@ fn instant(array: &dyn Array, row: usize, field: &str) -> Result<Option<DateTime
 mod tests {
     use super::*;
     use arrow_array::builder::{ListBuilder, StringBuilder};
-    use arrow_array::{Int64Array, TimestampMicrosecondArray, UInt32Array};
-    use arrow_schema::Schema;
-    use arrow_schema::{Field, Fields};
+    use arrow_array::{Int64Array, TimestampMicrosecondArray, TimestampSecondArray, UInt32Array};
+    use arrow_schema::{DataType, Field, Fields, Schema};
     use fyrr_core::connector::{ARROW_VERSION_KEY, document_changes_arrow_schema};
     use serde_json::json;
     use std::sync::Arc;
@@ -1309,5 +1324,69 @@ mod tests {
             }
         }
         assert!((200..1_800).contains(&taken), "{taken} taken");
+    }
+
+    #[test]
+    fn rejected_batches_keep_state_intact_and_non_microsecond_timestamps_fail_cleanly() {
+        // Oversized text bytes in `count_content` must not mutate `stats`.
+        let mut checker = BatchChecker::new(
+            "src",
+            SyncKind::Content,
+            Limits {
+                max_bytes: 5,
+                ..limits()
+            },
+            None,
+        );
+        let changes = document_changes(&build(&[Row::default()])).unwrap();
+        assert!(checker.count_content(&changes).is_err());
+        assert_eq!(checker.stats, KindStats::default());
+
+        // Out-of-order listing part must not clear `listing` or mutate `stats`.
+        let part = |id: &str, part: u32, last: bool, start: serde_json::Value| {
+            json!({
+                "schema_version": "1.0", "source_id": "src", "kind": "reconcile",
+                "cursor": { "start": start, "end": format!("{id}{part}") },
+                "body": { "type": "listing", "listing_id": id, "part": part, "last": last, "complete": last, "root_ids": ["a"] }
+            })
+            .to_string()
+        };
+        let mut listing = BatchChecker::new("src", SyncKind::Reconcile, limits(), None);
+        listing
+            .check(&part("l", 0, false, json!(null)), None)
+            .unwrap();
+        let before = listing.stats.clone();
+        assert!(
+            listing
+                .check(&part("l", 2, false, json!("l0")), None)
+                .is_err()
+        );
+        assert_eq!(listing.stats, before);
+        assert_eq!(listing.listing, Some(("l".into(), 1)));
+        // A second out-of-order part is still rejected, and expected part 1 succeeds.
+        assert!(
+            listing
+                .check(&part("l", 3, false, json!("l0")), None)
+                .is_err()
+        );
+        listing
+            .check(&part("l", 1, true, json!("l0")), None)
+            .unwrap();
+
+        // Non-final `u32::MAX` listing part returns an overflow error without mutating state.
+        let mut overflow =
+            BatchChecker::new("src", SyncKind::Reconcile, limits(), Some("c0".into()));
+        let err = overflow
+            .check(&part("l", u32::MAX, false, json!("c0")), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overflow"), "{err}");
+        assert_eq!(overflow.stats, KindStats::default());
+        assert!(overflow.listing.is_none());
+
+        // Non-microsecond Arrow timestamp returns an error rather than panicking.
+        let seconds = TimestampSecondArray::from(vec![Some(1_759_225_272)]).with_timezone("UTC");
+        let err = instant(&seconds, 0, "created_at").unwrap_err();
+        assert!(err.contains("microsecond timestamp"), "{err}");
     }
 }

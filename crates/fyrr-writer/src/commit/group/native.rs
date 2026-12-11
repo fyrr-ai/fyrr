@@ -167,13 +167,20 @@ impl<'a> ContentWork<'a> {
                     unreachable!()
                 };
                 crate::apply::check_table(payload, None)?;
-                self.written.rows.extend(
-                    payload
-                        .documents
-                        .iter()
-                        .filter(|d| d.intent == DocumentIntent::Replace)
-                        .map(|d| ((envelope.source_id.clone(), d.root_id.clone()), d.records)),
-                );
+                for document in &payload.documents {
+                    let key = (envelope.source_id.clone(), document.root_id.clone());
+                    match document.intent {
+                        DocumentIntent::Replace => {
+                            self.written.deleted.remove(&key);
+                            self.written.rows.insert(key, document.records);
+                        }
+                        DocumentIntent::Delete => {
+                            self.written.rows.remove(&key);
+                            self.written.deleted.insert(key);
+                        }
+                        DocumentIntent::Patch => {}
+                    }
+                }
                 fragments.extend(crate::apply::initial_deletes(config, envelope, sequence).await?);
                 for fragment in &payload.fragments {
                     fragments.push(

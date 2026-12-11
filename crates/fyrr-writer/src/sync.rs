@@ -138,8 +138,13 @@ impl PreparedReport {
     }
 
     /// What `writer sync` prints: the content kind's fields first (zeros
-    /// without one), the source, whether a kind failed and each kind.
+    /// without one), the source, whether a kind or the worker failed and each kind.
+    #[cfg(test)]
     fn printed(&self) -> String {
+        self.printed_with(false)
+    }
+
+    fn printed_with(&self, worker_failed: bool) -> String {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Head<'a> {
@@ -181,7 +186,7 @@ impl PreparedReport {
                         Head::Content,
                     ),
                 source_id: &self.source_id,
-                failed: self.failed(),
+                failed: self.failed() || worker_failed,
                 kinds,
             }),
             None => serde_json::to_string(&Refused {
@@ -749,13 +754,9 @@ pub(crate) fn prepared(
                 );
                 return;
             }
-            failed |= outcome.failure().is_some();
-            if let Some(report) = outcome
-                .result_line()
-                .and_then(|line| prepared_report(&sources[index].id, line))
-            {
-                failed |= report.failed();
-                println!("{}", report.printed());
+            if let Some((line, report_failed)) = prepared_outcome(&sources[index].id, &outcome) {
+                failed |= report_failed;
+                println!("{line}");
             } else {
                 failed = true;
                 eprintln!("error: worker_failure");
@@ -767,6 +768,15 @@ pub(crate) fn prepared(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// The JSON line `writer sync` prints for `outcome`, and whether the worker or
+/// any kind in its report failed.
+fn prepared_outcome(source: &str, outcome: &Outcome) -> Option<(String, bool)> {
+    let worker_failed = outcome.failure().is_some();
+    let report = prepared_report(source, outcome.result_line()?)?;
+    let failed = worker_failed || report.failed();
+    Some((report.printed_with(worker_failed), failed))
 }
 
 // The provider shares its worker process. Treat the result channel as untrusted:
@@ -984,5 +994,37 @@ mod report_tests {
                 .to_string()
                 .contains("private-sentinel-text")
         );
+    }
+
+    #[test]
+    fn prepared_outcome_reports_failed_true_on_nonzero_worker_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        let payload = serde_json::to_vec(&json!({
+            "kinds": [{
+                "kind": "content",
+                "stats": KindStats::default(),
+                "cache_hits": 0,
+                "cache_misses": 0,
+                "paid_calls": 0,
+                "provider_calls": 0,
+                "reserved_microusd": 0
+            }]
+        }))
+        .unwrap();
+        let ok = Outcome::Exited {
+            status: std::process::ExitStatus::from_raw(0),
+            result: payload.clone(),
+        };
+        let (ok_line, ok_failed) = prepared_outcome("fixture", &ok).unwrap();
+        assert!(!ok_failed);
+        assert_eq!(value(ok_line)["failed"], false);
+
+        let nonzero = Outcome::Exited {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            result: payload,
+        };
+        let (fail_line, fail_flag) = prepared_outcome("fixture", &nonzero).unwrap();
+        assert!(fail_flag);
+        assert_eq!(value(fail_line)["failed"], true);
     }
 }

@@ -53,18 +53,15 @@ pub(super) fn quarantine_reason(
     {
         return Some("document_oversized");
     }
-    let sections = change
-        .sections
-        .iter()
-        .map(|s| {
-            s.location.as_ref().map_or_else(
-                || change.root_id.clone(),
-                |location| serde_json::to_string(location).unwrap_or_default(),
-            )
-        })
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut locations = std::collections::BTreeSet::new();
+    let duplicate_section = change.sections.iter().any(|s| {
+        !locations.insert(s.location.as_ref().map(|location| {
+            let fyrr_core::connector::Location { kind, label, index } = location;
+            (kind.as_str(), label.as_deref(), *index)
+        }))
+    });
     if change.validate().is_err()
-        || sections.len() != change.sections.len()
+        || duplicate_section
         || change.sections.iter().any(|s| {
             s.text.is_empty()
                 || s.text.contains('\0')
@@ -320,10 +317,28 @@ pub fn check_atomic(
     changes: &[ContentChange],
     attributes: &[(String, ArrayRef)],
 ) -> Result<()> {
+    check_atomic_with_max_rows(
+        config,
+        source,
+        changes,
+        attributes,
+        fyrr_reader::storage::group_max_rows(),
+    )
+}
+
+fn check_atomic_with_max_rows(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: &[ContentChange],
+    attributes: &[(String, ArrayRef)],
+    max_rows: u64,
+) -> Result<()> {
+    let mut rows = 0u64;
     let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
     let mut column = 0u64;
     for change in changes {
-        let (_, estimate, widest) = weigh(config, source, change)?;
+        let (work, estimate, widest) = weigh(config, source, change)?;
+        rows = rows.saturating_add(work);
         bytes = bytes.saturating_add(estimate);
         column = column.saturating_add(widest);
     }
@@ -338,7 +353,9 @@ pub fn check_atomic(
         config.writer.commit.group_max_bytes.as_u64(),
         bytes,
     ));
-    if bytes > config.writer.commit.group_max_bytes.as_u64() || column > crate::apply::COLUMN_BYTES
+    if rows > max_rows
+        || bytes > config.writer.commit.group_max_bytes.as_u64()
+        || column > crate::apply::COLUMN_BYTES
     {
         return Err(WriterError::EnvelopeBoundsInvalid);
     }
@@ -380,4 +397,91 @@ pub(super) fn pages(
         pages.push(page);
     }
     Ok(pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarantine_reason_deduplicates_locations_separately_from_root_id() {
+        let config = fyrr_core::config::parse(
+            "[namespace]\nname='bounds'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='s'\ntype='local_files'\npermissions='fixed'\nreaders=['grp:a']\n",
+        )
+        .unwrap()
+        .config;
+        let source = &config.sources[0];
+        let location = serde_json::json!({"kind": "heading"});
+        // `root_id` equals the JSON serialization of `sections[1].location`, while
+        // `sections[0].location` is `None`: they must not falsely collide.
+        let distinct: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert",
+            "root_id": location.to_string(),
+            "source_revision": "r1",
+            "metadata": {"source_uri": "u", "source_type": "t"},
+            "sections": [
+                {"text": "a"},
+                {"text": "b", "location": location}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(quarantine_reason(&config, source, &distinct), None);
+        // Two sections without a location still collide and are quarantined.
+        let dup_none: DocumentChange = serde_json::from_value(serde_json::json!({
+            "op": "upsert",
+            "root_id": "doc-1",
+            "source_revision": "r1",
+            "metadata": {"source_uri": "u", "source_type": "t"},
+            "sections": [{"text": "a"}, {"text": "b"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            quarantine_reason(&config, source, &dup_none),
+            Some(WriterError::DocumentInvalid.as_str())
+        );
+    }
+
+    #[test]
+    fn check_atomic_enforces_group_max_rows() {
+        let mut config = fyrr_core::config::parse(
+            "[namespace]\nname='bounds-rows'\n[storage]\nuri='file:///x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [[sources]]\nid='s'\ntype='local_files'\npermissions='fixed'\nreaders=['grp:a']\n",
+        )
+        .unwrap()
+        .config;
+        // Raise byte limit well above the batch size so only `max_rows` binds.
+        config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(u64::MAX);
+        let source = &config.sources[0];
+        let upsert = |id: &str, sections: usize| -> ContentChange {
+            let secs: Vec<_> = (0..sections)
+                .map(|i| {
+                    serde_json::json!({
+                        "text": format!("section {i}"),
+                        "location": {"kind": "section", "index": i}
+                    })
+                })
+                .collect();
+            let change: DocumentChange = serde_json::from_value(serde_json::json!({
+                "op": "upsert",
+                "root_id": id,
+                "source_revision": "r1",
+                "metadata": {"source_uri": "u", "source_type": "t"},
+                "sections": secs
+            }))
+            .unwrap();
+            ContentChange::Write(Judged::new(&config, source, change), None)
+        };
+        // Two documents with 2 chunks each = 4 rows: fits `max_rows = 4` exactly.
+        let at_limit = vec![upsert("d1", 2), upsert("d2", 2)];
+        assert!(check_atomic_with_max_rows(&config, source, &at_limit, &[], 4).is_ok());
+        // Still two documents, now 2 + 3 = 5 chunks: exceeds `max_rows = 4` by 1 row.
+        let over_by_one_chunk = vec![upsert("d1", 2), upsert("d2", 3)];
+        assert_eq!(
+            check_atomic_with_max_rows(&config, source, &over_by_one_chunk, &[], 4).err(),
+            Some(WriterError::EnvelopeBoundsInvalid)
+        );
+    }
 }

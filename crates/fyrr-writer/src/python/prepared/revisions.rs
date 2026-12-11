@@ -219,9 +219,8 @@ pub(super) async fn published_revisions(
 struct PublishedRows {
     /// The revision of each root, of its last row that has one.
     revisions: BTreeMap<String, (String, u64)>,
-    /// The record rows of each root, as [`source_counts`] counts them; `None` once
-    /// a row has no root.
-    counts: Option<BTreeMap<String, u64>>,
+    /// The record rows of each root, as [`source_counts`] counts them.
+    counts: BTreeMap<String, u64>,
 }
 
 async fn published_rows(
@@ -230,7 +229,7 @@ async fn published_rows(
     roots: &[String],
 ) -> Result<PublishedRows> {
     let mut revisions = BTreeMap::new();
-    let mut counts = Some(BTreeMap::<String, u64>::new());
+    let mut counts = BTreeMap::<String, u64>::new();
     if let Some(dataset) = dataset
         && !roots.is_empty()
     {
@@ -244,16 +243,15 @@ async fn published_rows(
         let root = strings(&batch, "root_id")?;
         let rev = strings(&batch, "source_revision")?;
         for i in 0..batch.num_rows() {
+            if root.is_null(i) || rev.is_null(i) {
+                return Err(WriterError::PublicationInvalid);
+            }
             // A root and its revision are copied once, not for each of its rows.
             let id = root.value(i);
-            if root.is_null(i) {
-                counts = None;
-            } else if let Some(counts) = &mut counts {
-                match counts.get_mut(id) {
-                    Some(count) => *count += 1,
-                    None => {
-                        counts.insert(id.to_owned(), 1);
-                    }
+            match counts.get_mut(id) {
+                Some(count) => *count += 1,
+                None => {
+                    counts.insert(id.to_owned(), 1);
                 }
             }
             let revision = rev.value(i);
@@ -294,7 +292,7 @@ pub(super) async fn revision_views(
 }
 
 /// [`revision_views`], and the record rows of each root that [`source_counts`] would
-/// count in the same pinned version: from the one scan. `None` where it would fail.
+/// count in the same pinned version: from the one scan.
 pub(super) async fn revision_views_and_counts(
     dataset: Option<&lance::Dataset>,
     pending: &PendingRevisions,
@@ -302,7 +300,7 @@ pub(super) async fn revision_views_and_counts(
 ) -> Result<(
     BTreeMap<String, (String, u64)>,
     BTreeMap<String, (String, u64)>,
-    Option<BTreeMap<String, u64>>,
+    BTreeMap<String, u64>,
 )> {
     let PublishedRows { revisions, counts } =
         published_rows(dataset, &pending.source, roots).await?;
@@ -378,9 +376,14 @@ fn published_pages(
             let batch = batch?;
             let roots = strings(&batch, "root_id")?;
             let rev = strings(&batch, "source_revision")?;
-            Ok((0..batch.num_rows())
-                .map(|i| (roots.value(i).into(), rev.value(i).into()))
-                .collect())
+            (0..batch.num_rows())
+                .map(|i| {
+                    if roots.is_null(i) || rev.is_null(i) {
+                        return Err(WriterError::PublicationInvalid);
+                    }
+                    Ok((roots.value(i).into(), rev.value(i).into()))
+                })
+                .collect()
         })
         .boxed())
 }
@@ -869,5 +872,66 @@ mod tests {
         drop(pending);
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Null `root_id` or `source_revision` values in a published Lance dataset
+    /// fail cleanly as `publication_invalid` in both `published_rows` and
+    /// `published_pages` instead of returning empty strings or panicking.
+    #[test]
+    fn published_rows_and_pages_reject_null_root_id_and_revision() {
+        use arrow_array::{RecordBatchIterator, UInt64Array};
+        use arrow_schema::{DataType, Field, Schema};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("fyrr-revisions-null-{}", std::process::id()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("source_id", DataType::Utf8, false),
+            Field::new("root_id", DataType::Utf8, true),
+            Field::new("source_revision", DataType::Utf8, true),
+            Field::new("record_order", DataType::UInt64, true),
+            Field::new("record_id", DataType::Utf8, false),
+        ]));
+        for (label, root_val, rev_val) in [
+            ("null-rev", Some("a"), None),
+            ("null-root", None, Some("r1")),
+        ] {
+            let dir = directory.join(label);
+            let _ = std::fs::remove_dir_all(&dir);
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(vec!["s"])),
+                    Arc::new(StringArray::from(vec![root_val])),
+                    Arc::new(StringArray::from(vec![rev_val])),
+                    Arc::new(UInt64Array::from(vec![Some(0u64)])),
+                    Arc::new(StringArray::from(vec!["a:0"])),
+                ],
+            )
+            .unwrap();
+            let dataset = rt
+                .block_on(lance::Dataset::write(
+                    RecordBatchIterator::new([Ok(batch)], schema.clone()),
+                    dir.to_str().unwrap(),
+                    None,
+                ))
+                .unwrap();
+            let mut stream = published_pages(&rt, &dataset, "s").unwrap();
+            let page = rt.block_on(stream.next()).unwrap();
+            assert_eq!(
+                page.err(),
+                Some(WriterError::PublicationInvalid),
+                "published_pages {label}"
+            );
+            if root_val.is_some() {
+                let rows = rt.block_on(published_rows(Some(&dataset), "s", &["a".into()]));
+                assert_eq!(
+                    rows.err(),
+                    Some(WriterError::PublicationInvalid),
+                    "published_rows {label}"
+                );
+            }
+            drop(dataset);
+        }
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }
