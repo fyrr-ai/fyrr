@@ -1317,6 +1317,109 @@ mod tests {
         assert_eq!(rej_b, vec![by.envelope_id.clone()]);
         assert_eq!(work_b.lineage.transactions.len() - before_b, 3);
 
+        // 6. In-place overwrite on LocalFileSystem keeping identical inode,
+        // byte length, and mtime (identical local ETag) is STILL refused as
+        // `ChangedRowsInvalid` (never `StorageUnavailable`, even for an API
+        // write) because `PinnedReadsStore` verifies bytes against the
+        // unlinked digest copy.
+        let (ip_env, ip_path) = staged_envelope(
+            &api_config,
+            staged_row(&api_config, api, "ip", "same-len-1"),
+        )
+        .await;
+        let (_, ip_repl_path) = staged_envelope(
+            &api_config,
+            staged_row(&api_config, api, "ip", "same-len-2"),
+        )
+        .await;
+        let ip_env = api_env_for(ip_env, 8, false);
+        let ip_disk = dataset_dir.join(&ip_path);
+        let orig_bytes = std::fs::read(&ip_disk).unwrap();
+        let repl_bytes = std::fs::read(dataset_dir.join(&ip_repl_path)).unwrap();
+        assert_eq!(orig_bytes.len(), repl_bytes.len());
+        let mut work_ip = native::ContentWork::open(&api_config, &lease, &head, false)
+            .await
+            .unwrap();
+        let (mut rej_ip, mut def_ip) = (Vec::new(), crate::apply::DeferredFiles::default());
+        let mut pinned_ip = BTreeMap::new();
+        {
+            let ds = work_ip.dataset.as_ref().unwrap();
+            let v =
+                crate::apply::verify_deferred(&api_config, ds, &ip_env, &mut rej_ip, &mut def_ip)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            pinned_ip.insert(ip_env.envelope_id.as_str(), v);
+        }
+        {
+            use std::io::Write;
+            use std::os::unix::fs::MetadataExt;
+            let meta_before = std::fs::metadata(&ip_disk).unwrap();
+            let orig_ino = meta_before.ino();
+            let orig_mtime = meta_before.modified().unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&ip_disk)
+                .unwrap();
+            f.write_all(&repl_bytes).unwrap();
+            f.set_modified(orig_mtime).unwrap();
+            drop(f);
+            let meta_after = std::fs::metadata(&ip_disk).unwrap();
+            assert_eq!(meta_after.ino(), orig_ino);
+            assert_eq!(meta_after.len(), orig_bytes.len() as u64);
+            assert_eq!(meta_after.modified().unwrap(), orig_mtime);
+        }
+        work_ip
+            .apply_step(&[&ip_env], &mut pinned_ip, 12, &mut rej_ip)
+            .await
+            .unwrap();
+        assert_eq!(rej_ip, vec![ip_env.envelope_id.clone()]);
+        let mut scan_ip = work_ip.dataset.as_ref().unwrap().scan();
+        scan_ip.filter("root_id = 'ip'").unwrap();
+        assert_eq!(scan_ip.try_into_batch().await.unwrap().num_rows(), 0);
+
+        // 7. Reusing the exact same staged file path for a second verified
+        // version on the same `Dataset`/`Session` cannot serve stale
+        // `FileMetadataCache` entries from the first version.
+        let (mut r1_env, r1_path) =
+            staged_envelope(&config, staged_row(&config, "reuse", "rr", "alpha-1")).await;
+        let (mut r2_env, r2_path) =
+            staged_envelope(&config, staged_row(&config, "reuse", "rr", "beta-2")).await;
+        let shared_name = "reused-staged.lance";
+        let shared_rel = format!("data/{shared_name}");
+        let shared_disk = dataset_dir.join(&shared_rel);
+        let rewrite_env = |env: &mut PreparedEnvelope| {
+            if let EnvelopePayload::Content(p) = &mut env.payload {
+                p.fragments[0].files[0].path = shared_rel.clone();
+                p.fragments[0].lance_fragment["files"][0]["path"] =
+                    serde_json::Value::String(shared_name.into());
+            }
+        };
+        rewrite_env(&mut r1_env);
+        rewrite_env(&mut r2_env);
+        let shared_ds = fyrr_reader::storage::pinned(&config, &head).await.unwrap();
+        std::fs::copy(dataset_dir.join(&r1_path), &shared_disk).unwrap();
+        let batch1 = crate::apply::verified_staged(&config, &shared_ds, &r1_env, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::apply::strings(&batch1, "searchable_text")
+                .unwrap()
+                .value(0),
+            "alpha-1"
+        );
+        // Replace the same path with v2 and scan on the SAME Dataset/Session.
+        swap_atomic(&dataset_dir.join(&r2_path), &shared_disk);
+        let batch2 = crate::apply::verified_staged(&config, &shared_ds, &r2_env, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::apply::strings(&batch2, "searchable_text")
+                .unwrap()
+                .value(0),
+            "beta-2"
+        );
+
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

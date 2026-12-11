@@ -173,7 +173,7 @@ pub(crate) async fn verify_deferred(
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    match super::verify_files_in(dataset, envelope, payload, false).await {
+    match super::verify_files_in(config, dataset, envelope, payload, false).await {
         Ok(verified) => Ok(Some(verified)),
         Err(error)
             if error.is_storage_unavailable()

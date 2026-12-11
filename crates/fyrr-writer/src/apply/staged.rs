@@ -112,26 +112,41 @@ pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -
     }
     Ok(())
 }
-/// Staged Lance fragments together with the exact object-store version identity
-/// (`e_tag`, `version`, `size`) captured by the `GET` that verified their
-/// digests, so the subsequent Lance scan cannot read a replaced object.
+/// Verified staged file pin: maps a content-addressed virtual Lance path back
+/// to the real storage location together with the exact object identity and
+/// unlinked private copy captured by the digest `GET`.
+#[derive(Debug)]
+struct PinnedFile {
+    real_location: Path,
+    pin: ObjectPin,
+    verified: Arc<std::fs::File>,
+}
+
+/// Staged Lance fragments together with per-file version pins and verified byte
+/// copies captured by the `GET` that checked their digests. Each fragment's
+/// data-file path is aliased to `<digest-hex>-<name>` so Lance's session
+/// `FileMetadataCache` cannot serve metadata cached from another version of the
+/// same storage path, while [`PinnedReads`] translates requests back to the
+/// real storage path and verifies metadata and bytes on every read.
 #[derive(Debug)]
 pub(crate) struct VerifiedFragments {
     fragments: Vec<Fragment>,
-    pins: BTreeMap<Path, ObjectPin>,
+    pins: BTreeMap<Path, PinnedFile>,
 }
 
 /// Verifies `payload`'s staged files through `dataset`'s own `ObjectStore` and
-/// returns the parsed fragments along with each file's `(e_tag, version, size)`
-/// pin so [`verified_staged_fragments`] binds the Lance scan to the exact
-/// object version whose digest matched.
+/// returns aliased fragments along with each file's `(e_tag, version, size)`
+/// pin and unlinked verified copy so [`verified_staged_fragments`] binds the
+/// Lance scan to the exact verified object bytes and isolates
+/// `FileMetadataCache` by digest.
 pub(crate) async fn verify_files_in(
+    config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &ContentPayload,
     retry: bool,
 ) -> Result<VerifiedFragments> {
-    let fragments = check_fragments(payload)?;
+    let mut fragments = check_fragments(payload)?;
     let store = dataset
         .object_store(None)
         .await
@@ -139,41 +154,69 @@ pub(crate) async fn verify_files_in(
         .inner
         .clone();
     let data_dir = dataset.data_dir();
-    let mut pins = BTreeMap::new();
-    for fragment in &payload.fragments {
+    let mut pins: BTreeMap<Path, PinnedFile> = BTreeMap::new();
+    for (lance_fragment, fragment) in fragments.iter_mut().zip(&payload.fragments) {
         let mut files = Vec::with_capacity(fragment.files.len());
         let mut bound = Vec::new();
+        let mut verified_files = Vec::with_capacity(fragment.files.len());
         for file in &fragment.files {
             let Some(name) = staged_name(&file.path) else {
                 return Err(WriterError::ChangedRowsInvalid);
             };
-            let location = data_dir.clone().join(name);
-            let (file_digest, size_bytes, pin) =
-                crate::prepare::streamed_digest_pinned(store.as_ref(), &location)
+            let real_location = data_dir.clone().join(name);
+            let scratch_config = config.clone();
+            let copy =
+                tokio::task::spawn_blocking(move || crate::scratch::unlinked_file(&scratch_config))
+                    .await
+                    .map_err(|_| unread(envelope, retry))?
+                    .map_err(|_| unread(envelope, retry))?;
+            let (file_digest, size_bytes, pin, copy) =
+                crate::prepare::streamed_digest_pinned(store.as_ref(), &real_location, Some(copy))
                     .await
                     .map_err(|error| match error {
                         object_store::Error::NotFound { .. } => WriterError::ChangedRowsInvalid,
                         _ => unread(envelope, retry),
                     })?;
+            let Some(copy) = copy else {
+                return Err(unread(envelope, retry));
+            };
             // Fail closed if storage returns neither an ETag nor a version ID,
-            // since later scan reads could not be pinned to the verified bytes.
+            // since conditional requests could not be bound to the verified version.
             if pin.e_tag.is_none() && pin.version.is_none() {
-                return Err(WriterError::ChangedRowsInvalid);
-            }
-            if let Some(previous) = pins.insert(location, pin.clone())
-                && previous != pin
-            {
                 return Err(WriterError::ChangedRowsInvalid);
             }
             bound.extend_from_slice(file_digest.as_bytes());
             files.push(FileRef {
                 path: file.path.clone(),
                 size_bytes,
-                digest: file_digest,
+                digest: file_digest.clone(),
             });
+            verified_files.push((name.to_owned(), real_location, file_digest, pin, copy));
         }
         if files != fragment.files || fragment.digest != fyrr_reader::embedding::digest(&bound) {
             return Err(WriterError::ChangedRowsInvalid);
+        }
+        for (lance_file, (name, real_location, file_digest, pin, copy)) in
+            lance_fragment.files.iter_mut().zip(verified_files)
+        {
+            let hex = file_digest.strip_prefix("sha256:").unwrap_or(&file_digest);
+            let virtual_name = format!("{hex}-{name}");
+            let virtual_location = data_dir.clone().join(virtual_name.as_str());
+            if let Some(previous) = pins.get(&virtual_location) {
+                if previous.real_location != real_location || previous.pin != pin {
+                    return Err(WriterError::ChangedRowsInvalid);
+                }
+            } else {
+                pins.insert(
+                    virtual_location,
+                    PinnedFile {
+                        real_location,
+                        pin,
+                        verified: Arc::new(copy),
+                    },
+                );
+            }
+            lance_file.path = virtual_name;
         }
     }
     Ok(VerifiedFragments { fragments, pins })
@@ -181,11 +224,11 @@ pub(crate) async fn verify_files_in(
 
 #[derive(Debug)]
 struct PinnedReads {
-    pins: Arc<BTreeMap<Path, ObjectPin>>,
+    pins: Arc<BTreeMap<Path, PinnedFile>>,
 }
 
 impl PinnedReads {
-    fn new(pins: BTreeMap<Path, ObjectPin>) -> Self {
+    fn new(pins: BTreeMap<Path, PinnedFile>) -> Self {
         Self {
             pins: Arc::new(pins),
         }
@@ -212,7 +255,7 @@ impl WrappingObjectStore for PinnedReads {
 #[derive(Debug)]
 struct PinnedReadsStore {
     inner: Arc<dyn ObjectStore>,
-    pins: Arc<BTreeMap<Path, ObjectPin>>,
+    pins: Arc<BTreeMap<Path, PinnedFile>>,
 }
 
 impl fmt::Display for PinnedReadsStore {
@@ -245,18 +288,28 @@ impl ObjectStore for PinnedReadsStore {
         location: &Path,
         mut options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        let Some(pin) = self.pins.get(location) else {
+        let Some(pinned) = self.pins.get(location) else {
             return self.inner.get_opts(location, options).await;
         };
+        let pin = &pinned.pin;
         if pin.e_tag.is_none() && pin.version.is_none() {
             return Err(object_store::Error::Precondition {
                 path: location.to_string(),
                 source: "missing staged file version pin".into(),
             });
         }
+        let is_head = options.head;
         options.if_match = pin.e_tag.clone();
-        options.version = pin.version.clone();
-        let got = self.inner.get_opts(location, options).await?;
+        // Only send `version` when the store gave no ETag; on versioned S3
+        // buckets sending `versionId` requires `s3:GetObjectVersion` beyond
+        // `s3:GetObject`, whereas `If-Match` + post-GET `meta.version` and
+        // byte verification already enforce exact identity under `s3:GetObject`.
+        options.version = if pin.e_tag.is_none() {
+            pin.version.clone()
+        } else {
+            None
+        };
+        let mut got = self.inner.get_opts(&pinned.real_location, options).await?;
         if got.meta.e_tag != pin.e_tag
             || got.meta.version != pin.version
             || got.meta.size != pin.size
@@ -266,7 +319,63 @@ impl ObjectStore for PinnedReadsStore {
                 source: "staged object changed after digest verification".into(),
             });
         }
-        Ok(got)
+        got.meta.location = location.clone();
+        if is_head {
+            return Ok(got);
+        }
+        if got.range.start > got.range.end || got.range.end > pin.size {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "staged object range out of verified bounds".into(),
+            });
+        }
+        let expected_len = got.range.end - got.range.start;
+        let meta = got.meta.clone();
+        let range = got.range.clone();
+        let attributes = got.attributes.clone();
+        let extensions = got.extensions.clone();
+        let bytes = got.bytes().await?;
+        if bytes.len() as u64 != expected_len {
+            return Err(object_store::Error::Precondition {
+                path: location.to_string(),
+                source: "staged object byte length changed after digest verification".into(),
+            });
+        }
+        let verified = pinned.verified.clone();
+        let offset = range.start;
+        let location_str = location.to_string();
+        let matched = tokio::task::spawn_blocking(move || {
+            use std::os::unix::fs::FileExt;
+            let mut expected = vec![0u8; bytes.len()];
+            verified
+                .read_exact_at(&mut expected, offset)
+                .map_err(|error| object_store::Error::Generic {
+                    store: "fyrr staged copy",
+                    source: Box::new(error),
+                })?;
+            Ok::<_, object_store::Error>((expected.as_slice() == bytes.as_ref(), bytes))
+        })
+        .await
+        .map_err(|error| object_store::Error::Generic {
+            store: "fyrr staged copy",
+            source: Box::new(error),
+        })??;
+        let (same, bytes) = matched;
+        if !same {
+            return Err(object_store::Error::Precondition {
+                path: location_str,
+                source: "staged object bytes changed after digest verification".into(),
+            });
+        }
+        Ok(GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(futures::stream::once(
+                async move { Ok(bytes) },
+            ))),
+            meta,
+            range,
+            attributes,
+            extensions,
+        })
     }
 
     async fn get_ranges(
@@ -447,7 +556,7 @@ pub(crate) async fn verified_staged(
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
-    let verified = verify_files_in(dataset, envelope, payload, retry).await?;
+    let verified = verify_files_in(config, dataset, envelope, payload, retry).await?;
     verified_staged_fragments(config, dataset, envelope, payload, verified, retry).await
 }
 
@@ -641,6 +750,204 @@ mod tests {
             scan_error(denied, &api_envelope, false),
             WriterError::StorageUnavailable
         );
+
+        // `streamed_digest_pinned` fails cleanly (no subtraction underflow) on
+        // a reversed byte range, and `PinnedReadsStore` omits `options.version`
+        // when `e_tag` is present (avoiding `s3:GetObjectVersion`) while still
+        // checking `got.meta.version` and passing `options.version` when ETag
+        // is absent.
+        #[derive(Debug)]
+        struct MockStore {
+            body: axum::body::Bytes,
+            range: std::ops::Range<u64>,
+            meta_e_tag: Option<String>,
+            meta_version: Option<String>,
+            seen_version: std::sync::Mutex<Option<Option<String>>>,
+        }
+        impl fmt::Display for MockStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "MockStore")
+            }
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for MockStore {
+            async fn put_opts(
+                &self,
+                _: &Path,
+                _: PutPayload,
+                _: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                unimplemented!()
+            }
+            async fn put_multipart_opts(
+                &self,
+                _: &Path,
+                _: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                unimplemented!()
+            }
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                *self.seen_version.lock().unwrap() = Some(options.version);
+                let body = self.body.clone();
+                Ok(GetResult {
+                    payload: object_store::GetResultPayload::Stream(Box::pin(
+                        futures::stream::once(async move { Ok(body) }),
+                    )),
+                    meta: ObjectMeta {
+                        location: location.clone(),
+                        last_modified: fyrr_core::clock::now(),
+                        size: self.body.len() as u64,
+                        e_tag: self.meta_e_tag.clone(),
+                        version: self.meta_version.clone(),
+                    },
+                    range: self.range.clone(),
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            }
+            fn delete_stream(
+                &self,
+                _: BoxStream<'static, object_store::Result<Path>>,
+            ) -> BoxStream<'static, object_store::Result<Path>> {
+                unimplemented!()
+            }
+            fn list(
+                &self,
+                _: Option<&Path>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                unimplemented!()
+            }
+            async fn list_with_delimiter(
+                &self,
+                _: Option<&Path>,
+            ) -> object_store::Result<ListResult> {
+                unimplemented!()
+            }
+            async fn copy_opts(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: CopyOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+            async fn rename_opts(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: RenameOptions,
+            ) -> object_store::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        #[allow(clippy::reversed_empty_ranges)]
+        let reversed = MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 10..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: None,
+            seen_version: std::sync::Mutex::new(None),
+        };
+        let rev_err =
+            crate::prepare::streamed_digest_pinned(&reversed, &Path::from("a.lance"), None)
+                .await
+                .unwrap_err();
+        assert!(matches!(rev_err, object_store::Error::Generic { .. }));
+
+        let mut copy_file = crate::scratch::unlinked_file(&config).unwrap();
+        std::io::Write::write_all(&mut copy_file, b"hello").unwrap();
+        let copy_file = Arc::new(copy_file);
+        let virt = Path::from("data/hex-a.lance");
+        let real = Path::from("data/a.lance");
+
+        // With ETag + version: request omits `options.version`, still checks `meta.version`.
+        let mock_etag = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: Some("v1".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            virt.clone(),
+            PinnedFile {
+                real_location: real.clone(),
+                pin: ObjectPin {
+                    e_tag: Some("e1".into()),
+                    version: Some("v1".into()),
+                    size: 5,
+                },
+                verified: copy_file.clone(),
+            },
+        );
+        let pinned_store = PinnedReadsStore {
+            inner: mock_etag.clone(),
+            pins: Arc::new(pins),
+        };
+        let got = pinned_store
+            .get_opts(&virt, GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(got.bytes().await.unwrap().as_ref(), b"hello");
+        assert_eq!(*mock_etag.seen_version.lock().unwrap(), Some(None));
+
+        // Mismatched response `meta.version` fails with `Precondition`.
+        let mock_ver_mismatch = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: Some("e1".into()),
+            meta_version: Some("v2".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let pinned_mismatch = PinnedReadsStore {
+            inner: mock_ver_mismatch,
+            pins: pinned_store.pins.clone(),
+        };
+        assert!(matches!(
+            pinned_mismatch.get_opts(&virt, GetOptions::default()).await,
+            Err(object_store::Error::Precondition { .. })
+        ));
+
+        // Without ETag: request forwards `options.version`.
+        let mock_ver_only = Arc::new(MockStore {
+            body: axum::body::Bytes::from_static(b"hello"),
+            range: 0..5,
+            meta_e_tag: None,
+            meta_version: Some("v1".into()),
+            seen_version: std::sync::Mutex::new(None),
+        });
+        let mut ver_pins = BTreeMap::new();
+        ver_pins.insert(
+            virt.clone(),
+            PinnedFile {
+                real_location: real,
+                pin: ObjectPin {
+                    e_tag: None,
+                    version: Some("v1".into()),
+                    size: 5,
+                },
+                verified: copy_file,
+            },
+        );
+        let pinned_ver_only = PinnedReadsStore {
+            inner: mock_ver_only.clone(),
+            pins: Arc::new(ver_pins),
+        };
+        pinned_ver_only
+            .get_opts(&virt, GetOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            *mock_ver_only.seen_version.lock().unwrap(),
+            Some(Some("v1".into()))
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

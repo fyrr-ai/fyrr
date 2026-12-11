@@ -148,6 +148,43 @@ fn base(config: &Config) -> Result<PathBuf> {
     Ok(base)
 }
 
+/// Private, immediately-unlinked scratch file (`0o600`) inside the writer's
+/// owner-verified `0o700` scratch directory, so temporary byte copies consume
+/// no heap RAM and leave no files behind even on abrupt process exit.
+pub(crate) fn unlinked_file(config: &Config) -> std::io::Result<std::fs::File> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = match base(config) {
+        Ok(dir) => dir,
+        Err(_) => {
+            let uid = rustix::process::geteuid().as_raw();
+            let dir = std::env::temp_dir().join(format!("fyrr-writer-{uid}"));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            let owner = std::fs::symlink_metadata(&dir)?;
+            if !owner.is_dir() || owner.mode() & 0o777 != 0o700 || owner.uid() != uid {
+                return Err(std::io::Error::other("scratch directory ownership invalid"));
+            }
+            dir
+        }
+    };
+    let path = dir.join(format!(
+        "staged-{}-{}-{}.tmp",
+        std::process::id(),
+        fyrr_core::clock::now().timestamp_nanos_opt().unwrap_or(0),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    std::fs::remove_file(&path)?;
+    Ok(file)
+}
+
 fn create(scratch: &Path) -> Result<()> {
     std::fs::DirBuilder::new()
         .mode(0o700)
