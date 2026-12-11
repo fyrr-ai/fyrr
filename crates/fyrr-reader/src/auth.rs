@@ -1,7 +1,8 @@
 //! Operator-pinned RS256 trust. Authentication errors expose only bounded codes.
 use crate::error::*;
 use chrono::{DateTime, Utc};
-use fyrr_core::config::{Config, OidcConfig, is_api_key_secret};
+use fyrr_core::config::{ApiKeyRole, Config, OidcConfig, is_api_key_secret};
+use fyrr_core::identity::{ApiKeyGrant, ApiKeysArtifact};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation, decode, decode_header,
     jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm, KeyOperations, PublicKeyUse},
@@ -85,6 +86,13 @@ impl Trust {
         self.fetched.is_some()
     }
 }
+/// Validates an API-key bearer's shape and returns its deployment-wide hash.
+pub(crate) fn api_key_hash(config: &Config, token: &str) -> Result<String> {
+    if !is_api_key_secret(token) {
+        return Err(Unauthorized);
+    }
+    Ok(crate::storage::api_key_deployment_hash(config, token)?)
+}
 /// The subject of an API-key bearer, if its shape is right; the shape is checked
 /// before anything is hashed. The subject says nothing about whether the key
 /// exists: admission looks it up in the identity, so an unknown and a removed
@@ -94,16 +102,79 @@ pub(crate) fn api_key(
     namespace: &str,
     token: &str,
 ) -> Result<AuthenticatedSubject> {
-    if !is_api_key_secret(token) {
-        return Err(Unauthorized);
-    }
+    let deployment = api_key_hash(config, token)?;
     Ok(AuthenticatedSubject {
         read_storage: false,
         key: crate::storage::api_key_subject_in(config, namespace, token)?,
         expires: i64::MAX,
         identity: None,
-        api_key: Some(crate::storage::api_key_deployment_hash(config, token)?),
+        api_key: Some(deployment),
     })
+}
+/// Checks an API key's deployment hash against `keys` for one of `roles` in
+/// `namespace` (`None` for a route that names no namespace).
+pub(crate) fn check_api_key<'a>(
+    keys: &'a ApiKeysArtifact,
+    hash: &str,
+    roles: &[ApiKeyRole],
+    namespace: Option<&str>,
+) -> Result<&'a ApiKeyGrant> {
+    let grant = keys.grant(hash).ok_or(Unauthorized)?;
+    grant
+        .allows(roles, namespace)
+        .then_some(grant)
+        .ok_or(Forbidden)
+}
+#[cfg(feature = "writer-support")]
+type KeysRead = (
+    tokio::time::Instant,
+    Result<Arc<ApiKeysArtifact>, crate::storage::StorageError>,
+);
+/// The published API keys of the deployment, read on demand by the writer's
+/// write API and administration routes, one read at a time.
+#[cfg(feature = "writer-support")]
+#[derive(Debug, Clone, Default)]
+pub struct PublishedKeys(Arc<Mutex<Option<KeysRead>>>);
+#[cfg(feature = "writer-support")]
+impl PublishedKeys {
+    /// Checks the API-key bearer in `headers` (within [`crate::MAX_BEARER_BYTES`])
+    /// for one of `roles` in `namespace` (`None` for a deployment-wide route),
+    /// using a read that started after the request arrived.
+    pub async fn check(
+        &self,
+        config: &Config,
+        headers: &axum::http::HeaderMap,
+        roles: &[ApiKeyRole],
+        namespace: Option<&str>,
+    ) -> Result<ApiKeyGrant> {
+        let token = crate::http::bearer(headers).ok_or(Unauthorized)?;
+        let hash = api_key_hash(config, token)?;
+        let arrived = tokio::time::Instant::now();
+        let keys = {
+            let mut last = self.0.clone().lock_owned().await;
+            if let Some((started, keys)) = &*last
+                && *started >= arrived
+            {
+                keys.clone()?
+            } else {
+                let (store, root) = crate::storage::namespace_store(config)?;
+                let path =
+                    crate::storage::deployment_root(&root).join(crate::storage::API_KEYS_FILE);
+                // Its own task: a caller that goes away does not start the read of the next one.
+                tokio::spawn(async move {
+                    let started = tokio::time::Instant::now();
+                    let keys = crate::storage::read_contract(store.as_ref(), &path)
+                        .await
+                        .map(Arc::new);
+                    *last = Some((started, keys.clone()));
+                    keys
+                })
+                .await
+                .map_err(|_| StorageUnavailable)??
+            }
+        };
+        check_api_key(&keys, &hash, roles, namespace).cloned()
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Authenticator {
@@ -192,7 +263,7 @@ impl Authenticator {
         })
     }
     pub(crate) async fn authenticate(&self, token: &str) -> Result<AuthenticatedSubject> {
-        if token.is_empty() || token.len() > 16 * 1024 {
+        if token.is_empty() || token.len() > crate::http::MAX_BEARER_BYTES {
             return Err(Unauthorized);
         }
         let header = decode_header(token).map_err(|_| Unauthorized)?;
@@ -378,6 +449,168 @@ mod time_tests {
             trust.fetched = Some(at(age));
             assert!(!trust.fresh());
             assert!(trust.fetched.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_api_key_check_enforces_one_bearer_bound_and_grant() {
+        use super::*;
+        use axum::http::{HeaderMap, HeaderValue, header};
+
+        let header = |value: &str| {
+            let mut map = HeaderMap::new();
+            map.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+            map
+        };
+        let exact = "a".repeat(crate::http::MAX_BEARER_BYTES);
+        assert_eq!(
+            crate::http::bearer(&header(&format!("bEaReR {exact}"))),
+            Some(exact.as_str())
+        );
+        assert_eq!(
+            crate::http::bearer(&header(&format!("Bearer {exact}a"))),
+            None
+        );
+        assert_eq!(crate::http::bearer(&header("Bearer ")), None);
+        assert_eq!(crate::http::bearer(&header("Basic abc")), None);
+        let mut dup = header("Bearer one");
+        dup.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer two"),
+        );
+        assert_eq!(crate::http::bearer(&dup), None);
+
+        let hash = format!("key:{}", "1".repeat(64));
+        let other = format!("key:{}", "2".repeat(64));
+        let artifact = ApiKeysArtifact {
+            schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+            keys: vec![ApiKeyGrant {
+                subject: hash.clone(),
+                roles: vec![ApiKeyRole::Write, ApiKeyRole::Admin],
+                namespace_prefix: Some("team-".into()),
+            }],
+        };
+        assert_eq!(
+            check_api_key(&artifact, &hash, &[ApiKeyRole::Write], Some("team-a"))
+                .unwrap()
+                .namespace_prefix
+                .as_deref(),
+            Some("team-")
+        );
+        assert!(check_api_key(&artifact, &hash, &[ApiKeyRole::Admin], None).is_ok());
+        assert_eq!(
+            check_api_key(&artifact, &hash, &[ApiKeyRole::List], Some("team-a")),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            check_api_key(&artifact, &hash, &[ApiKeyRole::Write], Some("other")),
+            Err(Forbidden)
+        );
+        assert_eq!(
+            check_api_key(&artifact, &other, &[ApiKeyRole::Write], Some("team-a")),
+            Err(Unauthorized)
+        );
+
+        #[cfg(feature = "writer-support")]
+        {
+            use object_store::ObjectStoreExt;
+            let dir = std::env::temp_dir().join(format!(
+                "fyrr-api-key-check-{}-{}",
+                std::process::id(),
+                fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+            ));
+            let config = fyrr_core::config::parse(&format!(
+                "[namespace]\nname='team-a'\n[storage]\nuri='file://{}'\n\
+                 [embedding]\nendpoint='https://embed.invalid'\n\
+                 [identity]\nhashing_key={{env='PATH'}}\n",
+                dir.display()
+            ))
+            .unwrap()
+            .config;
+            let keys = PublishedKeys::default();
+            let secret = format!("fyrr_key_{}", "a".repeat(64));
+            let over = format!(
+                "fyrr_key_{}",
+                "a".repeat(crate::http::MAX_BEARER_BYTES - "fyrr_key_".len() + 1)
+            );
+            // Over-bound and malformed bearers fail before reading storage.
+            assert_eq!(
+                keys.check(
+                    &config,
+                    &header(&format!("Bearer {over}")),
+                    &[ApiKeyRole::Write],
+                    Some("team-a"),
+                )
+                .await,
+                Err(Unauthorized)
+            );
+            assert_eq!(
+                keys.check(
+                    &config,
+                    &header("Bearer fyrr_key_short"),
+                    &[ApiKeyRole::Write],
+                    Some("team-a"),
+                )
+                .await,
+                Err(Unauthorized)
+            );
+            // Valid shape with missing api-keys.json reports StorageUnavailable.
+            assert_eq!(
+                keys.check(
+                    &config,
+                    &header(&format!("Bearer {secret}")),
+                    &[ApiKeyRole::Write],
+                    Some("team-a"),
+                )
+                .await,
+                Err(StorageUnavailable)
+            );
+            let published = ApiKeysArtifact {
+                schema_version: fyrr_core::identity::API_KEYS_CONTRACT_VERSION,
+                keys: vec![ApiKeyGrant {
+                    subject: api_key_hash(&config, &secret).unwrap(),
+                    roles: vec![ApiKeyRole::Write, ApiKeyRole::Admin],
+                    namespace_prefix: Some("team-".into()),
+                }],
+            };
+            let (store, root) = crate::storage::namespace_store(&config).unwrap();
+            let path = crate::storage::deployment_root(&root).join(crate::storage::API_KEYS_FILE);
+            store
+                .put(&path, fyrr_core::write_contract(&published).into())
+                .await
+                .unwrap();
+            let grant = keys
+                .check(
+                    &config,
+                    &header(&format!("Bearer {secret}")),
+                    &[ApiKeyRole::Write],
+                    Some("team-a"),
+                )
+                .await
+                .unwrap();
+            assert!(grant.roles.contains(&ApiKeyRole::Admin));
+            assert_eq!(
+                keys.check(
+                    &config,
+                    &header(&format!("Bearer {secret}")),
+                    &[ApiKeyRole::Admin],
+                    Some("other"),
+                )
+                .await,
+                Err(Forbidden)
+            );
+            let unknown = format!("fyrr_key_{}", "b".repeat(64));
+            assert_eq!(
+                keys.check(
+                    &config,
+                    &header(&format!("Bearer {unknown}")),
+                    &[ApiKeyRole::Write],
+                    Some("team-a"),
+                )
+                .await,
+                Err(Unauthorized)
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Authenticated bounded writer administration; HTTP diagnostics contain no request values.
 use crate::scim::{Mutation, ScimError};
-use crate::write_api::{ApiError, PublishedKeys, WriteApi};
+use crate::write_api::{ApiError, WriteApi};
 use crate::{Result, WriterError};
 use axum::{
     Json, Router,
@@ -8,10 +8,8 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use fyrr_core::config::{
-    ApiKeyRole, Config, DirectoryProvider, is_api_key_secret, is_namespace_name,
-};
-use fyrr_reader::storage::api_key_deployment_hash;
+use fyrr_core::config::{ApiKeyRole, Config, DirectoryProvider, is_namespace_name};
+use fyrr_reader::PublishedKeys;
 use ring::hmac;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -32,9 +30,6 @@ impl std::fmt::Debug for AdminState {
         f.write_str("AdminState(<redacted>)")
     }
 }
-/// The longest bearer token the writer's routes take, as the reader's: a longer
-/// one is refused before it takes capacity or reads the published keys.
-pub(crate) const MAX_BEARER_BYTES: usize = 16 * 1024;
 /// Concurrent non-write administration and SCIM requests the listener holds at once.
 const ADMIN_CAPACITY: u32 = 8;
 fn token_key() -> hmac::Key {
@@ -126,29 +121,6 @@ fn reply(status: u16, value: Value) -> Response {
     }
     reply
 }
-/// Admits an API key of the deployment with the `admin` role in this namespace.
-/// The keys are read after each request arrived, as for the write API, so a key
-/// withdrawn by `writer keys` is refused at the next request; an unreadable
-/// set refuses every key.
-async fn admin_key(
-    keys: &PublishedKeys,
-    config: &Config,
-    secret: &str,
-) -> std::result::Result<(), ApiError> {
-    if !is_api_key_secret(secret) {
-        return Err(ApiError::UNAUTHORIZED);
-    }
-    let keys = keys.read(config).await?;
-    let grant = keys
-        .grant(&api_key_deployment_hash(config, secret)?)
-        .ok_or(ApiError::UNAUTHORIZED)?;
-    if grant.allows(&[ApiKeyRole::Admin], Some(&config.namespace.name)) {
-        Ok(())
-    } else {
-        Err(ApiError::FORBIDDEN)
-    }
-}
-
 /// The configuration of the namespace a route names. A namespace written
 /// through the API is named by its path, as for its documents; any other is
 /// the one this process is configured for.
@@ -170,11 +142,11 @@ async fn admitted(
     request: Request,
     config: &Config,
 ) -> std::result::Result<(tokio::sync::OwnedSemaphorePermit, axum::body::Bytes), ApiError> {
-    let Some(secret) = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES).map(str::to_owned)
-    else {
-        return Err(ApiError::UNAUTHORIZED);
-    };
-    admin_key(&state.keys, config, &secret).await?;
+    let ns = Some(config.namespace.name.as_str());
+    state
+        .keys
+        .check(config, request.headers(), &[ApiKeyRole::Admin], ns)
+        .await?;
     let Ok(permit) = state.capacity.clone().try_acquire_owned() else {
         return Err(ApiError::BUSY);
     };
@@ -300,7 +272,7 @@ async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
     } else {
         return error(ScimError::new(404, "notFound"));
     };
-    let supplied = fyrr_reader::bearer(request.headers(), MAX_BEARER_BYTES);
+    let supplied = fyrr_reader::bearer(request.headers());
     if !matches!((expected,supplied),(Some(tag),Some(value)) if hmac::verify(&token_key(),value.as_bytes(),tag.as_ref()).is_ok())
     {
         // Unauthenticated, it is no SCIM request: nothing is logged, so that
