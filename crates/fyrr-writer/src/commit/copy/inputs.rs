@@ -5,8 +5,9 @@ use super::*;
 use crate::membership::entry;
 use fyrr_core::config::{PermissionsMode, SourceConfig};
 use fyrr_core::connector::{ConnectorBatch, STATE_SOURCE_PREFIX};
-use fyrr_core::directory::DirectorySnapshot;
+use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
 use fyrr_core::limits::{Json, digest_json};
+use fyrr_core::secret::{EncryptedSecret, ciphertext_max};
 
 /// The source of a required read; none for the directory's.
 fn source_of(entry: &str) -> Option<&str> {
@@ -73,42 +74,62 @@ impl Form {
     }
 }
 
-/// The carried inputs, with every object they name, each read and checked.
+/// One verified carried object retained from [`Carried::checked`] so
+/// [`Carried::write`] writes it directly without re-reading or re-verifying
+/// the source.
+struct CarriedObject {
+    form: Form,
+    object: String,
+    bytes: Vec<u8>,
+}
+
+/// The carried inputs, with every object they name, each read and checked once.
 pub(super) struct Carried {
     pub(super) inputs: Vec<IdentityInput>,
-    objects: Vec<(Form, String, String)>,
+    objects: Vec<CarriedObject>,
 }
 
 impl Carried {
-    /// Reads every object of `inputs` from the source, the sealed ones opened
-    /// with `from`'s key, and the SCIM state a directory snapshot names, and
-    /// checks each against its digest, before the copy writes anything.
+    /// Reads every object of `inputs` from the source once, the sealed ones
+    /// opened with `from`'s key, and the SCIM state a directory snapshot names,
+    /// and checks each against its digest, before the copy writes anything.
     pub(super) async fn checked(
         from: &Config,
         store: &dyn ObjectStore,
         root: &Path,
         inputs: Vec<IdentityInput>,
     ) -> Result<Self> {
-        let mut objects = Vec::new();
-        for input in &inputs {
-            let form = Form::of(input);
-            let plain = read(from, store, root, form, &input.object, &input.digest).await?;
-            if form == Form::Directory {
-                let snapshot: DirectorySnapshot =
-                    fyrr_core::parse_contract(&plain).map_err(|_| form.invalid())?;
-                if let Some(state) = snapshot.state {
-                    read(from, store, root, Form::State, &state.object, &state.digest).await?;
-                    objects.push((Form::State, state.object, state.digest));
+        let mut loaded =
+            crate::io::bounded(inputs.iter().enumerate(), |(index, input)| async move {
+                let form = Form::of(input);
+                let (plain, state) =
+                    read(from, store, root, form, &input.object, &input.digest).await?;
+                let mut group = Vec::with_capacity(1 + usize::from(state.is_some()));
+                if let Some(state) = state {
+                    let (state_plain, _) =
+                        read(from, store, root, Form::State, &state.object, &state.digest).await?;
+                    group.push(CarriedObject {
+                        form: Form::State,
+                        object: state.object,
+                        bytes: state_plain,
+                    });
                 }
-            }
-            objects.push((form, input.object.clone(), input.digest.clone()));
-        }
+                group.push(CarriedObject {
+                    form,
+                    object: input.object.clone(),
+                    bytes: plain,
+                });
+                Ok((index, group))
+            })
+            .await?;
+        loaded.sort_by_key(|(index, _)| *index);
+        let objects = loaded.into_iter().flat_map(|(_, group)| group).collect();
         Ok(Self { inputs, objects })
     }
 
     /// Whether an object is sealed: the copy then needs both keys.
     pub(super) fn sealed(&self) -> bool {
-        self.objects.iter().any(|(form, ..)| *form != Form::Grants)
+        self.objects.iter().any(|item| item.form != Form::Grants)
     }
 
     /// The largest lease epoch in the names of the carried objects, read as
@@ -116,51 +137,32 @@ impl Carried {
     /// that maintenance, which removes only what an older holder wrote, sees
     /// each as older.
     pub(super) fn epoch(&self) -> u64 {
-        epoch_of(self.objects.iter().map(|(_, object, _)| object.as_str()))
+        epoch_of(self.objects.iter().map(|item| item.object.as_str()))
     }
 
-    /// Writes each object into the copy at its path, sealed again with `to`'s
-    /// key, and reads it back as the copy will read it.
-    pub(super) async fn write(
-        &self,
-        from: (&Config, &dyn ObjectStore, &Path),
-        to: (&Config, &dyn ObjectStore, &Path),
-    ) -> Result<()> {
-        let (from, source_store, source_root) = from;
+    /// Writes each verified object into the copy at its path, sealed again with
+    /// `to`'s key. Both `put_immutable_bytes` and `secrets::put_plaintext` use
+    /// `PutMode::Create` and verify on readback only if the object already
+    /// existed (for example after an S3 5xx retry).
+    pub(super) async fn write(self, to: (&Config, &dyn ObjectStore, &Path)) -> Result<()> {
         let (to, store, root) = to;
-        for (form, object, digest) in &self.objects {
-            let bytes = read(from, source_store, source_root, *form, object, digest).await?;
-            let path = Path::from(format!("{root}/{object}"));
-            if *form == Form::Grants {
-                match store
-                    .put_opts(
-                        &path,
-                        bytes.clone().into(),
-                        object_store::PutMode::Create.into(),
-                    )
-                    .await
-                {
-                    Ok(_)
-                    | Err(
-                        object_store::Error::AlreadyExists { .. }
-                        | object_store::Error::Precondition { .. },
-                    ) => {}
-                    Err(error) => return Err(error.into()),
-                }
+        crate::io::bounded(self.objects, |item| async move {
+            let path = Path::from(format!("{root}/{}", item.object));
+            if item.form == Form::Grants {
+                super::put_immutable_bytes(store, &path, item.bytes).await
             } else {
-                crate::secrets::put_plaintext(to, store, &path, &bytes, form.max()).await?;
+                crate::secrets::put_plaintext(to, store, &path, &item.bytes, item.form.max()).await
             }
-            if read(to, store, root, *form, object, digest).await? != bytes {
-                return Err(WriterError::CopyIncomplete);
-            }
-        }
-        Ok(())
+        })
+        .await
+        .map(drop)
     }
 }
 
 /// The bytes of a carried object as its reader takes them, the plaintext of a
 /// sealed one, once they match `digest`. One that is gone was collected after
-/// the source changed.
+/// the source changed. For [`Form::Directory`], also returns any SCIM state
+/// pointer parsed from the snapshot so callers do not parse it a second time.
 async fn read(
     config: &Config,
     store: &dyn ObjectStore,
@@ -168,22 +170,25 @@ async fn read(
     form: Form,
     object: &str,
     digest: &str,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Option<DirectoryStatePointer>)> {
     let path = Path::from(format!("{root}/{object}"));
-    let gone = |error: &object_store::Error| matches!(error, object_store::Error::NotFound { .. });
-    let bytes = if form == Form::Grants {
-        match store.get(&path).await {
-            Ok(object) => object.bytes().await?.to_vec(),
-            Err(error) if gone(&error) => return Err(WriterError::CopySourceChanged),
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        match store.head(&path).await {
-            Err(error) if gone(&error) => return Err(WriterError::CopySourceChanged),
-            Err(error) => return Err(error.into()),
-            Ok(_) => crate::secrets::read_bytes(config, store, &path, form.max()).await?,
-        }
+    let map_store = |error: object_store::Error| match error {
+        object_store::Error::NotFound { .. } => WriterError::CopySourceChanged,
+        other => other.into(),
     };
+    let get = store.get(&path).await.map_err(map_store)?;
+    let bytes = if form == Form::Grants {
+        get.bytes().await.map_err(map_store)?.to_vec()
+    } else {
+        if get.meta.size > ciphertext_max(form.max()) {
+            return Err(WriterError::EncryptedInputInvalid);
+        }
+        let raw = get.bytes().await.map_err(map_store)?;
+        let envelope: EncryptedSecret =
+            fyrr_core::parse_contract(&raw).map_err(|_| WriterError::EncryptedInputInvalid)?;
+        crate::secrets::open(config, &path, &envelope)?
+    };
+    let mut state = None;
     let valid = match form {
         Form::Members => fyrr_core::parse_contract::<ConnectorBatch>(&bytes)
             .is_ok_and(|batch| digest_json(&batch, Json::Contract) == digest),
@@ -197,14 +202,16 @@ async fn read(
             let snapshot: DirectorySnapshot =
                 fyrr_core::parse_contract(&bytes).map_err(|_| form.invalid())?;
             rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
-            digest_json(&snapshot, Json::Contract) == digest
+            let matched = digest_json(&snapshot, Json::Contract) == digest;
+            state = snapshot.state;
+            matched
         }
         Form::State => fyrr_reader::embedding::digest(&bytes) == digest,
     };
     if !valid {
         return Err(form.invalid());
     }
-    Ok(bytes)
+    Ok((bytes, state))
 }
 
 /// The sources of the rows of `dataset`'s version, the writer's state rows
@@ -616,7 +623,7 @@ mod tests {
 
     /// S3 stores may answer `PutMode::Create` on an existing object with HTTP 412
     /// (`Precondition`) instead of `AlreadyExists`; carrying grants accepts both
-    /// and verifies the stored bytes on readback.
+    /// and verifies the stored bytes on readback, rejecting mismatched bytes.
     #[tokio::test]
     async fn carried_grants_write_accepts_precondition_on_existing_object() {
         let config = destination();
@@ -640,7 +647,7 @@ mod tests {
         source.put(&path, bytes.clone().into()).await.unwrap();
         let dest_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         dest_inner.put(&path, bytes.into()).await.unwrap();
-        let dest = fyrr_reader::storage::hooked::Hooked::new(dest_inner).on_put(
+        let dest = fyrr_reader::storage::hooked::Hooked::new(dest_inner.clone()).on_put(
             |_inner, location, _payload, _options| async move {
                 Err(object_store::Error::Precondition {
                     path: location.to_string(),
@@ -648,12 +655,268 @@ mod tests {
                 })
             },
         );
+        let carried = Carried::checked(&config, &source, &root, vec![input.clone()])
+            .await
+            .unwrap();
+        carried.write((&config, &dest, &root)).await.unwrap();
+
+        dest_inner
+            .put(&path, b"different".to_vec().into())
+            .await
+            .unwrap();
         let carried = Carried::checked(&config, &source, &root, vec![input])
             .await
             .unwrap();
-        carried
-            .write((&config, &source, &root), (&config, &dest, &root))
+        assert_eq!(
+            carried.write((&config, &dest, &root)).await.unwrap_err(),
+            WriterError::ImmutableObjectConflict
+        );
+    }
+
+    /// Sealed carried inputs (members, directory snapshot and SCIM state) are
+    /// read once via a single bounded `GET` (no `HEAD`) and written once with
+    /// no destination readback on `Ok`; missing, oversized and tampered sealed
+    /// objects keep their exact error codes.
+    #[tokio::test]
+    async fn sealed_carried_inputs_read_once_without_head_and_preserve_errors() {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::secrets::tests::THREAD_KEYS.with_borrow_mut(|keys| {
+            keys.insert("FYRR_COPY_FROM_KEY".into(), "ab".repeat(32));
+            keys.insert("FYRR_COPY_TO_KEY".into(), "cd".repeat(32));
+        });
+        let mut from = destination();
+        from.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_COPY_FROM_KEY".into(),
+        });
+        let mut to = destination();
+        to.identity.encryption_key = Some(fyrr_core::config::SecretRef {
+            env: "FYRR_COPY_TO_KEY".into(),
+        });
+        let root = Path::from("namespaces/copied");
+        let source_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+
+        let batch: ConnectorBatch = fyrr_core::parse_contract(include_bytes!(
+            "../../../../../fixtures/contracts/connector-batch/principal-snapshot.json"
+        ))
+        .unwrap();
+        let members_plain = write_contract(&batch);
+        let members_digest = digest_json(&batch, Json::Contract);
+        let members_obj = format!("members/chat-1-{}.json", &members_digest[7..]);
+        let members_path = Path::from(format!("{root}/{members_obj}"));
+        crate::secrets::put_plaintext(
+            &from,
+            source_inner.as_ref(),
+            &members_path,
+            &members_plain,
+            Form::Members.max(),
+        )
+        .await
+        .unwrap();
+
+        let state_plain = br#"{"users":[]}"#.to_vec();
+        let state_digest = fyrr_reader::embedding::digest(&state_plain);
+        let state_obj = format!("directory/state-1-{}.json", &state_digest[7..]);
+        let state_path = Path::from(format!("{root}/{state_obj}"));
+        crate::secrets::put_plaintext(
+            &from,
+            source_inner.as_ref(),
+            &state_path,
+            &state_plain,
+            Form::State.max(),
+        )
+        .await
+        .unwrap();
+
+        let mut dir: DirectorySnapshot = fyrr_core::parse_contract(include_bytes!(
+            "../../../../../fixtures/contracts/directory-snapshot/snapshot.json"
+        ))
+        .unwrap();
+        dir.state = Some(DirectoryStatePointer {
+            object: state_obj.clone(),
+            digest: state_digest,
+        });
+        let dir_plain = write_contract(&dir);
+        let dir_digest = digest_json(&dir, Json::Contract);
+        let dir_obj = format!("directory/1-{}.json", &dir_digest[7..]);
+        let dir_path = Path::from(format!("{root}/{dir_obj}"));
+        crate::secrets::put_plaintext(
+            &from,
+            source_inner.as_ref(),
+            &dir_path,
+            &dir_plain,
+            Form::Directory.max(),
+        )
+        .await
+        .unwrap();
+
+        let src_heads = Arc::new(AtomicUsize::new(0));
+        let src_gets = Arc::new(AtomicUsize::new(0));
+        let source = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get({
+            let (heads, gets) = (src_heads.clone(), src_gets.clone());
+            move |inner, location, options| {
+                let (heads, gets) = (heads.clone(), gets.clone());
+                async move {
+                    if options.head {
+                        heads.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        gets.fetch_add(1, Ordering::SeqCst);
+                    }
+                    inner.get_opts(&location, options).await
+                }
+            }
+        });
+
+        let dst_inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let dst_heads = Arc::new(AtomicUsize::new(0));
+        let dst_gets = Arc::new(AtomicUsize::new(0));
+        let dst_puts = Arc::new(AtomicUsize::new(0));
+        let dest = fyrr_reader::storage::hooked::Hooked::new(dst_inner.clone())
+            .on_get({
+                let (heads, gets) = (dst_heads.clone(), dst_gets.clone());
+                move |inner, location, options| {
+                    let (heads, gets) = (heads.clone(), gets.clone());
+                    async move {
+                        if options.head {
+                            heads.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            gets.fetch_add(1, Ordering::SeqCst);
+                        }
+                        inner.get_opts(&location, options).await
+                    }
+                }
+            })
+            .on_put({
+                let puts = dst_puts.clone();
+                move |inner, location, payload, options| {
+                    let puts = puts.clone();
+                    async move {
+                        puts.fetch_add(1, Ordering::SeqCst);
+                        inner.put_opts(&location, payload, options).await
+                    }
+                }
+            });
+
+        let inputs = vec![
+            IdentityInput {
+                kind: IdentityInputKind::Source,
+                id: "chat".into(),
+                object: members_obj.clone(),
+                digest: members_digest.clone(),
+                read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
+            },
+            IdentityInput {
+                kind: IdentityInputKind::Directory,
+                id: "scim".into(),
+                object: dir_obj.clone(),
+                digest: dir_digest,
+                read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
+            },
+        ];
+        let carried = Carried::checked(&from, &source, &root, inputs)
             .await
             .unwrap();
+        carried.write((&to, &dest, &root)).await.unwrap();
+
+        assert_eq!(src_heads.load(Ordering::SeqCst), 0);
+        assert_eq!(src_gets.load(Ordering::SeqCst), 3);
+        assert_eq!(dst_puts.load(Ordering::SeqCst), 3);
+        assert_eq!(dst_heads.load(Ordering::SeqCst), 0);
+        assert_eq!(dst_gets.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            crate::secrets::read_bytes(&to, dst_inner.as_ref(), &members_path, Form::Members.max())
+                .await
+                .unwrap(),
+            members_plain
+        );
+        assert_eq!(
+            crate::secrets::read_bytes(&to, dst_inner.as_ref(), &dir_path, Form::Directory.max())
+                .await
+                .unwrap(),
+            dir_plain
+        );
+        assert_eq!(
+            crate::secrets::read_bytes(&to, dst_inner.as_ref(), &state_path, Form::State.max())
+                .await
+                .unwrap(),
+            state_plain
+        );
+
+        // Missing sealed object returns CopySourceChanged with one GET and zero HEADs.
+        let missing = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "chat".into(),
+            object: "members/chat-1-missing.json".into(),
+            digest: members_digest.clone(),
+            read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
+        };
+        assert_eq!(
+            Carried::checked(&from, &source, &root, vec![missing])
+                .await
+                .err(),
+            Some(WriterError::CopySourceChanged)
+        );
+        assert_eq!(src_heads.load(Ordering::SeqCst), 0);
+        assert_eq!(src_gets.load(Ordering::SeqCst), 4);
+
+        // Oversized sealed object is rejected by metadata before streaming its body.
+        let oversized = fyrr_reader::storage::hooked::Hooked::new(source_inner.clone()).on_get(
+            |_inner, location, _options| async move {
+                let size = ciphertext_max(Form::Members.max()) + 1;
+                let body = futures::stream::poll_fn(|_| -> std::task::Poll<Option<_>> {
+                    panic!("oversized sealed body was streamed")
+                })
+                .boxed();
+                Ok(object_store::GetResult {
+                    payload: object_store::GetResultPayload::Stream(body),
+                    meta: object_store::ObjectMeta {
+                        location,
+                        last_modified: fyrr_core::clock::now(),
+                        size,
+                        e_tag: None,
+                        version: None,
+                    },
+                    range: 0..size,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                })
+            },
+        );
+        let members_input = IdentityInput {
+            kind: IdentityInputKind::Source,
+            id: "chat".into(),
+            object: members_obj.clone(),
+            digest: members_digest,
+            read_at: Utc.timestamp_opt(1_000, 0).unwrap(),
+        };
+        assert_eq!(
+            Carried::checked(&from, &oversized, &root, vec![members_input.clone()])
+                .await
+                .err(),
+            Some(WriterError::EncryptedInputInvalid)
+        );
+
+        // Digest mismatch on valid sealed object returns MembershipSnapshotInvalid.
+        let mut wrong_digest = members_input.clone();
+        wrong_digest.digest = format!("sha256:{}", "0".repeat(64));
+        assert_eq!(
+            Carried::checked(&from, source_inner.as_ref(), &root, vec![wrong_digest])
+                .await
+                .err(),
+            Some(WriterError::MembershipSnapshotInvalid)
+        );
+
+        // Tampered sealed envelope returns EncryptedInputInvalid.
+        source_inner
+            .put(&members_path, b"not-a-sealed-envelope".to_vec().into())
+            .await
+            .unwrap();
+        assert_eq!(
+            Carried::checked(&from, source_inner.as_ref(), &root, vec![members_input])
+                .await
+                .err(),
+            Some(WriterError::EncryptedInputInvalid)
+        );
     }
 }

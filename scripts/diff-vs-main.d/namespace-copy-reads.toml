@@ -108,3 +108,7 @@ why = "copy coordinates the destination prefix with a renewed .namespace-copy.js
 [[expect]]
 match = '^(write 1 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 1 \| requests by kind GET dataset\.lance: 44 -> 43|write 2 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|write 2 \| requests by kind GET dataset\.lance: 51 -> 50|write 3 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 3 \| requests by kind GET dataset\.lance: 48 -> 47|write 4 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 4 \| requests by kind GET dataset\.lance: 50 -> 49|write 5 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|write 5 \| requests by kind GET dataset\.lance: 52 -> 51)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^copy \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 5|requests by kind GET dataset\.lance: 123 -> 112)$'
+why = "copy skips the row_sources dataset scan on pure write API namespaces (#1211)"
