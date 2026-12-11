@@ -111,43 +111,46 @@ impl PendingRevisions {
             rest = after;
             let bodies =
                 futures::future::join_all(run.iter().map(|(path, _)| self.body(path))).await;
-            for envelope in bodies {
-                let envelope = envelope?;
-                if envelope.source_id != self.source {
-                    continue;
-                }
-                let EnvelopePayload::Content(payload) = envelope.payload else {
-                    continue;
-                };
-                let sequence = envelope.sequence;
-                for doc in &payload.documents {
-                    let old: Option<Summary> =
-                        index.get(Evidence::PendingRevision, &doc.root_id)?;
-                    let mut new = old.clone();
-                    if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
-                        let revision = if doc.intent == DocumentIntent::Delete {
-                            None
-                        } else {
-                            doc.source_revision.clone()
-                        };
-                        let rows = old.as_ref().and_then(|(.., rows)| *rows);
-                        new = Some((sequence, revision, rows));
+            index.batch(|batch| {
+                for envelope in bodies {
+                    let envelope = envelope?;
+                    if envelope.source_id != self.source {
+                        continue;
                     }
-                    if !presence_only(doc)
-                        && let Some((.., rows)) = &mut new
-                    {
-                        let item = rows.get_or_insert((0, 0));
-                        if sequence > item.0 {
-                            *item = (sequence, doc.records as u64);
+                    let EnvelopePayload::Content(payload) = envelope.payload else {
+                        continue;
+                    };
+                    let sequence = envelope.sequence;
+                    for doc in &payload.documents {
+                        let old: Option<Summary> =
+                            batch.get(Evidence::PendingRevision, &doc.root_id)?;
+                        let mut new = old.clone();
+                        if !old.as_ref().is_some_and(|(newest, ..)| *newest >= sequence) {
+                            let revision = if doc.intent == DocumentIntent::Delete {
+                                None
+                            } else {
+                                doc.source_revision.clone()
+                            };
+                            let rows = old.as_ref().and_then(|(.., rows)| *rows);
+                            new = Some((sequence, revision, rows));
+                        }
+                        if !presence_only(doc)
+                            && let Some((.., rows)) = &mut new
+                        {
+                            let item = rows.get_or_insert((0, 0));
+                            if sequence > item.0 {
+                                *item = (sequence, doc.records as u64);
+                            }
+                        }
+                        if new != old
+                            && let Some(new) = &new
+                        {
+                            batch.replace(Evidence::PendingRevision, &doc.root_id, new)?;
                         }
                     }
-                    if new != old
-                        && let Some(new) = &new
-                    {
-                        index.replace(Evidence::PendingRevision, &doc.root_id, new)?;
-                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(index)
     }
@@ -317,16 +320,21 @@ async fn overlay_revisions(
         return Ok(result);
     }
     let index = pending.summary().await?;
-    for root in roots {
-        if let Some((sequence, revision, _)) =
-            index.get::<Summary>(Evidence::PendingRevision, root)?
-        {
-            if let Some(revision) = revision {
-                result.insert(root.clone(), (revision, sequence));
-            } else {
-                result.remove(root);
+    if !roots.is_empty() {
+        index.read_batch(|batch| {
+            for root in roots {
+                if let Some((sequence, revision, _)) =
+                    batch.get::<Summary>(Evidence::PendingRevision, root)?
+                {
+                    if let Some(revision) = revision {
+                        result.insert(root.clone(), (revision, sequence));
+                    } else {
+                        result.remove(root);
+                    }
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(result)
 }
@@ -643,6 +651,10 @@ mod tests {
                 expected,
                 "round {round}"
             );
+            assert!(
+                pending.summary().await.unwrap().page_count_queries() <= 1,
+                "round {round}: expected at most one page_count query for this small run"
+            );
         };
         // A replacement of ten rows, then presence alone of the same revision:
         // the ten rows count, not none.
@@ -663,6 +675,52 @@ mod tests {
         let presence = [r4(5, 10, None), r4(6, 0, Some("A"))];
         assert_eq!(rows_oracle(&presence), [("a".to_owned(), 10)]);
         check(usize::MAX, &presence[..]).await;
+        // Duplicate roots within an envelope and across a run: delete clears
+        // revision while an older sequence does not overwrite newer rows, and
+        // same-revision presence skips row updates.
+        let mut multi_a = template.clone();
+        multi_a.sequence = 10;
+        let EnvelopePayload::Content(payload) = &mut multi_a.payload else {
+            unreachable!()
+        };
+        let doc = |root_id: &str,
+                   intent: DocumentIntent,
+                   records: u32,
+                   rev: Option<&str>,
+                   expected: Option<&str>| {
+            let mut d = document.clone();
+            d.root_id = root_id.into();
+            d.intent = intent;
+            d.records = records;
+            d.source_revision = rev.map(Into::into);
+            d.expected_prior_revision = expected.map(Into::into);
+            d
+        };
+        payload.documents = vec![
+            doc("a", DocumentIntent::Replace, 7, Some("r1"), None),
+            doc("a", DocumentIntent::Replace, 7, Some("r1"), None),
+            doc("b", DocumentIntent::Replace, 4, Some("r1"), None),
+            doc("é", DocumentIntent::Replace, 3, Some("r1"), None),
+        ];
+        let mut multi_b = template.clone();
+        multi_b.sequence = 12;
+        let EnvelopePayload::Content(payload) = &mut multi_b.payload else {
+            unreachable!()
+        };
+        payload.documents = vec![
+            doc("a", DocumentIntent::Replace, 0, Some("r1"), Some("r1")),
+            doc("b", DocumentIntent::Delete, 0, Some("r2"), None),
+        ];
+        let mut multi_old = template.clone();
+        multi_old.sequence = 8;
+        let EnvelopePayload::Content(payload) = &mut multi_old.payload else {
+            unreachable!()
+        };
+        payload.documents = vec![
+            doc("é", DocumentIntent::Delete, 0, None, None),
+            doc("b", DocumentIntent::Replace, 9, Some("old"), None),
+        ];
+        check(usize::MAX - 1, &[multi_a, multi_b, multi_old]).await;
         for round in 0..200 {
             let mut envelopes = Vec::new();
             for _ in 0..1 + next(8) {
