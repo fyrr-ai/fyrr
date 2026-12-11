@@ -243,6 +243,7 @@ pub(crate) async fn content(
     let mut rows = Vec::new();
     let mut taken = Vec::new();
     let mut replaced = BTreeMap::new();
+    let mut deleted = BTreeSet::new();
     // The rows and bytes of the stored rows a patch loads, held until they are
     // written.
     let mut held = (0u64, 0u64);
@@ -344,6 +345,9 @@ pub(crate) async fn content(
             acl_changed = true;
             next.delete(Some(envelope.sequence), sequence);
             next.revision = document.source_revision.clone().or(next.revision);
+            let key = (envelope.source_id.clone(), document.root_id.clone());
+            replaced.remove(&key);
+            deleted.insert(key);
             output.push(marker_row(
                 config.embedding.dimensions,
                 config.namespace.settings.dense_element,
@@ -427,10 +431,9 @@ pub(crate) async fn content(
             // The request states the document's readers whole; it narrows nothing.
             next.permission = None;
         }
-        replaced.insert(
-            (envelope.source_id.clone(), document.root_id.clone()),
-            document.records,
-        );
+        let key = (envelope.source_id.clone(), document.root_id.clone());
+        deleted.remove(&key);
+        replaced.insert(key, document.records);
         for &row in staged_rows
             .get(document.root_id.as_str())
             .into_iter()
@@ -468,7 +471,14 @@ pub(crate) async fn content(
             .take_while(|((of, _), _)| of == root)
             .any(|(_, readers)| !readers.is_empty())
     });
+    for key in &deleted {
+        written.rows.remove(key);
+    }
+    for key in replaced.keys() {
+        written.deleted.remove(key);
+    }
     written.rows.append(&mut replaced);
+    written.deleted.extend(deleted);
     Ok((changed, write_rows(config, output).await?, acl_changed))
 }
 

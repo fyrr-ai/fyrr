@@ -11,6 +11,10 @@ finds = [
   { match = '^writer maintain \| state\.history', why = "maintain publishes content of incremental that main keeps waiting" },
 ]
 
+[[expect]]
+match = '^(commit initial \| (request GET ok cursors/incremental-members\.json: 3 -> 4|requests by kind GET cursors: 11 -> 12)|writer commit \| (request GET ok cursors/incremental-members\.json: 0 -> 7|requests by kind GET cursors: 47 -> 54))$'
+why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
+
 [fixture]
 documents = 8
 namespace = "listings"

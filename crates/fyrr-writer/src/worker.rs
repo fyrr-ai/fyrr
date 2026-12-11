@@ -594,6 +594,7 @@ pub(crate) struct Running {
     result: Vec<u8>,
     invalid: bool,
     eof: bool,
+    group_stopped: bool,
     group_killed: bool,
     reaped: bool,
     cleaned: bool,
@@ -631,6 +632,7 @@ impl Running {
             result: Vec::new(),
             invalid: false,
             eof: false,
+            group_stopped: false,
             group_killed: false,
             reaped: false,
             cleaned: false,
@@ -702,25 +704,51 @@ impl Running {
         // Peek exit with WNOWAIT before reaping so the worker PID stays
         // unrecyclable during final socket draining and process-group cleanup.
         if !self.reaped && child_exited_unreaped(self.child.id())? {
-            self.drain()?;
-            // Clean up any surviving process-group members or descendants even
-            // after exit (e.g. worker died via SIGKILL/OOM before WorkerCleanup).
-            let status = self.cleanup_and_reap()?;
-            if self.invalid {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let result = if !self.eof {
-                Vec::new()
-            } else {
-                std::mem::take(&mut self.result)
-            };
-            return Ok(Some(Outcome::Exited { status, result }));
+            return Ok(Some(self.finish_exited()?));
         }
         if Instant::now() >= self.kill_at {
-            self.cleanup()?;
-            return Ok(Some(Outcome::TimedOut(self.timeout)));
+            return Ok(Some(self.handle_deadline()?));
         }
         Ok(None)
+    }
+
+    fn finish_exited(&mut self) -> io::Result<Outcome> {
+        self.drain()?;
+        // Clean up any surviving process-group members or descendants even
+        // after exit (e.g. worker died via SIGKILL/OOM before WorkerCleanup).
+        let status = self.cleanup_and_reap()?;
+        if self.invalid {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let result = if !self.eof {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.result)
+        };
+        Ok(Outcome::Exited { status, result })
+    }
+
+    /// Stops the process group at `kill_at` and re-checks whether the worker
+    /// had already exited naturally before we killed it: a process that finished
+    /// between the first exit check and `SIGSTOP` keeps its exit status and
+    /// result rather than being reported as `TimedOut`.
+    fn handle_deadline(&mut self) -> io::Result<Outcome> {
+        self.stop_and_freeze();
+        if !self.reaped && child_exited_unreaped(self.child.id())? {
+            return self.finish_exited();
+        }
+        self.cleanup()?;
+        Ok(Outcome::TimedOut(self.timeout))
+    }
+
+    fn stop_and_freeze(&mut self) {
+        if !self.reaped && !self.group_killed && !self.group_stopped {
+            self.group_stopped = true;
+            if let Some(pid) = Pid::from_raw(self.child.id() as i32) {
+                let _ = kill_process_group(pid, Signal::STOP);
+            }
+            self.freeze_descendants();
+        }
     }
 
     /// Freezes newly discovered descendants (including `setsid`-detached ones
@@ -841,12 +869,7 @@ impl Running {
             return Ok(());
         }
         let worker_pid = self.child.id();
-        if !self.reaped && !self.group_killed {
-            if let Some(pid) = Pid::from_raw(worker_pid as i32) {
-                let _ = kill_process_group(pid, Signal::STOP);
-            }
-            self.freeze_descendants();
-        }
+        self.stop_and_freeze();
         self.kill_group();
         extend_children_in_pgrp(
             &mut self.descendants,
@@ -928,6 +951,7 @@ mod tests {
             result: Vec::new(),
             invalid: false,
             eof: false,
+            group_stopped: false,
             group_killed: false,
             reaped: false,
             cleaned: false,
@@ -976,6 +1000,7 @@ time.sleep(60)
             result: Vec::new(),
             invalid: false,
             eof: false,
+            group_stopped: false,
             group_killed: false,
             reaped: false,
             cleaned: false,
@@ -1081,6 +1106,7 @@ os.kill(os.getpid(), signal.SIGKILL)
                 result: Vec::new(),
                 invalid: false,
                 eof: false,
+                group_stopped: false,
                 group_killed: false,
                 reaped: false,
                 cleaned: false,
@@ -1165,6 +1191,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             result: Vec::new(),
             invalid: false,
             eof: false,
+            group_stopped: false,
             // Skip kill_group on the first cleanup call to trigger TimedOut
             // deterministically while the worker child is still running.
             group_killed: true,
@@ -1194,5 +1221,53 @@ os.kill(os.getpid(), signal.SIGKILL)
         let _ = innocent.wait();
         let _ = innocent_detached.kill();
         let _ = innocent_detached.wait();
+    }
+
+    /// A worker that finishes naturally after the first exit check and before
+    /// `SIGSTOP` in the deadline path must report `Outcome::Exited` with its
+    /// real status and drained result, never `Outcome::TimedOut`.
+    #[test]
+    fn deadline_preserves_natural_exit_before_kill() {
+        use std::io::Write;
+        let (stream, mut child_end) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        child_end.write_all(b"{\"ok\":true}").unwrap();
+        drop(child_end);
+        let worker_child = Command::new("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_start = proc_starttime(worker_child.id());
+        let wait_until = Instant::now() + Duration::from_secs(5);
+        while !child_exited_unreaped(worker_child.id()).unwrap() {
+            assert!(Instant::now() < wait_until, "child did not exit");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut running = Running {
+            child: worker_child,
+            child_start,
+            descendants: BTreeMap::new(),
+            stream,
+            result: Vec::new(),
+            invalid: false,
+            eof: false,
+            group_stopped: false,
+            group_killed: false,
+            reaped: false,
+            cleaned: false,
+            kill_at: Instant::now() - Duration::from_secs(1),
+            deadline: Instant::now() + Duration::from_secs(5),
+            timeout: Duration::from_secs(1),
+        };
+        match running.handle_deadline().unwrap() {
+            Outcome::Exited { status, result } => {
+                assert!(status.success(), "expected exit 0, got {status:?}");
+                assert_eq!(result, b"{\"ok\":true}");
+            }
+            Outcome::TimedOut(t) => panic!("natural exit misclassified as TimedOut({t:?})"),
+        }
     }
 }

@@ -56,11 +56,8 @@ pub(super) fn quarantine_reason(
     let mut locations = std::collections::BTreeSet::new();
     let duplicate_section = change.sections.iter().any(|s| {
         !locations.insert(s.location.as_ref().map(|location| {
-            (
-                location.kind.as_str(),
-                location.label.as_deref(),
-                location.index,
-            )
+            let fyrr_core::connector::Location { kind, label, index } = location;
+            (kind.as_str(), label.as_deref(), *index)
         }))
     });
     if change.validate().is_err()
@@ -320,6 +317,22 @@ pub fn check_atomic(
     changes: &[ContentChange],
     attributes: &[(String, ArrayRef)],
 ) -> Result<()> {
+    check_atomic_with_max_rows(
+        config,
+        source,
+        changes,
+        attributes,
+        fyrr_reader::storage::group_max_rows(),
+    )
+}
+
+fn check_atomic_with_max_rows(
+    config: &Config,
+    source: &fyrr_core::config::SourceConfig,
+    changes: &[ContentChange],
+    attributes: &[(String, ArrayRef)],
+    max_rows: u64,
+) -> Result<()> {
     let mut rows = 0u64;
     let mut bytes = BASE_BYTES.saturating_add(listed_bytes(config, attributes));
     let mut column = 0u64;
@@ -340,7 +353,7 @@ pub fn check_atomic(
         config.writer.commit.group_max_bytes.as_u64(),
         bytes,
     ));
-    if rows > fyrr_reader::storage::group_max_rows()
+    if rows > max_rows
         || bytes > config.writer.commit.group_max_bytes.as_u64()
         || column > crate::apply::COLUMN_BYTES
     {
@@ -439,25 +452,35 @@ mod tests {
         )
         .unwrap()
         .config;
-        // Raise byte limit well above the batch size so only `group_max_rows()` binds.
+        // Raise byte limit well above the batch size so only `max_rows` binds.
         config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(u64::MAX);
         let source = &config.sources[0];
-        let max = fyrr_reader::storage::group_max_rows() as usize;
-        let one = || -> ContentChange {
+        let upsert = |id: &str, sections: usize| -> ContentChange {
+            let secs: Vec<_> = (0..sections)
+                .map(|i| {
+                    serde_json::json!({
+                        "text": format!("section {i}"),
+                        "location": {"kind": "section", "index": i}
+                    })
+                })
+                .collect();
             let change: DocumentChange = serde_json::from_value(serde_json::json!({
-                "op": "delete",
-                "root_id": "d",
-                "source_revision": "r1"
+                "op": "upsert",
+                "root_id": id,
+                "source_revision": "r1",
+                "metadata": {"source_uri": "u", "source_type": "t"},
+                "sections": secs
             }))
             .unwrap();
             ContentChange::Write(Judged::new(&config, source, change), None)
         };
-        let at_limit: Vec<_> = (0..max).map(|_| one()).collect();
-        assert!(check_atomic(&config, source, &at_limit, &[]).is_ok());
-        let mut over = at_limit;
-        over.push(one());
+        // Two documents with 2 chunks each = 4 rows: fits `max_rows = 4` exactly.
+        let at_limit = vec![upsert("d1", 2), upsert("d2", 2)];
+        assert!(check_atomic_with_max_rows(&config, source, &at_limit, &[], 4).is_ok());
+        // Still two documents, now 2 + 3 = 5 chunks: exceeds `max_rows = 4` by 1 row.
+        let over_by_one_chunk = vec![upsert("d1", 2), upsert("d2", 3)];
         assert_eq!(
-            check_atomic(&config, source, &over, &[]).err(),
+            check_atomic_with_max_rows(&config, source, &over_by_one_chunk, &[], 4).err(),
             Some(WriterError::EnvelopeBoundsInvalid)
         );
     }

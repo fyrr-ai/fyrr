@@ -190,7 +190,22 @@ pub(crate) async fn verify_publication(
             for root in page {
                 let docs = &named[root.as_str()];
                 let found = found.get(root.as_str());
-                for (at, (envelope, document)) in docs.iter().enumerate() {
+                let key = (source_id.to_owned(), root.clone());
+                if written.deleted.contains(&key) {
+                    match found {
+                        Some(Found {
+                            state,
+                            markers,
+                            records,
+                            ..
+                        }) if state.deleted
+                            && state.publication_sequence == sequence
+                            && markers.len() == 1
+                            && records.is_empty() => {}
+                        _ => return Err(WriterError::TombstoneInvalid),
+                    }
+                }
+                for (envelope, document) in docs {
                     if document.intent == DocumentIntent::Replace {
                         match found {
                             Some(Found { state, records, .. })
@@ -202,7 +217,6 @@ pub(crate) async fn verify_publication(
                             {
                                 // The rows are of the last change that wrote any,
                                 // whatever the others of this publication said.
-                                let key = (source_id.to_owned(), document.root_id.clone());
                                 if written
                                     .rows
                                     .get(&key)
@@ -213,39 +227,6 @@ pub(crate) async fn verify_publication(
                             }
                             None if !rejected.contains(&envelope.envelope_id) => {
                                 return Err(WriterError::ChangedRowsInvalid);
-                            }
-                            _ => {}
-                        }
-                    } else if document.intent == DocumentIntent::Delete
-                        && document.condition.is_none()
-                        && !rejected.contains(&envelope.envelope_id)
-                    {
-                        let replaced_later = docs[at + 1..]
-                            .iter()
-                            .any(|(_, later)| later.intent == DocumentIntent::Replace);
-                        match found {
-                            None => return Err(WriterError::TombstoneInvalid),
-                            Some(Found {
-                                state,
-                                markers,
-                                records,
-                                ..
-                            }) if !replaced_later => {
-                                let stale_order = document
-                                    .revision_order
-                                    .zip(state.revision_order)
-                                    .is_some_and(|(incoming, applied)| {
-                                        incoming < applied
-                                            || (incoming == applied && !state.content_purged)
-                                    });
-                                if !stale_order
-                                    && (!state.deleted
-                                        || state.publication_sequence != sequence
-                                        || markers.len() != 1
-                                        || !records.is_empty())
-                                {
-                                    return Err(WriterError::TombstoneInvalid);
-                                }
                             }
                             _ => {}
                         }
@@ -363,8 +344,14 @@ mod tests {
         let replace = make_envelope("e-rep", "doc-1", DocumentIntent::Replace, false);
         let delete = make_envelope("e-del", "doc-1", DocumentIntent::Delete, false);
         let cond_delete = make_envelope("e-cdel", "doc-1", DocumentIntent::Delete, true);
-        let mut written = Written::default();
-        written.rows.insert(("one".into(), "doc-1".into()), 1);
+        let mut written_replaced = Written::default();
+        written_replaced
+            .rows
+            .insert(("one".into(), "doc-1".into()), 1);
+        let mut written_deleted = Written::default();
+        written_deleted
+            .deleted
+            .insert(("one".into(), "doc-1".into()));
 
         // Coexisting marker + content rows for the same root must fail.
         let coexisting = [
@@ -372,47 +359,111 @@ mod tests {
             row(&marker, "doc-1", &live, &[("searchable_text", "")]),
         ];
         assert_eq!(
-            verify(&coexisting, std::slice::from_ref(&replace), &written).await,
-            Some(WriterError::TombstoneInvalid)
-        );
-
-        // Unconditional delete with no tombstone row (`found == None`) must fail.
-        let other_root = [row("one", "doc-other", &live, &[])];
-        assert_eq!(
             verify(
-                &other_root,
-                std::slice::from_ref(&delete),
-                &Written::default()
+                &coexisting,
+                std::slice::from_ref(&replace),
+                &written_replaced
             )
             .await,
             Some(WriterError::TombstoneInvalid)
         );
 
-        // Unconditional delete that left a live content row behind must fail.
+        // Multiple marker rows with distinct `record_id`s for one root must fail.
+        let two_markers = [
+            row(
+                &marker,
+                "doc-1",
+                &deleted,
+                &[("searchable_text", ""), ("record_id", "m1")],
+            ),
+            row(
+                &marker,
+                "doc-1",
+                &deleted,
+                &[("searchable_text", ""), ("record_id", "m2")],
+            ),
+        ];
+        assert_eq!(
+            verify(
+                &two_markers,
+                std::slice::from_ref(&delete),
+                &written_deleted
+            )
+            .await,
+            Some(WriterError::DuplicateChangedRows)
+        );
+
+        // Live content row carrying `content_purged = true` must fail.
+        let purged_live_state = DocumentState {
+            content_purged: true,
+            ..live.clone()
+        };
+        let purged_content = [row("one", "doc-1", &purged_live_state, &[])];
+        assert_eq!(
+            verify(
+                &purged_content,
+                std::slice::from_ref(&replace),
+                &written_replaced
+            )
+            .await,
+            Some(WriterError::ChangedRowsInvalid)
+        );
+
+        // Applied delete with no tombstone row (`found == None`) must fail.
+        let other_root = [row("one", "doc-other", &live, &[])];
+        assert_eq!(
+            verify(&other_root, std::slice::from_ref(&delete), &written_deleted).await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Applied delete that left a live content row behind must fail.
         let still_live = [row("one", "doc-1", &live, &[])];
+        assert_eq!(
+            verify(&still_live, std::slice::from_ref(&delete), &written_deleted).await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Applied delete followed by a rejected or skipped Replace whose live row
+        // wrongly survived must still fail (`written.deleted` still holds the root).
         assert_eq!(
             verify(
                 &still_live,
-                std::slice::from_ref(&delete),
-                &Written::default()
+                &[delete.clone(), replace.clone()],
+                &written_deleted
             )
             .await,
             Some(WriterError::TombstoneInvalid)
         );
 
-        // Valid delete tombstone passes.
+        // Applied conditional delete (whose condition was met, so recorded in
+        // `written.deleted`) must fail if its tombstone is missing or live.
+        assert_eq!(
+            verify(
+                &still_live,
+                std::slice::from_ref(&cond_delete),
+                &written_deleted
+            )
+            .await,
+            Some(WriterError::TombstoneInvalid)
+        );
+
+        // Valid delete tombstone passes for both unconditional and met conditional delete.
         let tombstone = [row(&marker, "doc-1", &deleted, &[("searchable_text", "")])];
+        assert_eq!(
+            verify(&tombstone, std::slice::from_ref(&delete), &written_deleted).await,
+            None
+        );
         assert_eq!(
             verify(
                 &tombstone,
-                std::slice::from_ref(&delete),
-                &Written::default()
+                std::slice::from_ref(&cond_delete),
+                &written_deleted
             )
             .await,
             None
         );
 
-        // Conditional delete that matched nothing (`found == None`) passes.
+        // Skipped conditional delete (condition not met -> absent from `written.deleted`) passes.
         assert_eq!(
             verify(
                 &other_root,
@@ -423,9 +474,10 @@ mod tests {
             None
         );
 
-        // Delete superseded by a later Replace in the same publication passes.
+        // Delete superseded by an actually applied later Replace (`written.rows` set,
+        // `written.deleted` cleared) passes.
         assert_eq!(
-            verify(&still_live, &[delete, replace], &written).await,
+            verify(&still_live, &[delete, replace], &written_replaced).await,
             None
         );
 

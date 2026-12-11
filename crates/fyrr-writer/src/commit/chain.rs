@@ -91,23 +91,50 @@ pub(crate) fn publishes(envelope: &PreparedEnvelope) -> bool {
         if !p.documents.is_empty() || !p.fragments.is_empty() || p.filter_writes.is_some())
 }
 
-/// The chains the committer walks for an envelope of `kind`: its own, and the
-/// permissions and members chains of its source so that nothing publishes while
-/// an authorization chain's tail is missing. The configuration does not decide
-/// it: a committer that does not list the source walks the chains the
-/// publication applied all the same. A listing finds no rows to delete before
-/// the first content, so no rights decide it there.
+/// Whether `source` can have a members chain to verify: any listed members
+/// envelope, a previously published members chain end, a configured `sync`
+/// source with `intervals.members` set, or a non-API source absent from this
+/// process's configuration. Configured `fixed` or non-members sources skip the
+/// extra cursor GET.
+fn may_have_members(
+    config: &Config,
+    chain_ends: &Chains,
+    source: &str,
+    listed_members: &BTreeSet<&str>,
+) -> bool {
+    listed_members.contains(source)
+        || chain_ends
+            .get(source)
+            .is_some_and(|kinds| kinds.contains_key(&SyncKind::Members))
+        || match config.sources.iter().find(|s| s.id == source) {
+            Some(source) => {
+                source.permissions == fyrr_core::config::PermissionsMode::Sync
+                    && source.intervals.members.is_some()
+            }
+            None => source != fyrr_core::connector::API_SOURCE_ID,
+        }
+}
+
+/// The chains the committer walks for an envelope of `kind`: its own, the
+/// permissions chain of its source for content and a listing, and its members
+/// chain when the source can have one ([`may_have_members`]), so nothing
+/// publishes while an authorization chain's tail is missing. A listing finds no
+/// rows to delete before the first content, so no rights decide it there.
 pub(crate) fn chains_of(
+    config: &Config,
+    chain_ends: &Chains,
     kind: SyncKind,
     source: &str,
     head: &ServingHead,
+    listed_members: &BTreeSet<&str>,
 ) -> Vec<(String, SyncKind)> {
     let mut found = vec![(source.to_owned(), kind)];
     if kind == SyncKind::Content || kind == SyncKind::Reconcile && head.content.is_some() {
         found.push((source.to_owned(), SyncKind::Permissions));
     }
-    if matches!(kind, SyncKind::Content | SyncKind::Permissions)
-        || kind == SyncKind::Reconcile && head.content.is_some()
+    if (matches!(kind, SyncKind::Content | SyncKind::Permissions)
+        || kind == SyncKind::Reconcile && head.content.is_some())
+        && may_have_members(config, chain_ends, source, listed_members)
     {
         found.push((source.to_owned(), SyncKind::Members));
     }
@@ -150,16 +177,20 @@ pub(crate) async fn named_by(
     Ok(named)
 }
 
-/// The content, permissions and members chains of each configured source.
+/// The content, permissions, and (where enabled) members chains of each
+/// configured source.
 pub(crate) fn every_chain(config: &Config) -> Vec<(String, SyncKind)> {
-    config
-        .sources
-        .iter()
-        .flat_map(|source| {
-            [SyncKind::Content, SyncKind::Permissions, SyncKind::Members]
-                .map(|kind| (source.id.clone(), kind))
-        })
-        .collect()
+    let mut chains = Vec::with_capacity(config.sources.len() * 3);
+    for source in &config.sources {
+        chains.push((source.id.clone(), SyncKind::Content));
+        chains.push((source.id.clone(), SyncKind::Permissions));
+        if source.permissions == fyrr_core::config::PermissionsMode::Sync
+            && source.intervals.members.is_some()
+        {
+            chains.push((source.id.clone(), SyncKind::Members));
+        }
+    }
+    chains
 }
 
 /// The envelopes of `pending` that [`classify`] finds pending, with the links
@@ -178,9 +209,23 @@ pub(crate) async fn confirmed(
     unreadable: &BTreeSet<String>,
     taken: &Taken,
 ) -> Result<Vec<PreparedEnvelope>> {
+    let listed_members: BTreeSet<&str> = pending
+        .iter()
+        .filter(|e| e.kind == SyncKind::Members)
+        .map(|e| e.source_id.as_str())
+        .collect();
     let mut keys: BTreeSet<_> = pending
         .iter()
-        .flat_map(|e| chains_of(e.kind, &e.source_id, head))
+        .flat_map(|e| {
+            chains_of(
+                config,
+                &taken.chains,
+                e.kind,
+                &e.source_id,
+                head,
+                &listed_members,
+            )
+        })
         .collect();
     if keys.is_empty() && unreadable.is_empty() {
         return Ok(pending);
@@ -511,6 +556,10 @@ mod tests {
         let (mut config, root) = crate::lease::tests::local_config("chain-members-missing");
         let (store, ns) = namespace_store(&config).unwrap();
         let head = crate::lease::tests::put_head(&config).await;
+        let intervals = fyrr_core::config::SourceIntervals {
+            members: Some(fyrr_core::units::ConfigDuration::from_secs(300)),
+            ..Default::default()
+        };
         config.sources.push(fyrr_core::config::SourceConfig {
             id: "source".into(),
             provider: "local_files".into(),
@@ -518,19 +567,86 @@ mod tests {
             readers: Vec::new(),
             settings: Default::default(),
             scope: Default::default(),
+            intervals,
+            row_error: None,
+            retention_days: None,
+        });
+        config.sources.push(fyrr_core::config::SourceConfig {
+            id: "fixed-only".into(),
+            provider: "local_files".into(),
+            permissions: fyrr_core::config::PermissionsMode::Fixed,
+            readers: vec!["grp:a".into()],
+            settings: Default::default(),
+            scope: Default::default(),
             intervals: Default::default(),
             row_error: None,
             retention_days: None,
         });
+        let empty = BTreeSet::new();
+        let taken = Taken::default();
         assert!(
-            chains_of(SyncKind::Content, "source", &head)
-                .contains(&("source".into(), SyncKind::Members))
+            chains_of(
+                &config,
+                &taken.chains,
+                SyncKind::Content,
+                "source",
+                &head,
+                &empty,
+            )
+            .contains(&("source".into(), SyncKind::Members))
         );
         assert!(
-            chains_of(SyncKind::Permissions, "source", &head)
-                .contains(&("source".into(), SyncKind::Members))
+            chains_of(
+                &config,
+                &taken.chains,
+                SyncKind::Permissions,
+                "source",
+                &head,
+                &empty,
+            )
+            .contains(&("source".into(), SyncKind::Members))
         );
         assert!(every_chain(&config).contains(&("source".into(), SyncKind::Members)));
+        // Fixed configured sources without members skip the extra members cursor peek.
+        assert!(
+            !chains_of(
+                &config,
+                &taken.chains,
+                SyncKind::Content,
+                "fixed-only",
+                &head,
+                &empty,
+            )
+            .contains(&("fixed-only".into(), SyncKind::Members))
+        );
+        assert!(!every_chain(&config).contains(&("fixed-only".into(), SyncKind::Members)));
+        // Unconfigured connector sources (standalone committer) still check members,
+        // while `_api` never has a members chain.
+        assert!(
+            chains_of(
+                &config,
+                &taken.chains,
+                SyncKind::Content,
+                "remote-source",
+                &head,
+                &empty,
+            )
+            .contains(&("remote-source".into(), SyncKind::Members))
+        );
+        assert!(
+            !chains_of(
+                &config,
+                &taken.chains,
+                SyncKind::Content,
+                fyrr_core::connector::API_SOURCE_ID,
+                &head,
+                &empty,
+            )
+            .contains(&(
+                fyrr_core::connector::API_SOURCE_ID.into(),
+                SyncKind::Members
+            ))
+        );
 
         let policy = PolicyArtifact {
             fixed_grants: Default::default(),
@@ -586,9 +702,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let taken = Taken::default();
         let unreadable = BTreeSet::new();
-        // Without a members cursor, a non-members source lets content and permissions pass.
+        // Without a members cursor, a source with no published members lets content and permissions pass.
         let allowed = confirmed(
             &config,
             &head,

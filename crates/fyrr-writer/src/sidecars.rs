@@ -1308,9 +1308,9 @@ mod repair_tests {
             async move { repair(&config).await }
         });
         hold.reached().await;
-        // Steal the lease so `held.release()` fails with `LeaseLost`, and make
-        // the `pages` directory unreadable to `store.list` via a broken symlink
-        // so the scan body fails with a storage error.
+        // Steal the lease so `held.release()` fails with `LeaseLost`, and put a
+        // self-referential symlink loop at `pages` so `store.list` fails with a
+        // storage error (`ELOOP`) regardless of process privileges (even root).
         let mut stolen = head.clone();
         stolen.lease = Some(Lease {
             holder: "other-holder".into(),
@@ -1324,20 +1324,15 @@ mod repair_tests {
             )
             .await
             .unwrap();
-        use std::os::unix::fs::PermissionsExt;
         let pages_dir = root.join("namespaces/sidecar-repair-body-err/pages");
-        std::fs::create_dir_all(&pages_dir).unwrap();
-        std::fs::set_permissions(&pages_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let blocked_by_perms = std::fs::read_dir(&pages_dir).is_err();
+        std::os::unix::fs::symlink(&pages_dir, &pages_dir).unwrap();
         hold.open();
         let err = repairing.await.unwrap().unwrap_err();
-        let _ = std::fs::set_permissions(&pages_dir, std::fs::Permissions::from_mode(0o755));
-        if blocked_by_perms {
-            assert!(
-                err.is_storage_unavailable(),
-                "expected scan storage error preserved over LeaseLost, got {err:?}"
-            );
-        }
+        let _ = std::fs::remove_file(&pages_dir);
+        assert!(
+            err.is_storage_unavailable(),
+            "expected scan storage error preserved over LeaseLost, got {err:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

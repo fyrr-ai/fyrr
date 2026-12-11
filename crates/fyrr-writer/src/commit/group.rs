@@ -416,16 +416,13 @@ mod tests {
         let (config, root) = crate::lease::tests::local_config("verify-read");
         let head = crate::lease::tests::put_head(&config).await;
         assert!(head.content.is_none() && config.namespace.settings.write_api.is_none());
-        // The table holds the tombstone of the deleted document so a readable
-        // scan verifies cleanly once storage recovers.
-        let mut deleted = crate::apply::DocumentState::default();
-        deleted.delete(None, 1);
+        // The table holds a row of another document than the one deleted.
         let row = crate::apply::marker_row(
             config.embedding.dimensions,
             config.namespace.settings.dense_element,
             "docs",
-            "d",
-            &deleted,
+            "other",
+            &crate::apply::DocumentState::default(),
         )
         .unwrap();
         let table = root.join("verify-read.lance");

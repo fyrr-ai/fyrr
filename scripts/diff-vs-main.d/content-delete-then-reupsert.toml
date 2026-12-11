@@ -15,6 +15,10 @@ why = "the last batch writes `a`'s rows again (an embedding cache hit and a data
 match = '^(commit the read|permissions read again|commit the permissions|writer status) \| '
 why = "the document the source read last stays published and is read once the permissions read names its readers; main rejects the last batch (`revision_conflict`), the delete before it removes `a`, and the reader never serves it"
 
+[[expect]]
+match = '^commit a \| (request GET ok cursors/incremental-members\.json: 3 -> 4|requests by kind GET cursors: 11 -> 12)$'
+why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
+
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.

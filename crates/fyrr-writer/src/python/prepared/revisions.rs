@@ -219,9 +219,8 @@ pub(super) async fn published_revisions(
 struct PublishedRows {
     /// The revision of each root, of its last row that has one.
     revisions: BTreeMap<String, (String, u64)>,
-    /// The record rows of each root, as [`source_counts`] counts them; `None` once
-    /// a row has no root.
-    counts: Option<BTreeMap<String, u64>>,
+    /// The record rows of each root, as [`source_counts`] counts them.
+    counts: BTreeMap<String, u64>,
 }
 
 async fn published_rows(
@@ -230,7 +229,7 @@ async fn published_rows(
     roots: &[String],
 ) -> Result<PublishedRows> {
     let mut revisions = BTreeMap::new();
-    let mut counts = Some(BTreeMap::<String, u64>::new());
+    let mut counts = BTreeMap::<String, u64>::new();
     if let Some(dataset) = dataset
         && !roots.is_empty()
     {
@@ -249,12 +248,10 @@ async fn published_rows(
             }
             // A root and its revision are copied once, not for each of its rows.
             let id = root.value(i);
-            if let Some(counts) = &mut counts {
-                match counts.get_mut(id) {
-                    Some(count) => *count += 1,
-                    None => {
-                        counts.insert(id.to_owned(), 1);
-                    }
+            match counts.get_mut(id) {
+                Some(count) => *count += 1,
+                None => {
+                    counts.insert(id.to_owned(), 1);
                 }
             }
             let revision = rev.value(i);
@@ -295,7 +292,7 @@ pub(super) async fn revision_views(
 }
 
 /// [`revision_views`], and the record rows of each root that [`source_counts`] would
-/// count in the same pinned version: from the one scan. `None` where it would fail.
+/// count in the same pinned version: from the one scan.
 pub(super) async fn revision_views_and_counts(
     dataset: Option<&lance::Dataset>,
     pending: &PendingRevisions,
@@ -303,7 +300,7 @@ pub(super) async fn revision_views_and_counts(
 ) -> Result<(
     BTreeMap<String, (String, u64)>,
     BTreeMap<String, (String, u64)>,
-    Option<BTreeMap<String, u64>>,
+    BTreeMap<String, u64>,
 )> {
     let PublishedRows { revisions, counts } =
         published_rows(dataset, &pending.source, roots).await?;

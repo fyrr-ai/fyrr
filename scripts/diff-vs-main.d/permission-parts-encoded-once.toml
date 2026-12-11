@@ -7,6 +7,10 @@
 # encoded once for its digest and its bytes. The envelopes put (their parts,
 # roots and bytes), what is published and the requests must be main's.
 
+[[expect]]
+match = '^commit the changes \| (request GET ok cursors/incremental-members\.json: 0 -> 2|requests by kind GET cursors: 2 -> 4)$'
+why = "pending permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
+
 [fixture]
 documents = 1
 # The smallest envelope bound there is: the end of a read with the largest cursors.

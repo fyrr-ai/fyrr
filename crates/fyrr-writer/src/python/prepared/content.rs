@@ -173,7 +173,6 @@ impl Preparation<'_> {
                 .collect();
             // The rows of the scan above, in the same pinned version: what
             // `source_counts` would count.
-            let counts = counts.ok_or(WriterError::PublicationInvalid)?;
             for root in unknown {
                 budget
                     .known_counts

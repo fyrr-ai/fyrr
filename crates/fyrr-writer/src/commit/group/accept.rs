@@ -278,6 +278,12 @@ pub(super) async fn refusal(
                         .err()
                         .map(WriterError::as_str)
                 }
+            } else if let EnvelopePayload::Permissions(p) = &envelope.payload {
+                let mut seen = BTreeSet::new();
+                p.documents
+                    .iter()
+                    .any(|d| !seen.insert(d.root_id.as_str()))
+                    .then_some(WriterError::EnvelopeInvalid.as_str())
             } else {
                 None
             }
@@ -515,4 +521,187 @@ async fn waits(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prepare::put_immutable;
+    use fyrr_core::connector::LastEnvelope;
+    use fyrr_core::envelope::leased_envelope_id;
+    use fyrr_core::write_contract;
+    use object_store::ObjectStoreExt;
+
+    /// A stored `PermissionsPayload` with duplicate `root_id` entries is
+    /// rejected with `envelope_invalid` during `commit_until_stopped` (writing
+    /// a rejection marker and rewinding the authorization chain) instead of
+    /// stalling every subsequent commit, and a later valid group publishes.
+    #[tokio::test]
+    async fn duplicate_root_id_permissions_envelope_is_rejected_without_stalling_commit() {
+        let (config, root) = crate::lease::tests::created("accept-dup-perms").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+
+        // Seed a real first publication via `commit_until_stopped` so later
+        // permissions envelopes run against a live table (without
+        // `accept::refusal`, `apply::permissions` aborts the commit with
+        // `EnvelopeInvalid` and stalls all subsequent commits).
+        let mut seed = crate::commit::direct::tests::envelope(&config);
+        seed.source_id = "docs".into();
+        seed.sequence = 1;
+        seed.lease_generation = 1;
+        seed.envelope_id = leased_envelope_id(
+            &seed.namespace,
+            &seed.source_id,
+            seed.kind,
+            seed.sequence,
+            seed.rejection_generation,
+            None,
+            seed.lease_generation,
+        );
+        put_immutable(
+            store.as_ref(),
+            &ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", seed.envelope_id)),
+            &seed,
+        )
+        .await
+        .unwrap();
+        let mut content_cursor = crate::prepare::initial_cursor(&config, "docs", SyncKind::Content);
+        content_cursor.sequence = 1;
+        content_cursor.last = Some(LastEnvelope {
+            sequence: 1,
+            id: seed.envelope_id.clone(),
+        });
+        store
+            .put(
+                &crate::sync_lease::cursor_path(&ns, "docs", SyncKind::Content),
+                write_contract(&content_cursor).into(),
+            )
+            .await
+            .unwrap();
+        let (seeded, _) = crate::commit::commit_until_stopped(&config, false, None, None)
+            .await
+            .unwrap();
+        assert!(seeded.envelope_ids.contains(&seed.envelope_id));
+
+        let make_perms = |sequence: u64,
+                          rejection_generation: u32,
+                          previous: Option<String>,
+                          dup: bool|
+         -> PreparedEnvelope {
+            let path = crate::repo().join("fixtures/contracts/prepared-envelope/permissions.json");
+            let mut env: PreparedEnvelope =
+                fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+            env.namespace.clone_from(&config.namespace.name);
+            env.source_id = "docs".into();
+            env.sequence = sequence;
+            env.rejection_generation = rejection_generation;
+            env.lease_generation = 1;
+            env.previous = previous;
+            env.cursor.start = None;
+            env.created_at = fyrr_core::clock::now();
+            if let EnvelopePayload::Permissions(payload) = &mut env.payload {
+                let doc = payload.documents[0].clone();
+                if dup {
+                    payload.documents = vec![doc.clone(), doc];
+                } else {
+                    payload.documents = vec![doc];
+                }
+            }
+            env.envelope_id = leased_envelope_id(
+                &env.namespace,
+                &env.source_id,
+                env.kind,
+                env.sequence,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            env
+        };
+
+        let bad = make_perms(1, 0, None, true);
+        put_immutable(
+            store.as_ref(),
+            &ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", bad.envelope_id)),
+            &bad,
+        )
+        .await
+        .unwrap();
+        let mut cursor = crate::prepare::initial_cursor(&config, "docs", SyncKind::Permissions);
+        cursor.sequence = 1;
+        cursor.last = Some(LastEnvelope {
+            sequence: 1,
+            id: bad.envelope_id.clone(),
+        });
+        store
+            .put(
+                &crate::sync_lease::cursor_path(&ns, "docs", SyncKind::Permissions),
+                write_contract(&cursor).into(),
+            )
+            .await
+            .unwrap();
+
+        let (receipt, _) = crate::commit::commit_until_stopped(&config, false, None, None)
+            .await
+            .expect("duplicate root_id permissions envelope must be rejected, not stall commit");
+        assert!(
+            !receipt.envelope_ids.contains(&bad.envelope_id),
+            "bad envelope must not be applied: {receipt:?}"
+        );
+        let after_bad = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let after_bad_taken = taken(&config, &after_bad).await.unwrap();
+        assert!(
+            after_bad_taken.open_rejections.contains(&bad.envelope_id),
+            "expected bad envelope recorded in open_rejections: {after_bad_taken:?}"
+        );
+        let marker: fyrr_core::envelope::RejectionMarker = fyrr_reader::storage::read_contract(
+            store.as_ref(),
+            &ns.clone()
+                .join("rejections")
+                .join(format!("{}.json", bad.envelope_id)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(marker.reason, WriterError::EnvelopeInvalid.as_str());
+
+        // A valid replacement envelope at the next rejection generation now commits cleanly.
+        let good = make_perms(2, 1, Some(bad.envelope_id.clone()), false);
+        put_immutable(
+            store.as_ref(),
+            &ns.clone()
+                .join("envelopes")
+                .join(format!("{}.json", good.envelope_id)),
+            &good,
+        )
+        .await
+        .unwrap();
+        cursor.sequence = 2;
+        cursor.rejection_generation = 1;
+        cursor.last = Some(LastEnvelope {
+            sequence: 2,
+            id: good.envelope_id.clone(),
+        });
+        store
+            .put(
+                &crate::sync_lease::cursor_path(&ns, "docs", SyncKind::Permissions),
+                write_contract(&cursor).into(),
+            )
+            .await
+            .unwrap();
+        let (receipt2, _) = crate::commit::commit_until_stopped(&config, false, None, None)
+            .await
+            .expect("valid permissions envelope after rejection must commit");
+        assert!(
+            receipt2.envelope_ids.contains(&good.envelope_id),
+            "expected valid replacement envelope applied: {receipt2:?}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
 }

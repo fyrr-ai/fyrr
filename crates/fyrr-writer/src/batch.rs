@@ -1362,7 +1362,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(listing.stats, before);
-        // Expected part 1 is still accepted because the rejected part 2 did not clear state.
+        assert_eq!(listing.listing, Some(("l".into(), 1)));
+        // A second out-of-order part is still rejected, and expected part 1 succeeds.
+        assert!(
+            listing
+                .check(&part("l", 3, false, json!("l0")), None)
+                .is_err()
+        );
         listing
             .check(&part("l", 1, true, json!("l0")), None)
             .unwrap();

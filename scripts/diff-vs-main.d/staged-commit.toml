@@ -5,6 +5,10 @@
 # and the requests that publish it, must stay main's. From #854 (#743), which
 # was not pursued.
 
+[[expect]]
+match = '^(commit initial \| (request GET ok cursors/incremental-members\.json: 3 -> 4|requests by kind GET cursors: 11 -> 12)|(commit the change|commit crashed after the version|commit after the crash|commit with the reply lost|commit taken over > the other commit|commit taken over) \| (request GET ok cursors/incremental-members\.json: 0 -> 2|requests by kind GET cursors: 4 -> 6))$'
+why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
+
 [fixture]
 documents = 4
 

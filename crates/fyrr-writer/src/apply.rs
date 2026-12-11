@@ -14,6 +14,9 @@ mod verify;
 pub(crate) struct Written {
     /// The rows that each document, by source and root, was last replaced with.
     pub rows: BTreeMap<(String, String), u32>,
+    /// The documents, by source and root, whose last applied content change in
+    /// this publication was a delete (writing a deleted tombstone).
+    pub deleted: BTreeSet<(String, String)>,
     /// The changes, by envelope and root, whose condition was not met in an
     /// envelope with filters, which may write the document on their own.
     pub skipped: BTreeSet<(String, String)>,

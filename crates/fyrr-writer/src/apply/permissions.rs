@@ -81,12 +81,11 @@ pub(crate) async fn permissions(
     }
     // The rows of the changed roots, a page of roots at a time.
     for page in writes.chunks(256) {
-        let mut of_root: BTreeMap<&str, usize> = BTreeMap::new();
-        for (at, (root, ..)) in page.iter().enumerate() {
-            if of_root.insert(root.as_str(), at).is_some() {
-                return Err(WriterError::EnvelopeInvalid);
-            }
-        }
+        let of_root: BTreeMap<&str, usize> = page
+            .iter()
+            .enumerate()
+            .map(|(at, (root, ..))| (root.as_str(), at))
+            .collect();
         let roots: Vec<String> = of_root.keys().map(|root| (*root).to_owned()).collect();
         let mut scan = dataset.scan();
         scan.filter(&keys_filter(&envelope.source_id, &roots))

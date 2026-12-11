@@ -188,9 +188,23 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         )
         .await?;
     // The chains the committer walks: the pending count follows them.
+    let listed_members: BTreeSet<&str> = unresolved
+        .values()
+        .filter(|e| e.kind == SyncKind::Members)
+        .map(|e| e.source_id.as_str())
+        .collect();
     let walked: BTreeSet<_> = unresolved
         .values()
-        .flat_map(|e| crate::commit::chains_of(e.kind, &e.source_id, &head))
+        .flat_map(|e| {
+            crate::commit::chains_of(
+                config,
+                &taken.chains,
+                e.kind,
+                &e.source_id,
+                &head,
+                &listed_members,
+            )
+        })
         .chain(
             (!unreadable.is_empty())
                 .then(|| crate::commit::every_chain(config))
@@ -200,8 +214,10 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         .collect();
     // And every chain a publication took an envelope of, of whatever source,
     // listed in this configuration or not: it breaks when its cursor goes,
-    // whatever is pending, and `blocked_sources` names it. A broken members or
-    // listing chain holds nothing until an envelope of it waits, which walks it.
+    // whatever is pending, and `blocked_sources` names it. A broken members
+    // chain blocks pending content, permissions or listing envelopes of its
+    // source (walked via `chains_of` above); a broken listing chain holds
+    // nothing until an envelope of it waits, which walks it.
     let taken_chains = taken
         .chains
         .iter()

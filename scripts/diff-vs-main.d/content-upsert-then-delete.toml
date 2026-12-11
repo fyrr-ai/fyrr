@@ -13,6 +13,10 @@ why = "the delete the source sent last is published and `a` is gone; main refuse
 match = '^permissions read again \| request (GET|HEAD) ok (dataset\.lance/_versions/\d+\.manifest|policy/\d+-\{hex\}\.json): '
 why = "the same reads of the head's manifest and policy, under the numbers the publications above leave"
 
+[[expect]]
+match = '^commit a \| (request GET ok cursors/incremental-members\.json: 3 -> 4|requests by kind GET cursors: 11 -> 12)$'
+why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
+
 [fixture]
 documents = 8
 # A provider that declares it states no revision order: the read's last change wins.
