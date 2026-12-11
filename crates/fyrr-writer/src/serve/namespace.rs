@@ -1286,7 +1286,7 @@ pub(super) mod tests {
     async fn a_waiting_task_does_not_fire_pause_rounds_while_queued_for_maintenance() {
         let (mut config, root) = crate::lease::tests::local_config("queued-pause");
         config.writer.serve.committer = true;
-        let (reports, _reported) = mpsc::unbounded_channel();
+        let (reports, mut reported) = mpsc::unbounded_channel();
         let pauses = Arc::new(PauseCount::default());
         let shared = observed(&config, reports, Some(pauses.clone()));
         let holder = shared.scheduler.maintain("holder").unwrap();
@@ -1298,6 +1298,16 @@ pub(super) mod tests {
             queue,
             control,
         };
+        // Emulate the router refusing `Report::Exit` while `Control::Find` is
+        // still in flight (`sent != received`), preventing a select-order
+        // deadlock if `Event::Leave` fires before `Control::Find` is received.
+        let router = tokio::spawn(async move {
+            while let Some(report) = reported.recv().await {
+                if let Report::Exit { answer, .. } = report {
+                    let _ = answer.send(false);
+                }
+            }
+        });
         let worker = tokio::spawn(serve(shared.clone(), owner, None));
         controls.send(Control::Find(1, found("api-ns"))).unwrap();
         for _ in 0..10 {
@@ -1309,6 +1319,8 @@ pub(super) mod tests {
         shared.stop_admin.cancel();
         worker.await.unwrap();
         drop(holder);
+        drop(shared);
+        router.await.unwrap();
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(
             pauses.0.load(Ordering::Relaxed),
