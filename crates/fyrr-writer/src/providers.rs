@@ -477,6 +477,9 @@ fn schema_message(kind: &jsonschema::error::ValidationErrorKind) -> String {
     }
 }
 
+const MAX_SECRET_VISITS: usize = 4096;
+const MAX_VISITS_PER_NODE: usize = 16;
+
 /// Traverse schema and actual values together, retaining array indices.
 /// Unsupported schema applicators fail closed instead of missing a secret.
 fn secret_values<'a>(
@@ -487,12 +490,35 @@ fn secret_values<'a>(
     depth: usize,
     out: &mut Vec<(String, &'a Value)>,
 ) -> Result<(), ()> {
+    let mut remaining = MAX_SECRET_VISITS
+        .saturating_add(json_node_count(value).saturating_mul(MAX_VISITS_PER_NODE));
+    secret_values_in(root, schema, value, path, depth, &mut remaining, out)
+}
+
+fn secret_values_in<'a>(
+    root: &Value,
+    schema: &Value,
+    value: &'a Value,
+    path: &str,
+    depth: usize,
+    remaining: &mut usize,
+    out: &mut Vec<(String, &'a Value)>,
+) -> Result<(), ()> {
     if depth > 64 {
         return Err(());
     }
+    let Some(next) = remaining.checked_sub(1) else {
+        return Err(());
+    };
+    *remaining = next;
     // Schemas with no secret annotations need no secret traversal.
     if depth == 0 && !contains_secret(schema) {
         return Ok(());
+    }
+    // Any nested `$id` changes JSON Schema `$ref` base resolution relative to
+    // `root.pointer`, including when a `$ref` jumps through an ancestor carrying `$id`.
+    if depth == 0 && has_nested_id(root, true) {
+        return Err(());
     }
     let Some(schema) = schema.as_object() else {
         return if schema.is_boolean() { Ok(()) } else { Err(()) };
@@ -502,16 +528,17 @@ fn secret_values<'a>(
         return Ok(());
     }
     if let Some(reference) = schema.get("$ref") {
+        // `Value::pointer` does not percent-decode URI fragment escapes.
         let pointer = reference
             .as_str()
             .and_then(|r| r.strip_prefix('#'))
+            .filter(|p| !p.contains('%'))
             .ok_or(())?;
         let target = root.pointer(pointer).ok_or(())?;
-        secret_values(root, target, value, path, depth + 1, out)?;
+        secret_values_in(root, target, value, path, depth + 1, remaining, out)?;
     }
     for keyword in [
         "allOf",
-        "anyOf",
         "oneOf",
         "not",
         "if",
@@ -522,6 +549,8 @@ fn secret_values<'a>(
         "prefixItems",
         "contains",
         "$dynamicRef",
+        "$anchor",
+        "$dynamicAnchor",
     ] {
         if schema.contains_key(keyword) {
             return Err(());
@@ -536,10 +565,22 @@ fn secret_values<'a>(
             return Err(());
         }
     }
+    if let Some(any_of) = schema.get("anyOf") {
+        let branch = nullable_any_of(any_of).ok_or(())?;
+        secret_values_in(root, branch, value, path, depth + 1, remaining, out)?;
+    }
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, child) in properties {
             if let Some(value) = value.get(key) {
-                secret_values(root, child, value, &format!("{path}.{key}"), depth + 1, out)?;
+                secret_values_in(
+                    root,
+                    child,
+                    value,
+                    &format!("{path}.{key}"),
+                    depth + 1,
+                    remaining,
+                    out,
+                )?;
             }
         }
     }
@@ -547,17 +588,60 @@ fn secret_values<'a>(
         && let Some(values) = value.as_array()
     {
         for (index, value) in values.iter().enumerate() {
-            secret_values(
+            secret_values_in(
                 root,
                 items,
                 value,
                 &format!("{path}[{index}]"),
                 depth + 1,
+                remaining,
                 out,
             )?;
         }
     }
     Ok(())
+}
+
+fn has_nested_id(schema: &Value, is_root: bool) -> bool {
+    match schema {
+        Value::Object(object) => {
+            (!is_root && object.contains_key("$id"))
+                || object.values().any(|value| has_nested_id(value, false))
+        }
+        Value::Array(values) => values.iter().any(|value| has_nested_id(value, false)),
+        _ => false,
+    }
+}
+
+fn json_node_count(value: &Value) -> usize {
+    match value {
+        Value::Object(object) => object
+            .values()
+            .fold(1usize, |acc, v| acc.saturating_add(json_node_count(v))),
+        Value::Array(values) => values
+            .iter()
+            .fold(1usize, |acc, v| acc.saturating_add(json_node_count(v))),
+        _ => 1,
+    }
+}
+
+/// Unwraps a nullable `anyOf` (`[T, {"type": "null"}]` in either order) to `T`.
+/// Any other `anyOf` fails closed so traversal never skips a branch.
+fn nullable_any_of(any_of: &Value) -> Option<&Value> {
+    let [first, second] = any_of.as_array()?.as_slice() else {
+        return None;
+    };
+    match (is_null_schema(first), is_null_schema(second)) {
+        (true, false) => Some(second),
+        (false, true) => Some(first),
+        _ => None,
+    }
+}
+
+fn is_null_schema(schema: &Value) -> bool {
+    schema.as_object().is_some_and(|object| {
+        object.len() == 1 && object.get("type").and_then(Value::as_str) == Some("null")
+    })
 }
 
 fn contains_secret(schema: &Value) -> bool {
@@ -909,17 +993,436 @@ mod tests {
         );
         assert!(!is_env_reference(found[0].1));
         assert!(is_env_reference(found[1].1));
-        let unsupported = json!({"anyOf": [root]});
+        let nested_and_coexisting = json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "anyOf": [
+                        {"type": "null"},
+                        {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                    ],
+                    "properties": {"extra": {"x-fyrr-secret": true}}
+                }
+            }
+        });
+        let nested_value = json!({"nested": {"extra": "PRIVATE-extra"}});
+        let mut found = Vec::new();
+        secret_values(
+            &nested_and_coexisting,
+            &nested_and_coexisting,
+            &nested_value,
+            "settings",
+            0,
+            &mut found,
+        )
+        .unwrap();
+        assert_eq!(
+            found.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["settings.nested.extra"]
+        );
+
+        let mut deep = json!({"x-fyrr-secret": true});
+        for _ in 0..65 {
+            deep = json!({"anyOf": [deep, {"type": "null"}]});
+        }
+        assert!(
+            secret_values(&deep, &deep, &json!("x"), "settings", 0, &mut Vec::new()).is_err(),
+            "deeply nested nullable anyOf must respect the depth bound"
+        );
+
+        for (label, bad_prop) in [
+            ("single-branch anyOf", json!({"anyOf": [root]})),
+            (
+                "non-nullable anyOf",
+                json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+            ),
+            (
+                "three-branch anyOf",
+                json!({"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]}),
+            ),
+            (
+                "both-null anyOf",
+                json!({"anyOf": [{"type": "null"}, {"type": "null"}]}),
+            ),
+            ("non-array anyOf", json!({"anyOf": {"type": "null"}})),
+            (
+                "null branch with secret mark",
+                json!({"anyOf": [{"type": "string"}, {"type": "null", "x-fyrr-secret": true}]}),
+            ),
+            (
+                "null branch with ref",
+                json!({"anyOf": [{"type": "string"}, {"type": "null", "$ref": "#/$defs/account"}]}),
+            ),
+            (
+                "null branch with properties",
+                json!({"anyOf": [{"type": "string"}, {"type": "null", "properties": {}}]}),
+            ),
+            (
+                "oneOf",
+                json!({"oneOf": [{"type": "string"}, {"type": "null"}]}),
+            ),
+            ("allOf", json!({"allOf": [{"type": "string"}]})),
+        ] {
+            let schema = json!({
+                "type": "object",
+                "$defs": {"account": {"type": "object", "properties": {"access": {"x-fyrr-secret": true}}}},
+                "properties": {"field": bad_prop}
+            });
+            assert!(
+                secret_values(
+                    &schema,
+                    &schema,
+                    &json!({"field": "x"}),
+                    "settings",
+                    0,
+                    &mut Vec::new()
+                )
+                .is_err(),
+                "{label} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_any_of_schemas_validate_and_redact_secrets() {
+        let secret_ref = json!({
+            "type": "object",
+            "properties": {"env": {"type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$"}},
+            "required": ["env"],
+            "additionalProperties": false
+        });
+        let mut inner_secret = secret_ref.clone();
+        inner_secret["x-fyrr-secret"] = json!(true);
+
+        let mut provider = info("markdown-dir", "0.1.0");
+        provider["config_schema"]["settings"]["$defs"] = json!({
+            "Auth": {
+                "type": "object",
+                "properties": {"token": inner_secret},
+                "required": ["token"],
+                "additionalProperties": false
+            }
+        });
+        let props = provider["config_schema"]["settings"]["properties"]
+            .as_object_mut()
+            .expect("properties");
+        props.insert(
+            "label".into(),
+            json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+        );
+        props.insert(
+            "retries".into(),
+            json!({"anyOf": [{"type": "null"}, {"type": "integer"}]}),
+        );
+        props.insert(
+            "auth".into(),
+            json!({"anyOf": [{"$ref": "#/$defs/Auth"}, {"type": "null"}]}),
+        );
+        props.insert(
+            "inner_secret".into(),
+            json!({"anyOf": [{"type": "null"}, inner_secret]}),
+        );
+        props.insert(
+            "outer_secret".into(),
+            json!({"x-fyrr-secret": true, "anyOf": [secret_ref, {"type": "null"}]}),
+        );
+        let found = discovery("0.1.0", vec![entry("markdown-dir", provider)]);
+
+        let opt_fields = source(
+            json!({
+                "webhook_token": {"env": "HOOK"},
+                "label": "prod",
+                "retries": 3
+            }),
+            json!({"root": "/docs"}),
+            "fixed",
+        );
+        assert_eq!(check_sources(&opt_fields, &found), Vec::new());
+        assert_eq!(
+            show_redactions(&opt_fields, Some(&found)),
+            vec![(
+                "sources[0].settings.webhook_token".to_owned(),
+                "<redacted: secret field>"
+            )]
+        );
+
+        let nulls = source(
+            json!({
+                "webhook_token": {"env": "HOOK"},
+                "label": null,
+                "auth": null,
+                "inner_secret": null,
+                "outer_secret": null
+            }),
+            json!({"root": "/docs"}),
+            "fixed",
+        );
+        assert_eq!(check_sources(&nulls, &found), Vec::new());
+        let null_redactions = show_redactions(&nulls, Some(&found));
+        assert!(
+            !null_redactions
+                .iter()
+                .any(|(_, msg)| *msg == "<redacted: unsupported provider schema>"),
+            "{null_redactions:?}"
+        );
+        assert!(
+            !null_redactions
+                .iter()
+                .any(|(path, _)| path.ends_with(".auth") || path.ends_with(".label")),
+            "{null_redactions:?}"
+        );
+        for path in [
+            "sources[0].settings.inner_secret",
+            "sources[0].settings.outer_secret",
+        ] {
+            assert!(
+                null_redactions.contains(&(path.to_owned(), "<redacted: secret field>")),
+                "{path} missing from {null_redactions:?}"
+            );
+        }
+
+        let env_secrets = source(
+            json!({
+                "webhook_token": {"env": "HOOK"},
+                "auth": {"token": {"env": "AUTH_TOK"}},
+                "inner_secret": {"env": "INNER_TOK"},
+                "outer_secret": {"env": "OUTER_TOK"}
+            }),
+            json!({"root": "/docs"}),
+            "fixed",
+        );
+        assert_eq!(check_sources(&env_secrets, &found), Vec::new());
+
+        let plaintext = source(
+            json!({
+                "webhook_token": {"env": "HOOK"},
+                "auth": {"token": SENTINEL},
+                "inner_secret": SENTINEL,
+                "outer_secret": SENTINEL
+            }),
+            json!({"root": "/docs"}),
+            "fixed",
+        );
+        let issues: Vec<String> = check_sources(&plaintext, &found)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let all = issues.join("\n");
+        assert!(!all.contains(SENTINEL), "{all}");
+        for path in [
+            "sources[0].settings.auth.token",
+            "sources[0].settings.inner_secret",
+            "sources[0].settings.outer_secret",
+        ] {
+            assert!(
+                all.contains(&format!("{path}: a secret field holds")),
+                "{path} missing from:\n{all}"
+            );
+        }
+        let redactions = show_redactions(&plaintext, Some(&found));
+        for path in [
+            "sources[0].settings.webhook_token",
+            "sources[0].settings.auth.token",
+            "sources[0].settings.inner_secret",
+            "sources[0].settings.outer_secret",
+        ] {
+            assert!(
+                redactions.contains(&(path.to_owned(), "<redacted: secret field>")),
+                "{path} missing from {redactions:?}"
+            );
+        }
+
+        // An unused $defs secret still triggers traversal, which must accept nullable anyOf.
+        let mut unused_def = info("markdown-dir", "0.1.0");
+        unused_def["config_schema"]["settings"] = json!({
+            "type": "object",
+            "$defs": {"Unused": {"type": "object", "properties": {"s": {"x-fyrr-secret": true}}}},
+            "properties": {"label": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+            "additionalProperties": false
+        });
+        let unused_found = discovery("0.1.0", vec![entry("markdown-dir", unused_def)]);
+        let unused_cfg = source(json!({"label": "prod"}), json!({"root": "/docs"}), "fixed");
+        assert_eq!(check_sources(&unused_cfg, &unused_found), Vec::new());
+        assert_eq!(
+            show_redactions(&unused_cfg, Some(&unused_found)),
+            Vec::new()
+        );
+
+        // Non-nullable anyOf still fails closed in both validation and redaction.
+        let mut union_provider = info("markdown-dir", "0.1.0");
+        union_provider["config_schema"]["settings"]["properties"]["mixed"] =
+            json!({"anyOf": [{"type": "string"}, {"type": "integer"}]});
+        let union_found = discovery("0.1.0", vec![entry("markdown-dir", union_provider)]);
+        let union_cfg = source(
+            json!({"webhook_token": {"env": "HOOK"}, "mixed": "x"}),
+            json!({"root": "/docs"}),
+            "fixed",
+        );
+        let union_issues = check_sources(&union_cfg, &union_found);
+        assert!(
+            union_issues
+                .iter()
+                .any(|issue| issue.message.contains("traversal is unsupported")),
+            "{union_issues:?}"
+        );
+        assert_eq!(
+            show_redactions(&union_cfg, Some(&union_found)),
+            vec![(
+                "sources[0].settings".to_owned(),
+                "<redacted: unsupported provider schema>"
+            )]
+        );
+
+        // Nested `$id` inside a nullable branch, percent-encoded `$ref` fragments,
+        // and exponential `$ref` + nullable `anyOf` DAGs must fail closed.
+        let nested_id = json!({
+            "type": "object",
+            "$defs": {"Token": {"type": "string"}},
+            "properties": {
+                "tok": {
+                    "anyOf": [
+                        {
+                            "$id": "https://example.test/sub.json",
+                            "$defs": {"Token": {"type": "string", "x-fyrr-secret": true}},
+                            "$ref": "#/$defs/Token"
+                        },
+                        {"type": "null"}
+                    ]
+                }
+            }
+        });
         assert!(
             secret_values(
-                &unsupported,
-                &unsupported,
-                &value,
+                &nested_id,
+                &nested_id,
+                &json!({"tok": "x"}),
                 "settings",
                 0,
                 &mut Vec::new()
             )
-            .is_err()
+            .is_err(),
+            "nested $id must fail closed"
+        );
+        // A `$ref` pointer jumping through an ancestor carrying `$id` must also fail closed.
+        let bypassed_id = json!({
+            "type": "object",
+            "$defs": {
+                "Z": {"type": "string"},
+                "Sub": {
+                    "$id": "https://example.test/sub.json",
+                    "$defs": {
+                        "Z": {"type": "string", "x-fyrr-secret": true},
+                        "Y": {"type": "object", "properties": {"tok": {"$ref": "#/$defs/Z"}}}
+                    }
+                }
+            },
+            "properties": {"a": {"$ref": "#/$defs/Sub/$defs/Y"}}
+        });
+        assert!(
+            secret_values(
+                &bypassed_id,
+                &bypassed_id,
+                &json!({"a": {"tok": "plaintext"}}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "$ref bypassing ancestor $id must fail closed"
+        );
+        // A root `$id` with finite recursion via `$ref: "#"` must still succeed and find secrets.
+        let root_id_rec = json!({
+            "$id": "https://example.test/root.json",
+            "type": "object",
+            "properties": {
+                "tok": {"type": "string", "x-fyrr-secret": true},
+                "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]}
+            }
+        });
+        let rec_val = json!({"tok": "a", "child": {"tok": "b", "child": null}});
+        let mut rec_found = Vec::new();
+        secret_values(
+            &root_id_rec,
+            &root_id_rec,
+            &rec_val,
+            "settings",
+            0,
+            &mut rec_found,
+        )
+        .unwrap();
+        assert_eq!(rec_found.len(), 2, "{rec_found:?}");
+        // Large legitimate arrays (> MAX_SECRET_VISITS items) scale with instance size.
+        let large_schema = json!({
+            "type": "object",
+            "$defs": {"Item": {"type": "string"}},
+            "properties": {
+                "tok": {"type": "string", "x-fyrr-secret": true},
+                "paths": {"type": "array", "items": {"$ref": "#/$defs/Item"}}
+            }
+        });
+        let large_val = json!({
+            "tok": "secret",
+            "paths": vec!["a"; 5000]
+        });
+        let mut large_found = Vec::new();
+        secret_values(
+            &large_schema,
+            &large_schema,
+            &large_val,
+            "settings",
+            0,
+            &mut large_found,
+        )
+        .unwrap();
+        assert_eq!(large_found.len(), 1, "{large_found:?}");
+        let pct_ref = json!({
+            "type": "object",
+            "$defs": {"My Token": {"type": "string", "x-fyrr-secret": true}},
+            "properties": {"tok": {"$ref": "#/$defs/My%20Token"}}
+        });
+        assert!(
+            secret_values(
+                &pct_ref,
+                &pct_ref,
+                &json!({"tok": "x"}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "percent-encoded $ref must fail closed"
+        );
+        let mut dag_defs = serde_json::Map::new();
+        dag_defs.insert(
+            "N13".into(),
+            json!({"type": "string", "x-fyrr-secret": true}),
+        );
+        for i in (0..13).rev() {
+            let next = format!("#/$defs/N{}", i + 1);
+            dag_defs.insert(
+                format!("N{i}"),
+                json!({
+                    "$ref": next,
+                    "anyOf": [{"$ref": next}, {"type": "null"}]
+                }),
+            );
+        }
+        let dag = json!({
+            "type": "object",
+            "$defs": dag_defs,
+            "properties": {"x": {"$ref": "#/$defs/N0"}}
+        });
+        assert!(
+            secret_values(
+                &dag,
+                &dag,
+                &json!({"x": "secret"}),
+                "settings",
+                0,
+                &mut Vec::new()
+            )
+            .is_err(),
+            "exponential $ref + anyOf DAG must hit MAX_SECRET_VISITS and fail closed"
         );
     }
 }
