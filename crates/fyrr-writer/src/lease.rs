@@ -312,6 +312,21 @@ impl Held {
     }
 }
 
+#[cfg(test)]
+impl LeaseGuard {
+    pub(crate) fn swap_store(
+        this: &mut Arc<Self>,
+        wrap: impl FnOnce(Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore>,
+    ) {
+        let inner = Arc::get_mut(this).expect("exclusive lease handle in test");
+        inner.store = wrap(inner.store.clone());
+    }
+
+    pub(crate) async fn lock_state_for_test(&self) -> impl Drop + '_ {
+        self.state.lock().await
+    }
+}
+
 /// A process-local handle to the S3 authority, not another durable state store.
 #[derive(Debug)]
 pub struct LeaseGuard {
@@ -464,6 +479,10 @@ impl LeaseGuard {
         let mut state = self.state.lock().await;
         self.live(&mut state)?;
         head.lease = state.held.document.lease.clone();
+        // Enter the uncancellable critical section immediately before the head
+        // CAS write so slow flushes or lock waits past a maintenance step
+        // deadline can still cancel without starting a late CAS.
+        let _publishing = crate::maintenance::enter_critical()?;
         self.write(&mut state, head, HeadWriteStage::Publish)
             .await?;
         state.published = true;

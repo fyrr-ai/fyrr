@@ -1,6 +1,6 @@
 //! History cleanup: what a namespace keeps, and the superseded objects it deletes.
 
-use super::{Boundaries, Chain, Kept, Run, age, boundary, within_step};
+use super::{Boundaries, Chain, Kept, Run, StepDeadline, age, boundary, within_step};
 use crate::{Result, WriterError};
 use crate::{commit, lease::LeaseGuard};
 use chrono::Utc;
@@ -185,6 +185,19 @@ pub(super) async fn verify_history(
     }
 }
 
+/// How a cleanup pass ended its stream of objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeleteOutcome {
+    /// Every eligible object in the pass was deleted.
+    Complete,
+    /// The served publication changed before the remaining chunks were deleted.
+    HeadMoved,
+    /// The step deadline expired before the remaining chunks were deleted.
+    Deadline,
+    /// A bounded listing or per-pass cap left more eligible objects for a later turn.
+    Truncated,
+}
+
 /// Delete the publication manifests that are not retained, and the policy and
 /// identity generations older than any a retained manifest or the head names. The
 /// oldest retained manifest is recorded as the cut first: the walks of the chain end
@@ -192,112 +205,120 @@ pub(super) async fn verify_history(
 /// history no restore or receipt reaches. Like the other steps, the pass is
 /// bounded by `step_max_duration`, listing included, meets the revocation
 /// boundary every 64 deletes and ends when the head publishes; what it leaves,
-/// the next `writer maintain` removes. Before it deletes from a page of a listing it reads
-/// the head in storage: it deletes nothing more once that names another holder, and never
-/// the manifest it names (#884).
+/// the next turn removes. Before it deletes from a chunk it reads the head in
+/// storage: it deletes nothing more once that names another holder, and never
+/// the manifest it names (#884). Returns `(deleted, outcome)`.
 pub(super) async fn superseded_history(
     config: &Config,
     lease: &LeaseGuard,
     log_read: &mut commit::Read,
     head: &ServingHead,
     kept: &[Arc<Kept>],
-) -> Result<usize> {
-    let start = std::time::Instant::now();
-    within_step(config, async {
-        if head.content.is_none() || kept.is_empty() {
-            return Ok(0);
-        }
-        let mut named: BTreeSet<_> = kept
-            .iter()
-            .map(|manifest| format!("publications/{}.json", manifest.publication_id))
-            .collect();
-        // Record the cut before anything goes: a crash leaves older manifests
-        // that the next pass deletes, never a chain with a hole.
-        if let Some(oldest) = kept.last()
-            && oldest.previous_publication_id.is_some()
+) -> Result<(usize, DeleteOutcome)> {
+    let deadline = StepDeadline::start(config);
+    if head.content.is_none() || kept.is_empty() {
+        return Ok((0, DeleteOutcome::Complete));
+    }
+    let mut named: BTreeSet<_> = kept
+        .iter()
+        .map(|manifest| format!("publications/{}.json", manifest.publication_id))
+        .collect();
+    // Record the cut before anything goes: a crash leaves older manifests
+    // that the next pass deletes, never a chain with a hole.
+    if let Some(oldest) = kept.last()
+        && oldest.previous_publication_id.is_some()
+    {
+        let (store, root) = namespace_store(config)?;
+        let path = root.join(HISTORY_CUT_OBJECT);
+        // Read with its version: the write replaces exactly this cut, so a
+        // writer that lost the lease cannot move a newer one back.
+        let (current, mode) = deadline
+            .within(async {
+                match store.get(&path).await {
+                    Ok(object) => {
+                        let version = crate::lease::version_of(&object.meta);
+                        let bytes = object
+                            .bytes()
+                            .await
+                            .map_err(|_| WriterError::StorageUnavailable)?;
+                        let cut: HistoryCut = fyrr_reader::storage::parse_stored(
+                            &bytes,
+                            fyrr_reader::storage::StorageError::PublicationInvalid,
+                        )?;
+                        Ok((Some(cut), PutMode::Update(version)))
+                    }
+                    Err(object_store::Error::NotFound { .. }) => Ok((None, PutMode::Create)),
+                    Err(_) => Err(WriterError::StorageUnavailable),
+                }
+            })
+            .await?;
+        // The cut only moves forward; a pass that knows less deletes nothing.
+        if current
+            .as_ref()
+            .is_some_and(|cut| cut.sequence > oldest.sequence)
         {
-            let (store, root) = namespace_store(config)?;
-            let path = root.join(HISTORY_CUT_OBJECT);
-            // Read with its version: the write replaces exactly this cut, so a
-            // writer that lost the lease cannot move a newer one back.
-            let (current, mode) = match store.get(&path).await {
-                Ok(object) => {
-                    let version = crate::lease::version_of(&object.meta);
-                    let bytes = object
-                        .bytes()
-                        .await
-                        .map_err(|_| WriterError::StorageUnavailable)?;
-                    let cut: HistoryCut = fyrr_reader::storage::parse_stored(
-                        &bytes,
-                        fyrr_reader::storage::StorageError::PublicationInvalid,
-                    )?;
-                    (Some(cut), PutMode::Update(version))
-                }
-                Err(object_store::Error::NotFound { .. }) => (None, PutMode::Create),
-                Err(_) => return Err(WriterError::StorageUnavailable),
-            };
-            // The cut only moves forward; a pass that knows less deletes nothing.
-            if current
-                .as_ref()
-                .is_some_and(|cut| cut.sequence > oldest.sequence)
-            {
-                return Ok(0);
+            return Ok((0, DeleteOutcome::Complete));
+        }
+        if current.as_ref().map(|cut| &cut.publication_id) != Some(&oldest.publication_id) {
+            if deadline.exceeded() {
+                return Err(WriterError::MaintenanceStepDeadline);
             }
-            if current.as_ref().map(|cut| &cut.publication_id) != Some(&oldest.publication_id) {
-                let cut = HistoryCut {
-                    schema_version: <HistoryCut as Contract>::VERSION,
-                    namespace: config.namespace.name.as_str().to_owned(),
-                    publication_id: oldest.publication_id.clone(),
-                    sequence: oldest.sequence,
-                };
-                lease.head().await?;
-                match crate::lease::cas_put(store.as_ref(), &path, &cut, mode).await {
-                    Ok(_) => {}
-                    // Another writer moved the cut: delete nothing from here.
-                    Err(
-                        object_store::Error::Precondition { .. }
-                        | object_store::Error::AlreadyExists { .. },
-                    ) => return Ok(0),
-                    Err(_) => return Err(WriterError::StorageUnavailable),
-                }
+            let cut = HistoryCut {
+                schema_version: <HistoryCut as Contract>::VERSION,
+                namespace: config.namespace.name.as_str().to_owned(),
+                publication_id: oldest.publication_id.clone(),
+                sequence: oldest.sequence,
+            };
+            lease.head().await?;
+            match crate::lease::cas_put(store.as_ref(), &path, &cut, mode).await {
+                Ok(_) => {}
+                // Another writer moved the cut: delete nothing from here.
+                Err(
+                    object_store::Error::Precondition { .. }
+                    | object_store::Error::AlreadyExists { .. },
+                ) => return Ok((0, DeleteOutcome::Complete)),
+                Err(_) => return Err(WriterError::StorageUnavailable),
             }
         }
-        // A policy or identity generation is named by the head and by each
-        // retained manifest, and generations only grow along the head. Only
-        // one below the oldest generation they name is deleted; higher ones,
-        // orphans of a failed publication included, stay until the head passes
-        // them. A reader that loaded an older head-only generation (a
-        // directory pull, a retire, the read-only switch publish no manifest)
-        // can read it gone once and fails closed with `StorageUnavailable`; a
-        // fresh head fixes that.
-        let policy_floor = kept
-            .iter()
-            .map(|manifest| manifest.policy.generation)
-            .fold(head.policy.generation, u64::min);
-        let identity_floor = kept
-            .iter()
-            .map(|manifest| manifest.identity.generation)
-            .fold(head.identity.generation, u64::min);
-        let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-        // The object a pointer names is kept whatever its key says: the
-        // contract does not make the key the canonical name of the generation.
-        // The key is the one the reader resolves, `//` and all.
-        named.extend(
-            kept.iter()
-                .flat_map(|manifest| [&manifest.policy, &manifest.identity])
-                .chain([&head.policy, &head.identity])
-                .map(|pointer| {
-                    fyrr_reader::storage::relative_path(
-                        &Path::from(format!("{root}/{}", pointer.object)),
-                        &root,
-                    )
-                }),
-        );
-        // What a listing has answered so far at a time (an S3 page, of up to 1,000 keys), the
-        // head is read in storage before anything of it goes: a holder that took the lease since
-        // this run's last check, with a clock ahead of this run's, has written its head by
-        // then, and the deletion stops. A slow page holds up only what it lists.
-        let mut deleted = 0;
+    }
+    // A policy or identity generation is named by the head and by each
+    // retained manifest, and generations only grow along the head. Only
+    // one below the oldest generation they name is deleted; higher ones,
+    // orphans of a failed publication included, stay until the head passes
+    // them. A reader that loaded an older head-only generation (a
+    // directory pull, a retire, the read-only switch publish no manifest)
+    // can read it gone once and fails closed with `StorageUnavailable`; a
+    // fresh head fixes that.
+    let policy_floor = kept
+        .iter()
+        .map(|manifest| manifest.policy.generation)
+        .fold(head.policy.generation, u64::min);
+    let identity_floor = kept
+        .iter()
+        .map(|manifest| manifest.identity.generation)
+        .fold(head.identity.generation, u64::min);
+    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    // The object a pointer names is kept whatever its key says: the
+    // contract does not make the key the canonical name of the generation.
+    // The key is the one the reader resolves, `//` and all.
+    named.extend(
+        kept.iter()
+            .flat_map(|manifest| [&manifest.policy, &manifest.identity])
+            .chain([&head.policy, &head.identity])
+            .map(|pointer| {
+                fyrr_reader::storage::relative_path(
+                    &Path::from(format!("{root}/{}", pointer.object)),
+                    &root,
+                )
+            }),
+    );
+    // What a listing has answered so far at a time (an S3 page, of up to 1,000 keys), the
+    // head is read in storage before anything of it goes: a holder that took the lease since
+    // this run's last check, with a clock ahead of this run's, has written its head by
+    // then, and the deletion stops. A slow page holds up only what it lists.
+    let mut deleted: usize = 0;
+    let mut outcome = DeleteOutcome::Complete;
+    let result: Result<()> = async {
         'prefixes: for (prefix, floor) in [
             ("publications", None),
             ("policy", Some(policy_floor)),
@@ -316,44 +337,86 @@ pub(super) async fn superseded_history(
                     .map_err(WriterError::from)
                     .try_ready_chunks(LISTING_PAGE)
             );
-            while let Some(page) = pages.try_next().await.map_err(|error| error.1)? {
+            loop {
+                let page = match deadline
+                    .within(async { pages.try_next().await.map_err(|error| error.1) })
+                    .await
+                {
+                    Ok(Some(page)) => page,
+                    Ok(None) => break,
+                    Err(WriterError::MaintenanceStepDeadline) => {
+                        outcome = DeleteOutcome::Deadline;
+                        break 'prefixes;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !page.iter().any(|object| superseded(object, &named)) {
                     continue;
                 }
+                if deadline.exceeded() {
+                    outcome = DeleteOutcome::Deadline;
+                    break 'prefixes;
+                }
+                if deleted.is_multiple_of(crate::io::DELETE_CHUNK) {
+                    boundary(config, lease, log_read).await?;
+                }
                 let stored = lease.held_in_storage().await?;
-                named.extend(stored.content.map(|pointer| pointer.manifest));
+                named.extend(
+                    stored
+                        .content
+                        .as_ref()
+                        .map(|pointer| pointer.manifest.clone()),
+                );
                 let objects: Vec<_> = page
                     .iter()
                     .filter(|object| superseded(object, &named))
                     .map(|object| Ok(object.location.clone()))
                     .collect();
-                if !delete_each(
+                match delete_each(
                     config,
                     lease,
                     log_read,
                     head,
                     &store,
-                    start,
+                    deadline,
+                    Some(stored),
                     futures::stream::iter(objects),
                     &mut deleted,
                 )
                 .await?
                 {
-                    break 'prefixes;
+                    DeleteOutcome::Complete => {}
+                    other => {
+                        outcome = other;
+                        break 'prefixes;
+                    }
                 }
             }
         }
-        durability.finish().await?;
-        Ok(deleted)
-    })
-    .await
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => durability.finish().await?,
+        Err(error) => {
+            let _ = durability.finish().await;
+            return Err(error);
+        }
+    }
+    if outcome == DeleteOutcome::Deadline && deleted == 0 {
+        return Err(WriterError::MaintenanceStepDeadline);
+    }
+    Ok((deleted, outcome))
 }
 
-/// Deletes `objects` within the step that began at `start`, and counts them in
-/// `deleted`; false once the head published, since `objects` are superseded by
-/// what the publication of `head` names. Before each chunk it reads the head,
-/// and at every 64th delete of `deleted`, which runs across calls, the
-/// revocation boundary: a chunk ends there.
+/// Deletes `objects` before `deadline`, and counts them in `deleted`; returns
+/// [`DeleteOutcome::HeadMoved`] once the head published (since `objects` are
+/// superseded by what the publication of `head` names) and
+/// [`DeleteOutcome::Deadline`] when the step deadline expires between chunks.
+/// Before each chunk it verifies the head in storage (reusing `verified` for
+/// the first chunk when the caller has already checked it), and at every 64th
+/// delete of `deleted`, which runs across calls, meets the revocation boundary:
+/// a chunk ends there.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn delete_each(
     config: &Config,
@@ -361,10 +424,11 @@ pub(super) async fn delete_each(
     log_read: &mut commit::Read,
     head: &ServingHead,
     store: &dyn ObjectStore,
-    start: std::time::Instant,
+    deadline: StepDeadline,
+    mut verified: Option<ServingHead>,
     objects: impl Stream<Item = Result<Path>>,
     deleted: &mut usize,
-) -> Result<bool> {
+) -> Result<DeleteOutcome> {
     let served = |head: &ServingHead| head.content.as_ref().map(|p| p.publication_id.clone());
     let mut objects = std::pin::pin!(objects);
     let mut chunk = Vec::new();
@@ -376,22 +440,32 @@ pub(super) async fn delete_each(
         if !last && chunk.len() < room {
             continue;
         }
-        if chunk.is_empty()
-            || start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration()
-        {
-            return Ok(true);
+        if chunk.is_empty() {
+            return Ok(DeleteOutcome::Complete);
         }
-        let current = if deleted.is_multiple_of(crate::io::DELETE_CHUNK) {
-            boundary(config, lease, log_read).await?
-        } else {
-            lease.head().await?
+        if deadline.exceeded() {
+            return Ok(DeleteOutcome::Deadline);
+        }
+        let current = match verified.take() {
+            Some(current) => current,
+            None => {
+                if deleted.is_multiple_of(crate::io::DELETE_CHUNK) {
+                    boundary(config, lease, log_read).await?;
+                }
+                lease.held_in_storage().await?
+            }
         };
         if served(&current) != served(head) {
-            return Ok(false);
+            return Ok(DeleteOutcome::HeadMoved);
+        }
+        // Re-check after awaiting `boundary` / `held_in_storage` so a slow
+        // check never starts a new delete batch past the step deadline.
+        if deadline.exceeded() {
+            return Ok(DeleteOutcome::Deadline);
         }
         *deleted += crate::io::delete_all(store, chunk.drain(..)).await?;
         if last {
-            return Ok(true);
+            return Ok(DeleteOutcome::Complete);
         }
     }
 }
@@ -524,35 +598,47 @@ pub(super) async fn superseded_inputs(
 }
 
 /// Deletes the identity inputs at `keys` in one step, as `superseded_history`
-/// deletes what precedes the window.
+/// deletes what precedes the window. Returns `(deleted, outcome)`.
 pub(super) async fn delete_inputs(
     config: &Config,
     lease: &LeaseGuard,
     log_read: &mut commit::Read,
     head: &ServingHead,
     keys: Vec<String>,
-) -> Result<usize> {
-    let start = std::time::Instant::now();
-    within_step(config, async {
-        let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-        let objects =
-            futures::stream::iter(keys).map(|key| Ok(Path::from(format!("{root}/{key}"))));
-        let mut deleted = 0;
-        delete_each(
-            config,
-            lease,
-            log_read,
-            head,
-            &store,
-            start,
-            objects,
-            &mut deleted,
-        )
-        .await?;
-        durability.finish().await?;
-        Ok(deleted)
-    })
+) -> Result<(usize, DeleteOutcome)> {
+    if keys.is_empty() {
+        return Ok((0, DeleteOutcome::Complete));
+    }
+    let deadline = StepDeadline::start(config);
+    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let objects = futures::stream::iter(keys).map(|key| Ok(Path::from(format!("{root}/{key}"))));
+    let mut deleted = 0;
+    let outcome = match delete_each(
+        config,
+        lease,
+        log_read,
+        head,
+        &store,
+        deadline,
+        None,
+        objects,
+        &mut deleted,
+    )
     .await
+    {
+        Ok(outcome) => {
+            durability.finish().await?;
+            outcome
+        }
+        Err(error) => {
+            let _ = durability.finish().await;
+            return Err(error);
+        }
+    };
+    if outcome == DeleteOutcome::Deadline && deleted == 0 {
+        return Err(WriterError::MaintenanceStepDeadline);
+    }
+    Ok((deleted, outcome))
 }
 
 /// The generation or epoch of an object whose key is exactly what the writer
@@ -585,55 +671,65 @@ pub(super) async fn cleanup_versions(
     head: &ServingHead,
     kept: &[Arc<Kept>],
     chain: &mut Chain,
-) -> Result<(usize, usize, usize, bool)> {
+) -> Result<(usize, usize, usize, DeleteOutcome)> {
+    let deadline = StepDeadline::start(config);
     if head.content.is_none() {
         // A namespace created again keeps no late sidecar of the one before.
-        let orphans = orphan_sidecars(config, lease, log_read, head, kept, chain).await?;
-        return Ok((orphans, 0, 0, true));
+        let (orphans, outcome) =
+            orphan_sidecars(config, lease, log_read, head, kept, chain, deadline).await?;
+        if outcome == DeleteOutcome::Deadline && orphans == 0 {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        return Ok((orphans, 0, 0, outcome));
     }
-    let dataset = pinned(config, head).await?;
-    let versions: BTreeSet<_> = kept.iter().map(|m| m.lance_version).collect();
-    let oldest = *versions
-        .first()
-        .ok_or(WriterError::PublicationUnavailable)?;
-    let policy = CleanupPolicy {
-        before_version: Some(oldest),
-        delete_unverified: false,
-        ..Default::default()
-    };
-    // Native cleanup doesn't know prepared envelopes. Filter its candidates under
-    // the namespace lease; protect every fragment of what no publication took.
     let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let mut objects = commit::envelope_objects(config).await?;
-    let taken = commit::taken(config, head).await?;
-    // One whose name states a taken ID is not read, as the committer does not read it.
-    objects.retain(|object| {
-        !commit::envelope_id_of(&object.location).is_some_and(|id| taken.contains(id))
-    });
-    // Of each envelope, the files it names, kept as it is read.
-    let (named, _) =
-        commit::read_envelopes_with(config, &objects, |_, envelope| match envelope.payload {
-            EnvelopePayload::Content(payload) if !taken.contains(&envelope.envelope_id) => {
-                (payload.fragments.into_iter())
-                    .flat_map(|fragment| fragment.files)
-                    .map(|file| file.path)
-                    .collect()
+    let (protected, plan) = deadline
+        .within(async {
+            let dataset = pinned(config, head).await?;
+            let versions: BTreeSet<_> = kept.iter().map(|m| m.lance_version).collect();
+            let oldest = *versions
+                .first()
+                .ok_or(WriterError::PublicationUnavailable)?;
+            let policy = CleanupPolicy {
+                before_version: Some(oldest),
+                delete_unverified: false,
+                ..Default::default()
+            };
+            // Native cleanup doesn't know prepared envelopes. Filter its candidates under
+            // the namespace lease; protect every fragment of what no publication took.
+            let mut objects = commit::envelope_objects(config).await?;
+            let taken = commit::taken(config, head).await?;
+            // One whose name states a taken ID is not read, as the committer does not read it.
+            objects.retain(|object| {
+                !commit::envelope_id_of(&object.location).is_some_and(|id| taken.contains(id))
+            });
+            // Of each envelope, the files it names, kept as it is read.
+            let (named, _) = commit::read_envelopes_with(config, &objects, |_, envelope| {
+                match envelope.payload {
+                    EnvelopePayload::Content(payload) if !taken.contains(&envelope.envelope_id) => {
+                        (payload.fragments.into_iter())
+                            .flat_map(|fragment| fragment.files)
+                            .map(|file| file.path)
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            })
+            .await?;
+            let protected: BTreeSet<_> = named.into_iter().flatten().collect();
+            let plan = dataset
+                .cleanup(policy)
+                .with_max_candidate_files(MAX_CANDIDATES)
+                .explain()
+                .await
+                .map_err(|_| WriterError::VersionCleanupFailed)?;
+            if !plan.referenced_branches.is_empty() {
+                return Err(WriterError::CleanupBranchUnavailable);
             }
-            _ => Vec::new(),
+            Ok((protected, plan))
         })
         .await?;
-    let protected: BTreeSet<_> = named.into_iter().flatten().collect();
-    let plan = dataset
-        .cleanup(policy)
-        .with_max_candidate_files(MAX_CANDIDATES)
-        .explain()
-        .await
-        .map_err(|_| WriterError::VersionCleanupFailed)?;
-    if !plan.referenced_branches.is_empty() {
-        return Err(WriterError::CleanupBranchUnavailable);
-    }
     let dataset_root = root.join("dataset.lance");
-    let start = std::time::Instant::now();
     // The plan lists at most `MAX_CANDIDATES` files and says when it cut more.
     let listed_all = !plan.candidate_files_truncated;
     let mut removed = 0;
@@ -663,34 +759,90 @@ pub(super) async fn cleanup_versions(
         }
         candidates.push(relative);
     }
-    for chunk in delete_chunks(&mut candidates) {
-        let remaining =
-            crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
-        if remaining == 0
-            || start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration()
-        {
-            break;
+    let mut version_outcome = DeleteOutcome::Complete;
+    let result: Result<()> = async {
+        for chunk in delete_chunks(&mut candidates) {
+            let remaining =
+                crate::narrow_usize(fyrr_reader::storage::group_max_rows()).saturating_sub(removed);
+            if remaining == 0 {
+                version_outcome = DeleteOutcome::Truncated;
+                break;
+            }
+            if deadline.exceeded() {
+                version_outcome = DeleteOutcome::Deadline;
+                break;
+            }
+            // The revocation boundary, the stored lease/head, and the version read,
+            // before each chunk; the row and time budgets.
+            boundary(config, lease, log_read).await?;
+            let current = lease.held_in_storage().await?;
+            if current
+                .content
+                .as_ref()
+                .map(|p| (&p.publication_id, p.lance_version))
+                != head
+                    .content
+                    .as_ref()
+                    .map(|p| (&p.publication_id, plan.read_version))
+            {
+                version_outcome = DeleteOutcome::HeadMoved;
+                break;
+            }
+            if deadline.exceeded() {
+                version_outcome = DeleteOutcome::Deadline;
+                break;
+            }
+            let paths = chunk[..chunk.len().min(remaining)]
+                .iter()
+                .map(|relative| Path::from(format!("{dataset_root}/{relative}")));
+            removed += crate::io::delete_all(store.as_ref(), paths).await?;
         }
-        // The revocation boundary, and the version read, before each chunk;
-        // the row and time budgets.
-        let current = boundary(config, lease, log_read).await?;
-        if current.content.as_ref().map(|p| p.lance_version) != Some(plan.read_version) {
-            break;
-        }
-        let paths = chunk[..chunk.len().min(remaining)]
-            .iter()
-            .map(|relative| Path::from(format!("{dataset_root}/{relative}")));
-        removed += crate::io::delete_all(store.as_ref(), paths).await?;
+        Ok(())
     }
-    durability.finish().await?;
-    // Complete: nothing the plan found remains, protected files aside.
-    let complete = listed_all && removed == candidates.len();
-    let orphans = orphan_sidecars(config, lease, log_read, head, kept, chain).await?;
+    .await;
+    match result {
+        Ok(()) => durability.finish().await?,
+        Err(error) => {
+            let _ = durability.finish().await;
+            return Err(error);
+        }
+    }
+    if version_outcome == DeleteOutcome::Complete && (!listed_all || removed < candidates.len()) {
+        version_outcome = DeleteOutcome::Truncated;
+    }
+    // Stop immediately on head movement, deadline, or truncation instead of
+    // listing/reading `pages/` in `orphan_sidecars` for a stale or partial pass.
+    if version_outcome != DeleteOutcome::Complete {
+        if version_outcome == DeleteOutcome::Deadline && removed == 0 {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        return Ok((
+            removed,
+            protected_count,
+            unverified_protected,
+            version_outcome,
+        ));
+    }
+    let (orphans, orphans_outcome) = if deadline.exceeded() {
+        (0, DeleteOutcome::Deadline)
+    } else {
+        match orphan_sidecars(config, lease, log_read, head, kept, chain, deadline).await {
+            Ok(result) => result,
+            Err(WriterError::MaintenanceStepDeadline) if removed > 0 => {
+                (0, DeleteOutcome::Deadline)
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let total = removed + orphans;
+    if orphans_outcome == DeleteOutcome::Deadline && total == 0 {
+        return Err(WriterError::MaintenanceStepDeadline);
+    }
     Ok((
-        removed + orphans,
+        total,
         protected_count,
         unverified_protected,
-        complete,
+        orphans_outcome,
     ))
 }
 
@@ -724,44 +876,50 @@ pub(super) async fn orphan_sidecars(
     head: &ServingHead,
     kept: &[Arc<Kept>],
     chain: &mut Chain,
-) -> Result<usize> {
+    deadline: StepDeadline,
+) -> Result<(usize, DeleteOutcome)> {
     let (store, root) = namespace_store(config)?;
-    let listed: Vec<_> = store
-        .list(Some(&root.clone().join("pages")))
-        .try_collect()
-        .await?;
-    let orphans: HashMap<Of, Path> = listed
-        .into_iter()
-        .filter_map(|object| {
-            let key = fyrr_reader::storage::relative_path(&object.location, &root);
-            let (path, digest) = fyrr_core::pages::sidecar_of(&key)?;
-            let old = age(object.last_modified).is_some_and(|age| age >= VERSION_GRACE);
-            old.then(|| ((path.to_owned(), digest), object.location))
+    let orphans = deadline
+        .within(async {
+            let listed: Vec<_> = store
+                .list(Some(&root.clone().join("pages")))
+                .try_collect()
+                .await?;
+            let orphans: HashMap<Of, Path> = listed
+                .into_iter()
+                .filter_map(|object| {
+                    let key = fyrr_reader::storage::relative_path(&object.location, &root);
+                    let (path, digest) = fyrr_core::pages::sidecar_of(&key)?;
+                    let old = age(object.last_modified).is_some_and(|age| age >= VERSION_GRACE);
+                    old.then(|| ((path.to_owned(), digest), object.location))
+                })
+                .collect();
+            if orphans.is_empty() {
+                return Ok(None);
+            }
+            let served = commit::served_files(config, head).await?;
+            let retained = (store.as_ref(), &root, kept);
+            Ok(unneeded(served.as_deref(), chain, retained, orphans).await)
         })
-        .collect();
-    if orphans.is_empty() {
-        return Ok(0);
-    }
-    let served = commit::served_files(config, head).await?;
-    let retained = (store.as_ref(), &root, kept);
-    let Some(orphans) = unneeded(served.as_deref(), chain, retained, orphans).await else {
-        return Ok(0);
+        .await?;
+    let Some(orphans) = orphans else {
+        return Ok((0, DeleteOutcome::Complete));
     };
     let mut deleted = 0;
     let objects = futures::stream::iter(orphans.into_values().map(Ok));
-    let start = std::time::Instant::now();
-    delete_each(
+    let outcome = delete_each(
         config,
         lease,
         log_read,
         head,
         store.as_ref(),
-        start,
+        deadline,
+        None,
         objects,
         &mut deleted,
     )
     .await?;
-    Ok(deleted)
+    Ok((deleted, outcome))
 }
 
 /// What a sidecar is of: the path of a file and its digest.
@@ -884,13 +1042,29 @@ mod tests {
         let before = listed().await;
         let both = kept(&[&manifest, &unreadable]);
         let mut chain = Chain::default();
-        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &both, &mut chain);
-        assert_eq!(gone.await.unwrap(), 0);
+        let gone = orphan_sidecars(
+            &config,
+            &lease,
+            &mut log_read,
+            &head,
+            &both,
+            &mut chain,
+            StepDeadline::start(&config),
+        );
+        assert_eq!(gone.await.unwrap(), (0, DeleteOutcome::Complete));
         assert_eq!(listed().await, before);
         let one = kept(&[&manifest]);
         let mut chain = Chain::default();
-        let gone = orphan_sidecars(&config, &lease, &mut log_read, &head, &one, &mut chain);
-        assert_eq!(gone.await.unwrap(), 2);
+        let gone = orphan_sidecars(
+            &config,
+            &lease,
+            &mut log_read,
+            &head,
+            &one,
+            &mut chain,
+            StepDeadline::start(&config),
+        );
+        assert_eq!(gone.await.unwrap(), (2, DeleteOutcome::Complete));
         let mut left = vec![retained, young];
         left.sort();
         assert_eq!(listed().await, left);
@@ -970,18 +1144,19 @@ mod tests {
             });
             let mut deleted = before;
             let objects = futures::stream::iter(objects.into_iter().map(Ok));
-            let (mut log_read, start) = (commit::Read::default(), std::time::Instant::now());
+            let (mut log_read, deadline) = (commit::Read::default(), StepDeadline::start(&config));
             let done = delete_each(
                 &config,
                 &lease,
                 &mut log_read,
                 &head,
                 &store,
-                start,
+                deadline,
+                None,
                 objects,
                 &mut deleted,
             );
-            assert!(!done.await.unwrap(), "{before}");
+            assert_eq!(done.await.unwrap(), DeleteOutcome::HeadMoved, "{before}");
             assert_eq!(deleted, before + sent, "{before}");
             let left: Vec<_> = inner.list(None).try_collect().await.unwrap();
             assert_eq!(left.len(), count - sent, "{before}");
@@ -1016,14 +1191,15 @@ mod tests {
             }
             let objects = (0..count).map(|i| Ok(Path::from(format!("o/{i}"))));
             let mut deleted = before;
-            let (mut log_read, start) = (commit::Read::default(), std::time::Instant::now());
+            let (mut log_read, deadline) = (commit::Read::default(), StepDeadline::start(&config));
             let done = delete_each(
                 &config,
                 &lease,
                 &mut log_read,
                 &head,
                 &store,
-                start,
+                deadline,
+                None,
                 futures::stream::iter(objects),
                 &mut deleted,
             );
@@ -1116,5 +1292,110 @@ mod tests {
         let left = unneeded(Some(&small), &mut Chain::default(), retained, orphans).await;
         let left = left.map(|left| left.into_keys().collect::<Vec<_>>());
         assert_eq!(left, Some(vec![sidecar.clone()]));
+    }
+
+    /// `delete_each` must verify `lease.held_in_storage()` before each chunk so a
+    /// clock-skew lease takeover stops deletion immediately, and must distinguish a
+    /// partial step deadline (`DeleteOutcome::Deadline`) from normal completion.
+    #[tokio::test]
+    async fn delete_each_checks_held_in_storage_and_propagates_deadline() {
+        let (mut config, root) = crate::lease::tests::created("delete-each-guard").await;
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let (ns_store, ns_root) = namespace_store(&config).unwrap();
+
+        // Part 1: another holder takes the lease in storage while local `lease` is still live.
+        let mut stolen = head.clone();
+        stolen.lease = Some(fyrr_core::publication::Lease {
+            holder: format!("holder-{}", "a".repeat(32)),
+            epoch: lease.holder().epoch + 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
+        });
+        ns_store
+            .put(
+                &ns_root.clone().join("head.json"),
+                fyrr_core::write_contract(&stolen).into(),
+            )
+            .await
+            .unwrap();
+
+        let mem = object_store::memory::InMemory::new();
+        let objects: Vec<_> = (0..5).map(|i| Path::from(format!("o/{i}"))).collect();
+        for path in &objects {
+            mem.put(path, "x".into()).await.unwrap();
+        }
+        let mut deleted = 0;
+        let mut log_read = commit::Read::default();
+        let result = delete_each(
+            &config,
+            &lease,
+            &mut log_read,
+            &head,
+            &mem,
+            StepDeadline::start(&config),
+            None,
+            futures::stream::iter(objects.into_iter().map(Ok)),
+            &mut deleted,
+        )
+        .await;
+        assert_eq!(result, Err(WriterError::LeaseLost));
+        assert_eq!(deleted, 0);
+        let left: Vec<_> = mem.list(None).try_collect().await.unwrap();
+        assert_eq!(left.len(), 5, "no object deleted after storage takeover");
+
+        // Part 2: restore the original head and verify partial timeout returns Deadline.
+        ns_store
+            .put(
+                &ns_root.join("head.json"),
+                fyrr_core::write_contract(&head).into(),
+            )
+            .await
+            .unwrap();
+        config.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_secs(1);
+        tokio::time::pause();
+        let deadline = StepDeadline::start(&config);
+        let inner: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let objects: Vec<_> = (0..70).map(|i| Path::from(format!("d/{i}"))).collect();
+        for path in &objects {
+            inner.put(path, "x".into()).await.unwrap();
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hooked = fyrr_reader::storage::hooked::Hooked::new(inner.clone()).on_delete({
+            let calls = calls.clone();
+            move |inner, location| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                async move {
+                    let res = inner.delete(&location).await.map(|()| location);
+                    if call == crate::io::DELETE_CHUNK {
+                        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+                    }
+                    res
+                }
+            }
+        });
+        let mut deleted = 0;
+        let mut log_read = commit::Read::default();
+        let outcome = delete_each(
+            &config,
+            &lease,
+            &mut log_read,
+            &head,
+            &hooked,
+            deadline,
+            None,
+            futures::stream::iter(objects.into_iter().map(Ok)),
+            &mut deleted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, DeleteOutcome::Deadline);
+        assert_eq!(deleted, crate::io::DELETE_CHUNK);
+        let left: Vec<_> = inner.list(None).try_collect().await.unwrap();
+        assert_eq!(left.len(), 70 - crate::io::DELETE_CHUNK);
+
+        tokio::time::resume();
+        let _ = lease.release().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

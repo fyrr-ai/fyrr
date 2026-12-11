@@ -12,8 +12,8 @@
 storage = ["local"]
 
 [[expect]]
-match = '^writer maintain \| (messages\[0\]: "error: foreign_lineage" -> "error: lease_lost"|request (GET|HEAD|LIST|LIST_OFFSET|LIST_DELIMITER|PUT) [a-z_]+ .*: \d+ -> \d+|requests by kind (GET|HEAD|LIST|PUT) .*: \d+ -> \d+|(request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): 38 -> 36)$'
-why = "here the run reads the head in storage after its `publications/` listing, finds the other holder and stops (`lease_lost`) without deleting a manifest (two deletes fewer: the new head's manifest and its older one); main deleted the new head's manifest, went on, and failed to publish (`foreign_lineage`)"
+match = '^writer maintain \| (messages\[0\]: "error: foreign_lineage" -> "error: lease_lost"|request (GET|HEAD|LIST|LIST_OFFSET|LIST_DELIMITER|PUT) [a-z_]+ .*: \d+ -> \d+|requests by kind (GET|HEAD|LIST|PUT) .*: \d+ -> \d+|(request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): (38 -> 36|2 -> 1))$'
+why = "#884/#1207: version and history cleanup verify `lease.held_in_storage()` per chunk, stopping (`lease_lost`) before deleting the second version chunk or any manifest"
 
 [[expect]]
 match = '^(writer status|writer maintain again|change a third file|commit after|writer status after) \| '

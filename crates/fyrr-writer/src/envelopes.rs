@@ -550,6 +550,127 @@ pub(crate) async fn discard_purged(
     Ok(policy)
 }
 
+/// Deletes `paths` in bounded chunks after confirming both `deadline` and
+/// `lease.held_in_storage()` before every non-empty chunk, re-checking
+/// `deadline` after the storage check so a slow read never starts a late batch.
+async fn delete_checked_chunks(
+    lease: &crate::lease::LeaseGuard,
+    store: &dyn object_store::ObjectStore,
+    paths: &[Path],
+    deadline: crate::maintenance::StepDeadline,
+) -> Result<(usize, bool)> {
+    let mut deleted = 0;
+    for chunk in paths.chunks(crate::io::DELETE_CHUNK) {
+        if deadline.exceeded() {
+            return Ok((deleted, false));
+        }
+        lease.held_in_storage().await?;
+        if deadline.exceeded() {
+            return Ok((deleted, false));
+        }
+        deleted += crate::io::delete_all(store, chunk.iter().cloned()).await?;
+    }
+    Ok((deleted, true))
+}
+
+/// Maintenance variant of [`discard_purged`]: bounds discovery reads and
+/// destructive deletes by `deadline` and checks `lease.held_in_storage()` before
+/// every non-empty delete chunk. Returns `(policy, made_progress, complete)`.
+async fn discard_purged_within(
+    config: &Config,
+    lease: &crate::lease::LeaseGuard,
+    deadline: crate::maintenance::StepDeadline,
+) -> Result<(fyrr_core::publication::PolicyArtifact, bool, bool)> {
+    let head = lease.head().await?;
+    let (store, root) = namespace_store(config)?;
+    let policy = deadline
+        .within(crate::commit::rewritable_policy(
+            config,
+            store.as_ref(),
+            &root,
+            &head,
+        ))
+        .await?;
+    let purged = deadline.within(purged_envelopes(config, &policy)).await?;
+    if purged.is_empty() {
+        return Ok((policy, false, true));
+    }
+    let kept = deadline
+        .within(crate::maintenance::retained(config, &head, None))
+        .await?;
+    let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
+        .map(|file| &file.path)
+        .collect();
+    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let outcome: Result<(bool, bool)> = async {
+        let mut batch_envelopes = Vec::new();
+        let mut with_files = Vec::new();
+        for (path, envelope) in purged {
+            match envelope.payload {
+                EnvelopePayload::Content(payload) => {
+                    // A refused envelope stays in the log with any name: a name the
+                    // committer does not take never stops the purge and is left in place.
+                    let files: Vec<_> = payload
+                        .fragments
+                        .iter()
+                        .flat_map(|fragment| &fragment.files)
+                        .filter(|file| {
+                            crate::apply::staged_name(&file.path).is_some()
+                                && !named.contains(&file.path)
+                        })
+                        .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                        .collect();
+                    if files.is_empty() {
+                        batch_envelopes.push(path);
+                    } else {
+                        with_files.push((path, files));
+                    }
+                }
+                _ => batch_envelopes.push(path),
+            }
+        }
+        let mut progress = false;
+        let (gone, done) =
+            delete_checked_chunks(lease, store.as_ref(), &batch_envelopes, deadline).await?;
+        progress |= gone > 0;
+        if !done {
+            return Ok((progress, false));
+        }
+        for (path, files) in with_files {
+            let (gone, done) =
+                delete_checked_chunks(lease, store.as_ref(), &files, deadline).await?;
+            progress |= gone > 0;
+            // The envelope is the retry index for these retired fragments.
+            // Persist their disappearance before removing that index entry,
+            // and delete each completed index entry immediately so partial
+            // passes shrink the backlog monotonically instead of repeating.
+            durability.finish().await?;
+            if !done {
+                return Ok((progress, false));
+            }
+            let (gone, done) =
+                delete_checked_chunks(lease, store.as_ref(), std::slice::from_ref(&path), deadline)
+                    .await?;
+            progress |= gone > 0;
+            if !done {
+                return Ok((progress, false));
+            }
+        }
+        Ok((progress, true))
+    }
+    .await;
+    match outcome {
+        Ok((progress, complete)) => {
+            durability.finish().await?;
+            Ok((policy, progress, complete))
+        }
+        Err(error) => {
+            let _ = durability.finish().await;
+            Err(error)
+        }
+    }
+}
+
 /// Deletes envelopes of a source that is purged, each after its data files, but for
 /// the files that a kept version names: those age out with it.
 pub(crate) async fn discard(
@@ -626,103 +747,147 @@ impl Held {
     }
 }
 
-/// Deletes the envelopes that are old and over. Returns how many, and the members
-/// objects that the rest of the log names, none when an envelope does not parse.
+/// Deletes the envelopes that are old and over. Returns how many, the members
+/// objects that the rest of the log names (none when an envelope does not
+/// parse), and whether all eligible old envelopes were deleted before the step
+/// deadline and per-pass cap.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
-) -> Result<(usize, Option<BTreeSet<String>>)> {
-    let policy = discard_purged(config, lease).await?;
+) -> Result<(usize, Option<BTreeSet<String>>, bool)> {
+    cleanup_held_with_limit(config, lease, fyrr_reader::storage::group_max_rows()).await
+}
+
+async fn cleanup_held_with_limit(
+    config: &Config,
+    lease: &crate::lease::LeaseGuard,
+    max_rows: u64,
+) -> Result<(usize, Option<BTreeSet<String>>, bool)> {
+    let deadline = crate::maintenance::StepDeadline::start(config);
+    let (policy, purged_progress, purged_complete) =
+        discard_purged_within(config, lease, deadline).await?;
+    if !purged_complete {
+        if !purged_progress {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        return Ok((0, None, false));
+    }
     let head = lease.head().await?;
     let (store, _, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let objects = crate::commit::envelope_objects(config).await?;
-    let taken = crate::commit::taken(config, &head).await?;
-    let (envelopes, unreadable) =
-        crate::commit::read_envelopes_with(config, &objects, |path, e| Held::of(config, path, e))
+    let (retired, members, unreadable, truncated) = deadline
+        .within(async {
+            let objects = crate::commit::envelope_objects(config).await?;
+            let taken = crate::commit::taken(config, &head).await?;
+            let (envelopes, unreadable) =
+                crate::commit::read_envelopes_with(config, &objects, |path, e| {
+                    Held::of(config, path, e)
+                })
+                .await?;
+            let mut members = BTreeSet::new();
+            // The chains are walked as the committer walks them: what is on
+            // a chain stays, and so does what the committer waits on. An envelope that
+            // is dead goes after `MAX_ENVELOPE_AGE`.
+            let listed: BTreeMap<_, _> = envelopes
+                .iter()
+                .filter(|held| held.of_namespace && !taken.contains(&held.link.id))
+                .map(|held| (held.link.id.clone(), held.link.clone()))
+                .collect();
+            let keys = (listed.values())
+                .map(|link| (link.source_id.clone(), link.kind))
+                .collect();
+            let (chains, _) = crate::commit::chains(
+                config,
+                &taken.chains,
+                &policy,
+                &keys,
+                &BTreeSet::new(),
+                &listed,
+            )
             .await?;
-    let mut members = BTreeSet::new();
-    // The chains are walked as the committer walks them: what is on
-    // a chain stays, and so does what the committer waits on. An envelope that
-    // is dead goes after `MAX_ENVELOPE_AGE`.
-    let listed: BTreeMap<_, _> = envelopes
-        .iter()
-        .filter(|held| held.of_namespace && !taken.contains(&held.link.id))
-        .map(|held| (held.link.id.clone(), held.link.clone()))
-        .collect();
-    let keys = (listed.values())
-        .map(|link| (link.source_id.clone(), link.kind))
-        .collect();
-    let (chains, _) = crate::commit::chains(
-        config,
-        &taken.chains,
-        &policy,
-        &keys,
-        &BTreeSet::new(),
-        &listed,
-    )
-    .await?;
-    let facts = crate::commit::Facts {
-        retired: &policy.retired_sources,
-        chains: &chains,
-    };
-    let envelopes: Vec<_> = envelopes
-        .into_iter()
-        .map(|held| {
-            let waits = !taken.contains(&held.link.id);
-            let state = waits.then(|| crate::commit::classify(&held.link, &facts));
-            (held, state)
+            let facts = crate::commit::Facts {
+                retired: &policy.retired_sources,
+                chains: &chains,
+            };
+            let envelopes: Vec<_> = envelopes
+                .into_iter()
+                .map(|held| {
+                    let waits = !taken.contains(&held.link.id);
+                    let state = waits.then(|| crate::commit::classify(&held.link, &facts));
+                    (held, state)
+                })
+                .collect();
+            // What waits needs the parts before it of its read, and so does the end of an open
+            // listing: its last part is not taken, and none of it is refused.
+            let by_id: BTreeMap<_, _> = (envelopes.iter())
+                .map(|(held, _)| (held.link.id.clone(), held))
+                .collect();
+            let mut parts = BTreeSet::new();
+            for (held, state) in &envelopes {
+                let link = &held.link;
+                let open = held.open_part
+                    && taken
+                        .watermark(&link.source_id, link.kind)
+                        .is_some_and(|end| end.id == link.id)
+                    && !taken.open_rejections.contains(&link.id)
+                    && !policy.retired_sources.contains_key(&link.source_id);
+                let mut part = (state.is_some() || open).then_some(held);
+                while let Some(before) = part.and_then(|held| held.part_before.as_ref()) {
+                    part = by_id
+                        .get(before)
+                        .copied()
+                        .filter(|_| parts.insert(before.clone()));
+                }
+            }
+            let mut retired = Vec::new();
+            let mut truncated = false;
+            for (held, state) in envelopes {
+                let id = &held.link.id;
+                let end = taken.watermark(&held.link.source_id, held.link.kind);
+                let kept = match state {
+                    Some(state) => state != State::Dead,
+                    // Of what is taken, the watermark holds the lease generation that a new
+                    // cursor follows.
+                    None => end.is_some_and(|end| end.id == *id) || parts.contains(id),
+                };
+                if kept
+                    || crate::maintenance::age(held.created_at)
+                        .is_none_or(|age| age < MAX_ENVELOPE_AGE)
+                {
+                    members.extend(held.members);
+                    continue;
+                }
+                if retired.len() as u64 >= max_rows {
+                    truncated = true;
+                    members.extend(held.members);
+                    continue;
+                }
+                retired.push(held.path);
+            }
+            Ok((retired, members, unreadable, truncated))
         })
-        .collect();
-    // What waits needs the parts before it of its read, and so does the end of an open
-    // listing: its last part is not taken, and none of it is refused.
-    let by_id: BTreeMap<_, _> = (envelopes.iter())
-        .map(|(held, _)| (held.link.id.clone(), held))
-        .collect();
-    let mut parts = BTreeSet::new();
-    for (held, state) in &envelopes {
-        let link = &held.link;
-        let open = held.open_part
-            && taken
-                .watermark(&link.source_id, link.kind)
-                .is_some_and(|end| end.id == link.id)
-            && !taken.open_rejections.contains(&link.id)
-            && !policy.retired_sources.contains_key(&link.source_id);
-        let mut part = (state.is_some() || open).then_some(held);
-        while let Some(before) = part.and_then(|held| held.part_before.as_ref()) {
-            part = by_id
-                .get(before)
-                .copied()
-                .filter(|_| parts.insert(before.clone()));
+        .await?;
+    // Old envelopes go a `DeleteObjects` request at a time after confirming
+    // the lease still holds in storage: an active `delete_all` is never
+    // cancelled mid-flight, and partial timeouts are propagated to the caller.
+    let outcome = delete_checked_chunks(lease, store.as_ref(), &retired, deadline).await;
+    let (deleted, deleted_all) = match outcome {
+        Ok(result) => {
+            durability.finish().await?;
+            result
         }
-    }
-    let mut retired = Vec::new();
-    for (held, state) in envelopes {
-        let id = &held.link.id;
-        let end = taken.watermark(&held.link.source_id, held.link.kind);
-        let kept = match state {
-            Some(state) => state != State::Dead,
-            // Of what is taken, the watermark holds the lease generation that a new
-            // cursor follows.
-            None => end.is_some_and(|end| end.id == *id) || parts.contains(id),
-        };
-        if kept
-            || retired.len() as u64 >= fyrr_reader::storage::group_max_rows()
-            || crate::maintenance::age(held.created_at).is_none_or(|age| age < MAX_ENVELOPE_AGE)
-        {
-            members.extend(held.members);
-            continue;
+        Err(error) => {
+            let _ = durability.finish().await;
+            return Err(error);
         }
-        retired.push(held.path);
+    };
+    if !deleted_all && deleted == 0 && !purged_progress {
+        return Err(WriterError::MaintenanceStepDeadline);
     }
-    // Old envelopes go a `DeleteObjects` request at a time: a lease lost during
-    // one request can still see that request's objects deleted.
-    let mut deleted = 0;
-    for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
-        lease.check().await?;
-        deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
-    }
-    durability.finish().await?;
-    Ok((deleted, unreadable.is_empty().then_some(members)))
+    Ok((
+        deleted,
+        unreadable.is_empty().then_some(members),
+        deleted_all && !truncated,
+    ))
 }
 
 #[cfg(test)]
@@ -1039,8 +1204,9 @@ mod tests {
             .put(&future_path, write_contract(&future_env).into())
             .await
             .unwrap();
+        let old_bytes = write_contract(&old_env);
         store
-            .put(&old_path, write_contract(&old_env).into())
+            .put(&old_path, old_bytes.clone().into())
             .await
             .unwrap();
         store
@@ -1055,7 +1221,8 @@ mod tests {
         ];
         lease.publish(head).await.unwrap();
 
-        let (deleted, _) = cleanup_held(&config, &lease).await.unwrap();
+        let (deleted, _, complete) = cleanup_held(&config, &lease).await.unwrap();
+        assert!(complete);
         assert_eq!(deleted, 1);
         assert!(
             store.head(&future_path).await.is_ok(),
@@ -1065,7 +1232,224 @@ mod tests {
             store.head(&old_path).await.is_err(),
             "expired envelope must be deleted"
         );
-        lease.release().await.unwrap();
+
+        // `limit + 1` eligible expired envelopes must report `complete = false` so
+        // maintenance does not advance `run.cleanup` while eligible envelopes remain.
+        // Both expired envelopes (seq 2 and seq 4) sit strictly below the watermark (seq 5).
+        let old2 = make(
+            4,
+            now - chrono::Duration::from_std(MAX_ENVELOPE_AGE).unwrap()
+                - chrono::Duration::minutes(2),
+        );
+        let watermark2 = make(5, now);
+        let old2_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", old2.envelope_id));
+        let watermark2_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", watermark2.envelope_id));
+        store
+            .put(&old_path, old_bytes.clone().into())
+            .await
+            .unwrap();
+        store
+            .put(&old2_path, write_contract(&old2).into())
+            .await
+            .unwrap();
+        store
+            .put(&watermark2_path, write_contract(&watermark2).into())
+            .await
+            .unwrap();
+        let mut head = lease.head().await.unwrap();
+        head.rejected_envelope_ids.push(old2.envelope_id);
+        head.rejected_envelope_ids.push(watermark2.envelope_id);
+        lease.publish(head).await.unwrap();
+        let (first_deleted, _, first_complete) =
+            cleanup_held_with_limit(&config, &lease, 1).await.unwrap();
+        assert_eq!(first_deleted, 1);
+        assert!(
+            !first_complete,
+            "limit + 1 eligible expired envelopes must return complete = false"
+        );
+        let (second_deleted, _, second_complete) =
+            cleanup_held_with_limit(&config, &lease, 1).await.unwrap();
+        assert_eq!(second_deleted, 1);
+        assert!(second_complete);
+
+        // 1. Purged-source content envelopes: takeover stops before deleting
+        //    the staged file (`data/...` key built identically to production) or
+        //    envelope; once a valid lease runs, multiple partial deadline passes
+        //    strictly drain the backlog by deleting each completed retry index.
+        let make_purged_content = |seq: u64, staged_rel: &str| {
+            let mut env: PreparedEnvelope = serde_json::from_str(include_str!(
+                "../../../fixtures/contracts/prepared-envelope/content.json"
+            ))
+            .unwrap();
+            env.namespace = config.namespace.name.clone();
+            env.source_id = "purged-src".into();
+            env.sequence = seq;
+            env.envelope_id = leased_envelope_id(
+                &env.namespace,
+                &env.source_id,
+                env.kind,
+                env.sequence,
+                env.rejection_generation,
+                env.cursor.start.as_deref(),
+                env.lease_generation,
+            );
+            if let EnvelopePayload::Content(ref mut payload) = env.payload
+                && let Some(fragment) = payload.fragments.first_mut()
+                && let Some(file) = fragment.files.first_mut()
+            {
+                file.path = staged_rel.into();
+            }
+            let env_path = ns
+                .clone()
+                .join("envelopes")
+                .join(format!("{}.json", env.envelope_id));
+            let staged_path = Path::from(format!("{ns}/dataset.lance/{staged_rel}"));
+            (env, env_path, staged_path)
+        };
+        let (content1, purged_env1, staged_path1) =
+            make_purged_content(1, "data/staged-purged-1.lance");
+        let (content2, purged_env2, staged_path2) =
+            make_purged_content(2, "data/staged-purged-2.lance");
+        store.put(&staged_path1, "bytes1".into()).await.unwrap();
+        store.put(&staged_path2, "bytes2".into()).await.unwrap();
+        store
+            .put(&purged_env1, write_contract(&content1).into())
+            .await
+            .unwrap();
+        store
+            .put(&purged_env2, write_contract(&content2).into())
+            .await
+            .unwrap();
+        let head_now = lease.head().await.unwrap();
+        let mut policy = crate::commit::rewritable_policy(&config, store.as_ref(), &ns, &head_now)
+            .await
+            .unwrap();
+        policy.retired_sources.insert(
+            "purged-src".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: now,
+                purged_at: Some(now),
+            },
+        );
+        crate::commit::publish_policy(&config, &lease, head_now, policy)
+            .await
+            .unwrap();
+
+        let valid_head = lease.head().await.unwrap();
+        let mut stolen = valid_head.clone();
+        stolen.lease = Some(fyrr_core::publication::Lease {
+            holder: format!("holder-{}", "b".repeat(32)),
+            epoch: lease.holder().epoch + 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
+        });
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                write_contract(&stolen).into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup_held(&config, &lease).await.unwrap_err(),
+            WriterError::LeaseLost
+        );
+        assert!(
+            store.head(&staged_path1).await.is_ok() && store.head(&purged_env1).await.is_ok(),
+            "purged source's staged file and envelope must survive after storage takeover"
+        );
+
+        // Restore valid lease under a hooked store: advance paused time past the
+        // step deadline on the 3rd `GET head.json` (right after envelope 1's staged
+        // file + retry index are deleted, before envelope 2 begins). Pass 1 must
+        // remove envelope 1 + staged_path1 and return `complete = false`; pass 2
+        // must drain envelope 2 + staged_path2 and return `complete = true`.
+        let mut clean_head = valid_head;
+        clean_head.lease = None;
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                write_contract(&clean_head).into(),
+            )
+            .await
+            .unwrap();
+        let mut paced_config = config.clone();
+        paced_config.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_secs(1);
+        let mut paced_lease = crate::lease::LeaseGuard::acquire(&paced_config)
+            .await
+            .unwrap();
+        let head_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        crate::lease::LeaseGuard::swap_store(&mut paced_lease, |inner| {
+            let head_reads = head_reads.clone();
+            Arc::new(fyrr_reader::storage::hooked::Hooked::new(inner).on_get(
+                move |inner, path, options| {
+                    let head_reads = head_reads.clone();
+                    async move {
+                        let res = inner.get_opts(&path, options).await;
+                        if path.as_ref().ends_with("/head.json")
+                            && head_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2
+                        {
+                            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+                        }
+                        res
+                    }
+                },
+            ))
+        });
+        tokio::time::pause();
+        let (_, _, pass1_complete) = cleanup_held(&paced_config, &paced_lease).await.unwrap();
+        assert!(
+            !pass1_complete,
+            "first partial purge pass must stop on deadline before the second envelope"
+        );
+        assert!(
+            store.head(&staged_path1).await.is_err() && store.head(&purged_env1).await.is_err(),
+            "first purged envelope and its staged file must be removed immediately"
+        );
+        assert!(
+            store.head(&staged_path2).await.is_ok() && store.head(&purged_env2).await.is_ok(),
+            "second purged envelope must remain for the next pass"
+        );
+        let (_, _, pass2_complete) = cleanup_held(&paced_config, &paced_lease).await.unwrap();
+        assert!(
+            pass2_complete,
+            "second pass must drain the remaining purged backlog"
+        );
+        assert!(
+            store.head(&staged_path2).await.is_err() && store.head(&purged_env2).await.is_err(),
+            "second purged envelope and its staged file must be removed on pass 2"
+        );
+        tokio::time::resume();
+
+        // 2. With no purged envelopes remaining, verify storage takeover also stops
+        //    regular expired-envelope deletion (`cleanup_held` delete loop).
+        store.put(&old_path, old_bytes.into()).await.unwrap();
+        let mut stolen2 = paced_lease.head().await.unwrap();
+        stolen2.lease = Some(fyrr_core::publication::Lease {
+            holder: format!("holder-{}", "c".repeat(32)),
+            epoch: paced_lease.holder().epoch + 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
+        });
+        store
+            .put(&ns.join("head.json"), write_contract(&stolen2).into())
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup_held(&config, &paced_lease).await.unwrap_err(),
+            WriterError::LeaseLost
+        );
+        assert!(
+            store.head(&old_path).await.is_ok(),
+            "expired envelope must not be deleted after storage lease takeover"
+        );
+        let _ = lease.release().await;
+        let _ = paced_lease.release().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }
