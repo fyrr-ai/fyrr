@@ -10,8 +10,8 @@ match = '^(writer maintain( again)?) \| (request GET ok publications/pub-\{hex\}
 why = "no step reads back the manifest the step before it wrote; after the takeover the next turn reads the other process's from storage"
 
 [[expect]]
-match = '^writer maintain( again)? \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|5 -> 6)$'
-why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+match = '^writer maintain( again)? \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|5 -> 6|6 -> 8)$'
+why = "#884/#1207: history and version cleanup read the head in storage before each non-empty delete chunk"
 
 [fixture]
 documents = 8

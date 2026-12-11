@@ -14,11 +14,11 @@ mod verify;
 pub(crate) use crate::envelopes::purge_warnings;
 #[cfg(test)]
 use budget::REWRITE_BYTES_PER_SECOND;
-pub(crate) use budget::age;
 use budget::{
-    Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
-    rows_within, step_budget, step_cost, within_step,
+    Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, enter_critical, largest_model,
+    max_dimensions, rows_within, step_budget, step_cost, within_step,
 };
+pub(crate) use budget::{StepDeadline, age};
 use cleanup::{
     cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
     superseded_inputs, verify_history,
@@ -677,13 +677,24 @@ async fn turn_held(
             superseded_inputs(config, lease, &[&began, &head], &kept),
         )
         .await?;
-        let (deleted, waiting) =
-            within_step(config, crate::envelopes::cleanup_held(config, lease)).await?;
+        let (deleted, waiting, envelopes_complete) =
+            Box::pin(crate::envelopes::cleanup_held(config, lease)).await?;
         run.deleted_envelopes += deleted;
+        if !envelopes_complete {
+            return Ok(Outcome::GoesOn);
+        }
         if let Some(waiting) = waiting {
             let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
-            run.deleted_files +=
+            let (removed, inputs_complete) =
                 delete_inputs(config, lease, log_read, &head, inputs.collect()).await?;
+            run.deleted_files += removed;
+            if !inputs_complete {
+                let moved = lease.head().await?.content != head.content;
+                return Ok(match removed > 0 || moved {
+                    true => Outcome::GoesOn,
+                    false => Outcome::Ended,
+                });
+            }
         }
         run.cleanup = 1;
         if turn.step() {
@@ -696,18 +707,24 @@ async fn turn_held(
         }
     }
     if run.cleanup == 1 {
-        let (removed, protected, unverified_protected, cleaned) = within_step(
+        let (removed, protected, unverified_protected, cleaned) = Box::pin(cleanup_versions(
             config,
-            cleanup_versions(config, lease, log_read, &head, &kept, &mut run.chain),
-        )
+            lease,
+            log_read,
+            &head,
+            &kept,
+            &mut run.chain,
+        ))
         .await?;
         run.deleted_files += removed;
         (run.protected, run.unverified_protected) = (protected, unverified_protected);
         let staging = local_staging::plan(config).await?;
-        run.deleted_files += local_staging::remove(config, lease, staging).await?;
-        if !cleaned {
+        let (staging_removed, staging_complete) =
+            local_staging::remove_checked(config, lease, staging).await?;
+        run.deleted_files += staging_removed;
+        if !cleaned || !staging_complete {
             let moved = lease.head().await?.content != head.content;
-            return Ok(match removed > 0 || moved {
+            return Ok(match removed > 0 || staging_removed > 0 || moved {
                 true => Outcome::GoesOn,
                 false => Outcome::Ended,
             });
@@ -730,7 +747,16 @@ async fn turn_held(
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this run has left none behind.
     if run.cleanup == 2 && run.protected == 0 {
-        run.deleted_files += superseded_history(config, lease, log_read, &head, &kept).await?;
+        let (removed, history_complete) =
+            Box::pin(superseded_history(config, lease, log_read, &head, &kept)).await?;
+        run.deleted_files += removed;
+        if !history_complete {
+            let moved = lease.head().await?.content != head.content;
+            return Ok(match removed > 0 || moved {
+                true => Outcome::GoesOn,
+                false => Outcome::Ended,
+            });
+        }
         run.cleanup = 3;
         if turn.step() {
             return Ok(Outcome::GoesOn);
@@ -765,6 +791,7 @@ async fn publish(
     }
     let checked = head.content.clone().zip(served);
     let incarnation = head.incarnation.clone();
+    let _publishing = enter_critical()?;
     let (pointer, manifest) = commit::publish(
         config,
         lease,

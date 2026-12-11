@@ -124,21 +124,44 @@ pub(crate) async fn remove(
     lease: &LeaseGuard,
     files: Vec<PathBuf>,
 ) -> Result<usize> {
+    Ok(remove_checked(config, lease, files).await?.0)
+}
+
+pub(super) async fn remove_checked(
+    config: &Config,
+    lease: &LeaseGuard,
+    files: Vec<PathBuf>,
+) -> Result<(usize, bool)> {
+    if files.is_empty() {
+        return Ok((0, true));
+    }
+    let deadline = super::StepDeadline::start(config);
     let mut removed = 0;
-    let start = Instant::now();
-    for path in files {
-        if start.elapsed() >= config.writer.maintenance.step_max_duration.as_duration() {
+    let mut complete = true;
+    'chunks: for chunk in files.chunks(crate::io::DELETE_CHUNK) {
+        if deadline.exceeded() {
+            complete = false;
             break;
         }
-        lease.head().await?;
-        if uploading(config).await? {
-            break;
-        }
-        if remove_old(path).await? {
-            removed += 1;
+        lease.held_in_storage().await?;
+        for path in chunk {
+            if deadline.exceeded() {
+                complete = false;
+                break 'chunks;
+            }
+            lease.check().await?;
+            if uploading(config).await? {
+                break 'chunks;
+            }
+            if remove_old(path.clone()).await? {
+                removed += 1;
+            }
         }
     }
-    Ok(removed)
+    if !complete && removed == 0 {
+        return Err(WriterError::MaintenanceStepDeadline);
+    }
+    Ok((removed, complete))
 }
 
 #[cfg(test)]
@@ -209,6 +232,51 @@ mod tests {
         }
         lease.release().await.unwrap();
         drop(store);
+        std::fs::remove_dir_all(storage).unwrap();
+    }
+
+    /// `remove` must verify `lease.held_in_storage()` before deleting staging files,
+    /// so a storage lease takeover stops deletion even while the local lease is live.
+    #[tokio::test]
+    async fn remove_checks_held_in_storage_before_deleting_staging_files() {
+        let (config, storage) = crate::lease::tests::created("staging-held-storage").await;
+        let (store, ns) = namespace_store(&config).unwrap();
+        let dataset = storage.join(ns.as_ref()).join("dataset.lance");
+        std::fs::create_dir_all(&dataset).unwrap();
+        let old = SystemTime::from(fyrr_core::clock::now()) - Duration::from_secs(1200);
+        let path = dataset.join("retired-0#1");
+        std::fs::write(&path, b"retired upload").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let mut stolen = lease.head().await.unwrap();
+        stolen.lease = Some(fyrr_core::publication::Lease {
+            holder: format!("holder-{}", "c".repeat(32)),
+            epoch: lease.holder().epoch + 1,
+            expires_at: fyrr_core::clock::now() + chrono::Duration::minutes(15),
+        });
+        store
+            .put(
+                &ns.join("head.json"),
+                fyrr_core::write_contract(&stolen).into(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            remove(&config, &lease, vec![path.clone()]).await,
+            Err(WriterError::LeaseLost)
+        );
+        assert!(
+            path.exists(),
+            "staging file must not be removed after storage lease takeover"
+        );
+        let _ = lease.release().await;
         std::fs::remove_dir_all(storage).unwrap();
     }
 }

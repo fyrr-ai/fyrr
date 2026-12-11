@@ -9,8 +9,8 @@ match = '^writer maintain settled \| (request (GET|HEAD) ok dataset\.lance/_vers
 why = "a settled namespace: the merge phase does not open the dataset again for each of its 18 one-segment indexes"
 
 [[expect]]
-match = '^writer maintain( again| settled)? \| (request GET ok head\.json|requests by kind GET head\.json): 3 -> 4$'
-why = "#884: the history cleanup reads the head in storage before it deletes from a prefix (publications, policy, identity)"
+match = '^writer maintain( again| settled)? \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|4 -> 6)$'
+why = "#884/#1207: history and version cleanup read the head in storage before each non-empty delete chunk"
 
 [fixture]
 documents = 8

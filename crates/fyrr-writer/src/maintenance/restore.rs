@@ -61,7 +61,8 @@ pub(crate) async fn restore_missing_head(config: &Config) -> Result<serde_json::
     if !manifest_missing(config, &head).await? {
         return Ok(serde_json::json!({"restored": false}));
     }
-    recoverable(config, &head).await?;
+    let effective = effective_config(config, &head).await?;
+    recoverable(&effective, &head).await?;
     crate::lease::LeaseGuard::with_unscanned(config, |lease| async move {
         Box::pin(restore_missing_held(config, &lease)).await
     })
@@ -121,6 +122,22 @@ pub(super) fn pointer_of(manifest: &ContentManifest) -> ContentPointer {
     }
 }
 
+/// The configuration overlaid with the namespace's current policy settings.
+async fn effective_config(config: &Config, head: &ServingHead) -> Result<Config> {
+    let (store, root) = namespace_store(config)?;
+    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
+        config,
+        store.as_ref(),
+        &root,
+        &head.incarnation,
+        &head.policy,
+    )
+    .await?;
+    config
+        .with_settings(&policy.settings)
+        .ok_or(WriterError::ConfigurationInvalid)
+}
+
 pub(super) async fn restore_missing_held(
     config: &Config,
     lease: &LeaseGuard,
@@ -129,6 +146,7 @@ pub(super) async fn restore_missing_held(
     if !manifest_missing(config, &head).await? {
         return Ok(serde_json::json!({"restored": false}));
     }
+    let config = &effective_config(config, &head).await?;
     let missing = head
         .content
         .clone()
@@ -325,6 +343,7 @@ pub(super) async fn restore_held(
     // Damaged history and a target that cannot come back are refused before
     // recovery writes a native version or publishes.
     let head = lease.head().await?;
+    let config = &effective_config(config, &head).await?;
     let retained = retained(config, &head, None).await?;
     let target = retained
         .iter()
@@ -514,6 +533,144 @@ mod tests {
             "future-skewed publication must pass the horizon check and hit missing dataset"
         );
         lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// On a schema-changed API namespace whose live `policy.settings` diverge from a
+    /// stale CLI `config` (different dimensions, analyzer, and newly added attributes),
+    /// `verify`, `restore_missing_head`, and `restore` must all operate on the live
+    /// policy settings so readers and subsequent `verify` runs never see `IncompatibleIndex`.
+    #[tokio::test]
+    async fn restore_missing_head_restore_and_verify_use_live_policy_settings() {
+        use fyrr_core::attributes::{AttributeIndex, AttributeType};
+        use std::sync::atomic::AtomicBool;
+
+        let (_, root) = crate::lease::tests::local_config("schema-restore-verify");
+        let mut api_config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='schema-restore-verify'\n\
+             [namespace.analyzer]\nlanguage='english'\n\
+             [namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        api_config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&api_config).await.unwrap();
+
+        // Publish an initial document (pub 1) via the direct write API path.
+        let head1 = fyrr_reader::storage::optional_head(&api_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let (writes, mut queue) = crate::commit::Queue::new();
+        let (write, reply) = crate::commit::direct::tests::write(&api_config, &head1.incarnation);
+        assert!(writes.send(write).is_ok());
+        crate::commit::direct(
+            &api_config,
+            &mut queue,
+            false,
+            &AtomicBool::new(false),
+            &|| false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply.await, Ok(Ok(_))));
+        let pub1_head = fyrr_reader::storage::optional_head(&api_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let pub1_id = pub1_head.content.as_ref().unwrap().publication_id.clone();
+
+        // Change schema via the API path: add attribute `category` with full_text enabled (pub 2).
+        crate::commit::change_schema(&api_config, |_, current| {
+            let mut next = current.clone();
+            next.namespace
+                .attributes
+                .insert("category".into(), AttributeType::String);
+            next.namespace.attribute_indexes.insert(
+                "category".into(),
+                AttributeIndex {
+                    full_text: true,
+                    ..AttributeIndex::default()
+                },
+            );
+            Ok(next)
+        })
+        .await
+        .unwrap();
+        let pub2_head = fyrr_reader::storage::optional_head(&api_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let pub2_manifest_path = pub2_head.content.as_ref().unwrap().manifest.clone();
+
+        // Stale CLI config: default dimensions (1024), default analyzer, no `category` attribute.
+        let mut stale_config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='schema-restore-verify'\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        stale_config.identity.hashing_key =
+            Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+
+        // 1. `verify` with stale CLI config must succeed against live policy settings.
+        let verified = crate::maintenance::verify(&stale_config).await.unwrap();
+        assert_eq!(verified["verified"], true);
+
+        // 2. Delete pub 2's manifest and run `restore_missing_head` with stale CLI config.
+        let (store, ns) = namespace_store(&stale_config).unwrap();
+        store
+            .delete(&Path::from(format!("{ns}/{pub2_manifest_path}")))
+            .await
+            .unwrap();
+        let recovered = restore_missing_head(&stale_config).await.unwrap();
+        assert_eq!(recovered["restored"], true);
+        let after_missing = fyrr_reader::storage::optional_head(&stale_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let after_manifest: ContentManifest = fyrr_reader::storage::read_manifest(
+            store.as_ref(),
+            &ns,
+            &after_missing.content.as_ref().unwrap().manifest,
+        )
+        .await
+        .unwrap();
+        assert!(
+            after_manifest
+                .settings
+                .namespace
+                .attributes
+                .contains_key("category"),
+            "restored missing-head manifest must carry live policy attributes"
+        );
+        assert_eq!(
+            crate::maintenance::verify(&stale_config).await.unwrap()["verified"],
+            true
+        );
+
+        // 3. `restore` back to pub 1 (before `category` existed) with stale CLI config must
+        //    add the `category` column from live policy settings and pass `verify`.
+        let restored = restore(&stale_config, &pub1_id).await.unwrap();
+        assert_eq!(restored["restored"], true);
+        let after_restore = fyrr_reader::storage::optional_head(&stale_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let restored_dataset = pinned(&stale_config, &after_restore).await.unwrap();
+        assert!(
+            restored_dataset.schema().field("category").is_some(),
+            "restored dataset must include live policy attribute column `category`"
+        );
+        assert_eq!(
+            crate::maintenance::verify(&stale_config).await.unwrap()["verified"],
+            true
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

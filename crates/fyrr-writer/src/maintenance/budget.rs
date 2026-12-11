@@ -3,10 +3,12 @@
 use crate::{Result, WriterError};
 
 use chrono::Utc;
-use futures::FutureExt;
 use fyrr_core::config::Config;
 use fyrr_core::knobs::Knob;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
 // Rows × partitions × dimensions that a step encodes per second: a row is compared with every
 // centroid of the model. The slowest step measured on #319, its own work included: 150,000 rows
@@ -110,16 +112,110 @@ pub(super) fn step_budget(config: &Config) -> f64 {
     )
 }
 
-/// `work` as one step: it ends after `step_max_duration`.
-pub(super) fn within_step<T>(
+/// Cooperative deadline for a maintenance step (`step_max_duration`).
+///
+/// Read-only planning phases may be bounded with [`Self::within`]; destructive
+/// cleanup loops check [`Self::exceeded`] between bounded chunks so an active
+/// `io::delete_all` or `lease.publish` is never dropped mid-flight.
+#[derive(Clone, Copy)]
+pub(crate) struct StepDeadline {
+    at: tokio::time::Instant,
+}
+
+impl StepDeadline {
+    pub(crate) fn start(config: &Config) -> Self {
+        Self {
+            at: tokio::time::Instant::now()
+                + config.writer.maintenance.step_max_duration.as_duration(),
+        }
+    }
+
+    pub(crate) fn exceeded(self) -> bool {
+        tokio::time::Instant::now() >= self.at
+    }
+
+    /// Runs a cancel-safe read/planning future up to this step's deadline.
+    pub(crate) async fn within<T>(self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        if self.exceeded() {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        tokio::time::timeout_at(self.at, Box::pin(work))
+            .await
+            .unwrap_or(Err(WriterError::MaintenanceStepDeadline))
+    }
+}
+
+struct StepGuard {
+    deadline: tokio::time::Instant,
+    critical: AtomicBool,
+}
+
+tokio::task_local! {
+    static STEP_GUARD: Arc<StepGuard>;
+}
+
+/// Prevents an enclosing [`within_step`] from cancelling the future until dropped.
+pub(super) struct CriticalGuard {
+    guard: Option<Arc<StepGuard>>,
+}
+
+impl Drop for CriticalGuard {
+    fn drop(&mut self) {
+        if let Some(guard) = &self.guard {
+            guard.critical.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Marks the start of an uncancellable critical section (such as head
+/// publication) inside [`within_step`]. Fails with `MaintenanceStepDeadline`
+/// if the step deadline has already expired before the critical section begins;
+/// once entered, [`within_step`] waits for it to complete instead of dropping
+/// it mid-flight.
+pub(super) fn enter_critical() -> Result<CriticalGuard> {
+    let guard = STEP_GUARD.try_with(Arc::clone).ok();
+    if let Some(guard) = &guard {
+        if tokio::time::Instant::now() >= guard.deadline {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        guard.critical.store(true, Ordering::Release);
+    }
+    Ok(CriticalGuard { guard })
+}
+
+/// `work` as one step: it ends after `step_max_duration`, unless it has
+/// entered an uncancellable critical section via [`enter_critical`], which is
+/// always allowed to complete.
+pub(super) async fn within_step<T>(
     config: &Config,
     work: impl Future<Output = Result<T>>,
-) -> impl Future<Output = Result<T>> {
-    tokio::time::timeout(
-        config.writer.maintenance.step_max_duration.as_duration(),
-        work,
-    )
-    .map(|result| result.unwrap_or(Err(WriterError::MaintenanceStepDeadline)))
+) -> Result<T> {
+    let deadline =
+        tokio::time::Instant::now() + config.writer.maintenance.step_max_duration.as_duration();
+    let guard = Arc::new(StepGuard {
+        deadline,
+        critical: AtomicBool::new(false),
+    });
+    let mut work = Box::pin(work);
+    Box::pin(STEP_GUARD.scope(guard.clone(), async move {
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        let mut expired = false;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = work.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            if !expired && sleep.as_mut().poll(cx).is_ready() {
+                expired = true;
+            }
+            if expired && !guard.critical.load(Ordering::Acquire) {
+                return Poll::Ready(Err(WriterError::MaintenanceStepDeadline));
+            }
+            Poll::Pending
+        })
+        .await
+    }))
+    .await
 }
 
 /// The time since `at`; none if `at` is in the future.
@@ -216,4 +312,59 @@ pub(super) fn max_dimensions(config: &Config) -> usize {
         .chain([config.embedding.dimensions])
         .max()
         .unwrap_or(1) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn step_config(seconds: u64) -> Config {
+        fyrr_core::config::parse(&format!(
+            "[namespace]\nname='step-budget'\n[storage]\nuri='file:///tmp/step-budget'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n\
+             [writer.maintenance]\nstep_max_duration='{seconds}s'\n"
+        ))
+        .unwrap()
+        .config
+    }
+
+    /// `within_step` must cancel work that exceeds `step_max_duration` before entering
+    /// a critical section, reject critical-section entry once the deadline has passed,
+    /// and never cancel an active critical section (such as `lease.publish(head)`) in flight.
+    #[tokio::test(start_paused = true)]
+    async fn within_step_completes_active_critical_section_past_deadline() {
+        let config = step_config(2);
+
+        // Work outside a critical section is cancelled at the step deadline.
+        let cancelled = within_step(&config, async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok::<_, WriterError>(())
+        })
+        .await;
+        assert_eq!(cancelled, Err(WriterError::MaintenanceStepDeadline));
+
+        // Once inside a critical section, the step runs to completion even past deadline.
+        let completed = Arc::new(AtomicBool::new(false));
+        let flag = completed.clone();
+        let published = within_step(&config, async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _critical = enter_critical()?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            flag.store(true, Ordering::SeqCst);
+            Ok::<_, WriterError>(42usize)
+        })
+        .await;
+        assert_eq!(published, Ok(42));
+        assert!(completed.load(Ordering::SeqCst));
+
+        // Entering a critical section after the deadline already elapsed fails immediately.
+        let zero = step_config(0);
+        let refused = within_step(&zero, async {
+            let _critical = enter_critical()?;
+            Ok::<_, WriterError>(())
+        })
+        .await;
+        assert_eq!(refused, Err(WriterError::MaintenanceStepDeadline));
+    }
 }
