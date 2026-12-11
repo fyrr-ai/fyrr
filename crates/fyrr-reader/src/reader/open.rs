@@ -259,6 +259,7 @@ impl PreparedReader {
             response_claim: None,
             execution_slot: None,
             copy_claim: None,
+            api_key_grant: None,
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
@@ -446,6 +447,7 @@ impl PreparedReader {
             response_claim: None,
             execution_slot: None,
             copy_claim: None,
+            api_key_grant: None,
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
             config: self.config.clone(),

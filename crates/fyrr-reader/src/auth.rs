@@ -14,20 +14,97 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore};
 
+/// In-memory re-check of an admitted API key's held `api-keys.json` grant
+/// before response emission or rerank dispatch. Reads no storage.
+#[derive(Debug, Clone)]
+pub(crate) struct ApiKeyGrantCheck {
+    api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
+    hash: String,
+    roles: &'static [fyrr_core::config::ApiKeyRole],
+    also: &'static [fyrr_core::config::ApiKeyRole],
+    namespace: String,
+}
+impl ApiKeyGrantCheck {
+    pub(crate) fn new(
+        api_keys: crate::storage::HeadCache<fyrr_core::identity::ApiKeysArtifact>,
+        hash: String,
+        roles: &'static [fyrr_core::config::ApiKeyRole],
+        also: &'static [fyrr_core::config::ApiKeyRole],
+        namespace: String,
+    ) -> Self {
+        Self {
+            api_keys,
+            hash,
+            roles,
+            also,
+            namespace,
+        }
+    }
+    /// Verifies against the held `api-keys.json` copy (0 storage reads) that
+    /// the key is still present, the held copy is still young, and the grant
+    /// still allows `roles`, `also`, and `namespace`.
+    pub(crate) fn verify(&self) -> Result<()> {
+        let Some(keys) = self.api_keys.held_in_memory() else {
+            return Err(AuthorizationUnavailable);
+        };
+        let Some(grant) = keys.grant(&self.hash) else {
+            return Err(AuthorizationUnavailable);
+        };
+        let allowed = grant.allows(self.roles, Some(&self.namespace))
+            && (self.also.is_empty() || grant.allows(self.also, Some(&self.namespace)));
+        if allowed {
+            Ok(())
+        } else {
+            Err(AuthorizationUnavailable)
+        }
+    }
+}
+
+/// API-key authentication state carried on an [`AuthenticatedSubject`].
+#[derive(Clone)]
+pub(crate) struct ApiKeyAuth {
+    /// The key's deployment-wide hash, which the published keys name.
+    pub hash: String,
+    /// In-memory grant re-check attached once admission verifies the key.
+    pub grant: Option<ApiKeyGrantCheck>,
+}
+impl ApiKeyAuth {
+    pub(crate) fn new(hash: String) -> Self {
+        Self { hash, grant: None }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AuthenticatedSubject {
     pub key: String,
     pub expires: i64,
     pub identity: Option<fyrr_core::publication::GenerationPointer>,
-    /// The subject is the hash of an API-key secret, and this is its
-    /// deployment-wide hash, which the published keys name. The secret proves
-    /// nothing until those keys list it and the published identity binds the
-    /// subject, so admission looks it up even for requests that skip
-    /// admission for OIDC subjects.
-    pub api_key: Option<String>,
+    /// The subject is the hash of an API-key secret, and this carries its
+    /// deployment-wide hash (which the published keys name) and its in-memory
+    /// grant re-check once admitted. The secret proves nothing until those
+    /// keys list it and the published identity binds the subject, so admission
+    /// looks it up even for requests that skip admission for OIDC subjects.
+    pub api_key: Option<ApiKeyAuth>,
     /// Whether admitting this request read object storage: the head, the
     /// identity, or the namespace it opened.
     pub read_storage: bool,
+}
+impl AuthenticatedSubject {
+    pub(crate) fn api_key_hash(&self) -> Option<&str> {
+        self.api_key.as_ref().map(|key| key.hash.as_str())
+    }
+    /// Whether this subject's in-flight grant still holds at `now`, without
+    /// reading storage: token expiry for OIDC, and held `api-keys.json` grant
+    /// for API keys.
+    pub(crate) fn grant_still_valid(&self, now: i64) -> bool {
+        if !unexpired(self.expires, now) {
+            return false;
+        }
+        self.api_key
+            .as_ref()
+            .and_then(|key| key.grant.as_ref())
+            .is_none_or(|check| check.verify().is_ok())
+    }
 }
 /// RFC 7519 §4.1.3: `aud` is one string or an array of strings.
 #[derive(Deserialize)]
@@ -108,7 +185,7 @@ pub(crate) fn api_key(
         key: crate::storage::api_key_subject_in(config, namespace, token)?,
         expires: i64::MAX,
         identity: None,
-        api_key: Some(deployment),
+        api_key: Some(ApiKeyAuth::new(deployment)),
     })
 }
 /// Checks an API key's deployment hash against `keys` for one of `roles` in

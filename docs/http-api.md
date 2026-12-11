@@ -290,8 +290,10 @@ curl https://fyrr.example.com/v1/namespaces/main/query \
 ```
 
 A `strong` request costs one `GET` of the serving head when the head has not
-moved. When it has, the request waits for the reader to switch to the new
-version, within its deadline. The check is the reader's own version check, so
+moved, plus one coalesced `GET` of `api-keys.json` when the caller
+authenticates with an admitted API key. When the head has moved, the request
+waits for the reader to switch to the new version, within its deadline. The
+check is the reader's own version check, so
 the request is still answered through the caller's permission filter and
 admission, as any other. If the check fails, the request answers `503
 storage_unavailable` with `Retry-After`; it is never answered from the held

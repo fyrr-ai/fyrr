@@ -13,7 +13,7 @@ use fyrr_core::config::{
 };
 use fyrr_core::mcp::{ErrorCode, Refused};
 use rmcp::transport::streamable_http_server::{
-    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -250,10 +250,10 @@ struct StrongRead;
 /// What a request asks of its caller: the roles its route accepts, one of which
 /// the caller needs, and, for a route that names one, the namespace.
 struct Needs<'a> {
-    roles: &'a [ApiKeyRole],
+    roles: &'static [ApiKeyRole],
     /// Roles the caller needs one of as well: a route that reads rows needs
     /// `read`, whose readers the published identity binds a key to.
-    also: &'a [ApiKeyRole],
+    also: &'static [ApiKeyRole],
     /// Whether the caller acts as a principal of the identity artifact, whose
     /// reader tokens filter the rows it reads. A key with no `read` role has
     /// none, and the route that takes it reads no rows.
@@ -343,6 +343,12 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             Ok(call) => call,
             Err(response) => return response,
         };
+        let strong = parts.extensions.get::<StrongRead>().is_some();
+        let arrived = parts
+            .extensions
+            .get::<tokio::time::Instant>()
+            .copied()
+            .unwrap_or_else(tokio::time::Instant::now);
         let _control = match cancellation_of(&message) {
             Some(_) => match state.controls.clone().try_acquire_owned() {
                 Ok(permit) => Some(permit),
@@ -351,7 +357,7 @@ async fn boundary_inner(state: Arc<HttpState>, mut request: Request, next: Next)
             None => None,
         };
         let (subject, named) = match authenticate_mcp(
-            &state, h, token, &message, invalid, deadline, &expected, &needs,
+            &state, h, token, &message, invalid, strong, arrived, deadline, &expected, &needs,
         )
         .await
         {
@@ -716,6 +722,8 @@ async fn authenticate_mcp(
     token: Option<String>,
     message: &Option<rmcp::model::ClientJsonRpcMessage>,
     invalid: bool,
+    strong: bool,
+    arrived: tokio::time::Instant,
     deadline: tokio::time::Instant,
     expected: &str,
     needs: &Needs<'_>,
@@ -735,7 +743,8 @@ async fn authenticate_mcp(
     let mut subject = authenticate(state, token, namespace, deadline, expected).await?;
     let api_key = subject.api_key.is_some();
     let refuse = |code| refusal(state, expected, api_key, code);
-    let (named, opened) = open_named(state, &subject, needs, deadline, refuse).await?;
+    let (named, opened) =
+        open_named(state, &subject, needs, strong, arrived, deadline, refuse).await?;
     let (config, admission): (_, &admission::Admission) = match &named {
         Some(Named::Served(served)) => (&*served.config, &served.admission),
         Some(Named::Opening(opening)) => (&opening.config, &opening.admission),
@@ -767,6 +776,15 @@ async fn authenticate_mcp(
         subject.identity = Some(identity);
         subject.read_storage = opened || read;
         count_principal(state, h, deadline, principal, groups).await?;
+    }
+    if let Some(key) = subject.api_key.as_mut() {
+        key.grant = Some(crate::auth::ApiKeyGrantCheck::new(
+            admission.api_keys(),
+            key.hash.clone(),
+            needs.roles,
+            needs.also,
+            config.namespace.name.clone(),
+        ));
     }
     if invalid {
         return Err(invalid_request());
@@ -835,16 +853,19 @@ async fn open_named(
     state: &HttpState,
     subject: &crate::auth::AuthenticatedSubject,
     needs: &Needs<'_>,
+    strong: bool,
+    arrived: tokio::time::Instant,
     deadline: tokio::time::Instant,
     refuse: impl Fn(ReaderError) -> Response + Copy,
 ) -> Result<(Option<Named>, bool), Response> {
     let Some(name) = needs.namespace else {
+        debug_assert!(!strong, "strong reads always name a namespace");
         // The listing names no namespace and reads no rows: the published keys
         // alone admit it, and the handler filters its names by the key's prefix.
         if !needs.principal {
             timeout_at(deadline, async {
                 state.admission.scope(subject, needs.roles).await?;
-                spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await
+                spend(state, subject.api_key_hash().unwrap_or(&subject.key)).await
             })
             .await?
             .map_err(refuse)?;
@@ -856,7 +877,13 @@ async fn open_named(
         if !needs.also.is_empty() {
             state.admission.grant(subject, needs.also, name).await?;
         }
-        spend(state, subject.api_key.as_deref().unwrap_or(&subject.key)).await?;
+        spend(state, subject.api_key_hash().unwrap_or(&subject.key)).await?;
+        if strong && subject.api_key.is_some() {
+            state
+                .admission
+                .verify_strong_api_key(subject, needs.roles, needs.also, name, arrived)
+                .await?;
+        }
         let unbound = if subject.api_key.is_some() {
             Unauthorized
         } else {
@@ -996,9 +1023,11 @@ async fn metadata(State(state): State<Arc<HttpState>>) -> axum::Json<serde_json:
             "bearer_methods_supported":["header"]}))
 }
 async fn readiness(State(state): State<Arc<HttpState>>) -> Response {
-    if let Some(auth) = &state.auth
-        && !auth.ready().await
-    {
+    if let Some(auth) = &state.auth {
+        if !auth.ready().await {
+            return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
+        }
+    } else if !state.config.identity.api_keys.is_empty() && !state.admission.holds_api_keys() {
         return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
     // The head the version checks hold: a probe reads no storage. It is gone
@@ -1090,7 +1119,13 @@ async fn tool_json(request: Request) -> Response {
 /// the background, for the caller the boundary has admitted. It takes no
 /// arguments: no body, or an empty object.
 async fn prewarm(State(state): State<Arc<HttpState>>, request: Request) -> Response {
-    let Some(named) = request.extensions().get::<Named>().cloned() else {
+    let (Some(named), Some(subject)) = (
+        request.extensions().get::<Named>().cloned(),
+        request
+            .extensions()
+            .get::<crate::auth::AuthenticatedSubject>()
+            .cloned(),
+    ) else {
         unreachable!("the HTTP boundary admits a prewarm before routing it");
     };
     let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
@@ -1101,6 +1136,9 @@ async fn prewarm(State(state): State<Arc<HttpState>>, request: Request) -> Respo
             .is_ok_and(|arguments| arguments.is_empty())
     {
         return error(StatusCode::BAD_REQUEST, InvalidArgument);
+    }
+    if !subject.grant_still_valid(fyrr_core::clock::now().timestamp()) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, AuthorizationUnavailable);
     }
     let started = match named {
         Named::Served(served) => {
@@ -1286,37 +1324,45 @@ pub(crate) async fn serve(
         None => None,
     };
     crate::metrics::set(&crate::metrics::OPEN_NAMESPACES, &[], 1);
-    let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
+    let api_keys_wake = Arc::new(tokio::sync::Notify::new());
+    let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE)
+        .with_stale_wake(api_keys_wake.clone());
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
         reader.process_config.clone(),
         reader.preparation_budget.clone(),
     );
     // Only a reader that declares API keys takes bearers for them, so only it
-    // reads the published ones: at start and at each version check. Until
-    // they are read, API-key requests are refused and OIDC ones are not, so
-    // the first read ends before the reader answers any request.
-    if !config.identity.api_keys.is_empty() {
+    // reads the published ones: at start, on SIGHUP, on coalesced thaw
+    // wakeups, and at each version check. Until they are read, API-key
+    // requests are refused and OIDC ones are not, so the first read ends
+    // before the reader answers any request, and the background loop starts
+    // before `start_guarded` so slow warm-up cannot age out the initial copy.
+    let api_keys_refresh = if !config.identity.api_keys.is_empty() {
         let interval = config
             .reader
             .version_check_interval
             .as_duration()
             .min(Duration::from_secs(30));
+        let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .map_err(|_| TransportUnavailable)?;
         // A copy is as old as the start of its read, so the next read is due
         // an interval after this one started, however long it took.
         let started = tokio::time::Instant::now();
+        let last_attempt = (started, fyrr_core::clock::now());
         let _ = admission.refresh_api_keys().await;
-        let admission = admission.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval_at(started + interval, interval);
-            // A read longer than an interval is followed by one read, not several.
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let _ = admission.refresh_api_keys().await;
-            }
-        });
-    }
+        Some(tokio::spawn(run_api_keys_refresh(
+            admission.clone(),
+            interval,
+            started,
+            last_attempt,
+            api_keys_wake,
+            hangup,
+            MIN_REFRESH_INTERVAL,
+        )))
+    } else {
+        None
+    };
     // The namespaces of this reader ask here for room in the mirror.
     let (asks, mut wants) = tokio::sync::mpsc::unbounded_channel();
     let configured_reply: Arc<crate::serve::RoomReply> = Arc::default();
@@ -1325,7 +1371,15 @@ pub(crate) async fn serve(
         asks: asks.clone(),
         reply: configured_reply.clone(),
     };
-    let service = crate::serve::start_guarded(reader, (), false, Some(room)).await?;
+    let service = match crate::serve::start_guarded(reader, (), false, Some(room)).await {
+        Ok(service) => service,
+        Err(err) => {
+            if let Some(task) = api_keys_refresh {
+                task.abort();
+            }
+            return Err(err);
+        }
+    };
     let namespaces = Arc::new(Namespaces::new(
         process,
         budget,
@@ -1376,7 +1430,7 @@ pub(crate) async fn serve(
     let scheduler = service.clone();
     let mcp = StreamableHttpService::new(
         move || Ok(service.clone()),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(NeverSessionManager::default()),
         transport,
     );
     let mut router = Router::new()
@@ -1405,7 +1459,66 @@ pub(crate) async fn serve(
     let router = router
         .layer(middleware::from_fn_with_state(state.clone(), boundary))
         .with_state(state);
-    accept(listener, router, metrics, &scheduler, terminate).await
+    accept(
+        listener,
+        router,
+        metrics,
+        api_keys_refresh,
+        &scheduler,
+        terminate,
+    )
+    .await
+}
+
+/// Whether `(monotonic, wall)` is still within `window` on both clocks: a
+/// host freeze advances the wall clock while the monotonic clock stands still,
+/// and a backward wall-clock jump also ends the window.
+fn within_both_clocks(
+    at: (tokio::time::Instant, chrono::DateTime<chrono::Utc>),
+    window: Duration,
+) -> bool {
+    let wall = fyrr_core::clock::now().signed_duration_since(at.1);
+    at.0.elapsed() < window && wall.to_std().is_ok_and(|age| age < window)
+}
+
+/// Background refresh loop for `api-keys.json`: refreshes on every periodic
+/// tick, immediately on `SIGHUP`, and on coalesced stale/wall-clock-thaw
+/// wakeups (rate-limited by `wake_cooldown` across both clocks).
+async fn run_api_keys_refresh(
+    admission: Arc<admission::Admission>,
+    interval: Duration,
+    started: tokio::time::Instant,
+    mut last_attempt: (tokio::time::Instant, chrono::DateTime<chrono::Utc>),
+    wake: Arc<tokio::sync::Notify>,
+    mut hangup: tokio::signal::unix::Signal,
+    wake_cooldown: Duration,
+) {
+    let mut tick = tokio::time::interval_at(started + interval, interval);
+    // A read longer than an interval is followed by one read, not several.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let reset_tick = tokio::select! {
+            _ = tick.tick() => false,
+            _ = hangup.recv() => true,
+            () = wake.notified() => {
+                if admission.has_fresh_api_keys() || within_both_clocks(last_attempt, wake_cooldown) {
+                    continue;
+                }
+                true
+            }
+        };
+        let attempt_started = tokio::time::Instant::now();
+        last_attempt = (attempt_started, fyrr_core::clock::now());
+        let _ = admission.refresh_api_keys().await;
+        if reset_tick {
+            let next = attempt_started + interval;
+            if next > tokio::time::Instant::now() {
+                tick.reset_at(next);
+            } else {
+                tick.reset();
+            }
+        }
+    }
 }
 
 /// Serves `router` on `listener` until SIGTERM, or until the scheduler of the
@@ -1417,6 +1530,7 @@ pub(crate) async fn accept(
     listener: tokio::net::TcpListener,
     router: Router,
     metrics: Option<tokio::task::JoinHandle<()>>,
+    api_keys_refresh: Option<tokio::task::JoinHandle<()>>,
     scheduler: &crate::serve::McpService,
     terminate: Option<tokio::signal::unix::Signal>,
 ) -> Result<()> {
@@ -1426,7 +1540,8 @@ pub(crate) async fn accept(
             .map_err(|_| TransportUnavailable)?,
     };
     // SIGTERM, or the failure of the configured scheduler, stops the listener
-    // and the metrics, and the connections in flight drain.
+    // and metrics; the connections in flight drain while the API-key refresh
+    // loop keeps held keys fresh and observes revocations until drain ends.
     let stop = tokio_util::sync::CancellationToken::new();
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stopping, ended, scheduler) = (stop.clone(), failed.clone(), scheduler.clone());
@@ -1444,6 +1559,10 @@ pub(crate) async fn accept(
         }
     });
     crate::listener::serve("reader", listener, router, stop).await;
+    if let Some(api_keys_refresh) = api_keys_refresh {
+        api_keys_refresh.abort();
+        let _ = api_keys_refresh.await;
+    }
     if failed.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(TransportUnavailable);
     }

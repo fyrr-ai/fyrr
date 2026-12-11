@@ -167,9 +167,56 @@ async fn a_zero_interval_reads_the_head_for_every_check() {
     let store = heads.store();
     cache.read(&store, &heads.root).await.unwrap();
     cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
+    // `force_read` does not mutate `latest_incarnation` and still enforces
+    // real `max_age` on pure in-memory checks.
+    assert!(cache.latest_incarnation().is_none());
+    assert!(cache.held_in_memory().is_some());
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    assert!(cache.held_in_memory().is_none());
     let changed = heads.publish(1).await;
     assert_eq!(*cache.read(&store, &heads.root).await.unwrap(), changed);
     assert_eq!(heads.reads(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_strong_coalesces_and_preserves_young_held_copy_on_error() {
+    let heads = Heads::new().await;
+    let cache = HeadCache::with_interval(std::time::Duration::from_secs(60));
+    let store = heads.store();
+    let initial = cache.read_fresh(store.as_ref(), &heads.root).await.unwrap();
+    assert_eq!(heads.reads(), 1);
+
+    // Concurrent strong reads arriving together coalesce into one storage read
+    // and update the held copy on success.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let updated = heads.publish(1).await;
+    let arrived = tokio::time::Instant::now();
+    let slow = heads.slow(5);
+    let (a, b) = tokio::join!(
+        cache.read_strong(&slow, &heads.root, arrived),
+        cache.read_strong(&slow, &heads.root, arrived),
+    );
+    assert_eq!(*a.unwrap(), updated);
+    assert_eq!(*b.unwrap(), updated);
+    assert_eq!(heads.reads(), 2, "concurrent strong reads share one GET");
+    assert_eq!(*cache.held_in_memory().unwrap(), updated);
+    assert_ne!(*initial, updated);
+
+    // A failed strong read returns Err to the strong caller WITHOUT clearing
+    // the otherwise-young held copy.
+    let path = heads.root.clone().join("head.json");
+    heads.inner.delete(&path).await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let err = cache
+        .read_strong(&store, &heads.root, tokio::time::Instant::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err, StorageError::StorageUnavailable);
+    assert_eq!(
+        *cache.held_in_memory().unwrap(),
+        updated,
+        "failed strong read must preserve a young held copy"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -24,6 +24,9 @@ type DeleteStream = dyn Fn(Arc<dyn ObjectStore>, BoxStream<'static, Result<Path>
 type List = dyn Fn(Arc<dyn ObjectStore>, Option<Path>) -> BoxFuture<'static, Result<Vec<ObjectMeta>>>
     + Send
     + Sync;
+type ListWithDelimiter = dyn Fn(Arc<dyn ObjectStore>, Option<Path>) -> BoxFuture<'static, Result<ListResult>>
+    + Send
+    + Sync;
 
 pub struct Hooked {
     inner: Arc<dyn ObjectStore>,
@@ -32,6 +35,7 @@ pub struct Hooked {
     delete: Option<Arc<Delete>>,
     delete_stream: Option<Box<DeleteStream>>,
     list: Option<Box<List>>,
+    list_with_delimiter: Option<Box<ListWithDelimiter>>,
 }
 
 impl Hooked {
@@ -43,6 +47,7 @@ impl Hooked {
             delete: None,
             delete_stream: None,
             list: None,
+            list_with_delimiter: None,
         }
     }
     #[must_use]
@@ -114,6 +119,19 @@ impl Hooked {
         self.list = Some(Box::new(move |inner, prefix| Box::pin(hook(inner, prefix))));
         self
     }
+    /// A `list_with_delimiter` goes through `hook`.
+    #[must_use]
+    pub fn on_list_with_delimiter<F>(
+        mut self,
+        hook: impl Fn(Arc<dyn ObjectStore>, Option<Path>) -> F + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Future<Output = Result<ListResult>> + Send + 'static,
+    {
+        self.list_with_delimiter =
+            Some(Box::new(move |inner, prefix| Box::pin(hook(inner, prefix))));
+        self
+    }
 }
 
 impl std::fmt::Debug for Hooked {
@@ -181,7 +199,10 @@ impl ObjectStore for Hooked {
         }
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        self.inner.list_with_delimiter(prefix).await
+        match &self.list_with_delimiter {
+            Some(hook) => hook(self.inner.clone(), prefix.cloned()).await,
+            None => self.inner.list_with_delimiter(prefix).await,
+        }
     }
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
         self.inner.copy_opts(from, to, options).await
