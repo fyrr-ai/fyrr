@@ -507,10 +507,15 @@ else
       return 1
     }
     printf '%s\n' "$out"
-    grep -Eq 'running [1-9][0-9]* tests?' <<<"$out" || {
-      printf 'error: read_only_tests ran zero tests (writer-support leaked into reader-only build?)\n' >&2
-      return 1
-    }
+    # Each store's suite, not only some: a suite compiled out with
+    # writer-support leaking into this build would otherwise go unnoticed.
+    local suite
+    for suite in stores local dataset; do
+      grep -Eq "storage::$suite::read_only_tests::[^ ]+ \.\.\. ok\$" <<<"$out" || {
+        printf 'error: storage::%s::read_only_tests ran no test (writer-support leaked into reader-only build?)\n' "$suite" >&2
+        return 1
+      }
+    done
   }
   step "reader-only binary (normal features)" none reader_only_normal_features
 fi

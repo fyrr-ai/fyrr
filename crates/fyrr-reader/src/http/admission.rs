@@ -230,12 +230,15 @@ impl Admission {
     }
     /// Admits `subject` to a route that needs one of `roles` in the namespace
     /// this admission serves (see [`Self::grant`]). The last value says whether
-    /// that read storage.
+    /// that read storage. A `consistency: "strong"` read that arrived at
+    /// `strong` is admitted on a head read after it arrived, the one its
+    /// version check then serves, so a changed identity binds its subject.
     pub(super) async fn authorize(
         &self,
         config: &Config,
         subject: &crate::auth::AuthenticatedSubject,
         roles: &[ApiKeyRole],
+        strong: Option<tokio::time::Instant>,
     ) -> Result<
         (
             String,
@@ -246,10 +249,19 @@ impl Admission {
         ReaderError,
     > {
         let mut read = false;
-        let head = self
-            .heads
-            .read_for(&self.store, &self.root, &mut read)
-            .await?;
+        let head = match strong {
+            Some(arrived) => {
+                read = true;
+                self.heads
+                    .read_strong(&self.store, &self.root, arrived)
+                    .await?
+            }
+            None => {
+                self.heads
+                    .read_for(&self.store, &self.root, &mut read)
+                    .await?
+            }
+        };
         let now = fyrr_core::clock::now();
         self.grant(subject, roles, &config.namespace.name).await?;
         let live = head.namespace == config.namespace.name
@@ -405,14 +417,14 @@ mod tests {
             role: ApiKeyRole,
         ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
-                .authorize(&self.config, &self.subject, &[role])
+                .authorize(&self.config, &self.subject, &[role], None)
                 .await
         }
         async fn authorize(
             &self,
         ) -> Result<(String, Vec<String>, GenerationPointer, bool), ReaderError> {
             self.admission
-                .authorize(&self.config, &self.subject, &[ApiKeyRole::Read])
+                .authorize(&self.config, &self.subject, &[ApiKeyRole::Read], None)
                 .await
         }
     }

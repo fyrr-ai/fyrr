@@ -60,6 +60,25 @@ impl ApiKeyGrantCheck {
     }
 }
 
+/// What a request re-checks, reading no storage, right before any of its
+/// text leaves the process (a rerank payload, its answer): its token's expiry
+/// and, for an API key, its held grant.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestGrant {
+    pub expires: i64,
+    pub api_key: Option<ApiKeyGrantCheck>,
+}
+impl RequestGrant {
+    pub(crate) fn verify(&self) -> Result<()> {
+        if !unexpired(self.expires, fyrr_core::clock::now().timestamp()) {
+            return Err(AuthorizationUnavailable);
+        }
+        self.api_key
+            .as_ref()
+            .map_or(Ok(()), ApiKeyGrantCheck::verify)
+    }
+}
+
 /// API-key authentication state carried on an [`AuthenticatedSubject`].
 #[derive(Clone)]
 pub(crate) struct ApiKeyAuth {
@@ -90,6 +109,12 @@ pub(crate) struct AuthenticatedSubject {
     pub read_storage: bool,
 }
 impl AuthenticatedSubject {
+    pub(crate) fn request_grant(&self) -> RequestGrant {
+        RequestGrant {
+            expires: self.expires,
+            api_key: self.api_key.as_ref().and_then(|key| key.grant.clone()),
+        }
+    }
     pub(crate) fn api_key_hash(&self) -> Option<&str> {
         self.api_key.as_ref().map(|key| key.hash.as_str())
     }
@@ -375,28 +400,7 @@ impl Authenticator {
             .iter()
             .filter(|k| k.common.key_id.as_deref() == Some(kid));
         let key = matches.next().ok_or(Unauthorized)?;
-        if matches.next().is_some()
-            || !matches!(key.algorithm, AlgorithmParameters::RSA(_))
-            || key
-                .common
-                .key_algorithm
-                .is_some_and(|a| a != KeyAlgorithm::RS256)
-            || key
-                .common
-                .public_key_use
-                .as_ref()
-                .is_some_and(|u| *u != PublicKeyUse::Signature)
-            || key
-                .common
-                .key_operations
-                .as_ref()
-                .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
-        {
-            return Err(Unauthorized);
-        }
-        if let AlgorithmParameters::RSA(rsa) = &key.algorithm
-            && (rsa.n.len() < 342 || rsa.n.len() > 683 || rsa.e != "AQAB")
-        {
+        if matches.next().is_some() || !verifies_tokens(key) {
             return Err(Unauthorized);
         }
         let key = DecodingKey::from_jwk(key).map_err(|_| Unauthorized)?;
@@ -453,7 +457,9 @@ impl Authenticator {
             .await
             .map_err(|_| AuthorizationUnavailable)?;
         let keys: JwkSet = serde_json::from_slice(&bytes).map_err(|_| AuthorizationUnavailable)?;
-        if keys.keys.is_empty() || keys.keys.len() > 16 {
+        // A set with no key that can verify a token admits nobody: it is
+        // not trust, and readiness does not follow it.
+        if keys.keys.len() > 16 || !keys.keys.iter().any(verifies_tokens) {
             return Err(AuthorizationUnavailable);
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -469,6 +475,29 @@ impl Authenticator {
         }
         Ok(keys)
     }
+}
+
+/// Whether `key` can verify a token: an RS256 signature key of 2048 to 4096
+/// bits with the usual exponent.
+fn verifies_tokens(key: &jsonwebtoken::jwk::Jwk) -> bool {
+    let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
+        return false;
+    };
+    key.common
+        .key_algorithm
+        .is_none_or(|a| a == KeyAlgorithm::RS256)
+        && key
+            .common
+            .public_key_use
+            .as_ref()
+            .is_none_or(|u| *u == PublicKeyUse::Signature)
+        && key
+            .common
+            .key_operations
+            .as_ref()
+            .is_none_or(|ops| ops.contains(&KeyOperations::Verify))
+        && (342..=683).contains(&rsa.n.len())
+        && rsa.e == "AQAB"
 }
 
 /// A token is expired when `exp <= now` (RFC 7519): the one rule for the
@@ -898,6 +927,24 @@ mod refresh_tests {
             joined(waiter).await.unwrap();
         }
         assert_eq!(issuer.requests(), 3, "one fetch for all of them");
+        assert!(soon(auth.ready()).await);
+    }
+
+    /// A key set none of whose keys can verify a token is no trust: the
+    /// reader is not ready on it, and is once the issuer publishes one.
+    #[tokio::test]
+    async fn a_key_set_without_a_signature_key_is_not_ready() {
+        let issuer = Issuer::start().await;
+        let auth = issuer.authenticator();
+        let mut unusable = issuer.jwks.clone();
+        unusable["keys"][0]["use"] = serde_json::json!("enc");
+        *issuer.answer.lock().unwrap() = (200, unusable);
+        issuer.gate.add_permits(1);
+        assert!(!soon(auth.ready()).await);
+        assert_eq!(issuer.requests(), 1);
+        *issuer.answer.lock().unwrap() = (200, issuer.jwks.clone());
+        age(&auth, JWKS_VALIDITY).await;
+        issuer.gate.add_permits(1);
         assert!(soon(auth.ready()).await);
     }
 

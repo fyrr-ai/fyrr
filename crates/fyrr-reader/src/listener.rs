@@ -498,4 +498,88 @@ mod tests {
             .expect("shutdown hung past drain timeout")
             .unwrap();
     }
+
+    /// A peer that sends a request and never reads the response loses the
+    /// connection once a write makes no progress for 5 s: the response body,
+    /// and the claims it holds, are dropped and the connection slot is free.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_that_stops_reading_releases_its_response_and_slot() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Says on its channel when the response body holding it is dropped.
+        struct Dropped(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (dropped, mut dropped_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let router = Router::new().route("/ok", get(|| async { "ok" })).route(
+            "/",
+            get(move || {
+                let guard = Dropped(dropped.clone());
+                // An endless body: only the peer's reading could end it.
+                let chunks = futures::stream::unfold(guard, |guard| async move {
+                    Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(&[0; 64 * 1024])),
+                        guard,
+                    ))
+                });
+                async move { axum::body::Body::from_stream(chunks) }
+            }),
+        );
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve_bounded(
+            "test",
+            move |cx| listener.poll_accept(cx).map_ok(|(socket, _)| socket),
+            router,
+            stop.clone(),
+            1,
+            Duration::from_millis(100),
+        ));
+        let began = std::time::Instant::now();
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), dropped_rx.recv())
+            .await
+            .expect("a stalled response was held past the write timeout")
+            .unwrap();
+        assert!(
+            began.elapsed() >= Duration::from_secs(4),
+            "the stalled response was dropped before the write timeout ({:?})",
+            began.elapsed()
+        );
+        // The one connection slot is free again (its permit drops just after
+        // the body, so a request that raced it is told busy).
+        let mut raw = Vec::new();
+        for _ in 0..20 {
+            let mut next = tokio::net::TcpStream::connect(addr).await.unwrap();
+            next.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            raw.clear();
+            tokio::time::timeout(Duration::from_secs(10), next.read_to_end(&mut raw))
+                .await
+                .expect("the next connection was not served")
+                .unwrap();
+            if !raw.starts_with(b"HTTP/1.1 503") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            raw.starts_with(b"HTTP/1.1 200 OK"),
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
+        drop(stalled);
+        stop.cancel();
+        task.await.unwrap();
+    }
 }

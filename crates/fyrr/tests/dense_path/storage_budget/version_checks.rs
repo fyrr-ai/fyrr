@@ -462,6 +462,25 @@ async fn a_strong_read_checks_the_head_and_never_answers_from_a_held_view() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(publication(&body), second);
 
+    // An identity committed alone: the held head names the old identity, and
+    // a strong read is admitted on the head it reads, which names the new one.
+    std::fs::write(
+        &config,
+        text.replace_exactly(
+            "readers=['usr:budget']",
+            "readers=['usr:budget', 'grp:budget']",
+            1,
+        ),
+    )
+    .unwrap();
+    with_budget_key(&config, &["writer", "commit"], &key);
+    let (status, body, _) = ask(Some("strong")).await;
+    assert_eq!(status, 200, "{body}");
+    let mark = seen.len();
+    let (status, body, _) = ask(Some("strong")).await;
+    assert_eq!(status, 200, "{body}");
+    within("a strong read", phase(mark), 0, STRONG_HEAD_READS);
+
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     reader.stop().await;
     std::fs::remove_dir_all(root).unwrap();

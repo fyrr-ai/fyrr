@@ -94,6 +94,7 @@ pub(super) fn prepare_version(
     reader: Option<&PreparedReader>,
     trigger: Trigger,
     cancel_warm: CancellationToken,
+    held: Option<Arc<fyrr_core::publication::ServingHead>>,
 ) -> VersionPreparation {
     let context = context.clone();
     let current = reader.map(|r| {
@@ -126,8 +127,13 @@ pub(super) fn prepare_version(
             let root = context.control_root.clone();
             let store = context.mirror.wrap("control", store);
             // A version check, a refresh and SIGHUP read the head here; the
-            // authorization checks of requests see what they saw.
-            let head = context.head_cache.read_fresh(store.as_ref(), &root).await?;
+            // authorization checks of requests see what they saw. A check for
+            // strong reads uses the head their admission read after they
+            // arrived.
+            let head = match held {
+                Some(head) => head,
+                None => context.head_cache.read_fresh(store.as_ref(), &root).await?,
+            };
             let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
             if let Some((sequence, _, committed, pin, (publication_id, incarnation))) = &current {
                 let replaced =

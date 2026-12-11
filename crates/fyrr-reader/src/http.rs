@@ -760,7 +760,9 @@ async fn authenticate_mcp(
                     .grant(&subject, needs.also, &config.namespace.name)
                     .await?;
             }
-            admission.authorize(config, &subject, needs.roles).await
+            admission
+                .authorize(config, &subject, needs.roles, strong.then_some(arrived))
+                .await
         })
         .await?
         .map_err(refuse)
@@ -1212,12 +1214,16 @@ async fn refresh(State(state): State<Arc<HttpState>>, request: Request) -> Respo
         return response;
     }
     *refresh = Some(Instant::now());
-    if !state.config.identity.api_keys.is_empty() {
-        let _ = state.admission.refresh_api_keys().await;
-    }
-    match state.service.refresh().await {
-        Ok(p) => axum::Json(p).into_response(),
-        Err(code) => error(StatusCode::SERVICE_UNAVAILABLE, code),
+    // The namespace is refreshed even when the published keys could not be
+    // read, and either failure is the answer: a 200 says both are current.
+    let keys = if state.config.identity.api_keys.is_empty() {
+        Ok(())
+    } else {
+        state.admission.refresh_api_keys().await
+    };
+    match (state.service.refresh().await, keys) {
+        (Ok(p), Ok(())) => axum::Json(p).into_response(),
+        (Err(code), _) | (Ok(_), Err(code)) => error(StatusCode::SERVICE_UNAVAILABLE, code),
     }
 }
 /// The listener and the SIGTERM stream of a reader that waited for its
@@ -1576,7 +1582,7 @@ pub(crate) async fn serve_connection(
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     let _permit = permit;
-    let io = hyper_util::rt::TokioIo::new(socket);
+    let io = hyper_util::rt::TokioIo::new(WriteStall::new(socket));
     let service = hyper_util::service::TowerToHyperService::new(router);
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
@@ -1592,6 +1598,95 @@ pub(crate) async fn serve_connection(
     }
     connection.as_mut().graceful_shutdown();
     let _ = connection.await;
+}
+
+/// A connection whose writes fail with `TimedOut` once one makes no progress
+/// for `IO_TIMEOUT`: a peer that stops reading its response cannot hold the
+/// response's claims (admission slot, memory) or the connection permit past
+/// that, as hyper bounds only the header read.
+struct WriteStall<S> {
+    socket: S,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteStall<S> {
+    fn new(socket: S) -> Self {
+        Self {
+            socket,
+            stalled: None,
+        }
+    }
+
+    /// `poll`, or `TimedOut` once writes have been pending for `IO_TIMEOUT`.
+    fn progress<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        poll: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(IO_TIMEOUT)));
+        match stalled.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()))
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteStall<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteStall<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_write(cx, buf);
+        self.progress(cx, poll)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_write_vectored(cx, bufs);
+        self.progress(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.socket.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_flush(cx);
+        self.progress(cx, poll)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let poll = std::pin::Pin::new(&mut self.socket).poll_shutdown(cx);
+        self.progress(cx, poll)
+    }
 }
 
 async fn timeout_at<T>(

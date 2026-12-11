@@ -651,12 +651,26 @@ impl Scheduler {
         job.strong && !self.checked.is_some_and(|at| at >= job.timing.arrived)
     }
     fn prepare(&mut self, trigger: Trigger) {
-        self.check_started = Instant::now();
+        // The admission of a strong read read the head after the read arrived
+        // (`HeadCache::read_strong`) and bound its subject to that head's
+        // identity: the check uses that head, and starts when its read did, so
+        // a strong read admitted on it is answered from it.
+        let strong = self
+            .pending
+            .iter()
+            .filter(|job| self.unchecked(job))
+            .map(|job| job.timing.arrived)
+            .max();
+        let held = strong.and_then(|since| self.context.head_cache.held_since(since));
+        self.check_started = held
+            .as_ref()
+            .map_or_else(Instant::now, |(started, _)| *started);
         self.preparation = Some(prepare_version(
             &self.context,
             self.template.as_ref(),
             trigger,
             self.warm_cancel.clone(),
+            held.map(|(_, head)| head),
         ));
     }
     fn dispatch(&mut self, now: Instant) {
@@ -1442,6 +1456,7 @@ mod accounting_tests {
             scheduler.template.as_ref(),
             Trigger::Reload,
             CancellationToken::new(),
+            None,
         )
         .await;
         assert!(matches!(prepared, Ok(Err(_))), "{prepared:?}");
