@@ -356,52 +356,61 @@ impl Preparation<'_> {
                     },
                 )));
             let mut to_put = Vec::new();
-            for (object, body) in run.iter().zip(bodies) {
-                let stamp = stamp(object)?;
-                let path = object.location.clone();
-                let (held, put_stamp) = match body {
-                    Body::Failed(error) => return Err(error),
-                    Body::Kept((old, held)) => {
-                        if old != stamp {
-                            return Err(WriterError::RestoreHistoryIdentityChanged);
+            let step: Result<()> = (|| {
+                for (object, body) in run.iter().zip(bodies) {
+                    let stamp = stamp(object)?;
+                    let path = object.location.clone();
+                    let (held, put_stamp) = match body {
+                        Body::Failed(error) => return Err(error),
+                        Body::Kept((old, held)) => {
+                            if old != stamp {
+                                return Err(WriterError::RestoreHistoryIdentityChanged);
+                            }
+                            (held, None)
                         }
-                        (held, None)
+                        // One that does not parse is attributed by the chain that
+                        // names it: the worker of that source fails when it walks it.
+                        Body::Read(Err(fyrr_reader::storage::StorageError::PublicationInvalid)) => {
+                            continue;
+                        }
+                        Body::Read(Err(error)) => return Err(error.into()),
+                        Body::Read(Ok(held)) => {
+                            let put_stamp = (object.e_tag.is_some() || object.version.is_some())
+                                .then_some(stamp);
+                            (held, put_stamp)
+                        }
+                    };
+                    if held.value.namespace != self.config.namespace.name {
+                        return Err(WriterError::EnvelopeNamespaceInvalid);
                     }
-                    // One that does not parse is attributed by the chain that
-                    // names it: the worker of that source fails when it walks it.
-                    Body::Read(Err(fyrr_reader::storage::StorageError::PublicationInvalid)) => {
-                        continue;
+                    if held.value.source_id == self.source.id {
+                        if let EnvelopePayload::Content(payload) = &held.value.payload {
+                            let bytes = content_bytes_of(payload);
+                            listed.insert(path.as_ref().to_owned());
+                            own_content.push((
+                                path.clone(),
+                                held.value.envelope_id.clone(),
+                                held.value.previous.clone(),
+                                bytes,
+                                object.size,
+                            ));
+                        } else if held.value.kind != SyncKind::Members {
+                            source_pending = true;
+                        }
                     }
-                    Body::Read(Err(error)) => return Err(error.into()),
-                    Body::Read(Ok(held)) => {
-                        let put_stamp =
-                            (object.e_tag.is_some() || object.version.is_some()).then_some(stamp);
-                        (held, put_stamp)
+                    if let Some(stamp) = put_stamp {
+                        to_put.push((path, stamp, held));
                     }
-                };
-                if held.value.namespace != self.config.namespace.name {
-                    return Err(WriterError::EnvelopeNamespaceInvalid);
                 }
-                if held.value.source_id == self.source.id {
-                    if let EnvelopePayload::Content(payload) = &held.value.payload {
-                        let bytes = content_bytes_of(payload);
-                        listed.insert(path.as_ref().to_owned());
-                        own_content.push((
-                            path.clone(),
-                            held.value.envelope_id.clone(),
-                            held.value.previous.clone(),
-                            bytes,
-                            object.size,
-                        ));
-                    } else if held.value.kind != SyncKind::Members {
-                        source_pending = true;
-                    }
-                }
-                if let Some(stamp) = put_stamp {
-                    to_put.push((path, stamp, held));
-                }
-            }
-            if !to_put.is_empty() {
+                Ok(())
+            })();
+            // Persist identity evidence for every valid envelope already
+            // processed in listing order even if a later envelope in the run
+            // failed, so subsequent kinds in the same command still detect
+            // overwrites of earlier envelopes.
+            let flush = if to_put.is_empty() {
+                Ok(())
+            } else {
                 index.batch(|batch| {
                     for (path, stamp, held) in &to_put {
                         batch.put(
@@ -411,8 +420,10 @@ impl Preparation<'_> {
                         )?;
                     }
                     Ok(())
-                })?;
-            }
+                })
+            };
+            step?;
+            flush?;
         }
         Ok((own_content, listed, source_pending))
     }
@@ -641,7 +652,7 @@ mod tests {
         );
         let (store, namespace) = fyrr_reader::storage::namespace_store(&config).unwrap();
         let path = namespace.clone().join("envelopes").join("written.json");
-        let second = namespace.join("envelopes").join("written-2.json");
+        let second = namespace.clone().join("envelopes").join("written-2.json");
         let put = |target: &Path| {
             rt.block_on(store.put(target, fyrr_core::write_contract(&envelope).into()))
                 .unwrap()
@@ -663,6 +674,35 @@ mod tests {
         );
         assert!(cache.index(&config).unwrap().is_valid());
         drop(cache);
+
+        // When a later envelope in the same run fails, earlier envelopes'
+        // identity evidence is still persisted so a later scan catches
+        // overwrites of those earlier envelopes.
+        let bad = namespace.join("envelopes").join("z-bad.json");
+        let mut wrong_ns = envelope.clone();
+        wrong_ns.namespace = "other".into();
+        wrong_ns.envelope_id = fyrr_core::envelope::leased_envelope_id(
+            &wrong_ns.namespace,
+            &wrong_ns.source_id,
+            wrong_ns.kind,
+            wrong_ns.sequence,
+            wrong_ns.rejection_generation,
+            wrong_ns.cursor.start.as_deref(),
+            wrong_ns.lease_generation,
+        );
+        rt.block_on(store.put(&bad, fyrr_core::write_contract(&wrong_ns).into()))
+            .unwrap();
+        let mut partial_cache = CommandCache::default();
+        assert_eq!(
+            preparation.scan(&mut partial_cache, &head).err(),
+            Some(WriterError::EnvelopeNamespaceInvalid)
+        );
+        put(&path);
+        assert_eq!(
+            preparation.scan(&mut partial_cache, &head).err(),
+            Some(WriterError::RestoreHistoryIdentityChanged)
+        );
+        drop(partial_cache);
         rt.block_on(lease.release()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }

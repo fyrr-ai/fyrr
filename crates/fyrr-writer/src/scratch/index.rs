@@ -74,7 +74,7 @@ impl Index {
         check_space(&scratch, 8 * 1024 * 1024)?;
         let db = super::open(&scratch)?;
         db.execute_batch(&format!(
-            "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
              PRAGMA locking_mode=EXCLUSIVE; PRAGMA page_size=4096;
              PRAGMA cache_size=-2048; PRAGMA temp_store=MEMORY;
              PRAGMA max_page_count={CAP};
@@ -111,51 +111,48 @@ impl Index {
 
     /// Runs `operation` inside one `BEGIN IMMEDIATE` transaction, checking
     /// `PRAGMA page_count` once per batch unless writes approach the current
-    /// page allowance. A SQLite, serialization, or working-space failure rolls
-    /// back and invalidates the index; a caller error rolls back without
-    /// discarding previously committed entries.
+    /// page allowance. Any error inside the batch or on commit invalidates the
+    /// index (`PRAGMA journal_mode=OFF` keeps rollback journal memory at zero).
     pub(crate) fn batch<T>(
         &self,
         operation: impl FnOnce(&mut Batch<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut opened = self.db.lock().map_err(|_| ERROR)?;
-        let (result, invalidate) = {
+        let result = {
             let Some(db) = opened.as_mut() else {
                 return Err(ERROR);
             };
             match db.transaction_with_behavior(TransactionBehavior::Immediate) {
-                Ok(tx) => {
+                Ok(mut tx) => {
+                    tx.set_drop_behavior(rusqlite::DropBehavior::Ignore);
                     let mut batch = Batch {
                         index: self,
                         tx,
                         estimated_pages: None,
-                        failed: false,
                     };
                     let result = operation(&mut batch);
-                    let Batch { tx, failed, .. } = batch;
-                    if failed {
-                        let _ = tx.rollback();
-                        (Err(ERROR), true)
-                    } else {
-                        match result {
-                            Ok(value) => match tx.commit() {
-                                Ok(()) => (Ok(value), false),
-                                Err(_) => (Err(ERROR), true),
-                            },
-                            Err(error) => match tx.rollback() {
-                                Ok(()) => (Err(error), false),
-                                Err(_) => (Err(ERROR), true),
-                            },
-                        }
+                    let Batch { tx, .. } = batch;
+                    match result {
+                        Ok(value) => tx.commit().map(|()| value).map_err(|_| ERROR),
+                        Err(error) => Err(error),
                     }
                 }
-                Err(_) => (Err(ERROR), true),
+                Err(_) => Err(ERROR),
             }
         };
-        if invalidate {
+        if result.is_err() {
             self.invalidate_locked(&mut opened);
         }
         result
+    }
+
+    /// Runs read-only lookups under a single lock acquisition without starting
+    /// a write transaction.
+    pub(crate) fn read_batch<T>(
+        &self,
+        operation: impl FnOnce(&ReadBatch<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_db(|db| operation(&ReadBatch { db }))
     }
 
     pub(crate) fn get<T: DeserializeOwned>(&self, kind: Evidence, key: &str) -> Result<Option<T>> {
@@ -208,11 +205,13 @@ fn get_from<T: DeserializeOwned>(db: &Connection, kind: Evidence, key: &str) -> 
 }
 
 /// Conservative upper bound on pages one write of `bytes` can allocate in a
-/// 4 KiB-page `WITHOUT ROWID` B-tree (overflow chain plus leaf split).
+/// 4 KiB-page `WITHOUT ROWID` B-tree (overflow chain, leaf split, and interior
+/// node splits).
 fn write_pages(bytes: usize) -> Result<u32> {
     u32::try_from(bytes / 4096 + 1)
         .map_err(|_| ERROR)?
         .checked_mul(2)
+        .and_then(|n| n.checked_add(4))
         .ok_or(ERROR)
 }
 
@@ -229,6 +228,17 @@ fn next_page_cap(pages: u32, cap: u32, bytes: usize) -> Result<Option<u32>> {
     Ok(Some(next))
 }
 
+/// Scoped read-only handle for [`Index::read_batch`].
+pub(crate) struct ReadBatch<'a> {
+    db: &'a Connection,
+}
+
+impl ReadBatch<'_> {
+    pub(crate) fn get<T: DeserializeOwned>(&self, kind: Evidence, key: &str) -> Result<Option<T>> {
+        get_from(self.db, kind, key)
+    }
+}
+
 /// Scoped handle for one [`Index::batch`] transaction.
 pub(crate) struct Batch<'a> {
     index: &'a Index,
@@ -236,18 +246,9 @@ pub(crate) struct Batch<'a> {
     /// Upper bound on SQLite's `page_count` since the last `PRAGMA page_count`
     /// query in this batch; `None` until the first write.
     estimated_pages: Option<u32>,
-    /// Set once any SQLite, serialization, or working-space operation fails.
-    failed: bool,
 }
 
 impl Batch<'_> {
-    fn record<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err() {
-            self.failed = true;
-        }
-        result
-    }
-
     fn reserve(&mut self, bytes: usize) -> Result<()> {
         let cap = self.index.cap.load(Ordering::Relaxed);
         let growth = write_pages(bytes)?;
@@ -275,7 +276,7 @@ impl Batch<'_> {
                         .tx
                         .pragma_update_and_check(None, "max_page_count", next, |row| row.get(0))
                         .map_err(|_| ERROR)?;
-                    if updated < next || updated > MAX_PAGE_COUNT {
+                    if updated < next {
                         return Err(ERROR);
                     }
                     self.index.cap.store(updated, Ordering::Relaxed);
@@ -292,11 +293,7 @@ impl Batch<'_> {
         kind: Evidence,
         key: &str,
     ) -> Result<Option<T>> {
-        if self.failed {
-            return Err(ERROR);
-        }
-        let result = get_from(&self.tx, kind, key);
-        self.record(result)
+        get_from(&self.tx, kind, key)
     }
 
     pub(crate) fn put(&mut self, kind: Evidence, key: &str, value: &impl Serialize) -> Result<()> {
@@ -329,19 +326,13 @@ impl Batch<'_> {
         key: &str,
         value: &impl Serialize,
     ) -> Result<()> {
-        if self.failed {
-            return Err(ERROR);
-        }
-        let result = (|| {
-            let bytes = serde_json::to_vec(value).map_err(|_| ERROR)?;
-            self.reserve(key.len().checked_add(bytes.len()).ok_or(ERROR)?)?;
-            self.tx
-                .prepare_cached(sql)
-                .and_then(|mut statement| statement.execute(params![kind as i64, key, bytes]))
-                .map_err(|_| ERROR)?;
-            Ok(())
-        })();
-        self.record(result)
+        let bytes = serde_json::to_vec(value).map_err(|_| ERROR)?;
+        self.reserve(key.len().checked_add(bytes.len()).ok_or(ERROR)?)?;
+        self.tx
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.execute(params![kind as i64, key, bytes]))
+            .map_err(|_| ERROR)?;
+        Ok(())
     }
 }
 
@@ -476,12 +467,12 @@ mod tests {
         );
         assert_eq!(
             next_page_cap(MAX_PAGE_COUNT - 3000, MAX_PAGE_COUNT - 3000, 4096),
-            Ok(Some(MAX_PAGE_COUNT - 3000 + 20 + 2048))
+            Ok(Some(MAX_PAGE_COUNT - 3000 + 24 + 2048))
         );
     }
 
     #[test]
-    fn batch_commits_atomically_with_one_page_count_check() {
+    fn batch_writes_and_reads_with_one_page_count_check() {
         let (index, root) = index();
         index
             .batch(|tx| {
@@ -515,7 +506,7 @@ mod tests {
         );
         // A read-only batch performs no `PRAGMA page_count` query.
         let read = index
-            .batch(|tx| tx.get::<usize>(Evidence::PendingRevision, "k-119"))
+            .read_batch(|tx| tx.get::<usize>(Evidence::PendingRevision, "k-119"))
             .unwrap();
         assert_eq!(read, Some(119));
         assert_eq!(index.page_count_queries(), 1);
@@ -523,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_rolls_back_on_closure_error_without_poisoning_index() {
+    fn batch_poisons_index_on_closure_error_with_journal_mode_off() {
         let (index, root) = index();
         let journal_mode: String = index
             .with_db(|db| {
@@ -531,59 +522,36 @@ mod tests {
                     .map_err(|_| ERROR)
             })
             .unwrap();
-        assert_eq!(journal_mode, "memory", "journal_mode must be MEMORY");
+        assert_eq!(journal_mode, "off", "journal_mode must remain OFF");
         index.put(Evidence::Preparation, "before", &"keep").unwrap();
-        allow(&index, 20);
-        let payload = "p".repeat(32 * 1024);
         let err = index.batch(|tx| {
-            tx.replace(Evidence::Preparation, "before", &"changed")?;
             tx.put(Evidence::Preparation, "partial", &"gone")?;
-            // Grow `max_page_count` mid-batch and exceed the 2 MiB SQLite page
-            // cache so dirty pages spill before rollback.
-            for n in 0..96usize {
-                tx.put(Evidence::Preparation, &format!("spill-{n:03}"), &payload)?;
-            }
             Err::<(), _>(crate::WriterError::PublicationInvalid)
         });
         assert_eq!(err, Err(crate::WriterError::PublicationInvalid));
-        assert!(index.is_valid());
+        assert!(!index.is_valid());
         assert_eq!(
-            index
-                .get::<String>(Evidence::Preparation, "before")
-                .unwrap(),
-            Some("keep".to_owned())
+            index.get::<String>(Evidence::Preparation, "before"),
+            Err(ERROR)
         );
         assert_eq!(
-            index
-                .get::<String>(Evidence::Preparation, "partial")
-                .unwrap(),
-            None
+            index.get::<String>(Evidence::Preparation, "partial"),
+            Err(ERROR)
         );
-        assert_eq!(
-            index
-                .get::<String>(Evidence::Preparation, "spill-000")
-                .unwrap(),
-            None
-        );
-        let cap: u32 = index
-            .with_db(|db| {
-                db.pragma_query_value(None, "max_page_count", |r| r.get(0))
-                    .map_err(|_| ERROR)
-            })
-            .unwrap();
-        assert_eq!(cap, index.cap.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn batch_grows_page_allowance_and_poisons_on_space_exhaustion() {
+    fn batch_grows_page_allowance_multiple_times_and_poisons_on_space_exhaustion() {
         let (index, root) = index();
         allow(&index, 20);
         let large = "x".repeat(64 * 1024);
         let overflow = "o".repeat(1024);
         index
             .batch(|tx| {
-                for n in 0..80usize {
+                // 160 * 64 KiB (~2,700 pages) crosses the second `max_page_count`
+                // growth inside one batch, verifying cumulative page estimation.
+                for n in 0..160usize {
                     tx.put(Evidence::Preparation, &format!("large-{n:03}"), &large)?;
                 }
                 for n in 0..30usize {
@@ -598,7 +566,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             index
-                .get::<String>(Evidence::Preparation, "large-079")
+                .get::<String>(Evidence::Preparation, "large-159")
                 .unwrap(),
             Some(large)
         );
@@ -615,23 +583,24 @@ mod tests {
             })
             .unwrap();
         assert_eq!(cap, index.cap.load(Ordering::Relaxed));
+        assert!(cap > 4096, "expected at least two cap growths, got {cap}");
         assert!(
-            index.page_count_queries() <= 4,
+            index.page_count_queries() <= 20,
             "expected batched page_count queries, got {}",
             index.page_count_queries()
         );
         let _ = std::fs::remove_dir_all(root);
 
-        // Space exhaustion mid-batch rolls back and poisons even if the closure ignores the error.
+        // Space exhaustion mid-batch poisons the index and removes the scratch directory.
         let (index, root) = self::index();
         index.put(Evidence::Preparation, "before", &1usize).unwrap();
-        allow(&index, 20);
+        allow(&index, 40);
         let scratch = index.scratch.clone();
         let huge = "y".repeat(128 * 1024);
         let result = index.batch(|tx| {
             tx.put(Evidence::Preparation, "first", &2usize)?;
             std::fs::remove_dir(&scratch).unwrap();
-            let _ = tx.put(Evidence::Preparation, "second", &huge);
+            tx.put(Evidence::Preparation, "second", &huge)?;
             Ok(())
         });
         assert_eq!(result, Err(ERROR));

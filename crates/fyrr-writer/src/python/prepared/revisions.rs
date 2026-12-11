@@ -321,7 +321,7 @@ async fn overlay_revisions(
     }
     let index = pending.summary().await?;
     if !roots.is_empty() {
-        index.batch(|batch| {
+        index.read_batch(|batch| {
             for root in roots {
                 if let Some((sequence, revision, _)) =
                     batch.get::<Summary>(Evidence::PendingRevision, root)?
@@ -653,7 +653,7 @@ mod tests {
             );
             assert!(
                 pending.summary().await.unwrap().page_count_queries() <= 1,
-                "round {round}: expected at most one page_count query for one run"
+                "round {round}: expected at most one page_count query for this small run"
             );
         };
         // A replacement of ten rows, then presence alone of the same revision:
