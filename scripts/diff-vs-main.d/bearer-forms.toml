@@ -2,7 +2,9 @@
 # the writer's administration. Each header form, and each key by role, namespace
 # prefix and length, goes to every route that takes an API key or an operator
 # token: the answer, its WWW-Authenticate, Retry-After and Content-Type, and
-# the writer's storage requests, all main's. #989 settled the header forms on
+# the writer's storage requests, all main's except that `/admin/status` now
+# answers `ErrorBody` (`{"error":"unauthorized"}`) and `application/json`
+# instead of SCIM envelopes (#1110 item 6). #989 settled the header forms on
 # the writer: a scheme in any case is a bearer, and a second Authorization
 # header is none. Every route takes a token of at most 16 KiB (#1114), and the
 # administration checks it before it takes capacity or reads the keys: a
@@ -102,132 +104,8 @@ why = "the refresh answer reports the process's memory and the bytes it has read
 
 
 [[expect]]
-match = '^write API: key write_long \| status: 400 -> 401$'
-why = "#1114: every route of the writer takes a bearer of at most 16 KiB, as the reader: the write API refuses a published key of 17,009 bytes with 401"
-required = true
-
-[[expect]]
-match = '^write API: key write_long \| answer\.error: "empty_request" -> "unauthorized"$'
-why = "#1114: the write API refuses a published key of 17,009 bytes as unauthorized"
-required = true
-
-[[expect]]
-match = '^write API: key write_long \| headers\.www-authenticate: null -> "Bearer"$'
-why = "#1114: the refusal of a published key of 17,009 bytes asks for a bearer"
-required = true
-
-[[expect]]
-match = '^write API: key write_long \| requests? (GET ok|by kind GET) api-keys\.json: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 17,009 bytes before it reads the published keys"
-required = true
-
-[[expect]]
-match = '^write API: key write_long \| requests? (GET ok|by kind GET) head\.json: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 17,009 bytes before it reads the head"
-required = true
-
-[[expect]]
-match = '^write API: key write_long \| requests? (GET ok|by kind GET) policy(/1-\{hex\}\.json)?: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 17,009 bytes before it reads the policy"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| status: 400 -> 401$'
-why = "#1114: every route of the writer takes a bearer of at most 16 KiB, as the reader: the write API refuses a published key of 16,385 bytes with 401"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| answer\.error: "empty_request" -> "unauthorized"$'
-why = "#1114: the write API refuses a published key of 16,385 bytes as unauthorized"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| headers\.www-authenticate: null -> "Bearer"$'
-why = "#1114: the refusal of a published key of 16,385 bytes asks for a bearer"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| requests? (GET ok|by kind GET) api-keys\.json: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 16,385 bytes before it reads the published keys"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| requests? (GET ok|by kind GET) head\.json: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 16,385 bytes before it reads the head"
-required = true
-
-[[expect]]
-match = '^write API: key b16385 \| requests? (GET ok|by kind GET) policy(/1-\{hex\}\.json)?: 1 -> 0$'
-why = "#1114: the write API refuses a published key of 16,385 bytes before it reads the policy"
-required = true
-
-[[expect]]
-match = '^admin patch: key admin_long \| status: 401 -> 200$'
-why = "#1114: the administration takes a bearer of up to 16 KiB, as the reader: the patch admits the admin key admin_long"
-required = true
-
-[[expect]]
-match = '^admin patch: key admin_long \| (answer\.changed: - -> false|answer\.error: "unauthorized" -> -|answer\.namespace: - -> "diff-fixture"|answer\.read_only: - -> false|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) (api-keys\.json: 0 -> 1|head\.json: 0 -> 3|policy(/1-\{hex\}\.json)?: 0 -> 1)|requests? (PUT ok|by kind PUT) head\.json: 0 -> 2)$'
-why = "#1114: the admitted patch with admin_long answers the namespace's state and publishes the head"
-
-[[expect]]
-match = '^admin delete: key admin_long \| status: 401 -> 400$'
-why = "#1114: the delete admits the admin key admin_long and then refuses the body that names another namespace"
-required = true
-
-[[expect]]
-match = '^admin delete: key admin_long \| (answer\.error: "unauthorized" -> "body_invalid"|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) api-keys\.json: 0 -> 1)$'
-why = "#1114: the delete with admin_long reads the published keys and refuses the body"
-
-[[expect]]
-match = '^admin patch: key b8193 \| status: 401 -> 200$'
-why = "#1114: the administration takes a bearer of up to 16 KiB, as the reader: the patch admits the admin key b8193"
-required = true
-
-[[expect]]
-match = '^admin patch: key b8193 \| (answer\.changed: - -> false|answer\.error: "unauthorized" -> -|answer\.namespace: - -> "diff-fixture"|answer\.read_only: - -> false|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) (api-keys\.json: 0 -> 1|head\.json: 0 -> 3|policy(/1-\{hex\}\.json)?: 0 -> 1)|requests? (PUT ok|by kind PUT) head\.json: 0 -> 2)$'
-why = "#1114: the admitted patch with b8193 answers the namespace's state and publishes the head"
-
-[[expect]]
-match = '^admin delete: key b8193 \| status: 401 -> 400$'
-why = "#1114: the delete admits the admin key b8193 and then refuses the body that names another namespace"
-required = true
-
-[[expect]]
-match = '^admin delete: key b8193 \| (answer\.error: "unauthorized" -> "body_invalid"|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) api-keys\.json: 0 -> 1)$'
-why = "#1114: the delete with b8193 reads the published keys and refuses the body"
-
-[[expect]]
-match = '^admin patch: key b16384 \| status: 401 -> 200$'
-why = "#1114: the administration takes a bearer of up to 16 KiB, as the reader: the patch admits the admin key b16384"
-required = true
-
-[[expect]]
-match = '^admin patch: key b16384 \| (answer\.changed: - -> false|answer\.error: "unauthorized" -> -|answer\.namespace: - -> "diff-fixture"|answer\.read_only: - -> false|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) (api-keys\.json: 0 -> 1|head\.json: 0 -> 3|policy(/1-\{hex\}\.json)?: 0 -> 1)|requests? (PUT ok|by kind PUT) head\.json: 0 -> 2)$'
-why = "#1114: the admitted patch with b16384 answers the namespace's state and publishes the head"
-
-[[expect]]
-match = '^admin delete: key b16384 \| status: 401 -> 400$'
-why = "#1114: the delete admits the admin key b16384 and then refuses the body that names another namespace"
-required = true
-
-[[expect]]
-match = '^admin delete: key b16384 \| (answer\.error: "unauthorized" -> "body_invalid"|headers\.www-authenticate: "Bearer" -> null|requests? (GET ok|by kind GET) api-keys\.json: 0 -> 1)$'
-why = "#1114: the delete with b16384 reads the published keys and refuses the body"
-
-[[expect]]
-match = '^admin patch: a 9000-byte key \| requests? (GET ok|by kind GET) api-keys\.json: 0 -> 1$'
-why = "#1114: a 9,000-byte token is within the bound, so the admin patch judges it against the published keys"
-required = true
-
-[[expect]]
-match = '^admin delete: a 9000-byte key \| requests? (GET ok|by kind GET) api-keys\.json: 0 -> 1$'
-why = "#1114: a 9,000-byte token is within the bound, so the admin delete judges it against the published keys"
-required = true
-
-[[expect]]
-match = '^(warm up|reader query: [^|]+) \| answer\.metadata\.telemetry\.(s3_bytes: 2002 -> 2004|stage_s3_bytes\.(admission|output_authorization): 1001 -> 1002)$'
-why = "#1114: each of the three admin patches now admitted takes the namespace lease, before the reader starts, so the head every reader step reads holds lease epoch 12 instead of 9, one byte longer"
+match = '^writer operator: [^|]+ \| (headers\.content-type: "application/scim\+json" -> "application/json"|answer\.detail: "Request could not be applied" -> -|answer\.error: - -> "unauthorized"|answer\.schemas: \["urn:ietf:params:scim:api:messages:2\.0:Error"\] -> -|answer\.status: "401" -> -)$'
+why = "#1110 item 6: /admin/* answers ErrorBody and application/json instead of SCIM envelopes"
 
 [[step]]
 name = "publish the keys"

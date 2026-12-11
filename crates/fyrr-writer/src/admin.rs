@@ -252,6 +252,22 @@ async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Respo
     response
 }
 
+/// Whether `request` exceeds the path (4096 B) or `If-Match`/`Idempotency-Key`
+/// (256 B) bounds enforced before routing `/admin/*` and `/scim/v2/*`.
+fn bounds_exceeded(request: &Request) -> bool {
+    request.uri().path().len() > 4096
+        || request
+            .headers()
+            .get(header::IF_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.len() > 256)
+        || request
+            .headers()
+            .get("idempotency-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.len() > 256)
+}
+
 async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
     // `/v1/namespaces/{namespace}` only: `/documents` below it is the write API.
@@ -280,6 +296,9 @@ async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
         let Ok(_permit) = state.capacity.clone().try_acquire_owned() else {
             return ApiError::BUSY.response();
         };
+        if bounds_exceeded(&request) {
+            return ApiError(400, "invalid_argument").response();
+        }
         return match (path.as_str(), request.method()) {
             ("/admin/status", &axum::http::Method::GET) => {
                 match crate::envelopes::status(&state.config).await {
@@ -287,7 +306,12 @@ async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
                     Err(e) => ApiError::from(e).response(),
                 }
             }
-            ("/admin/status", _) => ApiError::METHOD_NOT_ALLOWED.response(),
+            ("/admin/status", _) => {
+                let mut res = ApiError::METHOD_NOT_ALLOWED.response();
+                res.headers_mut()
+                    .insert(header::ALLOW, header::HeaderValue::from_static("GET"));
+                res
+            }
             _ => ApiError::NOT_FOUND.response(),
         };
     }
@@ -310,6 +334,9 @@ async fn process_scim(
     tail: String,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response {
+    if bounds_exceeded(&request) {
+        return failed(None, ScimError::new(400, "invalidSyntax"));
+    }
     let method = request.method().as_str().to_owned();
     let uri = request.uri().clone();
     let version = request
@@ -322,12 +349,6 @@ async fn process_scim(
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    if request.uri().path().len() > 4096
-        || version.as_ref().is_some_and(|v| v.len() > 256)
-        || idempotency.as_ref().is_some_and(|v| v.len() > 256)
-    {
-        return failed(None, ScimError::new(400, "invalidSyntax"));
-    }
     if method == "GET"
         && let Some(response) = discovery(&tail)
     {
@@ -780,11 +801,14 @@ mod tests {
             write: None,
             keys: PublishedKeys::default(),
         });
-        let send = |method: &str, path: &str, token: Option<&str>| {
+        let send = |method: &str, path: &str, token: Option<&str>, extra: Option<(&str, &str)>| {
             let state = state.clone();
             let mut builder = axum::http::Request::builder().method(method).uri(path);
             if let Some(token) = token {
                 builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some((name, val)) = extra {
+                builder = builder.header(name, val);
             }
             let req = builder.body(axum::body::Body::empty()).unwrap();
             async move {
@@ -799,19 +823,25 @@ mod tests {
                 let content_type = header_str(header::CONTENT_TYPE);
                 let www_auth = header_str(header::WWW_AUTHENTICATE);
                 let retry_after = header_str(header::RETRY_AFTER);
+                let allow = header_str(header::ALLOW);
                 let bytes = axum::body::to_bytes(res.into_body(), 64 * 1024)
                     .await
                     .unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
-                (status, content_type, www_auth, retry_after, body)
+                (status, content_type, www_auth, retry_after, allow, body)
             }
         };
-        let api = |status: u16, code: &str, www: Option<&str>, retry: Option<&str>| {
+        let api = |status: u16,
+                   code: &str,
+                   www: Option<&str>,
+                   retry: Option<&str>,
+                   allow: Option<&str>| {
             (
                 status,
                 Some("application/json".into()),
                 www.map(str::to_owned),
                 retry.map(str::to_owned),
+                allow.map(str::to_owned),
                 json!({"error": code}),
             )
         };
@@ -821,6 +851,7 @@ mod tests {
                 Some("application/scim+json".into()),
                 www.map(str::to_owned),
                 None,
+                None,
                 json!({
                     "schemas": ["urn:ietf:params:scim:api:messages:2.0:Error"],
                     "status": status.to_string(),
@@ -829,42 +860,68 @@ mod tests {
             )
         };
         for (method, path, token, want) in [
-            ("GET", "/unknown", None, api(404, "not_found", None, None)),
+            (
+                "GET",
+                "/unknown",
+                None,
+                api(404, "not_found", None, None, None),
+            ),
             (
                 "GET",
                 "/admin/status",
                 None,
-                api(401, "unauthorized", Some("Bearer"), None),
+                api(401, "unauthorized", Some("Bearer"), None, None),
             ),
             (
                 "GET",
                 "/admin/status",
                 Some(scim),
-                api(401, "unauthorized", Some("Bearer"), None),
+                api(401, "unauthorized", Some("Bearer"), None, None),
             ),
             (
                 "GET",
                 "/admin/unknown",
                 Some(op),
-                api(404, "not_found", None, None),
+                api(404, "not_found", None, None, None),
             ),
             (
                 "POST",
                 "/admin/status",
                 Some(op),
-                api(405, "method_not_allowed", None, None),
+                api(405, "method_not_allowed", None, None, Some("GET")),
             ),
             (
                 "GET",
                 "/admin/status",
                 Some(op),
-                api(503, "unavailable", None, Some("1")),
+                api(503, "unavailable", None, Some("1"), None),
             ),
             ("GET", "/scim/v2/Users", None, scim_err(401, Some("Bearer"))),
             ("GET", "/scim/v2/Unknown", Some(scim), scim_err(404, None)),
         ] {
-            assert_eq!(send(method, path, token).await, want, "{method} {path}");
+            assert_eq!(
+                send(method, path, token, None).await,
+                want,
+                "{method} {path}"
+            );
         }
+        // Oversized `If-Match` or path on `/admin/*` returns 400 ErrorBody before routing.
+        let long_header = "x".repeat(257);
+        assert_eq!(
+            send(
+                "GET",
+                "/admin/status",
+                Some(op),
+                Some(("if-match", long_header.as_str())),
+            )
+            .await,
+            api(400, "invalid_argument", None, None, None)
+        );
+        let long_path = format!("/admin/{}", "a".repeat(4096));
+        assert_eq!(
+            send("GET", &long_path, Some(op), None).await,
+            api(400, "invalid_argument", None, None, None)
+        );
 
         // Exhausted capacity: `/admin/*` answers `503 busy` with `Retry-After: 1`,
         // while `/scim/v2/*` answers a SCIM 503 error.
@@ -875,11 +932,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            send("GET", "/admin/status", Some(op)).await,
-            api(503, "busy", None, Some("1"))
+            send("GET", "/admin/status", Some(op), None).await,
+            api(503, "busy", None, Some("1"), None)
         );
         assert_eq!(
-            send("GET", "/scim/v2/Users", Some(scim)).await,
+            send("GET", "/scim/v2/Users", Some(scim), None).await,
             scim_err(503, None)
         );
     }

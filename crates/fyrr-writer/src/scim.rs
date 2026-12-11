@@ -1531,6 +1531,13 @@ mod tests {
             ),
             ("externalId eq \"\"", Some(("externalId", ""))),
             ("value eq \"a\"b\"", Some(("value", "a\"b"))),
+            (
+                "displayName eq \"a eq \"b\"",
+                Some(("displayName", "a eq \"b")),
+            ),
+            ("userName eq \"a\" ", None),
+            ("userName eq \"a\" trailing", None),
+            ("userName EQ \"a\"", None),
             ("userName eq \"unterminated", None),
             ("userName ne \"alice\"", None),
             ("userName eq alice", None),
