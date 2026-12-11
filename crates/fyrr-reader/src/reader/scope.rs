@@ -53,6 +53,17 @@ impl RequestScope {
             Subject::Unbound => None,
         }
     }
+    /// A binding `begin` started and nothing has refused yet: its principal
+    /// is still to be resolved, from the identity the refresh then serves.
+    pub(super) fn binding(&self) -> bool {
+        matches!(
+            self.subject,
+            Subject::Binding {
+                expected: Some(_),
+                ..
+            }
+        )
+    }
     pub(super) fn begin(&mut self, subject: &crate::auth::AuthenticatedSubject) {
         self.refuse();
         self.subject = Subject::Binding {

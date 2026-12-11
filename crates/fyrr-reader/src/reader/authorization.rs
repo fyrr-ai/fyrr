@@ -1351,8 +1351,11 @@ impl PreparedReader {
                 .map_err(|_| AuthorizationUnavailable)?;
         }
         let identity_changed = current.identity != self.head.identity;
+        // A principal resolved under the older identity is refused; a binding
+        // still to resolve one does so from the newer identity (bind_subject).
         let refuse_binding = identity_changed
             && self.scope.http_key().is_some()
+            && !self.scope.binding()
             && self.scope.identity_for_refresh() != Some(&current.identity);
         if identity_changed {
             self.scope.invalidate_principal();
