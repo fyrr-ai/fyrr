@@ -102,7 +102,7 @@ fn is_valid_email(value: &str) -> bool {
         && !local.chars().any(bad)
         && !domain.chars().any(bad)
 }
-fn email(resource: &Value) -> Result<String> {
+fn raw_email(resource: &Value) -> Result<&str> {
     let emails = resource.get("emails").and_then(Value::as_array);
     let value = emails
         .and_then(|list| {
@@ -113,6 +113,13 @@ fn email(resource: &Value) -> Result<String> {
         .and_then(|v| v["value"].as_str())
         .or_else(|| resource["userName"].as_str())
         .ok_or(ScimError::new(400, "invalidValue"))?;
+    if value.len() > 4096 || !value.contains('@') {
+        return Err(ScimError::new(400, "invalidValue"));
+    }
+    Ok(value)
+}
+fn email(resource: &Value) -> Result<String> {
+    let value = raw_email(resource)?;
     if !is_valid_email(value) {
         return Err(ScimError::new(400, "invalidValue"));
     }
@@ -132,13 +139,17 @@ fn canonical_field(value: &str) -> Option<&'static str> {
     .into_iter()
     .find(|v| v.eq_ignore_ascii_case(value))
 }
-fn validate(resource: &Value, users: bool) -> Result<()> {
+fn validate_with(resource: &Value, users: bool, strict_email: bool) -> Result<()> {
     if !resource.is_object() {
         return Err(ScimError::new(400, "invalidSyntax"));
     }
     if users {
         let _ = text(resource, "userName")?;
-        let _ = email(resource)?;
+        if strict_email {
+            let _ = email(resource)?;
+        } else {
+            let _ = raw_email(resource)?;
+        }
         if !resource["active"].is_boolean() {
             return Err(ScimError::new(400, "invalidValue"));
         }
@@ -195,6 +206,9 @@ fn validate(resource: &Value, users: bool) -> Result<()> {
     Ok(())
 }
 fn normalize(body: &Value, users: bool, id: &str) -> Result<Value> {
+    normalize_with(body, users, id, true)
+}
+fn normalize_with(body: &Value, users: bool, id: &str, strict_email: bool) -> Result<Value> {
     let object = body
         .as_object()
         .ok_or(ScimError::new(400, "invalidSyntax"))?;
@@ -226,7 +240,7 @@ fn normalize(body: &Value, users: bool, id: &str) -> Result<Value> {
             .unwrap_or_else(|| unreachable!("normalize installs the schemas array"))
             .push(json!(IDENTITY_EXTENSION));
     }
-    validate(&value, users)?;
+    validate_with(&value, users, strict_email)?;
     Ok(canonical_json(&value))
 }
 // Object order is not part of SCIM semantics, including retry fingerprints and ETags.
@@ -391,7 +405,9 @@ fn patch(resource: &Value, body: &Value, users: bool) -> Result<Value> {
         }
     }
     // Revalidate the complete result once: a later failure discards every preceding operation.
-    normalize(&value, users, text(resource, "id")?)
+    // Stored legacy emails stay patchable on unrelated fields; incoming email edits are
+    // strictly checked by the caller.
+    normalize_with(&value, users, text(resource, "id")?, false)
 }
 fn apply(resource: &mut Value, field: &str, op: &str, item: &Value) -> Result<()> {
     if op == "remove" {
@@ -403,6 +419,22 @@ fn apply(resource: &mut Value, field: &str, op: &str, item: &Value) -> Result<()
         {
             return Err(ScimError::new(400, "noTarget"));
         }
+    } else if op == "add" && field == IDENTITY_EXTENSION {
+        let incoming = item
+            .as_object()
+            .ok_or(ScimError::new(400, "invalidValue"))?;
+        if incoming.len() != 1 || !incoming.contains_key("subjects") {
+            return Err(ScimError::new(400, "invalidValue"));
+        }
+        let target = resource
+            .as_object_mut()
+            .unwrap_or_else(|| unreachable!("validated SCIM resource object"))
+            .entry(IDENTITY_EXTENSION)
+            .or_insert_with(|| json!({}));
+        if !target.is_object() {
+            return Err(ScimError::new(400, "invalidValue"));
+        }
+        apply(target, "subjects", "add", &incoming["subjects"])?;
     } else if op == "add" && matches!(field, "members" | "emails" | "subjects") {
         let additions = item.as_array().ok_or(ScimError::new(400, "invalidValue"))?;
         let existing = resource
@@ -462,10 +494,10 @@ impl ScimState {
             }
         }
         for value in state.users.values() {
-            validate(value, true)?;
+            validate_with(value, true, false)?;
         }
         for value in state.groups.values() {
-            validate(value, false)?;
+            validate_with(value, false, false)?;
         }
         Ok(state)
     }
@@ -474,8 +506,10 @@ impl ScimState {
         let hasher = Hasher::new(config);
         let mut keys = BTreeMap::new();
         for (id, user) in &self.users {
-            let email = email(user)?;
-            let corporate = crate::directory_pull::corporate(config, &email);
+            let raw = raw_email(user)?;
+            let valid_email = is_valid_email(raw);
+            let email = clean_name(raw);
+            let corporate = valid_email && crate::directory_pull::corporate(config, &email);
             let key = hasher.principal(
                 "key",
                 &if corporate {
@@ -888,18 +922,67 @@ fn validate_incoming_issuers(
     }
     Ok(())
 }
+fn check_subject_array_issuers(subjects: &Value, expected_issuer: Option<&str>) -> Result<()> {
+    let Some(items) = subjects.as_array() else {
+        return Ok(());
+    };
+    for subject in items {
+        if let Some(issuer) = subject.get("issuer").and_then(Value::as_str)
+            && Some(issuer) != expected_issuer
+        {
+            return Err(ScimError::new(400, "invalidValue"));
+        }
+    }
+    Ok(())
+}
+/// Rejects any subject explicitly supplied by a PATCH `add` or `replace`
+/// operation whose `issuer` does not match `expected_issuer`, while letting
+/// PATCH operations on unrelated fields (and `remove`) succeed on users that
+/// still carry stored subjects from a prior issuer.
+fn validate_patch_issuers(body: &Value, expected_issuer: Option<&str>) -> Result<()> {
+    let Some(ops) = body["Operations"].as_array() else {
+        return Ok(());
+    };
+    for operation in ops {
+        let Some(op) = operation.get("op").and_then(Value::as_str) else {
+            continue;
+        };
+        if !op.eq_ignore_ascii_case("add") && !op.eq_ignore_ascii_case("replace") {
+            continue;
+        }
+        match operation.get("path").and_then(Value::as_str) {
+            None => {
+                if let Some(fields) = operation["value"].as_object() {
+                    for (field, item) in fields {
+                        if canonical_field(field) == Some(IDENTITY_EXTENSION) {
+                            check_subject_array_issuers(&item["subjects"], expected_issuer)?;
+                        }
+                    }
+                }
+            }
+            Some(path) if canonical_field(path) == Some(IDENTITY_EXTENSION) => {
+                check_subject_array_issuers(&operation["value"]["subjects"], expected_issuer)?;
+            }
+            Some(path) if path.eq_ignore_ascii_case(IDENTITY_EXTENSION_SUBJECTS) => {
+                check_subject_array_issuers(&operation["value"], expected_issuer)?;
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
 fn replay_digest(users: bool, body: &Value, idempotency: &str) -> Result<String> {
     Ok(fyrr_reader::embedding::digest(
         &serde_json::to_vec(&(users, canonical_json(body), idempotency))
             .map_err(|_| ScimError::new(400, "invalidSyntax"))?,
     ))
 }
-fn record_replay(state: &mut ScimState, key: String, id: String) {
+fn prune_and_cap_replays(state: &mut ScimState, max: usize) {
     state.replays.retain(|_, resource| {
         state.users.contains_key(resource) || state.groups.contains_key(resource)
     });
-    if state.replays.len() >= MAX_REPLAYS {
-        let drop_count = state.replays.len() + 1 - MAX_REPLAYS;
+    if state.replays.len() > max {
+        let drop_count = state.replays.len() - max;
         let mut entries: Vec<(u64, String)> = state
             .replays
             .iter()
@@ -918,7 +1001,6 @@ fn record_replay(state: &mut ScimState, key: String, id: String) {
             state.replays.remove(&replay);
         }
     }
-    state.replays.insert(key, id);
 }
 fn apply_mutation(
     state: &mut ScimState,
@@ -926,40 +1008,48 @@ fn apply_mutation(
     revision: u64,
     expected_issuer: Option<&str>,
 ) -> Result<MutationResult> {
-    let replay =
-        if request.method == "POST" {
-            let normalized = normalize(&request.body, request.users, "request")?;
-            if request.users {
-                validate_incoming_issuers(&normalized, None, expected_issuer)?;
-            }
-            if let Some(key) = &request.idempotency {
-                let digest = replay_digest(request.users, &normalized, key)?;
-                if let Some(id) = state.replays.get(&digest) {
-                    let resources = if request.users {
-                        &state.users
-                    } else {
-                        &state.groups
-                    };
-                    if let Some(existing) = resources.get(id) {
-                        return Ok(MutationResult::Unchanged(response(existing, request.users)));
-                    }
+    let replay = if request.method == "POST" {
+        let normalized = normalize(&request.body, request.users, "request")?;
+        if request.users {
+            validate_incoming_issuers(&normalized, None, expected_issuer)?;
+        }
+        if let Some(key) = &request.idempotency {
+            let digest = replay_digest(request.users, &normalized, key)?;
+            if let Some(id) = state.replays.get(&digest) {
+                let resources = if request.users {
+                    &state.users
+                } else {
+                    &state.groups
+                };
+                if let Some(existing) = resources.get(id)
+                    && normalize_with(existing, request.users, "request", false)? == normalized
+                {
+                    return Ok(MutationResult::Unchanged(response(existing, request.users)));
                 }
-                Some(digest)
-            } else {
-                if request.users {
-                    let target = clean_name(normalized["userName"].as_str().unwrap_or_default());
-                    if let Some((_, existing)) = state.users.iter().find(|(_, u)| {
-                        clean_name(u["userName"].as_str().unwrap_or_default()) == target
-                    }) && normalize(existing, true, "request")? == normalized
-                    {
-                        return Ok(MutationResult::Unchanged(response(existing, true)));
-                    }
-                }
-                None
             }
+            Some(digest)
         } else {
+            if request.users {
+                let target = clean_name(normalized["userName"].as_str().unwrap_or_default());
+                if let Some((_, existing)) = state
+                    .users
+                    .iter()
+                    .find(|(_, u)| clean_name(u["userName"].as_str().unwrap_or_default()) == target)
+                    && normalize_with(existing, true, "request", false)? == normalized
+                {
+                    return Ok(MutationResult::Unchanged(response(existing, true)));
+                }
+            } else if let Some((_, existing)) = state.groups.iter().find(|(_, g)| {
+                g["displayName"] == normalized["displayName"]
+                    && normalize_with(g, false, "request", false).ok().as_ref() == Some(&normalized)
+            }) {
+                return Ok(MutationResult::Unchanged(response(existing, false)));
+            }
             None
-        };
+        }
+    } else {
+        None
+    };
     if request.method == "POST" && state.users.len() + state.groups.len() >= MAX_DIRECTORY_ENTRIES {
         return Err(ScimError::new(413, "tooLarge"));
     }
@@ -985,10 +1075,17 @@ fn apply_mutation(
         }
     }
     let mut value = match request.method.as_str() {
-        "POST" | "PUT" => {
+        "POST" => {
             let normalized = normalize(&request.body, request.users, &id)?;
             if request.users {
                 validate_incoming_issuers(&normalized, None, expected_issuer)?;
+            }
+            Some(normalized)
+        }
+        "PUT" => {
+            let normalized = normalize(&request.body, request.users, &id)?;
+            if request.users {
+                validate_incoming_issuers(&normalized, old.as_ref(), expected_issuer)?;
             }
             Some(normalized)
         }
@@ -998,6 +1095,11 @@ fn apply_mutation(
                 .unwrap_or_else(|| unreachable!("existing resource required above"));
             let patched = patch(old, &request.body, request.users)?;
             if request.users {
+                if raw_email(&patched)? != raw_email(old)? && !is_valid_email(raw_email(&patched)?)
+                {
+                    return Err(ScimError::new(400, "invalidValue"));
+                }
+                validate_patch_issuers(&request.body, expected_issuer)?;
                 validate_incoming_issuers(&patched, Some(old), expected_issuer)?;
             }
             Some(patched)
@@ -1018,7 +1120,7 @@ fn apply_mutation(
     }
     let previous = old
         .as_ref()
-        .map(|v| normalize(v, request.users, &id))
+        .map(|v| normalize_with(v, request.users, &id, false))
         .transpose()?;
     if value == previous {
         return Ok(MutationResult::Unchanged(response(
@@ -1046,7 +1148,7 @@ fn apply_mutation(
         }
     } else {
         resources.remove(&id);
-        state.replays.retain(|_, resource| resource != &id);
+        let mut invalidated = BTreeSet::from([id.clone()]);
         for (group_id, group) in &mut state.groups {
             // Not `group["members"]`, which would add `"members": null` to a
             // group without members, a value no read accepts.
@@ -1055,13 +1157,19 @@ fn apply_mutation(
                 members.retain(|m| m["value"].as_str() != Some(&id));
                 if members.len() != prior {
                     group["meta"] = json!({"version":revision});
-                    state.replays.retain(|_, resource| resource != group_id);
+                    invalidated.insert(group_id.clone());
                 }
             }
         }
+        state
+            .replays
+            .retain(|_, resource| !invalidated.contains(resource));
     }
     if let Some(replay) = replay {
-        record_replay(state, replay, id);
+        prune_and_cap_replays(state, MAX_REPLAYS.saturating_sub(1));
+        state.replays.insert(replay, id);
+    } else {
+        prune_and_cap_replays(state, MAX_REPLAYS);
     }
     Ok(MutationResult::Changed(value))
 }
@@ -1281,6 +1389,46 @@ mod tests {
             1
         );
 
+        // `add` on the whole extension merges into existing subjects rather than wiping them.
+        let merged_pathed = patch(
+            &added,
+            &patch_op(json!([{
+                "op": "add",
+                "path": IDENTITY_EXTENSION,
+                "value": {"subjects": [{"issuer": "https://issuer.one", "subject": "s1b"}]}
+            }])),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            merged_pathed[IDENTITY_EXTENSION]["subjects"],
+            json!([
+                {"issuer": "https://issuer.one", "subject": "s1"},
+                {"issuer": "https://issuer.one", "subject": "s1b"}
+            ])
+        );
+        let merged_pathless = patch(
+            &merged_pathed,
+            &patch_op(json!([{
+                "op": "add",
+                "value": {
+                    IDENTITY_EXTENSION: {
+                        "subjects": [{"issuer": "https://issuer.one", "subject": "s1c"}]
+                    }
+                }
+            }])),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            merged_pathless[IDENTITY_EXTENSION]["subjects"],
+            json!([
+                {"issuer": "https://issuer.one", "subject": "s1"},
+                {"issuer": "https://issuer.one", "subject": "s1b"},
+                {"issuer": "https://issuer.one", "subject": "s1c"}
+            ])
+        );
+
         let replaced = patch(
             &added,
             &patch_op(json!([{
@@ -1300,7 +1448,7 @@ mod tests {
             &replaced,
             &patch_op(json!([{
                 "op": "add",
-                "path": IDENTITY_EXTENSION_SUBJECTS,
+                "path": IDENTITY_EXTENSION_SUBJECTS.to_ascii_uppercase(),
                 "value": [
                     {"issuer": "https://issuer.one", "subject": "s2"},
                     {"issuer": "https://issuer.one", "subject": "s3"}
@@ -1503,7 +1651,53 @@ mod tests {
             "modifying a group during member deletion must invalidate its replay receipt"
         );
 
-        // Replays are bounded at MAX_REPLAYS, evicting oldest entries first.
+        // Keyless identical POST /Groups replays cleanly with the original ID and no replays growth.
+        let keyless_group_req = Mutation {
+            users: false,
+            method: "POST".into(),
+            id: None,
+            version: None,
+            idempotency: None,
+            body: json!({"schemas": [GROUP_SCHEMA], "displayName": "ops"}),
+        };
+        let keyless_group = changed_value(apply_mutation(&mut state, &keyless_group_req, 13, None));
+        let replays_before = state.replays.len();
+        let MutationResult::Unchanged(replayed_group) =
+            apply_mutation(&mut state, &keyless_group_req, 14, None).unwrap()
+        else {
+            panic!("unmodified keyless POST /Groups must replay cleanly");
+        };
+        assert_eq!(replayed_group["id"], keyless_group["id"]);
+        assert_eq!(state.groups.len(), 2);
+        assert_eq!(state.replays.len(), replays_before);
+
+        // Pre-upgrade state with a stale Idempotency-Key receipt pointing to a
+        // user later renamed by an older release must NOT return the renamed user.
+        let legacy_a_body =
+            json!({"schemas": [USER_SCHEMA], "userName": "legacy-a@example.test", "active": true});
+        let legacy_norm = normalize(&legacy_a_body, true, "request").unwrap();
+        let legacy_digest = replay_digest(true, &legacy_norm, "k-legacy").unwrap();
+        let mut legacy_b = normalize(
+            &json!({"schemas": [USER_SCHEMA], "userName": "legacy-b@example.test", "active": false}),
+            true,
+            "legacy-id",
+        )
+        .unwrap();
+        legacy_b["meta"] = json!({"version": 15});
+        state.users.insert("legacy-id".into(), legacy_b);
+        state.replays.insert(legacy_digest, "legacy-id".to_owned());
+        let recreated_a = changed_value(apply_mutation(
+            &mut state,
+            &post_user(legacy_a_body, Some("k-legacy")),
+            16,
+            None,
+        ));
+        assert_ne!(recreated_a["id"], "legacy-id");
+        assert_eq!(recreated_a["userName"], "legacy-a@example.test");
+
+        // Replays are bounded at MAX_REPLAYS, evicting oldest entries first
+        // (breaking version ties deterministically by digest key), and any
+        // upgraded oversized replay map is trimmed on PUT/PATCH/DELETE too.
         let mut bounded = ScimState::default();
         let mut first_req = None;
         let mut last_req = None;
@@ -1530,6 +1724,35 @@ mod tests {
             apply_mutation(&mut bounded, last_req.as_ref().unwrap(), 9999, None).unwrap(),
             MutationResult::Unchanged(_)
         ));
+        // Upgraded state with > MAX_REPLAYS entries (including same-version ties)
+        // is pruned and capped on a non-POST mutation too.
+        let target_id = bounded.users.keys().next().unwrap().clone();
+        let target_etag = etag(&bounded.users[&target_id]);
+        for i in 0..10 {
+            bounded
+                .replays
+                .insert(format!("sha256:tie-{i:02}"), target_id.clone());
+        }
+        for i in 0..10 {
+            bounded.replays.insert(
+                format!("sha256:other-{i:02}"),
+                bounded.users.keys().nth(1).unwrap().clone(),
+            );
+        }
+        assert!(bounded.replays.len() > MAX_REPLAYS);
+        let patch_trim = Mutation {
+            users: true,
+            method: "PATCH".into(),
+            id: Some(target_id),
+            version: Some(target_etag),
+            idempotency: None,
+            body: json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{"op": "replace", "path": "displayName", "value": "Trimmed"}]
+            }),
+        };
+        changed_value(apply_mutation(&mut bounded, &patch_trim, 10_000, None));
+        assert!(bounded.replays.len() <= MAX_REPLAYS);
     }
 
     #[tokio::test]
@@ -1593,7 +1816,7 @@ mod tests {
             .unwrap();
         held.release().await.unwrap();
 
-        let state_objects = async || -> BTreeSet<String> {
+        let directory_objects = async || -> BTreeSet<String> {
             use futures::TryStreamExt;
             store
                 .list(Some(&ns_root.clone().join("directory")))
@@ -1602,11 +1825,14 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .map(|m| fyrr_reader::storage::relative_path(&m.location, &ns_root))
-                .filter(|p| p.starts_with("directory/state-"))
                 .collect()
         };
-        let before_states = state_objects().await;
-        assert_eq!(before_states.len(), 1);
+        let before_directory = directory_objects().await;
+        assert!(
+            before_directory
+                .iter()
+                .any(|p| p.starts_with("directory/state-"))
+        );
 
         // Closing the 216-clique raises expansion work to 10,077,912 > 10,000,000.
         let err = mutate(
@@ -1631,9 +1857,9 @@ mod tests {
             (413, "tooLarge", Some("membership_expansion_limit"))
         );
         assert_eq!(
-            state_objects().await,
-            before_states,
-            "a refused membership graph must not leave orphaned directory/state-*.json objects"
+            directory_objects().await,
+            before_directory,
+            "a refused membership graph must not leave any orphaned directory/ objects"
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1810,7 +2036,71 @@ mod tests {
         .unwrap();
         assert_eq!((bad_patch.status, bad_patch.kind), (400, "invalidValue"));
 
-        // PUT with a mismatched issuer is rejected.
+        // PATCH explicitly replacing :subjects with an already-stored old-issuer
+        // binding is rejected rather than silently succeeding.
+        let bad_patch_replace = apply_mutation(
+            &mut state,
+            &Mutation {
+                users: true,
+                method: "PATCH".into(),
+                id: Some(u1["id"].as_str().unwrap().to_owned()),
+                version: Some(etag(&u1)),
+                idempotency: None,
+                body: json!({
+                    "schemas": [PATCH_SCHEMA],
+                    "Operations": [{
+                        "op": "replace",
+                        "path": IDENTITY_EXTENSION_SUBJECTS,
+                        "value": [{"issuer": "https://issuer.one", "subject": "sub-1"}]
+                    }]
+                }),
+            },
+            4,
+            issuer,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            (bad_patch_replace.status, bad_patch_replace.kind),
+            (400, "invalidValue")
+        );
+
+        // PUT round-trip (GET -> modify unrelated field -> PUT) preserving the
+        // unchanged stored old-issuer subject succeeds, while snapshot still omits it.
+        let u1 = changed_value(apply_mutation(
+            &mut state,
+            &Mutation {
+                users: true,
+                method: "PUT".into(),
+                id: Some(u1["id"].as_str().unwrap().to_owned()),
+                version: Some(etag(&u1)),
+                idempotency: None,
+                body: json!({
+                    "schemas": [USER_SCHEMA, IDENTITY_EXTENSION],
+                    "userName": "alice@example.test",
+                    "displayName": "Alice Updated",
+                    "active": false,
+                    IDENTITY_EXTENSION: {
+                        "subjects": [{"issuer": "https://issuer.one", "subject": "sub-1"}]
+                    }
+                }),
+            },
+            4,
+            issuer,
+        ));
+        assert_eq!(u1["displayName"], "Alice Updated");
+        assert_eq!(
+            state
+                .snapshot(&config)
+                .unwrap()
+                .users
+                .iter()
+                .map(|u| u.subjects.len())
+                .sum::<usize>(),
+            1
+        );
+
+        // PUT introducing a NEW mismatched-issuer subject is rejected.
         let bad_put = apply_mutation(
             &mut state,
             &Mutation {
@@ -1823,11 +2113,11 @@ mod tests {
                     "schemas": [USER_SCHEMA, IDENTITY_EXTENSION],
                     "userName": "alice@example.test",
                     IDENTITY_EXTENSION: {
-                        "subjects": [{"issuer": "https://issuer.one", "subject": "sub-1"}]
+                        "subjects": [{"issuer": "https://issuer.one", "subject": "sub-new-bad"}]
                     }
                 }),
             },
-            4,
+            5,
             issuer,
         )
         .err()
@@ -1926,5 +2216,122 @@ mod tests {
         assert_ne!(non_corp[0].token, non_corp[1].token);
         let corp = snap.users.iter().find(|u| u.active).unwrap();
         assert_eq!(corp.aliases.len(), 1);
+
+        // Legacy stored state with pre-PR malformed emails (`a@@outside.test`,
+        // trailing space `"ada@example.test "`) must remain loadable, fail closed
+        // in `snapshot()` (non-corporate, inactive, no aliases), and allow PATCH
+        // deactivation, PUT repair, and DELETE without bricking the directory.
+        let mut legacy = ScimState::default();
+        for (id, raw) in [("leg1", "a@@outside.test"), ("leg2", "ada@example.test ")] {
+            let mut u = canonical_json(&json!({
+                "id": id,
+                "schemas": [USER_SCHEMA],
+                "userName": raw,
+                "active": true,
+                "meta": {"version": 1}
+            }));
+            u["meta"] = json!({"version": 1});
+            legacy.users.insert(id.into(), u);
+        }
+        let legacy_digest = fyrr_reader::embedding::digest(&serde_json::to_vec(&legacy).unwrap());
+        let mut legacy = ScimState::checked(legacy, &legacy_digest).unwrap();
+        let leg_snap = legacy.snapshot(&config).unwrap();
+        assert_eq!(leg_snap.users.len(), 2);
+        assert!(
+            leg_snap
+                .users
+                .iter()
+                .all(|u| !u.active && u.aliases.is_empty())
+        );
+        assert_ne!(leg_snap.users[0].key, leg_snap.users[1].key);
+        assert_ne!(leg_snap.users[0].token, leg_snap.users[1].token);
+
+        // PATCH on an unrelated field (active = false) works on the legacy user.
+        let leg1_v1 = etag(&legacy.users["leg1"]);
+        let leg1_patched = changed_value(apply_mutation(
+            &mut legacy,
+            &Mutation {
+                users: true,
+                method: "PATCH".into(),
+                id: Some("leg1".into()),
+                version: Some(leg1_v1),
+                idempotency: None,
+                body: json!({
+                    "schemas": [PATCH_SCHEMA],
+                    "Operations": [{"op": "replace", "path": "active", "value": false}]
+                }),
+            },
+            2,
+            None,
+        ));
+        assert_eq!(leg1_patched["active"], false);
+        // PATCH attempting to set a new malformed email is still rejected.
+        let bad_email_patch = apply_mutation(
+            &mut legacy,
+            &Mutation {
+                users: true,
+                method: "PATCH".into(),
+                id: Some("leg1".into()),
+                version: Some(etag(&leg1_patched)),
+                idempotency: None,
+                body: json!({
+                    "schemas": [PATCH_SCHEMA],
+                    "Operations": [{"op": "replace", "path": "userName", "value": "b@@outside.test"}]
+                }),
+            },
+            3,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            (bad_email_patch.status, bad_email_patch.kind),
+            (400, "invalidValue")
+        );
+        // PUT repairing the legacy email restores normal corporate membership.
+        let leg2_v1 = etag(&legacy.users["leg2"]);
+        changed_value(apply_mutation(
+            &mut legacy,
+            &Mutation {
+                users: true,
+                method: "PUT".into(),
+                id: Some("leg2".into()),
+                version: Some(leg2_v1),
+                idempotency: None,
+                body: json!({
+                    "schemas": [USER_SCHEMA],
+                    "userName": "ada@example.test",
+                    "active": true
+                }),
+            },
+            3,
+            None,
+        ));
+        assert_eq!(
+            legacy
+                .snapshot(&config)
+                .unwrap()
+                .users
+                .iter()
+                .filter(|u| u.active)
+                .count(),
+            1
+        );
+        // DELETE removes the remaining legacy user cleanly.
+        apply_mutation(
+            &mut legacy,
+            &Mutation {
+                users: true,
+                method: "DELETE".into(),
+                id: Some("leg1".into()),
+                version: Some(etag(&leg1_patched)),
+                idempotency: None,
+                body: Value::Null,
+            },
+            4,
+            None,
+        )
+        .unwrap();
+        assert_eq!(legacy.users.len(), 1);
     }
 }
