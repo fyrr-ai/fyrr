@@ -679,14 +679,19 @@ impl Running {
         }
         if !self.reaped {
             // Prune already-exited descendants so long syncs do not accumulate
-            // dead PIDs, bounded by `self.deadline`, then refresh the live subtree.
-            let deadline = self.deadline;
-            self.descendants.retain(|&pid, &mut expected_start| {
-                if Instant::now() >= deadline {
-                    return true;
+            // dead PIDs, breaking immediately if `self.deadline` expires.
+            let mut dead = Vec::new();
+            for (&pid, &expected_start) in &self.descendants {
+                if Instant::now() >= self.deadline {
+                    break;
                 }
-                proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start)
-            });
+                if !proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start) {
+                    dead.push(pid);
+                }
+            }
+            for pid in dead {
+                self.descendants.remove(&pid);
+            }
             extend_descendants_verified(
                 &mut self.descendants,
                 self.child.id(),
