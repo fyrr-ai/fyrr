@@ -306,6 +306,7 @@ impl PreparedReader {
             } else {
                 let (
                     unmirrored,
+                    flight_mirror,
                     mirror_pin,
                     indexes,
                     vector_roots,
@@ -313,6 +314,7 @@ impl PreparedReader {
                     admission,
                 ) = (
                     self.unmirrored.clone(),
+                    self.mirror.for_current_request(),
                     self.mirror_pin.clone(),
                     self.indexes.clone(),
                     self.vector_roots.clone(),
@@ -339,6 +341,7 @@ impl PreparedReader {
                         );
                         Self::build_route_flight(
                             unmirrored,
+                            flight_mirror,
                             mirror_pin,
                             indexes,
                             vector_roots,
@@ -422,26 +425,34 @@ impl PreparedReader {
         let roots = self.vector_roots.clone();
         let roots = roots
             .get_or_try_init(|| async {
-                // Pin shared vector roots to the initiating request's counter
-                // snapshot so detached route flights and concurrent workers
-                // never credit a later request on the worker that opened them.
+                // Open shared vector roots on their own dedicated mirror handle
+                // (sharing `shared.totals` and the disk mirror, with private
+                // `IoCounters`) so no worker's live request counters are ever
+                // pinned to shared roots; credit the open-time delta once to
+                // the initiating request.
+                let roots_mirror = self.mirror.worker();
                 let dataset =
-                    self.unmirrored
-                        .with_object_store_wrappers([Arc::new(self.mirror.for_current_request())
-                            as Arc<dyn WrappingObjectStore>]);
+                    self.unmirrored.with_object_store_wrappers([
+                        Arc::new(roots_mirror.clone()) as Arc<dyn WrappingObjectStore>
+                    ]);
                 let mut segments = Vec::new();
                 for metadata in self
                     .indexes
                     .iter()
                     .filter(|i| i.name == Layout::VECTOR_INDEX)
                 {
-                    segments.push(
-                        dataset
-                            .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
-                            .await
-                            .map_err(|_| PartitionMapUnavailable)?,
-                    );
+                    match dataset
+                        .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
+                        .await
+                    {
+                        Ok(segment) => segments.push(segment),
+                        Err(_) => {
+                            self.mirror.add_request_counters(roots_mirror.counters());
+                            return Err(PartitionMapUnavailable);
+                        }
+                    }
                 }
+                self.mirror.add_request_counters(roots_mirror.counters());
                 // The partition table is read by the first walk, after the settlement:
                 // the settlement keeps its bound, if the claim has room for it.
                 let table = if segments.is_empty() {
@@ -460,6 +471,7 @@ impl PreparedReader {
                 }
                 Ok::<_, ReaderError>(Some(VectorRoots {
                     segments,
+                    mirror: roots_mirror,
                     table: tokio::sync::OnceCell::new(),
                 }))
             })
@@ -609,6 +621,7 @@ impl PreparedReader {
     #[allow(clippy::too_many_arguments)]
     async fn build_route_flight(
         dataset: Arc<Dataset>,
+        flight_mirror: crate::mirror::MirrorStore,
         _mirror_pin: Arc<MirrorLease>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
@@ -642,6 +655,7 @@ impl PreparedReader {
             .get_or_try_init(|| {
                 Self::partition_table(
                     &dataset,
+                    &flight_mirror,
                     &indexes,
                     &preparation_reservation,
                     roots,
@@ -695,6 +709,7 @@ impl PreparedReader {
             maps
         } else {
             match Self::walk_by_row(
+                &flight_mirror,
                 &indexes,
                 &admission.eligible,
                 roots,
@@ -756,6 +771,7 @@ impl PreparedReader {
     /// by row ([`row_masks::SegmentTable::add`]).
     async fn partition_table(
         dataset: &Dataset,
+        flight_mirror: &crate::mirror::MirrorStore,
         indexes: &[lance_table::format::IndexMetadata],
         preparation_reservation: &PreparationReservation,
         roots: &VectorRoots,
@@ -778,6 +794,8 @@ impl PreparedReader {
         let mut budget = Self::partition_table_bytes_of(dataset, indexes)?;
         let (mut tables, mut partitions, mut read) = (Vec::new(), 0u64, 0u64);
         let mut complete = true;
+        let metrics = DenseSearchMetrics::new();
+        let roots_before = roots.mirror.counters();
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -795,12 +813,13 @@ impl PreparedReader {
                     .as_ref()
                     .is_some_and(|b| b.contains(fragment))
             };
+            let metrics = &metrics;
             // A partition is a few local reads, and an index of the size its rows ask for has
             // thousands of them in every segment: read them INDEX_OPEN_CONCURRENCY at a time.
             let mut files = futures::stream::iter(0..index.total_partitions())
                 .map(|partition| async move {
                     let mut stream = index
-                        .partition_reader(partition, false, &NoOpMetricsCollector)
+                        .partition_reader(partition, false, metrics)
                         .await
                         .map_err(|_| PartitionMapUnavailable)?;
                     let mut rows = Vec::new();
@@ -814,7 +833,17 @@ impl PreparedReader {
                     Ok::<_, ReaderError>((partition, rows))
                 })
                 .buffered(INDEX_OPEN_CONCURRENCY);
-            while let Some((partition, rows)) = files.try_next().await? {
+            while let Some((partition, rows)) = match files.try_next().await {
+                Ok(next) => next,
+                Err(error) => {
+                    if metrics.read_iops() > 0 {
+                        flight_mirror.add_request_counters(
+                            roots.mirror.counters().saturating_sub(roots_before),
+                        );
+                    }
+                    return Err(error);
+                }
+            } {
                 partitions += 1;
                 read += rows.len() as u64;
                 if !table.add(
@@ -833,6 +862,10 @@ impl PreparedReader {
                 break;
             }
             tables.push(table);
+        }
+        if metrics.read_iops() > 0 {
+            flight_mirror
+                .add_request_counters(roots.mirror.counters().saturating_sub(roots_before));
         }
         crate::metrics::observe(
             &crate::metrics::PARTITION_WALK,
@@ -879,6 +912,7 @@ impl PreparedReader {
     /// The partition maps of `eligible` from a read of every partition, row
     /// by row: for a generation whose partition table cannot stand for it.
     async fn walk_by_row(
+        flight_mirror: &crate::mirror::MirrorStore,
         indexes: &[lance_table::format::IndexMetadata],
         eligible: &RowAddrMask,
         roots: &VectorRoots,
@@ -887,6 +921,8 @@ impl PreparedReader {
     ) -> Result<Vec<PartitionMap>> {
         let mut maps = Vec::new();
         let (started, mut partitions, mut read) = (Instant::now(), 0u64, 0u64);
+        let metrics = DenseSearchMetrics::new();
+        let roots_before = roots.mirror.counters();
         for (metadata, index) in indexes
             .iter()
             .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -902,11 +938,12 @@ impl PreparedReader {
                     .as_ref()
                     .is_some_and(|b| b.contains(fragment))
             };
+            let metrics = &metrics;
             let counts: Vec<(row_masks::PartitionCount, u64)> =
-                futures::stream::iter(0..index.total_partitions())
+                match futures::stream::iter(0..index.total_partitions())
                     .map(|partition| async move {
                         let mut stream = index
-                            .partition_reader(partition, false, &NoOpMetricsCollector)
+                            .partition_reader(partition, false, metrics)
                             .await
                             .map_err(|_| PartitionMapUnavailable)?;
                         let (mut count, mut read) = (row_masks::PartitionCount::default(), 0u64);
@@ -928,7 +965,18 @@ impl PreparedReader {
                     })
                     .buffered(INDEX_OPEN_CONCURRENCY)
                     .try_collect()
-                    .await?;
+                    .await
+                {
+                    Ok(counts) => counts,
+                    Err(error) => {
+                        if metrics.read_iops() > 0 {
+                            flight_mirror.add_request_counters(
+                                roots.mirror.counters().saturating_sub(roots_before),
+                            );
+                        }
+                        return Err(error);
+                    }
+                };
             partitions += counts.len() as u64;
             read += counts.iter().map(|count| count.1).sum::<u64>();
             let admitted = counts.iter().map(|count| count.0.admitted).collect();
@@ -939,6 +987,10 @@ impl PreparedReader {
                 indexed_rows,
                 foreign: counts.iter().any(|count| count.0.foreign),
             });
+        }
+        if metrics.read_iops() > 0 {
+            flight_mirror
+                .add_request_counters(roots.mirror.counters().saturating_sub(roots_before));
         }
         crate::metrics::observe(
             &crate::metrics::PARTITION_WALK,

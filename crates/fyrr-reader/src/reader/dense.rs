@@ -770,6 +770,8 @@ impl PreparedReader {
             maps.len(),
             self.config.namespace.settings.dense_rq_bits,
         );
+        let metrics = Arc::new(DenseSearchMetrics::new());
+        let roots_before = roots.mirror.counters();
         let searches = (0..maps.len()).map(|map_no| {
             let map = &maps[map_no];
             let index = &roots[map_no];
@@ -809,6 +811,7 @@ impl PreparedReader {
             );
             let count = selected.len();
             let index = index.clone();
+            let metrics = Arc::clone(&metrics);
             // A segment whose files hold rows another segment answers for admits only its own
             // fragments, so that those rows take no place in its candidates.
             let prefilter = if map.foreign {
@@ -852,7 +855,7 @@ impl PreparedReader {
                         count,
                         prefilter,
                         None,
-                        Arc::new(NoOpMetricsCollector),
+                        metrics,
                     )
                     .await
                     .map_err(|_| StorageUnavailable)?;
@@ -862,20 +865,33 @@ impl PreparedReader {
         let mut batches = futures::stream::iter(searches)
             .try_buffered(width)
             .try_flatten();
-        while let Some(batch) = batches.try_next().await? {
-            let row_ids = ids(&batch)?;
-            let distance = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)?;
-            for row in 0..batch.num_rows() {
-                let id = row_ids.value(row);
-                if !self.selected_rows().selected(id) {
-                    return Err(AuthorizationUnavailable);
+        let drain_result: Result<()> = async {
+            while let Some(batch) = batches.try_next().await? {
+                let row_ids = ids(&batch)?;
+                let distance = column::<Float32Array>(&batch, "_distance", IndexRowsInvalid)?;
+                for row in 0..batch.num_rows() {
+                    let id = row_ids.value(row);
+                    if !self.selected_rows().selected(id) {
+                        return Err(AuthorizationUnavailable);
+                    }
+                    candidates
+                        .entry(id)
+                        .and_modify(|d| *d = d.min(distance.value(row)))
+                        .or_insert(distance.value(row));
                 }
-                candidates
-                    .entry(id)
-                    .and_modify(|d| *d = d.min(distance.value(row)))
-                    .or_insert(distance.value(row));
             }
+            Ok(())
         }
+        .await;
+        // Pure Lance `index_cache` hits (`read_iops == 0`) always attribute 0
+        // even under concurrent misses; overlapping cold misses on the same
+        // generation share `roots.mirror`'s window until Lance exposes
+        // `VectorIndex::with_object_store()` preserving `QueryScratchPool`.
+        if metrics.read_iops() > 0 {
+            let delta = roots.mirror.counters().saturating_sub(roots_before);
+            self.mirror.add_request_counters(delta);
+        }
+        drain_result?;
         let (ranked, pool) = shortlisted(candidates.into_iter().collect(), k, shortlist, deepest);
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();

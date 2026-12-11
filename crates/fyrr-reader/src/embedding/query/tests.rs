@@ -306,3 +306,195 @@ async fn query_embedding_metrics_count_cache_hits_misses_calls_and_retries() {
     cancel_release.notify_waiters();
     server.abort();
 }
+
+#[tokio::test]
+async fn deadline_guards_harvest_resolved_and_avoid_polling_or_retrying_past_expiry() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post({
+            let requests = Arc::clone(&requests);
+            move || {
+                let requests = Arc::clone(&requests);
+                async move {
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "model": "BAAI/bge-m3",
+                            "data": [
+                                { "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] }
+                            ]
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut config = fyrr_core::config::parse(&format!(
+        "[namespace]\nname='expired-deadline'\n[storage]\nuri='s3://expired-deadline'\n\
+         [embedding]\nendpoint='http://{address}/v1'\ndimensions=4\n"
+    ))
+    .unwrap()
+    .config
+    .embedding;
+    config.reader_live = true;
+    config.spend = Some(fyrr_core::config::SpendConfig {
+        limit_microusd: 1000,
+        max_call_microusd: 10,
+    });
+    let spent = Arc::new(AtomicU64::new(0));
+    let cache =
+        QueryEmbeddings::charging(&config, Arc::new(Semaphore::new(1024)), Arc::clone(&spent))
+            .unwrap();
+
+    // 1. Expired deadline at entry harvests both entries cached after `prepare`
+    //    and already-resolved in-flight calls, degrading only unresolved misses
+    //    with zero provider calls or spend.
+    let cached_vec: Vector = Arc::from(vec![0.5_f32; 4]);
+    let late_cached_vec: Vector = Arc::from(vec![0.25_f32; 4]);
+    let resolved_vec: Vector = Arc::from(vec![0.75_f32; 4]);
+    cache.remember(cache.key("cached"), Arc::clone(&cached_vec));
+    let mut work = cache
+        .prepare(&["cached", "late-cached", "resolved-in-flight", "uncached"])
+        .unwrap();
+    cache.remember(cache.key("late-cached"), Arc::clone(&late_cached_vec));
+    let resolved_call = {
+        let resolved_vec = Arc::clone(&resolved_vec);
+        async move { Ok(Arc::new(vec![resolved_vec])) }
+            .boxed()
+            .shared()
+    };
+    let _ = resolved_call.clone().await;
+    cache.cache.lock().unwrap().pending.insert(
+        cache.key("resolved-in-flight"),
+        Pending {
+            position: 0,
+            width: 1,
+            call: resolved_call.downgrade().unwrap(),
+        },
+    );
+    let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    cache
+        .complete(
+            &mut work,
+            &["cached", "late-cached", "resolved-in-flight", "uncached"],
+            true,
+            expired,
+            DenseElement::F32,
+        )
+        .await;
+    assert!(Arc::ptr_eq(work.vectors[0].as_ref().unwrap(), &cached_vec));
+    assert!(Arc::ptr_eq(
+        work.vectors[1].as_ref().unwrap(),
+        &late_cached_vec
+    ));
+    assert!(Arc::ptr_eq(
+        work.vectors[2].as_ref().unwrap(),
+        &resolved_vec
+    ));
+    assert_eq!(work.vectors[3], Err(ReaderError::EmbeddingTimeout));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert_eq!(spent.load(Ordering::Relaxed), 0);
+    drop(resolved_call);
+
+    // 2. `wait_batch` uses a biased deadline select so an expired deadline
+    //    never polls `batch.call` even once.
+    let polled = Arc::new(AtomicBool::new(false));
+    let guarded_call = {
+        let polled = Arc::clone(&polled);
+        async move {
+            polled.store(true, Ordering::SeqCst);
+            Ok(Arc::new(Vec::new()))
+        }
+        .boxed()
+        .shared()
+    };
+    let (_, wait_res, _) = wait_batch(
+        Batch {
+            call: guarded_call,
+            width: 1,
+            members: vec![(0, vec![0])],
+        },
+        expired,
+    )
+    .await;
+    assert!(wait_res.is_err(), "expired deadline must time out");
+    assert!(
+        !polled.load(Ordering::SeqCst),
+        "biased deadline select must never poll batch.call after expiry"
+    );
+
+    // 3. Single-subset retry branch: when a shared batch (`width = 2`) returns
+    //    `EmbeddingProviderRefused` right as the deadline expires, no isolated
+    //    retry call or spend happens; when time remains, the isolated retry runs
+    //    and succeeds.
+    let mut work_expired_retry = cache.prepare(&["subset-expired"]).unwrap();
+    let deadline_soon = std::time::Instant::now() + std::time::Duration::from_millis(15);
+    let shared_refused_expired = async move {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        Err(ReaderError::EmbeddingProviderRefused)
+    }
+    .boxed()
+    .shared();
+    cache.cache.lock().unwrap().pending.insert(
+        cache.key("subset-expired"),
+        Pending {
+            position: 0,
+            width: 2,
+            call: shared_refused_expired.downgrade().unwrap(),
+        },
+    );
+    cache
+        .complete(
+            &mut work_expired_retry,
+            &["subset-expired"],
+            true,
+            deadline_soon,
+            DenseElement::F32,
+        )
+        .await;
+    assert_eq!(
+        work_expired_retry.vectors[0],
+        Err(ReaderError::EmbeddingTimeout)
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert_eq!(spent.load(Ordering::Relaxed), 0);
+    drop(shared_refused_expired);
+
+    let mut work_retry_ok = cache.prepare(&["subset-ok"]).unwrap();
+    let shared_refused_ok = async move { Err(ReaderError::EmbeddingProviderRefused) }
+        .boxed()
+        .shared();
+    cache.cache.lock().unwrap().pending.insert(
+        cache.key("subset-ok"),
+        Pending {
+            position: 0,
+            width: 2,
+            call: shared_refused_ok.downgrade().unwrap(),
+        },
+    );
+    cache
+        .complete(
+            &mut work_retry_ok,
+            &["subset-ok"],
+            true,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            DenseElement::F32,
+        )
+        .await;
+    assert!(work_retry_ok.vectors[0].is_ok());
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    drop(shared_refused_ok);
+
+    server.abort();
+}

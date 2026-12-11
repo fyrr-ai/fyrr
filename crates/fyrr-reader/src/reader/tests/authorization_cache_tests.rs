@@ -972,6 +972,74 @@ async fn maps_come_with_the_first_dense_search(
     assert!(
         cold_quick.maps_enabled && Arc::ptr_eq(&cold_quick.admission, &cached(cold_cache, subject))
     );
+    // Worker B's uncached partition reads inside `search_partitions` on shared
+    // `vector_roots` credit worker B alone (never worker A, which settled
+    // `vector_roots`), never double-count `mirror.totals()`, and a subsequent
+    // warm Lance `index_cache` hit on worker C attributes 0 reads.
+    let mut attrib_cfg = over_http(&reader.config);
+    attrib_cfg.reader.mirror_max_bytes = 0;
+    attrib_cfg.reader.mirror_path = attrib_cfg
+        .reader
+        .mirror_path
+        .map(|path| format!("{path}-vector-roots-io"));
+    let attrib_reader = PreparedReader::open(&attrib_cfg).await.unwrap();
+    let (mut worker_a, mut worker_b, mut worker_c) = (
+        attrib_reader.request(),
+        attrib_reader.request(),
+        attrib_reader.request(),
+    );
+    worker_a.bind_subject(subject, true).await.unwrap();
+    worker_a.route(&mut Telemetry::default()).await.unwrap();
+    worker_b.bind_subject(subject, true).await.unwrap();
+    worker_b.route(&mut Telemetry::default()).await.unwrap();
+    worker_c.bind_subject(subject, true).await.unwrap();
+    worker_c.route(&mut Telemetry::default()).await.unwrap();
+    assert!(worker_b.maps_enabled && worker_c.maps_enabled);
+    let a_before = worker_a.mirror.counters();
+    let totals_before_b = attrib_reader.mirror.totals();
+    worker_b.mirror.start_request(false);
+    let plan = super::dense::FilterPlan::new(
+        worker_b.admission.maps.as_deref().unwrap(),
+        0,
+        worker_b.config.reader.nprobes,
+        16,
+        worker_b.config.embedding.dimensions,
+        worker_b.config.namespace.settings.dense_element,
+        worker_b.config.namespace.settings.dense_rq_bits,
+    );
+    let query_vec = vec![1.0_f32; worker_b.config.embedding.dimensions as usize];
+    let (_, _, found) = worker_b.candidates(&query_vec, 4, 16, &plan).await.unwrap();
+    assert!(found, "dense candidates should find rows");
+    let b_counters = worker_b.mirror.counters();
+    let totals_after_b = attrib_reader.mirror.totals();
+    let totals_delta_b = totals_after_b.saturating_sub(totals_before_b);
+    assert!(
+        b_counters.requests > 0,
+        "worker B should record its own uncached search_partitions reads ({b_counters:?})"
+    );
+    assert_eq!(
+        totals_delta_b, b_counters,
+        "mirror.totals() must match worker B's credited delta without double-counting"
+    );
+    assert_eq!(
+        worker_a.mirror.counters(),
+        a_before,
+        "worker B's dense partition reads must never credit the worker that opened vector_roots"
+    );
+    // Warm Lance `index_cache` hit on worker C attributes 0 reads and adds 0 to totals.
+    worker_c.mirror.start_request(false);
+    let (_, _, found_c) = worker_c.candidates(&query_vec, 4, 16, &plan).await.unwrap();
+    assert!(found_c, "warm dense candidates should find rows");
+    assert_eq!(
+        worker_c.mirror.counters(),
+        Default::default(),
+        "warm Lance index_cache hit on worker C must attribute 0 reads"
+    );
+    assert_eq!(
+        attrib_reader.mirror.totals(),
+        totals_after_b,
+        "warm Lance index_cache hit must not read storage"
+    );
     // An entry does not lower the probes of the fallback search.
     cold_quick.fallback_probes = 4096;
     cold_quick.bind_subject(subject, true).await.unwrap();

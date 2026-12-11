@@ -107,7 +107,13 @@ and a writer that runs on its own.
    service ([scheduling](#scheduling)).
 4. **Reader.** Run the `fyrr-reader` image (or the reader-only build) with
    the same file. Over HTTP it listens on plain HTTP: put a TLS-terminating
-   proxy in front of it ([start the reader](http-users.md#3-start-the-writer-and-the-reader)). Check readiness
+   proxy in front of it ([start the reader](http-users.md#3-start-the-writer-and-the-reader)).
+   Each reader serves at most 64 concurrent HTTP/1.1 connections and answers
+   excess connections with `503 busy` (`{"error":"busy"}`) and `Retry-After: 1`,
+   closing excess sockets without a response only if the client sends no
+   complete method prefix within 200 ms or 64 rejection responses are already
+   in flight; keep upstream
+   connection pools from a proxy or load balancer within that limit per reader. Check readiness
    with `fyrr reader check` or `/readyz`, which answers health probes under
    any `Host` with the status code alone. Before the namespace's first
    content publication it answers `503 {"error":"publication_unavailable"}`

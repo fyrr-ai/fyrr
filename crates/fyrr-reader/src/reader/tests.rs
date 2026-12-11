@@ -2348,16 +2348,17 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         .await
         .unwrap(),
     );
+    let mut reader = synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
     let empty_roots = || {
         let cell = tokio::sync::OnceCell::new();
         cell.set(Some(VectorRoots {
             segments: Vec::new(),
+            mirror: reader.mirror.worker(),
             table: tokio::sync::OnceCell::new(),
         }))
         .unwrap();
         Arc::new(cell)
     };
-    let mut reader = synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
     reader.admission = Arc::new(Admission {
         maps: Some(Vec::new()),
         ..Admission::nothing()

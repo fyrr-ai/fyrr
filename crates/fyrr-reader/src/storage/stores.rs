@@ -98,10 +98,10 @@ type BuiltStore = Arc<(
 )>;
 #[cfg(not(feature = "writer-support"))]
 #[derive(Debug)]
-pub(super) struct ReadOnlyStore(object_store::aws::AmazonS3);
+pub(super) struct ReadOnlyStore<T = object_store::aws::AmazonS3>(T);
 
 #[cfg(not(feature = "writer-support"))]
-impl std::fmt::Display for ReadOnlyStore {
+impl<T: std::fmt::Display> std::fmt::Display for ReadOnlyStore<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "read-only {}", self.0)
     }
@@ -116,7 +116,7 @@ fn read_only_unsupported() -> object_store::Error {
 
 #[cfg(not(feature = "writer-support"))]
 #[async_trait::async_trait]
-impl ObjectStore for ReadOnlyStore {
+impl<T: ObjectStore> ObjectStore for ReadOnlyStore<T> {
     async fn put_opts(
         &self,
         _: &Path,
@@ -140,6 +140,14 @@ impl ObjectStore for ReadOnlyStore {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.0.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<axum::body::Bytes>> {
+        self.0.get_ranges(location, ranges).await
     }
 
     fn delete_stream(
@@ -189,6 +197,35 @@ impl ObjectStore for ReadOnlyStore {
     ) -> object_store::Result<()> {
         Err(read_only_unsupported())
     }
+}
+
+#[cfg(not(feature = "writer-support"))]
+#[derive(Debug)]
+struct ReadOnlyWrapper;
+
+#[cfg(not(feature = "writer-support"))]
+impl lance_io::object_store::WrappingObjectStore for ReadOnlyWrapper {
+    fn wrap(&self, _: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+        Arc::new(ReadOnlyStore(original))
+    }
+
+    fn wrap_paginated(
+        &self,
+        _: &str,
+        original: Arc<dyn object_store::list::PaginatedListStore>,
+    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+        // PaginatedListStore only exposes read-only `list_paginated`.
+        Some(original)
+    }
+}
+
+/// Shared read-only wrapper for native Lance stores so `ObjectStoreParams`
+/// preserves pointer-based store-cache identity across calls.
+#[cfg(not(feature = "writer-support"))]
+pub(super) fn read_only_wrapper() -> Arc<dyn lance_io::object_store::WrappingObjectStore> {
+    static WRAPPER: std::sync::OnceLock<Arc<dyn lance_io::object_store::WrappingObjectStore>> =
+        std::sync::OnceLock::new();
+    WRAPPER.get_or_init(|| Arc::new(ReadOnlyWrapper)).clone()
 }
 
 #[cfg(not(feature = "writer-support"))]

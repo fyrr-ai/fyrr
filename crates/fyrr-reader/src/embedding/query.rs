@@ -449,13 +449,9 @@ impl QueryEmbeddings {
                 missing.entry(work.keys[index]).or_default().push(index);
             }
         }
-        let wait = |batch: Batch| async move {
-            let partial = batch.members.len() < batch.width;
-            let result = tokio::time::timeout_at(deadline.into(), batch.call).await;
-            (batch.members, result, partial)
-        };
+        let wait = |batch: Batch| wait_batch(batch, deadline);
         let mut waiting = self
-            .schedule(work, queries, missing, false)
+            .schedule(work, queries, missing, false, deadline)
             .into_iter()
             .map(wait)
             .collect::<FuturesUnordered<_>>();
@@ -482,20 +478,24 @@ impl QueryEmbeddings {
                     | EmbeddingBatchInvalid
                     | EmbeddingResponseInvalid
                     | EmbeddingInvalid,
-                )) if partial && std::time::Instant::now() < deadline => {
-                    let missing = members
-                        .into_iter()
-                        .map(|(_, ix)| (work.keys[ix[0]], ix))
-                        .collect();
-                    waiting.extend(
-                        self.schedule(work, queries, missing, true)
+                )) if partial => {
+                    if std::time::Instant::now() >= deadline {
+                        EmbeddingTimeout
+                    } else {
+                        let missing = members
                             .into_iter()
-                            .map(wait),
-                    );
-                    continue;
+                            .map(|(_, ix)| (work.keys[ix[0]], ix))
+                            .collect();
+                        waiting.extend(
+                            self.schedule(work, queries, missing, true, deadline)
+                                .into_iter()
+                                .map(wait),
+                        );
+                        continue;
+                    }
                 }
                 Ok(Err(code)) => code,
-                Err(_) => EmbeddingTimeout,
+                Err(()) => EmbeddingTimeout,
             };
             for (_, indices) in members {
                 for index in indices {
@@ -511,6 +511,7 @@ impl QueryEmbeddings {
         queries: &[&str],
         missing: BTreeMap<Key, Vec<usize>>,
         isolated: bool,
+        deadline: std::time::Instant,
     ) -> Vec<Batch> {
         // A live caller drives the shared provider future. Its own deadline can
         // expire independently; dropping the last caller cancels the HTTP call.
@@ -559,6 +560,17 @@ impl QueryEmbeddings {
             });
         }
         if !fresh.is_empty() {
+            if std::time::Instant::now() >= deadline {
+                // Deadline expired before or while acquiring the cache lock:
+                // mark unscheduled inputs timed out without publishing a new
+                // pending batch that another caller could later drive.
+                for (_, indices) in fresh {
+                    for index in indices {
+                        work.vectors[index] = Err(EmbeddingTimeout);
+                    }
+                }
+                return waiting;
+            }
             let inputs: Vec<_> = fresh
                 .iter()
                 .map(|(_, ix)| queries[ix[0]].to_owned())
@@ -607,6 +619,31 @@ impl QueryEmbeddings {
         }
         waiting
     }
+}
+
+/// Wait on a scheduled batch with a biased deadline check so an expired
+/// deadline always wins without polling `batch.call` even once.
+async fn wait_batch(
+    batch: Batch,
+    deadline: std::time::Instant,
+) -> (
+    Vec<(usize, Vec<usize>)>,
+    std::result::Result<Result<Arc<Vec<Vector>>>, ()>,
+    bool,
+) {
+    let partial = batch.members.len() < batch.width;
+    let result = if let Some(res) = batch.call.peek() {
+        Ok(res.clone())
+    } else if std::time::Instant::now() >= deadline {
+        Err(())
+    } else {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline.into()) => Err(()),
+            res = batch.call => Ok(res),
+        }
+    };
+    (batch.members, result, partial)
 }
 
 #[cfg(test)]
