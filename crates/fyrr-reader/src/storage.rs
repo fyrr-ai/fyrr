@@ -2,6 +2,7 @@
 //! from the configuration.
 
 pub use lance::Dataset;
+#[cfg(feature = "writer-support")]
 #[path = "storage/conditional.rs"]
 mod conditional;
 #[path = "storage/diagnostics.rs"]
@@ -11,6 +12,7 @@ mod diagnostics;
 mod control;
 #[path = "storage/dataset.rs"]
 mod dataset;
+#[cfg(feature = "writer-support")]
 #[path = "storage/durability.rs"]
 mod durability;
 #[path = "storage/head_cache.rs"]
@@ -20,11 +22,13 @@ mod head_cache;
 pub mod hooked;
 #[path = "storage/stores.rs"]
 mod stores;
+#[cfg(feature = "writer-support")]
 #[path = "storage/written.rs"]
 pub mod written;
 pub use crate::hashing::*;
 pub use control::*;
 pub use dataset::*;
+#[cfg(feature = "writer-support")]
 pub use durability::*;
 pub use head_cache::*;
 pub use stores::*;
@@ -37,6 +41,7 @@ pub mod test_store;
 
 /// The listed bytes of envelope bodies a writer keeps for a commit: `held`, or a test's
 /// own bound.
+#[cfg(feature = "writer-support")]
 pub fn envelope_bytes_held(held: u64) -> u64 {
     #[cfg(feature = "test-store")]
     if let Some(bytes) = test_store::envelope_bytes() {
@@ -47,6 +52,7 @@ pub fn envelope_bytes_held(held: u64) -> u64 {
 
 /// Rows of one publication group: [`fyrr_core::limits::MAX_GROUP_ROWS`]. A test build
 /// takes fewer from its configuration.
+#[cfg(feature = "writer-support")]
 pub fn group_max_rows() -> u64 {
     #[cfg(feature = "test-store")]
     if let Some(rows) = test_store::group_rows() {
@@ -57,6 +63,7 @@ pub fn group_max_rows() -> u64 {
 
 /// How long a lease lives: [`fyrr_core::limits::LEASE_TTL`]. A test build takes less
 /// from its configuration.
+#[cfg(feature = "writer-support")]
 pub fn lease_ttl() -> std::time::Duration {
     #[cfg(feature = "test-store")]
     if let Some(ttl) = test_store::lease_ttl() {

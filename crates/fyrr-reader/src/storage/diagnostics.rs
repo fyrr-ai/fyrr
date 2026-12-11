@@ -119,6 +119,22 @@ pub(super) fn transport(client: HttpClient) -> HttpClient {
     }
 }
 
+#[cfg(not(feature = "writer-support"))]
+pub(super) fn active() -> bool {
+    Sink::current().is_some()
+}
+
+#[cfg(not(feature = "writer-support"))]
+#[derive(Debug)]
+pub(super) struct Connector;
+
+#[cfg(not(feature = "writer-support"))]
+impl HttpConnector for Connector {
+    fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+        Ok(transport(ReqwestConnector::default().connect(options)?))
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct Record {
     method: &'static str,
@@ -402,6 +418,7 @@ impl MultipartUpload for Upload {
             .await
     }
 }
+#[cfg(feature = "writer-support")]
 pub(super) async fn observe<T>(
     method: &'static str,
     path: &Path,

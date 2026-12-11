@@ -1188,10 +1188,29 @@ mod accounting_tests {
         serde_json::from_str(json).unwrap()
     }
 
+    fn write_control_object(ns_root: &std::path::Path, rel: &str, bytes: &[u8]) {
+        use std::io::Write;
+        let path = ns_root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let tag = crate::storage::random_tag().unwrap();
+        let tmp = path.with_extension(format!("tmp-{tag:032x}"));
+        let mut file = std::fs::File::create(&tmp).unwrap();
+        file.write_all(bytes).unwrap();
+        rustix::fs::fsetxattr(
+            &file,
+            "user.fyrr.version",
+            &tag.to_be_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        )
+        .unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+
     struct LocalPublication {
         _dir: crate::test_support::TempDir,
-        store: Arc<dyn object_store::ObjectStore>,
-        root: object_store::path::Path,
+        ns_root: std::path::PathBuf,
         config: fyrr_core::config::Config,
         head: fyrr_core::publication::ServingHead,
         manifest: fyrr_core::publication::ContentManifest,
@@ -1201,7 +1220,6 @@ mod accounting_tests {
         async fn create(label: &str) -> Self {
             use arrow_array::{RecordBatch, RecordBatchIterator};
             use arrow_schema::{DataType, Field, Schema};
-            use object_store::ObjectStoreExt;
 
             let dir = crate::test_support::TempDir::lance_pin(label);
             let store_root = dir.join("store");
@@ -1295,7 +1313,6 @@ mod accounting_tests {
             .unwrap()
             .config;
 
-            let (store, root) = crate::storage::namespace_store(&config).unwrap();
             for (rel, bytes) in [
                 (head.policy.object.as_str(), policy_bytes),
                 (head.identity.object.as_str(), identity_bytes),
@@ -1305,19 +1322,12 @@ mod accounting_tests {
                 ),
                 ("head.json", fyrr_core::write_contract(&head)),
             ] {
-                store
-                    .put(
-                        &object_store::path::Path::from(format!("{root}/{rel}")),
-                        bytes.into(),
-                    )
-                    .await
-                    .unwrap();
+                write_control_object(&ns_root, rel, &bytes);
             }
 
             Self {
                 _dir: dir,
-                store,
-                root,
+                ns_root,
                 config,
                 head,
                 manifest,
@@ -1325,14 +1335,7 @@ mod accounting_tests {
         }
 
         async fn put_head(&self, head: &fyrr_core::publication::ServingHead) {
-            use object_store::ObjectStoreExt;
-            self.store
-                .put(
-                    &self.root.clone().join("head.json"),
-                    fyrr_core::write_contract(head).into(),
-                )
-                .await
-                .unwrap();
+            write_control_object(&self.ns_root, "head.json", &fyrr_core::write_contract(head));
         }
 
         async fn open_reader(&self) -> PreparedReader {

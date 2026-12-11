@@ -8,6 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use fyrr_core::config::SpendConfig;
+#[cfg(feature = "writer-support")]
 use std::borrow::Cow;
 use std::sync::Mutex;
 
@@ -288,6 +289,7 @@ fn config(server: &Server) -> EmbeddingConfig {
     config
 }
 
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn live_no_catalog_probe_checks_optional_model_vectors_and_spend() {
     let server = server().await;
@@ -340,6 +342,7 @@ async fn live_no_catalog_probe_checks_optional_model_vectors_and_spend() {
     assert_eq!(server.fake.posts.lock().unwrap().len(), before);
 }
 
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn live_provider_roles_order_validation_and_no_uncapped_calls() {
     let server = server().await;
@@ -490,6 +493,7 @@ async fn live_spend_reserves_every_retry_and_refuses_the_next_call() {
     assert_eq!(server.fake.posts.lock().unwrap().len(), before);
 }
 
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn live_concurrent_calls_share_one_monotone_spend_limit() {
     let server = server().await;
@@ -522,6 +526,7 @@ async fn live_concurrent_calls_share_one_monotone_spend_limit() {
     assert_eq!(client.reserved_microusd(), 3);
 }
 
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn live_deadline_retains_reservation_and_never_returns_provider_errors() {
     let server = server().await;
@@ -573,6 +578,7 @@ async fn live_deadline_retains_reservation_and_never_returns_provider_errors() {
     assert_eq!(stalled_client.retried(), u64::from(MAX_RETRIES));
 }
 
+#[cfg(feature = "writer-support")]
 #[allow(clippy::print_stdout)] // Emit paid-attempt counts for before/after evidence.
 #[tokio::test]
 async fn live_retry_after_exceeding_budget_never_admits_another_paid_attempt() {
@@ -613,6 +619,7 @@ async fn live_retry_after_exceeding_budget_never_admits_another_paid_attempt() {
     );
 }
 
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn live_retry_after_waits_before_a_successful_paid_retry() {
     let server = server().await;
@@ -993,18 +1000,21 @@ async fn a_failed_query_embedding_answers_its_queries_with_the_reader_code() {
         .err(),
         Some(EmbeddingError::EmbeddingResponseInvalid)
     );
-    assert!(
-        catalog_has_model(
-            br#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#,
-            "test/model",
-        )
-        .unwrap()
-    );
-    assert!(catalog_has_model(br#"{"data":[["test/model"]]}"#, "test/model").unwrap());
-    // Unexpected strings in object/sequence/numeric slots must fail with a
-    // constant-size message rather than Debug-formatting the input string.
-    let err = catalog_has_model(br#""sentinel_never_echoed""#, "test/model").unwrap_err();
-    assert!(!err.to_string().contains("sentinel_never_echoed"));
+    #[cfg(feature = "writer-support")]
+    {
+        assert!(
+            catalog_has_model(
+                br#"{"\u0078":"ignored","data":[{"extra":1,"id":"other"},{"id":"test/model"}]}"#,
+                "test/model",
+            )
+            .unwrap()
+        );
+        assert!(catalog_has_model(br#"{"data":[["test/model"]]}"#, "test/model").unwrap());
+        // Unexpected strings in object/sequence/numeric slots must fail with a
+        // constant-size message rather than Debug-formatting the input string.
+        let err = catalog_has_model(br#""sentinel_never_echoed""#, "test/model").unwrap_err();
+        assert!(!err.to_string().contains("sentinel_never_echoed"));
+    }
     assert_eq!(
         deserialize_response(
             br#"{"data":[{"index":"sentinel_never_echoed","embedding":[1.0,0.0]}]}"#,
@@ -1198,13 +1208,16 @@ async fn a_refusal_of_the_provider_is_final_and_named() {
         );
         server.fake.status.store(0, Ordering::Relaxed);
         // The catalog answers `status`; a 404 there means there is none.
-        if status == 404 {
-            continue;
+        #[cfg(feature = "writer-support")]
+        {
+            if status == 404 {
+                continue;
+            }
+            server.fake.catalog_status.store(status, Ordering::Relaxed);
+            let client = EmbeddingClient::new(&config, None).unwrap();
+            let checked = client.verify_model(&mut ProviderStats::default()).await;
+            assert_eq!(checked.unwrap_err(), error, "catalog {status}");
+            server.fake.catalog_status.store(0, Ordering::Relaxed);
         }
-        server.fake.catalog_status.store(status, Ordering::Relaxed);
-        let client = EmbeddingClient::new(&config, None).unwrap();
-        let checked = client.verify_model(&mut ProviderStats::default()).await;
-        assert_eq!(checked.unwrap_err(), error, "catalog {status}");
-        server.fake.catalog_status.store(0, Ordering::Relaxed);
     }
 }

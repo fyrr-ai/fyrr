@@ -128,6 +128,7 @@ fn apply_reader_environment() {
 /// suggestions, usage) only.
 fn usage_error(error: &clap::Error) -> ExitCode {
     use clap::error::{ContextKind, ErrorKind};
+    use std::fmt::Write;
     if matches!(
         error.kind(),
         ErrorKind::DisplayHelp
@@ -151,20 +152,20 @@ fn usage_error(error: &clap::Error) -> ExitCode {
             | ErrorKind::NoEquals
     );
     if names_definition && let Some(argument) = error.get(ContextKind::InvalidArg) {
-        message.push_str(&format!(" ('{argument}')"));
+        let _ = write!(message, " ('{argument}')");
     }
     // Value parsers of fyrr report what they expect, never the value.
     if error.kind() == ErrorKind::ValueValidation
         && let Some(source) = std::error::Error::source(error)
     {
-        message.push_str(&format!(": {source}"));
+        let _ = write!(message, ": {source}");
     }
     if let Some(valid) = error.get(ContextKind::ValidValue) {
-        message.push_str(&format!("\n  [possible values: {valid}]"));
+        let _ = write!(message, "\n  [possible values: {valid}]");
     }
     for kind in [ContextKind::SuggestedSubcommand, ContextKind::SuggestedArg] {
         if let Some(suggested) = error.get(kind) {
-            message.push_str(&format!("\n  tip: a similar name exists: '{suggested}'"));
+            let _ = write!(message, "\n  tip: a similar name exists: '{suggested}'");
         }
     }
     let usage = error.get(ContextKind::Usage).map_or_else(
@@ -262,6 +263,7 @@ fn config_show(path: &Path) -> ExitCode {
     };
     let mut issues = loaded.validate();
     issues.extend(loaded.missing_secrets(&ProcessEnvironment));
+    issues.extend(loaded.api_key_secret_issues(&ProcessEnvironment));
     let mut errors = report(&issues);
     let mut values = loaded.effective_values(&ProcessEnvironment);
     errors += redact_provider_fields(&loaded, &mut values);

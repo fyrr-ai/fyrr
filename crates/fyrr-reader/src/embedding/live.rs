@@ -26,6 +26,7 @@ const MAX_ERROR_BODY_DRAIN: usize = 64 * 1024;
 const MAX_ERROR_BODY_DRAIN_WAIT: Duration = Duration::from_millis(100);
 
 /// Largest model catalog response accepted during verification.
+#[cfg(feature = "writer-support")]
 const CATALOG_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// What a final answer other than `200` is: a refusal that asking again does not
@@ -40,6 +41,7 @@ fn unanswered(status: u16) -> super::EmbeddingError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    #[cfg(feature = "writer-support")]
     Document,
     Query,
 }
@@ -56,6 +58,7 @@ pub struct ProviderStats {
 pub struct EmbeddingClient {
     config: EmbeddingConfig,
     http: Arc<crate::provider::RuntimeHttp>,
+    #[cfg(feature = "writer-support")]
     verified: tokio::sync::Mutex<bool>,
     reserved: Arc<AtomicU64>,
     /// Retries scheduled after a 429, 5xx, transport failure or timeout.
@@ -150,7 +153,9 @@ struct Response {
 
 /// Compares a JSON string against `expected` without allocating a `String` or
 /// invoking `serde_json`'s `peek_invalid_type` string formatting.
+#[cfg(feature = "writer-support")]
 struct MatchesStr<'a>(&'a str);
+#[cfg(feature = "writer-support")]
 impl<'de> DeserializeSeed<'de> for MatchesStr<'_> {
     type Value = bool;
     fn deserialize<D: de::Deserializer<'de>>(
@@ -255,6 +260,7 @@ impl<'de> DeserializeSeed<'de> for RejectExtraItem {
 
 /// Scans a catalog JSON body for `expected` without buffering `Vec<Model>` or
 /// allocating `String` keys/IDs.
+#[cfg(feature = "writer-support")]
 fn catalog_has_model(bytes: &[u8], expected: &str) -> std::result::Result<bool, serde_json::Error> {
     enum ModelField {
         Id,
@@ -842,6 +848,7 @@ impl EmbeddingClient {
         Ok(Self {
             config: config.clone(),
             http,
+            #[cfg(feature = "writer-support")]
             verified: false.into(),
             reserved: Arc::default(),
             retried: AtomicU64::new(0),
@@ -865,6 +872,7 @@ impl EmbeddingClient {
     }
     fn role(&self, role: Role) -> &EmbeddingRole {
         match role {
+            #[cfg(feature = "writer-support")]
             Role::Document => &self.config.roles.document,
             Role::Query => &self.config.roles.query,
         }
@@ -1012,10 +1020,12 @@ impl EmbeddingClient {
     /// probe embedding where it has none. The writer does this at startup and
     /// before its first document embedding; a query never does (see
     /// [`Self::embed`]).
+    #[cfg(feature = "writer-support")]
     pub async fn verify_model(&self, stats: &mut ProviderStats) -> Result<()> {
         self.verify_model_until(stats, Instant::now() + self.config.timeout.as_duration())
             .await
     }
+    #[cfg(feature = "writer-support")]
     async fn verify_model_until(&self, stats: &mut ProviderStats, deadline: Instant) -> Result<()> {
         if self.config.spend.is_none() {
             return Err(EmbeddingSpendLimitRequired);
@@ -1025,6 +1035,7 @@ impl EmbeddingClient {
             Err(_) => Err(EmbeddingTimeout),
         }
     }
+    #[cfg(feature = "writer-support")]
     async fn verify_model_inner(&self, stats: &mut ProviderStats, deadline: Instant) -> Result<()> {
         let mut verified = self.verified.lock().await;
         if *verified {
@@ -1108,6 +1119,7 @@ impl EmbeddingClient {
             return Ok(Vec::new());
         }
         let maximum_batch = match role {
+            #[cfg(feature = "writer-support")]
             Role::Document => self.config.batch_size as usize,
             Role::Query => 16,
         };
@@ -1121,6 +1133,7 @@ impl EmbeddingClient {
         if input_bytes > 64 * 1024 * 1024 {
             return Err(EmbeddingBatchInvalid);
         }
+        #[cfg(feature = "writer-support")]
         if role == Role::Document {
             self.verify_model_until(stats, deadline).await?;
         }

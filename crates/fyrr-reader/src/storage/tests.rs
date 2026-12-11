@@ -483,6 +483,7 @@ async fn a_process_that_does_not_hold_stores_keeps_none() {
 /// own; and a slower build held after it does not replace it. The store of
 /// unopened namespaces is held apart, per runtime. One test: a process names
 /// one runtime.
+#[cfg(feature = "writer-support")]
 #[test]
 fn a_held_store_serves_its_runtime_until_its_age_and_is_not_replaced() {
     use std::sync::atomic::Ordering;
@@ -596,8 +597,22 @@ fn an_api_key_is_hashed_in_the_namespace_it_acts_in() {
     let mut other = config.clone();
     other.namespace.name = "second".into();
     let elsewhere = api_key_subject_in(&config, "second", &secret).unwrap();
-    assert_eq!(elsewhere, api_key_subject(&other, &secret).unwrap());
-    assert_ne!(elsewhere, api_key_subject(&config, &secret).unwrap());
+    #[cfg(feature = "writer-support")]
+    {
+        assert_eq!(elsewhere, api_key_subject(&other, &secret).unwrap());
+        assert_ne!(elsewhere, api_key_subject(&config, &secret).unwrap());
+    }
+    #[cfg(not(feature = "writer-support"))]
+    {
+        assert_eq!(
+            elsewhere,
+            api_key_subject_in(&other, &other.namespace.name, &secret).unwrap()
+        );
+        assert_ne!(
+            elsewhere,
+            api_key_subject_in(&config, &config.namespace.name, &secret).unwrap()
+        );
+    }
     assert_eq!(
         crate::auth::api_key(&config, "second", &secret)
             .unwrap()
@@ -1082,11 +1097,13 @@ fn held_artifacts_are_bounded() {
 }
 
 /// Each GET of a store: whether it was a HEAD, and its `If-None-Match`.
+#[cfg(feature = "writer-support")]
 type Gets = Arc<std::sync::Mutex<Vec<(bool, Option<String>)>>>;
 
 /// A store whose e-tag is a digest of the bytes, as S3's MD5 e-tag of a plain
 /// upload is: the same bytes written again have the same e-tag. It answers
 /// `If-None-Match` unless `ignores`, and records the condition of every GET.
+#[cfg(feature = "writer-support")]
 fn content_tagged(ignores: bool) -> (Arc<dyn ObjectStore>, Gets) {
     let gets = Gets::default();
     let store = hooked::Hooked::new(Arc::new(object_store::memory::InMemory::new())).on_get({
@@ -1120,6 +1137,7 @@ fn content_tagged(ignores: bool) -> (Arc<dyn ObjectStore>, Gets) {
 /// A held body is read again in one GET, never a HEAD, conditional on the
 /// e-tag of the response that carried it: storage's answer, not a listing's,
 /// decides whether the held body is still what is stored.
+#[cfg(feature = "writer-support")]
 #[tokio::test]
 async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read() {
     use fyrr_core::publication::ServingHead;
@@ -1211,6 +1229,7 @@ async fn a_held_object_is_read_again_in_one_get_keyed_by_the_e_tag_of_its_read()
 
 /// A listing shows the object a body was read from only by the e-tag of that
 /// read: not by its time, size or version, and never without an e-tag.
+#[cfg(feature = "writer-support")]
 #[test]
 fn a_listing_shows_the_read_object_only_by_its_e_tag() {
     let listed = |e_tag: Option<&str>| object_store::ObjectMeta {
@@ -1528,6 +1547,7 @@ async fn concurrent_artifact_misses_coalesce_and_recover_from_leader_cancel() {
 
 /// A deletion file is named as Lance names it, by its own path when it has
 /// one; a deletion vector held inline in the manifest has no file.
+#[cfg(feature = "writer-support")]
 #[test]
 fn fragment_paths_name_deletion_files_as_lance_does() {
     use lance_table::format::{DataFile, DeletionFile, DeletionFileType, Fragment};
@@ -1642,11 +1662,18 @@ fn every_hashed_input_has_its_own_framed_mac() {
             if domain.is_empty() {
                 // An API key's hashes, with the value as its secret or name,
                 // and the value as a user's key.
-                for (domain, hash) in [
+                #[cfg(feature = "writer-support")]
+                let api_key_hashes = [
                     ("api-key-secret", api_key_subject(&config, &value)),
                     ("api-key-name", api_key_principal(&config, &value)),
                     ("key", hash_principal(&config, "key", &value)),
-                ] {
+                ];
+                #[cfg(not(feature = "writer-support"))]
+                let api_key_hashes = [
+                    ("api-key-secret", api_key_subject(&config, &value)),
+                    ("key", hash_principal(&config, "key", &value)),
+                ];
+                for (domain, hash) in api_key_hashes {
                     hashes.push(("key".into(), domain.into(), hash.unwrap(), None));
                 }
                 assert_eq!(

@@ -8,15 +8,9 @@
         clippy::expect_used,
         clippy::cast_possible_truncation,
         unreachable_pub,
-        clippy::manual_let_else,
-        clippy::map_unwrap_or,
-        clippy::semicolon_if_nothing_returned,
-        clippy::ignored_unit_patterns,
-        clippy::assigning_clones,
-        clippy::format_push_string,
-        clippy::items_after_statements,
     )
 )]
+#![cfg_attr(test, allow(clippy::items_after_statements))]
 
 pub mod attributes;
 pub mod clock;

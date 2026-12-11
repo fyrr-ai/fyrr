@@ -118,7 +118,7 @@ pub fn api_key_subject(config: &Config, secret: &str) -> Result<String, StorageE
     api_key_subject_in(config, &config.namespace.name, secret)
 }
 
-/// [`api_key_subject`] in the namespace `namespace`, which need not be the
+/// `api_key_subject` in the namespace `namespace`, which need not be the
 /// one `config` names.
 pub(crate) fn api_key_subject_in(
     config: &Config,
@@ -131,13 +131,14 @@ pub(crate) fn api_key_subject_in(
 /// The hash of an API-key secret that names no namespace: the same in every
 /// namespace that shares a hashing key, so the one published set of keys
 /// (`API_KEYS_FILE`) can name a key for all of them. Only that set holds it;
-/// each namespace's identity binds [`api_key_subject`].
+/// each namespace's identity binds `api_key_subject`.
 pub fn api_key_deployment_hash(config: &Config, secret: &str) -> Result<String, StorageError> {
     hash_in_domain(config, "", "key", "api-key-secret", secret)
 }
 
 /// The principal key an API key acts as: the hash of its name in a domain of
 /// its own, apart from every user and from the secret domain.
+#[cfg(feature = "writer-support")]
 pub fn api_key_principal(config: &Config, name: &str) -> Result<String, StorageError> {
     hash_in_domain(config, &config.namespace.name, "key", "api-key-name", name)
 }

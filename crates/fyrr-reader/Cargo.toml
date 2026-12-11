@@ -10,6 +10,8 @@ license.workspace = true
 [features]
 # Activated only by dev dependencies; never by a shipping build.
 test-store = []
+# Writer-only storage, durability, session and embedding helpers; enabled by fyrr-writer.
+writer-support = []
 
 [dependencies]
 clap.workspace = true
@@ -17,7 +19,6 @@ fyrr-core.workspace = true
 lance.workspace = true
 arrow-array.workspace = true
 arrow-row.workspace = true
-arrow-select.workspace = true
 arrow-schema.workspace = true
 chrono.workspace = true
 serde.workspace = true
@@ -52,6 +53,7 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 arrow-buffer.workspace = true
+arrow-select.workspace = true
 fyrr-core = { workspace = true, features = ["test-clock"] }
 # `tokio::time::pause` for tests of latency and dependency depth.
 tokio = { workspace = true, features = ["test-util"] }

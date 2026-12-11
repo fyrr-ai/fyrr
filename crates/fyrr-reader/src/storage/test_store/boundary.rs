@@ -159,6 +159,7 @@ pub(crate) async fn request_boundary(method: &str, name: &str) -> Result<()> {
 }
 
 /// Observe the real conditional local mutation without implementing it here.
+#[cfg(feature = "writer-support")]
 pub(crate) async fn conditional_delete(
     path: &Path,
     condition: &str,

@@ -33,10 +33,10 @@ fn main() {
             ("different attribute type", &changed, false),
             ("different index options", &pending_index, true),
         ] {
+            const ITERATIONS: u128 = 10_000;
             let compare = || black_box(&manifest).built_with(black_box(settings));
             assert_eq!(compare(), expected);
             let mut timings = [0; 9];
-            const ITERATIONS: u128 = 10_000;
             for sample in &mut timings {
                 let start = Instant::now();
                 for _ in 0..ITERATIONS {

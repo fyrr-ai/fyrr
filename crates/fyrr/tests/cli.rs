@@ -203,6 +203,44 @@ fn config_show_prints_values_with_origins() {
     );
 }
 
+#[test]
+fn config_show_reports_api_key_secret_issues() {
+    let valid = format!("{}{}", fyrr_core::config::API_KEY_PREFIX, "a".repeat(43));
+    let malformed = "not-a-valid-api-key-secret";
+    let config = temp_config(
+        "show-api-keys",
+        concat!(
+            "[namespace]\nname = \"acme\"\n",
+            "[storage]\nuri = \"file:///tmp/fyrr-cli-show-keys\"\n",
+            "[identity]\nhashing_key = { env = \"FYRR_IDENTITY_KEY\" }\n",
+            "[[identity.api_keys]]\nname = \"one\"\nkey = { env = \"FYRR_TEST_KEY_ONE\" }\nreaders = [\"grp:eng\"]\n",
+            "[[identity.api_keys]]\nname = \"two\"\nkey = { env = \"FYRR_TEST_KEY_TWO\" }\nreaders = [\"grp:eng\"]\n",
+            "[[identity.api_keys]]\nname = \"three\"\nkey = { env = \"FYRR_TEST_KEY_THREE\" }\nreaders = [\"grp:eng\"]\n",
+        ),
+    );
+    let mut command = common::fyrr();
+    command
+        .args(["--config", &config_arg(&config), "config", "show"])
+        .env("FYRR_IDENTITY_KEY", SENTINEL)
+        .env("FYRR_TEST_KEY_ONE", &valid)
+        .env("FYRR_TEST_KEY_TWO", &valid)
+        .env("FYRR_TEST_KEY_THREE", malformed);
+    let output = command.output().expect("run fyrr");
+    let (stdout, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(EXIT_CONFIG), "{stdout}{stderr}");
+    assert!(!stdout.contains(&valid) && !stderr.contains(&valid));
+    assert!(!stdout.contains(malformed) && !stderr.contains(malformed));
+    assert!(
+        stderr.contains("identity.api_keys[1].key") && stderr.contains("same secret"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("identity.api_keys[2].key")
+            && stderr.contains(fyrr_core::config::API_KEY_PREFIX),
+        "{stderr}"
+    );
+}
+
 #[cfg(feature = "writer")]
 #[test]
 fn reader_commands_require_configuration() {

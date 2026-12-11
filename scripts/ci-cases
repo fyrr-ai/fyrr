@@ -182,14 +182,14 @@ def build():
     """One Cargo selection per variant; all rows execute these exact artifacts."""
     result = {"root": str(ROOT), "tests": {}, "binaries": {}}
     for variant in ("full", "reader"):
-        # Keep the workspace's dependency feature union identical. Selecting only
-        # the reader package would rebuild Lance through different regex/JSON/
-        # numeric features inherited from the writer's dependencies.
         args = ["--workspace", "--lib", "--bins", "--tests"]
         if variant == "reader":
-            # Only fyrr's integration cases and the CLI, which Cargo builds as
-            # their dependency, run in this variant.
-            args = ["--workspace", "--test", "integration", "--no-default-features"]
+            # Build `-p fyrr` (not `--workspace`) so `fyrr-writer` does not
+            # unify `fyrr-reader/writer-support` back on; `cli (reader-only)`,
+            # `privacy sentinel (reader-only)`, `scripts/check-reader-only`, and
+            # `scripts/diff-vs-main`'s `bin = "reader"` all execute the actual
+            # reader-only `fyrr-reader` code (#1201).
+            args = ["-p", "fyrr", "--test", "integration", "--no-default-features"]
         messages = output(
             [
                 "mbx",

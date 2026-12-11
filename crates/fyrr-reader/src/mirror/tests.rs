@@ -140,6 +140,7 @@ async fn version_manifest_entries_are_bound_to_their_publication() {
 /// Lance heads a version under its other manifest name each time it opens
 /// the dataset. A publication lists its version manifests, so the mirror
 /// answers that miss itself.
+#[cfg(feature = "test-store")]
 #[tokio::test]
 async fn a_version_manifest_the_publication_lacks_needs_no_storage_request() {
     let directory = std::env::temp_dir().join(format!(
