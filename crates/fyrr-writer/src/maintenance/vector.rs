@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{commit, lease::LeaseGuard};
 use arrow_array::Array;
+use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::Config;
 use fyrr_core::publication::CommitLineage;
 use lance::Dataset;
@@ -363,7 +364,9 @@ pub(super) async fn vector_step(
 /// of the index, to compare their type and metric, though it encodes against the newest live one
 /// only; here the task opens that one alone, and the segments that answer for no fragment go with
 /// the new segment, as they do in Lance's append. The type and the metric of a namespace's vector
-/// indexes are bound for its life, so its segments cannot differ in them.
+/// indexes are bound for its life, so its segments cannot differ in them. The planned tasks also
+/// run with bounded concurrency (`append_concurrency`) instead of one after another, scaling down
+/// to 1 on large writes so overlapping builds do not raise peak memory above a sequential append.
 pub(crate) async fn append_indexes(
     config: &Config,
     lease: &LeaseGuard,
@@ -381,23 +384,84 @@ pub(crate) async fn append_indexes(
     commit::record_transaction(dataset, work, before).await
 }
 
+/// Maximum number of index-append tasks built at once.
+const APPEND_CONCURRENCY: usize = 4;
+
+/// Total unindexed rows across concurrent index-append tasks before concurrency scales down.
+/// Small and medium writes run up to `APPEND_CONCURRENCY` index builds in parallel; large writes
+/// (including 50,000-row batches and multi-thousand-row commit groups) scale down to 1 so
+/// overlapping builds do not raise peak memory above a sequential append.
+const APPEND_CONCURRENT_ROW_BUDGET: u64 = 8_192;
+
+/// Concurrency bound for appending `rows` unindexed rows per index: at most `APPEND_CONCURRENCY`,
+/// scaled down to 1 once `rows` exceeds `APPEND_CONCURRENT_ROW_BUDGET`.
+fn append_concurrency(rows: u64) -> usize {
+    if rows == 0 {
+        return APPEND_CONCURRENCY;
+    }
+    crate::narrow_usize((APPEND_CONCURRENT_ROW_BUDGET / rows).clamp(1, APPEND_CONCURRENCY as u64))
+}
+
+/// Runs `tasks` with at most `limit` in flight at once, returning their outputs in input order
+/// and stopping on the first error.
+async fn run_bounded<T, R, E, F, Fut>(
+    tasks: impl IntoIterator<Item = T>,
+    limit: usize,
+    f: F,
+) -> std::result::Result<Vec<R>, E>
+where
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<R, E>>,
+{
+    let limit = limit.max(1);
+    let mut indexed: Vec<(usize, R)> = futures::stream::iter(tasks.into_iter().enumerate())
+        .map(|(at, task)| {
+            let fut = f(task);
+            async move { Ok((at, fut.await?)) }
+        })
+        .buffer_unordered(limit)
+        .try_collect()
+        .await?;
+    indexed.sort_unstable_by_key(|(at, _)| *at);
+    Ok(indexed.into_iter().map(|(_, value)| value).collect())
+}
+
 /// The append of `append_indexes`; `vector` tells a vector index by its name.
 async fn append(dataset: &mut Dataset, vector: impl Fn(&str) -> bool) -> lance::Result<()> {
     let options = OptimizeOptions::append();
     let plan = plan_optimize_indices(dataset, &options).await?;
     let fragments = fragment_rows(dataset);
     let read: &Dataset = dataset;
-    // One task after another, as in Lance's `optimize_indices`.
-    let mut built = Vec::with_capacity(plan.tasks.len());
-    for task in plan.tasks {
-        let (task, dormant) = encoded_alone(vector(&task.reference.name), task, &fragments);
-        if let Some(mut result) = Box::pin(task.execute(read)).await? {
+    let max_task_rows = plan
+        .tasks
+        .iter()
+        .map(|task| {
+            task.fragments
+                .iter()
+                .filter_map(|id| fragments.get(id).copied())
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap_or(0);
+    let concurrency = append_concurrency(max_task_rows);
+    let tasks: Vec<_> = plan
+        .tasks
+        .into_iter()
+        .map(|task| encoded_alone(vector(&task.reference.name), task, &fragments))
+        .collect();
+    let built: Vec<_> = run_bounded(tasks, concurrency, |(task, dormant)| async move {
+        let mut result = Box::pin(task.execute(read)).await?;
+        if let Some(result) = result.as_mut() {
             result
                 .replaces
                 .extend(dormant.iter().map(|segment| segment.uuid));
-            built.push(result);
         }
-    }
+        Ok::<_, lance::Error>(result)
+    })
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
     let mut merged = Vec::with_capacity(plan.merges.len());
     for merge in &plan.merges {
         merged.extend(Box::pin(merge.execute(read, &built)).await?);
@@ -581,8 +645,20 @@ mod tests {
             .create_index(&["vector"], IndexType::Vector, name, &params, true)
             .await
             .unwrap();
+        dataset
+            .create_index(
+                &["n"],
+                IndexType::BTree,
+                Some("n_idx".to_owned()),
+                &lance_index::scalar::ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
         dataset.append(rows(64), None).await.unwrap();
-        append(&mut dataset, |_| true).await.unwrap();
+        append(&mut dataset, |name| name == "vector_idx")
+            .await
+            .unwrap();
         let segments = |dataset: Dataset| async move {
             let indices = dataset.load_indices().await.unwrap();
             let fragments = fragment_rows(&dataset);
@@ -625,7 +701,9 @@ mod tests {
         let rewritten = segments(dataset.clone()).await;
         assert!(rewritten[1].1.is_empty(), "{rewritten:?}");
         let version = dataset.version().version;
-        append(&mut dataset, |_| true).await.unwrap();
+        append(&mut dataset, |name| name == "vector_idx")
+            .await
+            .unwrap();
         assert_eq!(dataset.version().version, version + 1);
         let after = segments(dataset.clone()).await;
         let uuids: Vec<_> = after.iter().map(|(segment, _)| segment.uuid).collect();
@@ -651,7 +729,9 @@ mod tests {
         numbers.sort_unstable();
         assert_eq!(numbers, (0..128).filter(|&n| n != 64).collect::<Vec<_>>());
         // An append with nothing left to add commits no version and keeps the segments.
-        append(&mut dataset, |_| true).await.unwrap();
+        append(&mut dataset, |name| name == "vector_idx")
+            .await
+            .unwrap();
         assert_eq!(dataset.version().version, version + 1);
         let again = segments(dataset.clone()).await;
         let kept: Vec<_> = again.iter().map(|(segment, _)| segment.uuid).collect();
@@ -711,6 +791,114 @@ mod tests {
             let (alone, dormant) = encoded_alone(vector, task.clone(), &fragments);
             assert_eq!(alone, task);
             assert!(dormant.is_empty());
+        }
+    }
+
+    /// `run_bounded` overlaps up to `limit` tasks without head-of-line blocking, returns outputs
+    /// in input order regardless of completion order, and stops promptly on the first error.
+    #[tokio::test]
+    async fn run_bounded_caps_concurrency_preserves_order_and_propagates_errors() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{mpsc, oneshot};
+
+        const LIMIT: usize = 3;
+        const TASKS: usize = 6;
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let mut gates = Vec::with_capacity(TASKS);
+        let mut items = Vec::with_capacity(TASKS);
+        for id in 0..TASKS {
+            let (tx, rx) = oneshot::channel::<()>();
+            gates.push(Some(tx));
+            items.push((id, rx));
+        }
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let run = run_bounded(items, LIMIT, {
+            let started_tx = started_tx.clone();
+            let active = active.clone();
+            let peak = peak.clone();
+            move |(id, rx)| {
+                let started_tx = started_tx.clone();
+                let active = active.clone();
+                let peak = peak.clone();
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    started_tx.send(id).unwrap();
+                    let _ = rx.await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<usize, &'static str>(id * 10)
+                }
+            }
+        });
+        let drive = async move {
+            let mut started = Vec::new();
+            for _ in 0..LIMIT {
+                started.push(started_rx.recv().await.unwrap());
+            }
+            tokio::task::yield_now().await;
+            assert!(
+                started_rx.try_recv().is_err(),
+                "must not start more than {LIMIT} tasks at once"
+            );
+            assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
+            // Release a later task first: a new task starts even while task 0 is still blocked.
+            for release in [2, 1, 3] {
+                gates[release].take().unwrap().send(()).unwrap();
+                started.push(started_rx.recv().await.unwrap());
+            }
+            assert_eq!(started.len(), TASKS);
+            for release in [5, 4, 0] {
+                gates[release].take().unwrap().send(()).unwrap();
+            }
+            peak.load(Ordering::SeqCst)
+        };
+        let (outputs, observed_peak) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(run, drive)
+            })
+            .await
+            .expect("tasks must make concurrent progress without head-of-line blocking");
+        assert_eq!(outputs.unwrap(), vec![0, 10, 20, 30, 40, 50]);
+        assert_eq!(observed_peak, LIMIT);
+
+        // An error in a later task fails promptly even while an earlier task stays pending.
+        let started_err = Arc::new(AtomicUsize::new(0));
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_bounded(0usize..5, 2, {
+                let started_err = started_err.clone();
+                move |id| {
+                    let started_err = started_err.clone();
+                    async move {
+                        started_err.fetch_add(1, Ordering::SeqCst);
+                        if id == 1 {
+                            return Err("boom");
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(id)
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("error must propagate without waiting for earlier pending tasks");
+        assert_eq!(err, Err("boom"));
+        assert_eq!(started_err.load(Ordering::SeqCst), 2);
+
+        // Row-bounded concurrency: full concurrency on small/medium writes, 1 on large writes.
+        for (rows, expected) in [
+            (0, APPEND_CONCURRENCY),
+            (1, APPEND_CONCURRENCY),
+            (1_000, APPEND_CONCURRENCY),
+            (2_048, APPEND_CONCURRENCY),
+            (2_500, 3),
+            (4_096, 2),
+            (8_192, 1),
+            (50_000, 1),
+        ] {
+            assert_eq!(append_concurrency(rows), expected, "rows={rows}");
         }
     }
 }
