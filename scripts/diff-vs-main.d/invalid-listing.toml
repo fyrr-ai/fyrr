@@ -1,0 +1,36 @@
+# A complete listing must not delete an existing document if its stored ID
+# is damaged. The document is still in the source.
+storage = ["local"]
+
+[fixture]
+documents = 1
+
+[[step]]
+name = "list the existing document"
+run = ["writer", "sync", "allowed", "--kind", "reconcile", "--full"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit with one invalid root ID"
+storage = [{ do = "replace", target = "envelopes/env:allowed/reconcile/", pick = "last", set = { "payload.root_ids.0" = "" } }]
+host = "commit"
+run = ["writer", "commit"]
+snapshot_parts = ["rows"]
+want = 0
+
+[[expect]]
+match = '^commit with one invalid root ID \| messages\[[0-2]\]: .* -> "(telemetry chain=blocked source=allowed kind=reconcile|warning: sources\[[01]\].*)"$'
+why = "The blocked chain adds one message before the two source warnings."
+
+[[expect]]
+match = '^commit with one invalid root ID \| (report\[0\]: .*reconcile/2/0.* -> .*reconcile/1/0.*|state.rows: \{\} -> -|state.rows.allowed/0\.txt: - -> \["sha256:.*)$'
+why = "Keep the original publication and its only document instead of publishing a delete."
+
+[[expect]]
+match = '^commit with one invalid root ID \| request GET (ok|not_found) cursors/.*: 0 -> 1$'
+why = "A blocked chain checks the other cursors once. Total cursor reads drop from ten to eight."
+
+[[expect]]
+match = '^commit with one invalid root ID \| requests? (by kind )?(GET|HEAD|LIST|PUT) .*: ([1-9][0-9]* -> 0|([2-9]|[1-9][0-9]+) -> 1|3 -> 2|28 -> 3|10 -> 8)$'
+why = "Stopping before the delete skips the dataset scan, transactions and publication writes."

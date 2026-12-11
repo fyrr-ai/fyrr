@@ -83,6 +83,23 @@ http = { timeout = 15, method = "POST", path = "/v1/namespaces/diff-fixture/docu
 snapshot = false
 
 [[step]]
+name = "patch outside the UTC year range"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patches = [{ id = "first", modified = "9999-12-31T23:59:59-01:00" }] } }
+snapshot = false
+
+[[expect]]
+match = '^patch outside the UTC year range \| (status: 200 -> 400|answer\.error: - -> "attribute_value_invalid"|answer\.patched: 1 -> -|answer\.(deleted|skipped|upserted): 0 -> -)$'
+why = "Reject the patch before writing a value that the reader cannot filter."
+
+[[expect]]
+match = '^patch outside the UTC year range \| requests? (by kind )?(GET|HEAD|PUT) .*: ([1-9][0-9]* -> 0|3 -> 1)$'
+why = "The rejected patch skips the dataset reads and publication writes."
+
+[[expect]]
+match = '^stop the writer \| (state\.head\.content\.(lance_version: 19 -> 17|sequence: 3 -> 2)|state\.history: .*#3 v19 .* -> .*#2 v17 [^#]*)$'
+why = "The last publication is the second valid write. The invalid patch created a third one on main."
+
+[[step]]
 name = "stop the writer"
 stop = "writer"
 requests = false

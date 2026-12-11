@@ -149,7 +149,12 @@ pub struct WriteRow {
     /// The row's key in the namespace.
     pub id: String,
     /// `usr:<id>` or `grp:<id>`; an open namespace refuses them (`readers_not_enforced`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_readers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Vec<String>")]
     pub readers: Option<Vec<String>>,
     /// The vector of the row's text, of the namespace's dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -159,10 +164,16 @@ pub struct WriteRow {
     pub values: Map<String, Value>,
 }
 
+// Omitting readers leaves them untouched on a patch. An explicit null is invalid.
+fn present_readers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
 /// The body of `POST /v1/namespaces/{namespace}/documents`.
-// shortcut: `WriteRequest` and `WriteRow` mirror the writer's streaming
-// `Payload`, and its test checks one direction only (what these types write,
-// `Payload` parses); share the types if `Payload` stops needing its row limit.
+// The writer enforces its row limit while streaming. Its parity test checks
+// this type against the route's parser.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteRequest {
@@ -186,7 +197,11 @@ pub struct WriteRequest {
     pub patches: Vec<WriteRow>,
     /// From an id of the request to the filter that the stored document with
     /// that id must meet for the change to apply. Needs the `admin` role.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "conditions",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub conditions: BTreeMap<String, Filter>,
     /// Deletes every document that matches the filter, before the rest of the
     /// request is applied. Needs the `admin` role.
@@ -196,6 +211,19 @@ pub struct WriteRequest {
     /// before the rest of the request. Needs the `admin` role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch_where: Option<PatchWhere>,
+}
+
+fn conditions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Filter>, D::Error> {
+    BTreeMap::<String, Value>::deserialize(d)?
+        .into_iter()
+        .map(|(id, value)| {
+            Filter::condition(value)
+                .map(|filter| (id, filter))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 /// The `patch_where` member of a write.

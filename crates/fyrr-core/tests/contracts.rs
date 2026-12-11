@@ -938,12 +938,24 @@ fn semantic_violations_are_refused_without_echoing_values() {
         );
     }
 
-    let mut listing = common::read_json("fixtures/contracts/connector-batch/listing.json");
-    listing["body"]["last"] = json!(false);
-    assert!(
-        parse::<ConnectorBatch>(&listing).is_err(),
-        "complete listing on a non-final part"
-    );
+    for (field, value) in [
+        ("last", json!(false)),
+        ("listing_id", json!("")),
+        ("root_ids", json!([format!(" {sentinel}")])),
+        ("root_ids", json!(vec!["x"; 16_385])),
+    ] {
+        let mut batch = common::read_json("fixtures/contracts/connector-batch/listing.json");
+        let mut stored = common::read_json("fixtures/contracts/prepared-envelope/reconcile.json");
+        batch["body"][field] = value.clone();
+        stored["payload"][field] = value;
+        for error in [
+            parse::<ConnectorBatch>(&batch).expect_err(field),
+            parse::<PreparedEnvelope>(&stored).expect_err(field),
+        ] {
+            assert!(matches!(error, ContractError::Invalid { .. }));
+            assert!(!error.to_string().contains(sentinel));
+        }
+    }
 
     // A current publication/envelope always records settings, including the
     // default BGE-M3 model, and checks its fingerprint against those settings.

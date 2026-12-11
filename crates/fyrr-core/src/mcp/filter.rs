@@ -62,7 +62,7 @@ pub enum Op {
 impl<'de> Deserialize<'de> for Filter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut nodes = MAX_FILTER_NODES;
-        Self::parse(
+        Self::parse::<false>(
             Value::deserialize(deserializer)?,
             &mut nodes,
             MAX_FILTER_DEPTH,
@@ -72,7 +72,13 @@ impl<'de> Deserialize<'de> for Filter {
 }
 
 impl Filter {
-    fn parse_group(
+    /// Only write conditions can refer to an incoming row before the writer binds it.
+    pub(crate) fn condition(value: Value) -> Result<Self, &'static str> {
+        let mut nodes = MAX_FILTER_NODES;
+        Self::parse::<true>(value, &mut nodes, MAX_FILTER_DEPTH)
+    }
+
+    fn parse_group<const ROW: bool>(
         items: Value,
         nodes: &mut usize,
         depth: usize,
@@ -85,13 +91,17 @@ impl Filter {
         }
         items
             .into_iter()
-            .map(|item| Self::parse(item, nodes, depth))
+            .map(|item| Self::parse::<ROW>(item, nodes, depth))
             .collect()
     }
 
     /// Takes the request's JSON apart without copying it: every node spends one
     /// of `nodes` and one level of `depth`. Never reports a value.
-    fn parse(value: Value, nodes: &mut usize, depth: usize) -> Result<Self, &'static str> {
+    fn parse<const ROW: bool>(
+        value: Value,
+        nodes: &mut usize,
+        depth: usize,
+    ) -> Result<Self, &'static str> {
         *nodes = nodes.checked_sub(1).ok_or("filter has too many nodes")?;
         let depth = depth.checked_sub(1).ok_or("filter is nested too deeply")?;
         let Value::Object(mut object) = value else {
@@ -100,17 +110,17 @@ impl Filter {
         if object.len() == 1 {
             if let Some(items) = object.remove("and") {
                 return Ok(Self::And {
-                    and: Self::parse_group(items, nodes, depth)?,
+                    and: Self::parse_group::<ROW>(items, nodes, depth)?,
                 });
             }
             if let Some(items) = object.remove("or") {
                 return Ok(Self::Or {
-                    or: Self::parse_group(items, nodes, depth)?,
+                    or: Self::parse_group::<ROW>(items, nodes, depth)?,
                 });
             }
             if let Some(inner) = object.remove("not") {
                 return Ok(Self::Not {
-                    not: Box::new(Self::parse(inner, nodes, depth)?),
+                    not: Box::new(Self::parse::<ROW>(inner, nodes, depth)?),
                 });
             }
         }
@@ -124,6 +134,13 @@ impl Filter {
         let value_fits = match &comparison.value {
             Value::Array(values) => {
                 (1..=MAX_FILTER_VALUES).contains(&values.len()) && values.iter().all(scalar)
+            }
+            Value::Object(reference) if ROW => {
+                reference.len() == 1
+                    && reference
+                        .get("row")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| bounded_text(name, MAX_NAME_BYTES))
             }
             value => scalar(value),
         };

@@ -366,9 +366,11 @@ and array indexes, never from a value or a key of the arguments.
 
 - A name the schema does not declare, anywhere in the arguments, leaves `member`
   out of the whole refusal, whatever else fails.
-- When several members fail, `member` is the first of them in the order the
-  arguments give them: `{"limit":"x","offset":"x"}` names `limit`, and
-  `{"offset":"x","limit":"x"}` names `offset`.
+- When several members fail, `member` follows the first check that fails.
+  The tools check array and object placement before decoding field types,
+  then validate the decoded arguments. For example, `{"limit":"x","offset":[]}`
+  names `offset`. A search checks the query text before the result limit,
+  so `{"limit":0,"query":" "}` names `query` regardless of key order.
 - An array or an object where the schema has none is named where it is, such as
   `exclude[0]`; at the top of the arguments nothing is named.
 - Inside `filter`, the member a condition lacks is named, such as `filter.value`;

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, Timelike, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -522,6 +522,13 @@ pub(crate) fn check_vectors(
     })
 }
 
+/// The UTC instants that both the attribute format and Lance filters can represent.
+/// Leap seconds would collapse into the following second in a microsecond column.
+pub fn parse_datetime(text: &str) -> Option<DateTime<Utc>> {
+    let time = DateTime::parse_from_rfc3339(text).ok()?.with_timezone(&Utc);
+    (time.nanosecond() < 1_000_000_000 && (0..=9999).contains(&time.year())).then_some(time)
+}
+
 /// The 16 bytes of a UUID written as 8-4-4-4-12 hexadecimal digits, either case.
 pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
     // Decoded group by group into the result: no temporary allocation.
@@ -620,9 +627,9 @@ pub fn check_value(
     let float = |v: &Value| v.as_number().ok_or(mismatch)?.as_f64().ok_or(invalid);
     let boolean = |v: &Value| v.as_bool().ok_or(mismatch);
     let datetime = |v: &Value| {
-        DateTime::parse_from_rfc3339(bounded_text(v)?)
+        parse_datetime(bounded_text(v)?)
             .map(|time| time.timestamp_micros())
-            .map_err(|_| invalid)
+            .ok_or(invalid)
     };
     let uuid = |v: &Value| parse_uuid(v.as_str().ok_or(mismatch)?).ok_or(invalid);
     Ok(match (kind, value) {
@@ -756,6 +763,21 @@ mod tests {
             Ok(AttributeValue::Float(2.0))
         );
         for (name, value, error) in [
+            (
+                "when",
+                json!("9999-12-31T23:59:59-01:00"),
+                AttributeError::ValueInvalid,
+            ),
+            (
+                "when",
+                json!("0000-01-01T00:00:00+01:00"),
+                AttributeError::ValueInvalid,
+            ),
+            (
+                "when",
+                json!("2016-12-31T23:59:60Z"),
+                AttributeError::ValueInvalid,
+            ),
             ("when", json!("yesterday"), AttributeError::ValueInvalid),
             ("when", json!(5), AttributeError::TypeMismatch),
             ("count", json!(1.5), AttributeError::TypeMismatch),

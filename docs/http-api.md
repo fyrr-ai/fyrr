@@ -797,8 +797,12 @@ except that a `400 invalid_argument` to a JSON body of `query`, `fetch`, `aggreg
 `recall` carries `member` when the failed member can be named, as the
 [MCP tool error](mcp-tools.md#errors) does: its path in the route's request schema, such as
 `{"error":"invalid_argument","member":"caps[1].max"}`. It is never a value of the body.
-When several members fail, the first of them in the body is named:
-`{"limit":"x","offset":"x"}` names `limit`, and `{"offset":"x","limit":"x"}` names `offset`.
+When several members fail, the first check that fails determines the member.
+The reader checks array and object placement before decoding field types,
+then validates the decoded request. For example, `{"limit":"x","offset":[]}`
+names `offset`, while `{"limit":"x","offset":"x"}` names `limit`.
+A query checks the search text before the result limit, so
+`{"limit":0,"query":" "}` names `query` regardless of key order.
 When a `boosts` term does not decode, only the term, such as `boosts[0]`, its unknown
 `function`, as `boosts[0].function`, or a member its `function` lacks, such as
 `boosts[0].origin`, is named. A term that decodes but holds a value
