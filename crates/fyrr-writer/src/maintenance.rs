@@ -283,11 +283,27 @@ impl Run {
         self.step || self.join
     }
 
+    /// Whether only a bounded step (crowded index merge or missing attribute
+    /// index, and its follow-up joins) is due, not a full maintenance run.
+    pub(crate) fn step_only(&self) -> bool {
+        self.since.is_none()
+    }
+
     /// Whether it is a maintenance interval late: it then goes before the writes.
     pub(crate) fn overdue(&self) -> bool {
         self.since
             .is_some_and(|since| age(since).is_some_and(|late| late >= VERSION_GRACE))
     }
+}
+
+/// How long an overdue turn ignores waiting writes before yielding at the next
+/// step boundary: long enough to make multi-step progress against continuous
+/// writes, and short enough that even a full `step_max_duration` step started
+/// just before it stays well below the write API's 600 s answer deadline.
+const OVERDUE_TURN: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn overdue_first(step_max: std::time::Duration) -> std::time::Duration {
+    (step_max / 2).min(OVERDUE_TURN)
 }
 
 /// When a turn gives the lease up: at the first boundary after a step of it where a write waits.
@@ -341,6 +357,7 @@ pub(crate) async fn maintain(config: &Config) -> Result<serde_json::Value> {
                     && !run.incarnation.is_empty()
                     && matches!(fyrr_reader::storage::optional_head(config).await, Ok(None)) =>
             {
+                crate::telemetry::clear_pending_envelopes(&config.namespace.name);
                 break;
             }
             Err(error) => return Err(error),
@@ -386,7 +403,9 @@ pub(crate) async fn turn(
             let mut turn = Boundaries {
                 began,
                 first: match run.overdue() {
-                    true => config.writer.maintenance.step_max_duration.as_duration(),
+                    true => {
+                        overdue_first(config.writer.maintenance.step_max_duration.as_duration())
+                    }
                     false => std::time::Duration::ZERO,
                 },
                 one_step,
@@ -502,7 +521,11 @@ async fn turn_held(
                 run.skipped.clear();
             }
         }
-        return Ok(Outcome::GoesOn);
+        return Ok(if run.step_only() && !run.join {
+            Outcome::Ended
+        } else {
+            Outcome::GoesOn
+        });
     }
     // What this turn writes is compacted, too: nothing else is written meanwhile.
     let mut written = None;
@@ -1157,5 +1180,69 @@ mod merge_run_tests {
             !due(&config, &manifest).any(),
             "the new incarnation's skip holds"
         );
+    }
+
+    /// Overdue maintenance bounds how long a turn ignores waiting writes well below the write
+    /// API's 600 s answer deadline and never starts another full step when budget is nearly
+    /// exhausted, while still allowing multiple fast steps per turn.
+    #[tokio::test(start_paused = true)]
+    async fn overdue_boundaries_bound_turn_well_below_answer_deadline() {
+        use super::{Boundaries, overdue_first};
+        use std::time::Duration;
+
+        let step_max = Duration::from_secs(300);
+        let first = overdue_first(step_max);
+        assert!(
+            first + step_max < Duration::from_secs(400),
+            "worst-case hold {}s is too close to the 600s answer deadline",
+            (first + step_max).as_secs()
+        );
+
+        let mut waits = || true;
+        let mut fast = Boundaries {
+            began: tokio::time::Instant::now(),
+            first,
+            one_step: false,
+            steps: 0,
+            waits: &mut waits,
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            !fast.step(),
+            "fast overdue steps should continue past one step"
+        );
+        tokio::time::advance(first).await;
+        assert!(fast.step(), "overdue turn must yield once its budget ends");
+
+        // A single slow step taking 299 s must not start a second 300 s step.
+        let mut no_local_waits = || false;
+        let mut slow = Boundaries {
+            began: tokio::time::Instant::now(),
+            first,
+            one_step: false,
+            steps: 0,
+            waits: &mut no_local_waits,
+        };
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(
+            slow.step(),
+            "slow overdue step at 299s must yield instead of starting another 300s step"
+        );
+
+        // Smaller configured step_max_duration is bounded proportionally too.
+        let small_step = Duration::from_secs(2);
+        let small_first = overdue_first(small_step);
+        let mut writes_wait = || true;
+        let mut small = Boundaries {
+            began: tokio::time::Instant::now(),
+            first: small_first,
+            one_step: false,
+            steps: 0,
+            waits: &mut writes_wait,
+        };
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(!small.step());
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        assert!(small.step());
     }
 }

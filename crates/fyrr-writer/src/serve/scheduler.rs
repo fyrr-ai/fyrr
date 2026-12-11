@@ -77,14 +77,26 @@ struct Place {
     skipped: Option<u64>,
     /// It was skipped for its write round: the next release waits for that round.
     reserve: bool,
+    /// Woken only when the maintenance permit is granted to this place.
+    notify: Arc<Notify>,
 }
 
 impl State {
-    /// The namespace whose oldest write, among those that are due now, was accepted first, and
-    /// the next time another becomes due.
+    /// Whether `name` currently holds the maintenance permit and cannot enter `publication`.
+    fn busy_maintaining(&self, name: &str) -> bool {
+        self.maintaining
+            .as_ref()
+            .is_some_and(|(held, taken)| *taken && held == name)
+    }
+
+    /// The namespace whose oldest write, among those that are due now and not blocked in
+    /// maintenance, was accepted first, and the next time another becomes due.
     fn first_due(&self, now: Instant) -> (Option<&str>, Option<Instant>) {
         let mut next: Option<Instant> = None;
         for name in self.accepted.values() {
+            if self.busy_maintaining(name) {
+                continue;
+            }
             let due = self.due.get(name).map_or(Some(now), |due| due.at(now));
             match due {
                 Some(at) if at <= now => return (Some(name), next),
@@ -96,6 +108,9 @@ impl State {
     }
 
     fn is_due(&self, name: &str, now: Instant) -> bool {
+        if self.busy_maintaining(name) {
+            return false;
+        }
         let due = self.due.get(name).map_or(Some(now), |due| due.at(now));
         due.is_some_and(|at| at <= now)
     }
@@ -115,19 +130,23 @@ impl State {
         self.places.iter_mut().find(|place| place.name == name)
     }
 
-    /// Gives a free maintenance permit to the first place whose task can take it now.
-    fn grant(&mut self) {
+    /// Gives a free maintenance permit to the first place whose task can take it now, returning
+    /// its notifier so only the granted task is woken.
+    fn grant(&mut self) -> Option<Arc<Notify>> {
         if self.maintaining.is_some() {
-            return;
+            return None;
         }
         if let Some(reserved) = self.reserved.clone() {
-            match self.place(&reserved).map(|place| place.ready) {
-                Some(Readiness::Ready) => {
+            match self
+                .place(&reserved)
+                .map(|place| (place.ready, place.notify.clone()))
+            {
+                Some((Readiness::Ready, notify)) => {
                     self.maintaining = Some((reserved, false));
-                    return;
+                    return Some(notify);
                 }
                 // Its write round ends within one `direct`.
-                Some(Readiness::Writes) => return,
+                Some((Readiness::Writes, _)) => return None,
                 // Gone, pulling, or behind a lease of another process: nothing to wait for.
                 _ => self.reserved = None,
             }
@@ -136,13 +155,15 @@ impl State {
         for at in self.order() {
             if self.places[at].ready == Readiness::Ready {
                 self.maintaining = Some((self.places[at].name.clone(), false));
+                let notify = self.places[at].notify.clone();
                 for at in skipped {
                     self.skip(at);
                 }
-                return;
+                return Some(notify);
             }
             skipped.push(at);
         }
+        None
     }
 
     fn skip(&mut self, at: usize) {
@@ -161,7 +182,7 @@ impl State {
         }
     }
 
-    fn release(&mut self) {
+    fn release(&mut self) -> Option<Arc<Notify>> {
         self.maintaining = None;
         self.releases += 1;
         if self.reserved.is_none() {
@@ -175,7 +196,7 @@ impl State {
                 self.reserved = Some(self.places[at].name.clone());
             }
         }
-        self.grant();
+        self.grant()
     }
 }
 
@@ -188,10 +209,10 @@ pub(crate) struct Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
-        crate::lock(&self.scheduler.state)
-            .accepted
-            .remove(&self.number);
-        self.scheduler.changed.notify_waiters();
+        let removed = self.scheduler.lock_state().accepted.remove(&self.number);
+        if removed.is_some() {
+            self.scheduler.changed.notify_waiters();
+        }
     }
 }
 
@@ -202,7 +223,7 @@ pub(crate) struct Publishing {
 }
 impl Drop for Publishing {
     fn drop(&mut self) {
-        crate::lock(&self.scheduler.state).publishing = None;
+        self.scheduler.lock_state().publishing = None;
         self.scheduler.changed.notify_waiters();
     }
 }
@@ -214,8 +235,21 @@ pub(crate) struct Maintaining {
 }
 impl Drop for Maintaining {
     fn drop(&mut self) {
-        crate::lock(&self.scheduler.state).release();
-        self.scheduler.changed.notify_waiters();
+        let (granted, wake_pub) = {
+            let mut state = self.scheduler.lock_state();
+            let wake_pub = state
+                .maintaining
+                .as_ref()
+                .is_some_and(|(held, _)| state.accepted.values().any(|name| name == held));
+            let granted = state.release();
+            (granted, wake_pub)
+        };
+        if let Some(notify) = granted {
+            notify.notify_one();
+        }
+        if wake_pub {
+            self.scheduler.changed.notify_waiters();
+        }
     }
 }
 
@@ -228,15 +262,16 @@ impl Scheduler {
         })
     }
 
+    /// Recovers a poisoned mutex rather than double-panicking in `Drop` or sibling cleanup.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Woken by a lease asked for that became ready.
     pub(crate) fn changed(&self) -> Arc<Notify> {
         self.changed.clone()
-    }
-
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
-        let changed = change(&mut crate::lock(&self.state));
-        self.changed.notify_waiters();
-        changed
     }
 
     /// Accepts a write to `namespace`: its number orders it, and the ticket keeps it in that order
@@ -245,12 +280,13 @@ impl Scheduler {
         if namespace == self.configured {
             return None;
         }
-        let number = self.change(|state| {
+        let number = {
+            let mut state = self.lock_state();
             let number = state.next;
             state.next += 1;
             state.accepted.insert(number, namespace.to_owned());
             number
-        });
+        };
         Some(Ticket {
             scheduler: self.clone(),
             number,
@@ -259,6 +295,7 @@ impl Scheduler {
 
     /// When the writes of `namespace` are due, as its task now knows it.
     pub(crate) fn due(&self, namespace: &str, due: Due) {
+        let mut state = self.lock_state();
         let same = |known: &Due| {
             let asked = match (&known.asked, &due.asked) {
                 (Some(known), Some(asked)) => Arc::ptr_eq(known, asked),
@@ -266,20 +303,19 @@ impl Scheduler {
             };
             known.turn == due.turn && asked
         };
-        if crate::lock(&self.state)
-            .due
-            .get(namespace)
-            .is_some_and(same)
-        {
+        if state.due.get(namespace).is_some_and(same) {
             return;
         }
-        self.change(|state| state.due.insert(namespace.to_owned(), due));
+        state.due.insert(namespace.to_owned(), due);
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     /// The task of `namespace` ended: until another begins, its writes are due at once.
     pub(crate) fn forget(&self, namespace: &str) {
-        self.change(|state| {
-            state.due.remove(namespace);
+        let (granted, wake_pub) = {
+            let mut state = self.lock_state();
+            let due_removed = state.due.remove(namespace).is_some();
             state.places.retain(|place| place.name != namespace);
             if state.reserved.as_deref() == Some(namespace) {
                 state.reserved = None;
@@ -291,14 +327,20 @@ impl Scheduler {
             {
                 state.maintaining = None;
             }
-            state.grant();
-        });
+            (state.grant(), due_removed)
+        };
+        if let Some(notify) = granted {
+            notify.notify_one();
+        }
+        if wake_pub {
+            self.changed.notify_waiters();
+        }
     }
 
     /// Whether a namespace other than `namespace` has a write that is due now: the group in hand
     /// is then the last one of its turn.
     pub(crate) fn contended(&self, namespace: &str) -> bool {
-        let state = crate::lock(&self.state);
+        let state = self.lock_state();
         let now = Instant::now();
         let mut others = state.accepted.values().filter(|name| *name != namespace);
         others.any(|name| state.is_due(name, now))
@@ -316,7 +358,7 @@ impl Scheduler {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let next = {
-                let mut state = crate::lock(&self.state);
+                let mut state = self.lock_state();
                 let now = Instant::now();
                 let (first, next) = state.first_due(now);
                 if state.publishing.is_none() && first.is_none_or(|first| first == namespace) {
@@ -344,7 +386,8 @@ impl Scheduler {
     /// Takes a place for a turn of `namespace`, unless it has one, and the permit if it is
     /// granted to it now.
     pub(crate) fn maintain(self: &Arc<Self>, namespace: &str) -> Option<Maintaining> {
-        self.change(|state| {
+        let (permit, granted, wake_pub) = {
+            let mut state = self.lock_state();
             if state.place(namespace).is_none() {
                 let arrival = state.arrivals;
                 state.arrivals += 1;
@@ -354,46 +397,62 @@ impl Scheduler {
                     arrival,
                     skipped: None,
                     reserve: false,
+                    notify: Arc::new(Notify::new()),
                 });
             }
-            Self::ready_in(state, namespace, Readiness::Ready);
-            self.take(state, namespace)
-        })
+            let granted = Self::ready_in(&mut state, namespace, Readiness::Ready);
+            let (permit, wake_pub) = self.take(&mut state, namespace);
+            let granted = permit.is_none().then_some(granted).flatten();
+            (permit, granted, wake_pub)
+        };
+        if let Some(notify) = granted {
+            notify.notify_one();
+        }
+        if wake_pub {
+            self.changed.notify_waiters();
+        }
+        permit
     }
 
-    fn take(self: &Arc<Self>, state: &mut State, namespace: &str) -> Option<Maintaining> {
+    fn take(self: &Arc<Self>, state: &mut State, namespace: &str) -> (Option<Maintaining>, bool) {
         match &mut state.maintaining {
             Some((name, taken)) if name == namespace && !*taken => *taken = true,
-            _ => return None,
+            _ => return (None, false),
         }
         state.places.retain(|place| place.name != namespace);
         if state.reserved.as_deref() == Some(namespace) {
             state.reserved = None;
         }
-        Some(Maintaining {
-            scheduler: self.clone(),
-        })
+        let wake_pub = state.accepted.values().any(|name| name == namespace);
+        (
+            Some(Maintaining {
+                scheduler: self.clone(),
+            }),
+            wake_pub,
+        )
     }
 
     /// Whether the task of `namespace` can take the permit now. A task that cannot gives a grant
     /// back, which goes to the next place.
     pub(crate) fn ready(&self, namespace: &str, ready: Readiness) {
-        let changes = {
-            let state = crate::lock(&self.state);
-            state
+        let granted = {
+            let mut state = self.lock_state();
+            if !state
                 .places
                 .iter()
                 .any(|place| place.name == namespace && place.ready != ready)
+            {
+                return;
+            }
+            Self::ready_in(&mut state, namespace, ready)
         };
-        if changes {
-            self.change(|state| Self::ready_in(state, namespace, ready));
+        if let Some(notify) = granted {
+            notify.notify_one();
         }
     }
 
-    fn ready_in(state: &mut State, namespace: &str, ready: Readiness) {
-        let Some(at) = state.places.iter().position(|p| p.name == namespace) else {
-            return;
-        };
+    fn ready_in(state: &mut State, namespace: &str, ready: Readiness) -> Option<Arc<Notify>> {
+        let at = state.places.iter().position(|p| p.name == namespace)?;
         state.places[at].ready = ready;
         if ready != Readiness::Ready
             && state.maintaining.as_ref() == Some(&(namespace.to_owned(), false))
@@ -404,7 +463,7 @@ impl Scheduler {
         if ready == Readiness::Foreign && state.reserved.as_deref() == Some(namespace) {
             state.reserved = None;
         }
-        state.grant();
+        state.grant()
     }
 
     /// The maintenance permit, once it is granted to the place of `namespace`. None when `stop`
@@ -415,45 +474,64 @@ impl Scheduler {
         stop: &CancellationToken,
     ) -> Option<Maintaining> {
         loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(permit) = self.take(&mut crate::lock(&self.state), namespace) {
-                return Some(permit);
-            }
-            tokio::select! {
-                () = stop.cancelled() => return None,
-                () = notified => {}
+            let wait = {
+                let mut state = self.lock_state();
+                let (permit, wake_pub) = self.take(&mut state, namespace);
+                if let Some(permit) = permit {
+                    drop(state);
+                    if wake_pub {
+                        self.changed.notify_waiters();
+                    }
+                    return Some(permit);
+                }
+                state
+                    .places
+                    .iter()
+                    .find(|place| place.name == namespace)
+                    .map(|place| place.notify.clone())
+            };
+            match wait {
+                Some(notify) => {
+                    tokio::select! {
+                        () = stop.cancelled() => return None,
+                        () = notify.notified() => {}
+                    }
+                }
+                None => {
+                    stop.cancelled().await;
+                    return None;
+                }
             }
         }
     }
 
     /// Whether the place of `namespace` was skipped and comes before every other place.
     pub(crate) fn skipped(&self, namespace: &str) -> bool {
-        let state = crate::lock(&self.state);
+        let state = self.lock_state();
         let place = state.places.iter().find(|place| place.name == namespace);
         place.is_some_and(|place| place.skipped.is_some())
     }
 
     /// `namespace` wants no turn any more.
     pub(crate) fn leave(&self, namespace: &str) {
-        let held = {
-            let state = crate::lock(&self.state);
-            state.places.iter().any(|place| place.name == namespace)
-        };
-        if !held {
-            return;
-        }
-        self.change(|state| {
+        let granted = {
+            let mut state = self.lock_state();
+            let before = state.places.len();
             state.places.retain(|place| place.name != namespace);
+            if state.places.len() == before {
+                return;
+            }
             if state.reserved.as_deref() == Some(namespace) {
                 state.reserved = None;
             }
             if state.maintaining.as_ref() == Some(&(namespace.to_owned(), false)) {
                 state.maintaining = None;
             }
-            state.grant();
-        });
+            state.grant()
+        };
+        if let Some(notify) = granted {
+            notify.notify_one();
+        }
     }
 }
 
@@ -740,5 +818,128 @@ mod tests {
             goes_first,
             "younger write reservation ran before the older ready configured place"
         );
+    }
+
+    /// A namespace holding the maintenance permit cannot enter `publication`, so an accepted write
+    /// for it does not head-of-line stall sibling namespaces waiting for a publication permit.
+    #[tokio::test(start_paused = true)]
+    async fn a_maintaining_namespace_does_not_stall_sibling_publications() {
+        let scheduler = Scheduler::new("configured");
+        let stop = stop();
+        let maint = scheduler.maintain("a").unwrap();
+        let _a = scheduler.accept("a").unwrap();
+        let _b = scheduler.accept("b").unwrap();
+        assert!(!scheduler.contended("b"));
+        let b = scheduler.publication("b", &stop);
+        tokio::pin!(b);
+        let permit = match futures::poll!(b.as_mut()) {
+            std::task::Poll::Ready(Some(permit)) => permit,
+            other => panic!("sibling stalled behind maintaining namespace: {other:?}"),
+        };
+        drop(permit);
+        // Once A finishes maintenance, its older accepted write regains priority.
+        drop(maint);
+        assert!(scheduler.contended("b"));
+        let b_again = scheduler.publication("b", &stop);
+        tokio::pin!(b_again);
+        assert!(futures::poll!(b_again.as_mut()).is_pending());
+        // Taking the maintenance permit while B waits wakes B immediately.
+        let maint_again = scheduler.maintain("a").unwrap();
+        assert!(b_again.await.is_some());
+        drop(maint_again);
+    }
+
+    /// Calling `maintain` repeatedly while another namespace holds the permit does not broadcast
+    /// to publication waiters or wake sibling maintenance waiters, and releasing the permit wakes
+    /// only the granted namespace.
+    #[tokio::test]
+    async fn repeated_maintain_does_not_broadcast_wake_waiters() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Wake};
+
+        struct Counter(AtomicUsize);
+        impl Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let scheduler = Scheduler::new("configured");
+        let stop = stop();
+        let holder = scheduler.maintain("holder").unwrap();
+        assert!(scheduler.maintain("a").is_none());
+        assert!(scheduler.maintain("b").is_none());
+
+        let pub_woke = scheduler.changed();
+        let pub_notified = pub_woke.notified();
+        tokio::pin!(pub_notified);
+        pub_notified.as_mut().enable();
+
+        let b_wakes = Arc::new(Counter(AtomicUsize::new(0)));
+        let b_waker = std::task::Waker::from(b_wakes.clone());
+        let mut b_cx = Context::from_waker(&b_waker);
+        let mut b_granted = Box::pin(scheduler.granted("b", &stop));
+        assert!(b_granted.as_mut().poll(&mut b_cx).is_pending());
+
+        for _ in 0..20 {
+            assert!(scheduler.maintain("a").is_none());
+            assert!(scheduler.maintain("b").is_none());
+        }
+        assert!(
+            futures::poll!(pub_notified.as_mut()).is_pending(),
+            "no-op maintain broadcast to publication waiters"
+        );
+        assert_eq!(
+            b_wakes.0.load(Ordering::SeqCst),
+            0,
+            "no-op maintain woke sibling maintenance waiter"
+        );
+
+        // Releasing holder grants A only; B is not woken.
+        drop(holder);
+        assert_eq!(
+            b_wakes.0.load(Ordering::SeqCst),
+            0,
+            "granting A woke unrelated waiter B"
+        );
+        let a = scheduler.granted("a", &stop).await.unwrap();
+        drop(a);
+        assert_eq!(b_wakes.0.load(Ordering::SeqCst), 1, "granting B wakes B");
+        assert!(matches!(
+            b_granted.as_mut().poll(&mut b_cx),
+            std::task::Poll::Ready(Some(_))
+        ));
+    }
+
+    /// Dropping `Ticket`, `Publishing`, and `Maintaining` recovers a poisoned mutex instead of
+    /// double-panicking.
+    #[tokio::test]
+    async fn scheduler_guards_drop_cleanly_after_mutex_poison() {
+        let scheduler = Scheduler::new("configured");
+        let stop = stop();
+        let ticket = scheduler.accept("a").unwrap();
+        let publishing = scheduler.publication("a", &stop).await.unwrap();
+        let maintaining = scheduler.maintain("b").unwrap();
+
+        let poisoned = scheduler.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.state.lock().unwrap();
+            panic!("poison scheduler state");
+        })
+        .join();
+        assert!(scheduler.state.is_poisoned());
+
+        drop(ticket);
+        drop(publishing);
+        drop(maintaining);
+        scheduler.forget("a");
+
+        let state = scheduler.lock_state();
+        assert!(state.accepted.is_empty());
+        assert!(state.publishing.is_none());
+        assert!(state.maintaining.is_none());
     }
 }

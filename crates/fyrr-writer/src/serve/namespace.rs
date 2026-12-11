@@ -211,6 +211,7 @@ pub(super) async fn serve(
         .flatten();
         let (defer_pull, maintains, waits_turn) =
             (task.defer_pull, task.run.is_some(), task.place.is_some());
+        let pause = maintains && !waits_turn;
         let (timer, directory) = match &mut timers {
             Some(timers) => (Some(&mut timers.timer), Some(&mut timers.directory)),
             None => (None, None),
@@ -229,8 +230,8 @@ pub(super) async fn serve(
             event = async {
                 let (pull, round) = (pulls && !defer_pull, committer && !publishing);
                 tokio::select! {
-                    event = pull_or_round(directory, pull, timer, queue, maintains, round), if pull || round => event,
-                    Ok(()) = ticks.changed(), if !configured && maintains && committer => Event::Tick,
+                    event = pull_or_round(directory, pull, timer, queue, pause, round), if pull || round => event,
+                    Ok(()) = ticks.changed(), if !configured && pause && committer => Event::Tick,
                     Some(control) = control.recv() => Event::Control(control),
                     () = sleep_until(leaves), if leaves.is_some() => Event::Leave,
                     else => std::future::pending().await,
@@ -248,6 +249,7 @@ pub(super) async fn serve(
                 if task.granted(permit).await {
                     break;
                 }
+                ticks.mark_unchanged();
                 task.boundary();
             }
             Event::Publish(permit) => {
@@ -307,6 +309,7 @@ pub(super) async fn serve(
         let _ = shared.reports.send(Report::Gave(number));
     }
     shared.scheduler.forget(&name);
+    crate::telemetry::clear_pending_envelopes(&name);
     (namespace, generation)
 }
 
@@ -405,7 +408,10 @@ impl Task {
             self.leave();
             return;
         }
-        let one_step = written && self.run.as_ref().is_some_and(|run| !run.overdue());
+        let one_step = self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.step_only() || (written && !run.overdue()));
         match self.shared.scheduler.maintain(&self.name) {
             Some(permit) => {
                 self.settle();
@@ -438,7 +444,8 @@ impl Task {
             return self.shared.stop.load(Ordering::Acquire);
         }
         let _turn = self.shared.between_rounds().await;
-        self.turn(permit, false).await;
+        let one_step = self.run.as_ref().is_some_and(Run::step_only);
+        self.turn(permit, one_step).await;
         self.shared.stop.load(Ordering::Acquire)
     }
 
@@ -473,7 +480,10 @@ impl Task {
                     && matches!(
                         fyrr_reader::storage::optional_head(&namespace).await,
                         Ok(None)
-                    ) => {}
+                    ) =>
+            {
+                crate::telemetry::clear_pending_envelopes(&self.name);
+            }
             Err(_) => eprintln!("writer_service event=maintenance_failed"),
         }
         drop(permit);
@@ -525,7 +535,6 @@ impl Task {
                 .collect(),
             Round::Pause => Vec::new(),
         };
-        let mut ended = Vec::new();
         for config in namespaces {
             let name = &config.namespace.name;
             let began = std::time::Instant::now();
@@ -581,10 +590,8 @@ impl Task {
             if stop.load(Ordering::Acquire) {
                 return true;
             }
-            if failed && matches!(round, Round::Writes) {
-                self.queue.end(name, true);
-            } else {
-                ended.push(name.clone());
+            if matches!(round, Round::Writes) {
+                self.queue.end(name, failed);
             }
         }
         // One API publication at a time, not one publication and the turn after it.
@@ -594,15 +601,7 @@ impl Task {
         }
         let written = matches!(round, Round::Writes);
         self.maintain(written).await;
-        if stop.load(Ordering::Acquire) {
-            return true;
-        }
-        if written {
-            for name in ended {
-                self.queue.end(&name, false);
-            }
-        }
-        false
+        stop.load(Ordering::Acquire)
     }
 
     /// A round of its writes that only gives back a lease asked for, no write to its namespace
@@ -1251,5 +1250,212 @@ pub(super) mod tests {
             after.content.as_ref().map(|c| c.sequence),
             "published with the other namespace still holding the sole permit: {observed:?}"
         );
+    }
+
+    /// Counts `Round::Pause` selections without interfering with them.
+    #[derive(Debug, Default)]
+    struct PauseCount(std::sync::atomic::AtomicU32);
+
+    impl Observer for PauseCount {
+        fn chose(&self, event: &Event) -> bool {
+            if matches!(event, Event::Round(Round::Pause)) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+    }
+
+    /// While a namespace already holds a place waiting for the maintenance permit, `Round::Pause`
+    /// does not keep firing every 550 ms.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_task_does_not_fire_pause_rounds_while_queued_for_maintenance() {
+        let (mut config, root) = crate::lease::tests::local_config("queued-pause");
+        config.writer.serve.committer = true;
+        let (reports, _reported) = mpsc::unbounded_channel();
+        let pauses = Arc::new(PauseCount::default());
+        let shared = observed(&config, reports, Some(pauses.clone()));
+        let holder = shared.scheduler.maintain("holder").unwrap();
+        let (_writes, queue) = Queue::new();
+        let (controls, control) = mpsc::unbounded_channel();
+        let owner = Owner {
+            namespace: "api-ns".to_owned(),
+            generation: 1,
+            queue,
+            control,
+        };
+        let worker = tokio::spawn(serve(shared.clone(), owner, None));
+        controls.send(Control::Find(1, found("api-ns"))).unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            tokio::time::advance(crate::commit::GAP + Duration::from_millis(1)).await;
+            tokio::task::yield_now().await;
+        }
+        shared.stop.store(true, Ordering::Release);
+        shared.stop_admin.cancel();
+        worker.await.unwrap();
+        drop(holder);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            pauses.0.load(Ordering::Relaxed),
+            1,
+            "queued task should pause once to take its place, not every GAP"
+        );
+    }
+
+    /// `Task::round` ends the write turn before running maintenance, so maintenance duration is
+    /// not charged against `TURN` and does not inject a spurious 550 ms `GAP`.
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_duration_is_not_charged_to_the_write_turn() {
+        let (target, root) = api_namespace("turn-accounting").await;
+        let name = target.namespace.name.clone();
+        let config = crate::write_api::named(&target, "configured");
+        let shared = shared(&config);
+        let (writes, queue) = Queue::new();
+        let mut task = Task {
+            shared: shared.clone(),
+            name: name.clone(),
+            queue,
+            run: None,
+            swept: None,
+            place: None,
+            defer_pull: false,
+            received: 0,
+            pins: crate::commit::Pins::default(),
+        };
+        let head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        // Make maintenance overdue so `self.maintain(true)` enters `maintenance::turn(...)`.
+        task.note(&Due {
+            step: false,
+            run: Some(fyrr_core::clock::now() - chrono::TimeDelta::hours(2)),
+            incarnation: head.incarnation.clone(),
+        });
+        let (write, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
+        assert!(writes.send(write).is_ok());
+        let permit = shared
+            .scheduler
+            .publication(&name, &shared.stop_admin)
+            .await
+            .unwrap();
+        // `round` drops `permit` right before entering `self.maintain(true)`. Advance virtual
+        // time past `TURN` while maintenance runs so charging maintenance to `TURN` injects `GAP`.
+        let probe = async {
+            let _ = shared
+                .scheduler
+                .publication("probe", &shared.stop_admin)
+                .await;
+            tokio::time::advance(crate::commit::TURN + Duration::from_secs(1)).await;
+        };
+        let (stopped, ()) = tokio::join!(task.round(Round::Writes, Some(permit), None), probe);
+        assert!(!stopped);
+        assert!(matches!(reply.await, Ok(Ok(_))));
+        let due = task.queue.due_of(&name);
+        task.queue.close().await;
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            due.turn.is_none_or(|at| at <= Instant::now()),
+            "maintenance time injected a spurious GAP: due={due:?}, now={:?}",
+            Instant::now()
+        );
+    }
+
+    /// A `due.step = true` (`due.run = None`) run stays single-step on `Round::Pause` and
+    /// `Event::Granted`, ending cleanly without escalating into a full maintenance run.
+    #[tokio::test]
+    async fn a_step_only_run_does_not_escalate_to_a_full_run_on_pause() {
+        let (target, root) = api_namespace("step-only").await;
+        let name = target.namespace.name.clone();
+        let config = crate::write_api::named(&target, "configured");
+        let shared = shared(&config);
+        let (writes, mut queue) = Queue::new();
+        let head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        let (write, reply) = crate::commit::direct::tests::write(&target, &head.incarnation);
+        assert!(writes.send(write).is_ok());
+        crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false)
+            .await
+            .unwrap();
+        assert!(matches!(reply.await, Ok(Ok(_))));
+        crate::maintenance::maintain(&target).await.unwrap();
+        let head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = crate::commit::served_manifest(&target, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(before.maintenance_completed_at.is_some());
+
+        let mut task = Task {
+            shared: shared.clone(),
+            name: name.clone(),
+            queue,
+            run: None,
+            swept: None,
+            place: None,
+            defer_pull: false,
+            received: 0,
+            pins: crate::commit::Pins::default(),
+        };
+        let step_due = Due {
+            step: true,
+            run: None,
+            incarnation: head.incarnation.clone(),
+        };
+        task.note(&step_due);
+        assert!(task.run.as_ref().is_some_and(Run::step_only));
+        assert!(!task.round(Round::Pause, None, None).await);
+        assert!(
+            task.run.is_none(),
+            "step-only run should end instead of lingering"
+        );
+
+        // Same when the permit arrives through `granted`.
+        task.note(&step_due);
+        let permit = shared.scheduler.maintain(&name).unwrap();
+        assert!(!task.granted(permit).await);
+        assert!(task.run.is_none());
+
+        let after_head = fyrr_reader::storage::optional_head(&target)
+            .await
+            .unwrap()
+            .unwrap();
+        let after = crate::commit::served_manifest(&target, &after_head)
+            .await
+            .unwrap()
+            .unwrap();
+        task.queue.close().await;
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            after.maintenance_completed_at, before.maintenance_completed_at,
+            "step-only run escalated into a full maintenance run"
+        );
+    }
+
+    /// Exiting a namespace task removes its entry from `telemetry::PENDING`.
+    #[tokio::test]
+    async fn exiting_a_namespace_task_clears_its_pending_telemetry() {
+        let (config, root) = crate::lease::tests::local_config("pending-exit");
+        let shared = shared(&config);
+        let (_writes, queue) = Queue::new();
+        let (_controls, control) = mpsc::unbounded_channel();
+        let ns = "pending-exit-api".to_owned();
+        crate::telemetry::pending_envelopes(&ns, 9);
+        assert_eq!(crate::telemetry::pending_of(&ns), Some(9));
+        let owner = Owner {
+            namespace: ns.clone(),
+            generation: 1,
+            queue,
+            control,
+        };
+        shared.stop_admin.cancel();
+        serve(shared, owner, None).await;
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(crate::telemetry::pending_of(&ns), None);
     }
 }
