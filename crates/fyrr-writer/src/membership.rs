@@ -179,6 +179,7 @@ pub(crate) async fn build(
                     payload,
                     &inputs,
                     epoch,
+                    gate.is_some(),
                 )
                 .await?;
                 // The snapshot is whole and valid: its read followed the copy,
@@ -238,12 +239,6 @@ pub(crate) async fn build(
         cleared.retain(|entry| recovery.required.contains(entry));
         recovery.cleared.extend(cleared);
         if !pending(&recovery, policy).is_empty() {
-            // Validate group expansion on any newly verified member snapshots
-            // before clearing `{source}:members` and returning closed (open
-            // builds run `directory::expand` once inside `source_grants`).
-            for snapshot in verified_members.values() {
-                check_group_expansion(snapshot)?;
-            }
             return closed(config, configured, inputs, recovery);
         }
         // Every required read followed the copy: the gate opens, with
@@ -579,6 +574,7 @@ async fn member_input(
     payload: &MembersPayload,
     inputs: &[IdentityInput],
     epoch: u64,
+    validate_expansion: bool,
 ) -> Result<(IdentityInput, PrincipalSnapshotPart)> {
     let input = |object, digest| IdentityInput {
         kind: IdentityInputKind::Source,
@@ -588,8 +584,9 @@ async fn member_input(
         read_at: envelope.created_at,
     };
     // A snapshot of one part is stored whole: verify object existence, digest,
-    // contract validity, envelope binding, unique IDs and group expansion before
-    // clearing a recovery gate or returning closed, and reuse the parsed
+    // contract validity, envelope binding, unique IDs (and group expansion when
+    // behind a closed gate; open builds expand once in `source_grants`) before
+    // clearing a recovery gate or writing any objects, and reuse the parsed
     // snapshot in `source_grants`.
     if payload.part == 0 {
         let batch: ConnectorBatch = read_stored(
@@ -605,6 +602,9 @@ async fn member_input(
         .await?;
         let snapshot = check_member_part(batch, envelope, payload, true)?;
         check_unique_principals(&snapshot)?;
+        if validate_expansion {
+            check_group_expansion(&snapshot)?;
+        }
         return Ok((
             input(
                 payload.snapshot_object.clone(),
@@ -663,6 +663,9 @@ async fn member_input(
         snapshot.groups.extend(part.groups);
     }
     check_unique_principals(&snapshot)?;
+    if validate_expansion {
+        check_group_expansion(&snapshot)?;
+    }
     let batch = ConnectorBatch {
         schema_version: fyrr_core::connector::CONNECTOR_CONTRACT_VERSION,
         source_id: envelope.source_id.clone(),
@@ -1803,7 +1806,7 @@ mod tests {
         payload.snapshot_digest = digest_json(&second, Json::Contract);
         let payload = payload.clone();
         let group = [first, last.clone()];
-        member_input(config, store, root, &group, &last, &payload, &[], 1)
+        member_input(config, store, root, &group, &last, &payload, &[], 1, false)
             .await
             .unwrap();
         // A source's principal snapshot.
@@ -2844,6 +2847,7 @@ mod tests {
             &p1,
             &[dir_same_id],
             1,
+            false,
         )
         .await
         .unwrap();
@@ -2868,6 +2872,7 @@ mod tests {
                 &p1,
                 &[missing_held],
                 1,
+                false,
             )
             .await
             .is_err()
@@ -2889,6 +2894,7 @@ mod tests {
                 &p1,
                 &[corrupt_held],
                 1,
+                false,
             )
             .await
             .err(),

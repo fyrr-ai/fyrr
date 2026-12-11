@@ -958,10 +958,13 @@ impl PreparedReader {
         Ok::<_, ReaderError>(maps)
     }
 
-    /// Resolves `config.identity.stdio_user` against `identity`, preferring the
-    /// trimmed/lowercased key (`stdio_principal`) and falling back to the raw
-    /// key on non-directory artifacts for rolling-upgrade compatibility before
-    /// the writer republishes.
+    /// Resolves `config.identity.stdio_user` against `identity`.
+    ///
+    /// For rolling-upgrade compatibility, if the raw `stdio_user` differs from
+    /// its trimmed/lowercased form and an older writer's raw key is still
+    /// present in `identity` (including on a closed recovery gate or alongside
+    /// a connector-created normalized principal), keep using that legacy key
+    /// until the upgraded writer republishes under `stdio_principal`.
     fn resolve_stdio_principal<'a>(
         config: &Config,
         identity: &'a IndexedIdentity,
@@ -973,14 +976,14 @@ impl PreparedReader {
             .ok_or(AuthorizationUnavailable)?;
         let normalized =
             crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?;
-        if let Some(principal) = identity.principal(&normalized) {
-            return Ok((normalized, principal));
-        }
-        if !identity.directory && raw.trim().to_lowercase() != raw {
+        if raw.trim().to_lowercase() != raw {
             let legacy = hash_principal(config, "key", raw)?;
             if let Some(principal) = identity.principal(&legacy) {
                 return Ok((legacy, principal));
             }
+        }
+        if let Some(principal) = identity.principal(&normalized) {
+            return Ok((normalized, principal));
         }
         Err(AuthorizationUnavailable)
     }
