@@ -607,9 +607,10 @@ async fn an_idle_writer_service_with_held_back_content_stays_within_its_storage_
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Reads of a namespace nobody writes to, once per `VERSION_GRACE`: its head and the manifest that
-/// it serves.
-const SWEEP_NAMESPACE_READS: [&str; 2] = ["head.json", "publications/"];
+/// Reads of a namespace nobody writes to on the first (cold) pass: its head and the manifest that
+/// it serves. Subsequent passes while the immutable manifest pointer is unchanged read only the head.
+const SWEEP_COLD_NAMESPACE_READS: [&str; 2] = ["head.json", "publications/"];
+const SWEEP_WARM_NAMESPACE_READS: [&str; 1] = ["head.json"];
 /// Listings of the deployment's names by such a look: one per 1,000.
 const SWEEP_LISTINGS: usize = 1;
 
@@ -698,16 +699,16 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     let (service, stop, _observer) = behind(root.join("service.toml"), &text, hook);
     let mut writer = Writer::start(&service, &root, address).await;
     let take = || std::mem::take(&mut *swept.lock().unwrap());
-    let assert_one_look = |requests: Vec<String>| {
+    let assert_one_look = |requests: Vec<String>, expected_reads: &[&str]| {
         let listings = requests.iter().filter(|r| r.contains("LISTDIR")).count();
         assert_eq!(listings, SWEEP_LISTINGS, "{requests:#?}");
         assert_eq!(
             requests.len(),
-            SWEEP_LISTINGS + SWEEP_NAMESPACE_READS.len() * idle,
+            SWEEP_LISTINGS + expected_reads.len() * idle,
             "{requests:#?}"
         );
         for n in 0..idle {
-            for read in SWEEP_NAMESPACE_READS {
+            for read in expected_reads {
                 let path = format!("/namespaces/shop-{n}/{read}");
                 let reads = requests
                     .iter()
@@ -716,9 +717,9 @@ async fn sweep_stays_within_its_budget(idle: usize) {
             }
         }
     };
-    // The look at the start, and a window in which there is none.
+    // The look at the start (cold manifest cache), and a window in which there is none.
     let (_, _, requests, ticks, published) = watch_idle(&mut writer.child, &seen, &log);
-    assert_one_look(take());
+    assert_one_look(take(), &SWEEP_COLD_NAMESPACE_READS);
     assert_idle_window(requests, ticks, published, 0);
     let (mark, began) = (seen.len(), std::time::Instant::now());
     fyrr_core::clock::advance(fyrr_core::limits::VERSION_GRACE).unwrap();
@@ -728,13 +729,13 @@ async fn sweep_stays_within_its_budget(idle: usize) {
     assert_eq!(published, 0);
     let writes: Vec<_> = requests.iter().filter(|r| writes_storage(r)).collect();
     assert!(writes.is_empty(), "it wrote {writes:?}");
-    assert_one_look(take());
+    assert_one_look(take(), &SWEEP_WARM_NAMESPACE_READS);
     within(
         "idle writer with idle namespaces",
         (0, requests),
         (IDLE_TICK_BUDGET + IDLE_TICK_MANIFESTS) * ticks
             + SWEEP_LISTINGS
-            + SWEEP_NAMESPACE_READS.len() * idle,
+            + SWEEP_WARM_NAMESPACE_READS.len() * idle,
         0,
     );
     stop.store(true, std::sync::atomic::Ordering::SeqCst);

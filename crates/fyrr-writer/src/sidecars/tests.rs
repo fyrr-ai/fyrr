@@ -17,6 +17,8 @@ pub(crate) static PART: Mutex<Option<usize>> = Mutex::new(None);
 /// `KEPT_FOR` and how often a waiting job gives its room back, while a test
 /// sets them.
 pub(crate) static KEPT: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
+/// `STATE_MAP_MAX` while a test sets it.
+pub(crate) static STATE_MAX: Mutex<Option<usize>> = Mutex::new(None);
 
 struct Gate {
     path: String,
@@ -1058,16 +1060,13 @@ async fn need_bounds_every_buffer_at_a_jobs_peak() {
     ] {
         let location = Path::from(format!("peak/{size}-{whole}"));
         let len = sidecar_len(size);
-        let mut sink = Sink::open(&store, &location, len, whole)
-            .await
-            .unwrap()
-            .unwrap();
-        sink.write(&[0]).await.unwrap();
+        let mut sink = Sink::new(&store, &location, len, whole);
+        assert!(sink.write(&[0]).await.unwrap());
         let mut sized = levels(size);
-        sized[0] = 0;
+        sized[0] = (FEED_BYTES / PAGE_BYTES) as u64;
         let built = Table::keeping_sized(&sized).kept_capacity();
         let checked = Table::keeping_sized(&levels(size)[1..]).kept_capacity();
-        let peak = sink.buffer.capacity() + built.max(checked) + TRAILER_BYTES + 2 * feed;
+        let peak = sink.buffer.capacity() + built.max(checked) + TRAILER_BYTES + feed;
         let bound = need(size, whole);
         assert!(bound >= peak as u64, "{size}: {bound} < {peak}");
         assert!(
@@ -1089,12 +1088,9 @@ async fn a_sink_never_grows_its_buffer() {
     let store = object_store::memory::InMemory::new();
     let location = Path::from("sink/parts");
     let len = 3 * 4096 + 100;
-    let mut sink = Sink::open(&store, &location, len, false)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut sink = Sink::new(&store, &location, len, false);
     for piece in vec![7u8; len as usize].chunks(256) {
-        sink.write(piece).await.unwrap();
+        assert!(sink.write(piece).await.unwrap());
         match sink.buffer.len() {
             0 => assert_eq!(sink.buffer.capacity(), 0),
             _ => assert_eq!(sink.buffer.capacity(), 4096),
@@ -1104,12 +1100,9 @@ async fn a_sink_never_grows_its_buffer() {
     let written = store.get(&location).await.unwrap().bytes().await.unwrap();
     assert_eq!(written.len() as u64, len);
     let whole = Path::from("sink/whole");
-    let mut sink = Sink::open(&store, &whole, len, true)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut sink = Sink::new(&store, &whole, len, true);
     for piece in vec![7u8; len as usize].chunks(256) {
-        sink.write(piece).await.unwrap();
+        assert!(sink.write(piece).await.unwrap());
         assert_eq!(sink.buffer.capacity(), len as usize);
     }
     sink.finish().await.unwrap();
@@ -1268,4 +1261,290 @@ async fn a_scan_of_small_files_lists_nothing() {
     let scanned = tokio::time::timeout(Duration::from_secs(5), scan_of(&target, &manifest)).await;
     assert_eq!(scanned.expect("it listed").unwrap(), 0);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Counting wrapper over `InMemory` for multipart opens and data-file reads.
+#[derive(Debug)]
+struct CountingStore {
+    inner: object_store::memory::InMemory,
+    multipart_opens: std::sync::atomic::AtomicUsize,
+    data_gets: std::sync::atomic::AtomicUsize,
+    stream_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingStore {
+    fn new() -> Self {
+        Self {
+            inner: object_store::memory::InMemory::new(),
+            multipart_opens: std::sync::atomic::AtomicUsize::new(0),
+            data_gets: std::sync::atomic::AtomicUsize::new(0),
+            stream_reads: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl std::fmt::Display for CountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("counting-store")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountingStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.multipart_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().contains("/dataset.lance/") {
+            self.data_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let result = self.inner.get_opts(location, options).await?;
+        if !location.as_ref().contains("/dataset.lance/") {
+            return Ok(result);
+        }
+        let meta = result.meta.clone();
+        let range = result.range.clone();
+        let bytes = result.bytes().await?;
+        let reads = self.stream_reads.clone();
+        let stream = futures::stream::once(async move {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(bytes)
+        });
+        Ok(object_store::GetResult {
+            payload: object_store::GetResultPayload::Stream(Box::pin(stream)),
+            meta,
+            range,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        })
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Pre-stream checks avoid wasted I/O:
+/// - `stream_once` drops immediately when the namespace is gone without reading
+///   the file or opening a multipart upload;
+/// - `from_file` rejects `meta.size != size` without streaming bytes or opening
+///   a multipart upload;
+/// - `copy_into` opens `Sink` lazily so a missing or wrong-size source sidecar
+///   opens zero multipart uploads before falling back to `from_file`.
+#[tokio::test]
+async fn pre_checks_and_lazy_sink_avoid_wasted_streaming_and_multipart_opens() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    *PART.lock().unwrap() = Some(4096);
+    let data = bytes(51, 3 << 20);
+    let digest = fyrr_core::pages::digest(&data);
+    let size = data.len() as u64;
+    let path = "data/lazy.lance";
+    let key = sidecar_key(path, &digest).unwrap();
+
+    // 1. `stream_once` when namespace head is gone: 0 data GETs, 0 multipart opens.
+    let store = Arc::new(CountingStore::new());
+    let root = Path::from("gone-ns");
+    store
+        .put(
+            &Path::from(format!("{root}/dataset.lance/{path}")),
+            data.clone().into(),
+        )
+        .await
+        .unwrap();
+    let target = Target {
+        store: store.clone(),
+        root: root.clone(),
+        namespace: "gone-ns".to_owned(),
+        incarnation: "inc-1".to_owned(),
+        space: "memory/gone-ns".to_owned(),
+    };
+    let job = Job {
+        target,
+        path: path.to_owned(),
+        size,
+        digest: digest.clone(),
+        sidecar: Path::from(format!("{root}/{key}")),
+        queued: Instant::now(),
+    };
+    assert_eq!(stream_once(&job, false).await, Ok(Some(Outcome::Dropped)));
+    assert_eq!(store.data_gets.load(SeqCst), 0);
+    assert_eq!(store.multipart_opens.load(SeqCst), 0);
+
+    // 2. `from_file` with `meta.size != size`: 0 stream polls, 0 multipart opens.
+    let truncated = Path::from(format!("{root}/dataset.lance/data/short.lance"));
+    store
+        .put(&truncated, bytes(52, (2 << 20) + 7).into())
+        .await
+        .unwrap();
+    let sidecar_path = Path::from(format!("{root}/{key}"));
+    let mut sink = Sink::new(store.as_ref(), &sidecar_path, sidecar_len(size), false);
+    assert_eq!(
+        from_file(store.as_ref(), &truncated, size, &digest, &mut sink)
+            .await
+            .unwrap(),
+        Streamed::Mismatch
+    );
+    assert_eq!(store.stream_reads.load(SeqCst), 0);
+    assert_eq!(store.multipart_opens.load(SeqCst), 0);
+
+    // 3. `copy_into` with missing source sidecar and wrong-size source sidecar:
+    //    only 1 multipart open (for `from_file`), never one for `from_sidecar`.
+    let mut manifest: ContentManifest = serde_json::from_str(include_str!(
+        "../../../../fixtures/contracts/content-manifest/manifest.json"
+    ))
+    .unwrap();
+    manifest.files = vec![FileRef {
+        path: path.to_owned(),
+        size_bytes: size,
+        digest: digest.clone(),
+    }];
+    let (from, to) = (Path::from("from"), Path::from("to"));
+    for source_bytes in [None, Some(vec![0u8; 100])] {
+        let src = object_store::memory::InMemory::new();
+        let dst = CountingStore::new();
+        if let Some(bad) = source_bytes {
+            src.put(&Path::from(format!("{from}/{key}")), bad.into())
+                .await
+                .unwrap();
+        }
+        dst.put(
+            &Path::from(format!("{to}/dataset.lance/{path}")),
+            data.clone().into(),
+        )
+        .await
+        .unwrap();
+        copy_into((&src, &from), (&dst, &to), &manifest)
+            .await
+            .unwrap();
+        assert_eq!(
+            dst.multipart_opens.load(SeqCst),
+            1,
+            "failed source sidecar must not open a multipart upload"
+        );
+    }
+
+    *PART.lock().unwrap() = None;
+}
+
+/// `STATE::{cancelled, scanned, tallies}` stay bounded across dynamic namespaces
+/// while protecting active namespaces and immediately pruning empty scan tallies.
+#[tokio::test]
+async fn state_maps_are_bounded_while_preserving_active_namespaces() {
+    let _serial = SERIAL.lock().await;
+    *STATE_MAX.lock().unwrap() = Some(3);
+    {
+        let mut s = state();
+        s.cancelled.clear();
+        s.scanned.clear();
+        s.tallies.clear();
+    }
+    let mk_target = |i: usize| Target {
+        store: Arc::new(object_store::memory::InMemory::new()),
+        root: Path::from(format!("ns-{i}")),
+        namespace: format!("ns-{i}"),
+        incarnation: format!("inc-{i}"),
+        space: format!("memory/ns-{i}"),
+    };
+
+    // Bounded `scanned`: 10 namespaces -> at most 3 entries, newest kept.
+    for i in 0..10 {
+        let t = mk_target(i);
+        assert!(due(&t));
+    }
+    {
+        let s = state();
+        assert!(s.scanned.len() <= 3, "scanned grew to {}", s.scanned.len());
+        assert!(s.scanned.contains_key("memory/ns-9"));
+    }
+
+    // Bounded `cancelled`: 10 namespaces -> at most 3 entries, newest kept.
+    for i in 0..10 {
+        cancel(&mk_target(i));
+    }
+    {
+        let s = state();
+        assert!(
+            s.cancelled.len() <= 3,
+            "cancelled grew to {}",
+            s.cancelled.len()
+        );
+        assert!(
+            s.cancelled
+                .contains_key(&("memory/ns-9".to_owned(), "inc-9".to_owned()))
+        );
+    }
+
+    // Empty `Scanning` tally is removed on drop; non-zero idle tallies evict down to cap
+    // while never evicting an active (`running > 0`) namespace.
+    let active = mk_target(99);
+    let _active_scan = Scanning::start(&active);
+    drop(Scanning::start(&mk_target(100)));
+    assert!(!state().tallies.contains_key("memory/ns-100"));
+    for i in 0..10 {
+        let t = mk_target(i);
+        let mut s = state();
+        s.touch_tally(&t.space).written += 1;
+        s.prune_idle_tallies(&t.space);
+    }
+    {
+        let s = state();
+        assert!(s.tallies.len() <= 3, "tallies grew to {}", s.tallies.len());
+        assert!(
+            s.tallies.contains_key("memory/ns-99"),
+            "active namespace must not be evicted"
+        );
+        assert!(s.tallies.contains_key("memory/ns-9"));
+    }
+    drop(_active_scan);
+    assert!(!state().tallies.contains_key("memory/ns-99"));
+
+    *STATE_MAX.lock().unwrap() = None;
 }

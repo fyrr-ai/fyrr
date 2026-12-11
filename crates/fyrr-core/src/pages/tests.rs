@@ -170,17 +170,24 @@ fn a_sidecar_holds_every_level_and_its_trailer() {
     for len in [(1 << 20) + 1, 3 << 20, (256 << 20) + 4097] {
         let bytes = sample(len);
         let mut table = Table::keeping();
-        // Level 0 taken as it is built, as a streamed sidecar takes it; the
+        // Level 0 drained as it is built, as a streamed sidecar takes it; the
         // levels above it allocated once, of their length.
         let mut sized = levels(len as u64);
-        sized[0] = 0;
+        sized[0] = (1 << 20) / PAGE_BYTES as u64;
         let (mut streamed, mut taken) = (Table::keeping_sized(&sized), Vec::new());
+        let initial_cap = streamed.kept_capacity();
         let mut rest = &bytes[..];
         while !rest.is_empty() {
             let take = (rng.below(1 << 20) as usize + 1).min(rest.len());
             table.update(&rest[..take]);
             streamed.update(&rest[..take]);
-            taken.extend(streamed.take_level0());
+            taken.extend_from_slice(streamed.level0());
+            streamed.clear_level0();
+            assert_eq!(
+                streamed.kept_capacity(),
+                initial_cap,
+                "{len}: level0 or upper level reallocated"
+            );
             rest = &rest[take..];
         }
         let (digest, sidecar) = table.finish_sidecar();

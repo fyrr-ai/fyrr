@@ -71,6 +71,18 @@ pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 /// Written sidecars this process remembers, so that a publication does not
 /// queue one again; past it, it forgets them all and queues again at worst.
 const WRITTEN_MAX: usize = 1 << 16;
+/// Bound on per-namespace maps (`cancelled`, `scanned`, `tallies`) so dynamic
+/// namespaces cannot grow process memory unboundedly.
+const STATE_MAP_MAX: usize = 4096;
+
+/// `STATE_MAP_MAX`, or what a test sets.
+fn state_map_max() -> usize {
+    #[cfg(test)]
+    if let Some(max) = *tests::STATE_MAX.lock().unwrap() {
+        return max;
+    }
+    STATE_MAP_MAX
+}
 
 /// `SIDECAR_RETRY`; debug builds take [`Knob::SidecarRetryMs`] instead.
 fn retry() -> Duration {
@@ -159,54 +171,64 @@ fn kept_for() -> (Duration, Duration) {
 
 /// A sidecar written as it is produced: one PUT when it fits one part or
 /// `whole`, otherwise a multipart upload of parts of `part_bytes()`. Nothing
-/// of it is visible before [`Sink::finish`]. Its buffer is allocated once, of
-/// the sidecar's length or of one part, and never grows past it.
+/// of it is visible before [`Sink::finish`]. Its upload and buffer are opened
+/// lazily on the first non-empty [`Sink::write`], so a source check that fails
+/// before writing opens nothing. Its buffer is allocated once per part (or
+/// once for the whole sidecar) and never grows past it.
 struct Sink<'a> {
     store: &'a dyn ObjectStore,
     location: &'a Path,
+    len: u64,
+    whole: bool,
     buffer: Vec<u8>,
     upload: Option<Box<dyn MultipartUpload>>,
 }
 
 impl<'a> Sink<'a> {
-    /// The sink of a sidecar of `len` bytes at `location`; none when it needs
-    /// parts and `store` has no multipart upload, as local storage has none.
-    async fn open(
-        store: &'a dyn ObjectStore,
-        location: &'a Path,
-        len: u64,
-        whole: bool,
-    ) -> object_store::Result<Option<Self>> {
-        let upload = if whole || len <= part_bytes() as u64 {
-            None
-        } else {
-            match store.put_multipart(location).await {
-                Ok(upload) => Some(upload),
+    /// A lazy sink for a sidecar of `len` bytes at `location`.
+    fn new(store: &'a dyn ObjectStore, location: &'a Path, len: u64, whole: bool) -> Self {
+        Self {
+            store,
+            location,
+            len,
+            whole,
+            buffer: Vec::new(),
+            upload: None,
+        }
+    }
+
+    fn multipart(&self) -> bool {
+        !self.whole && self.len > part_bytes() as u64
+    }
+
+    /// Adds `bytes`, putting each full part as it fills. Returns `Ok(false)`
+    /// when writing needs parts and `store` has no multipart upload, as local
+    /// storage has none. A part is put before the buffer of the next is
+    /// allocated: one part at a time.
+    async fn write(&mut self, mut bytes: &[u8]) -> object_store::Result<bool> {
+        if bytes.is_empty() {
+            return Ok(true);
+        }
+        if !self.multipart() {
+            if self.buffer.capacity() == 0 {
+                let capacity = usize::try_from(self.len).unwrap_or(usize::MAX);
+                self.buffer.reserve_exact(capacity);
+            }
+            self.buffer.extend_from_slice(bytes);
+            return Ok(true);
+        }
+        if self.upload.is_none() {
+            match self.store.put_multipart(self.location).await {
+                Ok(upload) => self.upload = Some(upload),
                 Err(
                     object_store::Error::NotSupported { .. }
                     | object_store::Error::NotImplemented { .. },
-                ) => return Ok(None),
+                ) => return Ok(false),
                 Err(error) => return Err(error),
             }
-        };
-        let capacity = match upload {
-            Some(_) => part_bytes(),
-            None => usize::try_from(len).unwrap_or(usize::MAX),
-        };
-        Ok(Some(Self {
-            store,
-            location,
-            buffer: Vec::with_capacity(capacity),
-            upload,
-        }))
-    }
-
-    /// Adds `bytes`, putting each full part as it fills. A part is put before
-    /// the buffer of the next is allocated: one part at a time.
-    async fn write(&mut self, mut bytes: &[u8]) -> object_store::Result<()> {
+        }
         let Some(upload) = &mut self.upload else {
-            self.buffer.extend_from_slice(bytes);
-            return Ok(());
+            unreachable!("multipart upload opened above");
         };
         let part = part_bytes();
         while !bytes.is_empty() {
@@ -222,7 +244,7 @@ impl<'a> Sink<'a> {
                     .await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Makes the sidecar visible: its PUT, or the last part and the upload's
@@ -262,10 +284,13 @@ enum Streamed {
     Gone,
     /// What was read is not of the file's length and root.
     Mismatch,
+    /// Writing the sidecar needs a multipart upload and the destination store has none.
+    NoMultipart,
 }
 
 /// Streams the file at `file` through its tree into `sink`, level 0 as it is
-/// built and the levels above it at the end.
+/// built and the levels above it at the end. Its length is checked against
+/// object metadata before any bytes are streamed.
 async fn from_file(
     store: &dyn ObjectStore,
     file: &Path,
@@ -273,16 +298,20 @@ async fn from_file(
     digest: &str,
     sink: &mut Sink<'_>,
 ) -> object_store::Result<Streamed> {
-    let mut stream = match store.get(file).await {
-        Ok(result) => result.into_stream(),
+    let result = match store.get(file).await {
+        Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => return Ok(Streamed::Gone),
         Err(error) => return Err(error),
     };
-    // Level 0 streams out as it is built; the levels above it are allocated
-    // once, of their length.
+    if result.meta.size != size {
+        return Ok(Streamed::Mismatch);
+    }
+    let mut stream = result.into_stream();
+    // Level 0 streams out as it is built using one reusable chunk buffer; the
+    // levels above it are allocated once, of their length.
     let mut sized = levels(size);
     if let Some(level0) = sized.first_mut() {
-        *level0 = 0;
+        *level0 = (FEED_BYTES / PAGE_BYTES) as u64;
     }
     let mut table = Table::keeping_sized(&sized);
     while let Some(bytes) = stream.try_next().await? {
@@ -291,14 +320,19 @@ async fn from_file(
             if table.len() > size {
                 return Ok(Streamed::Mismatch);
             }
-            sink.write(&table.take_level0()).await?;
+            if !sink.write(table.level0()).await? {
+                return Ok(Streamed::NoMultipart);
+            }
+            table.clear_level0();
         }
     }
     let len = table.len();
     match table.finish_sidecar() {
         (root, Some(rest)) if len == size && root == digest => {
             for piece in rest {
-                sink.write(&piece).await?;
+                if !sink.write(&piece).await? {
+                    return Ok(Streamed::NoMultipart);
+                }
             }
             Ok(Streamed::Holds)
         }
@@ -361,8 +395,10 @@ async fn from_sidecar(
         if !tail.is_empty() && !rest.as_mut().is_some_and(|rest| rest.matches(tail)) {
             return Ok(Streamed::Mismatch);
         }
-        if let Some(sink) = sink.as_deref_mut() {
-            sink.write(&bytes).await?;
+        if let Some(sink) = sink.as_deref_mut()
+            && !sink.write(&bytes).await?
+        {
+            return Ok(Streamed::NoMultipart);
         }
     }
     match read == total && rest.is_some_and(|rest| rest.done()) {
@@ -514,14 +550,114 @@ struct State {
     /// Sidecars written: a publication does not queue them again, a scan that
     /// finds one missing does.
     written: HashSet<Key>,
-    /// Namespace incarnations a delete unpublished in this process.
-    cancelled: HashSet<(String, String)>,
+    /// Namespace incarnations a delete unpublished in this process, with
+    /// insertion sequence for bounded eviction.
+    cancelled: HashMap<(String, String), u64>,
     /// Read jobs waiting for a slot, by lane: fresh, then repair.
     lanes: [VecDeque<oneshot::Sender<ReadSlot>>; 2],
     busy: [bool; READ_SLOTS],
-    tallies: HashMap<String, Tally>,
+    /// Per-namespace tallies with last-touch sequence for bounded eviction of
+    /// idle (`running == 0`) entries.
+    tallies: HashMap<String, (Tally, u64)>,
     /// When each namespace was last scanned.
     scanned: HashMap<String, Instant>,
+    /// Monotonic counter for LRU/FIFO eviction across bounded maps.
+    seq: u64,
+}
+
+impl State {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn touch_tally(&mut self, space: &str) -> &mut Tally {
+        let seq = self.next_seq();
+        if !self.tallies.contains_key(space) {
+            let max = state_map_max();
+            while self.tallies.len() >= max {
+                let Some(oldest) = self
+                    .tallies
+                    .iter()
+                    .filter(|(_, (tally, _))| tally.running == 0)
+                    .min_by_key(|(_, (_, touched))| *touched)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.tallies.remove(&oldest);
+            }
+        }
+        let (tally, touched) = self
+            .tallies
+            .entry(space.to_owned())
+            .or_insert((Tally::default(), seq));
+        *touched = seq;
+        tally
+    }
+
+    fn prune_idle_tallies(&mut self, keep: &str) {
+        let max = state_map_max();
+        while self.tallies.len() > max {
+            let Some(oldest) = self
+                .tallies
+                .iter()
+                .filter(|(key, (tally, _))| tally.running == 0 && key.as_str() != keep)
+                .min_by_key(|(_, (_, touched))| *touched)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.tallies.remove(&oldest);
+        }
+    }
+
+    fn record_cancelled(&mut self, space: String, incarnation: String) {
+        let seq = self.next_seq();
+        let key = (space, incarnation);
+        if let Some(touched) = self.cancelled.get_mut(&key) {
+            *touched = seq;
+            return;
+        }
+        let max = state_map_max();
+        while self.cancelled.len() >= max {
+            let Some(oldest) = self
+                .cancelled
+                .iter()
+                .filter(|((s, inc), _)| {
+                    !self
+                        .queued
+                        .iter()
+                        .any(|(qs, qinc, _, _)| qs == s && qinc == inc)
+                })
+                .min_by_key(|(_, touched)| *touched)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.cancelled.remove(&oldest);
+        }
+        self.cancelled.insert(key, seq);
+    }
+
+    fn record_scanned(&mut self, space: String, now: Instant) {
+        let max = state_map_max();
+        if !self.scanned.contains_key(&space) && self.scanned.len() >= max {
+            self.scanned.retain(|_, at| now < *at + REPAIR_SCAN);
+            while self.scanned.len() >= max {
+                let Some(oldest) = self
+                    .scanned
+                    .iter()
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                self.scanned.remove(&oldest);
+            }
+        }
+        self.scanned.insert(space, now);
+    }
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
@@ -596,7 +732,7 @@ impl Job {
     fn cancelled(&self) -> bool {
         state()
             .cancelled
-            .contains(&(self.target.space.clone(), self.target.incarnation.clone()))
+            .contains_key(&(self.target.space.clone(), self.target.incarnation.clone()))
     }
 }
 
@@ -630,11 +766,7 @@ pub(crate) fn enqueue(target: &Target, path: &str, size: u64, digest: &str, how:
         }
         state.written.remove(&key);
         state.queued.insert(key);
-        state
-            .tallies
-            .entry(target.space.clone())
-            .or_default()
-            .running += 1;
+        state.touch_tally(&target.space).running += 1;
     }
     runtime.spawn(async move {
         let mut running = Running(Some(job));
@@ -675,7 +807,7 @@ fn ended(job: &Job, outcome: Outcome) {
             }
             state.written.insert(key);
         }
-        let tally = state.tallies.entry(job.target.space.clone()).or_default();
+        let tally = state.touch_tally(&job.target.space);
         tally.running = tally.running.saturating_sub(1);
         match outcome {
             Outcome::Written => tally.written += 1,
@@ -684,6 +816,7 @@ fn ended(job: &Job, outcome: Outcome) {
             Outcome::TooLarge => tally.too_large += 1,
             Outcome::FileGone | Outcome::RetryExhausted | Outcome::Stopped => tally.failed += 1,
         }
+        state.prune_idle_tallies(&job.target.space);
     }
     fyrr_reader::metrics::add(&SIDECARS, &[("outcome", outcome.as_str())], 1);
     match outcome {
@@ -763,17 +896,12 @@ async fn streamed(job: &Job, whole: bool) -> Option<Outcome> {
 }
 
 async fn stream_once(job: &Job, whole: bool) -> std::result::Result<Option<Outcome>, ()> {
-    if job.cancelled() {
+    if job.cancelled() || gone(&job.target).await.map_err(drop)? {
         return Ok(Some(Outcome::Dropped));
     }
     let store = job.target.store.as_ref();
     let len = sidecar_len(job.size);
-    let Some(mut sink) = Sink::open(store, &job.sidecar, len, whole)
-        .await
-        .map_err(drop)?
-    else {
-        return Ok(None);
-    };
+    let mut sink = Sink::new(store, &job.sidecar, len, whole);
     let file = job.target.file(&job.path);
     let outcome = match from_file(store, &file, job.size, &job.digest, &mut sink).await {
         Ok(Streamed::Holds) => {
@@ -793,6 +921,7 @@ async fn stream_once(job: &Job, whole: bool) -> std::result::Result<Option<Outco
                 }
             };
         }
+        Ok(Streamed::NoMultipart) => Ok(None),
         Ok(Streamed::Gone) => Ok(Some(Outcome::FileGone)),
         Ok(Streamed::Mismatch) => Ok(Some(Outcome::Mismatch)),
         Err(_) => Err(()),
@@ -858,9 +987,7 @@ async fn gone(target: &Target) -> Result<bool> {
 /// A delete unpublished the namespace of `target`: its jobs in this process
 /// end without writing.
 pub(crate) fn cancel(target: &Target) {
-    state()
-        .cancelled
-        .insert((target.space.clone(), target.incarnation.clone()));
+    state().record_cancelled(target.space.clone(), target.incarnation.clone());
 }
 
 /// After a content-publishing caller took the lease of `config`'s namespace,
@@ -897,7 +1024,7 @@ fn due(target: &Target) -> bool {
     if (state.scanned.get(&target.space)).is_some_and(|at| now < *at + REPAIR_SCAN) {
         return false;
     }
-    state.scanned.insert(target.space.clone(), now);
+    state.record_scanned(target.space.clone(), now);
     true
 }
 
@@ -907,15 +1034,21 @@ struct Scanning(String);
 impl Scanning {
     fn start(target: &Target) -> Self {
         let space = target.space.clone();
-        state().tallies.entry(space.clone()).or_default().running += 1;
+        state().touch_tally(&space).running += 1;
         Self(space)
     }
 }
 
 impl Drop for Scanning {
     fn drop(&mut self) {
-        if let Some(tally) = state().tallies.get_mut(&self.0) {
-            tally.running = tally.running.saturating_sub(1);
+        {
+            let mut state = state();
+            if let Some((tally, _)) = state.tallies.get_mut(&self.0) {
+                tally.running = tally.running.saturating_sub(1);
+                if *tally == Tally::default() {
+                    state.tallies.remove(&self.0);
+                }
+            }
         }
         CHANGED.notify_waiters();
     }
@@ -985,7 +1118,7 @@ async fn broken<'a>(
         let store = target.store.as_ref();
         match from_sidecar(store, &location, file.size_bytes, &file.digest, None).await {
             Ok(Streamed::Holds) => Ok(None),
-            Ok(Streamed::Gone | Streamed::Mismatch) => Ok(Some(file)),
+            Ok(Streamed::Gone | Streamed::Mismatch | Streamed::NoMultipart) => Ok(Some(file)),
             Err(_) => Err(WriterError::StorageUnavailable),
         }
     })
@@ -1081,6 +1214,7 @@ pub(crate) async fn copy_into(
         let copied = Path::from(format!("{}/dataset.lance/{}", to.1, file.path));
         let len = sidecar_len(size);
         let mut whole = false;
+        let mut try_source = true;
         loop {
             // Checking the source's sidecar takes the room building one
             // does: when neither fits, the file has no sidecar, as after a
@@ -1089,33 +1223,42 @@ pub(crate) async fn copy_into(
                 return Ok(());
             };
             let _budget = room(need).await.ok_or(WriterError::RuntimeUnavailable)?;
-            let Some(mut sink) = Sink::open(to.0, &location, len, whole).await? else {
-                whole = true;
-                continue;
-            };
-            match from_sidecar(from.0, &source, size, digest, Some(&mut sink)).await {
+            if try_source {
+                let mut sink = Sink::new(to.0, &location, len, whole);
+                match from_sidecar(from.0, &source, size, digest, Some(&mut sink)).await {
+                    Ok(Streamed::Holds) => return Ok(sink.finish().await?),
+                    Ok(Streamed::NoMultipart) => {
+                        sink.abort().await;
+                        whole = true;
+                        continue;
+                    }
+                    Ok(Streamed::Gone | Streamed::Mismatch) => {
+                        sink.abort().await;
+                        try_source = false;
+                    }
+                    Err(error) => {
+                        sink.abort().await;
+                        return Err(error.into());
+                    }
+                }
+            }
+            let mut sink = Sink::new(to.0, &location, len, whole);
+            match from_file(to.0, &copied, size, digest, &mut sink).await {
                 Ok(Streamed::Holds) => return Ok(sink.finish().await?),
-                Ok(Streamed::Gone | Streamed::Mismatch) => sink.abort().await,
+                Ok(Streamed::NoMultipart) => {
+                    sink.abort().await;
+                    whole = true;
+                    continue;
+                }
+                Ok(Streamed::Gone | Streamed::Mismatch) => {
+                    sink.abort().await;
+                    return Err(WriterError::CopyIncomplete);
+                }
                 Err(error) => {
                     sink.abort().await;
                     return Err(error.into());
                 }
             }
-            let Some(mut sink) = Sink::open(to.0, &location, len, whole).await? else {
-                whole = true;
-                continue;
-            };
-            return match from_file(to.0, &copied, size, digest, &mut sink).await {
-                Ok(Streamed::Holds) => Ok(sink.finish().await?),
-                Ok(Streamed::Gone | Streamed::Mismatch) => {
-                    sink.abort().await;
-                    Err(WriterError::CopyIncomplete)
-                }
-                Err(error) => {
-                    sink.abort().await;
-                    Err(error.into())
-                }
-            };
         }
     })
     .await
@@ -1216,7 +1359,7 @@ pub(crate) fn is_sidecar(key: &str) -> bool {
 pub(crate) async fn drain(within: Duration) {
     let _ = tokio::time::timeout(
         within,
-        until(|state| state.tallies.values().all(|tally| tally.running == 0)),
+        until(|state| state.tallies.values().all(|(tally, _)| tally.running == 0)),
     )
     .await;
 }
@@ -1229,10 +1372,14 @@ pub(crate) async fn finished(target: &Target) -> Tally {
         state
             .tallies
             .get(&space)
-            .is_none_or(|tally| tally.running == 0)
+            .is_none_or(|(tally, _)| tally.running == 0)
     })
     .await;
-    state().tallies.remove(&space).unwrap_or_default()
+    state()
+        .tallies
+        .remove(&space)
+        .map(|(tally, _)| tally)
+        .unwrap_or_default()
 }
 
 async fn until(done: impl Fn(&State) -> bool) {

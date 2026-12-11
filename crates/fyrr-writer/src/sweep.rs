@@ -3,11 +3,14 @@
 use crate::maintenance::{Due, age, due};
 use crate::{Result, WriterError};
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use fyrr_core::config::{Config, is_namespace_name};
 use fyrr_core::limits::VERSION_GRACE;
-use fyrr_core::publication::{PolicyArtifact, ServingHead};
-use fyrr_reader::storage::{deployment_root, list_namespaces, namespace_store, optional_head};
+use fyrr_core::publication::{ContentManifest, PolicyArtifact, ServingHead};
+use fyrr_reader::storage::{deployment_root, head_in, list_namespaces, namespace_store};
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// A namespace whose maintenance is due.
@@ -18,8 +21,135 @@ pub(crate) struct Found {
     pub(crate) completed: Option<DateTime<Utc>>,
 }
 
-/// How often the wall clock is read to know whether the next look is due.
-const CHECK: std::time::Duration = std::time::Duration::from_secs(1);
+/// Concurrent namespace looks during one sweep pass.
+const CONCURRENCY: usize = 4;
+/// Poll interval used only in `test-clock` builds when `FYRR_TEST_CLOCK_FILE`
+/// is set, where a test can jump wall time without advancing Tokio's monotonic
+/// clock. Production builds sleep the full remaining `VERSION_GRACE`.
+const TEST_CLOCK_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Maximum cached immutable manifests held by the sweep task across passes,
+/// kept separate from `commit`'s `TAKEN` cache so sweeping a large deployment
+/// never evicts active namespaces.
+const MANIFEST_CACHE_MAX: usize = 256;
+const MANIFEST_CACHE_BYTES_MAX: usize = 8 * 1024 * 1024;
+const MANIFEST_CACHE_ENTRY_MAX: usize = 1024 * 1024;
+
+struct CachedManifest {
+    incarnation: String,
+    manifest_object: String,
+    manifest: Arc<ContentManifest>,
+    bytes: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct ManifestCache {
+    entries: HashMap<String, CachedManifest>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl ManifestCache {
+    fn get(
+        &mut self,
+        namespace: &str,
+        incarnation: &str,
+        manifest_object: &str,
+    ) -> Option<Arc<ContentManifest>> {
+        let entry = self.entries.get_mut(namespace)?;
+        if entry.incarnation != incarnation || entry.manifest_object != manifest_object {
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        entry.seq = self.seq;
+        Some(entry.manifest.clone())
+    }
+
+    fn insert(
+        &mut self,
+        namespace: String,
+        incarnation: String,
+        manifest_object: String,
+        manifest: Arc<ContentManifest>,
+    ) {
+        if let Some(old) = self.entries.remove(&namespace) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+        let bytes = manifest_bytes(&manifest);
+        if bytes > MANIFEST_CACHE_ENTRY_MAX {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MANIFEST_CACHE_MAX
+                || self.total_bytes + bytes > MANIFEST_CACHE_BYTES_MAX)
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.seq)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.total_bytes += bytes;
+        self.entries.insert(
+            namespace,
+            CachedManifest {
+                incarnation,
+                manifest_object,
+                manifest,
+                bytes,
+                seq: self.seq,
+            },
+        );
+    }
+
+    fn retain_namespaces(&mut self, live: &HashSet<&str>) {
+        self.entries.retain(|name, entry| {
+            let keep = live.contains(name.as_str());
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            }
+            keep
+        });
+    }
+}
+
+fn manifest_bytes(manifest: &ContentManifest) -> usize {
+    std::mem::size_of::<ContentManifest>()
+        + manifest
+            .files
+            .iter()
+            .map(|f| {
+                std::mem::size_of::<fyrr_core::envelope::FileRef>() + f.path.len() + f.digest.len()
+            })
+            .sum::<usize>()
+        + manifest
+            .envelope_ids
+            .iter()
+            .map(|s| std::mem::size_of::<String>() + s.len())
+            .sum::<usize>()
+        + manifest
+            .open_rejections
+            .iter()
+            .map(|s| std::mem::size_of::<String>() + s.len())
+            .sum::<usize>()
+        + manifest
+            .lineage
+            .transactions
+            .iter()
+            .map(|t| {
+                std::mem::size_of::<fyrr_core::publication::LineageTransaction>()
+                    + t.transaction_id.len()
+            })
+            .sum::<usize>()
+        + std::mem::size_of_val(manifest.indexes.as_slice())
+}
 
 /// What a look at one namespace found.
 enum Look {
@@ -29,27 +159,51 @@ enum Look {
     Unreachable,
 }
 
+fn test_clock_active() -> bool {
+    fyrr_core::clock::PARKS && std::env::var_os("FYRR_TEST_CLOCK_FILE").is_some()
+}
+
+fn next_wait(last: DateTime<Utc>, poll_test_clock: bool) -> std::time::Duration {
+    let remaining = match age(last) {
+        // A clock stepped back leaves `last` in the future: run now.
+        None => return std::time::Duration::ZERO,
+        Some(elapsed) => VERSION_GRACE.saturating_sub(elapsed),
+    };
+    if poll_test_clock {
+        remaining.min(TEST_CLOCK_POLL)
+    } else {
+        remaining
+    }
+}
+
 /// Looks at the namespaces of the deployment at the start and then once per `VERSION_GRACE` of
 /// the wall clock: nothing is due by age sooner. It reads no further ahead than the committer
 /// takes what it finds.
 pub(crate) async fn run(config: Config, found: mpsc::Sender<Found>) {
-    let mut timer = tokio::time::interval(CHECK);
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last: Option<DateTime<Utc>> = None;
+    let cache = Mutex::new(ManifestCache::default());
     loop {
-        timer.tick().await;
-        // A clock stepped back leaves the last time in the future.
-        if last.is_some_and(|at| age(at).is_some_and(|age| age < VERSION_GRACE)) {
-            continue;
+        if found.is_closed() {
+            return;
         }
-        last = Some(fyrr_core::clock::now());
-        pass(&config, &found).await;
+        let started = fyrr_core::clock::now();
+        pass(&config, &found, &cache).await;
+        loop {
+            let wait = next_wait(started, test_clock_active());
+            if wait.is_zero() {
+                break;
+            }
+            let deadline = tokio::time::Instant::now() + wait;
+            tokio::select! {
+                () = found.closed() => return,
+                () = tokio::time::sleep_until(deadline) => {}
+            }
+        }
     }
 }
 
 /// What cannot be read is looked at again the next time.
 #[allow(clippy::print_stderr)]
-async fn pass(config: &Config, found: &mpsc::Sender<Found>) {
+async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &Mutex<ManifestCache>) {
     let names = match list(config).await {
         Ok(names) => names,
         Err(error) => {
@@ -61,13 +215,24 @@ async fn pass(config: &Config, found: &mpsc::Sender<Found>) {
             return;
         }
     };
-    let (mut unread, mut unreachable) = (0, 0);
-    for name in names {
+    let targets: Vec<String> = names
+        .into_iter()
         // The timer of the committer judges the configured namespace.
-        if name == config.namespace.name || !is_namespace_name(&name) {
-            continue;
-        }
-        match look(&crate::write_api::named(config, &name)).await {
+        .filter(|name| *name != config.namespace.name && is_namespace_name(name))
+        .collect();
+    {
+        let live: HashSet<&str> = targets.iter().map(String::as_str).collect();
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_namespaces(&live);
+    }
+    let (mut unread, mut unreachable) = (0, 0);
+    let mut looks = futures::stream::iter(targets)
+        .map(|name| async move { look(&crate::write_api::named(config, &name), cache).await })
+        .buffered(CONCURRENCY);
+    while let Some(result) = looks.next().await {
+        match result {
             Ok(Look::NotDue) => {}
             Ok(Look::Due(of)) => {
                 if found.send(of).await.is_err() {
@@ -89,18 +254,19 @@ async fn list(config: &Config) -> Result<Vec<String>> {
 }
 
 /// Whether maintenance of the namespace of `config` is due, from its head, its
-/// served manifest, and (when the namespace has attributes or `head.policy`
+/// served manifest (reused from `cache` while the immutable publication pointer
+/// is unchanged), and (when the namespace has attributes or `head.policy`
 /// differs from `manifest.policy`) its policy via the immutable artifact cache
 /// (1 cold `GET` per policy generation, 0 on subsequent passes while cached).
 /// One that is being written is not looked at, nor is one that this process
 /// cannot maintain: of connector sources, which it does not know, or of a newer
 /// release.
-async fn look(config: &Config) -> Result<Look> {
-    let Some(head) = optional_head(config).await? else {
+async fn look(config: &Config, cache: &Mutex<ManifestCache>) -> Result<Look> {
+    let (store, root) = namespace_store(config)?;
+    let Some(head) = head_in(store.as_ref(), &root).await? else {
         return Ok(Look::NotDue);
     };
-    let (store, root) = namespace_store(config)?;
-    look_in(config, store.as_ref(), &root, &head).await
+    look_in(config, store.as_ref(), &root, &head, Some(cache)).await
 }
 
 async fn look_in(
@@ -108,6 +274,7 @@ async fn look_in(
     store: &dyn object_store::ObjectStore,
     root: &object_store::path::Path,
     head: &ServingHead,
+    cache: Option<&Mutex<ManifestCache>>,
 ) -> Result<Look> {
     let name = &config.namespace.name;
     let leased = head.lease.as_ref();
@@ -117,10 +284,36 @@ async fn look_in(
     {
         return Ok(Look::NotDue);
     }
-    let manifest = match crate::commit::rewritable_manifest(store, root, head).await {
-        Ok(Some(manifest)) => manifest,
-        Ok(None) | Err(WriterError::NewerReleaseRequired) => return Ok(Look::NotDue),
-        Err(error) => return Err(error),
+    let Some(pointer) = &head.content else {
+        return Ok(Look::NotDue);
+    };
+    let cached = cache.and_then(|cache| {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name, &head.incarnation, &pointer.manifest)
+    });
+    let manifest = match cached {
+        Some(manifest) => manifest,
+        None => {
+            let read = match crate::commit::rewritable_manifest(store, root, head).await {
+                Ok(Some(manifest)) => Arc::new(manifest),
+                Ok(None) | Err(WriterError::NewerReleaseRequired) => return Ok(Look::NotDue),
+                Err(error) => return Err(error),
+            };
+            if let Some(cache) = cache {
+                cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(
+                        name.clone(),
+                        head.incarnation.clone(),
+                        pointer.manifest.clone(),
+                        read.clone(),
+                    );
+            }
+            read
+        }
     };
     if manifest.settings.namespace.write_api.is_none() {
         return Ok(Look::NotDue);
@@ -165,11 +358,13 @@ async fn look_in(
 mod tests {
     use super::*;
     use fyrr_core::attributes::AttributeIndex;
+    use fyrr_reader::storage::optional_head;
     use std::sync::atomic::AtomicBool;
 
     /// `sweep::look` must evaluate `due(&config, &manifest)` against `head.policy`
     /// rather than `manifest.settings`, so newly enabled attribute indexes and
-    /// changed analyzers trigger maintenance on idle namespaces.
+    /// changed analyzers trigger maintenance on idle namespaces, while reusing
+    /// cached manifests across unchanged passes.
     #[tokio::test]
     async fn look_detects_newly_enabled_attribute_index_and_changed_analyzer_from_policy() {
         let (_, root) = crate::lease::tests::local_config("sweep-policy");
@@ -198,9 +393,7 @@ mod tests {
         assert!(matches!(reply.await, Ok(Ok(_))));
 
         // Case 1: freshly maintained namespace with policy matching manifest -> NotDue.
-        // Measure storage GETs on cold vs warm artifact cache for an attributed idle
-        // namespace: warm passes read only the manifest (0 `GET policy`, 2 reads total
-        // with `head.json`), while a cold cache adds 1 `GET policy` once per policy gen.
+        // Measure storage GETs on cold vs warm manifest and policy caches.
         crate::maintenance::maintain(&config).await.unwrap();
         let (store, ns_root) = namespace_store(&config).unwrap();
         let maintained_head = optional_head(&config).await.unwrap().unwrap();
@@ -212,25 +405,38 @@ mod tests {
                 async move { inner.get_opts(&path, options).await }
             }
         });
-        // Warm cache (populated by `maintain`'s `rewritable_policy` read): 1 manifest GET, 0 policy GET.
+        let cache = Mutex::new(ManifestCache::default());
+        // Cold manifest cache, warm policy cache (populated by `maintain`): 1 manifest GET, 0 policy GET.
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &maintained_head)
+            look_in(&config, &hooked, &ns_root, &maintained_head, Some(&cache))
                 .await
                 .unwrap(),
             Look::NotDue
         ));
-        let warm = std::mem::take(&mut *gets.lock().unwrap());
+        let warm_policy = std::mem::take(&mut *gets.lock().unwrap());
         assert_eq!(
-            warm.len(),
+            warm_policy.len(),
             1,
-            "warm attributed sweep must read manifest only: {warm:?}"
+            "cold manifest + warm policy must read manifest only: {warm_policy:?}"
         );
-        assert!(warm[0].contains("/publications/"));
+        assert!(warm_policy[0].contains("/publications/"));
+        // Subsequent look with unchanged head hits both manifest and policy cache: 0 GETs.
+        assert!(matches!(
+            look_in(&config, &hooked, &ns_root, &maintained_head, Some(&cache))
+                .await
+                .unwrap(),
+            Look::NotDue
+        ));
+        let both_warm = std::mem::take(&mut *gets.lock().unwrap());
+        assert!(
+            both_warm.is_empty(),
+            "subsequent pass with unchanged head must reuse cached manifest and policy: {both_warm:?}"
+        );
         // Cold cache (simulated with a distinct incarnation key): 1 manifest GET + 1 policy GET.
         let mut cold_head = maintained_head.clone();
         cold_head.incarnation = format!("{}-cold", maintained_head.incarnation);
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &cold_head)
+            look_in(&config, &hooked, &ns_root, &cold_head, Some(&cache))
                 .await
                 .unwrap(),
             Look::NotDue
@@ -242,22 +448,22 @@ mod tests {
             "cold attributed sweep reads manifest + policy once: {cold:?}"
         );
         assert!(cold.iter().any(|p| p.contains("/policy/")));
-        // Second look under that same incarnation hits cache: 0 policy GETs.
+        // Second look under that same incarnation hits both caches: 0 GETs.
         assert!(matches!(
-            look_in(&config, &hooked, &ns_root, &cold_head)
+            look_in(&config, &hooked, &ns_root, &cold_head, Some(&cache))
                 .await
                 .unwrap(),
             Look::NotDue
         ));
         let warm_again = std::mem::take(&mut *gets.lock().unwrap());
-        assert_eq!(
-            warm_again.len(),
-            1,
-            "subsequent pass uses cached policy: {warm_again:?}"
+        assert!(
+            warm_again.is_empty(),
+            "subsequent pass uses cached manifest and policy: {warm_again:?}"
         );
 
         // Case 2: schema change enables `full_text = true` on `title` in `head.policy`,
         // while `manifest.settings` still records only the already-built scalar index.
+        // Even with a warm manifest cache, the new policy pointer is detected.
         crate::commit::change_schema(&config, |_, current| {
             let mut next = current.clone();
             next.namespace.attribute_indexes.insert(
@@ -271,7 +477,7 @@ mod tests {
         })
         .await
         .unwrap();
-        match look(&config).await.unwrap() {
+        match look(&config, &cache).await.unwrap() {
             Look::Due(found) => assert!(found.due.step, "new attribute index must set due.step"),
             _ => panic!("expected Look::Due for newly enabled attribute index"),
         }
@@ -279,7 +485,7 @@ mod tests {
         // Case 3: maintenance builds the index, then a schema change switches its
         // analyzer to English -> sweep::look must detect the stale analyzer.
         crate::maintenance::maintain(&config).await.unwrap();
-        assert!(matches!(look(&config).await.unwrap(), Look::NotDue));
+        assert!(matches!(look(&config, &cache).await.unwrap(), Look::NotDue));
         crate::commit::change_schema(&config, |_, current| {
             let mut next = current.clone();
             next.namespace.attribute_indexes.insert(
@@ -297,10 +503,85 @@ mod tests {
         })
         .await
         .unwrap();
-        match look(&config).await.unwrap() {
+        match look(&config, &cache).await.unwrap() {
             Look::Due(found) => assert!(found.due.step, "changed analyzer must set due.step"),
             _ => panic!("expected Look::Due for changed attribute analyzer"),
         }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `next_wait` sleeps the full remaining `VERSION_GRACE` in production, wakes
+    /// immediately on backward clock step or elapsed `VERSION_GRACE`, and caps to
+    /// `TEST_CLOCK_POLL` only when polling an external test clock. `sweep::run`
+    /// exits promptly when the `found` receiver closes while sleeping, and
+    /// `sweep::pass` scans multiple namespaces concurrently in listing order.
+    #[tokio::test]
+    async fn run_waits_full_grace_exits_on_shutdown_and_scans_ordered() {
+        let now = fyrr_core::clock::now();
+        let prod = next_wait(now, false);
+        assert!(
+            prod > TEST_CLOCK_POLL * 10 && prod <= VERSION_GRACE,
+            "production wait must sleep ~VERSION_GRACE, got {prod:?}"
+        );
+        assert_eq!(next_wait(now, true), TEST_CLOCK_POLL);
+        assert_eq!(
+            next_wait(now + chrono::Duration::seconds(60), false),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            next_wait(
+                now - chrono::Duration::from_std(VERSION_GRACE).unwrap(),
+                false
+            ),
+            std::time::Duration::ZERO
+        );
+
+        let (_, root) = crate::lease::tests::local_config("sweep-primary");
+        let base = format!(
+            "[namespace]\nname='sweep-primary'\n\
+             [namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            root.display()
+        );
+        let mut config = fyrr_core::config::parse(&base).unwrap().config;
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+
+        let names = ["ns-a", "ns-b", "ns-c", "ns-d", "ns-e"];
+        for name in names {
+            let ns_cfg = crate::write_api::named(&config, name);
+            crate::commit::create(&ns_cfg).await.unwrap();
+            let head = optional_head(&ns_cfg).await.unwrap().unwrap();
+            let (writes, mut queue) = crate::commit::Queue::new();
+            let (write, reply) = crate::commit::direct::tests::write(&ns_cfg, &head.incarnation);
+            assert!(writes.send(write).is_ok());
+            crate::commit::direct(&ns_cfg, &mut queue, false, &AtomicBool::new(false), &|| {
+                false
+            })
+            .await
+            .unwrap();
+            assert!(matches!(reply.await, Ok(Ok(_))));
+        }
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let task = tokio::spawn(run(config.clone(), tx));
+        let mut seen = Vec::new();
+        for _ in names {
+            let found = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("sweep found all due namespaces")
+                .unwrap();
+            seen.push(found.namespace);
+        }
+        assert_eq!(seen, names);
+        // Dropping receiver cancels the 1-hour sleep immediately.
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("sweep::run must exit promptly when channel closes")
+            .unwrap();
 
         std::fs::remove_dir_all(root).unwrap();
     }
