@@ -91,7 +91,11 @@ impl CursorLease {
         impl Drop for RenewalGuard<'_> {
             fn drop(&mut self) {
                 if let Some(renewal) = self.renewal.take() {
-                    let _ = self.rt.block_on(renewal.stop());
+                    // Signal stop immediately and give the task a short bounded
+                    // chance to exit without blocking unwind on stalled I/O.
+                    let _ = self.rt.block_on(async {
+                        tokio::time::timeout(Duration::from_millis(50), renewal.stop()).await
+                    });
                 }
             }
         }
@@ -195,10 +199,9 @@ impl CursorLease {
     }
 
     async fn take_cursor(
+        config: &Config,
         store: &dyn ObjectStore,
         path: &Path,
-        source: &str,
-        kind: SyncKind,
         mut state: CursorState,
         mode: PutMode,
         ttl: Duration,
@@ -208,19 +211,53 @@ impl CursorLease {
         if state.lease.as_ref().is_some_and(|l| l.expires_at > now) {
             return Err(WriterError::SyncBusy);
         }
-        state.lease = Some(new_lease(
-            state.lease.as_ref(),
-            now,
-            ttl,
-            format!("{source}:{}:{}:{now}", kind.as_str(), std::process::id()).as_bytes(),
-        )?);
-        HeldLease::take(store, path, state, mode, Some(ttl))
-            .await
-            .map_err(|e| match e {
-                object_store::Error::Precondition { .. }
-                | object_store::Error::AlreadyExists { .. } => WriterError::SyncBusy,
-                _ => WriterError::StorageUnavailable,
-            })
+        let mut nonce = [0; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .map_err(|_| WriterError::RuntimeUnavailable)?;
+        let mut seed = format!(
+            "{}:{}:{}:{now}:",
+            state.source_id,
+            state.kind.as_str(),
+            std::process::id()
+        )
+        .into_bytes();
+        seed.extend_from_slice(&nonce);
+        let lease = new_lease(state.lease.as_ref(), now, ttl, &seed)?;
+        let holder = lease.holder.clone();
+        let epoch = lease.epoch;
+        let source = state.source_id.clone();
+        let kind = state.kind;
+        state.lease = Some(lease);
+        let is_create = matches!(mode, PutMode::Create);
+        let since = tokio::time::Instant::now();
+        match HeldLease::take(store, path, state, mode, Some(ttl)).await {
+            Ok(held) => Ok(held),
+            Err(error) => {
+                // An S3 5xx retry can turn our own committed PutMode::Create
+                // into 412/AlreadyExists (or an ambiguous transport error);
+                // adopt it if storage holds our unique holder and epoch so
+                // caller cleanup and progress stay accurate.
+                if is_create
+                    && let Ok(Some((existing, version))) =
+                        Self::read(config, store, path, &source, kind).await
+                    && existing
+                        .lease
+                        .as_ref()
+                        .is_some_and(|l| l.holder == holder && l.epoch == epoch)
+                {
+                    return Ok(HeldLease {
+                        document: existing,
+                        version,
+                        since,
+                    });
+                }
+                Err(match error {
+                    object_store::Error::Precondition { .. }
+                    | object_store::Error::AlreadyExists { .. } => WriterError::SyncBusy,
+                    _ => WriterError::StorageUnavailable,
+                })
+            }
+        }
     }
 
     /// Acquires a new content, members or listing cursor of `source`, whose
@@ -237,8 +274,9 @@ impl CursorLease {
     /// generation and sequence of the log, and a rejection generation above
     /// every one of the log and its markers, so that no marker rewinds the read
     /// it starts. If releasing the namespace lease fails after this replacement
-    /// cursor was created, only this version is deleted so no stale cursor
-    /// remains in storage.
+    /// cursor was created, only this version is deleted (falling back to a
+    /// conditional UNIX_EPOCH lease release if conditional delete fails) so no
+    /// stale live cursor remains in storage.
     pub(crate) async fn new_reread_cursor(
         config: &Config,
         store: &dyn ObjectStore,
@@ -265,35 +303,57 @@ impl CursorLease {
             log.sequence == 0 && log.watermark.is_none()
         };
         if new {
-            return Self::take_cursor(store, path, source, kind, state, PutMode::Create, ttl).await;
+            return Self::take_cursor(config, store, path, state, PutMode::Create, ttl).await;
         }
-        let mut created_version = None;
+        let mut created: Option<HeldLease<CursorState>> = None;
+        let mut body_err: Option<WriterError> = None;
         let namespace = crate::lease::Held::acquire_unscanned(config).await?;
-        let taken = namespace
+        let release_result = namespace
             .with(|guard| {
-                let created_version = &mut created_version;
+                let (created, body_err) = (&mut created, &mut body_err);
                 async move {
-                    let log = crate::commit::chain_log(config, source, kind).await?;
-                    follow(&mut state, log)?;
-                    guard.check().await?;
-                    let held =
-                        Self::take_cursor(store, path, source, kind, state, PutMode::Create, ttl)
-                            .await?;
-                    *created_version = Some(held.version.clone());
-                    Ok(held)
+                    let step = async {
+                        let log = crate::commit::chain_log(config, source, kind).await?;
+                        follow(&mut state, log)?;
+                        guard.check().await?;
+                        Self::take_cursor(config, store, path, state, PutMode::Create, ttl).await
+                    }
+                    .await;
+                    match step {
+                        Ok(held) => *created = Some(held),
+                        Err(error) => *body_err = Some(error),
+                    }
+                    Ok::<(), WriterError>(())
                 }
             })
             .await;
-        match taken {
-            Ok(held) => Ok(held),
-            Err(error) => {
-                if let Some(version) = created_version {
-                    let file = fyrr_reader::storage::relative_path(path, root);
-                    let _ = fyrr_reader::storage::delete_if_match(config, &file, &version).await;
+        if let Err(release_error) = release_result {
+            if let Some(mut held) = created {
+                let file = fyrr_reader::storage::relative_path(path, root);
+                match fyrr_reader::storage::delete_if_match(config, &file, &held.version).await {
+                    Ok(())
+                    | Err(
+                        object_store::Error::NotFound { .. }
+                        | object_store::Error::Precondition { .. },
+                    ) => {}
+                    Err(_) => {
+                        // Conditional delete failed or unsupported: release our exact
+                        // cursor version via CAS with UNIX_EPOCH so retries are not
+                        // locked out with a live lease until TTL.
+                        let mut released = held.document.clone();
+                        if let Some(lease) = released.lease.as_mut() {
+                            lease.expires_at = chrono::DateTime::UNIX_EPOCH;
+                            let _ = held.write(store, path, released, None).await;
+                        }
+                    }
                 }
-                Err(error)
             }
+            return Err(release_error);
         }
+        if let Some(error) = body_err {
+            return Err(error);
+        }
+        created.ok_or(WriterError::SyncLeaseLost)
     }
 
     pub async fn acquire(config: &Config, source: &str, kind: SyncKind) -> Result<Arc<Self>> {
@@ -306,10 +366,9 @@ impl CursorLease {
         let (held, created) = match Self::read(config, store.as_ref(), &path, source, kind).await? {
             Some((state, version)) => (
                 Self::take_cursor(
+                    config,
                     store.as_ref(),
                     &path,
-                    source,
-                    kind,
                     state,
                     PutMode::Update(version),
                     ttl,
@@ -321,16 +380,8 @@ impl CursorLease {
                 let state =
                     Self::new_permissions_cursor(config, store.as_ref(), &path, source).await?;
                 (
-                    Self::take_cursor(
-                        store.as_ref(),
-                        &path,
-                        source,
-                        kind,
-                        state,
-                        PutMode::Create,
-                        ttl,
-                    )
-                    .await?,
+                    Self::take_cursor(config, store.as_ref(), &path, state, PutMode::Create, ttl)
+                        .await?,
                     true,
                 )
             }
@@ -382,6 +433,9 @@ impl CursorLease {
         Ok(self.observed.persist().await?)
     }
     pub async fn write(&self, mut state: CursorState) -> Result<()> {
+        if !self.held.lock().await.live(self.ttl) {
+            return Err(WriterError::SyncLeaseLost);
+        }
         // A cursor advances because an envelope exists, possibly one that an
         // earlier worker published without living to flush its name.
         self.persist_observed().await?;
@@ -417,9 +471,12 @@ impl CursorLease {
             let lease = lease.clone();
             async move {
                 let mut held = lease.held.lock().await;
+                if held.status != CursorStatus::Live {
+                    return false;
+                }
                 let (store, ttl) = (lease.store.as_ref(), lease.ttl);
                 let renewed =
-                    held.live(ttl) && held.held.renew(store, &lease.path, ttl).await.is_ok();
+                    held.held.live(ttl) && held.held.renew(store, &lease.path, ttl).await.is_ok();
                 if !renewed {
                     held.status = CursorStatus::Lost;
                 }
@@ -851,6 +908,95 @@ pub(crate) mod tests {
             other.release().await.unwrap();
             std::fs::remove_dir_all(root).unwrap();
         }
+
+        // Part 3: an S3 5xx->412 retry on our own `PutMode::Create` adopts our
+        // committed cursor so `new_reread_cursor` succeeds cleanly (or cleans
+        // it up if releasing the namespace lease fails), and when both cursor
+        // creation and namespace release fail, the release error wins.
+        {
+            let (config, root) = crate::lease::tests::local_config("reread-create-412");
+            crate::lease::tests::put_head(&config).await;
+            let (source, kind) = ("retry412", SyncKind::Members);
+            let id = fyrr_core::envelope::leased_envelope_id(
+                &config.namespace.name,
+                source,
+                kind,
+                1,
+                0,
+                None,
+                0,
+            );
+            rewrite_json(&config, "head.json", |head| {
+                head["rejected_envelope_ids"] = serde_json::json!([id]);
+            })
+            .await;
+            let (store, namespace) = namespace_store(&config).unwrap();
+            let path = cursor_path(&namespace, source, kind);
+            let flaky = fyrr_reader::storage::hooked::Hooked::new(store.clone()).on_put({
+                let path = path.clone();
+                move |inner, location, payload, options| {
+                    let path = path.clone();
+                    async move {
+                        let result = inner.put_opts(&location, payload, options).await?;
+                        if location == path {
+                            return Err(object_store::Error::Precondition {
+                                path: location.to_string(),
+                                source: "simulated 504->412 retry".into(),
+                            });
+                        }
+                        Ok(result)
+                    }
+                }
+            });
+            let held = CursorLease::new_reread_cursor(
+                &config,
+                &flaky,
+                &namespace,
+                &path,
+                source,
+                kind,
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("self-committed PutMode::Create after 412 retry must be adopted");
+            assert!(held.document.lease.is_some());
+
+            // Double failure: cursor already exists (`SyncBusy`) AND namespace lease
+            // is taken over before release (`LeaseLost`) -> release error wins.
+            let steal = async {
+                tokio::time::sleep(Duration::from_secs(21)).await;
+                rewrite_json(&config, "head.json", |head| {
+                    head["lease"]["expires_at"] = serde_json::to_value(
+                        fyrr_core::clock::now() - chrono::TimeDelta::seconds(1),
+                    )
+                    .unwrap();
+                })
+                .await;
+                crate::lease::LeaseGuard::acquire(&config).await.unwrap()
+            };
+            let (reread, stolen) = tokio::join!(
+                crate::lease::tests::answered_late(
+                    Duration::from_secs(20),
+                    CursorLease::new_reread_cursor(
+                        &config,
+                        store.as_ref(),
+                        &namespace,
+                        &path,
+                        source,
+                        kind,
+                        Duration::from_secs(60),
+                    ),
+                ),
+                steal
+            );
+            assert_eq!(
+                reread.err(),
+                Some(WriterError::LeaseLost),
+                "namespace release failure must win over body SyncBusy on double failure"
+            );
+            stolen.release().await.unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// `CursorLease::release` writes `DateTime::UNIX_EPOCH` and checks
@@ -888,7 +1034,7 @@ pub(crate) mod tests {
             stored.lease.unwrap().expires_at,
             chrono::DateTime::UNIX_EPOCH
         );
-        // Second release fails locally via `held.live` without touching storage.
+        // Second release fails locally via `CursorStatus::Lost` without touching storage.
         assert_eq!(
             lease.release().await.err(),
             Some(WriterError::SyncLeaseLost)
@@ -935,9 +1081,10 @@ pub(crate) mod tests {
 
     /// After an ambiguous cursor write error, `HeldCursor` stays poisoned so
     /// subsequent `state()` and `write()` fail closed without touching storage
-    /// again, while `release()` only succeeds via CAS if storage still holds our
-    /// unchanged version (never clobbering a write whose response was lost).
-    #[tokio::test]
+    /// again, a keepalive tick exits without downgrading `Failed` to `Lost`,
+    /// and `release()` still succeeds via CAS if storage holds our unchanged
+    /// version (never clobbering a write whose response was lost).
+    #[tokio::test(start_paused = true)]
     async fn failed_cursor_write_poisons_subsequent_state_write_and_release() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -953,6 +1100,7 @@ pub(crate) mod tests {
             let mut lease = CursorLease::acquire(&config, "poison", SyncKind::Members)
                 .await
                 .unwrap();
+            let ttl = lease.ttl;
             let fail_put = Arc::new(AtomicBool::new(true));
             let puts = Arc::new(AtomicUsize::new(0));
             let fail_flag = fail_put.clone();
@@ -977,6 +1125,7 @@ pub(crate) mod tests {
                 },
             );
             Arc::get_mut(&mut lease).unwrap().store = Arc::new(store);
+            let renewal = lease.keepalive();
             let mut state = lease.state().await.unwrap();
             state.cursor = Some("advanced".into());
             assert_eq!(
@@ -984,9 +1133,12 @@ pub(crate) mod tests {
                 Some(WriterError::SyncLeaseLost),
                 "{label}"
             );
-            // Storage recovers, but `state()` and `write()` must stay poisoned.
+            // Storage recovers, and a keepalive tick fires before release:
+            // keepalive must stop without turning `Failed` into `Lost`.
             fail_put.store(false, Ordering::SeqCst);
             puts.store(0, Ordering::SeqCst);
+            tokio::time::advance(ttl / 3 + Duration::from_millis(1)).await;
+            renewal.stop().await.unwrap();
             assert_eq!(
                 lease.state().await.err(),
                 Some(WriterError::SyncLeaseLost),
@@ -1000,7 +1152,7 @@ pub(crate) mod tests {
             assert_eq!(
                 puts.load(Ordering::SeqCst),
                 0,
-                "{label}: poisoned cursor lease must not issue further progress writes"
+                "{label}: poisoned cursor lease and keepalive must not issue further progress writes"
             );
             if committed_before_error {
                 // CAS release must fail and leave the committed progress intact.

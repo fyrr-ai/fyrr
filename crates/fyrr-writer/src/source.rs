@@ -141,6 +141,57 @@ async fn holdings(config: &Config, head: &ServingHead, source: &str) -> Result<H
     Ok(Holdings { rows, objects })
 }
 
+/// Fast existence check for an unconfigured, non-retired source before `mark()`:
+/// stops at the first evidence (cursors, named envelopes, dataset rows, or
+/// unnamed envelope bodies) so `purge` does not download the full inventory twice.
+async fn has_holdings(config: &Config, head: &ServingHead, source: &str) -> Result<bool> {
+    let (store, root) = namespace_store(config)?;
+    for kind in SyncKind::ALL {
+        let path = crate::sync_lease::cursor_path(&root, source, kind);
+        match store.head(&path).await {
+            Ok(_) => return Ok(true),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(_) => return Err(WriterError::StorageUnavailable),
+        }
+    }
+    let objects = commit::envelope_objects(config).await?;
+    let mut unnamed = Vec::new();
+    for object in objects {
+        match commit::envelope_id_of(&object.location).and_then(chain_position) {
+            Some(at) if at.source_id == source => return Ok(true),
+            Some(_) => {}
+            None => unnamed.push(object),
+        }
+    }
+    if head.content.is_some()
+        && pinned(config, head)
+            .await?
+            .count_rows(Some(rows_filter(source)))
+            .await
+            .map_err(|_| WriterError::ChangedRowScanFailed)?
+            > 0
+    {
+        return Ok(true);
+    }
+    if unnamed.is_empty() {
+        return Ok(false);
+    }
+    let (read, unreadable) = commit::read_envelopes(config, &unnamed).await?;
+    if read
+        .iter()
+        .any(|(_, envelope)| envelope.source_id == source)
+    {
+        return Ok(true);
+    }
+    if !unreadable.is_empty() {
+        let named = commit::named_by(config, head, source).await?;
+        if unreadable_of(&unreadable, &named, source).next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Write the source's policy entry and move the head to it. Returns whether
 /// anything changed: a repeated call is a no-op.
 async fn mark(config: &Config, lease: &LeaseGuard, source: &str, purged: bool) -> Result<bool> {
@@ -262,7 +313,7 @@ pub(crate) async fn purge(
         fyrr_core::limits::check_id("source", source).map_err(|_| WriterError::SourceInvalid)?;
         if !config.sources.iter().any(|s| s.id == source)
             && !retired_in(config, &head, source).await?
-            && holdings(config, &head, source).await?.is_empty()
+            && !has_holdings(config, &head, source).await?
         {
             return Err(WriterError::SourceUnknown);
         }
