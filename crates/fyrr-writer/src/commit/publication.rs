@@ -59,6 +59,10 @@ pub(crate) async fn publish(
             .content
             .clone()
             .ok_or(WriterError::PublicationUnavailable)?;
+        // Narrow the uncancellable critical section to the head CAS itself so
+        // pre-CAS inventory/manifest work can still stop on a step deadline
+        // without starting a late CAS, while an in-flight CAS never drops mid-flight.
+        let _publishing = crate::maintenance::enter_critical()?;
         lease.publish(head).await?;
         // Only now: a sidecar is never written for a file no head publishes.
         if let Some(sidecars) = sidecars {

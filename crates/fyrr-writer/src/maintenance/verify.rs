@@ -37,12 +37,13 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
         &head.policy,
     )
     .await?;
+    if policy.namespace != config.namespace.name || policy.generation != head.policy.generation {
+        return Err(WriterError::AuthorizationUnavailable);
+    }
     if !manifest.built_with(&policy.settings) {
         return Err(WriterError::IncompatibleIndex);
     }
-    let config = &config
-        .with_settings(&policy.settings)
-        .ok_or(WriterError::ConfigurationInvalid)?;
+    let config = &verify_config(config, &policy.settings)?;
     let dataset = pinned(config, &head).await?;
     let mut stream = dataset
         .scan()
@@ -103,18 +104,39 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     Ok(serde_json::json!({"verified":true,"lance_version":dataset.version().version,"rows":rows}))
 }
 
-fn valid_stored_vector(values: &dyn Array, dimensions: u32) -> bool {
+/// Overlays `settings` onto `config` for read-only verification. `verify` never
+/// calls a reranker, and `manifest.built_with(&policy.settings)` already verified
+/// the reranker configuration, so a CLI config lacking `[namespace.rerank]` can
+/// still verify a reranker-enabled namespace.
+fn verify_config(
+    config: &Config,
+    settings: &fyrr_core::publication::NamespaceSettings,
+) -> Result<Config> {
+    if let Some(config) = config.with_settings(settings) {
+        return Ok(config);
+    }
+    let mut read_only = settings.clone();
+    read_only.rerank = None;
+    config
+        .with_settings(&read_only)
+        .ok_or(WriterError::ConfigurationInvalid)
+}
+
+fn valid_stored_vector(
+    values: &dyn Array,
+    dimensions: u32,
+    element: fyrr_core::config::DenseElement,
+) -> bool {
     fyrr_reader::embedding::stored_values(values).is_some_and(|values| {
-        values.len() == dimensions as usize
-            && values.iter().all(|v| v.is_finite())
-            && values.iter().any(|v| *v != 0.0)
+        fyrr_reader::embedding::validate(&values, dimensions, element).is_ok()
     })
 }
 
 /// Validates every named vector column configured in `config.namespace.settings.vectors`
 /// for `row`: nullable single-vector (`FixedSizeList`) and multi-vector (`List<FixedSizeList>`)
-/// columns must hold finite, nonzero vectors of their declared dimension when present.
+/// columns must satisfy `fyrr_reader::embedding::validate` when present.
 fn valid_named_vectors(config: &Config, batch: &RecordBatch, row: usize) -> Result<bool> {
+    let element = config.namespace.settings.dense_element;
     for (name, spec) in &config.namespace.settings.vectors {
         let column = batch
             .column_by_name(name)
@@ -134,7 +156,7 @@ fn valid_named_vectors(config: &Config, batch: &RecordBatch, row: usize) -> Resu
                 .ok_or(WriterError::ChangedRowsInvalid)?;
             for i in 0..vectors.len() {
                 if vectors.is_null(i)
-                    || !valid_stored_vector(vectors.value(i).as_ref(), spec.dimensions)
+                    || !valid_stored_vector(vectors.value(i).as_ref(), spec.dimensions, element)
                 {
                     return Ok(false);
                 }
@@ -144,7 +166,7 @@ fn valid_named_vectors(config: &Config, batch: &RecordBatch, row: usize) -> Resu
                 .as_any()
                 .downcast_ref::<FixedSizeListArray>()
                 .ok_or(WriterError::ChangedRowsInvalid)?;
-            if !valid_stored_vector(vectors.value(row).as_ref(), spec.dimensions) {
+            if !valid_stored_vector(vectors.value(row).as_ref(), spec.dimensions, element) {
                 return Ok(false);
             }
         }
@@ -156,38 +178,52 @@ fn valid_named_vectors(config: &Config, batch: &RecordBatch, row: usize) -> Resu
 mod tests {
     use super::*;
     use arrow_array::ArrayRef;
-    use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, ListBuilder};
+    use arrow_array::builder::{
+        FixedSizeListBuilder, Float16Builder, Float32Builder, ListBuilder, StringBuilder,
+    };
+    use half::f16;
     use std::sync::Arc;
 
     #[test]
     fn valid_named_vectors_checks_single_and_multi_vector_columns() {
         let config = fyrr_core::config::parse(
-            "[namespace]\nname='named-vec-verify'\n[storage]\nuri='file:///tmp/x'\n\
-             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=4\n\
-             [namespace.vectors.single]\ndimensions=4\n\
-             [namespace.vectors.multi]\ndimensions=4\nmulti=true\n",
+            "[namespace]\nname='named-vec-verify'\n\
+             [namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file:///tmp/x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [namespace.vectors.single]\ndimensions=8\n\
+             [namespace.vectors.multi]\ndimensions=8\nmulti=true\n",
         )
         .unwrap()
         .config;
 
-        let make_batch = |single_vals: Option<[f32; 4]>, multi_vals: Option<Vec<[f32; 4]>>| {
-            let mut single = FixedSizeListBuilder::new(Float32Builder::new(), 4);
+        let make_batch = |single_vals: Option<[f32; 8]>,
+                          multi_vals: Option<Vec<Option<[f32; 8]>>>| {
+            let mut single = FixedSizeListBuilder::new(Float32Builder::new(), 8);
             match single_vals {
                 Some(v) => {
                     single.values().append_slice(&v);
                     single.append(true);
                 }
                 None => {
-                    single.values().append_slice(&[0.0; 4]);
+                    single.values().append_slice(&[0.0; 8]);
                     single.append(false);
                 }
             }
-            let mut multi = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 4));
+            let mut multi = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 8));
             match multi_vals {
                 Some(vs) => {
                     for v in vs {
-                        multi.values().values().append_slice(&v);
-                        multi.values().append(true);
+                        match v {
+                            Some(v) => {
+                                multi.values().values().append_slice(&v);
+                                multi.values().append(true);
+                            }
+                            None => {
+                                multi.values().values().append_slice(&[0.0; 8]);
+                                multi.values().append(false);
+                            }
+                        }
                     }
                     multi.append(true);
                 }
@@ -200,22 +236,94 @@ mod tests {
             .unwrap()
         };
 
-        // Valid single + valid multi, and null values, pass.
-        let ok = make_batch(Some([1.0, 0.0, 0.0, 0.0]), Some(vec![[0.0, 1.0, 0.0, 0.0]]));
+        let unit = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let unit2 = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let ok = make_batch(Some(unit), Some(vec![Some(unit2)]));
         assert!(valid_named_vectors(&config, &ok, 0).unwrap());
         let nulls = make_batch(None, None);
         assert!(valid_named_vectors(&config, &nulls, 0).unwrap());
 
-        // Zero or NaN single vector is rejected.
-        let zero_single = make_batch(Some([0.0; 4]), None);
-        assert!(!valid_named_vectors(&config, &zero_single, 0).unwrap());
-        let nan_single = make_batch(Some([f32::NAN, 1.0, 0.0, 0.0]), None);
-        assert!(!valid_named_vectors(&config, &nan_single, 0).unwrap());
+        // Zero, NaN, norm underflow (`1e-30`), and magnitude overflow (`> 1e6`) are rejected.
+        for bad in [
+            [0.0; 8],
+            [f32::NAN, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1e-30_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [2e6_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ] {
+            let bad_single = make_batch(Some(bad), None);
+            assert!(!valid_named_vectors(&config, &bad_single, 0).unwrap());
+            let bad_multi = make_batch(None, Some(vec![Some(unit), Some(bad)]));
+            assert!(!valid_named_vectors(&config, &bad_multi, 0).unwrap());
+        }
 
-        // Zero or NaN element inside a multi-vector list is rejected.
-        let zero_multi = make_batch(None, Some(vec![[1.0, 0.0, 0.0, 0.0], [0.0; 4]]));
-        assert!(!valid_named_vectors(&config, &zero_multi, 0).unwrap());
-        let nan_multi = make_batch(None, Some(vec![[f32::INFINITY, 0.0, 0.0, 0.0]]));
-        assert!(!valid_named_vectors(&config, &nan_multi, 0).unwrap());
+        // Null item inside a multi-vector list is rejected.
+        let null_item = make_batch(None, Some(vec![Some(unit), None]));
+        assert!(!valid_named_vectors(&config, &null_item, 0).unwrap());
+
+        // Missing column and wrong Arrow column type return `ChangedRowsInvalid`.
+        let mut wrong = StringBuilder::new();
+        wrong.append_value("not-a-vector");
+        let missing_col =
+            RecordBatch::try_from_iter([("single", Arc::new(wrong.finish()) as ArrayRef)]).unwrap();
+        assert_eq!(
+            valid_named_vectors(&config, &missing_col, 0),
+            Err(WriterError::ChangedRowsInvalid)
+        );
+        let mut s1 = StringBuilder::new();
+        s1.append_value("bad");
+        let mut s2 = StringBuilder::new();
+        s2.append_value("bad");
+        let wrong_type = RecordBatch::try_from_iter([
+            ("single", Arc::new(s1.finish()) as ArrayRef),
+            ("multi", Arc::new(s2.finish()) as ArrayRef),
+        ])
+        .unwrap();
+        assert_eq!(
+            valid_named_vectors(&config, &wrong_type, 0),
+            Err(WriterError::ChangedRowsInvalid)
+        );
+
+        // Float16 element type validates stored f16 vectors cleanly.
+        let f16_config = fyrr_core::config::parse(
+            "[namespace]\nname='named-vec-f16'\n\
+             dense_element='f16'\n\
+             [namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file:///tmp/x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n\
+             [namespace.vectors.single]\ndimensions=8\n",
+        )
+        .unwrap()
+        .config;
+        let mut f16_ok = FixedSizeListBuilder::new(Float16Builder::new(), 8);
+        f16_ok.values().append_slice(&unit.map(f16::from_f32));
+        f16_ok.append(true);
+        let batch_f16 =
+            RecordBatch::try_from_iter([("single", Arc::new(f16_ok.finish()) as ArrayRef)])
+                .unwrap();
+        assert!(valid_named_vectors(&f16_config, &batch_f16, 0).unwrap());
+
+        // Read-only `verify_config` succeeds for a reranker namespace even when the
+        // CLI config has no `[namespace.rerank]` section.
+        let rerank_config = fyrr_core::config::parse(
+            "[namespace]\nname='rerank-verify'\n\
+             [namespace.rerank]\nendpoint='http://127.0.0.1:9/rerank'\nmodel='bge'\n\
+             candidates=50\nweight=0.5\ndeadline='1s'\n\
+             spend_limit_microusd=100\nmax_call_cost_microusd=10\n\
+             [storage]\nuri='file:///tmp/x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+        )
+        .unwrap()
+        .config;
+        let rerank_settings = crate::commit::namespace_settings(&rerank_config);
+        let cli_without_rerank = fyrr_core::config::parse(
+            "[namespace]\nname='rerank-verify'\n\
+             [storage]\nuri='file:///tmp/x'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap()
+        .config;
+        assert!(cli_without_rerank.with_settings(&rerank_settings).is_none());
+        let overlaid = verify_config(&cli_without_rerank, &rerank_settings).unwrap();
+        assert_eq!(overlaid.embedding.dimensions, 8);
     }
 }

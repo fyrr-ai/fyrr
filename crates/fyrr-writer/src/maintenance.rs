@@ -15,12 +15,12 @@ pub(crate) use crate::envelopes::purge_warnings;
 #[cfg(test)]
 use budget::REWRITE_BYTES_PER_SECOND;
 use budget::{
-    Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, enter_critical, largest_model,
-    max_dimensions, rows_within, step_budget, step_cost, within_step,
+    Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
+    rows_within, step_budget, step_cost, within_step,
 };
-pub(crate) use budget::{StepDeadline, age};
+pub(crate) use budget::{StepDeadline, age, enter_critical};
 use cleanup::{
-    cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
+    DeleteOutcome, cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
     superseded_inputs, verify_history,
 };
 pub(crate) use cleanup::{generation_of, retained};
@@ -685,15 +685,16 @@ async fn turn_held(
         }
         if let Some(waiting) = waiting {
             let inputs = inputs.into_iter().filter(|key| !waiting.contains(key));
-            let (removed, inputs_complete) =
+            let (removed, inputs_outcome) =
                 delete_inputs(config, lease, log_read, &head, inputs.collect()).await?;
             run.deleted_files += removed;
-            if !inputs_complete {
-                let moved = lease.head().await?.content != head.content;
-                return Ok(match removed > 0 || moved {
-                    true => Outcome::GoesOn,
-                    false => Outcome::Ended,
-                });
+            if inputs_outcome != DeleteOutcome::Complete {
+                return Ok(
+                    match removed > 0 || inputs_outcome == DeleteOutcome::HeadMoved {
+                        true => Outcome::GoesOn,
+                        false => Outcome::Ended,
+                    },
+                );
             }
         }
         run.cleanup = 1;
@@ -718,16 +719,23 @@ async fn turn_held(
         .await?;
         run.deleted_files += removed;
         (run.protected, run.unverified_protected) = (protected, unverified_protected);
-        let staging = local_staging::plan(config).await?;
-        let (staging_removed, staging_complete) =
-            local_staging::remove_checked(config, lease, staging).await?;
-        run.deleted_files += staging_removed;
-        if !cleaned || !staging_complete {
-            let moved = lease.head().await?.content != head.content;
-            return Ok(match removed > 0 || staging_removed > 0 || moved {
+        if cleaned != DeleteOutcome::Complete {
+            return Ok(match removed > 0 || cleaned == DeleteOutcome::HeadMoved {
                 true => Outcome::GoesOn,
                 false => Outcome::Ended,
             });
+        }
+        let (staging, staging_truncated) = local_staging::plan_checked(config).await?;
+        let (staging_removed, staging_complete) =
+            local_staging::remove_checked(config, lease, staging).await?;
+        run.deleted_files += staging_removed;
+        if staging_truncated || !staging_complete {
+            return Ok(
+                match removed > 0 || staging_removed > 0 || staging_truncated {
+                    true => Outcome::GoesOn,
+                    false => Outcome::Ended,
+                },
+            );
         }
         run.oldest = kept.iter().map(|manifest| manifest.lance_version).min();
         run.cleanup = 2;
@@ -747,15 +755,16 @@ async fn turn_held(
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this run has left none behind.
     if run.cleanup == 2 && run.protected == 0 {
-        let (removed, history_complete) =
+        let (removed, history_outcome) =
             Box::pin(superseded_history(config, lease, log_read, &head, &kept)).await?;
         run.deleted_files += removed;
-        if !history_complete {
-            let moved = lease.head().await?.content != head.content;
-            return Ok(match removed > 0 || moved {
-                true => Outcome::GoesOn,
-                false => Outcome::Ended,
-            });
+        if history_outcome != DeleteOutcome::Complete {
+            return Ok(
+                match removed > 0 || history_outcome == DeleteOutcome::HeadMoved {
+                    true => Outcome::GoesOn,
+                    false => Outcome::Ended,
+                },
+            );
         }
         run.cleanup = 3;
         if turn.step() {
@@ -791,7 +800,6 @@ async fn publish(
     }
     let checked = head.content.clone().zip(served);
     let incarnation = head.incarnation.clone();
-    let _publishing = enter_critical()?;
     let (pointer, manifest) = commit::publish(
         config,
         lease,
@@ -1323,6 +1331,214 @@ mod merge_run_tests {
             incarnation: "other-incarnation".into(),
         });
         assert!(run.step_only());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// At the `turn_held` level, an incomplete cleanup phase (`Deadline` or
+    /// `HeadMoved`) must leave `run.cleanup` un-advanced and must not stamp
+    /// `maintenance_completed_at` on the served manifest.
+    #[tokio::test]
+    async fn turn_held_does_not_advance_cleanup_or_stamp_completed_on_incomplete_cleanup() {
+        use super::{
+            Boundaries, LeaseGuard, Outcome, Run, WriterError, commit, namespace_store, turn_held,
+        };
+        use object_store::ObjectStoreExt;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, SystemTime};
+
+        let (_, root) = crate::lease::tests::local_config("turn-held-incomplete-cleanup");
+        let mut config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='turn-held-incomplete-cleanup'\n\
+             [namespace.write_api]\nopen=true\n\
+             [storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        crate::commit::create(&config).await.unwrap();
+
+        let initial = fyrr_reader::storage::optional_head(&config)
+            .await
+            .unwrap()
+            .unwrap();
+        let (writes, mut queue) = crate::commit::Queue::new();
+        let (write, reply) = crate::commit::direct::tests::write(&config, &initial.incarnation);
+        assert!(writes.send(write).is_ok());
+        crate::commit::direct(&config, &mut queue, false, &AtomicBool::new(false), &|| {
+            false
+        })
+        .await
+        .unwrap();
+        assert!(matches!(reply.await, Ok(Ok(_))));
+
+        // Seed both an old orphan sidecar and an old local staging file.
+        let (store, ns) = namespace_store(&config).unwrap();
+        let ns_dir = root.join("namespaces").join(&config.namespace.name);
+        let digest = fyrr_core::pages::digest(b"orphan");
+        let orphan_key = fyrr_core::pages::sidecar_key("data/gone.lance", &digest).unwrap();
+        store
+            .put(
+                &object_store::path::Path::from(format!("{ns}/{orphan_key}")),
+                "orphan".into(),
+            )
+            .await
+            .unwrap();
+        let orphan = ns_dir.join(&orphan_key);
+        let old = SystemTime::from(fyrr_core::clock::now())
+            - fyrr_core::limits::VERSION_GRACE
+            - Duration::from_secs(60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        let staging_file = ns_dir.join("dataset.lance").join("abandoned-0#1");
+        std::fs::write(&staging_file, b"abandoned").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staging_file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        let head = lease.head().await.unwrap();
+        let mut run = Run {
+            incarnation: head.incarnation.clone(),
+            full: true,
+            verified: true,
+            compacted: true,
+            cleanup: 1,
+            ..Run::default()
+        };
+        let mut log_read = commit::Read::default();
+        let mut no_waits = || false;
+        let mut turn = Boundaries {
+            began: tokio::time::Instant::now(),
+            first: Duration::ZERO,
+            one_step: false,
+            steps: 0,
+            waits: &mut no_waits,
+        };
+
+        // Case 1: `head.content` moves in storage under the same lease holder/epoch
+        // before `orphan_sidecars` deletes -> `cleanup_versions` propagates `HeadMoved`,
+        // `turn_held` skips `local_staging`, returns `Outcome::GoesOn`, leaves
+        // `run.cleanup == 1`, and does not stamp `maintenance_completed_at`.
+        let mut moved = head.clone();
+        moved.content.as_mut().unwrap().publication_id = format!("pub-{}", "f".repeat(32));
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                fyrr_core::write_contract(&moved).into(),
+            )
+            .await
+            .unwrap();
+        let outcome = Box::pin(turn_held(
+            &config,
+            &lease,
+            &mut run,
+            &mut turn,
+            &mut log_read,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::GoesOn);
+        assert_eq!(
+            run.cleanup, 1,
+            "HeadMoved during cleanup_versions must leave run.cleanup un-advanced"
+        );
+        assert!(
+            orphan.exists(),
+            "orphan sidecar must not be deleted once head moved"
+        );
+        assert!(
+            staging_file.exists(),
+            "local_staging must be skipped once cleanup_versions returns HeadMoved"
+        );
+        let manifest = commit::previous_manifest(store.as_ref(), &ns, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            manifest.maintenance_completed_at.is_none(),
+            "HeadMoved during cleanup must not stamp maintenance_completed_at"
+        );
+
+        // Case 2: restore `head.json` and run phase 2 (`superseded_history`) with an
+        // expired step deadline -> returns `MaintenanceStepDeadline`, leaves
+        // `run.cleanup == 2`, and does not stamp `maintenance_completed_at`.
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                fyrr_core::write_contract(&head).into(),
+            )
+            .await
+            .unwrap();
+        let mut zero_step = config.clone();
+        zero_step.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_secs(0);
+        run.cleanup = 2;
+        let err = Box::pin(turn_held(
+            &zero_step,
+            &lease,
+            &mut run,
+            &mut turn,
+            &mut log_read,
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::MaintenanceStepDeadline);
+        assert_eq!(
+            run.cleanup, 2,
+            "deadline during cleanup must leave run.cleanup un-advanced"
+        );
+        let manifest = commit::previous_manifest(store.as_ref(), &ns, &head)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            manifest.maintenance_completed_at.is_none(),
+            "deadline during cleanup must not stamp maintenance_completed_at"
+        );
+
+        // Case 3: once unobstructed under a fresh lease, `turn_held` completes cleanup
+        // from phase 1 and stamps `maintenance_completed_at`.
+        let mut clean_head = head;
+        clean_head.lease = None;
+        store
+            .put(
+                &ns.clone().join("head.json"),
+                fyrr_core::write_contract(&clean_head).into(),
+            )
+            .await
+            .unwrap();
+        let fresh_lease = LeaseGuard::acquire(&config).await.unwrap();
+        run.cleanup = 1;
+        let outcome = Box::pin(turn_held(
+            &config,
+            &fresh_lease,
+            &mut run,
+            &mut turn,
+            &mut log_read,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Completed);
+        assert_eq!(run.cleanup, 3);
+        assert!(!orphan.exists());
+        assert!(!staging_file.exists());
+        let finished = fresh_lease.head().await.unwrap();
+        let finished_manifest = commit::previous_manifest(store.as_ref(), &ns, &finished)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(finished_manifest.maintenance_completed_at.is_some());
+
+        let _ = fresh_lease.release().await;
         let _ = std::fs::remove_dir_all(root);
     }
 }

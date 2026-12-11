@@ -88,14 +88,28 @@ async fn list(config: &Config) -> Result<Vec<String>> {
     Ok(list_namespaces(store.as_ref(), &deployment_root(&root), &[]).await?)
 }
 
-/// Whether maintenance of the namespace of `config` is due, from its head and the served
-/// manifest alone. One that is being written is not looked at, nor is one that this
-/// process cannot maintain: of connector sources, which it does not know, or of a newer release.
+/// Whether maintenance of the namespace of `config` is due, from its head, its
+/// served manifest, and (when the namespace has attributes or `head.policy`
+/// differs from `manifest.policy`) its policy via the immutable artifact cache
+/// (1 cold `GET` per policy generation, 0 on subsequent passes while cached).
+/// One that is being written is not looked at, nor is one that this process
+/// cannot maintain: of connector sources, which it does not know, or of a newer
+/// release.
 async fn look(config: &Config) -> Result<Look> {
-    let name = &config.namespace.name;
     let Some(head) = optional_head(config).await? else {
         return Ok(Look::NotDue);
     };
+    let (store, root) = namespace_store(config)?;
+    look_in(config, store.as_ref(), &root, &head).await
+}
+
+async fn look_in(
+    config: &Config,
+    store: &dyn object_store::ObjectStore,
+    root: &object_store::path::Path,
+    head: &ServingHead,
+) -> Result<Look> {
+    let name = &config.namespace.name;
     let leased = head.lease.as_ref();
     if head.namespace != *name
         || crate::lease::rewritten::<ServingHead>(head.schema_version).is_err()
@@ -103,8 +117,7 @@ async fn look(config: &Config) -> Result<Look> {
     {
         return Ok(Look::NotDue);
     }
-    let (store, root) = namespace_store(config)?;
-    let manifest = match crate::commit::rewritable_manifest(store.as_ref(), &root, &head).await {
+    let manifest = match crate::commit::rewritable_manifest(store, root, head).await {
         Ok(Some(manifest)) => manifest,
         Ok(None) | Err(WriterError::NewerReleaseRequired) => return Ok(Look::NotDue),
         Err(error) => return Err(error),
@@ -116,25 +129,24 @@ async fn look(config: &Config) -> Result<Look> {
     // `head.policy` holds the desired indexes and analyzers from schema changes.
     // Skip the policy read when the namespace has no attributes and its policy
     // pointer matches the served manifest (then `manifest.settings` is exact).
-    let settings =
-        if !manifest.settings.namespace.attributes.is_empty() || head.policy != manifest.policy {
-            let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-                config,
-                store.as_ref(),
-                &root,
-                &head.incarnation,
-                &head.policy,
-            )
-            .await?;
-            if crate::lease::rewritten::<PolicyArtifact>(policy.schema_version).is_err()
-                || policy.settings.namespace.write_api.is_none()
-            {
-                return Ok(Look::NotDue);
-            }
-            Cow::Owned(policy.settings.clone())
-        } else {
-            Cow::Borrowed(&manifest.settings)
-        };
+    let settings = if !manifest.settings.namespace.attributes.is_empty()
+        || head.policy != manifest.policy
+    {
+        let policy: std::sync::Arc<PolicyArtifact> =
+            fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.policy)
+                .await?;
+        if policy.namespace != *name || policy.generation != head.policy.generation {
+            return Err(WriterError::AuthorizationUnavailable);
+        }
+        if crate::lease::rewritten::<PolicyArtifact>(policy.schema_version).is_err()
+            || policy.settings.namespace.write_api.is_none()
+        {
+            return Ok(Look::NotDue);
+        }
+        Cow::Owned(policy.settings.clone())
+    } else {
+        Cow::Borrowed(&manifest.settings)
+    };
     let Some(config) = config.with_settings(&settings) else {
         return Ok(Look::Unreachable);
     };
@@ -186,8 +198,63 @@ mod tests {
         assert!(matches!(reply.await, Ok(Ok(_))));
 
         // Case 1: freshly maintained namespace with policy matching manifest -> NotDue.
+        // Measure storage GETs on cold vs warm artifact cache for an attributed idle
+        // namespace: warm passes read only the manifest (0 `GET policy`, 2 reads total
+        // with `head.json`), while a cold cache adds 1 `GET policy` once per policy gen.
         crate::maintenance::maintain(&config).await.unwrap();
-        assert!(matches!(look(&config).await.unwrap(), Look::NotDue));
+        let (store, ns_root) = namespace_store(&config).unwrap();
+        let maintained_head = optional_head(&config).await.unwrap().unwrap();
+        let gets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hooked = fyrr_reader::storage::hooked::Hooked::new(store).on_get({
+            let gets = gets.clone();
+            move |inner, path, options| {
+                gets.lock().unwrap().push(path.to_string());
+                async move { inner.get_opts(&path, options).await }
+            }
+        });
+        // Warm cache (populated by `maintain`'s `rewritable_policy` read): 1 manifest GET, 0 policy GET.
+        assert!(matches!(
+            look_in(&config, &hooked, &ns_root, &maintained_head)
+                .await
+                .unwrap(),
+            Look::NotDue
+        ));
+        let warm = std::mem::take(&mut *gets.lock().unwrap());
+        assert_eq!(
+            warm.len(),
+            1,
+            "warm attributed sweep must read manifest only: {warm:?}"
+        );
+        assert!(warm[0].contains("/publications/"));
+        // Cold cache (simulated with a distinct incarnation key): 1 manifest GET + 1 policy GET.
+        let mut cold_head = maintained_head.clone();
+        cold_head.incarnation = format!("{}-cold", maintained_head.incarnation);
+        assert!(matches!(
+            look_in(&config, &hooked, &ns_root, &cold_head)
+                .await
+                .unwrap(),
+            Look::NotDue
+        ));
+        let cold = std::mem::take(&mut *gets.lock().unwrap());
+        assert_eq!(
+            cold.len(),
+            2,
+            "cold attributed sweep reads manifest + policy once: {cold:?}"
+        );
+        assert!(cold.iter().any(|p| p.contains("/policy/")));
+        // Second look under that same incarnation hits cache: 0 policy GETs.
+        assert!(matches!(
+            look_in(&config, &hooked, &ns_root, &cold_head)
+                .await
+                .unwrap(),
+            Look::NotDue
+        ));
+        let warm_again = std::mem::take(&mut *gets.lock().unwrap());
+        assert_eq!(
+            warm_again.len(),
+            1,
+            "subsequent pass uses cached policy: {warm_again:?}"
+        );
 
         // Case 2: schema change enables `full_text = true` on `title` in `head.policy`,
         // while `manifest.settings` still records only the already-built scalar index.

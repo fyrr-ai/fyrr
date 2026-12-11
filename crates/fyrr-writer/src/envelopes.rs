@@ -550,6 +550,104 @@ pub(crate) async fn discard_purged(
     Ok(policy)
 }
 
+/// Deletes `paths` in bounded chunks after confirming both `deadline` and
+/// `lease.held_in_storage()` before every non-empty chunk, re-checking
+/// `deadline` after the storage check so a slow read never starts a late batch.
+async fn delete_checked_chunks(
+    lease: &crate::lease::LeaseGuard,
+    store: &dyn object_store::ObjectStore,
+    paths: &[Path],
+    deadline: crate::maintenance::StepDeadline,
+) -> Result<(usize, bool)> {
+    let mut deleted = 0;
+    for chunk in paths.chunks(crate::io::DELETE_CHUNK) {
+        if deadline.exceeded() {
+            return Ok((deleted, false));
+        }
+        lease.held_in_storage().await?;
+        if deadline.exceeded() {
+            return Ok((deleted, false));
+        }
+        deleted += crate::io::delete_all(store, chunk.iter().cloned()).await?;
+    }
+    Ok((deleted, true))
+}
+
+/// Maintenance variant of [`discard_purged`]: bounds discovery reads and
+/// destructive deletes by `deadline` and checks `lease.held_in_storage()` before
+/// every non-empty delete chunk. Returns `(policy, made_progress, complete)`.
+async fn discard_purged_within(
+    config: &Config,
+    lease: &crate::lease::LeaseGuard,
+    deadline: crate::maintenance::StepDeadline,
+) -> Result<(fyrr_core::publication::PolicyArtifact, bool, bool)> {
+    let head = lease.head().await?;
+    let (store, root) = namespace_store(config)?;
+    let policy = deadline
+        .within(crate::commit::rewritable_policy(
+            config,
+            store.as_ref(),
+            &root,
+            &head,
+        ))
+        .await?;
+    let purged = deadline.within(purged_envelopes(config, &policy)).await?;
+    if purged.is_empty() {
+        return Ok((policy, false, true));
+    }
+    let kept = deadline
+        .within(crate::maintenance::retained(config, &head, None))
+        .await?;
+    let named: BTreeSet<_> = (kept.iter().flat_map(|manifest| &manifest.files))
+        .map(|file| &file.path)
+        .collect();
+    let (store, root, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
+    let outcome: Result<(bool, bool)> = async {
+        let mut retired = Vec::new();
+        let mut progress = false;
+        for (path, envelope) in purged {
+            if let EnvelopePayload::Content(payload) = &envelope.payload {
+                // A refused envelope stays in the log with any name: a name the
+                // committer does not take never stops the purge and is left in place.
+                let files: Vec<_> = payload
+                    .fragments
+                    .iter()
+                    .flat_map(|fragment| &fragment.files)
+                    .filter(|file| {
+                        crate::apply::staged_name(&file.path).is_some()
+                            && !named.contains(&file.path)
+                    })
+                    .map(|file| Path::from(format!("{root}/dataset.lance/{}", file.path)))
+                    .collect();
+                let (gone, done) =
+                    delete_checked_chunks(lease, store.as_ref(), &files, deadline).await?;
+                progress |= gone > 0;
+                // The envelope is the retry index for these retired fragments.
+                // Persist their disappearance before removing that index entry.
+                durability.finish().await?;
+                if !done {
+                    return Ok((progress, false));
+                }
+            }
+            retired.push(path);
+        }
+        let (gone, done) = delete_checked_chunks(lease, store.as_ref(), &retired, deadline).await?;
+        progress |= gone > 0;
+        Ok((progress, done))
+    }
+    .await;
+    match outcome {
+        Ok((progress, complete)) => {
+            durability.finish().await?;
+            Ok((policy, progress, complete))
+        }
+        Err(error) => {
+            let _ = durability.finish().await;
+            Err(error)
+        }
+    }
+}
+
 /// Deletes envelopes of a source that is purged, each after its data files, but for
 /// the files that a kept version names: those age out with it.
 pub(crate) async fn discard(
@@ -628,16 +726,32 @@ impl Held {
 
 /// Deletes the envelopes that are old and over. Returns how many, the members
 /// objects that the rest of the log names (none when an envelope does not
-/// parse), and whether all planned chunks completed before the step deadline.
+/// parse), and whether all eligible old envelopes were deleted before the step
+/// deadline and per-pass cap.
 pub(crate) async fn cleanup_held(
     config: &Config,
     lease: &crate::lease::LeaseGuard,
 ) -> Result<(usize, Option<BTreeSet<String>>, bool)> {
+    cleanup_held_with_limit(config, lease, fyrr_reader::storage::group_max_rows()).await
+}
+
+async fn cleanup_held_with_limit(
+    config: &Config,
+    lease: &crate::lease::LeaseGuard,
+    max_rows: u64,
+) -> Result<(usize, Option<BTreeSet<String>>, bool)> {
     let deadline = crate::maintenance::StepDeadline::start(config);
-    let policy = discard_purged(config, lease).await?;
+    let (policy, purged_progress, purged_complete) =
+        discard_purged_within(config, lease, deadline).await?;
+    if !purged_complete {
+        if !purged_progress {
+            return Err(WriterError::MaintenanceStepDeadline);
+        }
+        return Ok((0, None, false));
+    }
     let head = lease.head().await?;
     let (store, _, durability) = fyrr_reader::storage::cleanup_namespace_store(config)?;
-    let (retired, members, unreadable) = deadline
+    let (retired, members, unreadable, truncated) = deadline
         .within(async {
             let objects = crate::commit::envelope_objects(config).await?;
             let taken = crate::commit::taken(config, &head).await?;
@@ -702,6 +816,7 @@ pub(crate) async fn cleanup_held(
                 }
             }
             let mut retired = Vec::new();
+            let mut truncated = false;
             for (held, state) in envelopes {
                 let id = &held.link.id;
                 let end = taken.watermark(&held.link.source_id, held.link.kind);
@@ -712,36 +827,44 @@ pub(crate) async fn cleanup_held(
                     None => end.is_some_and(|end| end.id == *id) || parts.contains(id),
                 };
                 if kept
-                    || retired.len() as u64 >= fyrr_reader::storage::group_max_rows()
                     || crate::maintenance::age(held.created_at)
                         .is_none_or(|age| age < MAX_ENVELOPE_AGE)
                 {
                     members.extend(held.members);
                     continue;
                 }
+                if retired.len() as u64 >= max_rows {
+                    truncated = true;
+                    members.extend(held.members);
+                    continue;
+                }
                 retired.push(held.path);
             }
-            Ok((retired, members, unreadable))
+            Ok((retired, members, unreadable, truncated))
         })
         .await?;
     // Old envelopes go a `DeleteObjects` request at a time after confirming
     // the lease still holds in storage: an active `delete_all` is never
     // cancelled mid-flight, and partial timeouts are propagated to the caller.
-    let mut deleted = 0;
-    let mut complete = true;
-    for chunk in retired.chunks(crate::io::DELETE_CHUNK) {
-        if deadline.exceeded() {
-            complete = false;
-            break;
+    let outcome = delete_checked_chunks(lease, store.as_ref(), &retired, deadline).await;
+    let (deleted, deleted_all) = match outcome {
+        Ok(result) => {
+            durability.finish().await?;
+            result
         }
-        lease.held_in_storage().await?;
-        deleted += crate::io::delete_all(store.as_ref(), chunk.iter().cloned()).await?;
-    }
-    durability.finish().await?;
-    if !complete && deleted == 0 {
+        Err(error) => {
+            let _ = durability.finish().await;
+            return Err(error);
+        }
+    };
+    if !deleted_all && deleted == 0 && !purged_progress {
         return Err(WriterError::MaintenanceStepDeadline);
     }
-    Ok((deleted, unreadable.is_empty().then_some(members), complete))
+    Ok((
+        deleted,
+        unreadable.is_empty().then_some(members),
+        deleted_all && !truncated,
+    ))
 }
 
 #[cfg(test)]
@@ -1087,8 +1210,102 @@ mod tests {
             "expired envelope must be deleted"
         );
 
-        // Another expired envelope must not be deleted once another holder owns head.json.
+        // `limit + 1` eligible expired envelopes must report `complete = false` so
+        // maintenance does not advance `run.cleanup` while eligible envelopes remain.
+        // Both expired envelopes (seq 2 and seq 4) sit strictly below the watermark (seq 5).
+        let old2 = make(
+            4,
+            now - chrono::Duration::from_std(MAX_ENVELOPE_AGE).unwrap()
+                - chrono::Duration::minutes(2),
+        );
+        let watermark2 = make(5, now);
+        let old2_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", old2.envelope_id));
+        let watermark2_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", watermark2.envelope_id));
+        store
+            .put(&old_path, old_bytes.clone().into())
+            .await
+            .unwrap();
+        store
+            .put(&old2_path, write_contract(&old2).into())
+            .await
+            .unwrap();
+        store
+            .put(&watermark2_path, write_contract(&watermark2).into())
+            .await
+            .unwrap();
+        let mut head = lease.head().await.unwrap();
+        head.rejected_envelope_ids.push(old2.envelope_id);
+        head.rejected_envelope_ids.push(watermark2.envelope_id);
+        lease.publish(head).await.unwrap();
+        let (first_deleted, _, first_complete) =
+            cleanup_held_with_limit(&config, &lease, 1).await.unwrap();
+        assert_eq!(first_deleted, 1);
+        assert!(
+            !first_complete,
+            "limit + 1 eligible expired envelopes must return complete = false"
+        );
+        let (second_deleted, _, second_complete) =
+            cleanup_held_with_limit(&config, &lease, 1).await.unwrap();
+        assert_eq!(second_deleted, 1);
+        assert!(second_complete);
+
+        // Takeover check on BOTH regular expired envelopes and envelopes of an
+        // already-purged source (including its staged data file via `discard_purged_within`).
         store.put(&old_path, old_bytes.into()).await.unwrap();
+        let mut content_env: PreparedEnvelope = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/prepared-envelope/content.json"
+        ))
+        .unwrap();
+        content_env.namespace = config.namespace.name.clone();
+        content_env.source_id = "purged-src".into();
+        content_env.sequence = 1;
+        content_env.envelope_id = leased_envelope_id(
+            &content_env.namespace,
+            &content_env.source_id,
+            content_env.kind,
+            content_env.sequence,
+            content_env.rejection_generation,
+            content_env.cursor.start.as_deref(),
+            content_env.lease_generation,
+        );
+        let staged_rel = "data/staged-purged-src.lance";
+        if let EnvelopePayload::Content(ref mut payload) = content_env.payload
+            && let Some(fragment) = payload.fragments.first_mut()
+            && let Some(file) = fragment.files.first_mut()
+        {
+            file.path = staged_rel.into();
+        }
+        let staged_path = ns.clone().join("dataset.lance").join(staged_rel);
+        store.put(&staged_path, "bytes".into()).await.unwrap();
+        let purged_env_path = ns
+            .clone()
+            .join("envelopes")
+            .join(format!("{}.json", content_env.envelope_id));
+        store
+            .put(&purged_env_path, write_contract(&content_env).into())
+            .await
+            .unwrap();
+        let head_now = lease.head().await.unwrap();
+        let mut policy = crate::commit::rewritable_policy(&config, store.as_ref(), &ns, &head_now)
+            .await
+            .unwrap();
+        policy.retired_sources.insert(
+            "purged-src".into(),
+            fyrr_core::publication::RetiredSource {
+                retired_at: now,
+                purged_at: Some(now),
+            },
+        );
+        crate::commit::publish_policy(&config, &lease, head_now, policy)
+            .await
+            .unwrap();
+
         let mut stolen = lease.head().await.unwrap();
         stolen.lease = Some(fyrr_core::publication::Lease {
             holder: format!("holder-{}", "b".repeat(32)),
@@ -1102,6 +1319,14 @@ mod tests {
         assert_eq!(
             cleanup_held(&config, &lease).await.unwrap_err(),
             WriterError::LeaseLost
+        );
+        assert!(
+            store.head(&staged_path).await.is_ok(),
+            "purged source's staged data file must not be deleted after storage lease takeover"
+        );
+        assert!(
+            store.head(&purged_env_path).await.is_ok(),
+            "purged source's envelope must not be deleted after storage lease takeover"
         );
         assert!(
             store.head(&old_path).await.is_ok(),

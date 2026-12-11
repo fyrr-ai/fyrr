@@ -122,17 +122,14 @@ pub(super) fn pointer_of(manifest: &ContentManifest) -> ContentPointer {
     }
 }
 
-/// The configuration overlaid with the namespace's current policy settings.
+/// The configuration overlaid with the namespace's current policy settings, read
+/// fresh from storage and bound to the head's namespace and policy generation.
 async fn effective_config(config: &Config, head: &ServingHead) -> Result<Config> {
     let (store, root) = namespace_store(config)?;
-    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::commit::rewritable_policy(config, store.as_ref(), &root, head).await?;
+    if policy.namespace != config.namespace.name || policy.generation != head.policy.generation {
+        return Err(WriterError::AuthorizationUnavailable);
+    }
     config
         .with_settings(&policy.settings)
         .ok_or(WriterError::ConfigurationInvalid)
@@ -671,6 +668,43 @@ mod tests {
             crate::maintenance::verify(&stale_config).await.unwrap()["verified"],
             true
         );
+
+        // 4. `effective_config` / `restore_missing_held` must bypass any pre-lease
+        //    artifact cache: deleting the policy object after warming the cache must
+        //    fail recovery instead of publishing a manifest with an unreadable policy.
+        let latest = fyrr_reader::storage::optional_head(&stale_config)
+            .await
+            .unwrap()
+            .unwrap();
+        let _: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
+            &stale_config,
+            store.as_ref(),
+            &ns,
+            &latest.incarnation,
+            &latest.policy,
+        )
+        .await
+        .unwrap();
+        store
+            .delete(&Path::from(format!("{ns}/{}", latest.policy.object)))
+            .await
+            .unwrap();
+        store
+            .delete(&Path::from(format!(
+                "{ns}/{}",
+                latest.content.as_ref().unwrap().manifest
+            )))
+            .await
+            .unwrap();
+        let lease = LeaseGuard::acquire(&stale_config).await.unwrap();
+        assert_eq!(
+            restore_missing_held(&stale_config, &lease)
+                .await
+                .unwrap_err(),
+            WriterError::StorageUnavailable,
+            "missing policy object must fail restore_missing_held even when cached"
+        );
+        let _ = lease.release().await;
         std::fs::remove_dir_all(root).unwrap();
     }
 }
