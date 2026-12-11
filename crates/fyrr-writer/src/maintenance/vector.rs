@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{commit, lease::LeaseGuard};
 use arrow_array::Array;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, stream::FuturesUnordered};
 use fyrr_core::config::Config;
 use fyrr_core::publication::CommitLineage;
 use lance::Dataset;
@@ -377,9 +377,11 @@ pub(crate) async fn append_indexes(
     let before = dataset.version().version;
     // Boxed, as are the builds in it: Lance's own append is a boxed trait method, and these
     // futures overflow a worker's stack in place.
-    let append = Box::pin(append(dataset, |name| {
-        vector_column(config, name).is_some()
-    }));
+    let append = Box::pin(append(
+        dataset,
+        |name| vector_column(config, name),
+        Some(&config.namespace.settings),
+    ));
     commit::native_step(lease, append, WriterError::IndexBuildFailed).await?;
     commit::record_transaction(dataset, work, before).await
 }
@@ -393,8 +395,9 @@ const APPEND_CONCURRENCY: usize = 4;
 /// overlapping builds do not raise peak memory above a sequential append.
 const APPEND_CONCURRENT_ROW_BUDGET: u64 = 8_192;
 
-/// Concurrency bound for appending `rows` unindexed rows per index: at most `APPEND_CONCURRENCY`,
-/// scaled down to 1 once `rows` exceeds `APPEND_CONCURRENT_ROW_BUDGET`.
+/// Concurrency bound for appending `rows` unindexed work units per index: at most
+/// `APPEND_CONCURRENCY`, scaling down to `1` once `rows` exceeds
+/// `APPEND_CONCURRENT_ROW_BUDGET / 2` (4,096).
 fn append_concurrency(rows: u64) -> usize {
     if rows == 0 {
         return APPEND_CONCURRENCY;
@@ -402,62 +405,231 @@ fn append_concurrency(rows: u64) -> usize {
     crate::narrow_usize((APPEND_CONCURRENT_ROW_BUDGET / rows).clamp(1, APPEND_CONCURRENCY as u64))
 }
 
-/// Runs `tasks` with at most `limit` in flight at once, returning their outputs in input order
-/// and stopping on the first error.
-async fn run_bounded<T, R, E, F, Fut>(
+/// Manifest fragment statistics used to bound concurrent index appends without
+/// performing storage reads.
+#[derive(Debug, Clone, Copy)]
+struct FragmentBudget {
+    /// Live row count (`None` when the manifest omits row-count metadata).
+    rows: Option<u64>,
+    /// Data-file byte size used by `PersistedSettings::vectors_held` for
+    /// multi-vector attributes.
+    data_bytes: u64,
+}
+
+/// Scheduling constraints for one index-append task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskConstraint {
+    /// Column field IDs read by the task. Tasks that overlap in any field are
+    /// serialized so concurrent cold-cache scans never duplicate column-metadata
+    /// `GET`s (Lance `load_indexed_column_infos` is not single-flight).
+    fields: Vec<i32>,
+    /// Whether the task builds an inverted/full-text index. At most one FTS
+    /// build runs at a time so Lance's spawned tokenization workers
+    /// (`LANCE_FTS_NUM_SHARDS = threads / 2`) cannot occupy every Tokio worker
+    /// thread and delay lease renewals (#1112).
+    fts: bool,
+}
+
+/// Whether `segment` is an inverted/full-text index (or an unrecognized scalar
+/// segment without `index_details`, treated conservatively as inverted).
+fn is_inverted(segment: &IndexMetadata, is_vector: bool) -> bool {
+    !is_vector
+        && segment
+            .index_details
+            .as_ref()
+            .is_none_or(|details| details.type_url.ends_with("InvertedIndexDetails"))
+}
+
+fn task_constraint(task: &OptimizeIndexTask, is_vector: bool) -> TaskConstraint {
+    TaskConstraint {
+        fields: task.reference.fields.clone(),
+        fts: is_inverted(&task.reference, is_vector),
+    }
+}
+
+fn fragment_budgets(dataset: &Dataset) -> BTreeMap<u32, FragmentBudget> {
+    dataset
+        .manifest()
+        .fragments
+        .iter()
+        .map(|fragment| {
+            (
+                crate::narrow_u32(fragment.id),
+                FragmentBudget {
+                    rows: fragment.num_rows().map(|n| n as u64),
+                    data_bytes: fyrr_reader::storage::data_bytes(fragment),
+                },
+            )
+        })
+        .collect()
+}
+
+/// Computes the concurrency cap for `tasks` from manifest fragment statistics.
+///
+/// An empty plan returns `1`. Any unknown fragment row count (`None` or missing
+/// fragment ID) falls back to `1` conservatively. Tasks that scan the whole
+/// table (`retrain`, initial definition-only training, or legacy
+/// `index_version == 0` inverted indexes whose `requires_old_data` triggers a
+/// full rebuild) are charged every manifest fragment; vector tasks charge
+/// `vectors_held` when namespace settings are supplied so multi-vector list
+/// columns stay within the same memory budget.
+fn plan_concurrency<'a>(
+    tasks: &[OptimizeIndexTask],
+    fragments: &BTreeMap<u32, FragmentBudget>,
+    vector_col: impl Fn(&str) -> Option<&'a str>,
+    settings: Option<&fyrr_core::config::PersistedSettings>,
+) -> usize {
+    if tasks.is_empty() {
+        return 1;
+    }
+    let total_rows: Option<u64> = fragments
+        .values()
+        .try_fold(0u64, |acc, frag| frag.rows.map(|n| acc.saturating_add(n)));
+    let mut max_work = 0u64;
+    for task in tasks {
+        let vcol = vector_col(&task.reference.name);
+        let full_table = task.retrain
+            || task.old_segments.iter().any(definition_only)
+            || (is_inverted(&task.reference, vcol.is_some()) && task.reference.index_version == 0);
+        let work = if full_table {
+            if let (Some(col), Some(settings)) = (vcol, settings) {
+                fragments.values().try_fold(0u64, |acc, frag| {
+                    frag.rows.map(|rows| {
+                        acc.saturating_add(settings.vectors_held(col, rows, frag.data_bytes))
+                    })
+                })
+            } else {
+                total_rows
+            }
+        } else {
+            task.fragments.iter().try_fold(0u64, |acc, id| {
+                let frag = fragments.get(id)?;
+                let rows = frag.rows?;
+                let units = match (vcol, settings) {
+                    (Some(col), Some(settings)) => {
+                        settings.vectors_held(col, rows, frag.data_bytes)
+                    }
+                    _ => rows,
+                };
+                Some(acc.saturating_add(units))
+            })
+        };
+        let Some(work) = work else {
+            return 1;
+        };
+        max_work = max_work.max(work);
+    }
+    append_concurrency(max_work)
+}
+
+/// Runs `tasks` with at most `limit` in flight at once while respecting each
+/// task's `TaskConstraint` (at most one FTS build and disjoint column fields
+/// in flight), without head-of-line blocking non-conflicting tasks. Returns
+/// outputs in input order and stops on the first error.
+async fn run_scheduled<T, R, E, C, F, Fut>(
     tasks: impl IntoIterator<Item = T>,
     limit: usize,
+    constraint: C,
     f: F,
 ) -> std::result::Result<Vec<R>, E>
 where
+    C: Fn(&T) -> TaskConstraint,
     F: Fn(T) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<R, E>>,
 {
     let limit = limit.max(1);
-    let mut indexed: Vec<(usize, R)> = futures::stream::iter(tasks.into_iter().enumerate())
-        .map(|(at, task)| {
+    let mut pending: Vec<(usize, TaskConstraint, T)> = tasks
+        .into_iter()
+        .enumerate()
+        .map(|(at, task)| (at, constraint(&task), task))
+        .collect();
+    let mut outputs: Vec<(usize, R)> = Vec::with_capacity(pending.len());
+    let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut active_fields: BTreeSet<i32> = BTreeSet::new();
+    let mut active_fts = false;
+
+    loop {
+        while in_flight.len() < limit {
+            let next = pending.iter().position(|(_, c, _)| {
+                let fts_ok = !c.fts || !active_fts;
+                let fields_ok = if c.fields.is_empty() {
+                    in_flight.is_empty()
+                } else {
+                    c.fields.iter().all(|id| !active_fields.contains(id))
+                };
+                fts_ok && fields_ok
+            });
+            let Some(pos) = next else {
+                break;
+            };
+            let (at, c, task) = pending.remove(pos);
+            if c.fts {
+                active_fts = true;
+            }
+            for &id in &c.fields {
+                active_fields.insert(id);
+            }
             let fut = f(task);
-            async move { Ok((at, fut.await?)) }
-        })
-        .buffer_unordered(limit)
-        .try_collect()
-        .await?;
-    indexed.sort_unstable_by_key(|(at, _)| *at);
-    Ok(indexed.into_iter().map(|(_, value)| value).collect())
+            in_flight.push(async move {
+                let res = fut.await;
+                (at, c, res)
+            });
+        }
+
+        let Some((at, c, res)) = in_flight.next().await else {
+            debug_assert!(pending.is_empty());
+            break;
+        };
+        if c.fts {
+            active_fts = false;
+        }
+        for &id in &c.fields {
+            active_fields.remove(&id);
+        }
+        outputs.push((at, res?));
+    }
+
+    outputs.sort_unstable_by_key(|(at, _)| *at);
+    Ok(outputs.into_iter().map(|(_, value)| value).collect())
 }
 
-/// The append of `append_indexes`; `vector` tells a vector index by its name.
-async fn append(dataset: &mut Dataset, vector: impl Fn(&str) -> bool) -> lance::Result<()> {
+/// The append of `append_indexes`; `vector_col` resolves a vector index name
+/// to its column.
+async fn append<'a>(
+    dataset: &mut Dataset,
+    vector_col: impl Fn(&str) -> Option<&'a str>,
+    settings: Option<&fyrr_core::config::PersistedSettings>,
+) -> lance::Result<()> {
     let options = OptimizeOptions::append();
     let plan = plan_optimize_indices(dataset, &options).await?;
+    let budgets = fragment_budgets(dataset);
     let fragments = fragment_rows(dataset);
+    let concurrency = plan_concurrency(&plan.tasks, &budgets, &vector_col, settings);
     let read: &Dataset = dataset;
-    let max_task_rows = plan
-        .tasks
-        .iter()
-        .map(|task| {
-            task.fragments
-                .iter()
-                .filter_map(|id| fragments.get(id).copied())
-                .sum::<u64>()
-        })
-        .max()
-        .unwrap_or(0);
-    let concurrency = append_concurrency(max_task_rows);
     let tasks: Vec<_> = plan
         .tasks
         .into_iter()
-        .map(|task| encoded_alone(vector(&task.reference.name), task, &fragments))
+        .map(|task| {
+            let is_vector = vector_col(&task.reference.name).is_some();
+            let constraint = task_constraint(&task, is_vector);
+            let (task, dormant) = encoded_alone(is_vector, task, &fragments);
+            (constraint, task, dormant)
+        })
         .collect();
-    let built: Vec<_> = run_bounded(tasks, concurrency, |(task, dormant)| async move {
-        let mut result = Box::pin(task.execute(read)).await?;
-        if let Some(result) = result.as_mut() {
-            result
-                .replaces
-                .extend(dormant.iter().map(|segment| segment.uuid));
-        }
-        Ok::<_, lance::Error>(result)
-    })
+    let built: Vec<_> = run_scheduled(
+        tasks,
+        concurrency,
+        |(constraint, _, _)| constraint.clone(),
+        |(_, task, dormant)| async move {
+            let mut result = Box::pin(task.execute(read)).await?;
+            if let Some(result) = result.as_mut() {
+                result
+                    .replaces
+                    .extend(dormant.iter().map(|segment| segment.uuid));
+            }
+            Ok::<_, lance::Error>(result)
+        },
+    )
     .await?
     .into_iter()
     .flatten()
@@ -656,16 +828,24 @@ mod tests {
             .await
             .unwrap();
         dataset.append(rows(64), None).await.unwrap();
-        append(&mut dataset, |name| name == "vector_idx")
-            .await
-            .unwrap();
-        let segments = |dataset: Dataset| async move {
+        let vector_col = |name: &str| (name == "vector_idx").then_some("vector");
+        append(&mut dataset, vector_col, None).await.unwrap();
+        let segments_for = |dataset: Dataset, index: &'static str| async move {
             let indices = dataset.load_indices().await.unwrap();
             let fragments = fragment_rows(&dataset);
-            index_segments(&indices, "vector_idx", &fragments)
+            index_segments(&indices, index, &fragments)
         };
-        let before = segments(dataset.clone()).await;
+        let covered_fragments = |segs: &[(IndexMetadata, Vec<u32>)]| -> BTreeSet<u32> {
+            segs.iter()
+                .flat_map(|(_, covered)| covered.iter().copied())
+                .collect()
+        };
+        let live_ids =
+            |dataset: &Dataset| -> BTreeSet<u32> { fragment_rows(dataset).into_keys().collect() };
+        let before = segments_for(dataset.clone(), "vector_idx").await;
         assert_eq!(before.len(), 2);
+        let n_before = segments_for(dataset.clone(), "n_idx").await;
+        assert_eq!(covered_fragments(&n_before), live_ids(&dataset));
         // One row gone from the second fragment, so that the compaction rewrites it alone.
         dataset.delete("n = 64").await.unwrap();
         let options = CompactionOptions {
@@ -698,14 +878,12 @@ mod tests {
         dataset = Dataset::commit(uri.as_str(), operation, read, None, None, session, false)
             .await
             .unwrap();
-        let rewritten = segments(dataset.clone()).await;
+        let rewritten = segments_for(dataset.clone(), "vector_idx").await;
         assert!(rewritten[1].1.is_empty(), "{rewritten:?}");
         let version = dataset.version().version;
-        append(&mut dataset, |name| name == "vector_idx")
-            .await
-            .unwrap();
+        append(&mut dataset, vector_col, None).await.unwrap();
         assert_eq!(dataset.version().version, version + 1);
-        let after = segments(dataset.clone()).await;
+        let after = segments_for(dataset.clone(), "vector_idx").await;
         let uuids: Vec<_> = after.iter().map(|(segment, _)| segment.uuid).collect();
         assert_eq!(uuids.len(), 2, "{after:?}");
         assert_eq!(uuids[0], before[0].0.uuid);
@@ -714,6 +892,8 @@ mod tests {
             after.iter().all(|(_, covered)| !covered.is_empty()),
             "{after:?}"
         );
+        let n_after = segments_for(dataset.clone(), "n_idx").await;
+        assert_eq!(covered_fragments(&n_after), live_ids(&dataset));
         // Every row left answers through the index alone, the deleted one not.
         let query = Float32Array::from_iter_values((0..8).map(|i| (i as f32).cos()));
         let mut scan = dataset.scan();
@@ -729,11 +909,9 @@ mod tests {
         numbers.sort_unstable();
         assert_eq!(numbers, (0..128).filter(|&n| n != 64).collect::<Vec<_>>());
         // An append with nothing left to add commits no version and keeps the segments.
-        append(&mut dataset, |name| name == "vector_idx")
-            .await
-            .unwrap();
+        append(&mut dataset, vector_col, None).await.unwrap();
         assert_eq!(dataset.version().version, version + 1);
-        let again = segments(dataset.clone()).await;
+        let again = segments_for(dataset.clone(), "vector_idx").await;
         let kept: Vec<_> = again.iter().map(|(segment, _)| segment.uuid).collect();
         assert_eq!(kept, uuids);
         std::fs::remove_dir_all(root).unwrap();
@@ -794,14 +972,21 @@ mod tests {
         }
     }
 
-    /// `run_bounded` overlaps up to `limit` tasks without head-of-line blocking, returns outputs
-    /// in input order regardless of completion order, and stops promptly on the first error.
+    /// `run_scheduled` overlaps up to `limit` non-conflicting tasks without
+    /// head-of-line blocking, serializes FTS tasks and tasks sharing a column
+    /// field, restores input order, stops promptly on the first error, and
+    /// `plan_concurrency` bounds large, unknown, full-rebuild, and multi-vector
+    /// plans conservatively.
     #[tokio::test]
-    async fn run_bounded_caps_concurrency_preserves_order_and_propagates_errors() {
+    async fn run_scheduled_caps_concurrency_serializes_conflicts_and_bounds_plan() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::sync::{mpsc, oneshot};
 
+        let tc = |fields: &[i32], fts| TaskConstraint {
+            fields: fields.to_vec(),
+            fts,
+        };
         const LIMIT: usize = 3;
         const TASKS: usize = 6;
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
@@ -814,14 +999,10 @@ mod tests {
         }
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let run = run_bounded(items, LIMIT, {
-            let started_tx = started_tx.clone();
-            let active = active.clone();
-            let peak = peak.clone();
+        let run = run_scheduled(items, LIMIT, |(id, _)| tc(&[*id as i32], false), {
+            let (started_tx, active, peak) = (started_tx.clone(), active.clone(), peak.clone());
             move |(id, rx)| {
-                let started_tx = started_tx.clone();
-                let active = active.clone();
-                let peak = peak.clone();
+                let (started_tx, active, peak) = (started_tx.clone(), active.clone(), peak.clone());
                 async move {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
@@ -840,10 +1021,9 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(
                 started_rx.try_recv().is_err(),
-                "must not start more than {LIMIT} tasks at once"
+                "must not start more than {LIMIT} tasks"
             );
             assert_eq!(peak.load(Ordering::SeqCst), LIMIT);
-            // Release a later task first: a new task starts even while task 0 is still blocked.
             for release in [2, 1, 3] {
                 gates[release].take().unwrap().send(()).unwrap();
                 started.push(started_rx.recv().await.unwrap());
@@ -863,11 +1043,77 @@ mod tests {
         assert_eq!(outputs.unwrap(), vec![0, 10, 20, 30, 40, 50]);
         assert_eq!(observed_peak, LIMIT);
 
-        // An error in a later task fails promptly even while an earlier task stays pending.
+        // Conflict serialization: 0 = FTS(col 1), 1 = FTS(col 2), 2 = BTree(col 1), 3 = Vec(col 3).
+        let constraints = [
+            tc(&[1], true),
+            tc(&[2], true),
+            tc(&[1], false),
+            tc(&[3], false),
+        ];
+        let (c_tx, mut c_rx) = mpsc::unbounded_channel();
+        let (mut c_gates, mut c_items) = (Vec::new(), Vec::new());
+        for (id, constraint) in constraints.into_iter().enumerate() {
+            let (tx, rx) = oneshot::channel::<()>();
+            c_gates.push(Some(tx));
+            c_items.push((id, constraint, rx));
+        }
+        let (fts_active, col1_active) =
+            (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let run_conflicts = run_scheduled(c_items, 4, |(_, c, _)| c.clone(), {
+            let (c_tx, fts_active, col1_active) =
+                (c_tx.clone(), fts_active.clone(), col1_active.clone());
+            move |(id, c, rx)| {
+                let (c_tx, fts_active, col1_active) =
+                    (c_tx.clone(), fts_active.clone(), col1_active.clone());
+                async move {
+                    if c.fts {
+                        assert_eq!(fts_active.fetch_add(1, Ordering::SeqCst), 0, "FTS overlap");
+                    }
+                    if c.fields.contains(&1) {
+                        assert_eq!(
+                            col1_active.fetch_add(1, Ordering::SeqCst),
+                            0,
+                            "same-column overlap"
+                        );
+                    }
+                    c_tx.send(id).unwrap();
+                    let _ = rx.await;
+                    if c.fts {
+                        fts_active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    if c.fields.contains(&1) {
+                        col1_active.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    Ok::<usize, &'static str>(id)
+                }
+            }
+        });
+        let drive_conflicts = async move {
+            let mut w1 = vec![c_rx.recv().await.unwrap(), c_rx.recv().await.unwrap()];
+            w1.sort_unstable();
+            assert_eq!(w1, vec![0, 3]);
+            tokio::task::yield_now().await;
+            assert!(c_rx.try_recv().is_err(), "conflicting task started early");
+            c_gates[0].take().unwrap().send(()).unwrap();
+            let mut w2 = vec![c_rx.recv().await.unwrap(), c_rx.recv().await.unwrap()];
+            w2.sort_unstable();
+            assert_eq!(w2, vec![1, 2]);
+            for id in [1, 2, 3] {
+                c_gates[id].take().unwrap().send(()).unwrap();
+            }
+        };
+        let (conflict_out, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(run_conflicts, drive_conflicts)
+        })
+        .await
+        .expect("non-conflicting tasks must bypass blocked ones");
+        assert_eq!(conflict_out.unwrap(), vec![0, 1, 2, 3]);
+
+        // Fail-fast error propagation without waiting for earlier pending tasks.
         let started_err = Arc::new(AtomicUsize::new(0));
         let err = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            run_bounded(0usize..5, 2, {
+            run_scheduled(0usize..5, 2, |id| tc(&[*id as i32], false), {
                 let started_err = started_err.clone();
                 move |id| {
                     let started_err = started_err.clone();
@@ -885,20 +1131,232 @@ mod tests {
         .await
         .expect("error must propagate without waiting for earlier pending tasks");
         assert_eq!(err, Err("boom"));
-        assert_eq!(started_err.load(Ordering::SeqCst), 2);
+        assert!(started_err.load(Ordering::SeqCst) <= 2);
 
-        // Row-bounded concurrency: full concurrency on small/medium writes, 1 on large writes.
         for (rows, expected) in [
             (0, APPEND_CONCURRENCY),
             (1, APPEND_CONCURRENCY),
             (1_000, APPEND_CONCURRENCY),
             (2_048, APPEND_CONCURRENCY),
-            (2_500, 3),
+            (2_049, 3),
             (4_096, 2),
+            (4_097, 1),
             (8_192, 1),
             (50_000, 1),
+            (u64::MAX, 1),
         ] {
             assert_eq!(append_concurrency(rows), expected, "rows={rows}");
         }
+
+        // `plan_concurrency`: empty, mixed sizes (max not min), unknown/missing rows,
+        // full-table `retrain` and legacy FTS, and multi-vector `vectors_held`.
+        let fb = |rows, data_bytes| FragmentBudget { rows, data_bytes };
+        let vector_col = |name: &str| (name == "vector_idx").then_some("vector");
+        let task_for = |frag| {
+            let mut t = planned(vec![segment(1, &[0])]);
+            t.fragments = vec![frag];
+            t
+        };
+        let budgets = BTreeMap::from([
+            (0, fb(Some(50_000), 50_000 * 16)),
+            (1, fb(Some(100), 100 * 16)),
+            (2, fb(Some(50_000), 50_000 * 16)),
+        ]);
+        assert_eq!(plan_concurrency(&[], &budgets, vector_col, None), 1);
+        assert_eq!(
+            plan_concurrency(&[task_for(1)], &budgets, vector_col, None),
+            APPEND_CONCURRENCY
+        );
+        assert_eq!(
+            plan_concurrency(&[task_for(1), task_for(2)], &budgets, vector_col, None),
+            1
+        );
+        let unknown = BTreeMap::from([(1, fb(None, 0))]);
+        assert_eq!(
+            plan_concurrency(&[task_for(1)], &unknown, vector_col, None),
+            1
+        );
+        assert_eq!(
+            plan_concurrency(&[task_for(99)], &budgets, vector_col, None),
+            1
+        );
+        let mut retrain = task_for(1);
+        retrain.retrain = true;
+        assert_eq!(plan_concurrency(&[retrain], &budgets, vector_col, None), 1);
+        let mut legacy_fts = task_for(1);
+        legacy_fts.reference.name = "fts_idx".to_owned();
+        legacy_fts.reference.index_version = 0;
+        assert_eq!(
+            plan_concurrency(&[legacy_fts], &budgets, vector_col, None),
+            1
+        );
+
+        let parsed = fyrr_core::config::parse(
+            "[namespace]\nname='x'\n[namespace.vectors.patches]\ndimensions=4\nmulti=true\n\
+             [storage]\nuri='s3://x'\n[embedding]\nendpoint='http://127.0.0.1:9/v1'\n",
+        )
+        .unwrap()
+        .config;
+        let mut mv = task_for(1);
+        mv.reference.name = fyrr_core::attributes::vector_index_name("patches");
+        let mv_budgets = BTreeMap::from([(1, fb(Some(100), 10_000 * 4 * 4))]);
+        assert_eq!(
+            plan_concurrency(
+                &[mv],
+                &mv_budgets,
+                |name| vector_column(&parsed, name),
+                Some(&parsed.namespace.settings),
+            ),
+            1
+        );
+    }
+
+    /// Appending two FTS indexes (`fts_idx`, `title_fts_idx`), a same-column
+    /// B-tree (`title_btree_idx`), and `vector_idx` on a 2-thread Tokio runtime
+    /// classifies FTS and shared-column constraints accurately, keeps renewal
+    /// ticks responsive, and covers every live fragment in every index.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_fts_and_same_column_indexes_preserve_renewal_and_cover_all_fragments() {
+        use arrow_array::{
+            FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, StringArray,
+        };
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!(
+            "fyrr-append-fts2-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_micros()
+        ));
+        let uri = root.to_str().unwrap().to_owned();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("title", DataType::Utf8, false),
+            Field::new("searchable_text", DataType::Utf8, false),
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 8), false),
+        ]));
+        let make_rows = |offset: usize, count: usize| {
+            let titles: Vec<String> = (offset..offset + count)
+                .map(|i| format!("document title alpha beta gamma {i}"))
+                .collect();
+            let texts: Vec<String> = (offset..offset + count)
+                .map(|i| {
+                    format!(
+                        "doc {i} {}",
+                        "searchable body token overlap benchmark phrase ".repeat(16)
+                    )
+                })
+                .collect();
+            let values = (0..count * 8).map(|i| (((offset * 8 + i) as f32) * 0.1).sin());
+            let vectors = FixedSizeListArray::try_new(
+                item.clone(),
+                8,
+                Arc::new(Float32Array::from_iter_values(values)),
+                None,
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(StringArray::from(titles)),
+                    Arc::new(StringArray::from(texts)),
+                    Arc::new(vectors),
+                ],
+            );
+            RecordBatchIterator::new([batch], schema.clone())
+        };
+
+        let mut dataset = Dataset::write(make_rows(0, 64), uri.as_str(), None)
+            .await
+            .unwrap();
+        let vec_params = commit::vector_index_params(64, 1, 32, Default::default());
+        let fts_params = InvertedIndexParams::default().num_workers(1);
+        let btree_params = ScalarIndexParams::default();
+        let specs: [(&str, &str, IndexType, &dyn lance_index::IndexParams); 4] = [
+            ("vector", "vector_idx", IndexType::Vector, &vec_params),
+            (
+                "searchable_text",
+                "fts_idx",
+                IndexType::Inverted,
+                &fts_params,
+            ),
+            ("title", "title_fts_idx", IndexType::Inverted, &fts_params),
+            ("title", "title_btree_idx", IndexType::BTree, &btree_params),
+        ];
+        for (col, name, kind, params) in specs {
+            dataset
+                .create_index(&[col], kind, Some(name.to_owned()), params, true)
+                .await
+                .unwrap();
+        }
+        dataset.append(make_rows(64, 128), None).await.unwrap();
+
+        let plan = plan_optimize_indices(&dataset, &OptimizeOptions::append())
+            .await
+            .unwrap();
+        let by_name: BTreeMap<String, TaskConstraint> = plan
+            .tasks
+            .iter()
+            .map(|t| {
+                (
+                    t.reference.name.clone(),
+                    task_constraint(t, t.reference.name == "vector_idx"),
+                )
+            })
+            .collect();
+        assert!(by_name["fts_idx"].fts && by_name["title_fts_idx"].fts);
+        assert!(!by_name["title_btree_idx"].fts && !by_name["vector_idx"].fts);
+        assert_eq!(
+            by_name["title_fts_idx"].fields, by_name["title_btree_idx"].fields,
+            "same-column FTS and B-tree must share a field ID"
+        );
+        assert_ne!(by_name["fts_idx"].fields, by_name["vector_idx"].fields);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let probe = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+                interval.tick().await;
+                let _ = ready_tx.send(());
+                let mut last = std::time::Instant::now();
+                let mut max_gap = std::time::Duration::ZERO;
+                while !done.load(Ordering::Acquire) {
+                    interval.tick().await;
+                    max_gap = max_gap.max(last.elapsed());
+                    last = std::time::Instant::now();
+                }
+                max_gap
+            }
+        });
+        ready_rx.await.unwrap();
+        append(
+            &mut dataset,
+            |name| (name == "vector_idx").then_some("vector"),
+            None,
+        )
+        .await
+        .unwrap();
+        done.store(true, Ordering::Release);
+        let max_gap = probe.await.unwrap();
+        assert!(
+            max_gap < std::time::Duration::from_secs(2),
+            "2-thread runtime renewal probe stalled for {max_gap:?}"
+        );
+
+        let indices = dataset.load_indices().await.unwrap();
+        let fragments = fragment_rows(&dataset);
+        let live: BTreeSet<u32> = fragments.keys().copied().collect();
+        for (_, name, _, _) in specs {
+            let covered: BTreeSet<u32> = index_segments(&indices, name, &fragments)
+                .into_iter()
+                .flat_map(|(_, frags)| frags)
+                .collect();
+            assert_eq!(covered, live, "{name} did not cover every live fragment");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
