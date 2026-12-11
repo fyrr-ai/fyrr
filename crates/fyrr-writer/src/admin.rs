@@ -35,6 +35,8 @@ impl std::fmt::Debug for AdminState {
 /// The longest bearer token the writer's routes take, as the reader's: a longer
 /// one is refused before it takes capacity or reads the published keys.
 pub(crate) const MAX_BEARER_BYTES: usize = 16 * 1024;
+/// Concurrent non-write administration and SCIM requests the listener holds at once.
+const ADMIN_CAPACITY: u32 = 8;
 fn token_key() -> hmac::Key {
     hmac::Key::new(hmac::HMAC_SHA256, b"fyrr-writer-admin-token-comparison-v1")
 }
@@ -259,6 +261,18 @@ async fn patch_namespace(
 }
 
 async fn handle(State(state): State<Arc<AdminState>>, request: Request) -> Response {
+    let mut response = handle_inner(state, request).await;
+    // `Connections::Reader` enforces a 5 s HTTP/1 header read timeout that also
+    // fires on idle keep-alive sockets; close after each response so pooled
+    // clients never send a later non-idempotent POST onto a closed socket.
+    response.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
+    response
+}
+
+async fn handle_inner(state: Arc<AdminState>, request: Request) -> Response {
     let path = request.uri().path().to_owned();
     // `/v1/namespaces/{namespace}` only: `/documents` below it is the write API.
     if let Some(name) = path
@@ -476,7 +490,7 @@ pub(crate) async fn start(
         config: config.clone(),
         operator,
         scim,
-        capacity: Arc::new(Semaphore::new(8)),
+        capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
         keys: write
             .as_ref()
             .map_or_else(PublishedKeys::default, WriteApi::keys),
@@ -485,22 +499,37 @@ pub(crate) async fn start(
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|_| WriterError::AdminListenUnavailable)?;
-    let task = tokio::spawn(async move {
-        let router = Router::new().fallback(handle).with_state(state.clone());
-        // As `axum::serve` served it: only the accept loop is shared.
-        fyrr_reader::listener::serve(
-            "admin",
-            listener,
-            router,
-            fyrr_reader::listener::Connections::Axum,
-            stop,
-        )
-        .await;
-        if let Some(api) = &state.write {
-            api.finish().await;
-        }
-    });
+    let task = tokio::spawn(serve_admin(
+        listener,
+        state,
+        stop,
+        fyrr_reader::listener::DRAIN_TIMEOUT,
+    ));
     Ok(Some(task))
+}
+
+async fn serve_admin(
+    listener: tokio::net::TcpListener,
+    state: Arc<AdminState>,
+    stop: tokio_util::sync::CancellationToken,
+    drain_timeout: std::time::Duration,
+) {
+    let router = Router::new().fallback(handle).with_state(state.clone());
+    fyrr_reader::listener::serve(
+        "admin",
+        listener,
+        router,
+        fyrr_reader::listener::Connections::Reader,
+        stop,
+    )
+    .await;
+    // Detached mutations (`delete_namespace`, `patch_namespace`, `scim::mutate`)
+    // hold `state.capacity` permits after their client disconnects; wait for them
+    // to finish and release their namespace leases, bounded by `drain_timeout`.
+    let _ = tokio::time::timeout(drain_timeout, state.capacity.acquire_many(ADMIN_CAPACITY)).await;
+    if let Some(api) = &state.write {
+        api.finish().await;
+    }
 }
 use object_store::path::Path;
 
@@ -691,5 +720,62 @@ mod tests {
         ] {
             assert_eq!(refused(&config).await, code);
         }
+    }
+
+    /// Shutdown waits for detached mutations holding `state.capacity` permits,
+    /// and still completes once `drain_timeout` elapses if one is stuck.
+    #[tokio::test]
+    async fn admin_shutdown_drains_detached_capacity_permits_until_timeout() {
+        let (config, _root) = crate::lease::tests::local_config("admin-drain");
+        let make_state = || {
+            Arc::new(AdminState {
+                config: config.clone(),
+                operator: token_tag("a-token-of-sixteen-or-more").unwrap(),
+                scim: None,
+                capacity: Arc::new(Semaphore::new(ADMIN_CAPACITY as usize)),
+                write: None,
+                keys: PublishedKeys::default(),
+            })
+        };
+
+        // Detached mutation finishes before the drain timeout: shutdown waits for it.
+        let state = make_state();
+        let permit = state.capacity.clone().try_acquire_owned().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(serve_admin(
+            listener,
+            state,
+            stop.clone(),
+            std::time::Duration::from_secs(5),
+        ));
+        stop.cancel();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !task.is_finished(),
+            "shutdown returned before detached mutation released its permit"
+        );
+        drop(permit);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("shutdown did not finish after detached permit was released")
+            .unwrap();
+
+        // Stuck detached mutation: shutdown terminates once `drain_timeout` elapses.
+        let state = make_state();
+        let _stuck = state.capacity.clone().try_acquire_owned().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(serve_admin(
+            listener,
+            state,
+            stop.clone(),
+            std::time::Duration::from_millis(100),
+        ));
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("shutdown hung past drain timeout on stuck permit")
+            .unwrap();
     }
 }
