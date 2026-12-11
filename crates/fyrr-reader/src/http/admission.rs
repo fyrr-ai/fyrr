@@ -142,12 +142,9 @@ impl Admission {
             .api_keys
             .held(self.store.as_ref(), &self.keys_root)
             .await?;
-        let grant = keys.grant(hash).ok_or(Unauthorized)?;
-        if grant.allows(roles, namespace) {
-            Ok(grant.namespace_prefix.clone())
-        } else {
-            Err(Forbidden)
-        }
+        Ok(crate::auth::check_api_key(&keys, hash, roles, namespace)?
+            .namespace_prefix
+            .clone())
     }
     /// The namespaces `subject` may list: those of the deployment that start
     /// with `prefix` and with the `namespace_prefix` of its key, from one
