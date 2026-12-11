@@ -1,13 +1,14 @@
-# #1211 item 4: `sweep::pass` looks at the deployment's namespaces in batches
-# of 4 concurrent looks (main: one at a time) and keeps the manifests it read
-# for later passes. The first pass reads what main reads, finds the same
-# namespaces due and hands them to the router in listing order.
+# #1211 item 4: `sweep::pass` keeps the manifests it read for later passes,
+# keyed by namespace, incarnation and manifest object; it still reads every
+# `head.json` fresh, one namespace at a time as on main. The first pass reads
+# what main reads, finds the same namespaces due and hands them to the router
+# in listing order.
 #
 # A first service, without maintenance, publishes to six namespaces that were
-# never maintained, more than one batch. The second service's sweep finds every
+# never maintained. The second service's sweep finds every
 # one due at once; their idle runs then maintain them. Every storage request of
-# the second service's life and its log are compared. A warm pass (one GET of
-# `head.json` per namespace instead of two) needs a second pass, one
+# the second service's life and its log are compared. A warm pass (one GET per
+# namespace, `head.json`, instead of head and manifest) needs a second pass, one
 # `VERSION_GRACE` later; `local storage: idle writer` counts it.
 
 [fixture]
