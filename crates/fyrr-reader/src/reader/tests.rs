@@ -1343,6 +1343,17 @@ fn a_principal_check_refuses_what_the_predicate_refuses() {
             );
         }
     }
+    // Mixed-case/whitespace `stdio_user` hashes via `stdio_principal` to match
+    // normalized writer/directory keys.
+    config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+    config.identity.stdio_user = Some("  Alice@Example.TEST ".into());
+    policy.settings.namespace.write_api.as_mut().unwrap().open = false;
+    identity.principals[0].key =
+        crate::storage::hash_principal(&config, "key", "alice@example.test").unwrap();
+    identity.principals[0].tokens = vec![0];
+    let indexed = IndexedIdentity::from(identity);
+    assert!(PreparedReader::principal_tokens(&config, &indexed, &policy, None).is_ok());
+    assert!(PreparedReader::predicate(&config, &indexed, &policy, None).is_ok());
 }
 
 /// The rows a principal holding the tokens `held` may read, by the rule

@@ -101,6 +101,18 @@ pub fn hash_principal(config: &Config, prefix: &str, value: &str) -> Result<Stri
     Hasher::new(config).principal(prefix, value)
 }
 
+/// The principal key of `config.identity.stdio_user`, trimmed and lowercased so
+/// creation, identity rebuilds, and reader authorization all hash the same key
+/// and match case-normalized directory users.
+pub fn stdio_principal(config: &Config) -> Result<Option<String>, StorageError> {
+    config
+        .identity
+        .stdio_user
+        .as_deref()
+        .map(|user| hash_principal(config, "key", &user.trim().to_lowercase()))
+        .transpose()
+}
+
 fn hash_in_domain(
     config: &Config,
     scope: &str,

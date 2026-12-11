@@ -962,16 +962,7 @@ impl PreparedReader {
         if let Some(principal) = self.scope.principal() {
             Ok(principal.to_owned())
         } else {
-            hash_principal(
-                &self.config,
-                "key",
-                self.config
-                    .identity
-                    .stdio_user
-                    .as_deref()
-                    .ok_or(AuthorizationUnavailable)?,
-            )
-            .map_err(ReaderError::from)
+            crate::storage::stdio_principal(&self.config)?.ok_or(AuthorizationUnavailable)
         }
     }
     /// `rows`: as for `request_prologue`.
@@ -1135,15 +1126,7 @@ impl PreparedReader {
         let key = if let Some(key) = principal_key {
             key.to_owned()
         } else {
-            hash_principal(
-                config,
-                "key",
-                config
-                    .identity
-                    .stdio_user
-                    .as_deref()
-                    .ok_or(AuthorizationUnavailable)?,
-            )?
+            crate::storage::stdio_principal(config)?.ok_or(AuthorizationUnavailable)?
         };
         let Some(principal) = identity.principal(&key) else {
             return Err(AuthorizationUnavailable);

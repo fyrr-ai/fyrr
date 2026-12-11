@@ -519,11 +519,15 @@ pub(crate) async fn snapshot_built_at(
         .clone()
         .ok_or(SnapshotUnverified::NotConfigured)?;
     let limit = config.identity.max_snapshot_bytes.as_u64();
+    let max_clock_skew = config.identity.directory.max_clock_skew.as_duration();
     tokio::task::spawn_blocking(move || {
         let bytes = regular_file(&path, limit)?;
-        fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
-            .map(|snapshot| snapshot.built_at)
-            .map_err(|_| SnapshotUnverified::Invalid)
+        let snapshot = fyrr_core::parse_contract::<DirectorySnapshot>(&bytes)
+            .map_err(|_| SnapshotUnverified::Invalid)?;
+        if snapshot.built_at > crate::directory::add_skew(fyrr_core::clock::now(), max_clock_skew) {
+            return Err(SnapshotUnverified::Invalid);
+        }
+        Ok(snapshot.built_at)
     })
     .await
     .unwrap_or(Err(SnapshotUnverified::Unreadable))
@@ -761,16 +765,22 @@ fn keycloak_users(
         let email = raw["email"]
             .as_str()
             .filter(|e| e.len() <= 4096)
-            .map(|e| e.trim().to_lowercase())
-            .filter(|e| corporate(config, e));
-        let (principal, active) = match email {
-            Some(email)
-                if raw["enabled"].as_bool() == Some(true)
-                    && raw["emailVerified"].as_bool() == Some(true) =>
-            {
-                (email, true)
-            }
-            _ => (format!("unmapped-keycloak:{id}"), false),
+            .filter(|e| corporate(config, e))
+            .map(str::to_lowercase);
+        let enabled = raw["enabled"].as_bool() == Some(true);
+        let verified = raw["emailVerified"].as_bool() == Some(true);
+        let (principal, active, aliases) = match email {
+            Some(email) if enabled && verified => (email, true, Vec::new()),
+            // Preserve verified corporate email on a disabled account as an
+            // alias so `DirectoryResolver` still detects collisions with an
+            // active account sharing that email, without colliding on `key`
+            // or `token`.
+            Some(email) if verified => (
+                format!("unmapped-keycloak:{id}"),
+                false,
+                vec![hasher.principal("key", &email)?],
+            ),
+            _ => (format!("unmapped-keycloak:{id}"), false, Vec::new()),
         };
         let key = hasher.principal("key", &principal)?;
         user_keys.insert(id.to_owned(), key.clone());
@@ -778,7 +788,7 @@ fn keycloak_users(
             key,
             token: hasher.principal("tok", &format!("usr:{principal}"))?,
             active,
-            aliases: Vec::new(),
+            aliases,
             subjects: vec![crate::directory::subject_key_with(&hasher, issuer, id)?],
         });
     }
@@ -1478,6 +1488,10 @@ mod tests {
             Err(WriterError::DirectorySnapshotInvalid)
         );
         assert_eq!(
+            snapshot_built_at(&config).await,
+            Err(SnapshotUnverified::Invalid)
+        );
+        assert_eq!(
             pull_until(&config, std::time::Duration::from_secs(5), None).await,
             Err(WriterError::DirectorySnapshotInvalid)
         );
@@ -1505,9 +1519,11 @@ mod tests {
 
         // Within `max_clock_skew`: accepted by both `read_snapshot` and `pull_until`,
         // while the closed gate remains uncleared (`made_at <= copied_at + skew`).
+        // Derive from `now` (`copied_at`) so the assertion never races wall-clock time.
         let mut within = base(&config, "snapshot");
-        within.built_at = fyrr_core::clock::now() + skew - chrono::TimeDelta::seconds(5);
+        within.built_at = now + skew - chrono::TimeDelta::seconds(5);
         std::fs::write(&file, fyrr_core::write_contract(&within)).unwrap();
+        assert_eq!(snapshot_built_at(&config).await, Ok(within.built_at));
         assert_eq!(
             read_snapshot(&config).await.unwrap().built_at,
             within.built_at
@@ -1574,26 +1590,72 @@ mod tests {
             user("u4", "bob@personal.org", true, true),
             user("u5", "bob@personal.org", true, true),
             user("u6", "x@y@example.test", true, true),
+            user("u7", "  grace@example.test ", true, true),
+            user("u8", "Grace@Example.test", true, true),
+            user("u9", "grace@example.test", true, false),
         ];
         let mut snapshot = base(&config, "keycloak");
         let keys = keycloak_users(&config, issuer, &raw, &mut snapshot).unwrap();
         snapshot.validate().unwrap();
-        assert_eq!(keys.len(), 6);
+        assert_eq!(keys.len(), 9);
         let hasher = Hasher::new(&config);
-        assert_eq!(
-            snapshot.users[0].key,
-            hasher.principal("key", "ada@example.test").unwrap()
-        );
+        let ada_key = hasher.principal("key", "ada@example.test").unwrap();
+        let grace_key = hasher.principal("key", "grace@example.test").unwrap();
+        assert_eq!(snapshot.users[0].key, ada_key);
         assert_eq!(
             snapshot.users[0].token,
             hasher.principal("tok", "usr:ada@example.test").unwrap()
         );
         assert!(snapshot.users[0].active);
-        assert!(snapshot.users[1..].iter().all(|u| !u.active));
+        // Disabled account with verified corporate email keeps a unique key/token
+        // and retains the verified email hash as an alias for collision detection.
+        assert!(!snapshot.users[1].active);
+        assert_eq!(snapshot.users[1].aliases, vec![ada_key.clone()]);
+        // Unverified, non-corporate, malformed and whitespace-padded emails stay inactive with no alias.
+        for idx in [2, 3, 4, 5, 6, 8] {
+            assert!(!snapshot.users[idx].active, "idx={idx}");
+            assert!(snapshot.users[idx].aliases.is_empty(), "idx={idx}");
+        }
+        assert!(snapshot.users[7].active);
+        assert_eq!(snapshot.users[7].key, grace_key);
+
+        // Resolver refuses ambiguous verified corporate email shared between active `u1`
+        // and disabled-verified `u2`, while resolving unambiguous `grace@example.test` (`u8`).
+        let active: BTreeSet<&str> = snapshot
+            .users
+            .iter()
+            .filter(|u| u.active)
+            .map(|u| u.key.as_str())
+            .collect();
+        let resolver = crate::directory::DirectoryResolver::new(&snapshot, &active);
+        assert_eq!(
+            resolver
+                .account(
+                    &hasher,
+                    "github",
+                    "gh-ada",
+                    Some("ada@example.test"),
+                    fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            resolver
+                .account(
+                    &hasher,
+                    "github",
+                    "gh-grace",
+                    Some("grace@example.test"),
+                    fyrr_core::connector::EmailVerification::VerifiedCorporate,
+                )
+                .unwrap(),
+            Some(grace_key)
+        );
 
         // Two *active* verified corporate users sharing an email still collide and fail validation.
         let mut duplicate_active = raw;
-        duplicate_active.push(user("u7", "ada@example.test", true, true));
+        duplicate_active.push(user("u10", "ada@example.test", true, true));
         let mut bad = base(&config, "keycloak");
         keycloak_users(&config, issuer, &duplicate_active, &mut bad).unwrap();
         assert!(bad.validate().is_err());
