@@ -319,6 +319,11 @@ pub struct LeaseGuard {
     path: Path,
     lease: Lease,
     ttl: Duration,
+    /// Whether an `object_store::Error::Precondition` on `head.json` is
+    /// guaranteed uncommitted (true for local atomic CAS; false for S3 where
+    /// `object_store` may internally retry a 5xx/504 with the same `If-Match`
+    /// after the first attempt already committed).
+    precondition_is_certain: bool,
     state: Mutex<HeldHead>,
     observed: fyrr_reader::storage::ObservedDurability,
 }
@@ -376,6 +381,10 @@ impl LeaseGuard {
                 object_store::Error::Precondition { .. } => WriterError::CommitterBusy,
                 _ => WriterError::StorageUnavailable,
             })?;
+        let precondition_is_certain = matches!(
+            config.storage.backend(),
+            Some(fyrr_core::config::StorageBackend::Local { .. })
+        );
         // Another process may have held the lease since this one wrote, and
         // written other bytes at a path this one recorded.
         fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config));
@@ -385,6 +394,7 @@ impl LeaseGuard {
             path,
             lease,
             ttl,
+            precondition_is_certain,
             state: Mutex::new(HeldHead {
                 held,
                 status: HeadStatus::Live,
@@ -482,7 +492,9 @@ impl LeaseGuard {
             .await;
         written.map_err(|error| {
             state.status = match error {
-                object_store::Error::Precondition { .. } => HeadStatus::Rejected,
+                object_store::Error::Precondition { .. } if self.precondition_is_certain => {
+                    HeadStatus::Rejected
+                }
                 _ => HeadStatus::Failed,
             };
             telemetry::head_write_failed(stage, &error);
@@ -569,12 +581,17 @@ pub(crate) mod tests;
 mod write_and_with_tests {
     use super::*;
 
-    /// `LeaseGuard::write` distinguishes HTTP 412 `Precondition` (guaranteed
-    /// uncommitted) from ambiguous transport/storage errors.
+    /// `LeaseGuard::write` treats `412 Precondition` as uncommitted only on
+    /// backends without internal PUT retries (local); on S3-like backends and
+    /// for ambiguous errors, `write_uncertain()` remains `true`.
     #[tokio::test]
     async fn precondition_is_not_uncertain_while_other_write_errors_are() {
-        for (precondition, expected_uncertain) in [(true, false), (false, true)] {
-            let (config, root) = tests::local_config(&format!("write-kind-{precondition}"));
+        for (label, precondition, certain_backend, expected_uncertain) in [
+            ("local-412", true, true, false),
+            ("s3-412", true, false, true),
+            ("local-503", false, true, true),
+        ] {
+            let (config, root) = tests::local_config(&format!("write-kind-{label}"));
             let head = tests::put_head(&config).await;
             let mut lease = LeaseGuard::acquire(&config).await.unwrap();
             let store = fyrr_reader::storage::hooked::Hooked::new(lease.store.clone()).on_put(
@@ -592,16 +609,14 @@ mod write_and_with_tests {
                     })
                 },
             );
-            Arc::get_mut(&mut lease).unwrap().store = Arc::new(store);
+            let inner = Arc::get_mut(&mut lease).unwrap();
+            inner.store = Arc::new(store);
+            inner.precondition_is_certain = certain_backend;
             assert_eq!(
                 lease.publish(head).await.err(),
                 Some(WriterError::HeadCasFailed)
             );
-            assert_eq!(
-                lease.write_uncertain().await,
-                expected_uncertain,
-                "precondition={precondition}"
-            );
+            assert_eq!(lease.write_uncertain().await, expected_uncertain, "{label}");
             std::fs::remove_dir_all(root).unwrap();
         }
     }

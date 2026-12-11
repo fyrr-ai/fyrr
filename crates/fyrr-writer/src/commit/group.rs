@@ -197,7 +197,7 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
-    if content_changed {
+    if needs_index_build(content_changed, previous_manifest.as_ref(), config) {
         build_indexes(
             config,
             lease,
@@ -229,6 +229,21 @@ pub(crate) async fn commit_as(
     .lance_version;
     stage(stage_timings, "publication", publication_start);
     Ok(version)
+}
+
+/// Whether a publication must run `build_indexes`: always when fragments
+/// changed or no prior manifest exists, and also when FTS analyzer/position
+/// settings differ from the previous manifest so FTS self-heal is preserved.
+fn needs_index_build(
+    content_changed: bool,
+    previous_manifest: Option<&ContentManifest>,
+    config: &Config,
+) -> bool {
+    content_changed
+        || previous_manifest.is_none_or(|m| {
+            let (built, wanted) = (&m.settings.namespace, &config.namespace.settings);
+            built.analyzer != wanted.analyzer || built.fts_positions != wanted.fts_positions
+        })
 }
 
 /// Publishes the rejections alone, when no content publishes. `unchanged` is the
@@ -692,20 +707,19 @@ mod tests {
         .unwrap();
         let head_v1 = lease.head().await.unwrap();
         let pointer = head_v1.content.as_ref().unwrap();
-        // Mark the previous manifest's FTS setting differently so that if
-        // `build_indexes` were invoked on the policy-only commit it would
-        // rebuild `fts_idx` and advance the Lance dataset version past `v1`.
         let (store, ns) = namespace_store(&config).unwrap();
         let manifest_path = Path::from(format!("{ns}/{}", pointer.manifest));
-        let mut previous: ContentManifest =
+        let previous: ContentManifest =
             fyrr_reader::storage::read_contract(store.as_ref(), &manifest_path)
                 .await
                 .unwrap();
-        previous.settings.namespace.fts_positions = !previous.settings.namespace.fts_positions;
-        store
-            .put(&manifest_path, write_contract(&previous).into())
-            .await
-            .unwrap();
+        assert!(!needs_index_build(false, Some(&previous), &config));
+        assert!(needs_index_build(true, Some(&previous), &config));
+        assert!(needs_index_build(false, None, &config));
+        let mut drifted = previous.clone();
+        drifted.settings.namespace.fts_positions = !drifted.settings.namespace.fts_positions;
+        assert!(needs_index_build(false, Some(&drifted), &config));
+
         config.sources[0].readers = vec!["grp:b".into()];
         let v2 = commit_one(&config, false, &lease, Vec::new(), &mut Outcome::default())
             .await

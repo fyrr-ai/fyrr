@@ -72,7 +72,10 @@ impl Tried {
                 ));
             }
             if manifest.sequence < self.sequence {
-                return Ok(Some(false));
+                // A gap (e.g. from `restore_missing_held` skipping a missing
+                // manifest while keeping its Lance data) means we cannot prove
+                // `self.sequence` was never served: stop early with unknown.
+                return Ok(None);
             }
         }
         Ok(None)
@@ -502,9 +505,9 @@ async fn settle(
         answer(&mut begun, &outcome);
     }
     if let Err(error) = result {
-        // The head may have been written although its answer was lost: the next
-        // try finds out. After any other failure (including a 412 Precondition
-        // miss) nothing was published.
+        // The head may have been written although its answer was lost (or an S3
+        // retry turned a committed 504 into 412): the next try finds out. After
+        // any certain uncommitted failure nothing was published.
         if !uncertain {
             for write in &begun {
                 write.taken.store(false, Ordering::Release);
@@ -519,17 +522,24 @@ async fn settle(
                 write.answer(Err(refused));
             }
         };
-        if !ApiError::from(error).retryable() {
+        if !ApiError::from(error).retryable() || error == WriterError::PublicationSequenceOverflow {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError::OUTCOME_UNKNOWN,
                 false => error.into(),
             });
         }
-        if error.is_storage_unavailable()
-            && let Ok(None) = fyrr_reader::storage::optional_head(config).await
-        {
-            refuse_all(&|_| WriterError::NamespaceChanged.into());
+        if error.is_storage_unavailable() {
+            match fyrr_reader::storage::optional_head(config).await {
+                Ok(None) => refuse_all(&|_| WriterError::NamespaceChanged.into()),
+                Ok(Some(_)) if error == WriterError::Storage(crate::StorageCause::NotFound) => {
+                    refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
+                        true => ApiError::OUTCOME_UNKNOWN,
+                        false => error.into(),
+                    });
+                }
+                _ => {}
+            }
         }
     }
     result
@@ -588,8 +598,9 @@ async fn publish_groups(
             let writes = group.iter().map(|e| e.envelope_id.clone()).collect();
             let result = Box::pin(commit_one(config, false, lease, group, &mut outcome)).await;
             if let Err(error) = result {
-                // No other error is of a head that storage may have taken: a
-                // 412 Precondition miss is guaranteed uncommitted.
+                // No other error is of a head that storage may have taken; on
+                // local storage a 412 Precondition miss is guaranteed uncommitted,
+                // while S3 412 stays uncertain because object_store retries 5xx.
                 if error == WriterError::HeadCasFailed && lease.write_uncertain().await {
                     let tried = Tried {
                         sequence: next_sequence(&head)?,
@@ -1244,7 +1255,68 @@ pub(crate) mod tests {
             writes: Vec::new(),
             outcome: Outcome::default(),
         };
-        assert_eq!(tried.published(&config, &head).await, Ok(Some(false)));
+        assert_eq!(tried.published(&config, &head).await, Ok(None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `PublicationSequenceOverflow` and confirmed missing storage files (with
+    /// `head.json` still readable) fail queued writes immediately rather than
+    /// retrying until `ANSWER_DEADLINE`, while a missing `head.json` still
+    /// answers `namespace_changed`.
+    #[tokio::test]
+    async fn settle_fails_fast_on_sequence_overflow_and_missing_data_files() {
+        let (config, root) = crate::lease::tests::local_config("settle-fail-fast");
+        crate::lease::tests::put_head(&config).await;
+
+        for (error, expected) in [
+            (
+                WriterError::PublicationSequenceOverflow,
+                ApiError::UNAVAILABLE,
+            ),
+            (
+                WriterError::Storage(crate::StorageCause::NotFound),
+                ApiError::UNAVAILABLE,
+            ),
+        ] {
+            let (writes, mut queue) = Queue::new();
+            let (w, mut answer) = write(&config, "inc-1");
+            assert!(writes.send(w).is_ok());
+            queue.take_in();
+            let _ = settle(
+                &config,
+                &config.namespace.name,
+                &mut queue,
+                Vec::new(),
+                None,
+                false,
+                Err(error),
+            )
+            .await;
+            assert_eq!(answer.try_recv().unwrap().unwrap_err(), expected);
+            assert!(queue.waiting.is_empty());
+        }
+
+        // Remove head.json: missing head still maps to `namespace_changed`.
+        std::fs::remove_file(root.join("namespaces/settle-fail-fast/head.json")).unwrap();
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, "inc-1");
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let _ = settle(
+            &config,
+            &config.namespace.name,
+            &mut queue,
+            Vec::new(),
+            None,
+            false,
+            Err(WriterError::Storage(crate::StorageCause::NotFound)),
+        )
+        .await;
+        assert_eq!(
+            answer.try_recv().unwrap().unwrap_err(),
+            WriterError::NamespaceChanged.into()
+        );
+        assert!(queue.waiting.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

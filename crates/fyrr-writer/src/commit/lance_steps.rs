@@ -111,33 +111,43 @@ pub(crate) async fn record_transaction(
     Ok(())
 }
 
-/// Whether `error` (or a carried source error) reports a missing dataset, object
-/// or file, so callers can detect deleted namespaces or staged files without
-/// retrying until their deadline.
-pub(crate) fn is_not_found(error: &lance::Error) -> bool {
-    if crate::StorageCause::of_dataset(error) == crate::StorageCause::NotFound {
-        return true;
-    }
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
-    while let Some(current) = source {
-        if let Some(err) = current.downcast_ref::<lance::Error>()
-            && crate::StorageCause::of_dataset(err) == crate::StorageCause::NotFound
+fn is_not_found_cause(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(lance_err) = err.downcast_ref::<lance::Error>() {
+            return is_not_found(lance_err);
+        }
+        if let Some(store_err) = err.downcast_ref::<object_store::Error>()
+            && matches!(store_err, object_store::Error::NotFound { .. })
         {
             return true;
         }
-        if let Some(err) = current.downcast_ref::<object_store::Error>()
-            && crate::StorageCause::of(err) == crate::StorageCause::NotFound
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && io_err.kind() == std::io::ErrorKind::NotFound
         {
             return true;
         }
-        if let Some(err) = current.downcast_ref::<std::io::Error>()
-            && err.kind() == std::io::ErrorKind::NotFound
-        {
-            return true;
-        }
-        source = current.source();
+        current = err.source();
     }
     false
+}
+
+/// Whether `error` (or a carried source error) reports a missing dataset or
+/// storage object/file, excluding ambiguous commit-status errors and logical
+/// Lance lookup misses (`IndexNotFound`, `VersionNotFound`, `RefNotFound`).
+pub(crate) fn is_not_found(error: &lance::Error) -> bool {
+    if error.is_commit_status_unknown() {
+        return false;
+    }
+    match error {
+        lance::Error::DatasetNotFound { .. } | lance::Error::NotFound { .. } => true,
+        lance::Error::IO { source, .. } => is_not_found_cause(source.as_ref()),
+        lance::Error::Wrapped { error, .. } | lance::Error::External { source: error } => {
+            is_not_found_cause(error.as_ref())
+        }
+        lance::Error::Shared { source } => is_not_found(source),
+        _ => std::error::Error::source(error).is_some_and(is_not_found_cause),
+    }
 }
 
 pub(crate) async fn native_step<T>(
@@ -211,6 +221,36 @@ mod tests {
             native_step(
                 &lease,
                 async { Err::<(), _>(generic) },
+                WriterError::NativeUpdateFailed
+            )
+            .await
+            .err(),
+            Some(WriterError::NativeUpdateFailed)
+        );
+        // Logical Lance lookup misses (`IndexNotFound`) and ambiguous
+        // `CommitStatusUnknown` wrapping a `NotFound` must keep the stage error.
+        let index_missing = lance::Error::index_not_found("fts_idx");
+        assert_eq!(
+            native_step(
+                &lease,
+                async { Err::<(), _>(index_missing) },
+                WriterError::IndexBuildFailed
+            )
+            .await
+            .err(),
+            Some(WriterError::IndexBuildFailed)
+        );
+        let commit_unknown = lance::Error::commit_status_unknown_source(
+            2,
+            Box::new(object_store::Error::NotFound {
+                path: "2.manifest".into(),
+                source: "gone".into(),
+            }),
+        );
+        assert_eq!(
+            native_step(
+                &lease,
+                async { Err::<(), _>(commit_unknown) },
                 WriterError::NativeUpdateFailed
             )
             .await
