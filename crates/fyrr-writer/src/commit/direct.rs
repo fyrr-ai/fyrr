@@ -71,6 +71,12 @@ impl Tried {
                     (holder, epoch) == (&self.lease.holder, &self.lease.epoch),
                 ));
             }
+            if manifest.sequence < self.sequence {
+                // A gap (e.g. from `restore_missing_held` skipping a missing
+                // manifest while keeping its Lance data) means we cannot prove
+                // `self.sequence` was never served: stop early with unknown.
+                return Ok(None);
+            }
         }
         Ok(None)
     }
@@ -456,17 +462,19 @@ pub(crate) async fn direct(
     let until = if one_group { since } else { turn };
     let mut begun = Vec::new();
     let mut published = None;
+    let mut uncertain = false;
     let result = match held {
         Ok(held) => {
             held.with(|lease| {
-                let (queue, begun, published) = (&mut *queue, &mut begun, &mut published);
+                let (queue, begun, published, uncertain) =
+                    (&mut *queue, &mut begun, &mut published, &mut uncertain);
                 async move {
                     let groups = Groups {
                         until,
                         stop,
                         contended,
                     };
-                    publish_groups(config, &lease, queue, begun, published, groups).await
+                    publish_groups(config, &lease, queue, begun, published, uncertain, groups).await
                 }
             })
             .await
@@ -477,13 +485,30 @@ pub(crate) async fn direct(
         let asked = Asked::new(config, &queue.wake, queue.also.as_ref());
         queue.asked.insert(name.clone(), asked);
     }
-    // Published is published, also when the lease could not be given back.
+    settle(config, name, queue, begun, published, uncertain, result).await
+}
+
+/// Settles `begun` and remaining waiting writes for `name` after a `direct`
+/// attempt: published writes are answered first, and if `result` failed any
+/// unbegun or remaining writes still receive retry/refusal cleanup.
+async fn settle(
+    config: &Config,
+    name: &str,
+    queue: &mut Queue,
+    mut begun: Vec<Write>,
+    published: Option<Outcome>,
+    uncertain: bool,
+    result: Result<Tick>,
+) -> Result<Tick> {
+    // Published is published, also when a follow-up step or release fails.
     if let Some(outcome) = published {
         answer(&mut begun, &outcome);
-    } else if let Err(error) = result {
-        // The head may have been written although its answer was lost: the next
-        // try finds out. After any other failure nothing was published.
-        if error != WriterError::HeadCasFailed {
+    }
+    if let Err(error) = result {
+        // The head may have been written although its answer was lost (or an S3
+        // retry turned a committed 504 into 412): the next try finds out. After
+        // any certain uncommitted failure nothing was published.
+        if !uncertain {
             for write in &begun {
                 write.taken.store(false, Ordering::Release);
             }
@@ -497,17 +522,24 @@ pub(crate) async fn direct(
                 write.answer(Err(refused));
             }
         };
-        if !ApiError::from(error).retryable() {
+        if !ApiError::from(error).retryable() || error == WriterError::PublicationSequenceOverflow {
             // The head of an earlier try may hold one that is still taken.
             refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
                 true => ApiError::OUTCOME_UNKNOWN,
                 false => error.into(),
             });
         }
-        if error.is_storage_unavailable()
-            && let Ok(None) = fyrr_reader::storage::optional_head(config).await
-        {
-            refuse_all(&|_| WriterError::NamespaceChanged.into());
+        if error.is_storage_unavailable() {
+            match fyrr_reader::storage::optional_head(config).await {
+                Ok(None) => refuse_all(&|_| WriterError::NamespaceChanged.into()),
+                Ok(Some(_)) if error == WriterError::Storage(crate::StorageCause::NotFound) => {
+                    refuse_all(&|write| match write.taken.load(Ordering::Acquire) {
+                        true => ApiError::OUTCOME_UNKNOWN,
+                        false => error.into(),
+                    });
+                }
+                _ => {}
+            }
         }
     }
     result
@@ -533,6 +565,7 @@ async fn publish_groups(
     queue: &mut Queue,
     begun: &mut Vec<Write>,
     published: &mut Option<Outcome>,
+    uncertain: &mut bool,
     Groups {
         until,
         stop,
@@ -565,8 +598,10 @@ async fn publish_groups(
             let writes = group.iter().map(|e| e.envelope_id.clone()).collect();
             let result = Box::pin(commit_one(config, false, lease, group, &mut outcome)).await;
             if let Err(error) = result {
-                // No other error is of a head that storage may have taken.
-                if error == WriterError::HeadCasFailed {
+                // No other error is of a head that storage may have taken; on
+                // local storage a 412 Precondition miss is guaranteed uncommitted,
+                // while S3 412 stays uncertain because object_store retries 5xx.
+                if error == WriterError::HeadCasFailed && lease.write_uncertain().await {
                     let tried = Tried {
                         sequence: next_sequence(&head)?,
                         lease: lease.holder().clone(),
@@ -574,6 +609,7 @@ async fn publish_groups(
                         outcome,
                     };
                     queue.tried.insert(config.namespace.name.clone(), tried);
+                    *uncertain = true;
                 }
                 return Err(error);
             }
@@ -638,23 +674,31 @@ async fn group(
         {
             break;
         }
+        if queue.waiting[at].reply.is_closed() {
+            queue.waiting.remove(at);
+            continue;
+        }
+        if queue.waiting[at].incarnation != head.incarnation {
+            let write = queue.waiting.remove(at);
+            write.answer(Err(WriterError::NamespaceChanged.into()));
+            continue;
+        }
+        if read_only {
+            let write = queue.waiting.remove(at);
+            write.answer(Err(WriterError::NamespaceReadOnly.into()));
+            continue;
+        }
+        let mut envelope = queue.waiting[at].envelope.clone();
+        in_order(&mut envelope, sequence, envelopes.len())?;
+        envelope.base_head.clone_from(&base_head);
         let write = queue.waiting.remove(at);
         // A request gives up the other way round: one of the two sees the other.
         write.taken.swap(true, Ordering::AcqRel);
         if write.reply.is_closed() {
             continue;
         }
-        if write.incarnation != head.incarnation {
-            write.answer(Err(WriterError::NamespaceChanged.into()));
-        } else if read_only {
-            write.answer(Err(WriterError::NamespaceReadOnly.into()));
-        } else {
-            let mut envelope = write.envelope.clone();
-            in_order(&mut envelope, sequence, envelopes.len())?;
-            envelope.base_head.clone_from(&base_head);
-            envelopes.push(envelope);
-            begun.push(write);
-        }
+        envelopes.push(envelope);
+        begun.push(write);
     }
     Ok(envelopes)
 }
@@ -670,10 +714,10 @@ fn next_sequence(head: &ServingHead) -> Result<u64> {
 /// document is written only by a later one than what it holds, and publication
 /// sequences only grow, whichever process holds the lease.
 fn in_order(envelope: &mut PreparedEnvelope, sequence: u64, at: usize) -> Result<()> {
-    let order = u32::try_from(sequence)
-        .ok()
-        .and_then(|sequence| i64::try_from((u64::from(sequence) << 32) | at as u64).ok())
-        .ok_or(WriterError::PublicationSequenceOverflow)?;
+    let sequence = u32::try_from(sequence).map_err(|_| WriterError::PublicationSequenceOverflow)?;
+    let at = u32::try_from(at).map_err(|_| WriterError::PublicationSequenceOverflow)?;
+    let order = i64::try_from((u64::from(sequence) << 32) | u64::from(at))
+        .map_err(|_| WriterError::PublicationSequenceOverflow)?;
     envelope.sequence = order.unsigned_abs();
     // The wait for the lease is not the envelope's age.
     envelope.created_at = fyrr_core::clock::now();
@@ -1133,5 +1177,203 @@ pub(crate) mod tests {
             WriterError::PublicationSequenceOverflow
         );
         in_order(&mut write, (1 << 31) - 1, 0).unwrap();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            in_order(&mut write, 1, (u32::MAX as usize) + 1).unwrap_err(),
+            WriterError::PublicationSequenceOverflow
+        );
+    }
+
+    /// An `in_order` overflow leaves the write in `queue.waiting` with
+    /// `taken == false`, rather than dropping it as `outcome_unknown`.
+    #[tokio::test]
+    async fn group_leaves_write_untaken_and_queued_when_in_order_fails() {
+        let (config, _) = crate::lease::tests::local_config("in-order-overflow");
+        let mut head: ServingHead = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/serving-head/head.json"
+        ))
+        .unwrap();
+        head.namespace = config.namespace.name.clone();
+        head.content.as_mut().unwrap().sequence = (1 << 31) - 1;
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, &head.incarnation);
+        let taken = w.taken.clone();
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let mut begun = Vec::new();
+        let result = group(&config, &head, false, &mut queue, &mut begun).await;
+        assert_eq!(result.err(), Some(WriterError::PublicationSequenceOverflow));
+        assert!(begun.is_empty());
+        assert_eq!(queue.waiting.len(), 1);
+        assert!(!taken.load(Ordering::Acquire));
+        assert!(answer.try_recv().is_err());
+    }
+
+    /// `Tried::published` stops walking the manifest chain as soon as
+    /// `manifest.sequence < self.sequence`.
+    #[tokio::test]
+    async fn tried_published_stops_once_manifest_sequence_falls_below_target() {
+        let (config, root) = crate::lease::tests::local_config("tried-early-stop");
+        let (store, ns) = namespace_store(&config).unwrap();
+        let base: ContentManifest = serde_json::from_str(include_str!(
+            "../../../../fixtures/contracts/content-manifest/manifest.json"
+        ))
+        .unwrap();
+        // Sequence 5 points to sequence 3, which points to missing `pub-...02`.
+        let pub_id = |n: u8| format!("pub-{:032x}", n);
+        let mut m3 = base.clone();
+        m3.namespace = config.namespace.name.clone();
+        m3.publication_id = pub_id(3);
+        m3.sequence = 3;
+        m3.previous_publication_id = Some(pub_id(2));
+        let mut m5 = base;
+        m5.namespace = config.namespace.name.clone();
+        m5.publication_id = pub_id(5);
+        m5.sequence = 5;
+        m5.previous_publication_id = Some(pub_id(3));
+        for manifest in [&m3, &m5] {
+            let path = Path::from(format!(
+                "{ns}/publications/{}.json",
+                manifest.publication_id
+            ));
+            store
+                .put(&path, write_contract(manifest).into())
+                .await
+                .unwrap();
+        }
+        let mut head = crate::lease::tests::put_head(&config).await;
+        head.content = Some(ContentPointer {
+            publication_id: m5.publication_id.clone(),
+            sequence: 5,
+            lance_version: 5,
+            manifest: format!("publications/{}.json", m5.publication_id),
+            committed_at: fyrr_core::clock::now(),
+        });
+        let tried = Tried {
+            sequence: 4,
+            lease: crate::lease::new_lease(None, fyrr_core::clock::now(), TURN, b"stop").unwrap(),
+            writes: Vec::new(),
+            outcome: Outcome::default(),
+        };
+        assert_eq!(tried.published(&config, &head).await, Ok(None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `PublicationSequenceOverflow` and confirmed missing storage files (with
+    /// `head.json` still readable) fail queued writes immediately rather than
+    /// retrying until `ANSWER_DEADLINE`, while a missing `head.json` still
+    /// answers `namespace_changed`.
+    #[tokio::test]
+    async fn settle_fails_fast_on_sequence_overflow_and_missing_data_files() {
+        let (config, root) = crate::lease::tests::local_config("settle-fail-fast");
+        crate::lease::tests::put_head(&config).await;
+
+        for (error, expected) in [
+            (
+                WriterError::PublicationSequenceOverflow,
+                ApiError::UNAVAILABLE,
+            ),
+            (
+                WriterError::Storage(crate::StorageCause::NotFound),
+                ApiError::UNAVAILABLE,
+            ),
+        ] {
+            let (writes, mut queue) = Queue::new();
+            let (w, mut answer) = write(&config, "inc-1");
+            assert!(writes.send(w).is_ok());
+            queue.take_in();
+            let _ = settle(
+                &config,
+                &config.namespace.name,
+                &mut queue,
+                Vec::new(),
+                None,
+                false,
+                Err(error),
+            )
+            .await;
+            assert_eq!(answer.try_recv().unwrap().unwrap_err(), expected);
+            assert!(queue.waiting.is_empty());
+        }
+
+        // Remove head.json: missing head still maps to `namespace_changed`.
+        std::fs::remove_file(root.join("namespaces/settle-fail-fast/head.json")).unwrap();
+        let (writes, mut queue) = Queue::new();
+        let (w, mut answer) = write(&config, "inc-1");
+        assert!(writes.send(w).is_ok());
+        queue.take_in();
+        let _ = settle(
+            &config,
+            &config.namespace.name,
+            &mut queue,
+            Vec::new(),
+            None,
+            false,
+            Err(WriterError::Storage(crate::StorageCause::NotFound)),
+        )
+        .await;
+        assert_eq!(
+            answer.try_recv().unwrap().unwrap_err(),
+            WriterError::NamespaceChanged.into()
+        );
+        assert!(queue.waiting.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// When a group published (`published.is_some()`) and a subsequent step
+    /// fails (`result.is_err()`), published writes get their answer AND
+    /// remaining writes in `queue.waiting` still receive error cleanup.
+    #[tokio::test]
+    async fn settle_answers_published_and_cleans_up_remaining_waiting_writes() {
+        let (config, _) = crate::lease::tests::local_config("settle-both");
+        let (writes, mut queue) = Queue::new();
+        let (published_write, mut published_answer) = write(&config, "inc-1");
+        let (waiting_write, mut waiting_answer) = write(&config, "inc-1");
+        assert!(writes.send(waiting_write).is_ok());
+        queue.take_in();
+        let outcome = Outcome::default();
+        let result = settle(
+            &config,
+            &config.namespace.name,
+            &mut queue,
+            vec![published_write],
+            Some(outcome),
+            false,
+            Err(WriterError::NewerReleaseRequired),
+        )
+        .await;
+        assert_eq!(result.err(), Some(WriterError::NewerReleaseRequired));
+        assert!(published_answer.try_recv().unwrap().is_ok());
+        assert_eq!(
+            waiting_answer.try_recv().unwrap().unwrap_err(),
+            ApiError::NEWER_RELEASE_REQUIRED
+        );
+        assert!(queue.waiting.is_empty());
+    }
+
+    /// A guaranteed uncommitted `412 Precondition` failure resets `taken` and
+    /// does not record `Tried`, unlike an ambiguous write error.
+    #[tokio::test]
+    async fn settle_resets_taken_on_certain_precondition_failure_and_keeps_on_uncertain() {
+        let (config, _) = crate::lease::tests::local_config("settle-uncertain");
+        for (uncertain, expected_taken) in [(false, false), (true, true)] {
+            let (_writes, mut queue) = Queue::new();
+            let (w, _answer) = write(&config, "inc-1");
+            w.taken.store(true, Ordering::Release);
+            let taken = w.taken.clone();
+            let result = settle(
+                &config,
+                &config.namespace.name,
+                &mut queue,
+                vec![w],
+                None,
+                uncertain,
+                Err(WriterError::HeadCasFailed),
+            )
+            .await;
+            assert_eq!(result.err(), Some(WriterError::HeadCasFailed));
+            assert_eq!(taken.load(Ordering::Acquire), expected_taken);
+            assert_eq!(queue.waiting.len(), 1);
+        }
     }
 }

@@ -93,6 +93,15 @@ pub(crate) fn check_table(payload: &ContentPayload, dataset: Option<&Dataset>) -
     }
     Ok(())
 }
+fn scan_error(error: lance::Error, envelope: &PreparedEnvelope, retry: bool) -> WriterError {
+    // Bound just now and gone: deleted, as `verify_files` judges it.
+    if crate::commit::is_not_found(&error) {
+        WriterError::ChangedRowsInvalid
+    } else {
+        unread(envelope, retry)
+    }
+}
+
 /// The staged rows of `payload`, read when the commit applies an envelope it
 /// accepted: its files are bound by digest again right before the scan, so
 /// that a file changed or gone since its acceptance refuses the envelope.
@@ -115,11 +124,7 @@ async fn fragment_rows(
         .with_fragments(fragments)
         .try_into_batch()
         .await
-        .map_err(|error| match error {
-            // Bound just now and gone: deleted, as `verify_files` judges it.
-            lance::Error::NotFound { .. } if retry => WriterError::ChangedRowsInvalid,
-            _ => unread(envelope, retry),
-        })
+        .map_err(|error| scan_error(error, envelope, retry))
 }
 
 /// The exact prepared fragments, including undeclared rows, are checked on both publication paths.
@@ -307,5 +312,60 @@ mod tests {
             assert_eq!(reads_only(&fragment, &bound), staged, "{name:?}");
         }
         assert_eq!(staged_name("a.lance"), None);
+    }
+
+    /// A staged fragment file deleted before Lance scans it is refused as
+    /// `ChangedRowsInvalid` even for API writes (`retry == false`), while
+    /// non-not-found storage failures remain `StorageUnavailable`.
+    #[tokio::test]
+    async fn deleted_staged_fragment_scan_refuses_api_write_instead_of_retrying() {
+        use arrow_array::{RecordBatchIterator, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let (config, root) = crate::lease::tests::local_config("staged-scan-gone");
+        std::fs::create_dir_all(&root).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))])
+                .unwrap();
+        let uri = root.join("rows.lance");
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            uri.to_str().unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+        let fragment =
+            lance::dataset::fragment::write::FragmentCreateBuilder::new(uri.to_str().unwrap())
+                .write(RecordBatchIterator::new([Ok(batch)], schema), None)
+                .await
+                .unwrap();
+        for file in &fragment.files {
+            std::fs::remove_file(uri.join("data").join(&file.path)).unwrap();
+        }
+        let real_error = dataset
+            .scan()
+            .with_fragments(vec![fragment])
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        let api_envelope = crate::commit::direct::tests::envelope(&config);
+        assert_eq!(
+            scan_error(real_error, &api_envelope, false),
+            WriterError::ChangedRowsInvalid
+        );
+        let denied = lance::Error::External {
+            source: Box::new(object_store::Error::PermissionDenied {
+                path: "x".into(),
+                source: "denied".into(),
+            }),
+        };
+        assert_eq!(
+            scan_error(denied, &api_envelope, false),
+            WriterError::StorageUnavailable
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
