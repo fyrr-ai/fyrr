@@ -30,6 +30,8 @@ pub mod publication;
 pub mod schemas;
 pub mod secret;
 #[cfg(any(test, feature = "test-clock", feature = "testgen"))]
+pub mod sim;
+#[cfg(any(test, feature = "test-clock", feature = "testgen"))]
 pub mod testgen;
 pub mod units;
 pub mod version;

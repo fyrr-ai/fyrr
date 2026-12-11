@@ -222,11 +222,11 @@ struct HeldHead {
 /// The head with no live lease on it, as this build writes it, and the version a
 /// write must replace.
 #[allow(clippy::print_stderr)]
-async fn free_head(
-    config: &Config,
+async fn free_head_on(
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+    namespace: &str,
 ) -> Result<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)> {
-    let (store, root) = namespace_store(config)?;
-    let path = root.join("head.json");
     let object = store.get(&path).await?;
     let expected = version_of(&object.meta);
     let mut head: ServingHead = fyrr_reader::storage::parse_stored(
@@ -234,7 +234,7 @@ async fn free_head(
         StorageError::PublicationInvalid,
     )?;
     head.schema_version = rewritten::<ServingHead>(head.schema_version)?;
-    if head.namespace != config.namespace.name {
+    if head.namespace != namespace {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
     if let Some(lease) = &head.lease
@@ -254,6 +254,13 @@ async fn free_head(
         return Err(WriterError::CommitterBusy);
     }
     Ok((store, path, expected, head))
+}
+
+async fn free_head(
+    config: &Config,
+) -> Result<(Arc<dyn ObjectStore>, Path, UpdateVersion, ServingHead)> {
+    let (store, root) = namespace_store(config)?;
+    free_head_on(store, root.join("head.json"), &config.namespace.name).await
 }
 
 /// A lease that is renewed until it is released.
@@ -376,17 +383,23 @@ impl LeaseGuard {
         Ok(free_head(config).await?.3)
     }
 
-    pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
-        // Before the lease is taken: a failure after it would leave it held.
-        let observed = fyrr_reader::storage::observed_durability(config)?;
-        let (store, path, expected, mut head) = free_head(config).await?;
+    #[allow(clippy::too_many_arguments)]
+    async fn acquire_on(
+        store: Arc<dyn ObjectStore>,
+        path: Path,
+        namespace: &str,
+        observed: fyrr_reader::storage::ObservedDurability,
+        ttl: Duration,
+        precondition_is_certain: bool,
+        holder_tag: &str,
+    ) -> Result<Arc<Self>> {
+        let (store, path, expected, mut head) = free_head_on(store, path, namespace).await?;
         let now = fyrr_core::clock::now();
-        let ttl = fyrr_reader::storage::lease_ttl();
         let lease = new_lease(
             head.lease.as_ref(),
             now,
             ttl,
-            format!("{}:{}:{now:?}", config.namespace.name, std::process::id()).as_bytes(),
+            format!("{holder_tag}:{now:?}").as_bytes(),
         )?;
         head.lease = Some(lease.clone());
         let mode = PutMode::Update(expected);
@@ -396,13 +409,6 @@ impl LeaseGuard {
                 object_store::Error::Precondition { .. } => WriterError::CommitterBusy,
                 _ => WriterError::StorageUnavailable,
             })?;
-        let precondition_is_certain = matches!(
-            config.storage.backend(),
-            Some(fyrr_core::config::StorageBackend::Local { .. })
-        );
-        // Another process may have held the lease since this one wrote, and
-        // written other bytes at a path this one recorded.
-        fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config));
         Ok(Arc::new(Self {
             observed,
             store,
@@ -416,6 +422,32 @@ impl LeaseGuard {
                 published: false,
             }),
         }))
+    }
+
+    pub async fn acquire(config: &Config) -> Result<Arc<Self>> {
+        // Before the lease is taken: a failure after it would leave it held.
+        let observed = fyrr_reader::storage::observed_durability(config)?;
+        let (store, root) = namespace_store(config)?;
+        let ttl = fyrr_reader::storage::lease_ttl();
+        let precondition_is_certain = matches!(
+            config.storage.backend(),
+            Some(fyrr_core::config::StorageBackend::Local { .. })
+        );
+        let holder_tag = format!("{}:{}", config.namespace.name, std::process::id());
+        let guard = Self::acquire_on(
+            store,
+            root.join("head.json"),
+            &config.namespace.name,
+            observed,
+            ttl,
+            precondition_is_certain,
+            &holder_tag,
+        )
+        .await?;
+        // Another process may have held the lease since this one wrote, and
+        // written other bytes at a path this one recorded.
+        fyrr_reader::storage::written::forget(&fyrr_reader::storage::dataset_uri(config));
+        Ok(guard)
     }
 
     pub(crate) fn holder(&self) -> &Lease {
@@ -543,25 +575,27 @@ impl LeaseGuard {
         }
     }
 
+    async fn renew_once(&self) -> bool {
+        let mut state = self.state.lock().await;
+        if state.status != HeadStatus::Live {
+            return false;
+        }
+        let (store, path, ttl) = (self.store.as_ref(), &self.path, self.ttl);
+        let renewed = state.held.live(ttl)
+            && (state.held.renew(store, path, ttl).await)
+                .inspect_err(|e| telemetry::head_write_failed(HeadWriteStage::Renew, e))
+                .is_ok();
+        if !renewed {
+            state.status = HeadStatus::Failed;
+        }
+        renewed
+    }
+
     pub(crate) fn keepalive(self: &Arc<Self>) -> Renewal {
         let guard = self.clone();
         Renewal::spawn(guard.ttl / 3, move || {
             let guard = guard.clone();
-            async move {
-                let mut state = guard.state.lock().await;
-                if state.status != HeadStatus::Live {
-                    return false;
-                }
-                let (store, path, ttl) = (guard.store.as_ref(), &guard.path, guard.ttl);
-                let renewed = state.held.live(ttl)
-                    && (state.held.renew(store, path, ttl).await)
-                        .inspect_err(|e| telemetry::head_write_failed(HeadWriteStage::Renew, e))
-                        .is_ok();
-                if !renewed {
-                    state.status = HeadStatus::Failed;
-                }
-                renewed
-            }
+            async move { guard.renew_once().await }
         })
     }
 
@@ -593,6 +627,8 @@ impl LeaseGuard {
     }
 }
 
+#[cfg(test)]
+mod sim_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

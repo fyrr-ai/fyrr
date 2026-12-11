@@ -57,9 +57,11 @@ pub(crate) enum Chain {
 /// which may hold a removal; members wait on nothing.
 pub(crate) fn classify(envelope: &impl Link, facts: &Facts) -> State {
     let (id, source, kind) = (envelope.id(), envelope.source_id(), envelope.kind());
+    if facts.retired.contains_key(source) {
+        return State::Pending;
+    }
     let chain = |kind| facts.chains.get(&(source.to_owned(), kind));
     let own = match chain(kind) {
-        _ if facts.retired.contains_key(source) => State::Pending,
         Some(Chain::Whole { ids, .. }) if ids.contains(id) => State::Pending,
         Some(Chain::Whole { generation, .. }) if envelope.lease_generation() < *generation => {
             State::Dead
@@ -490,3 +492,7 @@ pub(crate) async fn delivered_since_read(
     }
     Ok(delivered)
 }
+
+#[cfg(test)]
+#[path = "chain_sim_tests.rs"]
+mod sim_tests;

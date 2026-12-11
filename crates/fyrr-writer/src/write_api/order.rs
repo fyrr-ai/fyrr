@@ -268,3 +268,7 @@ mod tests {
         assert!(order.lock().waiting.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "order_sim_tests.rs"]
+mod sim_tests;
