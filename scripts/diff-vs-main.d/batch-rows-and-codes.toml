@@ -9,10 +9,6 @@
 # permissions header of two documents with 9,600 readers each is longer than a
 # batch holds.
 
-[[expect]]
-match = '^commit \| (request GET ok cursors/incremental-members\.json: 2 -> 4|requests by kind GET cursors: 10 -> 12)$'
-why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
-
 [fixture]
 documents = 2
 # A batch holds 200 KiB, about the least a group may hold: a header of two

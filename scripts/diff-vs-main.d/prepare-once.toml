@@ -13,10 +13,6 @@
 # checks.) What is
 # staged, quarantined and published, and the requests that do it, must be main's.
 
-[[expect]]
-match = '^(commit \| (request GET ok cursors/incremental-members\.json: 3 -> 5|requests by kind GET cursors: 13 -> 15)|commit the changes \| (request GET ok cursors/incremental-members\.json: 0 -> 2|requests by kind GET cursors: 4 -> 6))$'
-why = "pending content/permissions of a members-enabled source now verify `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
-
 [fixture]
 documents = 2
 # Ten rows to a page (and ten documents to a batch): the batch's thirteen

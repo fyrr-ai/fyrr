@@ -111,6 +111,13 @@ pub(crate) async fn verify_publication(
             _ => {}
         }
     }
+    for (source_id, root_id) in &written.deleted {
+        named
+            .entry(source_id.as_str())
+            .or_default()
+            .entry(root_id.as_str())
+            .or_default();
+    }
     for (source_id, named) in named {
         let marker_source = state_source(source_id);
         let roots: Vec<_> = named.keys().map(|root| (*root).to_owned()).collect();
@@ -473,6 +480,14 @@ mod tests {
             .await,
             None
         );
+
+        // Filter-only delete (in `written.deleted` without a named envelope document,
+        // e.g. `delete_where`) is still scanned and fails when its tombstone is missing.
+        assert_eq!(
+            verify(&still_live, &[], &written_deleted).await,
+            Some(WriterError::TombstoneInvalid)
+        );
+        assert_eq!(verify(&tombstone, &[], &written_deleted).await, None);
 
         // Delete superseded by an actually applied later Replace (`written.rows` set,
         // `written.deleted` cleared) passes.

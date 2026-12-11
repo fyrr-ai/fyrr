@@ -597,6 +597,7 @@ pub(crate) struct Running {
     group_stopped: bool,
     group_killed: bool,
     reaped: bool,
+    exit_status: Option<ExitStatus>,
     cleaned: bool,
     kill_at: Instant,
     deadline: Instant,
@@ -635,6 +636,7 @@ impl Running {
             group_stopped: false,
             group_killed: false,
             reaped: false,
+            exit_status: None,
             cleaned: false,
             kill_at,
             deadline,
@@ -712,11 +714,7 @@ impl Running {
         Ok(None)
     }
 
-    fn finish_exited(&mut self) -> io::Result<Outcome> {
-        self.drain()?;
-        // Clean up any surviving process-group members or descendants even
-        // after exit (e.g. worker died via SIGKILL/OOM before WorkerCleanup).
-        let status = self.cleanup_and_reap()?;
+    fn exited_outcome(&mut self, status: ExitStatus) -> io::Result<Outcome> {
         if self.invalid {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -726,6 +724,14 @@ impl Running {
             std::mem::take(&mut self.result)
         };
         Ok(Outcome::Exited { status, result })
+    }
+
+    fn finish_exited(&mut self) -> io::Result<Outcome> {
+        self.drain()?;
+        // Clean up any surviving process-group members or descendants even
+        // after exit (e.g. worker died via SIGKILL/OOM before WorkerCleanup).
+        let status = self.cleanup_and_reap()?;
+        self.exited_outcome(status)
     }
 
     /// Stops the process group at `kill_at` and re-checks whether the worker
@@ -738,6 +744,15 @@ impl Running {
             return self.finish_exited();
         }
         self.cleanup()?;
+        // If the worker finished naturally between `child_exited_unreaped` and
+        // `SIGKILL`, the kernel keeps its exit code (`code().is_some()`),
+        // whereas our `SIGKILL` leaves `code() == None`.
+        if let Some(status) = self.exit_status
+            && status.code().is_some()
+        {
+            self.drain()?;
+            return self.exited_outcome(status);
+        }
         Ok(Outcome::TimedOut(self.timeout))
     }
 
@@ -798,6 +813,7 @@ impl Running {
         let status = match self.child.try_wait()? {
             Some(status) => {
                 self.reaped = true;
+                self.exit_status = Some(status);
                 status
             }
             None => {
@@ -805,6 +821,7 @@ impl Running {
                 loop {
                     if let Some(status) = self.child.try_wait()? {
                         self.reaped = true;
+                        self.exit_status = Some(status);
                         break status;
                     }
                     if Instant::now() >= self.deadline {
@@ -833,8 +850,11 @@ impl Running {
 
     fn reap_verified_descendants(&mut self) -> io::Result<()> {
         loop {
-            if !self.reaped && self.child.try_wait()?.is_some() {
+            if !self.reaped
+                && let Some(status) = self.child.try_wait()?
+            {
                 self.reaped = true;
+                self.exit_status = Some(status);
             }
             self.descendants.retain(|&pid, &mut expected_start| {
                 if !proc_stat(pid).is_some_and(|(_, _, start)| start == expected_start) {
@@ -954,6 +974,7 @@ mod tests {
             group_stopped: false,
             group_killed: false,
             reaped: false,
+            exit_status: None,
             cleaned: false,
             kill_at: Instant::now() + Duration::from_secs(10),
             deadline: Instant::now() + Duration::from_secs(10),
@@ -1003,6 +1024,7 @@ time.sleep(60)
             group_stopped: false,
             group_killed: false,
             reaped: false,
+            exit_status: None,
             cleaned: false,
             kill_at: Instant::now() + Duration::from_secs(10),
             deadline: Instant::now() + Duration::from_secs(10),
@@ -1109,6 +1131,7 @@ os.kill(os.getpid(), signal.SIGKILL)
                 group_stopped: false,
                 group_killed: false,
                 reaped: false,
+                exit_status: None,
                 cleaned: false,
                 kill_at: Instant::now() + Duration::from_secs(10),
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -1196,6 +1219,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             // deterministically while the worker child is still running.
             group_killed: true,
             reaped: false,
+            exit_status: None,
             cleaned: false,
             kill_at: Instant::now() - Duration::from_secs(1),
             deadline: Instant::now() - Duration::from_secs(1),
@@ -1257,6 +1281,7 @@ os.kill(os.getpid(), signal.SIGKILL)
             group_stopped: false,
             group_killed: false,
             reaped: false,
+            exit_status: None,
             cleaned: false,
             kill_at: Instant::now() - Duration::from_secs(1),
             deadline: Instant::now() + Duration::from_secs(5),

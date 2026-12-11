@@ -4,10 +4,6 @@
 # verification and 256 in the state; here 10,000 in both. What is published,
 # and when, must be main's. A batch holds 100 documents.
 
-[[expect]]
-match = '^(commit the first read|commit the second read) \| (request GET not_found cursors/incremental-members\.json: 0 -> 2|requests by kind GET cursors: 4 -> 6)$'
-why = "pending content of a members-enabled source now verifies `cursors/incremental-members.json` so a missing sole `last` members envelope blocks publication (#1209)"
-
 [fixture]
 documents = 2
 
