@@ -8,13 +8,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use fyrr_core::attributes::{AttributeType, CONNECTOR_COLUMNS, format_uuid};
 use serde_json::Value;
 
-/// Common metadata with the record revision and its text length in bytes.
-type RowMetadata = (fyrr_core::connector::DocumentMetadata, (String, u64));
+/// Everything shared by hits of the same row, including any requested vector.
+#[derive(Clone)]
+struct RowMetadata {
+    common: fyrr_core::connector::DocumentMetadata,
+    revision: String,
+    bytes: u64,
+    attributes: Option<serde_json::Map<String, Value>>,
+}
 type ExcerptJob = (usize, usize, Arc<crate::excerpt::Terms>, u32);
 struct HydrationRows {
     metadata: BTreeMap<u64, RowMetadata>,
-    /// The attributes `fields` asks for, by row.
-    attributes: BTreeMap<u64, serde_json::Map<String, Value>>,
     text_batch: Option<RecordBatch>,
     text_rows: BTreeMap<u64, usize>,
 }
@@ -379,7 +383,6 @@ impl PreparedReader {
             .rows_by_id(&row_ids, &columns, PublicationInvalid)
             .await?;
         let mut metadata = BTreeMap::new();
-        let mut attributes = BTreeMap::new();
         let rows: BTreeMap<_, _> = ids(&batch)?
             .values()
             .iter()
@@ -410,17 +413,24 @@ impl PreparedReader {
                 connector_map: None,
             };
             connector.apply(row, &mut common)?;
-            metadata.insert(*row_id, (common, (stored.revision, stored.bytes)));
-            if !returned.is_empty() {
-                attributes.insert(*row_id, self.row_attributes(&batch, row, returned)?);
-            }
+            metadata.insert(
+                *row_id,
+                RowMetadata {
+                    common,
+                    revision: stored.revision,
+                    bytes: stored.bytes,
+                    attributes: (!returned.is_empty())
+                        .then(|| self.row_attributes(&batch, row, returned))
+                        .transpose()?,
+                },
+            );
         }
         if recency_text.is_some() {
             selected.sort_by(|a, b| {
                 metadata[&b.candidate.row_id]
-                    .0
+                    .common
                     .updated_at
-                    .cmp(&metadata[&a.candidate.row_id].0.updated_at)
+                    .cmp(&metadata[&a.candidate.row_id].common.updated_at)
                     .then(
                         (&a.candidate.source, &a.candidate.root, &a.candidate.record).cmp(&(
                             &b.candidate.source,
@@ -478,7 +488,6 @@ impl PreparedReader {
             selected,
             HydrationRows {
                 metadata,
-                attributes,
                 text_batch,
                 text_rows,
             },
@@ -493,11 +502,18 @@ impl PreparedReader {
     ) -> Result<RenderedHits> {
         let HydrationRows {
             metadata,
-            attributes,
             text_batch,
             text_rows,
         } = rows;
-        let mut hits = Vec::new();
+        // Move each row into its last hit. Only a batch that repeats a row
+        // needs to track last uses or copy a payload for an earlier hit.
+        let mut last = BTreeMap::new();
+        if selected.len() != metadata.len() {
+            for (index, hit) in selected.iter().enumerate() {
+                last.insert(hit.candidate.row_id, index);
+            }
+        }
+        let mut hits = Vec::with_capacity(selected.len());
         let mut omitted_bytes = 0u64;
         let mut excerpt_terms: BTreeMap<&str, Arc<crate::excerpt::Terms>> = BTreeMap::new();
         let excerpts = selected
@@ -517,12 +533,19 @@ impl PreparedReader {
             .transpose()?;
         let mut excerpt_jobs = Vec::new();
         let mut hit_terms = Vec::new();
-        for hit in selected {
+        for (index, hit) in selected.into_iter().enumerate() {
             let candidate = hit.candidate;
-            let (metadata, private) = metadata
-                .get(&candidate.row_id)
-                .cloned()
-                .ok_or(StorageUnavailable)?;
+            let RowMetadata {
+                common: metadata,
+                revision,
+                bytes: length,
+                attributes,
+            } = if last.get(&candidate.row_id).is_some_and(|&i| i > index) {
+                metadata.get(&candidate.row_id).cloned()
+            } else {
+                metadata.remove(&candidate.row_id)
+            }
+            .ok_or(StorageUnavailable)?;
             let text = if let Some(row) = text_rows.get(&candidate.row_id) {
                 Some(
                     strings(
@@ -534,7 +557,6 @@ impl PreparedReader {
             } else {
                 None
             };
-            let (revision, length) = private;
             if let Some(text) = text
                 && (length != text.len() as u64
                     || revision
@@ -610,7 +632,7 @@ impl PreparedReader {
                 score: candidate.score,
                 excerpt,
                 content,
-                attributes: attributes.get(&candidate.row_id).cloned(),
+                attributes,
                 lexical_score: candidate.lexical.filter(|_| scores),
                 distance: candidate.distance.filter(|_| scores),
             });
