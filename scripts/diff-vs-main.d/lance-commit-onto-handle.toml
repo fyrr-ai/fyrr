@@ -1,0 +1,54 @@
+# #1211 item 2a: a commit step goes onto the dataset handle in hand instead of
+# opening the latest version from the dataset's URI first. What is published,
+# refused and served stays main's: Lance still lists the versions after the read
+# version and resolves conflicts with them. A read version gone before the step
+# fails it as not found as on main (the unit test
+# `native_step_and_apply_staged_preserve_not_found_cause`); one gone after the
+# check, before the transaction is written, commits on both sides alike.
+
+[[expect]]
+match = '^commit \| requests by kind (GET|HEAD|LIST) dataset\.lance: \d+ -> \d+$'
+why = "a commit step no longer opens the latest version from the URI: one HEAD of its read version's manifest in place of resolving the latest version (version hint and probe locally, a LIST on S3) and reading its manifest"
+required = true
+
+[[expect]]
+match = '^commit(( again)?|, read version gone) \| (request (GET|HEAD|LIST) \S+ dataset\.lance/_versions\S*|requests by kind (GET|HEAD|LIST) dataset\.lance): \d+ -> \d+$'
+why = "as above, for each commit step"
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change another file"
+files = { "sources/2.txt" = "fixture document changed again" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit again"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "change a third file"
+files = { "sources/3.txt" = "fixture document changed a third time" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit, read version gone"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "before", method = "PUT", path = "/_transactions/", nth = 1, do = "delete", target = '_versions/23\.manifest$' }]

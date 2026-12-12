@@ -1,17 +1,17 @@
 //! Lance steps of a commit: staged fragments, transactions, native steps and indexes.
 
 use crate::lease::LeaseGuard;
-use crate::prepare::store_params;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::publication::*;
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance_index::IndexType;
+use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 pub(crate) async fn apply_staged(
-    config: &Config,
+    _config: &Config,
     dataset: &mut Dataset,
     lease: &LeaseGuard,
     lineage: &mut CommitLineage,
@@ -62,17 +62,34 @@ pub(crate) async fn apply_staged(
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
     };
+    let read = Arc::new(dataset.clone());
     *dataset = native_step(
         lease,
-        Dataset::commit(
-            fyrr_reader::storage::dataset_uri(config).as_str(),
-            operation,
-            Some(before),
-            Some(store_params(config)?),
-            None,
-            dataset.session(),
-            false,
-        ),
+        async {
+            // Committed onto the handle in hand, with its store and commit
+            // handler: Lance lists the versions after `before` and resolves
+            // conflicts with them as from a URI, without opening the latest
+            // version first. That open failed a commit whose read version is
+            // gone (the namespace deleted, or written again with fewer
+            // versions) as not found before it wrote anything; the HEAD of
+            // that version's manifest keeps the failure.
+            read.object_store(None)
+                .await?
+                .inner
+                .head(&read.manifest_location().path)
+                .await
+                .map_err(lance::Error::from)?;
+            Dataset::commit(
+                read.clone(),
+                operation,
+                Some(before),
+                None,
+                None,
+                read.session(),
+                false,
+            )
+            .await
+        },
         WriterError::NativeUpdateFailed,
     )
     .await?;
@@ -269,9 +286,26 @@ mod tests {
         )
         .unwrap();
         let uri = fyrr_reader::storage::dataset_uri(&config);
-        let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        // New rows staged while the dataset existed, then the dataset deleted:
+        // the commit of only new fragments stages nothing that reads it.
+        let staged = lance::dataset::InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&lance::dataset::WriteParams {
+                mode: lance::dataset::WriteMode::Append,
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch])
             .await
             .unwrap();
+        let Operation::Append { fragments } = staged.operation else {
+            unreachable!("a staged insert is an Append");
+        };
         std::fs::remove_dir_all(root.join("namespaces/lance-not-found/dataset.lance")).unwrap();
         let mut lineage = crate::maintenance::lineage(&lease, &lease.head().await.unwrap());
         let err = apply_staged(
@@ -285,6 +319,23 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        let err = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            Vec::new(),
+            fragments,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        assert!(
+            !root
+                .join("namespaces/lance-not-found/dataset.lance/_versions")
+                .exists(),
+            "a commit onto a deleted dataset writes no version"
+        );
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
