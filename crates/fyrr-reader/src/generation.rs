@@ -59,7 +59,7 @@ pub(crate) struct PreparationReservation {
 #[derive(Debug)]
 pub(crate) struct NativeSession {
     pub(crate) session: Arc<lance::session::Session>,
-    pub(crate) capacity: (u64, u64),
+    capacity: (u64, u64),
     permit: tokio::sync::OwnedSemaphorePermit,
     /// The namespace incarnation whose datasets the session's caches hold.
     /// They key index metadata by dataset URI and Lance version, which a
@@ -67,6 +67,10 @@ pub(crate) struct NativeSession {
     incarnation: String,
 }
 impl NativeSession {
+    pub(crate) fn fits(&self, needed: (u64, u64)) -> bool {
+        self.capacity.0 >= needed.0 && self.capacity.1 >= needed.1
+    }
+
     pub(crate) fn acquire(
         pool: MemoryPool,
         needed: (u64, u64),
@@ -90,8 +94,7 @@ impl NativeSession {
             .is_some_and(|session| session.incarnation != incarnation);
         if let Some(session) = &existing
             && !replaced
-            && session.capacity.0 >= needed.0
-            && session.capacity.1 >= needed.1
+            && session.fits(needed)
         {
             return Ok(session.clone());
         }

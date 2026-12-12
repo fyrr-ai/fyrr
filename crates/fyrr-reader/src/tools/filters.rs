@@ -507,7 +507,7 @@ impl PreparedReader {
             .map(|tree| filter_sql(tree, &self.manifest.settings.namespace.attributes))
             .transpose()?;
         if let Some(filter) = selection_filter(sql, present) {
-            self.filter_selection = Some(self.scan_filter(filter).await?);
+            self.current.filter = Some(self.scan_filter(filter).await?);
         }
         Ok(())
     }
@@ -576,9 +576,10 @@ impl PreparedReader {
         if selected.max_len() == Some(0) {
             selected = std::sync::Arc::new(RowAddrMask::allow_nothing());
         }
-        self.filter_selection = Some(FilterSelection {
+        self.current.filter = Some(FilterSelection {
             predicate: self
-                .filter_selection
+                .current
+                .filter
                 .as_ref()
                 .map_or_else(|| "true".into(), |filter| filter.predicate.clone()),
             eligible: selected,
@@ -664,10 +665,11 @@ impl PreparedReader {
         array: bool,
     ) -> Result<ContainsScan> {
         let cached = self
+            .shared
             .fts_indexes
             .get_or_open(
                 &self.dataset,
-                &self.indexes,
+                &self.shared.indexes,
                 index,
                 column,
                 IncompatibleIndex,
@@ -681,6 +683,7 @@ impl PreparedReader {
             0
         };
         let tokenizer = self
+            .shared
             .tokenizers
             .get(analyzer)
             .map_err(|_| IncompatibleIndex)?;

@@ -324,12 +324,12 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     .unwrap();
     let admitted = hosts::publication(&enabled).await.0;
     let mut client = Mcp::open(&proxied);
-    let task = tokio::task::spawn_blocking(move || {
-        let mut held = query();
-        held["deadline_ms"] = json!(fyrr_core::limits::mcp::MAX_DEADLINE_MS);
-        let result = client.call("search", held);
-        (client, result)
-    });
+    let mut search = query();
+    search["deadline_ms"] = json!(fyrr_core::limits::mcp::MAX_DEADLINE_MS);
+    client.send(json!({
+        "jsonrpc": "2.0", "id": "rerank", "method": "tools/call",
+        "params": {"name": "search", "arguments": search}
+    }));
     // The request is parked at its own body-authorization boundary. Provider
     // acceptance and other head reads are unordered with it and gate nothing.
     tokio::time::timeout(std::time::Duration::from_secs(60), held.notified())
@@ -338,6 +338,13 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
     tokio::time::timeout(std::time::Duration::from_secs(60), accepted.notified())
         .await
         .unwrap();
+    // At concurrency one, a fetch can finish only if the waiting reranker
+    // released its native slot. Keep the provider parked until after the fetch.
+    let fetched = body(client.call(
+        "fetch",
+        json!({"source_id":"allowed", "root_id":"r0", "deadline_ms":10000}),
+    ));
+    assert_eq!(fetched["documents"][0]["root_id"], "r0");
     let path = root.join("documents.json");
     let mut input: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     for document in input["documents"].as_array_mut().unwrap() {
@@ -363,7 +370,9 @@ async fn tools_rerank_revoke_before_body_emission_sends_no_text_on_storage() {
         !String::from_utf8_lossy(&received).contains("exactneedle"),
         "the rejected payload emits no query either"
     );
-    let (client, result) = task.await.unwrap();
+    let reply = client.read();
+    assert_eq!(reply["id"], "rerank");
+    let result = &reply["result"];
     assert_eq!(
         result["structuredContent"]["code"],
         "authorization_unavailable"

@@ -12,8 +12,8 @@ impl PreparedReader {
         &mut self,
         rows: bool,
     ) -> Result<(Instant, crate::mirror::IoSnapshot, Telemetry, MirrorRequest)> {
-        self.filter_selection = None;
-        let pin = self.mirror_pin.request();
+        self.current.filter = None;
+        let pin = self.shared.mirror_pin.request();
         let start = Instant::now();
         let before = self.mirror.counters();
         let stage = Instant::now();
@@ -37,8 +37,8 @@ impl PreparedReader {
     /// `rebuild_admission` completes for it, no row is selected.
     fn grant(&mut self) -> Result<()> {
         self.scope.refuse();
-        self.filter_selection = None;
-        self.admission_build_us = 0;
+        self.current.filter = None;
+        self.current.admission_build_us = 0;
         self.admission = Arc::new(Admission::nothing());
         self.rows_admitted = false;
         self.maps_enabled = false;
@@ -109,9 +109,9 @@ impl PreparedReader {
                             admission_cache,
                             flight_key,
                         ) = (
-                            self.unmirrored.clone(),
-                            self.mirror_pin.clone(),
-                            self.indexes.clone(),
+                            self.shared.unmirrored.clone(),
+                            self.shared.mirror_pin.clone(),
+                            self.shared.indexes.clone(),
                             self.policy.clone(),
                             self.fallback_probes,
                             self.admission_cache.clone(),
@@ -164,7 +164,7 @@ impl PreparedReader {
         let admission = shared.await?;
         self.bind(admission);
         self.settle_once().await;
-        self.admission_build_us = micros(build_started.elapsed());
+        self.current.admission_build_us = micros(build_started.elapsed());
         Ok(())
     }
 
@@ -313,10 +313,10 @@ impl PreparedReader {
                     preparation_reservation,
                     admission,
                 ) = (
-                    self.unmirrored.clone(),
+                    self.shared.unmirrored.clone(),
                     self.mirror.for_current_request(),
-                    self.mirror_pin.clone(),
-                    self.indexes.clone(),
+                    self.shared.mirror_pin.clone(),
+                    self.shared.indexes.clone(),
                     self.vector_roots.clone(),
                     self.preparation_reservation.clone(),
                     self.admission.clone(),
@@ -431,12 +431,15 @@ impl PreparedReader {
                 // pinned to shared roots; credit the open-time delta once to
                 // the initiating request.
                 let roots_mirror = self.mirror.worker();
-                let dataset =
-                    self.unmirrored.with_object_store_wrappers([
+                let dataset = self
+                    .shared
+                    .unmirrored
+                    .with_object_store_wrappers([
                         Arc::new(roots_mirror.clone()) as Arc<dyn WrappingObjectStore>
                     ]);
                 let mut segments = Vec::new();
                 for metadata in self
+                    .shared
                     .indexes
                     .iter()
                     .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -522,7 +525,7 @@ impl PreparedReader {
         // The publication's own cell first: its workers count at most once,
         // whatever the cache keeps meanwhile; within it the cache's cell, shared
         // with another publication of the same version.
-        let rows = self.content_rows.clone();
+        let rows = self.shared.content_rows.clone();
         *rows
             .get_or_init(|| async {
                 let (incarnation, version) =
@@ -592,7 +595,8 @@ impl PreparedReader {
     /// vector roots: same segments in the same order with the same partitions.
     fn maps_match(&self, admission: &Admission) -> bool {
         let segments = || {
-            self.indexes
+            self.shared
+                .indexes
                 .iter()
                 .filter(|i| i.name == Layout::VECTOR_INDEX)
         };
@@ -887,7 +891,7 @@ impl PreparedReader {
 
     /// The bound of the generation's partition table, which its settlement keeps.
     fn partition_table_bytes(&self) -> Result<u64> {
-        Self::partition_table_bytes_of(&self.dataset, &self.indexes)
+        Self::partition_table_bytes_of(&self.dataset, &self.shared.indexes)
     }
 
     fn partition_table_bytes_of(
@@ -1085,7 +1089,7 @@ impl PreparedReader {
     /// How long until [`Self::expire_pin`] releases a retired pin; `None`
     /// for a pin that is not retired or is released already.
     pub(crate) fn pin_expires_in(&self) -> Option<std::time::Duration> {
-        if !self.mirror_pin.retired() || self.mirror_pin.expired() {
+        if !self.shared.mirror_pin.retired() || self.shared.mirror_pin.expired() {
             return None;
         }
         let age = (fyrr_core::clock::now() - self.manifest.committed_at)
@@ -1100,7 +1104,7 @@ impl PreparedReader {
         )
     }
     pub(crate) fn expire_pin(&self) {
-        self.mirror_pin.expire(
+        self.shared.mirror_pin.expire(
             (fyrr_core::clock::now() - self.manifest.committed_at)
                 .to_std()
                 .unwrap_or_default(),
@@ -1143,7 +1147,7 @@ impl PreparedReader {
                     .is_some_and(|live| live.sequence < self.manifest.sequence);
             if !older_read {
                 // Never serve a namespace that no longer exists at this URI.
-                self.mirror_pin.retire();
+                self.shared.mirror_pin.retire();
             }
             return Err(AuthorizationUnavailable);
         }
@@ -1153,10 +1157,10 @@ impl PreparedReader {
             .as_ref()
             .is_some_and(|p| p.sequence > self.manifest.sequence)
         {
-            self.mirror_pin.retire();
+            self.shared.mirror_pin.retire();
         }
         self.expire_pin();
-        let expired = self.mirror_pin.expired();
+        let expired = self.shared.mirror_pin.expired();
         if self.policy.namespace != self.config.namespace.name
             || self.identity.namespace != self.config.namespace.name
             || self.policy.generation != self.head.policy.generation
@@ -1303,8 +1307,12 @@ impl PreparedReader {
         &mut self,
         read: &mut Option<Arc<ServingHead>>,
     ) -> Result<bool> {
-        self.filter_selection = None;
-        let rebuild = self.execution_slot.as_ref().is_none_or(|slot| slot.held());
+        self.current.filter = None;
+        let rebuild = self
+            .current
+            .execution_slot
+            .as_ref()
+            .is_none_or(|slot| slot.held());
         self.refresh_authorization_inner(rebuild, read).await
     }
 

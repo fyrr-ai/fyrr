@@ -438,7 +438,7 @@ pub(crate) async fn rerank(
     )
     .await;
     // The provider calls gave the native slot up; what follows needs it back.
-    let reacquired = match &reader.execution_slot {
+    let reacquired = match &reader.current.execution_slot {
         Some(slot) => slot.reacquire().await,
         None => Ok(()),
     };
@@ -491,7 +491,7 @@ async fn rerank_inner(
         ));
         return Ok(true);
     };
-    let request_grant = reader.request_grant.clone();
+    let request_grant = reader.current.grant.clone();
     if let Some(grant) = &request_grant
         && grant.verify().is_err()
     {
@@ -513,7 +513,7 @@ async fn rerank_inner(
     }
     // The provider calls run nothing native: another request may use the
     // slot until `rerank` takes it back, as an embedding wait does.
-    if let Some(slot) = &reader.execution_slot {
+    if let Some(slot) = &reader.current.execution_slot {
         slot.release();
     }
     let reader = &*reader;
@@ -825,7 +825,7 @@ mod api_key_tests {
                 namespace.clone(),
             )),
         };
-        reader.request_grant = Some(grant(i64::MAX));
+        reader.current.grant = Some(grant(i64::MAX));
 
         let candidate = || Candidate {
             row_id: 0,
@@ -955,7 +955,7 @@ mod api_key_tests {
             } else {
                 i64::MAX
             };
-            reader.request_grant = Some(grant(expires));
+            reader.current.grant = Some(grant(expires));
             pause_on_head.store(head_reads.load(Ordering::SeqCst) + 3, Ordering::SeqCst);
             let server = tokio::spawn(async move {
                 let accepted =

@@ -555,12 +555,12 @@ impl PreparedReader {
             if fuzziness != Fuzziness::Edits(0) {
                 let tokenizers = analyzers
                     .iter()
-                    .map(|analyzer| self.tokenizers.get(analyzer));
+                    .map(|analyzer| self.shared.tokenizers.get(analyzer));
                 let tokenizers = tokenizers.collect::<lance_core::Result<_>>();
                 text.fuzzy = Some((
                     fuzziness,
                     tokenizers.map_err(|_| ConfigurationInvalid)?,
-                    self.indexes.clone(),
+                    self.shared.indexes.clone(),
                 ));
             }
         }

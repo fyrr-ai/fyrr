@@ -36,14 +36,12 @@ impl PreparedReader {
     // Numeric resource telemetry at actual activation only.
     pub(crate) fn report_cache_degradation(&self, previously_degraded: bool) {
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if (self.native_session.capacity.0 < needed.0 || self.native_session.capacity.1 < needed.1)
-            && !previously_degraded
-        {
+        if !previously_degraded && !self.shared.native_session.fits(needed) {
             emit(format_args!(
                 "telemetry native_cache=degraded reason=cache_budget needed_bytes={} \
                     available_bytes={}",
                 needed.0.saturating_add(needed.1),
-                self.native_session.bytes()
+                self.shared.native_session.bytes()
             ));
         }
     }
@@ -218,12 +216,11 @@ impl PreparedReader {
         let mut reader = Self {
             #[cfg(test)]
             test_hooks: Arc::default(),
-            #[cfg(test)]
-            stage_trace: None,
+            current: RequestState::default(),
+            shared: PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
             config: config.clone(),
             process_config,
             dataset,
-            unmirrored,
             manifest: Arc::new(manifest),
             head,
             policy,
@@ -233,21 +230,14 @@ impl PreparedReader {
             head_cache,
             scope: scope::RequestScope::new(config.reader.http.is_some()),
             admission_cache,
-            admission_build_us: 0,
             admission: Arc::new(Admission::nothing()),
             rows_admitted: false,
             maps_enabled: false,
-            indexes,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
             vector_roots: Arc::default(),
-            content_rows: Arc::default(),
-            fts_indexes: Arc::default(),
-            tokenizers: Arc::default(),
             mirror,
-            mirror_pin,
             generation_state,
             generation_id: Arc::new(()),
-            native_session,
             preparation_budget,
             preparation_reservation,
             query_embeddings,
@@ -255,11 +245,6 @@ impl PreparedReader {
             control_store: store,
             control_backend,
             control_root: root,
-            filter_selection: None,
-            response_claim: None,
-            execution_slot: None,
-            copy_claim: None,
-            request_grant: None,
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
@@ -434,25 +419,19 @@ impl PreparedReader {
     pub(crate) fn request(&self) -> Self {
         let mirror = Arc::new(self.mirror.worker());
         Self {
-            #[cfg(test)]
-            stage_trace: None,
+            current: RequestState::default(),
+            shared: self.shared.clone(),
             dataset: Arc::new(
-                self.unmirrored
+                self.shared
+                    .unmirrored
                     .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
             ),
             control_store: mirror.wrap("control", self.control_backend.clone()),
             mirror,
-            admission_build_us: 0,
-            filter_selection: None,
-            response_claim: None,
-            execution_slot: None,
-            copy_claim: None,
-            request_grant: None,
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
             config: self.config.clone(),
             process_config: self.process_config.clone(),
-            unmirrored: self.unmirrored.clone(),
             manifest: self.manifest.clone(),
             head: self.head.clone(),
             head_cache: self.head_cache.clone(),
@@ -465,16 +444,10 @@ impl PreparedReader {
             admission: self.admission.clone(),
             rows_admitted: self.rows_admitted,
             maps_enabled: self.maps_enabled,
-            indexes: self.indexes.clone(),
             fallback_probes: self.fallback_probes,
             vector_roots: self.vector_roots.clone(),
-            content_rows: self.content_rows.clone(),
-            fts_indexes: self.fts_indexes.clone(),
-            tokenizers: self.tokenizers.clone(),
-            mirror_pin: self.mirror_pin.clone(),
             generation_state: self.generation_state,
             generation_id: self.generation_id.clone(),
-            native_session: self.native_session.clone(),
             preparation_budget: self.preparation_budget.clone(),
             preparation_reservation: self.preparation_reservation.clone(),
             reranker: self.reranker.clone(),
@@ -565,13 +538,12 @@ impl PreparedReader {
         };
         tokio::select! {
             biased;
-            () = self.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
+            () = self.shared.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
             warmed = warmed => warmed?,
         }
         self.authorization()?;
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if self.native_session.capacity.0 >= needed.0 && self.native_session.capacity.1 >= needed.1
-        {
+        if self.shared.native_session.fits(needed) {
             self.generation_state = GenerationState::WarmReady;
         }
         Ok(())
@@ -599,8 +571,6 @@ impl PreparedReader {
             GenerationState::Cold
         };
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        let cache_degraded =
-            needed.0 > self.native_session.capacity.0 || needed.1 > self.native_session.capacity.1;
         crate::readiness::Readiness {
             check_failed: false,
             ready: true,
@@ -618,12 +588,8 @@ impl PreparedReader {
                 needed,
             ),
             native_cache_needed_bytes: needed.0.saturating_add(needed.1),
-            native_cache_available_bytes: self
-                .native_session
-                .capacity
-                .0
-                .saturating_add(self.native_session.capacity.1),
-            cache_degraded,
+            native_cache_available_bytes: self.shared.native_session.bytes(),
+            cache_degraded: !self.shared.native_session.fits(needed),
             rss_bytes: PreparationReservation::rss().ok(),
         }
     }

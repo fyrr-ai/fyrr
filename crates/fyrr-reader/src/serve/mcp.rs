@@ -110,7 +110,7 @@ pub(super) async fn execute(
         Err(DeadlineExceeded)
     } else {
         let granted = grant(&reader.head);
-        reader.request_grant = job
+        reader.current.grant = job
             .subject
             .as_ref()
             .map(crate::auth::AuthenticatedSubject::request_grant);
@@ -148,7 +148,7 @@ pub(super) async fn execute(
             }
         };
         let result = bounded(&context, work).await;
-        reader.request_grant = None;
+        reader.current.grant = None;
         // A request its deadline stopped is answered now; its cleanup runs
         // once it is answered (#399 N126).
         stopped = matches!(result, Err(DeadlineExceeded));
@@ -157,7 +157,7 @@ pub(super) async fn execute(
     #[cfg(test)]
     reader.test_hooks.completion.wait().await;
     let expires = job.subject.as_ref().map(|subject| subject.expires);
-    *crate::sync::lock(&job.response_claims.scratch) = reader.response_claim.take();
+    *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
     let result = outcome.and_then(|answer| match answer {
         Answer::Search(output) => {
             search_answer(*output, reader.config.reader.max_response_bytes, job.sent)
@@ -192,7 +192,7 @@ pub(super) async fn execute(
     if stopped {
         clean_up(&mut reader).await;
     }
-    reader.execution_slot.take();
+    reader.current.execution_slot.take();
     (
         reader,
         if successful && sent {
@@ -667,11 +667,11 @@ mod completion_grant_tests {
             (job, make_timing(), rx)
         };
 
-        // Control: valid API key delivers the report and clears `reader.request_grant`.
+        // Control: valid API key delivers the report and clears `reader.current.grant`.
         let (job, timing, rx) = make_job(subject.clone());
         let (reader, _) = execute(reader, job, timing).await;
         assert!(rx.await.unwrap().is_ok());
-        assert!(reader.request_grant.is_none());
+        assert!(reader.current.grant.is_none());
 
         // Pause right at `completion`, revoke the key in `api-keys.json`, and
         // release: delivery must fail with `AuthorizationUnavailable` and 0
@@ -695,7 +695,7 @@ mod completion_grant_tests {
                 count
             });
         assert_eq!(rx.await.unwrap(), Err(AuthorizationUnavailable));
-        assert!(reader.request_grant.is_none());
+        assert!(reader.current.grant.is_none());
         assert_eq!(
             gets.load(Ordering::SeqCst),
             gets_before_release,

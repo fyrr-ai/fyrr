@@ -175,7 +175,7 @@ impl ParkedEmbedding {
         let hooks = reader.test_hooks.clone();
         hooks.held_tick.store(held_tick, Ordering::SeqCst);
         let memory = reader.preparation_budget.permits.clone();
-        let pin = reader.mirror_pin.clone();
+        let pin = reader.shared.mirror_pin.clone();
         let head = reader.head.clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
         let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
@@ -677,7 +677,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         let mut args: QueryRequest = serde_json::from_value(json!({"output":"metadata"})).unwrap();
         args.members = serde_json::from_value(json!({"sub_queries":subs})).unwrap();
         assert_eq!(reader.search(&args).await.unwrap().hits.len(), 1);
-        pages.push(reader.response_claim.take().unwrap().num_permits());
+        pages.push(reader.current.response_claim.take().unwrap().num_permits());
     }
     assert_eq!(pages, [pages[0]; 3]);
 
@@ -703,7 +703,7 @@ async fn a_batch_claims_the_dimensions_of_the_attributes_it_names_on_storage() {
         args.members = serde_json::from_value(json!({"sub_queries": subs})).unwrap();
         // No row holds `small` or `large`: the claim comes before the search.
         let _ = reader.search(&args).await;
-        let pages = reader.response_claim.take().unwrap().num_permits();
+        let pages = reader.current.response_claim.take().unwrap().num_permits();
         claims.push(pages as u64 * crate::generation::PAGE_BYTES);
     }
     // Two sub-queries of 1,200 candidate vectors, 8 bytes for each number,
@@ -736,7 +736,7 @@ async fn a_batch_claims_the_vectors_of_a_multi_vector_attribute_on_storage() {
     let mut args: QueryRequest = serde_json::from_value(json!({"output": "metadata"})).unwrap();
     args.members = serde_json::from_value(json!({"sub_queries": [sub, sub]})).unwrap();
     let answer = reader.search(&args).await;
-    let Some(claim) = reader.response_claim.take() else {
+    let Some(claim) = reader.current.response_claim.take() else {
         panic!("no claim: {:?}", answer.err());
     };
     let claim = claim.num_permits() as u64 * crate::generation::PAGE_BYTES;

@@ -105,18 +105,11 @@ pub(crate) struct FilterSelection {
 pub struct PreparedReader {
     #[cfg(test)]
     pub(crate) test_hooks: Arc<crate::serve::TestHooks>,
-    /// Per-lane stage keys of the current search while recording
-    /// (`record_stages`); `None` otherwise.
-    #[cfg(test)]
-    stage_trace: Option<serde_json::Value>,
     /// The configuration with the namespace's own settings.
     pub(crate) config: Arc<Config>,
     /// The process configuration they were laid over; every reopen starts from it.
     pub(crate) process_config: Arc<Config>,
     pub(crate) dataset: Arc<Dataset>,
-    /// The generation's dataset without the mirror, whose Lance store every
-    /// worker of the namespace's session shares.
-    pub(crate) unmirrored: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
     pub(crate) head: ServingHead,
     pub(crate) head_cache: crate::storage::HeadCache,
@@ -126,7 +119,6 @@ pub struct PreparedReader {
     pub(crate) identity_cache: crate::storage::ArtifactCache<IndexedIdentity>,
     scope: scope::RequestScope,
     pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
-    pub(crate) admission_build_us: u64,
     /// The binding's admission, shared with the subject cache.
     pub(crate) admission: Arc<Admission>,
     /// Whether `admission` is the one of the certified grant. While it is not,
@@ -134,27 +126,15 @@ pub struct PreparedReader {
     rows_admitted: bool,
     /// Whether this reader may route by the admission's partition maps.
     maps_enabled: bool,
-    pub(crate) indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
     // `Some(None)` records an over-budget settlement so siblings never pin roots.
     pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
-    /// The content rows of this publication's version, counted once for all its
-    /// workers (see `AuthorizationCache::content_rows`): a cache that drops its
-    /// cell for a newer version does not make another query of this one count
-    /// again.
-    pub(crate) content_rows: ContentRows,
-    /// Publication-scoped full-text scan statistics, shared by this
-    /// publication's workers and dropped with them.
-    pub(crate) fts_indexes: Arc<FtsIndexCache>,
-    /// The tokenizers of the publication's analyzers, shared by its workers.
-    pub(crate) tokenizers: Arc<crate::excerpt::Tokenizers>,
     pub(crate) mirror: Arc<MirrorStore>,
-    pub(crate) mirror_pin: Arc<MirrorLease>,
+    pub(crate) shared: Arc<PublicationResources>,
     pub(crate) generation_state: GenerationState,
     pub(crate) generation_id: Arc<()>,
-    pub(crate) native_session: Arc<NativeSession>,
     pub(crate) preparation_budget: crate::generation::MemoryPool,
     pub(crate) preparation_reservation: Arc<PreparationReservation>,
     pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
@@ -162,14 +142,68 @@ pub struct PreparedReader {
     pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
     pub(crate) control_backend: Arc<dyn object_store::ObjectStore>,
     pub(crate) control_root: Path,
-    pub(crate) filter_selection: Option<FilterSelection>,
+    pub(crate) current: RequestState,
+}
+
+/// Opened once per publication and shared by every request and warming copy.
+/// A cold-to-warm upgrade can replace the reservation and vector roots
+/// independently, so those stay on the reader.
+#[derive(Debug)]
+pub(crate) struct PublicationResources {
+    /// The generation's dataset without the mirror, whose Lance store every
+    /// worker of the namespace's session shares.
+    pub(crate) unmirrored: Arc<Dataset>,
+    pub(crate) indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+    /// The content rows of this publication's version, counted once for all its
+    /// workers (see `AuthorizationCache::content_rows`): a cache that drops its
+    /// cell for a newer version does not make another query of this one count
+    /// again.
+    pub(crate) content_rows: ContentRows,
+    /// Publication-scoped full-text scan statistics, shared by this
+    /// publication's workers and dropped with them.
+    pub(crate) fts_indexes: FtsIndexCache,
+    /// The tokenizers of the publication's analyzers, shared by its workers.
+    pub(crate) tokenizers: crate::excerpt::Tokenizers,
+    pub(crate) mirror_pin: Arc<MirrorLease>,
+    pub(crate) native_session: Arc<NativeSession>,
+}
+
+impl PublicationResources {
+    fn new(
+        unmirrored: Arc<Dataset>,
+        indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
+        mirror_pin: Arc<MirrorLease>,
+        native_session: Arc<NativeSession>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            unmirrored,
+            indexes,
+            content_rows: ContentRows::default(),
+            fts_indexes: FtsIndexCache::default(),
+            tokenizers: crate::excerpt::Tokenizers::default(),
+            mirror_pin,
+            native_session,
+        })
+    }
+}
+
+/// A request copy starts empty even when its source holds a grant,
+/// a filter or permits for an in-flight request.
+#[derive(Debug, Default)]
+pub(crate) struct RequestState {
+    /// Per-lane stage keys of the current search while recording
+    /// (`record_stages`); `None` otherwise.
+    #[cfg(test)]
+    stage_trace: Option<serde_json::Value>,
+    pub(crate) admission_build_us: u64,
+    pub(crate) filter: Option<FilterSelection>,
     pub(crate) response_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     pub(crate) execution_slot: Option<Arc<crate::serve::ExecutionSlot>>,
     /// A request copy's place among the copies the scheduler keeps alive.
     pub(crate) copy_claim: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The grant of the request currently running on this reader copy, set
     /// before tool execution and cleared immediately after.
-    pub(crate) request_grant: Option<crate::auth::RequestGrant>,
+    pub(crate) grant: Option<crate::auth::RequestGrant>,
 }
 
 #[allow(clippy::cast_possible_truncation)] // Preserve native fragment-key bit extraction.

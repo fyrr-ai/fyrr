@@ -83,7 +83,7 @@ pub struct NamespaceConfig {
     /// Namespace ID: lowercase letters, digits and `-`, at most 63 bytes.
     #[schemars(regex(pattern = NAMESPACE_PATTERN))]
     pub name: String,
-    /// Optional hosted reranker. Its calls occupy a reader concurrency slot.
+    /// Optional hosted reranker. Without it the reader makes no reranker calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<RerankConfig>,
     #[serde(flatten)]
@@ -203,9 +203,10 @@ pub struct WriteApiSettings {
     pub open: bool,
 }
 
-/// Optional reranking after fusion; absent configuration makes no provider calls.
-/// Batch calls run at most four at once and occupy one reader concurrency slot
-/// until all finish or the shared deadline expires. No retries or redirects.
+/// Optional reranking after fusion. Each search batch runs up to four provider
+/// calls at once under one deadline, without retries or redirects. The reader
+/// releases its native execution slot during provider calls and reacquires
+/// a slot before fetching the results.
 /// Authorization is checked after connecting, immediately before emitting the
 /// body. A revocation between that check and the provider receiving the bytes
 /// remains possible, as with any read that returns data.

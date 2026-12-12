@@ -106,7 +106,7 @@
               "type": "null"
             }
           ],
-          "description": "Optional hosted reranker. Its calls occupy a reader concurrency slot."
+          "description": "Optional hosted reranker. Without it the reader makes no reranker calls."
         },
         "retrieval": {
           "$ref": "#/$defs/RetrievalConfig",
@@ -269,7 +269,7 @@
         "spend_limit_microusd",
         "max_call_cost_microusd"
       ],
-      "description": "Optional reranking after fusion; absent configuration makes no provider calls.\nBatch calls run at most four at once and occupy one reader concurrency slot\nuntil all finish or the shared deadline expires. No retries or redirects.\nAuthorization is checked after connecting, immediately before emitting the\nbody. A revocation between that check and the provider receiving the bytes\nremains possible, as with any read that returns data."
+      "description": "Optional reranking after fusion. Each search batch runs up to four provider\ncalls at once under one deadline, without retries or redirects. The reader\nreleases its native execution slot during provider calls and reacquires\na slot before fetching the results.\nAuthorization is checked after connecting, immediately before emitting the\nbody. A revocation between that check and the provider receiving the bytes\nremains possible, as with any read that returns data."
     },
     "SecretRef": {
       "description": "A secret taken from the environment variable `env`; never the secret itself.",

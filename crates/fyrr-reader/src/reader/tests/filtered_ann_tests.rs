@@ -23,7 +23,7 @@ async fn filtered_dense(
     // The fixture's query vector is its first document's vector.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     if sources.is_empty() {
-        assert!(reader.filter_selection.is_none());
+        assert!(reader.current.filter.is_none());
     }
     let (rows, by_index) = reader
         .dense_traced(&vector, k, false, &mut telemetry)
@@ -92,7 +92,7 @@ async fn filtered_ann_on_storage() {
                 .unwrap();
             assert_eq!(selected.hits, unfiltered.hits);
             assert_eq!(reader.admission.eligible.max_len(), Some(4401));
-            assert!(reader.filter_selection.is_none());
+            assert!(reader.current.filter.is_none());
             // (a) 2000 selected rows use the index at any nprobes and return
             // only filtered, authorized rows.
             for nprobes in [1, 65536] {

@@ -1302,7 +1302,7 @@ async fn no_claim_waits_for_a_dense_search(
         );
         let settled = reader.preparation_reservation.bytes();
         worker.search(&batch(text)).await.unwrap();
-        let claimed = worker.response_claim.take().unwrap().num_permits();
+        let claimed = worker.current.response_claim.take().unwrap().num_permits();
         assert!(settled < reader.preparation_reservation.warm_bytes());
         measured.push((
             settled,
@@ -1934,7 +1934,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         &config,
         Some((
             (store, root),
-            Arc::downgrade(&old.native_session),
+            Arc::downgrade(&old.shared.native_session),
             old.mirror.clone(),
             old.admission_cache.clone(),
             old.query_embeddings.clone(),
@@ -1998,7 +1998,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         &stdio,
         Some((
             (store, root),
-            Arc::downgrade(&older.native_session),
+            Arc::downgrade(&older.shared.native_session),
             older.mirror.clone(),
             older.admission_cache.clone(),
             older.query_embeddings.clone(),

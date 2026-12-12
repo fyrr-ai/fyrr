@@ -25,7 +25,7 @@ pub(super) fn prepare_warm(
     // Only capture owned, nonblocking resources here. Every operation is
     // inside the spawned task's cancellation/timeout boundary.
     let mut prepared = reader.request();
-    prepared.copy_claim = Some(Arc::new(copy));
+    prepared.current.copy_claim = Some(Arc::new(copy));
     #[cfg(test)]
     let seed_hook = reader.test_hooks.clone();
     let reservation = reader.preparation_reservation.clone();
@@ -101,7 +101,7 @@ pub(super) fn prepare_version(
             r.manifest.sequence,
             r.manifest.lance_version,
             r.manifest.committed_at,
-            r.mirror_pin.clone(),
+            r.shared.mirror_pin.clone(),
             (
                 r.manifest.publication_id.clone(),
                 r.manifest.incarnation.clone(),
@@ -109,7 +109,7 @@ pub(super) fn prepare_version(
         )
     });
     let session = reader
-        .map(|r| Arc::downgrade(&r.native_session))
+        .map(|r| Arc::downgrade(&r.shared.native_session))
         .unwrap_or_default();
     tokio::spawn(async move {
         let config = &context.config;

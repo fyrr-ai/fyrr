@@ -358,7 +358,7 @@ impl PreparedReader {
                 query.as_ref(),
                 wanted,
                 DENSE_CANDIDATES,
-                self.preparation_reservation.warm() && self.filter_selection.is_none() && !exact,
+                self.preparation_reservation.warm() && self.current.filter.is_none() && !exact,
                 self.config.reader.nprobes,
                 telemetry,
             )
@@ -411,7 +411,7 @@ impl PreparedReader {
         // An unfiltered request and the authorization mask always use the
         // index. A filter does so when probing reads fewer bytes than the
         // exact scan of its selection, and then probes further.
-        let plan = match (&self.filter_selection, self.admission.maps.as_deref()) {
+        let plan = match (&self.current.filter, self.admission.maps.as_deref()) {
             (None, _) => FilterPlan::UNFILTERED,
             (Some(_), None) => FilterPlan::EXACT,
             (Some(_), Some(maps)) => FilterPlan::new(
@@ -448,6 +448,7 @@ impl PreparedReader {
             let refine_start = Instant::now();
             let refine_counters = self.mirror.counters();
             let has_index = self
+                .shared
                 .indexes
                 .iter()
                 .any(|index| index.name == Layout::VECTOR_INDEX);
@@ -472,7 +473,7 @@ impl PreparedReader {
                         wanted,
                         k,
                         self.preparation_reservation.warm()
-                            && self.filter_selection.is_none()
+                            && self.current.filter.is_none()
                             && !exact,
                         self.fallback_probes,
                         telemetry,
@@ -636,7 +637,7 @@ impl PreparedReader {
         // index answers for flat, too.
         let attribute = (column != "vector").then_some(column);
         let (batch_rows, holds) = self.flat_scan(attribute)?;
-        let _flat = match self.response_claim {
+        let _flat = match self.current.response_claim {
             Some(_) => Some(self.preparation_budget.try_claim(holds).ok_or(Busy)?),
             None => None,
         };
@@ -648,7 +649,7 @@ impl PreparedReader {
                 .map_err(|_| AuthorizationUnavailable)?
                 .prefilter(true)
                 .with_row_id();
-            if self.filter_selection.as_ref().is_some_and(|f| f.masked) {
+            if self.current.filter.as_ref().is_some_and(|f| f.masked) {
                 scan.with_row_id_prefilter(self.selected_rows().as_ref().clone());
             }
             scan.batch_size(batch_rows);
@@ -728,14 +729,13 @@ impl PreparedReader {
         shortlist: usize,
         plan: &FilterPlan,
     ) -> Result<(BTreeSet<u64>, usize, bool)> {
-        let deepest = if self.filter_selection.is_some()
-            && self.config.namespace.settings.dense_rq_bits == 1
-        {
-            k * RESCORE_MAXIMUM
-        } else {
-            shortlist
-        };
-        let indexes = &self.indexes;
+        let deepest =
+            if self.current.filter.is_some() && self.config.namespace.settings.dense_rq_bits == 1 {
+                k * RESCORE_MAXIMUM
+            } else {
+                shortlist
+            };
+        let indexes = &self.shared.indexes;
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
             indexes.as_ref(),
@@ -824,6 +824,7 @@ impl PreparedReader {
             let prefilter = if map.foreign {
                 let mut uuid_buf = [0u8; 36];
                 match self
+                    .shared
                     .indexes
                     .iter()
                     .find(|segment| {
