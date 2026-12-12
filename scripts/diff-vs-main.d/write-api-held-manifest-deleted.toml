@@ -52,13 +52,18 @@ name = "seed, whose manifest goes after its receipt read it"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "seed", vector = { "$vector" = 0 } }] }, settle = 0.3 }
 events = [{ phase = "after", method = "GET", path = '/publications/pub-[^/]*\.json$', do = "delete" }]
 
+# The writer retries the failed commit until it stops: how many retries (and
+# their requests) fall in is timing, on main as here. The write's answer and
+# the state carry the comparison.
 [[step]]
 name = "write after the manifest went"
+requests = false
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p1", text = "p1", vector = { "$vector" = 0 } }] }, settle = 0.3 }
 
 [[step]]
 name = "stop the writer"
 stop = "writer"
+ignore_messages = ["^writer_service event=commit_failed code=storage_unavailable$"]
 
 [[step]]
 name = "verify"

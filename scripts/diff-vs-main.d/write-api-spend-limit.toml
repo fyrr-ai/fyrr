@@ -88,5 +88,5 @@ match = '^(a write with its vector \| request GET ok dataset\.lance/data/\{hex\}
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
 
 [[expect]]
-match = '^(second write \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|second write \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1)$'
+match = '^(second write \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|second write \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|third write \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|third write \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|a write with its vector \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|a write with its vector \| request GET ok publications/pub-\{hex\}\.json: 4 -> 3)$'
 why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"
