@@ -306,9 +306,12 @@ pub(crate) async fn content(
         return Err(WriterError::EnvelopeInvalid);
     };
     super::check_table(payload, Some(dataset))?;
+    let mut refuse = async |reason: &str| {
+        reject(config, envelope, reason, rejected).await?;
+        Ok((Vec::new(), Vec::new(), false))
+    };
     if !same_profile(config, payload) {
-        reject(config, envelope, "envelope_profile_mismatch", rejected).await?;
-        return Ok((Vec::new(), Vec::new(), false));
+        return refuse("envelope_profile_mismatch").await;
     }
     let staged_res = match verified_fragments {
         Some(PreparedRows::Memory(batch)) => queued_rows(config, dataset, batch)
@@ -324,22 +327,13 @@ pub(crate) async fn content(
     let staged = match staged_res {
         Ok(rows) => rows,
         Err(error) if error.is_storage_unavailable() => return Err(error),
-        Err(reason) => {
-            reject(config, envelope, reason.as_str(), rejected).await?;
-            return Ok((Vec::new(), Vec::new(), false));
-        }
+        Err(reason) => return refuse(reason.as_str()).await,
     };
-    // The filters are evaluated here, once, against the state this envelope
-    // is applied to: what the envelopes before it left.
-    let Some(documents) =
-        with_filter_writes(config, dataset, envelope, payload, rejected, written).await?
-    else {
-        return Ok((Vec::new(), Vec::new(), false));
+    // Evaluate filters once against the state left by earlier envelopes.
+    let documents = match with_filter_writes(config, dataset, envelope, payload, written).await? {
+        Ok(documents) => documents,
+        Err(reason) => return refuse(reason.as_str()).await,
     };
-    let roots = documents
-        .iter()
-        .map(|d| d.root_id.clone())
-        .collect::<Vec<_>>();
     // The staged rows of each root, in their order: a replacement takes its
     // own rows without looking at the others'.
     let mut staged_rows: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -355,6 +349,7 @@ pub(crate) async fn content(
     let (previous, readers) = match read.filter(|_| payload.filter_writes.is_none()) {
         Some((previous, readers)) => (&*previous, readers),
         None => {
+            let roots: Vec<_> = documents.iter().map(|d| d.root_id.clone()).collect();
             let rewritten = written_again(&documents);
             own = content_state(dataset, &envelope.source_id, &roots, &rewritten).await?;
             let (previous, readers) = &mut own;
@@ -375,7 +370,16 @@ pub(crate) async fn content(
     // An API envelope is one request: it is applied whole or refused whole,
     // and a change that would not advance a document is a refusal, not a skip.
     let api = envelope.source_id == fyrr_core::connector::API_SOURCE_ID;
-    let refused = (Vec::new(), Vec::new(), false);
+
+    let marker = |root: &str, state: &DocumentState| {
+        marker_row(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            &envelope.source_id,
+            root,
+            state,
+        )
+    };
     let mut acl_changed = false;
     let mut changed = Vec::new();
     let mut output = Vec::new();
@@ -406,10 +410,7 @@ pub(crate) async fn content(
         }
         if document.condition.is_some() {
             match met[&at] {
-                None => {
-                    reject(config, envelope, "document_invalid", rejected).await?;
-                    return Ok(refused);
-                }
+                None => return refuse("document_invalid").await,
                 Some(false) => continue,
                 Some(true) => {}
             }
@@ -418,7 +419,7 @@ pub(crate) async fn content(
             Revision::Apply => {}
             Revision::Replay if !api => continue,
             Revision::Replay | Revision::Conflict => {
-                reject(config, envelope, "revision_conflict", rejected).await?;
+                let refused = refuse("revision_conflict").await?;
                 if api {
                     return Ok(refused);
                 }
@@ -436,13 +437,7 @@ pub(crate) async fn content(
             let key = (envelope.source_id.clone(), document.root_id.clone());
             replaced.remove(&key);
             deleted.insert(key);
-            output.push(marker_row(
-                config.embedding.dimensions,
-                config.namespace.settings.dense_element,
-                &envelope.source_id,
-                &document.root_id,
-                &next,
-            )?);
+            output.push(marker(&document.root_id, &next)?);
             continue;
         }
         next.revision.clone_from(&document.source_revision);
@@ -462,8 +457,7 @@ pub(crate) async fn content(
                 // A patch holds whole rows of what is stored, a size its request
                 // could not know: the envelope is refused.
                 Err(WriterError::EnvelopeBoundsInvalid) => {
-                    reject(config, envelope, "envelope_bounds_exceeded", rejected).await?;
-                    return Ok(refused);
+                    return refuse("envelope_bounds_exceeded").await;
                 }
                 Err(error) => return Err(error),
             }
@@ -506,13 +500,7 @@ pub(crate) async fn content(
                 .is_none_or(|p| p.readers.is_empty())
         {
             next.content_purged = true;
-            output.push(marker_row(
-                config.embedding.dimensions,
-                config.namespace.settings.dense_element,
-                &envelope.source_id,
-                &document.root_id,
-                &next,
-            )?);
+            output.push(marker(&document.root_id, &next)?);
             continue;
         }
         if api {
@@ -645,9 +633,9 @@ async fn conditions_met(
 /// The changes whose conditions one scan tests.
 const CONDITION_PAGE: usize = 256;
 
-/// The documents of `payload` and those its filters match in `dataset`; `None`
-/// once the envelope is refused: a filter that matches more than
-/// `MAX_FILTER_WRITE_DOCUMENTS` documents changes nothing. Only the documents of
+/// Expand filters against the current dataset. As in [`matching`], the outer
+/// error aborts the commit and the inner error refuses only this envelope.
+/// Filters exceeding `MAX_FILTER_WRITE_DOCUMENTS` change nothing. Only the documents of
 /// the API's source are matched, whatever their readers. The deletes come
 /// first: a patch by id of a document they delete finds it deleted. A document
 /// the envelope names is written as it says, a patch by id over the patch by
@@ -657,11 +645,10 @@ async fn with_filter_writes<'a>(
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
     payload: &'a ContentPayload,
-    rejected: &mut Vec<String>,
     written: &mut Written,
-) -> Result<Option<std::borrow::Cow<'a, [EnvelopeDocument]>>> {
+) -> Result<Result<std::borrow::Cow<'a, [EnvelopeDocument]>>> {
     let Some(writes) = &payload.filter_writes else {
-        return Ok(Some(std::borrow::Cow::Borrowed(&payload.documents)));
+        return Ok(Ok(std::borrow::Cow::Borrowed(&payload.documents)));
     };
     // A change of the envelope whose condition is not met writes nothing, and
     // leaves the filters to write on their own. One that is met needs no test
@@ -686,10 +673,7 @@ async fn with_filter_writes<'a>(
     for (at, mut document) in payload.documents.iter().cloned().enumerate() {
         if document.condition.take().is_some() {
             match met[&at] {
-                None => {
-                    reject(config, envelope, "document_invalid", rejected).await?;
-                    return Ok(None);
-                }
+                None => return Ok(Err(WriterError::DocumentInvalid)),
                 Some(false) => {
                     let change = (envelope.envelope_id.clone(), document.root_id);
                     written.skipped.insert(change);
@@ -720,10 +704,7 @@ async fn with_filter_writes<'a>(
     if let Some(filter) = &writes.delete {
         deleted = match matching(config, dataset, filter).await? {
             Ok(roots) => roots,
-            Err(reason) => {
-                reject(config, envelope, reason.as_str(), rejected).await?;
-                return Ok(None);
-            }
+            Err(reason) => return Ok(Err(reason)),
         };
         for root in &deleted {
             match named.get(root) {
@@ -739,10 +720,7 @@ async fn with_filter_writes<'a>(
     if let Some(patch) = &writes.patch {
         let matched = match matching(config, dataset, &patch.filter).await? {
             Ok(roots) => roots,
-            Err(reason) => {
-                reject(config, envelope, reason.as_str(), rejected).await?;
-                return Ok(None);
-            }
+            Err(reason) => return Ok(Err(reason)),
         };
         for root in matched.difference(&deleted) {
             match named.get(root) {
@@ -764,7 +742,7 @@ async fn with_filter_writes<'a>(
             }
         }
     }
-    Ok(Some(std::borrow::Cow::Owned(documents)))
+    Ok(Ok(std::borrow::Cow::Owned(documents)))
 }
 
 fn scan_error(error: lance::Error) -> WriterError {
@@ -846,10 +824,9 @@ impl Patched<'_> {
                 .or_else(|| self.roots.iter().position(|r| r == root))
                 .ok_or(WriterError::ChangedRowsInvalid)?;
             let end = (at + PATCH_PAGE).min(self.roots.len());
-            let roots = self.roots[at..end].to_vec();
             // What the page held of roots that were not taken is let go first.
             self.page.clear();
-            self.page = self.read(config, held, &roots).await?;
+            self.page = self.read(config, held, &self.roots[at..end]).await?;
             self.next = end;
         }
         match self.page.remove(root) {
@@ -869,7 +846,7 @@ impl Patched<'_> {
     /// The rows of `roots`, split by root as they are read, or each root to be
     /// read alone once they are more than what the envelope can hold beside `held`.
     async fn read(
-        &mut self,
+        &self,
         config: &Config,
         held: (u64, u64),
         roots: &[String],
@@ -1416,7 +1393,7 @@ mod tests {
                 .collect();
             crate::apply::row_size(&batches).unwrap().1
         };
-        let mut patched = Patched {
+        let patched = Patched {
             dataset: &dataset,
             source: "s",
             roots: roots.clone(),
