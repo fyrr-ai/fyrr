@@ -34,16 +34,17 @@ impl PreparedReader {
             .map_or(self.rows.eligible(), |filter| &filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
-        Ok(self.with_request_filter(&self.admission_predicate()?))
+        let grant = self.admission_predicate()?;
+        Ok(self.with_request_filter(&grant).unwrap_or(grant))
     }
-    /// The SQL of the request: the grant's `authorization` and the filter.
-    fn with_request_filter(&self, authorization: &str) -> String {
+    fn with_request_filter(&self, grant: &str) -> Option<String> {
         self.current
             .filter
             .as_ref()
-            .map_or(authorization.to_owned(), |filter| {
-                format!("({authorization}) AND ({})", filter.predicate)
-            })
+            .map(|filter| format!("({grant}) AND ({})", filter.predicate))
+    }
+    fn lexical_needs_sql(&self, text: &TextMatch) -> bool {
+        Self::fts_requires_sql_prefilter(&self.dataset, &self.generation.publication.indexes, text)
     }
     pub(crate) async fn search_input(
         &mut self,
@@ -163,14 +164,11 @@ impl PreparedReader {
         .await?;
         let text = self.text_match(args, queries)?;
         let authorization = self.admission_predicate()?;
-        let predicate = self.with_request_filter(&authorization);
+        let filtered = self.with_request_filter(&authorization);
+        let predicate = filtered.as_deref().unwrap_or(&authorization);
         // The request's SQL and the grant's, where the text lane needs SQL.
-        let lexical_predicates = Self::fts_requires_sql_prefilter(
-            &self.dataset,
-            &self.generation.publication.indexes,
-            &text,
-        )
-        .then_some((predicate.as_str(), authorization.as_str()));
+        let lexical_predicates = (args.has_text() && self.lexical_needs_sql(&text))
+            .then_some((predicate, authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
@@ -247,7 +245,7 @@ impl PreparedReader {
         let ranked_queries = self
             .compose_queries(
                 args,
-                &predicate,
+                predicate,
                 lexical,
                 dense,
                 &mut completion,
@@ -431,6 +429,12 @@ impl PreparedReader {
         let mut embedded = work.vectors.iter_mut();
         let mut ranked = vec![Vec::new(); subs.len()];
         let mut embedding_failed = false;
+        // All arms read the same pinned indexes with the same text options.
+        // Only their selected rows and any request SQL vary by arm.
+        let dataset = self.dataset.clone();
+        let text = TextMatch::default();
+        let prefilter =
+            arms.iter().any(|(_, sub)| sub.query.is_some()) && self.lexical_needs_sql(&text);
         for (index, sub) in arms {
             self.current.filter = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
@@ -446,28 +450,28 @@ impl PreparedReader {
                     }),
             };
             embedding_failed |= vector.is_err();
-            let predicate = self.request_predicate()?;
+            let predicate = if prefilter && sub.query.is_some() {
+                Some(self.request_predicate()?)
+            } else {
+                self.check_principal()?;
+                None
+            };
             let (dense, lexical) = {
                 // Both lanes run at once, under the claim the request holds for
                 // both lanes of every sub-query; the dense lane routes first.
                 // The lexical lane holds its own handles of the dataset and of
                 // the selection, whose rows routing does not change.
-                let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
-                let prefilter = Self::fts_requires_sql_prefilter(
-                    &self.dataset,
-                    &self.generation.publication.indexes,
-                    &TextMatch::default(),
-                );
+                let selected = Arc::clone(self.selected_rows());
                 let lexical_lane = async {
-                    let Some(text) = &sub.query else {
+                    let Some(query) = &sub.query else {
                         return Ok(None);
                     };
                     Self::lexical(
                         &dataset,
                         &selected,
-                        prefilter.then_some(predicate.as_str()),
-                        text,
-                        &TextMatch::default(),
+                        predicate.as_deref(),
+                        query,
+                        &text,
                         None,
                         LEXICAL_CANDIDATES,
                     )

@@ -1149,7 +1149,7 @@ impl PreparedReader {
         Ok(())
     }
 
-    fn check_principal(&self) -> Result<()> {
+    pub(super) fn check_principal(&self) -> Result<()> {
         Self::principal_tokens(
             &self.config,
             &self.identity,
