@@ -1,6 +1,7 @@
 //! Lance steps of a commit: staged fragments, transactions, native steps and indexes.
 
 use crate::lease::LeaseGuard;
+use crate::prepare::store_params;
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::publication::*;
@@ -11,7 +12,7 @@ use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 pub(crate) async fn apply_staged(
-    _config: &Config,
+    config: &Config,
     dataset: &mut Dataset,
     lease: &LeaseGuard,
     lineage: &mut CommitLineage,
@@ -63,22 +64,47 @@ pub(crate) async fn apply_staged(
         updated_fragment_offsets: None,
     };
     let read = Arc::new(dataset.clone());
+    let e_tag = read.manifest_location().e_tag.clone();
+    let params = e_tag.is_none().then(|| store_params(config)).transpose()?;
     *dataset = native_step(
         lease,
         async {
-            // Committed onto the handle in hand, with its store and commit
-            // handler: Lance lists the versions after `before` and resolves
-            // conflicts with them as from a URI, without opening the latest
-            // version first. That open failed a commit whose read version is
-            // gone (the namespace deleted, or written again with fewer
-            // versions) as not found before it wrote anything; the HEAD of
-            // that version's manifest keeps the failure.
-            read.object_store(None)
+            // Main's commit from the URI opened the latest version first, which
+            // failed a commit whose read version is gone (the namespace deleted,
+            // or written again with fewer versions) as not found before it
+            // wrote anything. Onto the handle in hand, with its store and
+            // commit handler, Lance still lists the versions after `before`
+            // and resolves conflicts with them, but builds on the handle's
+            // manifest: one HEAD of that manifest keeps the failure, and a
+            // different ETag there (the namespace re-created over the same
+            // path) fails it too rather than publish the old fragments. A
+            // handle without an ETag commits as on main.
+            let Some(e_tag) = e_tag else {
+                return Dataset::commit(
+                    fyrr_reader::storage::dataset_uri(config).as_str(),
+                    operation,
+                    Some(before),
+                    params,
+                    None,
+                    read.session(),
+                    false,
+                )
+                .await;
+            };
+            let path = &read.manifest_location().path;
+            let meta = read
+                .object_store(None)
                 .await?
                 .inner
-                .head(&read.manifest_location().path)
+                .head(path)
                 .await
                 .map_err(lance::Error::from)?;
+            if meta.e_tag.as_deref() != Some(e_tag.as_str()) {
+                return Err(lance::Error::from(object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: "the read version's manifest was replaced".into(),
+                }));
+            }
             Dataset::commit(
                 read.clone(),
                 operation,
@@ -300,7 +326,7 @@ mod tests {
                 mode: lance::dataset::WriteMode::Append,
                 ..Default::default()
             })
-            .execute_uncommitted(vec![batch])
+            .execute_uncommitted(vec![batch.clone()])
             .await
             .unwrap();
         let Operation::Append { fragments } = staged.operation else {
@@ -325,7 +351,7 @@ mod tests {
             &lease,
             &mut lineage,
             Vec::new(),
-            fragments,
+            fragments.clone(),
         )
         .await
         .unwrap_err();
@@ -335,6 +361,33 @@ mod tests {
                 .join("namespaces/lance-not-found/dataset.lance/_versions")
                 .exists(),
             "a commit onto a deleted dataset writes no version"
+        );
+        // The dataset written again over the same manifest path: the handle's
+        // manifest is not the one there now, so the commit fails before it
+        // writes instead of publishing the old handle's fragments.
+        Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+            .await
+            .unwrap();
+        let err = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            Vec::new(),
+            fragments,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        assert_eq!(
+            Dataset::open(&uri)
+                .await
+                .unwrap()
+                .latest_version_id()
+                .await
+                .unwrap(),
+            1,
+            "a commit onto a re-created dataset writes no version"
         );
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
