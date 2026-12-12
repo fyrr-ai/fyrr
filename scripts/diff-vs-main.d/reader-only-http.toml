@@ -1,4 +1,4 @@
-# HTTP queries and fetches served by the reader-only binary (`bin = "reader"`):
+# HTTP prewarm, query and fetch served by the reader-only binary (`bin = "reader"`):
 # verifies that the reader-only build returns identical responses and makes no
 # more storage requests than main (#1201).
 
@@ -49,6 +49,11 @@ background = "reader"
 host = "worker"
 run = ["reader", "serve"]
 ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "prewarm the already warm namespace"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/prewarm", want = 202, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = {} }
 snapshot = false
 
 [[step]]
