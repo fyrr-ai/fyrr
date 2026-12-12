@@ -10,18 +10,16 @@ const MAX_ROOTS: usize = 256;
 /// refuses (more than [`MAX_ROOTS`] roots), fails the call and is kept: the
 /// provider may catch the error and finish, and the read still cannot be
 /// treated as complete afterwards.
-pub(super) struct RevisionCallbacks<'a> {
-    rt: &'a Arc<tokio::runtime::Runtime>,
+pub(super) struct RevisionCallbacks {
     dataset: Option<Arc<lance::Dataset>>,
     pending: Arc<PendingRevisions>,
     revisions: RevisionStream,
     failure: Option<WriterError>,
 }
 
-impl<'a> RevisionCallbacks<'a> {
-    pub(super) fn new(rt: &'a Arc<tokio::runtime::Runtime>, view: RevisionView<'a>) -> Self {
+impl RevisionCallbacks {
+    pub(super) fn new(view: RevisionView<'_>) -> Self {
         Self {
-            rt,
             dataset: view.dataset.clone(),
             pending: view.pending,
             revisions: view.revisions,
@@ -29,23 +27,19 @@ impl<'a> RevisionCallbacks<'a> {
         }
     }
 
-    /// The failure a callback kept, if any.
     pub(super) fn failure(&self) -> Option<WriterError> {
         self.failure
     }
 }
 
-impl Revisions for RevisionCallbacks<'_> {
-    fn lookup(&mut self, roots: &[String]) -> Option<BTreeMap<String, String>> {
+#[async_trait::async_trait]
+impl Revisions for RevisionCallbacks {
+    async fn lookup(&mut self, roots: &[String]) -> Option<BTreeMap<String, String>> {
         if roots.len() > MAX_ROOTS {
             self.failure = Some(WriterError::HostCallbackFailed);
             return None;
         }
-        match self.rt.block_on(lookup_revisions(
-            self.dataset.as_deref(),
-            &self.pending,
-            roots,
-        )) {
+        match lookup_revisions(self.dataset.as_deref(), &self.pending, roots).await {
             Ok(revisions) => Some(
                 revisions
                     .into_iter()
@@ -59,9 +53,9 @@ impl Revisions for RevisionCallbacks<'_> {
         }
     }
 
-    fn next(&mut self) -> Option<Vec<(String, String)>> {
+    async fn next(&mut self) -> Option<Vec<(String, String)>> {
         loop {
-            match self.rt.block_on(self.revisions.next()) {
+            match self.revisions.next().await {
                 Some(Ok(rows)) if rows.is_empty() => {}
                 Some(Ok(rows)) => return Some(rows),
                 Some(Err(code)) => {
