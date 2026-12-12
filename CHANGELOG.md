@@ -1268,6 +1268,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Fixed
 
+- Restoring an older publication keeps the order of attributes added since
+  that publication. Previously, a concurrent API write could silently swap
+  values between attributes of the same type. If a queued write encounters
+  a different column order, the API returns 503 so the client can retry.
+  This does not repair previously written values.
 - The write API refuses a body, or a `patch_where`, that is a JSON list
   (`400 body_invalid`), as the documentation states: the body is one object. Before,
   a list was read as the fields of the request in their order, so `[null,[],["a"]]`

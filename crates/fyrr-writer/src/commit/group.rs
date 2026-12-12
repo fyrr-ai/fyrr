@@ -56,7 +56,7 @@ pub(crate) async fn commit_as(
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
-    queued: BTreeMap<String, arrow_array::RecordBatch>,
+    queued: BTreeMap<&str, &crate::prepare::QueuedRows>,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;

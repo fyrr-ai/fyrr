@@ -89,6 +89,7 @@ pub(crate) async fn change_schema(
             &lease,
             dataset,
             &mut work.lineage,
+            None,
         ))
         .await?;
         drop_attribute_indexes(config, &lease, dataset, &mut work.lineage).await?;

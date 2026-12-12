@@ -135,9 +135,14 @@ impl Staged {
 }
 
 /// Retained until the queued write is answered or dropped, including retries.
-pub(crate) struct QueuedRows {
-    pub(crate) batch: RecordBatch,
-    _room: tokio::sync::OwnedSemaphorePermit,
+#[derive(Debug)]
+pub(crate) enum QueuedRows {
+    Memory {
+        batch: RecordBatch,
+        _room: tokio::sync::OwnedSemaphorePermit,
+    },
+    // A spill file also identifies columns by position. Keep its original names.
+    Spill(arrow_schema::SchemaRef),
 }
 
 /// One envelope for all of `changes`, which [`check_atomic`] holds to the
@@ -164,11 +169,12 @@ pub(crate) async fn atomic(
             .ok()
             .and_then(|n| room.try_acquire_many_owned(n).ok());
         if let Some(permit) = permit {
-            queued = Some(QueuedRows {
+            queued = Some(QueuedRows::Memory {
                 batch,
                 _room: permit,
             });
         } else {
+            queued = Some(QueuedRows::Spill(batch.schema()));
             payload
                 .fragments
                 .push(page::write_fragment(config, batch, staged.clone()).await?);

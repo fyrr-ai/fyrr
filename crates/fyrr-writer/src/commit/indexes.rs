@@ -72,7 +72,7 @@ pub(super) async fn build_indexes(
     };
     if first {
         // Boxed: the build's future is already at the compiler's depth limit.
-        Box::pin(add_attribute_columns(config, lease, dataset, lineage)).await?;
+        Box::pin(add_attribute_columns(config, lease, dataset, lineage, None)).await?;
         stage(stage_timings, "attribute_columns", start);
     }
     let vector = vector_index_params(
@@ -266,9 +266,10 @@ pub(crate) async fn add_attribute_columns(
     lease: &LeaseGuard,
     dataset: &mut Dataset,
     lineage: &mut CommitLineage,
+    restore_from: Option<&Dataset>,
 ) -> Result<()> {
     // A namespace written through the API created them with its table.
-    let fields: Vec<_> = config
+    let mut fields: Vec<_> = config
         .namespace
         .settings
         .attributes
@@ -278,6 +279,18 @@ pub(crate) async fn add_attribute_columns(
         .collect();
     if fields.is_empty() {
         return Ok(());
+    }
+    // Pending API fragments use the served table's field positions. Restore
+    // missing attributes in that order even when they were added separately.
+    if let Some(served) = restore_from {
+        fields.sort_by_cached_key(|field| {
+            served
+                .schema()
+                .fields
+                .iter()
+                .position(|f| f.name == *field.name())
+                .unwrap_or(usize::MAX)
+        });
     }
     let before = dataset.version().version;
     native_step(
