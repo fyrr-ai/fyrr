@@ -133,3 +133,11 @@ requests = "local"
 name = "search the tied sections"
 run = ["reader", "search", "tied section", "--limit", "20"]
 snapshot = false
+
+[[expect]]
+match = '^[^|]+ \| (requests? |report\[0\]: \{"(compaction_steps|envelope_ids)": |events\[0\]: |state\.history: |state\.head\.content\.(sequence|lance_version): |state\.status\.(content_sequence|warnings): )'
+why = "#1098: the small scalar indexes merge in one step, so a run publishes fewer versions and makes fewer requests; the rows, fragments and index segments it ends with are the same"
+
+[[expect]]
+match = '^search the tied sections \| report\[0\]: '
+why = "#1098: the same hits; the served publication names a smaller Lance version, so the telemetry reads 2 bytes less"

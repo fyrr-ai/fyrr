@@ -1291,9 +1291,9 @@ async fn maintenance_purges_permissions_of_another_process_between_two_turns_on_
 }
 
 /// One `writer maintain` in which another process writes a permission read that takes the
-/// readers of `a` away while the first index of the run merges, or, with `after_it`, right after
-/// that index is published. The read is the publication after that index, before the next one
-/// merges (#1098).
+/// readers of `a` away while the first step of the run merges indexes, or, with `after_it`, right
+/// after that step is published. The read is the publication after that step, before the next
+/// one merges (#1098).
 async fn a_permission_read_passes_after_one_index(after_it: bool) {
     let (worker, commit, root) = fixture();
     // No compaction: the first step of the run merges the indexes.
@@ -1320,7 +1320,7 @@ async fn a_permission_read_passes_after_one_index(after_it: bool) {
             if index {
                 indexed.store(true, Ordering::SeqCst);
             }
-            // The head that publishes the first index.
+            // The head that publishes the first step.
             after && put && request.contains("/head.json ") && indexed.load(Ordering::SeqCst)
         } else {
             index
@@ -1346,8 +1346,11 @@ async fn a_permission_read_passes_after_one_index(after_it: bool) {
         .iter()
         .position(|manifest| manifest.sequence > before && !manifest.envelope_ids.is_empty())
         .expect("the permission read is published");
+    // One step before it, of the scalar indexes together (#1098).
     let merged = merged_between(&history[0], &history[read - 1]);
-    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert_eq!(read, 2, "{merged:?}");
+    assert!(merged.len() > 1, "{merged:?}");
+    assert!(!merged.contains("vector_idx") && !merged.contains("fts_idx"));
     let reader = reader_config(&worker, &root, "interval");
     assert!(!readable(&fetch(&mut mcp::Mcp::open(&reader), "a")));
     std::fs::remove_dir_all(root).unwrap();

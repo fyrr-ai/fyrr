@@ -93,3 +93,7 @@ want = 0
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 65 -> 64|writer maintain > commit the change \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|writer maintain > commit the change \| requests by kind GET dataset\.lance: 65 -> 64)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^[^|]+ \| (requests? |report\[0\]: \{"(compaction_steps|envelope_ids)": |events\[0\]: |state\.history: |state\.head\.content\.(sequence|lance_version): |state\.status\.(content_sequence|warnings): )'
+why = "#1098: the small scalar indexes merge in one step, so a run publishes fewer versions and makes fewer requests; the rows, fragments and index segments it ends with are the same"

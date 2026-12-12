@@ -70,3 +70,7 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^(settle \(2\)|maintain after) \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: (18 -> 17|26 -> 25)|request GET ok dataset\.lance/data/\{hex\}\.lance: (31 -> 30|43 -> 42)|requests by kind GET dataset\.lance: (369 -> 367|549 -> 547))$'
 why = "a compaction loop skips purge_denied's scans while no authorization envelope drained and the head is its own (#1212)"
+
+[[expect]]
+match = '^[^|]+ \| (requests? |report\[0\]: \{"(compaction_steps|envelope_ids)": |events\[0\]: |state\.history: |state\.head\.content\.(sequence|lance_version): |state\.status\.(content_sequence|warnings): )'
+why = "#1098: the small scalar indexes merge in one step, so a run publishes fewer versions and makes fewer requests; the rows, fragments and index segments it ends with are the same"

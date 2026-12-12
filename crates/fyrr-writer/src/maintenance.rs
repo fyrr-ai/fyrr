@@ -16,7 +16,7 @@ pub(crate) use crate::envelopes::purge_warnings;
 use budget::REWRITE_BYTES_PER_SECOND;
 use budget::{
     Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
-    rows_within, step_budget, step_cost, within_step,
+    rows_within, scalar_group_budget, step_budget, step_cost, within_step,
 };
 pub(crate) use budget::{StepDeadline, age, enter_critical};
 use cleanup::{
@@ -499,9 +499,19 @@ async fn turn_held(
             return Ok(Outcome::GoesOn);
         }
     }
-    while let Some(name) = manifest.as_ref().and_then(|m| crowded(config, run, m)) {
-        match Box::pin(merge_once(config, lease, run, log_read, &name, None)).await? {
-            Some("skip") => {}
+    // The crowded scalar indexes merge together, as far as one step may.
+    while let Some((name, others)) = manifest.as_ref().and_then(|m| {
+        let crowded = crowded(config, run, m);
+        crowded
+            .split_first()
+            .map(|(name, others)| (name.clone(), others.to_vec()))
+    }) {
+        match Box::pin(merge_once(
+            config, lease, run, log_read, &name, &others, None,
+        ))
+        .await?
+        {
+            Some(("skip", _)) => {}
             Some(_) => run.join = true,
             None => drop(run.skipped.insert(name)),
         }
@@ -621,8 +631,8 @@ async fn turn_held(
             return Ok(Outcome::GoesOn);
         }
     }
-    // One index name per interruptible step: `vector_step` for a vector index, `text_step` for a
-    // full-text one, a merge of all the segments for any other.
+    // Interruptible steps: `vector_step` for a vector index, `text_step` for a full-text one, and
+    // for the others a merge of all their segments, of as many together as one step may merge.
     let head = boundary(config, lease, log_read).await?;
     if head.content.is_some() {
         let dataset = pinned(config, &head).await?;
@@ -630,29 +640,37 @@ async fn turn_held(
         for index in dataset.load_indices().await?.iter() {
             *names.entry(index.name.clone()).or_default() += 1;
         }
+        let names = Vec::from_iter(names);
         let listed = (head.incarnation.as_str(), version(&head));
-        for (name, segments) in names {
+        for (at, (name, segments)) in names.iter().enumerate() {
             // An index that ran out of time on this version waits for a new publication.
-            if run.merged.contains(&name)
-                || run.skipped.contains(&name)
-                || merge_skipped(
-                    &config.namespace.name,
-                    &head.incarnation,
-                    &name,
-                    version(&head),
-                )
-            {
+            let due = |run: &Run, name: &String| {
+                !run.merged.contains(name)
+                    && !run.skipped.contains(name)
+                    && !merge_skipped(
+                        &config.namespace.name,
+                        &head.incarnation,
+                        name,
+                        version(&head),
+                    )
+            };
+            if !due(run, name) {
                 continue;
             }
+            let others: Vec<_> = (names[at + 1..].iter())
+                .filter(|(other, segments)| *segments > 1 && due(run, other))
+                .map(|(other, _)| other.clone())
+                .collect();
             // Each step merges the newest segments only, so the next one finds
             // the step's output among them.
-            let mut listed = Some((listed, segments));
-            while let Some(kind) = Box::pin(merge_once(
+            let mut listed = Some((listed, *segments));
+            while let Some((kind, merged)) = Box::pin(merge_once(
                 config,
                 lease,
                 run,
                 log_read,
-                &name,
+                name,
+                &others,
                 listed.take(),
             ))
             .await?
@@ -661,7 +679,7 @@ async fn turn_held(
                     // What is written until the next turn adds a segment, which waits for the
                     // next run.
                     if matches!(kind, "merge" | "copy") {
-                        run.merged.insert(name);
+                        run.merged.extend(merged);
                     }
                     return Ok(Outcome::GoesOn);
                 }
@@ -672,8 +690,10 @@ async fn turn_held(
                 {
                     break;
                 }
+                // The others of a group are merged whole.
+                run.merged.extend(merged.into_iter().skip(1));
             }
-            run.merged.insert(name);
+            run.merged.insert(name.clone());
         }
     }
     if turn.ends() {
