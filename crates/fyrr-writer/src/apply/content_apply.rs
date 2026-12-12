@@ -194,28 +194,33 @@ pub(crate) async fn verify_deferred(
     }
 }
 
+pub(crate) enum PreparedRows {
+    Memory(RecordBatch),
+    Files(super::VerifiedFragments),
+}
+
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
-/// are not copied; native delete vectors and new fragments share one Update.
+/// stay untouched. The committer writes the accepted rows of this envelope.
 /// `verified_fragments` carries fragments and object-version pins already bound
 /// by [`verify_deferred`] on a warm commit; when `None` (a first publication or
 /// direct call), this call runs [`verified_staged`] and propagates
 /// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
 /// `rejected` and gives no rows; the documents it replaces and those its
 /// filters may write in place of a change are added to `written`. Returns the
-/// roots it changes, the fragments of their new rows and whether it narrows who
+/// roots it changes, their new rows and whether it narrows who
 /// reads them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
-    verified_fragments: Option<super::VerifiedFragments>,
+    verified_fragments: Option<PreparedRows>,
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
     written: &mut Written,
-) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
+) -> Result<(Vec<String>, Vec<RecordBatch>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -225,7 +230,10 @@ pub(crate) async fn content(
         return Ok((Vec::new(), Vec::new(), false));
     }
     let staged_res = match verified_fragments {
-        Some(verified) => {
+        Some(PreparedRows::Memory(batch)) => {
+            super::staged::check_rows(config, envelope, payload, batch)
+        }
+        Some(PreparedRows::Files(verified)) => {
             super::staged::verified_staged_fragments(
                 config, dataset, envelope, payload, verified, false,
             )
@@ -546,7 +554,7 @@ pub(crate) async fn content(
     }
     written.rows.append(&mut replaced);
     written.deleted.extend(deleted);
-    Ok((changed, write_rows(config, output).await?, acl_changed))
+    Ok((changed, output, acl_changed))
 }
 
 /// Whether each stored document meets the condition of its change, by the

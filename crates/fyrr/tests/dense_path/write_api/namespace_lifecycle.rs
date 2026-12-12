@@ -7,6 +7,7 @@ use super::*;
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_freezes_a_namespace_and_refuses_what_it_had_not_published_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root, writer) = started("open = true").await;
     embed(&root, &["blue shirt", "red hat", "green coat"]);
     let namespace = "dense-fixture";
@@ -700,6 +701,7 @@ async fn http_delete_needs_a_store_with_conditional_delete_on_real_s3() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_writes_nothing_into_a_namespace_created_again_meanwhile_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for queued in [true, false] {

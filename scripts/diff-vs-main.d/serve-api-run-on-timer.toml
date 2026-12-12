@@ -94,3 +94,7 @@ name = "stop writer"
 stop = "writer"
 snapshot_parts = ["history"]
 ignore_messages = ['^writer_service event=idle$']
+
+[[expect]]
+match = '^(a write to another namespace \| request GET ok namespaces/diff-other/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to another namespace \| request PUT ok namespaces/diff-other/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to another namespace \| requests by kind GET namespaces: 83 -> 78|a write to another namespace \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

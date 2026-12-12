@@ -178,6 +178,7 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::hosts::publication;
     const WRITERS: usize = 8;
     const REQUESTS: usize = 4;
@@ -253,6 +254,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::hosts::publication;
     const WRITERS: usize = 8;
     // A maintenance step between the writes would be a publication of its own.

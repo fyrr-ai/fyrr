@@ -1,25 +1,12 @@
 # #922 (E595-10): the embedding spend limit of the write API is the `writer serve`
 # process's, as the reader's and `writer sync`'s are, not each request's. The
 # process's limit is 40 (`FYRR_WRITER_EMBEDDING_CAP`) and a call reserves 10.
-# Main checks the model on every write, so a write whose texts are embedded
-# makes two calls and reserves 20, and main refuses the third write with
-# `503 embedding_spend_limit_exceeded`, without `Retry-After`. #1092: the
-# process keeps its client, so only its first write checks the model: the
-# writes reserve 20, 10 and 10, and the branch accepts the third. Both refuse
-# the next, which adds the attribute `review_field` (an int) and publishes
-# nothing: no schema change (review of #977). A write that brings its vector
-# embeds nothing and is accepted on both, with a string `review_field`.
+# Both builds reuse the verified client (#1092). The first three writes
+# reserve 20 + 10 + 10. The next one must fail without adding review_field,
+# so a write with its own vector can add it as a string. Compare every
+# response, row and publication against main.
 
 storage = ["local"]
-
-[[expect]]
-match = '^(third write|a write that adds an attribute|a write with its vector|stop the writer) \| (state\.|request |requests by kind )'
-why = "the refused writes are not published: their documents, rows, publications and attribute fewer, and what the snapshots and requests read of them; the string review_field published here instead"
-
-[[expect]]
-match = '^third write \| (status: 503 -> 200|answer\.error: "embedding_spend_limit_exceeded" -> -|answer\.upserted: - -> 1|answer\.deleted: - -> 0)$'
-why = "#1092: the model is checked once in the process, not per write: the third write fits the limit of 40 (20 + 10 + 10)"
-required = true
 
 [fixture]
 sources = false
@@ -83,3 +70,19 @@ ignore_messages = ["^writer_service event=published$", "^writer_busy holder="]
 [[expect]]
 match = '^(second write \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|second write \| requests by kind GET dataset\.lance: 44 -> 43)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(first write \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first write \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first write \| requests by kind GET dataset\.lance: 73 -> 68|first write \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(second write \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|second write \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|second write \| requests by kind GET dataset\.lance: 43 -> 39|second write \| requests by kind PUT dataset\.lance: 28 -> 27)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(third write \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|third write \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|third write \| requests by kind GET dataset\.lance: 46 -> 42|third write \| requests by kind PUT dataset\.lance: 28 -> 27)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write with its vector \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|a write with its vector \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write with its vector \| requests by kind GET dataset\.lance: 59 -> 55|a write with its vector \| requests by kind PUT dataset\.lance: 31 -> 30)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

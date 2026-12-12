@@ -226,3 +226,7 @@ snapshot = false
 [[expect]]
 match = '^all sums amounts \| answer\.groups: \[\{"key": \[\], "values": \[null\]\}\] -> \[\{"key": \[\], "values": \[1e\+308\]\}\]$'
 why = "Adding 1e308 twice overflows a float, but the third amount brings the sum back to 1e308."
+
+[[expect]]
+match = '^(twenty rows, every tenth for usr:p10 too \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 19|twenty rows, every tenth for usr:p10 too \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|twenty rows, every tenth for usr:p10 too \| requests by kind GET dataset\.lance: 96 -> 89|twenty rows, every tenth for usr:p10 too \| requests by kind PUT dataset\.lance: 74 -> 73)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

@@ -127,3 +127,7 @@ why = "the requests of the delete's publication (#895)"
 [[expect]]
 match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|first \| requests by kind GET dataset\.lance: 76 -> 75)$'
 why = "a write's staged file is read back once fewer: its prepare takes the digest the write recorded (#1095)"
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 14 -> 8|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 75 -> 69|first \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
