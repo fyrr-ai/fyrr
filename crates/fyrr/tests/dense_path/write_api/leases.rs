@@ -19,6 +19,7 @@ async fn exits(writer: &mut Writer, timeout: Duration) {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root, mut writer) = started("open = true").await;
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});

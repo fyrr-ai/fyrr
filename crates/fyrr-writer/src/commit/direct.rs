@@ -21,13 +21,13 @@ pub(crate) const TURN: Duration = Duration::from_secs(10);
 /// meanwhile, after [`RETRY`].
 pub(crate) const GAP: Duration = Duration::from_millis(550);
 
-/// A request that waits for its publication. Its rows are data files that no
-/// version of the table names, so a write that is dropped leaves nothing.
+/// A request retains its prepared rows or the references to its spill files through retries.
 pub(crate) struct Write {
     pub(crate) namespace: String,
     /// The namespace the request was checked against.
     pub(crate) incarnation: String,
     pub(crate) envelope: PreparedEnvelope,
+    pub(crate) rows: Option<crate::prepare::QueuedRows>,
     /// Set by the committer as it begins to publish the write, and by the request
     /// as it gives up waiting: a request that finds it set does not know.
     pub(crate) taken: Arc<AtomicBool>,
@@ -617,7 +617,23 @@ async fn publish_groups(
         if !group.is_empty() {
             let mut outcome = Outcome::default();
             let writes = group.iter().map(|e| e.envelope_id.clone()).collect();
-            let result = Box::pin(commit_one(config, false, lease, group, &mut outcome)).await;
+            let queued = begun
+                .iter()
+                .filter_map(|write| {
+                    let rows = write.rows.as_ref()?;
+                    Some((write.envelope.envelope_id.clone(), rows.batch.clone()))
+                })
+                .collect();
+            let result = Box::pin(commit_as(
+                config,
+                true,
+                false,
+                lease,
+                group,
+                &mut outcome,
+                queued,
+            ))
+            .await;
             if let Err(error) = result {
                 // No other error is of a head that storage may have taken; on
                 // local storage a 412 Precondition miss is guaranteed uncommitted,
@@ -686,7 +702,12 @@ async fn group(
     let mut envelopes: Vec<PreparedEnvelope> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     while let Some(at) = queue.first(&config.namespace.name) {
-        let (more_rows, more_bytes) = envelope_work(config, &queue.waiting[at].envelope)?;
+        let write = &queue.waiting[at];
+        let (mut more_rows, mut more_bytes) = envelope_work(config, &write.envelope)?;
+        if let Some(rows) = &write.rows {
+            more_rows = more_rows.saturating_add(rows.batch.num_rows() as u64);
+            more_bytes = more_bytes.saturating_add(rows.batch.get_array_memory_size() as u64);
+        }
         rows = rows.saturating_add(more_rows);
         bytes = bytes.saturating_add(more_bytes);
         if !envelopes.is_empty()
@@ -807,6 +828,7 @@ pub(crate) mod tests {
             namespace: config.namespace.name.clone(),
             incarnation: incarnation.into(),
             envelope: envelope(config),
+            rows: None,
             taken: Arc::default(),
             passed: false,
             reply,

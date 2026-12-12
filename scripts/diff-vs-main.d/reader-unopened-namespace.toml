@@ -110,3 +110,11 @@ snapshot = false
 [[expect]]
 match = '^the first query of another namespace \| answer\.metadata\.telemetry\.(s3_requests: (2 -> 4|4 -> 2)|s3_bytes: (2000 -> 8328|8328 -> 2000))$'
 why = "timing: main against main shows both"
+
+[[expect]]
+match = '^(seed the configured namespace \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|seed the configured namespace \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed the configured namespace \| requests by kind GET dataset\.lance: 73 -> 68|seed the configured namespace \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(seed another namespace \| request GET ok namespaces/diff-second/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|seed another namespace \| request PUT ok namespaces/diff-second/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed another namespace \| requests by kind GET namespaces: 83 -> 78|seed another namespace \| requests by kind PUT namespaces: 72 -> 71)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

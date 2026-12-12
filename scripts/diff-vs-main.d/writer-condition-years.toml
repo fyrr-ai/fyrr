@@ -104,3 +104,7 @@ name = "stop the writer"
 stop = "writer"
 requests = false
 snapshot_parts = ["settings", "rows", "history"]
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 77 -> 72|first \| requests by kind PUT dataset\.lance: 69 -> 68)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

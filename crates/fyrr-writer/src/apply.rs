@@ -31,7 +31,9 @@ pub(crate) struct Applied {
     pub deleted: u64,
 }
 
-pub(crate) use content_apply::{DeferredFiles, StepState, content, content_state, verify_deferred};
+pub(crate) use content_apply::{
+    DeferredFiles, PreparedRows, StepState, content, content_state, verify_deferred,
+};
 pub(crate) use permissions::permissions;
 #[cfg(test)]
 use reconcile::listing_scan;

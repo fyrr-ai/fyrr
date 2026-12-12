@@ -128,6 +128,11 @@ export const navigation = [
         "How long a write takes to be answered and to be found by a strong read."
       ],
       [
+        "investigations/writer-handoff.md",
+        "Bounded API batch handoff",
+        "How the writer passes Arrow batches to the committer and when it falls back to staged files."
+      ],
+      [
         "investigations/million-row-query.md",
         "Million-row query investigation",
         "Query latency, recall and cold-start cost at 3 million rows."

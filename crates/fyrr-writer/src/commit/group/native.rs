@@ -5,6 +5,7 @@ pub(super) struct ContentWork<'a> {
     pub(super) config: &'a Config,
     pub(super) lease: &'a LeaseGuard,
     pub(super) dataset: Option<Dataset>,
+    pub(super) queued: BTreeMap<String, arrow_array::RecordBatch>,
     pub(super) lineage: CommitLineage,
     pub(super) acl_changed: bool,
     pub(super) written: crate::apply::Written,
@@ -81,6 +82,7 @@ impl<'a> ContentWork<'a> {
             dataset,
             lineage,
             acl_changed,
+            queued: Default::default(),
             written: Default::default(),
             listed: Default::default(),
         })
@@ -117,6 +119,10 @@ impl<'a> ContentWork<'a> {
                 let mut kept = Vec::with_capacity(content_envelopes.len());
                 for &envelope in content_envelopes {
                     lease.head().await?;
+                    if self.queued.contains_key(&envelope.envelope_id) {
+                        kept.push(envelope);
+                        continue;
+                    }
                     if let Some(verified) = crate::apply::verify_deferred(
                         config,
                         ds,
@@ -221,7 +227,15 @@ impl<'a> ContentWork<'a> {
             let mut state = crate::apply::StepState::read(config, ds, run).await?;
             for envelope in run {
                 lease.head().await?;
-                let verified = verified_fragments.remove(envelope.envelope_id.as_str());
+                let verified = self
+                    .queued
+                    .remove(&envelope.envelope_id)
+                    .map(crate::apply::PreparedRows::Memory)
+                    .or_else(|| {
+                        verified_fragments
+                            .remove(envelope.envelope_id.as_str())
+                            .map(crate::apply::PreparedRows::Files)
+                    });
                 let (changed, rows, narrowed) = crate::apply::content(
                     config,
                     ds,
@@ -238,7 +252,7 @@ impl<'a> ContentWork<'a> {
                     .entry(&envelope.source_id)
                     .or_default()
                     .extend(changed);
-                fragments.extend(rows);
+                fragments.extend(crate::apply::write_rows(config, rows).await?);
             }
         }
         roots.retain(|_, roots| !roots.is_empty());

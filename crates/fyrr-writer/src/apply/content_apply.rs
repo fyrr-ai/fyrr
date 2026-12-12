@@ -194,28 +194,60 @@ pub(crate) async fn verify_deferred(
     }
 }
 
+pub(crate) enum PreparedRows {
+    Memory(RecordBatch),
+    Files(super::VerifiedFragments),
+}
+
+/// A schema change can append scalar attributes while the request waits for
+/// publication. Match the null columns a scan of the old fragment would return.
+fn queued_rows(config: &Config, dataset: &Dataset, batch: RecordBatch) -> Result<RecordBatch> {
+    let table = &dataset.schema().fields;
+    if table.len() == batch.num_columns() {
+        return Ok(batch);
+    }
+    let (schema, mut columns, rows) = batch.into_parts();
+    let mut fields = schema.fields().to_vec();
+    let added = table
+        .get(fields.len()..)
+        .ok_or(WriterError::ChangedRowsInvalid)?;
+    for field in added {
+        let kind = config
+            .namespace
+            .settings
+            .attributes
+            .get(&field.name)
+            .ok_or(WriterError::ChangedRowsInvalid)?;
+        let ty = kind.arrow_type();
+        columns.push(arrow_array::new_null_array(&ty, rows));
+        fields.push(Arc::new(arrow_schema::Field::new(&field.name, ty, true)));
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(|_| WriterError::ChangedRowsInvalid)
+}
+
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
-/// are not copied; native delete vectors and new fragments share one Update.
+/// stay untouched. The committer writes the accepted rows of this envelope.
 /// `verified_fragments` carries fragments and object-version pins already bound
 /// by [`verify_deferred`] on a warm commit; when `None` (a first publication or
 /// direct call), this call runs [`verified_staged`] and propagates
 /// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
 /// `rejected` and gives no rows; the documents it replaces and those its
 /// filters may write in place of a change are added to `written`. Returns the
-/// roots it changes, the fragments of their new rows and whether it narrows who
+/// roots it changes, their new rows and whether it narrows who
 /// reads them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
     dataset: &Dataset,
     envelope: &PreparedEnvelope,
-    verified_fragments: Option<super::VerifiedFragments>,
+    verified_fragments: Option<PreparedRows>,
     step: &mut StepState,
     sequence: u64,
     rejected: &mut Vec<String>,
     written: &mut Written,
-) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
+) -> Result<(Vec<String>, Vec<RecordBatch>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -225,7 +257,9 @@ pub(crate) async fn content(
         return Ok((Vec::new(), Vec::new(), false));
     }
     let staged_res = match verified_fragments {
-        Some(verified) => {
+        Some(PreparedRows::Memory(batch)) => queued_rows(config, dataset, batch)
+            .and_then(|rows| super::staged::check_rows(config, envelope, payload, rows)),
+        Some(PreparedRows::Files(verified)) => {
             super::staged::verified_staged_fragments(
                 config, dataset, envelope, payload, verified, false,
             )
@@ -546,7 +580,7 @@ pub(crate) async fn content(
     }
     written.rows.append(&mut replaced);
     written.deleted.extend(deleted);
-    Ok((changed, write_rows(config, output).await?, acl_changed))
+    Ok((changed, output, acl_changed))
 }
 
 /// Whether each stored document meets the condition of its change, by the

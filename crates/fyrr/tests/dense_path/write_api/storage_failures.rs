@@ -88,6 +88,7 @@ async fn identity_write_api_answers_a_damaged_head_as_a_server_error_on_storage(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);
@@ -130,6 +131,7 @@ async fn identity_write_api_removes_the_rows_that_storage_failed_to_take_on_stor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_answers_before_the_rows_of_a_refused_write_are_removed_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     for answered in [true, false] {
@@ -217,6 +219,7 @@ async fn rows_that_are_not_read_for_a_moment_are_read_again_on_real_s3() {
 }
 
 async fn unread_for_a_moment(backend: Backend) {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{BoundaryHook, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     let (config, root) = setup_sized(backend, 0);
@@ -271,6 +274,7 @@ async fn unread_for_a_moment(backend: Backend) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{BoundaryHook, RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
     // The head whose answer is lost, written or not, and whether another process
@@ -395,6 +399,7 @@ async fn identity_write_api_rows_that_are_not_read_end_their_write_alone_on_stor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "real HTTP, CLI and local storage; scripts/ci"]
 async fn identity_write_api_a_refusal_before_it_is_applied_leaves_nothing_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
     configure(&config, &address, "open = true");

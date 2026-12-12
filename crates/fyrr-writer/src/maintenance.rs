@@ -90,7 +90,16 @@ async fn command_recover(
 ) -> Result<ServingHead> {
     commit::drain_authorization(config, lease, log_read).await?;
     let outcome = &mut Default::default();
-    commit::commit_as(config, !run.swept, false, lease, Vec::new(), outcome).await?;
+    commit::commit_as(
+        config,
+        !run.swept,
+        false,
+        lease,
+        Vec::new(),
+        outcome,
+        Default::default(),
+    )
+    .await?;
     lease.head().await
 }
 

@@ -527,6 +527,7 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt"]);
     assert_eq!(

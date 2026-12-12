@@ -331,6 +331,7 @@ pub(super) async fn execute(
     held: super::Admitted,
 ) -> Result<WriteResponse, ApiError> {
     let super::Admitted {
+        batches,
         room,
         gate,
         cache,
@@ -441,14 +442,14 @@ pub(super) async fn execute(
     }
     let staged = Arc::<Staged>::default();
     let published = async {
-        let envelope = crate::prepare::atomic(
+        let (envelope, rows) = crate::prepare::atomic(
             config,
             &api_source(),
             envelope_id,
             changes,
             &mut embedding,
             &attributes,
-            &staged,
+            (&staged, batches),
         )
         .await?;
         drop(attributes);
@@ -456,7 +457,7 @@ pub(super) async fn execute(
         // that another one needs to prepare.
         embedding.release();
         drop((room, shared, alone));
-        publish(queue, config, head.incarnation, envelope, turn).await
+        publish(queue, config, head.incarnation, envelope, rows, turn).await
     }
     .await;
     let applied = settle(removals, config, published, staged)?;
@@ -498,7 +499,7 @@ fn settle(
     published: Result<Applied, ApiError>,
     staged: Arc<Staged>,
 ) -> Result<Applied, ApiError> {
-    if published.is_err_and(|error| error != ApiError::OUTCOME_UNKNOWN) {
+    if !staged.is_empty() && published.is_err_and(|error| error != ApiError::OUTCOME_UNKNOWN) {
         removals.spawn(config.clone(), staged);
     }
     published
@@ -512,6 +513,7 @@ async fn publish(
     config: &Config,
     incarnation: String,
     envelope: PreparedEnvelope,
+    rows: Option<crate::prepare::QueuedRows>,
     turn: super::order::Turn,
 ) -> Result<Applied, ApiError> {
     let taken = Arc::new(AtomicBool::new(false));
@@ -520,6 +522,7 @@ async fn publish(
         namespace: config.namespace.name.clone(),
         incarnation,
         envelope,
+        rows,
         taken: taken.clone(),
         passed: false,
         reply,
@@ -561,7 +564,7 @@ mod tests {
             let removals = Removals::default();
             let request = async {
                 let turn = Arc::<super::super::order::Order>::default().arrive("deadline");
-                let published = publish(&queue, &config, String::new(), envelope, turn).await;
+                let published = publish(&queue, &config, String::new(), envelope, None, turn).await;
                 settle(&removals, &config, published, staged)
             };
             let committer = async {

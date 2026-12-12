@@ -313,6 +313,7 @@ impl Watch {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     let first = fixture.pending;
     let watch = Watch::new(first);
@@ -342,6 +343,7 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::single(65).await;
     let first = fixture.pending;
     let (heading, go) = (
@@ -394,6 +396,7 @@ fn index_uuid(request: &str) -> Option<&str> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::single(65).await;
     let first = fixture.pending;
     let log = fixture.root.join("syncs.jsonl");
@@ -571,6 +574,7 @@ async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_of_another_process_lets_a_write_pass_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     let text = std::fs::read_to_string(&fixture.config).unwrap();
     std::fs::write(
@@ -612,6 +616,7 @@ async fn maintenance_of_another_process_lets_a_write_pass_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_is_not_starved_by_writes_without_a_pause_on_storage() {
+    let _spill = crate::common::park("api-memory");
     const CLIENTS: usize = 3;
     const WRITES: usize = 240;
     let fixture = Fixture::new().await;
@@ -788,6 +793,7 @@ async fn between_turns(
     Arc<Writer>,
     tokio::task::JoinHandle<(u16, Value)>,
 ) {
+    let _spill = crate::common::park("api-memory");
     let first = fixture.pending;
     watch.stop.store(first + 2, Ordering::SeqCst);
     let (guard, writer) = fixture.serve(watch).await;
@@ -965,6 +971,7 @@ async fn maintenance_of_a_namespace_deleted_between_two_turns_ends_on_storage() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     let text = std::fs::read_to_string(&fixture.config).unwrap();
     std::fs::write(
@@ -1005,6 +1012,7 @@ async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_s
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_pass_between_two_tiers_of_text_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root) = setup_sized(Backend::Local, 0);
     written(&config, &root, (0..9).map(|n| row(&format!("s{n}")))).await;
     let text = std::fs::read_to_string(&config).unwrap();
@@ -1078,6 +1086,7 @@ async fn maintenance_lets_a_write_pass_between_two_tiers_of_text_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_never_done_is_late_by_the_first_publication_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     fyrr_core::clock::advance(Duration::from_secs(49 * 3600)).unwrap();
     fixture.configure("coalescing_timer='10m'", "coalescing_timer='2h'");
@@ -1213,6 +1222,7 @@ async fn maintenance_bounds_two_busy_namespaces_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_at_the_timer_lets_a_write_pass_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     let timer = Duration::from_secs(15);
     fixture.configure("coalescing_timer='10m'", "coalescing_timer='15s'");
@@ -1259,6 +1269,7 @@ async fn maintenance_at_the_timer_lets_a_write_pass_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_pass_after_each_part_of_the_cleanup_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     // Maintained, so that it is due and not late with a deletion two hours later.
     success(&fixture.config, &["writer", "maintain"]);
@@ -1388,6 +1399,7 @@ async fn maintenance_reads_the_history_again_after_it_was_cut_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executables on local storage; scripts/ci"]
 async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     // A deletion waits for the lease to run out, twice.
     fixture.configure(
@@ -1435,6 +1447,7 @@ async fn maintenance_of_a_replaced_namespace_has_its_own_age_on_storage() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_pass_at_the_end_of_the_history_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let fixture = Fixture::new().await;
     let oldest = history(&fixture.config).await[0].publication_id.clone();
     let first = fixture.pending;

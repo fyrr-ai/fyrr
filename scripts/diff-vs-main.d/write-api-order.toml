@@ -101,3 +101,22 @@ why = "a write's staged file is read back once fewer: its prepare takes the dige
 [[expect]]
 match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 15|seed \| requests by kind GET dataset\.lance: 58 -> 57)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+# Both builds observed both schedules on the same host. The last two
+# requests can reach one lease round together or take two rounds. Require
+# the exact history of those rounds. Rows and both answers must still match.
+[[expect]]
+match = '^stop the writer \| (state\.head\.content\.lance_version: (20 -> 21|21 -> 20)|state\.(head\.content\.sequence|status\.content_sequence): (4 -> 5|5 -> 4))$'
+why = "The two ordered writes can share one publication or use two on either build."
+
+[[expect]]
+match = '^stop the writer \| state\.history: \[("#1 v14 rows=1 files=23 deletions=0 ", "#2 v15 rows=1 files=23 deletions=0 ", "#3 v17 rows=3 files=44 deletions=0 ", )("#4 v20 rows=4 files=67 deletions=1 "\] -> \[\1"#4 v19 rows=4 files=66 deletions=1 ", "#5 v21 rows=4 files=67 deletions=1 "|"#4 v19 rows=4 files=66 deletions=1 ", "#5 v21 rows=4 files=67 deletions=1 "\] -> \[\1"#4 v20 rows=4 files=67 deletions=1 ")\]$'
+why = "Identical rows and deletion count after the ordered writes, with or without a separate intermediate publication."
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 73 -> 68|first \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 10|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 57 -> 52|seed \| requests by kind PUT dataset\.lance: 31 -> 30)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

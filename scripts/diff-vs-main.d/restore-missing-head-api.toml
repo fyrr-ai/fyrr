@@ -59,13 +59,15 @@ snapshot = false
 
 [[step]]
 name = "delete first acknowledged"
+# Count this single-request writer at shutdown, including work that can straddle the HTTP response.
+requests = false
 http = { retry = 100, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["first"] } }
 snapshot = false
 
 [[step]]
 name = "stop writer"
 stop = "writer"
-requests = false
+requests = true
 snapshot = false
 
 [[step]]
@@ -89,3 +91,7 @@ snapshot = false
 name = "verify after commit"
 host = "commit"
 run = ["writer", "verify"]
+
+[[expect]]
+match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 19 -> 13|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 80 -> 74|seed \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

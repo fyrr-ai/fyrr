@@ -1795,3 +1795,7 @@ requests = false
 [[step]]
 name = "stop the reader"
 stop = "reader"
+
+[[expect]]
+match = '^(one row \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|one row \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|one row \| requests by kind GET dataset\.lance: 73 -> 68|one row \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

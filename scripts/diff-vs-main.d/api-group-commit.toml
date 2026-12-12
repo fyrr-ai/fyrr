@@ -423,3 +423,7 @@ why = "a write's staged file is read back once fewer: its prepare takes the dige
 [[expect]]
 match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(stop the restarted writer \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|stop the restarted writer \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|stop the restarted writer \| requests by kind PUT dataset\.lance: 31 -> 30)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

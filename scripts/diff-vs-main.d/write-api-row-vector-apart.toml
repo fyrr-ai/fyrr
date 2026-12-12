@@ -96,3 +96,11 @@ why = "a write's staged file is read back once fewer: its prepare takes the dige
 [[expect]]
 match = '^(a row without a vector is embedded \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(vectors first, last and between \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 19|vectors first, last and between \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|vectors first, last and between \| requests by kind PUT dataset\.lance: 88 -> 87|a row without a vector is embedded \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a row without a vector is embedded \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a row without a vector is embedded \| requests by kind PUT dataset\.lance: 37 -> 36)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

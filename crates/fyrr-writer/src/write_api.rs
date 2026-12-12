@@ -110,6 +110,7 @@ pub(crate) struct WriteApi {
     /// Its own capacity: a request that waits for its answer for minutes does
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
+    batches: Arc<Semaphore>,
     removals: Arc<Removals>,
     /// The published keys, which the administration routes read as well.
     keys: PublishedKeys,
@@ -137,7 +138,17 @@ impl Removals {
     }
 }
 impl WriteApi {
-    pub(crate) fn new(queue: UnboundedSender<Write>, max_body: u64) -> Self {
+    pub(crate) fn new(queue: UnboundedSender<Write>, config: &Config) -> Self {
+        let max_body = config.writer.envelope_max_bytes().as_u64();
+        // Keep room for preparation and for the rest of a group (patches,
+        // deletes and metadata). The test clock can force the spill path.
+        let budget = if fyrr_core::clock::park_asked("api-memory") {
+            0
+        } else {
+            (512 << 20)
+                .min(config.writer.worker_memory_max_bytes.as_u64() / 4)
+                .min(config.writer.commit.group_max_bytes.as_u64() / 2)
+        };
         let units = units(None, max_body.div_ceil(UNIT));
         Self {
             queue,
@@ -148,6 +159,7 @@ impl WriteApi {
             spent: Arc::default(),
             order: Arc::default(),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
+            batches: Arc::new(Semaphore::new(crate::narrow_usize(budget))),
             removals: Arc::default(),
             keys: PublishedKeys::default(),
         }
@@ -505,6 +517,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     turn.after_earlier_decisions().await;
     let removals = api.removals.clone();
     let held = Admitted {
+        batches: api.batches.clone(),
         room,
         gate: api.gate.clone(),
         cache: api.embedding.clone(),
@@ -586,6 +599,7 @@ fn shrink_room(
 
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
+    batches: Arc<Semaphore>,
     /// The units of its body.
     room: OwnedSemaphorePermit,
     gate: Arc<RwLock<()>>,
@@ -696,10 +710,7 @@ mod tests {
             .await
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let api = Arc::new(WriteApi::new(
-            tx,
-            config.writer.envelope_max_bytes().as_u64(),
-        ));
+        let api = Arc::new(WriteApi::new(tx, &config));
         (config, root, api, secret)
     }
 

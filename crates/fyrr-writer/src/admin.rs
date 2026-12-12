@@ -567,7 +567,7 @@ pub(crate) async fn start(
         .settings
         .write_api
         .is_some()
-        .then(|| WriteApi::new(writes, config.writer.envelope_max_bytes().as_u64()));
+        .then(|| WriteApi::new(writes, config));
     let state = Arc::new(AdminState {
         config: config.clone(),
         operator,
