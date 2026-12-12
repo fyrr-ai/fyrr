@@ -1,0 +1,20 @@
+# #1211 item 2b: before a publication, the transactions of the commit's lineage
+# are read several at a time instead of one by one, and judged in their order.
+# A first publication records one transaction for each of its index builds,
+# a later commit a few. What is published, refused and served stays main's, and
+# so do the requests: the same reads, made together.
+
+[fixture]
+documents = 8
+publish = true
+
+[[step]]
+name = "change a file"
+files = { "sources/1.txt" = "fixture document changed" }
+run = ["writer", "sync", "allowed"]
+snapshot = false
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
