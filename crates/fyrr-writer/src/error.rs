@@ -10,6 +10,8 @@ macro_rules! writer_errors {
             /// `storage_unavailable` from a storage or dataset error, with its
             /// cause: logged, never sent.
             Storage(StorageCause),
+            /// `directory_pull_failed`, with its cause: logged, never sent.
+            DirectoryPull(PullCause),
         }
 
         impl WriterError {
@@ -19,12 +21,14 @@ macro_rules! writer_errors {
                 match self {
                     $(Self::$name => $wire,)*
                     Self::Storage(_) => Self::StorageUnavailable.as_str(),
+                    Self::DirectoryPull(_) => Self::DirectoryPullFailed.as_str(),
                 }
             }
             pub(crate) const fn provider_allowed(self) -> bool {
                 match self {
                     $(Self::$name => $provider,)*
                     Self::Storage(_) => Self::StorageUnavailable.provider_allowed(),
+                    Self::DirectoryPull(_) => Self::DirectoryPullFailed.provider_allowed(),
                 }
             }
             pub(crate) fn parse(value: &str) -> Option<Self> {
@@ -266,9 +270,67 @@ impl WriterError {
             _ => None,
         }
     }
-    /// [`StorageCause::field`] of its cause.
+    /// ` cause=<category>` where the cause of this failure is known and says
+    /// more than its code, for the log line that names the code.
     pub(crate) fn cause_field(self) -> String {
-        StorageCause::field(self.cause())
+        match self {
+            Self::DirectoryPull(cause) => format!(" cause={}", cause.as_str()),
+            _ => StorageCause::field(self.cause()),
+        }
+    }
+}
+
+/// The closed category of a failed directory pull: never a URL, an id, a
+/// status text or a library message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullCause {
+    /// The HTTP client could not be built.
+    ClientUnavailable,
+    /// A request failed in a way that is not tried again (TLS, a redirect,
+    /// a malformed request).
+    RequestFailed,
+    /// Every try of a request failed transiently: a timeout, a failed or
+    /// broken connection, a 5xx or 429 answer.
+    RetriesExhausted,
+    /// A 401 or 403 answer: the credential is wrong or lacks a role.
+    Unauthorized,
+    /// Any other answer that is not a success.
+    Status,
+    /// A body over 2 MiB.
+    BodyTooLarge,
+    /// A body that is not JSON.
+    BodyInvalid,
+    /// JSON of another shape than the answer has: not a count, not a page,
+    /// a page over its size.
+    ShapeInvalid,
+    /// A field the pull reads is missing, empty or too long.
+    FieldInvalid,
+    /// A user or group id read twice, or a group in a cycle.
+    DuplicateId,
+    /// More groups than a pull reads.
+    GroupLimit,
+    /// A membership names a group that was not read.
+    UnknownGroup,
+    /// The snapshot read does not validate.
+    SnapshotInvalid,
+}
+impl PullCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientUnavailable => "client_unavailable",
+            Self::RequestFailed => "request_failed",
+            Self::RetriesExhausted => "retries_exhausted",
+            Self::Unauthorized => "unauthorized",
+            Self::Status => "status",
+            Self::BodyTooLarge => "body_too_large",
+            Self::BodyInvalid => "body_invalid",
+            Self::ShapeInvalid => "shape_invalid",
+            Self::FieldInvalid => "field_invalid",
+            Self::DuplicateId => "duplicate_id",
+            Self::GroupLimit => "group_limit",
+            Self::UnknownGroup => "unknown_group",
+            Self::SnapshotInvalid => "snapshot_invalid",
+        }
     }
 }
 
@@ -282,6 +344,8 @@ pub enum StorageCause {
     PermissionDenied,
     Unauthenticated,
     Unavailable,
+    /// The writer's local scratch space (`TMPDIR`) could not be used.
+    Scratch,
 }
 impl StorageCause {
     pub const fn as_str(self) -> &'static str {
@@ -292,6 +356,7 @@ impl StorageCause {
             Self::PermissionDenied => "permission_denied",
             Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "storage_unavailable",
+            Self::Scratch => "scratch",
         }
     }
     /// ` cause=<category>` where the cause of a storage failure is known and says more

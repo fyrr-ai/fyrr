@@ -178,7 +178,7 @@ pub(crate) async fn verify_deferred(
         Ok(verified) => Ok(Some(verified)),
         // Local scratch exhaustion or I/O failure must abort and retry the
         // commit tick rather than permanently rejecting a valid envelope.
-        Err(error) if error == crate::scratch::ERROR => Err(WriterError::StorageUnavailable),
+        Err(error) if error == crate::scratch::ERROR => Err(crate::scratch::UNAVAILABLE),
         Err(error)
             if error.is_storage_unavailable()
                 && envelope.source_id == fyrr_core::connector::API_SOURCE_ID =>

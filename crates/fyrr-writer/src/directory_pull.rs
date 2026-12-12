@@ -1,5 +1,5 @@
 //! Complete bounded directory reads. Failed or partial reads never publish.
-use crate::{Result, WriterError};
+use crate::{PullCause, Result, WriterError};
 use futures::StreamExt;
 use fyrr_core::{
     Contract,
@@ -106,19 +106,25 @@ async fn response_json(mut response: reqwest::Response) -> Answer {
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return Answer::Again(retry_after(response.headers()));
     }
-    if !status.is_success()
-        || response
-            .content_length()
-            .is_some_and(|v| v > 2 * 1024 * 1024)
+    if !status.is_success() {
+        let unauthorized = matches!(status.as_u16(), 401 | 403);
+        return Answer::Done(Err(failed(match unauthorized {
+            true => PullCause::Unauthorized,
+            false => PullCause::Status,
+        })));
+    }
+    if response
+        .content_length()
+        .is_some_and(|v| v > 2 * 1024 * 1024)
     {
-        return Answer::Done(Err(WriterError::DirectoryPullFailed));
+        return Answer::Done(Err(failed(PullCause::BodyTooLarge)));
     }
     let mut bytes = Vec::new();
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                    return Answer::Done(Err(WriterError::DirectoryPullFailed));
+                    return Answer::Done(Err(failed(PullCause::BodyTooLarge)));
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -128,7 +134,7 @@ async fn response_json(mut response: reqwest::Response) -> Answer {
             Err(_) => return Answer::Again(None),
         }
     }
-    Answer::Done(serde_json::from_slice(&bytes).map_err(|_| WriterError::DirectoryPullFailed))
+    Answer::Done(serde_json::from_slice(&bytes).map_err(|_| failed(PullCause::BodyInvalid)))
 }
 /// A request whose send failed transiently (timeout, connect, request or body
 /// transport error).
@@ -150,11 +156,13 @@ async fn answer(request: impl Fn() -> reqwest::RequestBuilder) -> Result<Value> 
         let answer = match request().send().await {
             Ok(response) => response_json(response).await,
             Err(error) if transient(&error) => Answer::Again(None),
-            Err(_) => Answer::Done(Err(WriterError::DirectoryPullFailed)),
+            Err(_) => Answer::Done(Err(failed(PullCause::RequestFailed))),
         };
         let delay = match answer {
             Answer::Done(result) => return result,
-            Answer::Again(_) if tries == RETRIES => return Err(WriterError::DirectoryPullFailed),
+            Answer::Again(_) if tries == RETRIES => {
+                return Err(failed(PullCause::RetriesExhausted));
+            }
             Answer::Again(delay) => delay,
         };
         tries += 1;
@@ -189,7 +197,7 @@ impl KeycloakRead {
             .or_else(|| value["count"].as_u64())
             .filter(|n| *n <= 100_000)
             .and_then(|n| usize::try_from(n).ok())
-            .ok_or(WriterError::DirectoryPullFailed)
+            .ok_or(failed(PullCause::ShapeInvalid))
     }
     /// The page of `url` from entry `first` on, each entry kept with the fields
     /// in `keep` only. Keycloak's brief representation carries every field the
@@ -209,13 +217,13 @@ impl KeycloakRead {
         })
         .await?;
         let Value::Array(mut page) = value else {
-            return Err(WriterError::DirectoryPullFailed);
+            return Err(failed(PullCause::ShapeInvalid));
         };
         for entry in &mut page {
             kept(entry, keep);
         }
         if page.len() > PAGE {
-            return Err(WriterError::DirectoryPullFailed);
+            return Err(failed(PullCause::ShapeInvalid));
         }
         Ok(page)
     }
@@ -285,9 +293,7 @@ async fn read_groups(
     let mut level = Vec::with_capacity(top.len());
     for raw in &top {
         let id = text(raw, "id")?.to_owned();
-        if seen.len() >= 100_000 || !seen.insert(id.clone()) {
-            return Err(WriterError::DirectoryPullFailed);
-        }
+        seen_once(&mut seen, &id)?;
         level.push(id);
     }
     while !level.is_empty() {
@@ -307,9 +313,7 @@ async fn read_groups(
             let mut members = Vec::with_capacity(children.len());
             for child in &children {
                 let child_id = text(child, "id")?.to_owned();
-                if seen.len() >= 100_000 || !seen.insert(child_id.clone()) {
-                    return Err(WriterError::DirectoryPullFailed);
-                }
+                seen_once(&mut seen, &child_id)?;
                 members.push(hasher.principal("tok", &format!("grp:keycloak:{child_id}"))?);
                 next.push(child_id);
             }
@@ -335,7 +339,21 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 4096)
-        .ok_or(WriterError::DirectoryPullFailed)
+        .ok_or(failed(PullCause::FieldInvalid))
+}
+/// Notes group `id` as read: at most 100,000 groups, each once.
+fn seen_once(seen: &mut BTreeSet<String>, id: &str) -> Result<()> {
+    if seen.len() >= 100_000 {
+        return Err(failed(PullCause::GroupLimit));
+    }
+    if !seen.insert(id.to_owned()) {
+        return Err(failed(PullCause::DuplicateId));
+    }
+    Ok(())
+}
+/// `directory_pull_failed`, with the cause the operator's log names.
+const fn failed(cause: PullCause) -> WriterError {
+    WriterError::DirectoryPull(cause)
 }
 /// Reads the Keycloak directory; `read_started` is the instant its snapshot
 /// carries when it is published.
@@ -375,7 +393,7 @@ async fn keycloak(
         .connect_timeout(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .map_err(|_| WriterError::DirectoryPullFailed)?;
+        .map_err(|_| failed(PullCause::ClientUnavailable))?;
     let token = if let Some(id) = &settings.client_id {
         let url = append(
             &base_url,
@@ -437,7 +455,7 @@ async fn keycloak(
         for group_id in ids {
             groups
                 .get_mut(&group_id)
-                .ok_or(WriterError::DirectoryPullFailed)?
+                .ok_or(failed(PullCause::UnknownGroup))?
                 .members
                 .push(key.clone());
         }
@@ -451,7 +469,7 @@ async fn keycloak(
     snapshot.groups = groups.into_values().collect();
     snapshot
         .validate()
-        .map_err(|_| WriterError::DirectoryPullFailed)?;
+        .map_err(|_| failed(PullCause::SnapshotInvalid))?;
     Ok(snapshot)
 }
 /// The configured snapshot file, its `built_at` as the file states it: the
@@ -760,7 +778,7 @@ fn keycloak_users(
     for raw in users {
         let id = text(raw, "id")?;
         if !ids.insert(id) {
-            return Err(WriterError::DirectoryPullFailed);
+            return Err(failed(PullCause::DuplicateId));
         }
         let email = raw["email"]
             .as_str()
@@ -980,7 +998,7 @@ mod tests {
                     let order: Vec<String> = (0..count).map(|n| format!("u{n:03}")).collect();
                     assert_eq!(ids, order);
                 }
-                Err(()) => assert!(matches!(result, Err(WriterError::DirectoryPullFailed))),
+                Err(()) => assert_eq!(result, Err(failed(PullCause::ShapeInvalid))),
             }
         }
     }
@@ -1108,7 +1126,7 @@ mod tests {
         let mut edges = 0;
         let dup = read_groups(&api, &hasher, vec![entry("g0"), entry("g1")], &mut edges).await;
         server.abort();
-        assert_eq!(dup.unwrap_err(), WriterError::DirectoryPullFailed);
+        assert_eq!(dup.unwrap_err(), failed(PullCause::DuplicateId));
         // Cycle back to an ancestor fails immediately.
         let (api, server) = api_of(move |path, _| match path {
             "/groups/g0/children" => (200, serde_json::json!([entry("g0c0")])),
@@ -1119,7 +1137,7 @@ mod tests {
         let mut edges = 0;
         let cyc = read_groups(&api, &hasher, vec![entry("g0")], &mut edges).await;
         server.abort();
-        assert_eq!(cyc.unwrap_err(), WriterError::DirectoryPullFailed);
+        assert_eq!(cyc.unwrap_err(), failed(PullCause::DuplicateId));
     }
 
     /// A request that fails transiently (5xx, 429, broken response body) is
@@ -1132,9 +1150,10 @@ mod tests {
         for (status, failures, expected, requests) in [
             (503, 3, Ok(7), 4),
             (429, 1, Ok(7), 2),
-            (500, 4, Err(WriterError::DirectoryPullFailed), 4),
-            (404, 1, Err(WriterError::DirectoryPullFailed), 1),
-            (401, 1, Err(WriterError::DirectoryPullFailed), 1),
+            (500, 4, Err(failed(PullCause::RetriesExhausted)), 4),
+            (404, 1, Err(failed(PullCause::Status)), 1),
+            (401, 1, Err(failed(PullCause::Unauthorized)), 1),
+            (403, 1, Err(failed(PullCause::Unauthorized)), 1),
         ] {
             let seen = std::sync::Arc::new(AtomicUsize::new(0));
             let (api, server) = api_of({

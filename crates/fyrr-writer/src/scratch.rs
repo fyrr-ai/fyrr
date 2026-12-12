@@ -7,6 +7,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const ERROR: WriterError = WriterError::RestoreWorkingSpaceExhausted;
+/// [`ERROR`] where a commit retries it as a storage failure: the operator's log
+/// names the scratch space as its cause.
+pub(crate) const UNAVAILABLE: WriterError = WriterError::Storage(crate::StorageCause::Scratch);
 
 pub(crate) mod index;
 
