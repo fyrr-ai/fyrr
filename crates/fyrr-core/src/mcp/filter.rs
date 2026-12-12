@@ -71,13 +71,49 @@ impl<'de> Deserialize<'de> for Filter {
     }
 }
 
-impl Filter {
-    /// Only write conditions can refer to an incoming row before the writer binds it.
-    pub(crate) fn condition(value: Value) -> Result<Self, &'static str> {
-        let mut nodes = MAX_FILTER_NODES;
-        Self::parse::<true>(value, &mut nodes, MAX_FILTER_DEPTH)
-    }
+/// The condition of a write as the request gives it: within the bounds of a
+/// [`Filter`], but a comparison's value may be `{"row": "<attribute>"}`, which
+/// the writer binds to the incoming row. Its tree is not exposed, so that an
+/// unbound reference is not passed on as a filter.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WriteCondition(Filter);
 
+/// A filter is a condition as it is.
+impl From<Filter> for WriteCondition {
+    fn from(filter: Filter) -> Self {
+        Self(filter)
+    }
+}
+
+impl TryFrom<Value> for WriteCondition {
+    type Error = &'static str;
+
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let mut nodes = MAX_FILTER_NODES;
+        Filter::parse::<true>(value, &mut nodes, MAX_FILTER_DEPTH).map(Self)
+    }
+}
+
+impl<'de> Deserialize<'de> for WriteCondition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The filters of a search joined into one tree. Each was bounded where the
+/// request was read; the whole is not held to those bounds, so it is no
+/// [`Filter`] to store or send.
+#[derive(Debug, PartialEq)]
+pub struct ComposedFilter(pub(super) Filter);
+
+impl ComposedFilter {
+    /// The tree, to compile.
+    pub fn tree(&self) -> &Filter {
+        &self.0
+    }
+}
+
+impl Filter {
     fn parse_group<const ROW: bool>(
         items: Value,
         nodes: &mut usize,

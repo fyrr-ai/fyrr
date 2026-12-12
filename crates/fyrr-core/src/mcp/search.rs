@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Comparison, DocumentKey, Filter, McpTime, Member, Op, Phrase, QueryMembers, Refused, SubQuery,
-    TermMatch, bounded_text, check, check_deadline, check_values, valid_query_text,
+    Comparison, ComposedFilter, DocumentKey, Filter, McpTime, Member, Op, Phrase, QueryMembers,
+    Refused, SubQuery, TermMatch, bounded_text, check, check_deadline, check_values,
+    valid_query_text,
 };
 use crate::config::DIMENSIONS_MAX;
 use crate::connector::is_attribute_key;
@@ -158,7 +159,7 @@ impl SearchInput {
     /// `source_types`, `projects`, `authors`, `updated_after`, `updated_before`,
     /// `attributes` and `exclude`) and `filter`, joined by `and`. A connector
     /// attribute `key=value` is a label of the field `attributes`.
-    pub fn filter_tree(&self) -> Option<Filter> {
+    pub fn filter_tree(&self) -> Option<ComposedFilter> {
         let compare = |field: &str, op, value: Value| {
             Filter::Compare(Comparison {
                 field: field.into(),
@@ -205,11 +206,12 @@ impl SearchInput {
             });
         }
         terms.extend(self.filter.clone());
-        match terms.len() {
+        let tree = match terms.len() {
             0 => None,
             1 => terms.pop(),
             _ => Some(Filter::And { and: terms }),
-        }
+        };
+        tree.map(ComposedFilter)
     }
     /// The `limit` of the request, or its default: one for several queries,
     /// or sub-queries, and one for a single search.

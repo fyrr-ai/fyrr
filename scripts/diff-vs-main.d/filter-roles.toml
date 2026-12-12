@@ -1,0 +1,138 @@
+# The roles of a filter: a write condition that names the incoming row, a filter
+# that may not, and the tree a search joins from its arguments and `filter`,
+# which may exceed the node bound of `filter` itself.
+
+storage = ["local"]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["read", "write", "admin"]
+readers = ["grp:allow"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { want = 200, retry = 100, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { price = "int" } }, upserts = [{ id = "a", text = "row a", vector = { "$vector" = 0 }, price = 1, readers = ["grp:allow"] }, { id = "b", text = "row b", vector = { "$vector" = 1 }, price = 5, readers = ["grp:allow"] }] } }
+snapshot = false
+
+[[step]]
+name = "nested row reference"
+http = { want = 200, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "a", text = "row a", vector = { "$vector" = 0 }, price = 2, readers = ["grp:allow"] }, { id = "b", text = "row b", vector = { "$vector" = 1 }, price = 3, readers = ["grp:allow"] }], conditions = { a = { and = [{ or = [{ field = "price", op = "lt", value = { row = "price" } }] }] }, b = { not = { not = { field = "price", op = "lt", value = { row = "price" } } } } } } }
+snapshot = false
+
+[[step]]
+name = "reference that is no name"
+http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["a"], conditions = { a = { field = "price", op = "lt", value = { row = 1 } } } } }
+snapshot = false
+
+[[step]]
+name = "reference with a second member"
+http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "a", text = "row a", vector = { "$vector" = 0 }, price = 3, readers = ["grp:allow"] }], conditions = { a = { field = "price", op = "lt", value = { row = "price", extra = 0 } } } } }
+snapshot = false
+
+[[step]]
+name = "reference of a delete"
+http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["a"], conditions = { a = { field = "price", op = "lt", value = { row = "price" } } } } }
+snapshot = false
+
+[[step]]
+name = "reference in delete_where"
+http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { delete_where = { field = "price", op = "lt", value = { row = "price" } } } }
+snapshot = false
+
+[[step]]
+name = "reference in patch_where"
+http = { want = 400, method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { patch_where = { filter = { field = "price", op = "lt", value = { row = "price" } }, set = { price = 9 } } } }
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+run = ["reader", "serve"]
+port = 2
+ready = "/readyz"
+snapshot = false
+
+# What the reader reads once after its start is compared in no step.
+[[step]]
+name = "warm the reader"
+http = { want = 200, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { query = "row", sources = ["_api"], filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] } }, settle = 2 }
+requests = false
+snapshot = false
+
+[[step]]
+name = "reference in a query filter"
+http = { want = 400, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { query = "row", filter = { field = "price", op = "lt", value = { row = "price" } } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "widest filter and projects"
+http = { want = 200, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { query = "row", projects = ["p"], filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "widest filter and sources"
+http = { want = 200, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { query = "row", sources = ["_api"], filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "widest listing and sources"
+http = { want = 200, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { sources = ["_api"], filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] }, order_by = [{ field = "price", direction = "asc" }] } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "widest sub-queries and sources"
+http = { want = 200, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { sources = ["_api"], sub_queries = [{ query = "row", limit = 1, filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] } }] } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "one node too many"
+http = { want = 400, server = "reader", method = "POST", path = "/v1/namespaces/diff-fixture/query", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { query = "row", filter = { and = [{ field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }, { field = "price", op = "lt", value = 10 }] } } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+requests = false
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot_parts = ["settings", "rows", "history"]

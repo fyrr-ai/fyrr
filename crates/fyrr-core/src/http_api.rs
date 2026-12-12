@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 
 use crate::mcp::{
     AggregateInput, Body, FetchInput, Filter, QueryMembers, RecallInput, Refused, SearchInput,
-    refusal_of_member, refusal_of_part,
+    WriteCondition, refusal_of_member, refusal_of_part,
 };
 use crate::publication::NamespaceSettings;
 
@@ -202,7 +202,9 @@ pub struct WriteRequest {
         deserialize_with = "conditions",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub conditions: BTreeMap<String, Filter>,
+    // Published as the filter it is, with the row references of its description.
+    #[schemars(with = "BTreeMap<String, Filter>")]
+    pub conditions: BTreeMap<String, WriteCondition>,
     /// Deletes every document that matches the filter, before the rest of the
     /// request is applied. Needs the `admin` role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,12 +217,13 @@ pub struct WriteRequest {
 
 fn conditions<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> Result<BTreeMap<String, Filter>, D::Error> {
+) -> Result<BTreeMap<String, WriteCondition>, D::Error> {
+    // The whole map is read first: of a repeated id only the last is checked.
     BTreeMap::<String, Value>::deserialize(d)?
         .into_iter()
         .map(|(id, value)| {
-            Filter::condition(value)
-                .map(|filter| (id, filter))
+            WriteCondition::try_from(value)
+                .map(|condition| (id, condition))
                 .map_err(serde::de::Error::custom)
         })
         .collect()

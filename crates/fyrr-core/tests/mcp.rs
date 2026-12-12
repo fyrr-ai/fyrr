@@ -14,7 +14,7 @@ use fyrr_core::limits::mcp::{
 use fyrr_core::mcp::{
     AggregateInput, AggregateOutput, Comparison, ErrorCode, FetchInput, FetchOutput, Filter,
     ListFiltersInput, ListFiltersOutput, MCP_CONTRACT_VERSION, META_SCHEMA_VERSION_KEY, Op,
-    SearchInput, SearchOutput, TOOLS_LIST_MAX_BYTES, ToolError, tools_list,
+    SearchInput, SearchOutput, TOOLS_LIST_MAX_BYTES, ToolError, WriteCondition, tools_list,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -628,10 +628,14 @@ fn validation_enforces_bytes_relations_and_bounds() {
     let write = |condition: Value| {
         serde_json::from_value::<WriteRequest>(json!({"conditions":{"a":condition}}))
     };
-    let request = write(reference.clone()).unwrap();
+    let nested = json!({"and":[{"or":[reference]}]});
+    let request = write(nested.clone()).unwrap();
+    let written = serde_json::to_value(&request.conditions["a"]).unwrap();
+    assert_eq!(written, nested);
+    assert!(!filter(written.clone()));
     assert_eq!(
-        serde_json::to_value(&request.conditions["a"]).unwrap(),
-        reference
+        serde_json::from_value::<WriteCondition>(written).unwrap(),
+        request.conditions["a"]
     );
     for invalid in [
         json!({"row": 1}),
@@ -662,6 +666,7 @@ fn the_filter_arguments_compile_to_one_tree() {
         serde_json::from_value::<SearchInput>(value)
             .unwrap()
             .filter_tree()
+            .map(|composed| composed.tree().clone())
     };
     let compare = |field: &str, op, value: Value| {
         Filter::Compare(Comparison {
@@ -725,6 +730,20 @@ fn the_filter_arguments_compile_to_one_tree() {
             ]
         })
     );
+    // Only the `filter` argument is held to the node bound, not the tree.
+    let leaf = json!({"field":"rank","op":"eq","value":1});
+    let widest = json!({"and":vec![leaf; MAX_FILTER_NODES - 1]});
+    let composed = tree(json!({"query":"x","projects":["p"],"filter":widest})).unwrap();
+    assert_eq!(
+        composed,
+        Filter::And {
+            and: vec![
+                compare("project", Op::In, json!(["p"])),
+                serde_json::from_value(widest).unwrap(),
+            ]
+        }
+    );
+    assert!(serde_json::from_value::<Filter>(serde_json::to_value(&composed).unwrap()).is_err());
 }
 
 #[test]

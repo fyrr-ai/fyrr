@@ -788,7 +788,8 @@ impl PreparedReader {
     ) -> Result<SearchOutput> {
         // No row mask: Lance selects the rows from the scalar indexes of the
         // predicate, which alone bounds them.
-        let predicate = self.filtered_predicate(args.search.filter_tree().as_ref())?;
+        let tree = args.search.filter_tree();
+        let predicate = self.filtered_predicate(tree.as_ref().map(ComposedFilter::tree))?;
         // `order_by` names scalar fields only: the labels, an array attribute
         // and a `bytes` attribute are not orderable here. The document key
         // makes the order total.
