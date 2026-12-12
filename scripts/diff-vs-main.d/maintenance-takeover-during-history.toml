@@ -1,25 +1,12 @@
 # #884: while a `writer maintain` deletes the files of older versions, another
 # process takes the lease and publishes, before the maintaining process notices
 # (here its lease is ended in storage, as a clock ahead of its own would see it).
-# On main the run then lists `publications/` and deletes the new head's manifest:
-# every later command fails with `storage_unavailable`. Here the run reads the
-# head in storage after its listings and deletes no manifest; the namespace
-# stays readable and writable.
+# After the takeover, cleanup must leave the new manifest intact.
+# The namespace must remain readable and writable.
 
-# Local only. On RustFS the event fires too (it matches the bulk delete, which names no
-# object), but a run there takes 40-70 s in turns of 10 s: its history cleanup comes in a
-# later turn than the takeover, and a turn takes the lease again and reads the head, so
-# main is not stuck there (every later step exits 0 on both sides). The case needs the
-# takeover and the history listing in one turn.
+# Local only. On RustFS the history listing can fall in a later turn.
+# This case requires the takeover and the listing in the same turn.
 storage = ["local"]
-
-[[expect]]
-match = '^writer maintain \| (messages\[0\]: "error: foreign_lineage" -> "error: lease_lost"|request (GET|HEAD|LIST|LIST_OFFSET|LIST_DELIMITER|PUT) [a-z_]+ .*: \d+ -> \d+|requests by kind (GET|HEAD|LIST|PUT) .*: \d+ -> \d+|(request DELETE_STREAM ok namespaces/diff-fixture|requests by kind DELETE_STREAM namespaces): (38 -> 36|2 -> 1))$'
-why = "#884/#1207: version and history cleanup verify `lease.held_in_storage()` per chunk, stopping (`lease_lost`) before deleting the second version chunk or any manifest"
-
-[[expect]]
-match = '^(writer status|writer maintain again|change a third file|commit after|writer status after) \| '
-why = "main's namespace is stuck: its head names the manifest main's run deleted, so every command fails with `storage_unavailable`; here each works"
 
 [[expect]]
 match = '^writer maintain \| events\[0\]: ".* at after DELETE namespaces/diff-fixture/[^"]+" -> ".* at after DELETE namespaces/diff-fixture/[^"]+"$'
@@ -95,3 +82,39 @@ want = 0
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 65 -> 64|writer maintain > commit the change \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|writer maintain > commit the change \| requests by kind GET dataset\.lance: 65 -> 64)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^writer maintain \| requests by kind (?:GET dataset\.lance: 415 -> 265|GET publications: 23 -> 9|HEAD dataset\.lance: 208 -> 68|LIST envelopes: 45 -> 17|PUT dataset\.lance: 121 -> 79|PUT head\.json: 20 -> 6|PUT publications: 19 -> 5)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^writer status \| requests by kind GET publications: 22 -> 8$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^writer maintain again \| requests by kind (?:GET dataset\.lance: 549 -> 356|GET publications: 44 -> 16|HEAD dataset\.lance: 229 -> 89|LIST envelopes: 47 -> 19|PUT dataset\.lance: 158 -> 116|PUT head\.json: 23 -> 9|PUT publications: 21 -> 7)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^writer status after \| requests by kind GET publications: 44 -> 16$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^(?:writer maintain > change another file|writer maintain > commit the change|writer maintain|writer status|writer maintain again|change a third file|commit after|writer status after) \| request (?:GET|HEAD|PUT) (?:ok|not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn|_deletions/\d+-\d+-\{hex\}\.arrow): \d+ -> \d+$'
+why = "#1098: fewer versions renumber the manifest, transaction and deletion paths. Totals are checked separately"
+
+[[expect]]
+match = '^(?:writer maintain|writer status|writer maintain again|writer status after) \| request (?:GET ok dataset\.lance/_versions/latest_version_hint\.json: (?:41 -> 13|46 -> 18)|GET ok publications/pub-\{hex\}\.json: (?:23 -> 9|22 -> 8|44 -> 16)|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: (?:83 -> 27|91 -> 35)|LIST ok envelopes: (?:45 -> 17|47 -> 19)|PUT ok dataset\.lance/_versions/latest_version_hint\.json: (?:20 -> 6|22 -> 8)|PUT ok head\.json: (?:20 -> 6|23 -> 9)|PUT ok publications/pub-\{hex\}\.json: (?:19 -> 5|21 -> 7))$'
+why = "#1098: measured object counts with the grouped publication"
+
+[[expect]]
+match = '^(?:writer status|writer status after) \| report\[0\]: (.*"content_sequence": )\d+(, .*}) -> \1\d+\2$'
+why = "#1098: only the publication sequence changes"
+
+[[expect]]
+match = '^writer maintain again \| report\[0\]: (\{"compaction_steps": .*"index_merge_steps": )1[78](, "protected_fragment_files": .*\}) -> \1[34]\2$'
+why = "#1098: only the number of merge steps changes"
+
+[[expect]]
+match = '^(?:writer maintain > commit the change|commit after) \| report\[0\]: (\{"envelope_ids": .*"lance_version": )\d+(, "publication_id": .*\}) -> \1\d+\2$'
+why = "#1098: commit reports differ only in the Lance version"

@@ -16,6 +16,9 @@ const NAMESPACE: &str = "dense-fixture";
 const TURN: Duration = Duration::from_secs(10);
 const ROWS: usize = 6 * 3;
 pub(super) const LIMIT: Duration = Duration::from_secs(120);
+/// The indexes of the fixture that are neither a vector nor a full-text index: one step merges
+/// them together while they are small (#1098).
+const SCALAR_INDEXES: usize = 10;
 
 fn row(id: &str) -> Value {
     json!({"upserts": [{"id": id, "text": id, "vector": vector(id.len(), 1024)}]})
@@ -338,8 +341,8 @@ async fn maintenance_lets_a_write_to_its_namespace_pass_after_one_step_on_storag
     fixture.intact(&["w0", "w1"]).await;
 }
 
-/// A write queued once the first of the crowded indexes is merged, while the head that publishes
-/// it is written, is the publication after that index, before the next one merges (#1098).
+/// A write queued once the first step has merged crowded indexes, while the head that publishes
+/// it is written, is the publication after that step, before the next one merges (#1098).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage() {
@@ -352,7 +355,7 @@ async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage()
     );
     let (held, resume) = (heading.clone(), go.clone());
     let indexed = AtomicBool::new(false);
-    // No step is held but the head written after the files of the first index.
+    // No step is held but the head written after the files of the first step.
     let watch = Watch::also(u64::MAX, move |_, request| {
         let put = request.starts_with("PUT ");
         if put && index_uuid(request).is_some() {
@@ -366,7 +369,10 @@ async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage()
             until(&resume);
         }
     });
-    let (_guard, writer) = fixture.serve(&watch).await;
+    // Exactly two scalar indexes fit at 65 rows each. The third must wait for another turn.
+    let (_guard, writer) = fixture
+        .serve_with(&watch, &[("FYRR_TEST_STEP_ROWS", "130")])
+        .await;
     reached(&heading).await;
     let data = objects(&fixture.config, "dataset.lance/data").len();
     let body = row("w1");
@@ -380,7 +386,7 @@ async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage()
         fixture.publication(first).await,
     );
     let merged = merged_between(&before, &step);
-    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert_eq!(merged.len(), 2, "{merged:?}");
     let written = fixture.publication(first + 1).await;
     assert_eq!(written.stats.rows, step.stats.rows + 1);
 }
@@ -391,8 +397,8 @@ fn index_uuid(request: &str) -> Option<&str> {
     path.split_once('/').map(|(uuid, _)| uuid)
 }
 
-/// A write that comes while the third of the crowded indexes merges waits for the files of that
-/// index only: each index merged before it was made durable as it was published (#1098).
+/// A write that comes while the second step merges the full-text index waits for the files of that
+/// index only: each index merged by the step before was made durable as it was published (#1098).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
@@ -401,13 +407,13 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
     let first = fixture.pending;
     let log = fixture.root.join("syncs.jsonl");
     std::fs::write(&log, "").unwrap();
-    let (third, go) = (
+    let (second, go) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
-    let (held, resume) = (third.clone(), go.clone());
+    let (held, resume) = (second.clone(), go.clone());
     let segments = Mutex::new(Vec::<String>::new());
-    // No step is held but the one at the third index.
+    // No step is held but the second, at the first segment after those of the scalar indexes.
     let watch = Watch::also(u64::MAX, move |_, request| {
         let Some(uuid) = request
             .starts_with("PUT ")
@@ -420,7 +426,7 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
         if !segments.iter().any(|seen| seen == uuid) {
             segments.push(uuid.to_owned());
         }
-        if segments.len() == 3 && !held.swap(true, Ordering::SeqCst) {
+        if segments.len() == SCALAR_INDEXES + 1 && !held.swap(true, Ordering::SeqCst) {
             drop(segments);
             until(&resume);
         }
@@ -429,7 +435,7 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
     let (_guard, writer) = fixture
         .serve_with(&watch, &[("FYRR_TEST_SYNC_LOG", sync_log)])
         .await;
-    reached(&third).await;
+    reached(&second).await;
     let synced_before = std::fs::read_to_string(&log).unwrap().lines().count();
     let data = objects(&fixture.config, "dataset.lance/data").len();
     let body = row("w1");
@@ -438,16 +444,12 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
         go.store(true, Ordering::SeqCst);
     });
     assert_eq!(answer.0, 200, "{}", answer.1);
-    // Each index is a publication of its own; the write is the one after the third.
+    // Each step is a publication of its own; the write is the one after the second.
     let before = fixture.publication(first - 1).await;
-    let mut steps = Vec::new();
-    for sequence in first..first + 3 {
-        steps.push(fixture.publication(sequence).await);
-    }
-    let step = &steps[2];
-    assert_eq!(merged_between(&before, step).len(), 3);
+    let step = &fixture.publication(first + 1).await;
+    assert_eq!(merged_between(&before, step).len(), SCALAR_INDEXES + 1);
     assert_eq!(
-        fixture.publication(first + 3).await.stats.rows,
+        fixture.publication(first + 2).await.stats.rows,
         step.stats.rows + 1
     );
     let old: BTreeSet<_> = before.indexes.iter().map(|index| &index.uuid).collect();
@@ -970,7 +972,7 @@ async fn maintenance_of_a_namespace_deleted_between_two_turns_ends_on_storage() 
 }
 
 /// Of two writes that wait behind a merge of a crowded index, and that do not fit one group, the
-/// second does not wait behind another merge.
+/// second does not wait behind another merge, and the run takes one step per kind of index.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_storage() {
@@ -1008,6 +1010,22 @@ async fn maintenance_lets_every_write_that_waited_pass_before_the_next_step_on_s
     assert_eq!(rows(first + 1).await, written, "the step");
     assert_eq!(rows(first + 2).await, written + 1);
     assert_eq!(rows(first + 3).await, written + 2);
+    // The twelve crowded indexes go under the limit in three steps: the vector index, the
+    // full-text one and the others together (#1098).
+    fixture.completed().await;
+    let crowded = |manifest: &ContentManifest| {
+        let mut segments = BTreeMap::<&str, usize>::new();
+        for index in &manifest.indexes {
+            *segments.entry(&index.name).or_default() += 1;
+        }
+        segments.into_values().any(|segments| segments > 64)
+    };
+    let history = history(&fixture.config).await;
+    let steps = (history.windows(2))
+        .filter(|pair| pair[1].sequence >= first && crowded(&pair[0]))
+        .filter(|pair| pair[1].stats.rows == pair[0].stats.rows)
+        .count();
+    assert_eq!(steps, 3, "{}", fixture.log());
 }
 
 /// A write that waits behind the first tier of a full-text merge is the publication after it, and

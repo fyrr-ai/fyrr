@@ -133,3 +133,67 @@ requests = "local"
 name = "search the tied sections"
 run = ["reader", "search", "tied section", "--limit", "20"]
 snapshot = false
+
+[[expect]]
+match = '^commit initial \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (?:4 -> 5|5 -> 4)$'
+why = "#1098: one auxiliary index read varies during setup before maintenance"
+
+[[expect]]
+match = '^commit initial \| requests by kind GET dataset\.lance: (?:119 -> 120|120 -> 119)$'
+why = "#1098: one auxiliary index read varies during setup before maintenance"
+
+[[expect]]
+match = '^commit f and the deletion \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (?:3 -> 4|4 -> 3)$'
+why = "#1098: one auxiliary index read varies during setup before maintenance"
+
+[[expect]]
+match = '^commit f and the deletion \| requests by kind GET dataset\.lance: (?:148 -> 149|149 -> 148)$'
+why = "#1098: one auxiliary index read varies during setup before maintenance"
+
+[[expect]]
+match = '^maintain with a revoke of d after its first publication \| requests by kind (?:GET dataset\.lance: 835 -> 683|GET publications: 35 -> 21|HEAD dataset\.lance: 296 -> 156|LIST envelopes: 52 -> 24|PUT dataset\.lance: 299 -> 257|PUT head\.json: 27 -> 13|PUT publications: 25 -> 11)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^maintain after \| requests by kind (?:GET dataset\.lance: 425 -> 241|GET publications: 52 -> 24|HEAD dataset\.lance: 210 -> 70|LIST envelopes: 43 -> 15|PUT dataset\.lance: 119 -> 77|PUT head\.json: 21 -> 7|PUT publications: 19 -> 5)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^maintain the section revokes \| requests by kind (?:GET dataset\.lance: 625 -> 394|GET publications: 77 -> 35|HEAD dataset\.lance: 229 -> 89|LIST envelopes: 45 -> 17|PUT dataset\.lance: 156 -> 114|PUT head\.json: 23 -> 9|PUT publications: 21 -> 7)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|content of g, h and i|commit g, h and i|revoke a section of g and of h, and all of i|commit the section revokes|maintain the section revokes|search the tied sections) \| request (?:GET|HEAD|PUT) (?:ok|not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn|_deletions/\d+-\d+-\{hex\}\.arrow): \d+ -> \d+$'
+why = "#1098: fewer versions renumber the manifest, transaction and deletion paths. Totals are checked separately"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|maintain the section revokes) \| request (?:GET ok dataset\.lance/_versions/latest_version_hint\.json: (?:63 -> 35|41 -> 13|46 -> 18)|GET ok publications/pub-\{hex\}\.json: (?:35 -> 21|52 -> 24|77 -> 35)|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: (?:116 -> 60|84 -> 28|91 -> 35)|LIST ok envelopes: (?:52 -> 24|43 -> 15|45 -> 17)|PUT ok dataset\.lance/_versions/latest_version_hint\.json: (?:30 -> 16|20 -> 6|22 -> 8)|PUT ok head\.json: (?:27 -> 13|21 -> 7|23 -> 9)|PUT ok publications/pub-\{hex\}\.json: (?:25 -> 11|19 -> 5|21 -> 7))$'
+why = "#1098: measured object counts with the grouped publication"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|commit g, h and i|commit the section revokes|maintain the section revokes) \| state\.(?:head\.content\.sequence|status\.content_sequence): (?:32 -> 18|51 -> 23|54 -> 26|55 -> 27|76 -> 34)$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|commit g, h and i|commit the section revokes|maintain the section revokes) \| state\.head\.content\.lance_version: (?:59 -> 45|79 -> 51|83 -> 55|85 -> 57|107 -> 65)$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|commit g, h and i|commit the section revokes|maintain the section revokes) \| state\.history: \[.*"#\d+ v\d+ (rows=[^"]+)"\] -> \[.*"#\d+ v\d+ \1"\]$'
+why = "#1098: fewer intermediate versions with the same final row, file and deletion counts"
+
+[[expect]]
+match = '^(?:maintain with a revoke of d after its first publication|maintain after|maintain the section revokes) \| report\[0\]: (\{"compaction_steps": .*"index_merge_steps": )1[78](, "protected_fragment_files": .*\}) -> \1[34]\2$'
+why = "#1098: only the number of merge steps changes"
+
+[[expect]]
+match = '^(?:commit g, h and i|commit the section revokes) \| report\[0\]: (\{"envelope_ids": .*"lance_version": )\d+(, "publication_id": .*\}) -> \1\d+\2$'
+why = "#1098: commit reports differ only in the Lance version"
+
+[[expect]]
+match = '^search the tied sections \| report\[0\]: (\{"hits": .*"s3_bytes": )72362(, .*"admission": )1005(, .*"output_authorization": )1005(, .*\}) -> \1(?:72360)\2(?:1004)\3(?:1004)\4$'
+why = "#1098: same hits and requests, two fewer bytes for the shorter version"
+
+[[expect]]
+match = '^maintain the section revokes \| state\.status\.warnings: \["physical_purge_deadline_at_risk"\] -> \[\]$'
+why = "#1098: the shorter history now fits the 64-manifest purge probe"

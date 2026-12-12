@@ -34,6 +34,12 @@ pub(super) const REWRITE_BYTES_PER_SECOND: f64 = 10e6;
 // Lance 15 a debug build merged 13 to 38 MB a second (#381). Re-measure with `scripts/bench-scale`:
 // a higher rate only makes the next run merge what there is into larger segments.
 pub(super) const TEXT_BYTES_PER_SECOND: f64 = 2e6;
+// Rows × names of scalar indexes that a merge of all their segments rewrites per second. The
+// slowest measured on #377: 3,000,000 rows of one index in 28.1 s.
+pub(super) const SCALAR_ROWS_PER_SECOND: f64 = 3e6 / 28.1;
+// The seconds a step that merges several scalar indexes at once may take: a write waits behind
+// it (#1098). One index that costs more merges alone, as before.
+pub(super) const SCALAR_GROUP_SECONDS: f64 = 1.0;
 // A vector index gets a new model when its rows ask for this many times the partitions of the
 // model it has, or for Lance's ceiling: each model serves until the rows about double.
 pub(super) const MODEL_GROWTH: usize = 2;
@@ -53,6 +59,8 @@ pub(super) enum Work<'a> {
     Copy { rows: u64, dimensions: usize },
     /// Full-text segments of `rows`, whose files hold `bytes`, merged into one.
     Text { rows: u64, bytes: u64 },
+    /// Scalar indexes of `names`, each merged whole over `rows`.
+    Scalar { rows: u64, names: u64 },
     /// Training a model of `partitions` of `dimensions` on `VECTOR_SAMPLE_RATE` vectors each.
     Train {
         partitions: usize,
@@ -79,7 +87,9 @@ pub(super) fn step_cost(work: Work) -> f64 {
         Work::Text { rows, bytes } if test => Knob::TextRowBytes
             .value::<f64>()
             .map_or(rows as f64, |row| bytes as f64 / row),
+        Work::Scalar { rows, names } if test => (rows * names) as f64,
         Work::Train { .. } | Work::Rewrite { .. } if test => 0.0,
+        Work::Scalar { rows, names } => (rows * names) as f64 / SCALAR_ROWS_PER_SECOND,
         Work::Rewrite { bytes } => bytes as f64 / REWRITE_BYTES_PER_SECOND,
         Work::Copy { rows, dimensions } => {
             rows as f64 * dimensions as f64 / COPY_DIMENSIONS_PER_SECOND
@@ -110,6 +120,16 @@ pub(super) fn step_budget(config: &Config) -> f64 {
         },
         |rows| rows as f64,
     )
+}
+
+/// What a step that merges several scalar indexes may cost: `step_budget`, and no more than
+/// `SCALAR_GROUP_SECONDS` outside tests.
+pub(super) fn scalar_group_budget(config: &Config) -> f64 {
+    let budget = step_budget(config);
+    match Knob::StepRows.value::<u64>() {
+        Some(_) => budget,
+        None => budget.min(SCALAR_GROUP_SECONDS),
+    }
 }
 
 /// Cooperative deadline for a maintenance step (`step_max_duration`).

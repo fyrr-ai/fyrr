@@ -242,14 +242,14 @@ pub(super) fn lacks_index(config: &Config, manifest: &ContentManifest) -> bool {
         .is_some()
 }
 
-/// The index to merge before anything else: the one with the most segments of those above the
-/// limit. A vector index, which alone makes maintenance due, comes last among equals.
-pub(super) fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) -> Option<String> {
+/// The indexes above the limit, the one to merge before anything else first: the one with the
+/// most segments. A vector index, which alone makes maintenance due, comes last among equals.
+pub(super) fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) -> Vec<String> {
     let mut segments = BTreeMap::<&String, usize>::new();
     for index in &manifest.indexes {
         *segments.entry(&index.name).or_default() += 1;
     }
-    segments
+    let mut crowded: Vec<_> = segments
         .into_iter()
         .filter(|&(name, segments)| {
             segments > INDEX_SEGMENT_LIMIT
@@ -261,6 +261,9 @@ pub(super) fn crowded(config: &Config, run: &Run, manifest: &ContentManifest) ->
                     manifest.lance_version,
                 )
         })
-        .max_by_key(|&(name, segments)| (segments, vector_column(config, name).is_none()))
-        .map(|(name, _)| name.clone())
+        .map(|(name, segments)| ((segments, vector_column(config, name).is_none()), name))
+        .collect();
+    // The last of equals first, as `max_by_key` picked it.
+    crowded.sort_by(|a, b| b.cmp(a));
+    crowded.into_iter().map(|(_, name)| name.clone()).collect()
 }
