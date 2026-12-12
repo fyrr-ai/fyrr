@@ -289,6 +289,10 @@ pub struct ErrorBody {
 }
 
 impl Body for QueryRequest {
+    fn flat(bytes: &[u8]) -> Option<Self> {
+        crate::mcp::flat_query(bytes)
+    }
+
     fn refusal_in_parts(object: &Map<String, Value>) -> Option<Refused> {
         refusal_of_part::<SearchInput>(object)
             .or_else(|| refusal_of_part::<QueryMembers>(object))

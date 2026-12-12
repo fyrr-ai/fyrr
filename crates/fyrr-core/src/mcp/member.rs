@@ -409,6 +409,11 @@ pub(crate) fn refusal_of_member<V: DeserializeOwned>(
 /// member that a body flattens: such a body names the member that failed in
 /// its flattened parts with [`Body::refusal_in_parts`].
 pub trait Body: DeserializeOwned + JsonSchema + 'static {
+    /// `bytes` read straight into the body, when that reads them as the whole
+    /// decoder would. `None` refuses nothing.
+    fn flat(_bytes: &[u8]) -> Option<Self> {
+        None
+    }
     /// The refusal of the flattened parts of `object`, if one of them fails.
     fn refusal_in_parts(_object: &Map<String, Value>) -> Option<Refused> {
         None

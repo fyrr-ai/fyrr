@@ -174,6 +174,71 @@ fn a_repeated_member_is_refused_at_any_depth() {
     assert!(decode_bytes::<QueryRequest>(raw.as_bytes()).is_err());
 }
 
+/// A body read by the short cut of the `query` route is the request the whole
+/// decoder reads, number for number, and it takes none that the other refuses.
+#[test]
+fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
+    use fyrr_core::mcp::{Body, decode, decode_bytes, parse_unique};
+    // `Debug` tells `-0.0` from `0.0`, which `==` does not.
+    let whole = |body: &[u8]| {
+        let value = parse_unique(body)?;
+        decode::<QueryRequest>(value).ok().map(|r| format!("{r:?}"))
+    };
+    // Rounded to `f64` and then to `f32`, the first two numbers come out
+    // below what one rounding from the text or the integer gives.
+    let numbers = "1.000000059604644775390625000001,9007199791611905,-9007199791611905,\
+                   0,-0,-0.0,7,-7,1e-50,1e39,3.4028235e38,18446744073709551615,2.5E-3";
+    let short = [
+        format!(r#"{{"vector":[{numbers}]}}"#),
+        format!(" \n\t{{\"vectors\":[[{numbers}],[]],\"vector_attribute\":\"e\"}} "),
+        r#"{"query":"é","limit":3,"deadline_ms":5,"consistency":"strong","exact":true,
+            "output":"content","sources":["s"],"source_types":["t"],"projects":["p"],
+            "authors":["a"],"updated_after":"2026-01-02T03:04:05+01:00",
+            "updated_before":"2026-02-01T00:00:00Z"}"#
+            .to_owned(),
+        r#"{"\u0076ector":[1],"query":null,"limit":null}"#.to_owned(),
+    ];
+    for body in &short {
+        let read = <QueryRequest as Body>::flat(body.as_bytes()).map(|r| format!("{r:?}"));
+        assert!(read.is_some(), "{body}");
+        assert_eq!(read, whole(body.as_bytes()), "{body}");
+    }
+    let other: [&[u8]; 21] = [
+        br#"[null,[1]]"#,
+        br#"{"vector":[1],"vector":[1]}"#,
+        br#"{"limit":null,"limit":1}"#,
+        br#"{"vector":[1],"\u0076ector":[1]}"#,
+        br#"{"vector":[1],"nope":1}"#,
+        br#"{"vector":[1],"$serde_json::private::RawValue":"{}"}"#,
+        br#"{"vector":[1]}x"#,
+        br#"{"vector":[1,]}"#,
+        br#"{"vector":[1e400]}"#,
+        br#"{"vector":[NaN]}"#,
+        br#"{"vector":["1"]}"#,
+        br#"{"vector":[null]}"#,
+        br#"{"vectors":[1]}"#,
+        br#"{"limit":1.0}"#,
+        br#"{"consistency":{"strong":null}}"#,
+        br#"{"output":{"content":null}}"#,
+        br#"{"vector":{}}"#,
+        br#"{"query":"a","filter":{"field":"f","field":"g","op":"eq","value":1}}"#,
+        br#"{"query":"a","attributes":[["k",["v"]]]}"#,
+        b"\xef\xbb\xbf{}",
+        b"{\"query\":\"\xff\"}",
+    ];
+    for body in other {
+        let text = String::from_utf8_lossy(body);
+        assert!(<QueryRequest as Body>::flat(body).is_none(), "{text}");
+        assert_eq!(
+            decode_bytes::<QueryRequest>(body)
+                .ok()
+                .map(|r| format!("{r:?}")),
+            whole(body),
+            "{text}"
+        );
+    }
+}
+
 /// The walk that builds no tree finds a repeat where the tree does, and
 /// nothing in JSON it cannot read through (#1082).
 #[test]
