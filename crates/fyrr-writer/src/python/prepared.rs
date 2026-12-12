@@ -109,19 +109,7 @@ async fn kind_config(
     // switch.
     let head = fyrr_reader::storage::optional_head(&loaded.config).await?;
     let policy = match &head {
-        Some(head) => {
-            let (store, root) = fyrr_reader::storage::namespace_store(&loaded.config)?;
-            Some(
-                fyrr_reader::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
-                    &loaded.config,
-                    store.as_ref(),
-                    &root,
-                    &head.incarnation,
-                    &head.policy,
-                )
-                .await?,
-            )
-        }
+        Some(head) => Some(crate::io::policy(&loaded.config, head).await?),
         None => None,
     };
     let config = match &policy {
@@ -223,15 +211,7 @@ impl Preparation<'_> {
         // with the identity's.
         let recovering = if kind == SyncKind::Permissions && head.recovering {
             let (store, root) = fyrr_reader::storage::namespace_store(config)?;
-            let identity: Arc<fyrr_core::identity::IdentityArtifact> =
-                fyrr_reader::storage::artifact(
-                    config,
-                    store.as_ref(),
-                    &root,
-                    &head.incarnation,
-                    &head.identity,
-                )
-                .await?;
+            let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
             let awaited =
                 crate::membership::awaited(&identity, &format!("{}:permissions", source.id));
             let grants = if awaited {

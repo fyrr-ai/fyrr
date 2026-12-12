@@ -185,15 +185,7 @@ pub(crate) async fn confirmed(
     let policy = match policy {
         Some(policy) => policy,
         None => {
-            let (store, root) = namespace_store(config)?;
-            read = fyrr_reader::storage::artifact(
-                config,
-                store.as_ref(),
-                &root,
-                &head.incarnation,
-                &head.policy,
-            )
-            .await?;
+            read = crate::io::policy(config, head).await?;
             &read
         }
     };

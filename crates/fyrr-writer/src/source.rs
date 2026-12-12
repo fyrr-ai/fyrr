@@ -9,8 +9,8 @@ use crate::{apply, commit, lease::LeaseGuard, maintenance};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::{PreparedEnvelope, chain_position};
-use fyrr_core::publication::{MAX_RETIRED_SOURCES, PolicyArtifact, RetiredSource, ServingHead};
-use fyrr_reader::storage::{artifact, namespace_store, optional_head, pinned, sql};
+use fyrr_core::publication::{MAX_RETIRED_SOURCES, RetiredSource, ServingHead};
+use fyrr_reader::storage::{namespace_store, optional_head, pinned, sql};
 use object_store::ObjectStoreExt;
 
 /// Whether the published policy retires `source`.
@@ -22,15 +22,7 @@ pub(crate) async fn retired(config: &Config, source: &str) -> Result<bool> {
 }
 
 async fn retired_in(config: &Config, head: &ServingHead, source: &str) -> Result<bool> {
-    let (store, root) = namespace_store(config)?;
-    let policy: std::sync::Arc<PolicyArtifact> = artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy(config, head).await?;
     Ok(policy.retired_sources.contains_key(source))
 }
 
@@ -232,16 +224,7 @@ async fn is_known(config: &Config, head: &ServingHead, source: &str) -> Result<(
     }
     match known(config, head, source).await {
         Err(WriterError::SourceUnknown) => {
-            let (store, root) = namespace_store(config)?;
-            let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-                fyrr_reader::storage::artifact(
-                    config,
-                    store.as_ref(),
-                    &root,
-                    &head.incarnation,
-                    &head.identity,
-                )
-                .await?;
+            let identity = crate::io::identity(config, head).await?;
             let named = identity.recovery.as_ref().is_some_and(|recovery| {
                 recovery.drop.contains(source)
                     || recovery

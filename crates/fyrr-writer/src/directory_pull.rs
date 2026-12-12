@@ -15,15 +15,7 @@ pub(crate) async fn current(
     config: &Config,
     head: &fyrr_core::publication::ServingHead,
 ) -> Result<Option<DirectorySnapshot>> {
-    let (store, root) = namespace_store(config)?;
-    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.identity,
-    )
-    .await?;
+    let identity = crate::io::identity(config, head).await?;
     stored(config, &identity).await
 }
 
@@ -1439,15 +1431,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut identity = (*fyrr_reader::storage::artifact::<IdentityArtifact>(
-            &config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await
-        .unwrap())
+        let mut identity = (*crate::io::identity_in(&config, store.as_ref(), &root, &head)
+            .await
+            .unwrap())
         .clone();
         let now = fyrr_core::clock::now();
         identity.recovery = Some(fyrr_core::identity::Recovery {

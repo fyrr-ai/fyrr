@@ -1160,14 +1160,7 @@ pub(crate) async fn published_members_equal(
         return Ok(false);
     };
     let (store, root) = namespace_store(config)?;
-    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.identity,
-    )
-    .await?;
+    let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
     // A read the recovery gate waits for is written, whatever it repeats: its
     // envelope clears the entry.
     if awaited(&identity, &format!("{source}:members")) {
@@ -1286,14 +1279,7 @@ pub(crate) async fn published_container_grants(
         return Ok(BTreeMap::new());
     };
     let (store, root) = namespace_store(config)?;
-    let identity: std::sync::Arc<IdentityArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.identity,
-    )
-    .await?;
+    let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
     container_grants_of(config, store.as_ref(), &root, &identity, source).await
 }
 

@@ -174,28 +174,13 @@ impl Prior {
         config: &Config,
         head: &fyrr_core::publication::ServingHead,
     ) -> Result<Self> {
-        let identity = Self::identity(config, head).await?;
+        let identity = crate::io::identity(config, head).await?;
         let snapshot = crate::directory_pull::stored(config, &identity).await?;
         Ok(Self {
             pointer: head.identity.clone(),
             identity,
             snapshot,
         })
-    }
-
-    async fn identity(
-        config: &Config,
-        head: &fyrr_core::publication::ServingHead,
-    ) -> Result<std::sync::Arc<IdentityArtifact>> {
-        let (store, root) = namespace_store(config)?;
-        Ok(fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await?)
     }
 }
 
@@ -291,7 +276,7 @@ pub(crate) async fn prepare(
     let (current, stored) = match prior {
         Some(prior) if prior.pointer == head.identity => (prior.identity, prior.snapshot),
         _ => {
-            let identity = Prior::identity(config, &head).await?;
+            let identity = crate::io::identity(config, &head).await?;
             if snapshot.hashing != identity.hashing {
                 return Err(WriterError::DirectorySnapshotInvalid);
             }
@@ -354,14 +339,7 @@ pub(crate) async fn prepare(
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
     let configured = crate::commit::configured_identity(config, generation)?;
-    let policy = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     // Equal content returned above: `inputs` hold the new directory object, so
     // the identity differs from the current one. Build membership from the
     // in-memory snapshot before sealing it so a refused build leaves no

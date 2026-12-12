@@ -71,9 +71,7 @@ async fn repeat_create(
     head: &ServingHead,
     settings: &NamespaceSettings,
 ) -> Result<()> {
-    let policy: std::sync::Arc<PolicyArtifact> =
-        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.policy)
-            .await?;
+    let policy = crate::io::policy_in(config, store, root, head).await?;
     if policy.settings == *settings {
         Ok(())
     } else {
@@ -171,7 +169,7 @@ async fn create_new(
                     return Err(WriterError::NamespaceDeleting);
                 }
                 passes += 1;
-                crate::io::bounded(&debris, |path| remove(store, path)).await?;
+                crate::io::bounded(&debris, |path| crate::io::remove(store, path)).await?;
             }
         }
     }
@@ -426,14 +424,7 @@ pub(crate) async fn ensure_writable(config: &Config, kind: SyncKind) -> Result<(
     let head = fyrr_reader::storage::optional_head(config)
         .await?
         .ok_or(WriterError::NamespaceUnavailable)?;
-    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     if policy.read_only {
         return Err(WriterError::NamespaceReadOnly);
     }
@@ -914,13 +905,6 @@ async fn fence_removed(config: &Config) -> Result<()> {
         .map_err(|_| WriterError::StorageUnavailable)
 }
 
-pub(crate) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
-    match store.delete(path).await {
-        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-        Err(_) => Err(WriterError::StorageUnavailable),
-    }
-}
-
 /// The identity and policy, by namespace incarnation, from which this process
 /// last built an identity that changed nothing. With no envelope that adds an
 /// input, a build from the same pointers gives the same identity again.
@@ -991,9 +975,7 @@ pub(super) async fn next_identity(
     envelopes: &[PreparedEnvelope],
     epoch: u64,
 ) -> Result<(std::sync::Arc<IdentityArtifact>, bool)> {
-    let current_identity: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
-            .await?;
+    let current_identity = crate::io::identity_in(config, store, root, head).await?;
     let built = unchanged_key(config, head, &fyrr_core::config::ProcessEnvironment)?;
     let unchanged = || {
         UNCHANGED
@@ -1093,9 +1075,7 @@ pub(super) async fn clear_listings(
     if !head.recovering || listed.is_empty() {
         return Ok(false);
     }
-    let current: std::sync::Arc<IdentityArtifact> =
-        fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.identity)
-            .await?;
+    let current = crate::io::identity_in(config, store, root, head).await?;
     let Some(gate) = current.closed() else {
         return Ok(false);
     };

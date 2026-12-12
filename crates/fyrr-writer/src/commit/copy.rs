@@ -1,6 +1,7 @@
-use super::namespace::{new_head, remove};
+use super::namespace::new_head;
 use super::publication::write_manifest;
 use super::*;
+use crate::io::remove;
 use crate::lease::rewritten;
 use fyrr_core::config::{StorageBackend, StorageConfig};
 use fyrr_core::connector::CursorState;
