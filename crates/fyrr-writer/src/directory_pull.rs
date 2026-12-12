@@ -31,17 +31,7 @@ pub(crate) async fn stored(
     else {
         return Ok(None);
     };
-    let snapshot: DirectorySnapshot = crate::membership::read_stored(
-        config,
-        store.as_ref(),
-        &root,
-        &input.object,
-        &input.digest,
-        crate::membership::Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
-        |snapshot: &DirectorySnapshot| Some(snapshot.schema_version),
-        WriterError::DirectorySnapshotInvalid,
-    )
-    .await?;
+    let snapshot = crate::io::directory_snapshot(config, store.as_ref(), &root, input).await?;
     if snapshot.namespace != config.namespace.name {
         return Err(WriterError::DirectorySnapshotInvalid);
     }

@@ -6,7 +6,7 @@
 
 use super::*;
 use fyrr_core::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
-use object_store::memory::InMemory;
+use object_store::{ObjectStoreExt, memory::InMemory};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
