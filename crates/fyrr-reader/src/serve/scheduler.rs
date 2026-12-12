@@ -344,7 +344,7 @@ impl Scheduler {
                 ));
                 self.reported_reserved = Some(reserved);
             }
-            self.release_template_roots().await;
+            self.refresh_template_state().await;
             if self.handover
                 && self.running.is_empty()
                 && sampling_idle
@@ -620,7 +620,7 @@ impl Scheduler {
                 authorization_build_us: 0,
             };
             job.timing.cancelled = CancellationToken::new();
-            let pin = reader.shared.mirror_pin.request();
+            let pin = reader.generation.publication.mirror_pin.request();
             // A request does CPU work (decoding, scoring, excerpts) between
             // its awaits. Polled on a blocking thread of its own, which
             // `blocking_thread_limit` reserves, it keeps that work off the
@@ -805,9 +805,10 @@ impl Scheduler {
                 } else if self.handover
                     || self.preparation.is_some()
                     || self.warm.active.is_some()
-                    || self.template.as_ref().is_none_or(|current| {
-                        !Arc::ptr_eq(&current.generation_id, &reader.generation_id)
-                    })
+                    || self
+                        .template
+                        .as_ref()
+                        .is_none_or(|current| !Arc::ptr_eq(&current.generation, &reader.generation))
                 {
                     Some(SampleSkip::Preparation)
                 } else {
@@ -820,7 +821,7 @@ impl Scheduler {
                     self.report_sample(Err(reason));
                 } else {
                     let sample = reader.recall_sample(completion, expires);
-                    let pin = reader.shared.mirror_pin.request();
+                    let pin = reader.generation.publication.mirror_pin.request();
                     self.sample_cancel = CancellationToken::new();
                     let cancelled = self.sample_cancel.clone();
                     self.report_sample(Ok(json!({"recall_started":1,"recall_in_flight":1})));
@@ -858,7 +859,7 @@ impl Scheduler {
             || self
                 .template
                 .as_ref()
-                .is_none_or(|current| !Arc::ptr_eq(&current.generation_id, &reader.generation_id))
+                .is_none_or(|current| !Arc::ptr_eq(&current.generation, &reader.generation))
         {
             Err(SampleSkip::Cancelled)
         } else if expires.is_some_and(|expiry| {
@@ -1136,7 +1137,7 @@ mod accounting_tests {
     }
 
     fn degrade_estimate(scheduler: &Scheduler) {
-        let res = &scheduler.template.as_ref().unwrap().preparation_reservation;
+        let res = &scheduler.template.as_ref().unwrap().generation.reservation;
         let (warm, _excess) = res.settle(res.bytes() + 1, 0).unwrap();
         assert!(!warm && !res.estimate_valid());
     }
@@ -1154,7 +1155,7 @@ mod accounting_tests {
         assert!(scheduler.handover && !scheduler.served.read().await.ready);
 
         degrade_estimate(&scheduler);
-        scheduler.release_template_roots().await;
+        scheduler.refresh_template_state().await;
         let served = scheduler.served.read().await.clone();
         assert_eq!(served.state, crate::generation::GenerationState::Cold);
         assert!(!served.ready, "handover must keep ready=false");
@@ -1165,7 +1166,7 @@ mod accounting_tests {
         let (mut control, _tx2) = scheduler_for(control_reader);
         control.served.write().await.check_failed = true;
         degrade_estimate(&control);
-        control.release_template_roots().await;
+        control.refresh_template_state().await;
         let served = control.served.read().await.clone();
         assert_eq!(served.state, crate::generation::GenerationState::Cold);
         assert!(served.ready && served.check_failed);
@@ -1290,7 +1291,7 @@ mod accounting_tests {
         assert_eq!(scheduler.timer(now), Some(scheduler.warm.next));
 
         degrade_estimate(&scheduler);
-        scheduler.release_template_roots().await;
+        scheduler.refresh_template_state().await;
         assert!(!scheduler.warm_due(now));
         scheduler.start_warming(now);
         assert!(scheduler.warm.active.is_none());
@@ -1310,7 +1311,9 @@ mod accounting_tests {
         )
         .unwrap();
         let mut cold_reader = fixture.open_reader().await;
-        cold_reader.preparation_reservation = crate::generation::PreparationReservation::acquire(
+        Arc::get_mut(&mut cold_reader.generation)
+            .unwrap()
+            .reservation = crate::generation::PreparationReservation::acquire(
             &fixture.config,
             &fixture.manifest,
             0,
@@ -1318,7 +1321,7 @@ mod accounting_tests {
         )
         .unwrap();
         cold_reader.generation_state = crate::generation::GenerationState::Cold;
-        assert!(cold_reader.preparation_reservation.estimate_valid());
+        assert!(cold_reader.generation.reservation.estimate_valid());
         let (mut cold_scheduler, _tx2) = scheduler_for(cold_reader);
         cold_scheduler.warm.next = now - Duration::from_secs(1);
         assert!(cold_scheduler.warm_due(now));
@@ -1328,7 +1331,8 @@ mod accounting_tests {
     async fn prepare_warm_keeps_copy_claim_until_activation() {
         let fixture = LocalPublication::create("warm-copy-claim").await;
         let reader = fixture.open_reader().await;
-        assert!(reader.preparation_reservation.warm());
+        assert!(reader.generation.reservation.warm());
+        let source = Arc::downgrade(&reader.generation);
         let (mut scheduler, _tx) = scheduler_for(reader);
         let total = scheduler.copies_total;
         scheduler.start_warming(Instant::now());
@@ -1343,6 +1347,10 @@ mod accounting_tests {
             "warming copy must keep its permit past upgrade() until on_warmed swaps template"
         );
         scheduler.on_warmed(warmed).await;
+        assert!(
+            source.upgrade().is_none(),
+            "activation kept the old generation"
+        );
         assert!(scheduler.warm.active.is_none());
         assert_eq!(
             scheduler.copies.available_permits(),

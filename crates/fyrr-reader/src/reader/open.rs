@@ -85,12 +85,12 @@ impl PreparedReader {
     // Numeric resource telemetry at actual activation only.
     pub(crate) fn report_cache_degradation(&self, previously_degraded: bool) {
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if !previously_degraded && !self.shared.native_session.fits(needed) {
+        if !previously_degraded && !self.generation.publication.native_session.fits(needed) {
             emit(format_args!(
                 "telemetry native_cache=degraded reason=cache_budget needed_bytes={} \
                     available_bytes={}",
                 needed.0.saturating_add(needed.1),
-                self.shared.native_session.bytes()
+                self.generation.publication.native_session.bytes()
             ));
         }
     }
@@ -180,7 +180,7 @@ impl PreparedReader {
                 _ => code,
             }
         };
-        let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
+        let (dataset, mirror_pin, native_session, preparation_reservation) =
             match Self::open_generation(
                 &config,
                 &manifest,
@@ -213,7 +213,15 @@ impl PreparedReader {
             #[cfg(test)]
             test_hooks: Arc::default(),
             current: RequestState::default(),
-            shared: PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
+            generation_state: if preparation_reservation.warm() {
+                GenerationState::Serving
+            } else {
+                GenerationState::Cold
+            },
+            generation: Generation::new(
+                PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
+                preparation_reservation,
+            ),
             config: config.clone(),
             control_store: store.clone(),
             namespace,
@@ -225,11 +233,7 @@ impl PreparedReader {
             scope: scope::RequestScope::new(config.reader.http.is_some()),
             rows: RowSelection::Pending,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
-            vector_roots: Arc::default(),
             mirror,
-            generation_state,
-            generation_id: Arc::new(()),
-            preparation_reservation,
             query_embeddings,
             reranker,
         };
@@ -315,7 +319,6 @@ impl PreparedReader {
     ) -> Result<(
         Arc<Dataset>,
         Arc<MirrorLease>,
-        GenerationState,
         Arc<NativeSession>,
         Arc<PreparationReservation>,
     )> {
@@ -385,18 +388,7 @@ impl PreparedReader {
             .await
             .map_err(|_| StorageUnavailable)?,
         );
-        let generation_state = if preparation_reservation.warm() {
-            GenerationState::Serving
-        } else {
-            GenerationState::Cold
-        };
-        Ok((
-            dataset,
-            mirror_pin,
-            generation_state,
-            native_session,
-            preparation_reservation,
-        ))
+        Ok((dataset, mirror_pin, native_session, preparation_reservation))
     }
     /// The reader of one request: the generation's state, with I/O counters
     /// of its own over the generation's one Lance store.
@@ -404,9 +396,10 @@ impl PreparedReader {
         let mirror = Arc::new(self.mirror.worker());
         Self {
             current: RequestState::default(),
-            shared: self.shared.clone(),
+            generation: self.generation.clone(),
             dataset: Arc::new(
-                self.shared
+                self.generation
+                    .publication
                     .unmirrored
                     .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
             ),
@@ -423,14 +416,31 @@ impl PreparedReader {
             scope: self.scope.clone(),
             rows: self.rows.for_request(),
             fallback_probes: self.fallback_probes,
-            vector_roots: self.vector_roots.clone(),
             generation_state: self.generation_state,
-            generation_id: self.generation_id.clone(),
-            preparation_reservation: self.preparation_reservation.clone(),
             reranker: self.reranker.clone(),
             query_embeddings: self.query_embeddings.clone(),
         }
     }
+    /// Warm a distinct copy. Reuse opened roots only when the old
+    /// reservation already paid for them.
+    pub(crate) fn upgrade_generation(&mut self) -> Result<()> {
+        let old = &self.generation;
+        let reservation = old
+            .reservation
+            .upgrade(self.namespace.budget.permits.clone())?;
+        self.generation = Arc::new(Generation {
+            roots: if old.reservation.warm() {
+                old.roots.clone()
+            } else {
+                Arc::default()
+            },
+            publication: old.publication.clone(),
+            reservation,
+        });
+        self.generation_state = GenerationState::Serving;
+        Ok(())
+    }
+
     /// Keeps what `finished`, a request of this generation, learned. A
     /// request of an older generation teaches nothing: its probe count is of
     /// another index. From one of this generation it keeps the fallback probes
@@ -446,7 +456,7 @@ impl PreparedReader {
     /// mask certified for it drops its own, certified with the older head; the
     /// next request binds its mask again.
     pub(crate) fn learn(&mut self, finished: Self) {
-        if !Arc::ptr_eq(&self.generation_id, &finished.generation_id) {
+        if !Arc::ptr_eq(&self.generation, &finished.generation) {
             return;
         }
         self.fallback_probes = self.fallback_probes.max(finished.fallback_probes);
@@ -492,7 +502,7 @@ impl PreparedReader {
     /// Activation and every subsequent request retain their live head checks.
     pub(crate) async fn prewarm_files(&mut self) -> Result<()> {
         self.authorization()?;
-        if !self.preparation_reservation.warm() {
+        if !self.generation.reservation.warm() {
             return Ok(());
         }
         // The first binding of a subject reads the vector index files whole to
@@ -512,34 +522,39 @@ impl PreparedReader {
         };
         tokio::select! {
             biased;
-            () = self.shared.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
+            () = self.generation.publication.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
             warmed = warmed => warmed?,
         }
         self.authorization()?;
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if self.shared.native_session.fits(needed) {
+        if self.generation.publication.native_session.fits(needed) {
             self.generation_state = GenerationState::WarmReady;
         }
         Ok(())
     }
-    pub(crate) fn release_unreserved_roots(&mut self) -> bool {
-        if self.preparation_reservation.warm() {
+    /// Report a lost reservation once per worker, even when a sibling
+    /// settled the roots and observed the transition first.
+    pub(crate) fn observe_reservation(&mut self) -> bool {
+        if self.generation.reservation.warm() {
             return false;
         }
         let changed = self.generation_state != GenerationState::Cold;
+        self.mark_cold();
+        changed
+    }
+    pub(super) fn mark_cold(&mut self) {
         self.generation_state = GenerationState::Cold;
         self.rows.disable_maps();
-        if self.vector_roots.get().and_then(Option::as_ref).is_some() {
-            self.vector_roots = Arc::default();
-        }
-        changed
+        // Settlement happens once. An over-budget open drops the segments
+        // before publishing None, so no worker can hold unreserved roots.
+        debug_assert!(self.generation.roots().is_none());
     }
     pub fn readiness(&self) -> serde_json::Value {
         self.readiness_state().into_wire()
     }
     pub(crate) fn readiness_state(&self) -> crate::readiness::Readiness {
         let io = self.mirror.totals();
-        let state = if self.preparation_reservation.warm() {
+        let state = if self.generation.reservation.warm() {
             self.generation_state
         } else {
             GenerationState::Cold
@@ -551,19 +566,19 @@ impl PreparedReader {
             state,
             publication_id: self.manifest.publication_id.clone(),
             io,
-            preparation_reserved_bytes: self.preparation_reservation.bytes(),
+            preparation_reserved_bytes: self.generation.reservation.bytes(),
             minimum_memory_bytes: PreparationReservation::minimum_bytes(
                 self.config
                     .reader
                     .memory_max_bytes
                     .as_u64()
                     .saturating_sub(self.namespace.budget.cap),
-                self.preparation_reservation.warm_bytes(),
+                self.generation.reservation.warm_bytes(),
                 needed,
             ),
             native_cache_needed_bytes: needed.0.saturating_add(needed.1),
-            native_cache_available_bytes: self.shared.native_session.bytes(),
-            cache_degraded: !self.shared.native_session.fits(needed),
+            native_cache_available_bytes: self.generation.publication.native_session.bytes(),
+            cache_degraded: !self.generation.publication.native_session.fits(needed),
             rss_bytes: PreparationReservation::rss().ok(),
         }
     }

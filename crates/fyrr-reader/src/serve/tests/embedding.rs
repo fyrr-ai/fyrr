@@ -175,7 +175,7 @@ impl ParkedEmbedding {
         let hooks = reader.test_hooks.clone();
         hooks.held_tick.store(held_tick, Ordering::SeqCst);
         let memory = reader.namespace.budget.permits.clone();
-        let pin = reader.shared.mirror_pin.clone();
+        let pin = reader.generation.publication.mirror_pin.clone();
         let head = reader.head.clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
         let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
@@ -773,7 +773,7 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
         .config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
-    assert!(reader.preparation_reservation.warm());
+    assert!(reader.generation.reservation.warm());
     *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;

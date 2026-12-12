@@ -163,9 +163,12 @@ impl PreparedReader {
         let authorization = self.admission_predicate()?;
         let predicate = self.with_request_filter(&authorization);
         // The request's SQL and the grant's, where the text lane needs SQL.
-        let lexical_predicates =
-            Self::fts_requires_sql_prefilter(&self.dataset, &self.shared.indexes, &text)
-                .then_some((predicate.as_str(), authorization.as_str()));
+        let lexical_predicates = Self::fts_requires_sql_prefilter(
+            &self.dataset,
+            &self.generation.publication.indexes,
+            &text,
+        )
+        .then_some((predicate.as_str(), authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
@@ -453,7 +456,7 @@ impl PreparedReader {
                 let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
                 let prefilter = Self::fts_requires_sql_prefilter(
                     &self.dataset,
-                    &self.shared.indexes,
+                    &self.generation.publication.indexes,
                     &TextMatch::default(),
                 );
                 let lexical_lane = async {

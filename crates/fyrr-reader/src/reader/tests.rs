@@ -2278,7 +2278,10 @@ async fn synthetic_reader_in(
     PreparedReader {
         test_hooks: Arc::default(),
         current: RequestState::default(),
-        shared: PublicationResources::new(dataset.clone(), indexes, mirror_pin, native_session),
+        generation: Generation::new(
+            PublicationResources::new(dataset.clone(), indexes, mirror_pin, native_session),
+            preparation_reservation,
+        ),
         config: config.clone(),
         namespace: Arc::new(NamespaceResources {
             config: config.clone(),
@@ -2303,11 +2306,8 @@ async fn synthetic_reader_in(
             maps_enabled: false,
         },
         fallback_probes: 0,
-        vector_roots: Arc::default(),
         mirror,
         generation_state: GenerationState::WarmReady,
-        generation_id: Arc::new(()),
-        preparation_reservation,
         reranker: None,
         query_embeddings,
         control_store: store,
@@ -2358,7 +2358,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         maps_enabled,
     };
     reader.rows = selection(Some(Vec::new()), false);
-    reader.vector_roots = empty_roots();
+    Arc::get_mut(&mut reader.generation).unwrap().roots = empty_roots();
     let plan =
         super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
 
@@ -2404,7 +2404,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
 
     // Maps present, but vector roots are not opened yet.
     reader.rows = selection(Some(Vec::new()), true);
-    reader.vector_roots = Arc::new(tokio::sync::OnceCell::new());
+    Arc::get_mut(&mut reader.generation).unwrap().roots = Arc::default();
     assert_eq!(
         reader
             .candidates(&[1.0; 8], 10, 40, &plan)
@@ -2537,7 +2537,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
         .await
         .unwrap();
-    assert_eq!(reader.shared.fts_indexes.opens(), 0);
+    assert_eq!(reader.generation.publication.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
     assert!(reader.current.filter.as_ref().unwrap().masked);
 
@@ -2558,7 +2558,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
         .await
         .unwrap();
-    assert_eq!(reader.shared.fts_indexes.opens(), 0);
+    assert_eq!(reader.generation.publication.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
     let selection = reader.current.filter.as_ref().unwrap();
     assert!(selection.masked);
@@ -2578,7 +2578,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     assert_eq!(reader.selected_rows().max_len(), Some(0));
     assert!(reader.current.filter.as_ref().unwrap().masked);
     assert_eq!(
-        reader.shared.fts_indexes.opens(),
+        reader.generation.publication.fts_indexes.opens(),
         1,
         "only `tags` opened before intermediate empty mask short-circuited"
     );
@@ -2597,7 +2597,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         assert!(reader.selected_rows().selected(0));
     }
     assert_eq!(
-        reader.shared.fts_indexes.opens(),
+        reader.generation.publication.fts_indexes.opens(),
         2,
         "`tags` reused from earlier open and `searchable_text` opened once"
     );
@@ -2751,7 +2751,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
     )
     .unwrap();
     let warm_pages =
-        usize::try_from(reader.preparation_reservation.bytes() / crate::generation::PAGE_BYTES)
+        usize::try_from(reader.generation.reservation.bytes() / crate::generation::PAGE_BYTES)
             .unwrap();
     assert_eq!(warm_pages, cold_pages + 1);
     assert_eq!(pool.available_permits(), total - warm_pages);
@@ -2759,15 +2759,15 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
     // Sibling shares the same `vector_roots` cell and reservation.
     let mut sibling = reader.request();
     assert!(sibling.rows.maps_enabled());
-    assert!(Arc::ptr_eq(&reader.vector_roots, &sibling.vector_roots));
+    assert!(Arc::ptr_eq(&reader.generation, &sibling.generation));
 
     let warm = reader.settle_roots().await.unwrap();
     assert!(!warm);
-    assert!(!reader.preparation_reservation.warm());
+    assert!(!reader.generation.reservation.warm());
     assert_eq!(reader.generation_state, GenerationState::Cold);
     assert!(!reader.rows.maps_enabled());
     assert!(
-        matches!(sibling.vector_roots.get(), Some(None)),
+        matches!(sibling.generation.roots.get(), Some(None)),
         "over-budget roots must not be published to sibling workers"
     );
     assert_eq!(
@@ -2776,10 +2776,10 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         "excess warm permits return immediately while sibling still holds the shared cell"
     );
     assert!(
-        sibling.release_unreserved_roots(),
+        sibling.observe_reservation(),
         "sibling still reports the transition to Cold for scheduler readiness"
     );
     assert_eq!(sibling.generation_state, GenerationState::Cold);
     assert!(!sibling.rows.maps_enabled());
-    assert!(!sibling.release_unreserved_roots());
+    assert!(!sibling.observe_reservation());
 }

@@ -358,7 +358,7 @@ impl PreparedReader {
                 query.as_ref(),
                 wanted,
                 DENSE_CANDIDATES,
-                self.preparation_reservation.warm() && self.current.filter.is_none() && !exact,
+                self.generation.reservation.warm() && self.current.filter.is_none() && !exact,
                 self.config.reader.nprobes,
                 telemetry,
             )
@@ -432,7 +432,7 @@ impl PreparedReader {
             // Whether the index itself found a row: the unindexed tail is
             // scanned, whatever it holds.
             let mut index_found = false;
-            let candidates = if self.preparation_reservation.warm() && indexed {
+            let candidates = if self.generation.reservation.warm() && indexed {
                 match self.candidates(vector, k, shortlist, &plan).await {
                     Ok((candidates, pool, found)) => {
                         shortlist = pool;
@@ -449,7 +449,8 @@ impl PreparedReader {
             let refine_start = Instant::now();
             let refine_counters = self.mirror.counters();
             let has_index = self
-                .shared
+                .generation
+                .publication
                 .indexes
                 .iter()
                 .any(|index| index.name == Layout::VECTOR_INDEX);
@@ -473,7 +474,7 @@ impl PreparedReader {
                         &query_array,
                         wanted,
                         k,
-                        self.preparation_reservation.warm()
+                        self.generation.reservation.warm()
                             && self.current.filter.is_none()
                             && !exact,
                         self.fallback_probes,
@@ -736,7 +737,7 @@ impl PreparedReader {
             } else {
                 shortlist
             };
-        let indexes = &self.shared.indexes;
+        let indexes = &self.generation.publication.indexes;
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
             indexes.as_ref(),
@@ -752,11 +753,7 @@ impl PreparedReader {
             return Err(PartitionMapUnavailable);
         };
         let maps = admission.maps.as_deref().ok_or(PartitionMapUnavailable)?;
-        let roots = self
-            .vector_roots
-            .get()
-            .and_then(Option::as_ref)
-            .ok_or(PartitionMapUnavailable)?;
+        let roots = self.generation.roots().ok_or(PartitionMapUnavailable)?;
         if roots.len() != maps.len() {
             return Err(PartitionMapUnavailable);
         }
@@ -827,7 +824,8 @@ impl PreparedReader {
             let prefilter = if map.foreign {
                 let mut uuid_buf = [0u8; 36];
                 match self
-                    .shared
+                    .generation
+                    .publication
                     .indexes
                     .iter()
                     .find(|segment| {
