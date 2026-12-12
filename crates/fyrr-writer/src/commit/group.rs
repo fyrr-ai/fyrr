@@ -862,6 +862,53 @@ mod tests {
         );
 
         lease.release().await.unwrap();
+
+        // Model a legacy restore that changed the positions of two same-type
+        // fields. Neither a memory batch nor a readable spill may be published.
+        use crate::commit::direct::{Queue, direct, tests::write};
+        use crate::prepare::QueuedRows;
+        let row = staged_row(&config, api, "pending", "pending");
+        let mut order: Vec<_> = (0..row.num_columns()).collect();
+        let schema = row.schema();
+        order.swap(
+            schema.index_of("author").unwrap(),
+            schema.index_of("project").unwrap(),
+        );
+        let batch = row.project(&order).unwrap();
+        let (envelope, _) = staged_envelope(&config, batch.clone()).await;
+        for rows in [
+            QueuedRows::Spill(batch.schema()),
+            QueuedRows::Memory {
+                batch: batch.clone(),
+                _room: Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            },
+        ] {
+            let (mut request, mut answer) = write(&config, &published_head.incarnation);
+            request.envelope = envelope.clone();
+            if let (QueuedRows::Memory { .. }, EnvelopePayload::Content(payload)) =
+                (&rows, &mut request.envelope.payload)
+            {
+                payload.fragments.clear();
+            }
+            request.rows = Some(rows);
+            let (writes, mut queue) = Queue::new();
+            assert!(writes.send(request).is_ok());
+            direct(&config, &mut queue, true, &Default::default(), &|| false)
+                .await
+                .unwrap();
+            assert_eq!(
+                answer.try_recv().unwrap().unwrap_err(),
+                crate::write_api::ApiError(503, "unavailable")
+            );
+        }
+        let lease = LeaseGuard::acquire(&config).await.unwrap();
+        assert_eq!(
+            lease.head().await.unwrap().content.unwrap().sequence,
+            after_mixed.sequence + 1
+        );
+        lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
