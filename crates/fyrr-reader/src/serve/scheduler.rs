@@ -1424,9 +1424,9 @@ mod accounting_tests {
         let mut worker = reader.request();
         let subject = fixture.subject();
         worker.bind_subject(&subject, true).await.unwrap();
-        let cached = worker.admission.clone();
+        let cached = worker.admission().clone();
         worker.bind_subject(&subject, true).await.unwrap();
-        assert!(Arc::ptr_eq(&worker.admission, &cached));
+        assert!(Arc::ptr_eq(worker.admission(), &cached));
 
         let (mut scheduler, _tx) = scheduler_for(reader);
         let mut broken = fixture.head.clone();
@@ -1449,7 +1449,7 @@ mod accounting_tests {
 
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
-            Arc::ptr_eq(&worker.admission, &cached),
+            Arc::ptr_eq(worker.admission(), &cached),
             "live cached admission must survive failed preparation"
         );
 
@@ -1462,7 +1462,7 @@ mod accounting_tests {
         scheduler.on_prepared(Ok(Ok(Some(next)))).await;
         worker.bind_subject(&subject, true).await.unwrap();
         assert!(
-            !Arc::ptr_eq(&worker.admission, &cached),
+            !Arc::ptr_eq(worker.admission(), &cached),
             "activation must evict old-version admissions"
         );
     }

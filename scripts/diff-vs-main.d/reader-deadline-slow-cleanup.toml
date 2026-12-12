@@ -34,8 +34,8 @@ metrics_listen = "127.0.0.1:{port2}"
 """
 
 [[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=713 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=921 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=897 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=689 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=681 accounted_bytes=2068 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=897 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=889 accounted_bytes=2532 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
 
 [[step]]
 name = "initial"

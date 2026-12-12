@@ -15,6 +15,10 @@ listen = "127.0.0.1:{port}"
 public_url = "http://127.0.0.1:{port}/mcp"
 """
 
+[[expect]]
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=679 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=895 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=887 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
+
 [[step]]
 name = "initial"
 input = { epoch = 1, content = [[

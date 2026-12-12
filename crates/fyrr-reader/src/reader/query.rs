@@ -31,7 +31,7 @@ impl PreparedReader {
         self.current
             .filter
             .as_ref()
-            .map_or(&self.admission.eligible, |filter| &filter.eligible)
+            .map_or(self.rows.eligible(), |filter| &filter.eligible)
     }
     pub(crate) fn request_predicate(&self) -> Result<String> {
         Ok(self.with_request_filter(&self.admission_predicate()?))
@@ -604,7 +604,7 @@ impl PreparedReader {
         // a request without text has no lexical lane to check them for.
         let fuzzy = text.fuzzy.is_some() && args.has_text();
         let rights = (fuzzy && !self.every_content_row().await).then(|| FuzzyRights {
-            rows: &self.admission.eligible,
+            rows: self.rows.eligible(),
             predicate: lexical_predicates.map(|(_, grant)| grant),
             checks: std::sync::atomic::AtomicUsize::new(FUZZY_CHECKS),
         });

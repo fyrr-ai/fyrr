@@ -165,8 +165,8 @@ impl ParkedEmbedding {
         let mut reader = PreparedReader::open(&config).await.unwrap();
         reader.prewarm().await.unwrap();
         let probe_row = reader
-            .admission
-            .eligible
+            .rows
+            .eligible()
             .iter_addrs()
             .unwrap()
             .next()

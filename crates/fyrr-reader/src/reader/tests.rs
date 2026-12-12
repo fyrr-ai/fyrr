@@ -2218,11 +2218,13 @@ impl PreparedReader {
         });
         self.scope.resolve(principal);
         self.scope.admitted(self.head.identity.clone());
-        self.admission = Arc::new(Admission {
-            eligible: Arc::new(eligible),
-            ..Admission::nothing()
-        });
-        self.rows_admitted = true;
+        self.rows = RowSelection::Complete {
+            admission: Arc::new(Admission {
+                eligible: Arc::new(eligible),
+                ..Admission::nothing()
+            }),
+            maps_enabled: false,
+        };
     }
 }
 
@@ -2288,9 +2290,10 @@ async fn synthetic_reader_in(
         identity_cache: Default::default(),
         scope: scope::RequestScope::new(false),
         admission_cache: Arc::default(),
-        admission: Arc::new(Admission::nothing()),
-        rows_admitted: true,
-        maps_enabled: false,
+        rows: RowSelection::Complete {
+            admission: Arc::new(Admission::nothing()),
+            maps_enabled: false,
+        },
         fallback_probes: 0,
         vector_roots: Arc::default(),
         mirror,
@@ -2342,10 +2345,14 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         .unwrap();
         Arc::new(cell)
     };
-    reader.admission = Arc::new(Admission {
-        maps: Some(Vec::new()),
-        ..Admission::nothing()
-    });
+    let selection = |maps, maps_enabled| RowSelection::Complete {
+        admission: Arc::new(Admission {
+            maps,
+            ..Admission::nothing()
+        }),
+        maps_enabled,
+    };
+    reader.rows = selection(Some(Vec::new()), false);
     reader.vector_roots = empty_roots();
     let plan =
         super::dense::FilterPlan::new(&[], 0, 16, 40, 8, fyrr_core::config::DenseElement::F32, 1);
@@ -2359,11 +2366,11 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
         ReaderError::PartitionMapUnavailable
     );
     // Enabling maps with the same matching roots succeeds (control).
-    reader.maps_enabled = true;
+    reader.rows = selection(Some(Vec::new()), true);
     assert!(reader.candidates(&[1.0; 8], 10, 40, &plan).await.is_ok());
 
     // `maps` is missing while `maps_enabled` and roots are ready.
-    reader.admission = Arc::new(Admission::nothing());
+    reader.rows = selection(None, true);
     assert_eq!(
         reader
             .candidates(&[1.0; 8], 10, 40, &plan)
@@ -2373,15 +2380,15 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     );
 
     // Vector roots opened, but segment count disagrees with maps.
-    reader.admission = Arc::new(Admission {
-        maps: Some(vec![PartitionMap {
+    reader.rows = selection(
+        Some(vec![PartitionMap {
             segment: "missing".into(),
             admitted: vec![1],
             indexed_rows: 1,
             foreign: false,
         }]),
-        ..Admission::nothing()
-    });
+        true,
+    );
     assert_eq!(
         reader
             .candidates(&[1.0; 8], 10, 40, &plan)
@@ -2391,10 +2398,7 @@ async fn unavailable_partition_maps_return_partition_map_unavailable() {
     );
 
     // Maps present, but vector roots are not opened yet.
-    reader.admission = Arc::new(Admission {
-        maps: Some(Vec::new()),
-        ..Admission::nothing()
-    });
+    reader.rows = selection(Some(Vec::new()), true);
     reader.vector_roots = Arc::new(tokio::sync::OnceCell::new());
     assert_eq!(
         reader
@@ -2533,10 +2537,13 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
     assert!(reader.current.filter.as_ref().unwrap().masked);
 
     // Non-empty admission with an empty filter selection also short-circuits.
-    reader.admission = Arc::new(Admission {
-        eligible: Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]))),
-        ..Admission::nothing()
-    });
+    reader.rows = RowSelection::Complete {
+        admission: Arc::new(Admission {
+            eligible: Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]))),
+            ..Admission::nothing()
+        }),
+        maps_enabled: false,
+    };
     reader.current.filter = Some(FilterSelection {
         predicate: "plain = 'none'".into(),
         eligible: Arc::new(RowAddrMask::allow_nothing()),
@@ -2728,7 +2735,10 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         pool.clone(),
     )
     .await;
-    reader.maps_enabled = true;
+    reader.rows = RowSelection::Complete {
+        admission: reader.admission().clone(),
+        maps_enabled: true,
+    };
     reader.generation_state = GenerationState::Serving;
     let cold_pages = usize::try_from(
         PreparationReservation::cold_bytes(&reader.config, &underestimated, 1)
@@ -2743,14 +2753,14 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
 
     // Sibling shares the same `vector_roots` cell and reservation.
     let mut sibling = reader.request();
-    sibling.maps_enabled = true;
+    assert!(sibling.rows.maps_enabled());
     assert!(Arc::ptr_eq(&reader.vector_roots, &sibling.vector_roots));
 
     let warm = reader.settle_roots().await.unwrap();
     assert!(!warm);
     assert!(!reader.preparation_reservation.warm());
     assert_eq!(reader.generation_state, GenerationState::Cold);
-    assert!(!reader.maps_enabled);
+    assert!(!reader.rows.maps_enabled());
     assert!(
         matches!(sibling.vector_roots.get(), Some(None)),
         "over-budget roots must not be published to sibling workers"
@@ -2765,6 +2775,6 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
         "sibling still reports the transition to Cold for scheduler readiness"
     );
     assert_eq!(sibling.generation_state, GenerationState::Cold);
-    assert!(!sibling.maps_enabled);
+    assert!(!sibling.rows.maps_enabled());
     assert!(!sibling.release_unreserved_roots());
 }

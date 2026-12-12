@@ -153,7 +153,7 @@ async fn reference_rows(
         .filter(&reader.request_predicate().unwrap())
         .unwrap()
         .prefilter(true)
-        .with_row_id_prefilter(reader.admission.eligible.as_ref().clone());
+        .with_row_id_prefilter(reader.rows.eligible().as_ref().clone());
     scan.project(&["root_id", "_distance"]).unwrap();
     let batch = scan.try_into_batch().await.unwrap();
     let distances = batch

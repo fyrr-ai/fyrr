@@ -298,7 +298,7 @@ impl TestHooks {
             probe.observations.push(AdmissionObservation {
                 before_cleanup,
                 head: reader.head.clone(),
-                selected: reader.admission.eligible.selected(probe.row),
+                selected: reader.rows.eligible().selected(probe.row),
             });
         }
     }

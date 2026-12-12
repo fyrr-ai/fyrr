@@ -119,13 +119,7 @@ pub struct PreparedReader {
     pub(crate) identity_cache: crate::storage::ArtifactCache<IndexedIdentity>,
     scope: scope::RequestScope,
     pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
-    /// The binding's admission, shared with the subject cache.
-    pub(crate) admission: Arc<Admission>,
-    /// Whether `admission` is the one of the certified grant. While it is not,
-    /// `admission` is empty or holds the page of the last listing.
-    rows_admitted: bool,
-    /// Whether this reader may route by the admission's partition maps.
-    maps_enabled: bool,
+    pub(crate) rows: RowSelection,
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
     // share these publication-bound roots; admissions are immutable and shared.
@@ -310,11 +304,12 @@ mod report;
 mod verification;
 
 pub(crate) use crate::retrieval::{SelectedHit, select_hits};
+use authorization::RowSelection;
 pub(crate) use authorization::{
-    AUTHORIZATION_CACHE_MAX_BYTES, Admission, AuthorizationCache, ContentRows, PartitionMap,
+    AUTHORIZATION_CACHE_MAX_BYTES, AuthorizationCache, ContentRows, PartitionMap,
 };
 #[cfg(test)]
-use authorization::{AuthorizationCacheKey, CachedAdmission};
+use authorization::{Admission, AuthorizationCacheKey, CachedAdmission};
 pub(crate) use recall::RecallSample;
 #[cfg(test)]
 use recall::recall_at_k;

@@ -392,6 +392,7 @@ impl PreparedReader {
         if wanted == 0 {
             return Ok((Vec::new(), false));
         }
+        let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
         let mut shortlist = k * RESCORE_INITIAL;
         if self.config.namespace.settings.dense_rq_bits == 1 {
             // One-bit distances rank a growing pool less precisely. Grow the exact
@@ -399,7 +400,7 @@ impl PreparedReader {
             // depth that the tie expansion could already reach. An index whose partitions follow its
             // rows inspects a small share of them; one with few partitions inspects
             // them all.
-            let inspected = self.admission.maps.as_deref().map_or(eligible, |maps| {
+            let inspected = admission.maps.as_deref().map_or(eligible, |maps| {
                 let probed: u64 = maps
                     .iter()
                     .map(|map| map.inspected_rows(self.config.reader.nprobes))
@@ -411,7 +412,7 @@ impl PreparedReader {
         // An unfiltered request and the authorization mask always use the
         // index. A filter does so when probing reads fewer bytes than the
         // exact scan of its selection, and then probes further.
-        let plan = match (&self.current.filter, self.admission.maps.as_deref()) {
+        let plan = match (&self.current.filter, admission.maps.as_deref()) {
             (None, _) => FilterPlan::UNFILTERED,
             (Some(_), None) => FilterPlan::EXACT,
             (Some(_), Some(maps)) => FilterPlan::new(
@@ -424,7 +425,7 @@ impl PreparedReader {
                 self.config.namespace.settings.dense_rq_bits,
             ),
         };
-        let indexed = self.maps_enabled && plan.indexed && !exact;
+        let indexed = self.rows.maps_enabled() && plan.indexed && !exact;
         loop {
             let before = self.mirror.counters();
             let start = Instant::now();
@@ -502,7 +503,7 @@ impl PreparedReader {
             }
             self.stage(telemetry, "dense_refinement", refine_start, refine_counters);
             telemetry.unindexed_rows_scanned +=
-                selected_unindexed(&self.admission.unindexed, self.selected_rows());
+                selected_unindexed(&admission.unindexed, self.selected_rows());
             return Ok((rows, by_index));
         }
     }
@@ -743,12 +744,14 @@ impl PreparedReader {
         ));
         let mut candidates = std::collections::HashMap::<u64, f32>::new();
         let metric = self.config.namespace.settings.dense_metric;
-        let maps = self
-            .admission
-            .maps
-            .as_deref()
-            .filter(|_| self.maps_enabled)
-            .ok_or(PartitionMapUnavailable)?;
+        let RowSelection::Complete {
+            admission,
+            maps_enabled: true,
+        } = &self.rows
+        else {
+            return Err(PartitionMapUnavailable);
+        };
+        let maps = admission.maps.as_deref().ok_or(PartitionMapUnavailable)?;
         let roots = self
             .vector_roots
             .get()
@@ -904,7 +907,7 @@ impl PreparedReader {
         let found = !ranked.is_empty();
         let mut result: BTreeSet<_> = ranked.into_iter().map(|(id, _)| id).collect();
         result.extend(
-            self.admission
+            admission
                 .unindexed
                 .row_addrs()
                 .into_iter()

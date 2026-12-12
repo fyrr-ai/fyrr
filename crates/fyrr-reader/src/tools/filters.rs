@@ -516,8 +516,7 @@ impl PreparedReader {
         let predicate = format!("({}) AND ({filter})", self.admission_predicate()?);
         #[cfg(test)]
         self.test_hooks.filter_scan.wait_once().await;
-        let allowed =
-            Self::filter_rows(&self.dataset, &predicate, &self.admission.eligible).await?;
+        let allowed = Self::filter_rows(&self.dataset, &predicate, self.rows.eligible()).await?;
         Ok(FilterSelection {
             predicate: filter,
             eligible: std::sync::Arc::new(RowAddrMask::from_allowed(allowed)),
@@ -830,7 +829,7 @@ impl PreparedReader {
         // The offset counts documents, not rows: a connector document has
         // several records.
         let selected: Vec<Candidate> = page.kept.into_values().skip(offset).collect();
-        self.admit_page(selected.iter().map(|row| row.row_id).collect());
+        self.admit_page(selected.iter().map(|row| row.row_id));
         self.hydrate_selected(
             selected
                 .into_iter()

@@ -67,7 +67,7 @@ async fn filtered_ann_on_storage() {
     // (2 KiB) against one stored vector per selected row. Every selection
     // below holds at least 400 rows at k <= 10, so each one takes the index,
     // except (f), whose larger k makes the exact scan cheaper.
-    match reader.admission.eligible.max_len() {
+    match reader.rows.eligible().max_len() {
         // Every grant: 2000 allowed, 2000 denied, 401 correlated rows.
         Some(4401) => {
             // A filter that matches every row ranks as the unfiltered request
@@ -91,7 +91,7 @@ async fn filtered_ann_on_storage() {
                 .await
                 .unwrap();
             assert_eq!(selected.hits, unfiltered.hits);
-            assert_eq!(reader.admission.eligible.max_len(), Some(4401));
+            assert_eq!(reader.rows.eligible().max_len(), Some(4401));
             assert!(reader.current.filter.is_none());
             // (a) 2000 selected rows use the index at any nprobes and return
             // only filtered, authorized rows.
