@@ -633,7 +633,8 @@ impl PreparedReader {
         rights: Option<&FuzzyRights<'_>>,
         candidates: usize,
     ) -> Result<(Vec<Candidate>, u64, u64)> {
-        if eligible.max_len().unwrap_or(0) == 0 {
+        let eligible_count = eligible.max_len().unwrap_or(0);
+        if eligible_count == 0 {
             return Ok((Vec::new(), 0, 0));
         }
         let text_query = text.query(dataset, rights, query).await?;
@@ -644,9 +645,17 @@ impl PreparedReader {
             .max(candidates + 1);
         // One lookahead is sufficient when the cutoff is strictly above its lookahead.
         // Lance's top-k does not resolve equal scores by our logical key.
-        let mut requested = limit + 1;
+        let mut window = limit + 1;
         let mut fetched = 0;
+        let mut rows = Vec::<(u64, f32)>::new();
         loop {
+            // A full page can contain only elements of one array. Keep each
+            // row's best score and spend the rest of the window on unseen rows.
+            let requested = window - rows.len();
+            let mut remaining = eligible.clone();
+            if !rows.is_empty() {
+                remaining = remaining.also_block(rows.iter().map(|row| row.0).collect());
+            }
             let mut scan = dataset.scan();
             scan.project::<&str>(&[]).map_err(|_| IncompatibleIndex)?;
             // The mask narrows top-k. Flat tail/overlay scoring of several attributes
@@ -656,7 +665,7 @@ impl PreparedReader {
                 scan.filter(predicate).map_err(|_| IncompatibleIndex)?;
             }
             scan.prefilter(true)
-                .with_row_id_prefilter(eligible.clone())
+                .with_row_id_prefilter(remaining)
                 .with_row_id();
             scan.full_text_search(
                 FullTextSearchQuery::new_query(text_query.clone()).limit(Some(requested as i64)),
@@ -667,7 +676,7 @@ impl PreparedReader {
                 .await
                 .map_err(|_| Self::scan_failed(&scan))?;
             let scores = column::<Float32Array>(&batch, "_score", SearchResultInvalid)?;
-            let mut rows = Vec::with_capacity(batch.num_rows());
+            rows.reserve_exact(batch.num_rows());
             for (id, score) in ids(&batch)?.values().iter().zip(scores.values()) {
                 if !eligible.selected(*id) {
                     return Err(AuthorizationUnavailable);
@@ -678,24 +687,22 @@ impl PreparedReader {
                 rows.push((*id, *score));
             }
             rows.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
-            fetched += rows.len() as u64;
-            let saturated = rows.len() == requested;
+            fetched += batch.num_rows() as u64;
+            let saturated = batch.num_rows() == requested;
             let cutoff = rows.last().map(|row| row.1);
-            // The best element ranks a row. An array indexed per element returns
-            // a row once for each element that matches, and the fetch is bounded:
-            // one row of more matching elements than `fetch_bound` fills it, and
-            // the rows after it are lost.
-            // shortcut: no refill beyond `fetch_bound`, which the memory claim of
-            // a request covers; the bound is reported as `lexical_tie_bound_hits`.
-            // Lift it with a claim for a larger fetch when arrays of thousands of
-            // matching elements are common.
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row.0));
+            // Once every eligible row has a score, even a full page is complete.
             let unresolved = saturated
+                && (rows.len() as u64) < eligible_count
                 && (rows.len() <= limit
                     || cutoff.is_some_and(|cutoff| rows[limit - 1].1.total_cmp(&cutoff).is_eq()));
-            if unresolved && requested != fetch_bound {
-                requested = (requested * 4).min(fetch_bound);
+            if unresolved && window != fetch_bound {
+                // A plain tie without repeated rows needs no exclusion mask.
+                if requested == window && rows.len() == window {
+                    rows.clear();
+                }
+                window = (window * 4).min(fetch_bound);
                 continue;
             }
             // Only rows at or above the cutoff need document keys. Include every

@@ -1,0 +1,94 @@
+# The first 201 element hits all belong to a. A refill must reach b, skip
+# the denied row, and keep a's best score without reading its elements twice.
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[[identity.api_keys]]
+name = "reader"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port1}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "write arrays"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { tags = { array = "string" } }, attribute_indexes = { tags = { full_text = true } } }, upserts = [
+  { id = "a", text = "one", vector = { "$vector" = 0 }, readers = ["grp:allow"], tags = [
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+    "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj", "čaj",
+  ] },
+  { id = "b", text = "two", vector = { "$vector" = 1 }, readers = ["grp:allow"], tags = ["čaj s mlékem"] },
+  { id = "c", text = "three", vector = { "$vector" = 2 }, readers = ["grp:deny"], tags = ["čaj"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+port = 2
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "rank arrays"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj", query_attributes = [{ attribute = "tags" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
+
+[[expect]]
+match = '^rank arrays \| answer\.metadata\.telemetry\.lexical_candidates_fetched: 412 -> 202$'
+why = "The refill skips the 210 elements of a and fetches only b."
+
+[[expect]]
+match = '^write arrays \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (1 -> 2|2 -> 1)|requests by kind GET dataset\.lance: (91 -> 92|92 -> 91))$'
+why = "The writer reads auxiliary.idx once or twice during setup, also when comparing 006e139cb with itself. All reader requests are compared."

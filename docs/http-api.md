@@ -521,12 +521,12 @@ Lance takes no query over such an index and one of a whole value together, so
 an array next to another attribute is `invalid_argument` until a newer Lance
 allows it.
 
-A known limit of an array: the text lane fetches at most about 20 elements for
-each of its 200 candidates (4,096 in all), and a row appears
-once for each element that matches. A document with more matching elements than
-that fills the fetch, and the documents after it are missing from the answer
-although they belong in it. The answer reports it as `telemetry.lexical_tie_bound_hits`. Keep the elements that can match a query few,
-or rank by an attribute that holds one value per document.
+If one array fills the first fetch, the next fetch skips that row and keeps
+its best score. The text lane makes at most four fetches for 200 candidates.
+The largest window holds 4,096 entries, including the rows already kept.
+If several large arrays or equal scores exhaust all four fetches, some
+matches may still be missing. The response reports this in
+`telemetry.lexical_tie_bound_hits`.
 
 ```sh
 curl https://fyrr.example.com/v1/namespaces/main/query \

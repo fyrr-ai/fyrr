@@ -1154,7 +1154,7 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     // `d` matches every ranking best but the caller may not read it. No text
     // holds the query: only the attributes do.
     let rows = [
-        ("a", "alpha", "beta", json!(vec!["alpha"; 300]), "usr:x"),
+        ("a", "alpha", "beta", json!(vec!["alpha"; 4097]), "usr:x"),
         (
             "b",
             "beta",
@@ -1280,11 +1280,8 @@ async fn identity_write_api_ranks_a_text_query_by_several_full_text_attributes_o
     // "beta": no element of `a` or `c` holds both, `b` has one that does.
     let tags = json!([{"attribute": "tags"}]);
     assert_eq!(lexical("alpha beta", tags.clone(), "all").await, ["b"]);
-    // A document with several matching elements is one candidate. `a` has 300
-    // elements that outscore every one of `b` and `c`: more than a first fetch
-    // for 200 candidates holds, and within the bound of the fetch (4,096), so
-    // the refill finds all three documents, `a` and then `b`, whose best element
-    // outscores that of `c`.
+    // Even the largest fetch (4,096 elements) fits only matches from `a`.
+    // The refill must skip it and rank `b` above `c` by its best element.
     assert_eq!(lexical("alpha", tags.clone(), "any").await, ["a", "b", "c"]);
     // `contains` takes an array the same way.
     let contained = ask(
