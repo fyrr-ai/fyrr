@@ -4,7 +4,7 @@ use crate::lease::LeaseGuard;
 use crate::maintenance::Due;
 use crate::prepare::{chunk_identity, put_immutable, store_params};
 use crate::{Result, WriterError};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use fyrr_core::config::{Config, ProcessEnvironment};
 use fyrr_core::connector::SyncKind;
 use fyrr_core::envelope::*;
@@ -422,6 +422,9 @@ async fn drain(
     }
 }
 
+/// Transactions of a commit's lineage that `verify_lineage` reads at once.
+const LINEAGE_READS: usize = 8;
+
 async fn verify_lineage(dataset: &Dataset, lineage: &CommitLineage) -> Result<()> {
     if dataset.latest_version_id().await? != dataset.version().version {
         return Err(WriterError::ForeignLineage);
@@ -429,13 +432,22 @@ async fn verify_lineage(dataset: &Dataset, lineage: &CommitLineage) -> Result<()
     let mut previous = lineage
         .recovery_version
         .map_or(lineage.base_version, |v| v - 1);
-    for (position, recorded) in lineage.transactions.iter().enumerate() {
-        let tx = dataset
-            .read_version_transaction(recorded.version)
-            .await?
-            .transaction
-            .ok_or(WriterError::ForeignLineage)?;
-        if tx.uuid != recorded.transaction_id || tx.read_version != previous {
+    // Read several at a time and judged in their order, so the first that
+    // fails, by a read or by its contents, decides as when read one by one.
+    let recorded: Vec<(u64, String)> = lineage
+        .transactions
+        .iter()
+        .map(|t| (t.version, t.transaction_id.clone()))
+        .collect();
+    let mut reads = futures::stream::iter(recorded)
+        .map(|(version, id)| async move {
+            (version, id, dataset.read_version_transaction(version).await)
+        })
+        .buffered(LINEAGE_READS)
+        .enumerate();
+    while let Some((position, (version, transaction_id, read))) = reads.next().await {
+        let tx = read?.transaction.ok_or(WriterError::ForeignLineage)?;
+        if tx.uuid != transaction_id || tx.read_version != previous {
             return Err(WriterError::ForeignLineage);
         }
         if position == 0
@@ -444,7 +456,7 @@ async fn verify_lineage(dataset: &Dataset, lineage: &CommitLineage) -> Result<()
         {
             return Err(WriterError::ForeignLineage);
         }
-        previous = recorded.version;
+        previous = version;
     }
     Ok(())
 }
@@ -1297,6 +1309,82 @@ mod chain_tests {
         );
 
         lease.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod lineage_tests {
+    use super::*;
+    use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    /// The transactions of a lineage are read together and judged in their
+    /// order: a recorded transaction that is not the dataset's fails the
+    /// lineage as foreign even when a later one cannot be read at all.
+    #[tokio::test]
+    async fn verify_lineage_judges_its_transactions_in_order() {
+        let root = std::env::temp_dir().join(format!(
+            "fyrr-lineage-order-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_nanos_opt().unwrap()
+        ));
+        let uri = root.join("dataset.lance");
+        let uri = uri.to_str().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let batch = |id: &str| {
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![id]))])
+                .unwrap()
+        };
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch("a"))], schema.clone()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        for id in ["b", "c"] {
+            dataset
+                .append(
+                    RecordBatchIterator::new([Ok(batch(id))], schema.clone()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let dataset = &dataset;
+        let recorded = |version: u64| async move {
+            LineageTransaction {
+                version,
+                transaction_id: dataset
+                    .read_version_transaction(version)
+                    .await
+                    .unwrap()
+                    .transaction
+                    .unwrap()
+                    .uuid,
+            }
+        };
+        let mut lineage = CommitLineage {
+            holder: "holder".into(),
+            epoch: 1,
+            base_version: 1,
+            recovery_version: None,
+            transactions: vec![recorded(2).await, recorded(3).await],
+        };
+        assert_eq!(verify_lineage(dataset, &lineage).await, Ok(()));
+        lineage.transactions[0].transaction_id = "another".into();
+        lineage.transactions[1].version = 9;
+        assert_eq!(
+            verify_lineage(dataset, &lineage).await,
+            Err(WriterError::ForeignLineage)
+        );
+        lineage.transactions[0] = recorded(2).await;
+        assert!(matches!(
+            verify_lineage(dataset, &lineage).await,
+            Err(WriterError::Storage(_))
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
