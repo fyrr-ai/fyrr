@@ -480,7 +480,8 @@ async fn rerank_inner(
     // Account decoded text, escaped JSON and provider scratch through the serving pool.
     let scratch = ranked.iter().filter(|rows| !rows.is_empty()).count() * MAX_TEXT_BYTES * 8;
     let claim = reader
-        .preparation_budget
+        .namespace
+        .budget
         .permits
         .clone()
         .try_acquire_many_owned(crate::generation::pages(scratch));
@@ -522,9 +523,9 @@ async fn rerank_inner(
             // Reserve in query order; authorization is rechecked by the body
             // stream after connection setup, not before the HTTP dispatch.
             let store = reader.control_store.clone();
-            let root = reader.control_root.clone();
+            let root = reader.namespace.control_root.clone();
             let admitted = reader.head.clone();
-            let heads = reader.head_cache.clone();
+            let heads = reader.namespace.head_cache.clone();
             let config_snapshot = reader.config.clone();
             let grant = request_grant.clone();
             let refused = refused_admission.clone();
@@ -782,8 +783,9 @@ mod api_key_tests {
         });
         let store: Arc<dyn ObjectStore> = Arc::new(hooked);
         reader.control_store = store.clone();
-        reader.control_root = root.clone();
-        reader.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
+        let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
+        namespace.control_root = root.clone();
+        namespace.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
 
         let hash = format!("key:{}", "3".repeat(64));
         let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(

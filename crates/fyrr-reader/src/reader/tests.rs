@@ -2261,7 +2261,8 @@ async fn synthetic_reader_in(
     ))));
     let mirror = MirrorStore::new(scratch.join("mirror"), mirror_max_bytes).unwrap();
     mirror.bind_dataset(dataset_uri).unwrap();
-    let mirror = Arc::new(mirror.for_publication(&manifest));
+    let dataset_mirror = mirror;
+    let mirror = Arc::new(dataset_mirror.for_publication(&manifest));
     let mirror_pin = mirror.pin().await.unwrap();
     let preparation_budget = crate::generation::MemoryPool {
         cap: pool.available_permits() as u64 * crate::generation::PAGE_BYTES,
@@ -2279,17 +2280,24 @@ async fn synthetic_reader_in(
         current: RequestState::default(),
         shared: PublicationResources::new(dataset.clone(), indexes, mirror_pin, native_session),
         config: config.clone(),
-        process_config: config.clone(),
+        namespace: Arc::new(NamespaceResources {
+            config: config.clone(),
+            mirror: dataset_mirror,
+            budget: preparation_budget,
+            control_backend: store.clone(),
+            control_store: store.clone(),
+            control_root: Path::default(),
+            head_cache: HeadCache::new(&config),
+            policy_cache: Default::default(),
+            identity_cache: Default::default(),
+            admission_cache: Arc::default(),
+        }),
         dataset,
         manifest,
         head,
-        head_cache: crate::storage::HeadCache::new(&config),
         policy,
-        policy_cache: Default::default(),
         identity,
-        identity_cache: Default::default(),
         scope: scope::RequestScope::new(false),
-        admission_cache: Arc::default(),
         rows: RowSelection::Complete {
             admission: Arc::new(Admission::nothing()),
             maps_enabled: false,
@@ -2299,13 +2307,10 @@ async fn synthetic_reader_in(
         mirror,
         generation_state: GenerationState::WarmReady,
         generation_id: Arc::new(()),
-        preparation_budget,
         preparation_reservation,
         reranker: None,
         query_embeddings,
-        control_store: store.clone(),
-        control_backend: store,
-        control_root: Path::default(),
+        control_store: store,
     }
 }
 
@@ -2492,7 +2497,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         );
     }
     let mut reader = synthetic_reader(&scratch, dataset, indexes, manifest, 2).await;
-    reader.preparation_budget = contains_pool(0);
+    Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool(0);
 
     let cond = |attribute: &str, all: Option<&str>| Contains {
         attribute: attribute.into(),
@@ -2561,7 +2566,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
 
     // When an intermediate `contains` narrows the mask to 0 rows, later
     // `contains` and `phrase` conditions short-circuit without opening their indexes.
-    reader.preparation_budget = contains_pool(32 << 20);
+    Arc::get_mut(&mut reader.namespace).unwrap().budget = contains_pool(32 << 20);
     reader.current.filter = None;
     reader
         .apply_contains(

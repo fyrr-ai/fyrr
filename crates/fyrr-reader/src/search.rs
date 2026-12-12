@@ -73,19 +73,24 @@ impl lance_index::prefilter::FilterLoader for RowAdmission {
     }
 }
 
-// Shared host resources: the namespace's control store and root, one
-// session/cache envelope, mirror and process caches.
-type SharedReaderResources = (
-    (Arc<dyn object_store::ObjectStore>, Path),
-    std::sync::Weak<NativeSession>,
-    Arc<MirrorStore>,
-    Arc<std::sync::Mutex<AuthorizationCache>>,
-    Arc<embedding::QueryEmbeddings>,
-    crate::storage::ArtifactCache<PolicyArtifact>,
-    crate::storage::ArtifactCache<IndexedIdentity>,
-    crate::storage::HeadCache,
-    ServingHead,
-);
+/// Shared by every publication of one open namespace. This mirror is bound
+/// to the dataset only. Each publication adds its own file checks, and each
+/// request gets independent I/O counters.
+#[derive(Debug)]
+pub(crate) struct NamespaceResources {
+    /// Each publication overlays its own settings on this configuration.
+    pub(crate) config: Arc<Config>,
+    pub(crate) budget: MemoryPool,
+    pub(crate) mirror: MirrorStore,
+    pub(crate) control_backend: Arc<dyn object_store::ObjectStore>,
+    /// For opens and version checks. Workers wrap the backend with their own counters.
+    pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
+    pub(crate) control_root: Path,
+    pub(crate) head_cache: HeadCache,
+    pub(crate) policy_cache: ArtifactCache<PolicyArtifact>,
+    pub(crate) identity_cache: ArtifactCache<IndexedIdentity>,
+    pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
+}
 
 /// The SQL predicate and mask belong to one completed request-filter scan.
 #[derive(Clone, Debug)]
@@ -107,18 +112,13 @@ pub struct PreparedReader {
     pub(crate) test_hooks: Arc<crate::serve::TestHooks>,
     /// The configuration with the namespace's own settings.
     pub(crate) config: Arc<Config>,
-    /// The process configuration they were laid over; every reopen starts from it.
-    pub(crate) process_config: Arc<Config>,
+    pub(crate) namespace: Arc<NamespaceResources>,
     pub(crate) dataset: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
     pub(crate) head: ServingHead,
-    pub(crate) head_cache: crate::storage::HeadCache,
     policy: Arc<PolicyArtifact>,
-    pub(crate) policy_cache: crate::storage::ArtifactCache<PolicyArtifact>,
     identity: Arc<IndexedIdentity>,
-    pub(crate) identity_cache: crate::storage::ArtifactCache<IndexedIdentity>,
     scope: scope::RequestScope,
-    pub(crate) admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
     pub(crate) rows: RowSelection,
     fallback_probes: usize,
     // Native v2 reconstruction allocates scratch per root. Subjects and workers
@@ -129,13 +129,10 @@ pub struct PreparedReader {
     pub(crate) shared: Arc<PublicationResources>,
     pub(crate) generation_state: GenerationState,
     pub(crate) generation_id: Arc<()>,
-    pub(crate) preparation_budget: crate::generation::MemoryPool,
     pub(crate) preparation_reservation: Arc<PreparationReservation>,
     pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
     pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
     pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
-    pub(crate) control_backend: Arc<dyn object_store::ObjectStore>,
-    pub(crate) control_root: Path,
     pub(crate) current: RequestState,
 }
 

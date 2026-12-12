@@ -1,6 +1,24 @@
 use super::*;
 
+impl NamespaceResources {
+    pub(crate) async fn fresh_head(&self) -> Result<Arc<ServingHead>> {
+        Ok(self
+            .head_cache
+            .read_fresh(self.control_store.as_ref(), &self.control_root)
+            .await?)
+    }
+}
+
 impl PreparedReader {
+    /// Charge the read to this worker, including a background warming copy.
+    pub(crate) async fn fresh_head(&self) -> Result<Arc<ServingHead>> {
+        Ok(self
+            .namespace
+            .head_cache
+            .read_fresh(self.control_store.as_ref(), &self.namespace.control_root)
+            .await?)
+    }
+
     pub async fn open(config: &Config) -> Result<Self> {
         let budget = PreparationReservation::pool(config)?;
         Self::open_in(config, budget, AUTHORIZATION_CACHE_MAX_BYTES, None).await
@@ -29,7 +47,38 @@ impl PreparedReader {
         authorization_bytes: usize,
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let reader = Self::open_shared(config, None, budget, authorization_bytes, mirror).await?;
+        let options = Self::storage_options(config)?;
+        let (control_backend, control_root) = namespace_store(config)?;
+        let directory = match mirror {
+            Some(directory) => directory,
+            None => {
+                let directory = Self::mirror_dataset_directory(config)?;
+                if let Some(root) = directory.parent() {
+                    MirrorStore::private_directory(root).map_err(|_| StorageUnavailable)?;
+                }
+                directory
+            }
+        };
+        let mirror = MirrorStore::new(directory, config.reader.mirror_max_bytes)?;
+        mirror.bind_dataset(&dataset_uri(config))?;
+        let namespace = Arc::new(NamespaceResources {
+            config: Arc::new(config.clone()),
+            budget,
+            control_store: mirror.wrap("control", control_backend.clone()),
+            mirror,
+            control_backend,
+            control_root,
+            admission_cache: Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
+                authorization_bytes,
+            ))),
+            policy_cache: Default::default(),
+            identity_cache: Default::default(),
+            head_cache: HeadCache::new(config),
+        });
+        let head = namespace.fresh_head().await?;
+        let reader =
+            Self::open_publication(namespace, options, Arc::unwrap_or_clone(head), None, None)
+                .await?;
         reader.report_cache_degradation(false);
         Ok(reader)
     }
@@ -45,99 +94,47 @@ impl PreparedReader {
             ));
         }
     }
-    pub(crate) async fn open_shared(
-        config: &Config,
-        shared: Option<SharedReaderResources>,
-        preparation_budget: MemoryPool,
-        authorization_bytes: usize,
-        mirror_directory: Option<std::path::PathBuf>,
-    ) -> Result<Self> {
-        let options = config
+    fn storage_options(config: &Config) -> Result<fyrr_core::config::StorageOptions> {
+        config
             .storage
             .object_store_options(&ProcessEnvironment)
-            .map_err(|_| StorageConfigurationInvalid)?;
-        let (
-            (control_backend, root),
-            shared_session,
-            mirror,
-            admission_cache,
-            query_embeddings,
-            policy_cache,
-            identity_cache,
-            head_cache,
-            head,
-        ) = if let Some((
-            control,
-            session,
-            mirror,
-            cache,
-            queries,
-            policies,
-            identities,
-            heads,
-            head,
-        )) = shared
-        {
-            (
-                control,
-                session.upgrade(),
-                mirror,
-                cache,
-                Some(queries),
-                policies,
-                identities,
-                heads,
-                Some(head),
-            )
-        } else {
-            (
-                namespace_store(config)?,
-                None,
-                Arc::new(MirrorStore::new(
-                    match mirror_directory {
-                        Some(directory) => directory,
-                        // A directory of the namespace, in a private root.
-                        None => {
-                            let directory = Self::mirror_dataset_directory(config)?;
-                            if let Some(root) = directory.parent() {
-                                MirrorStore::private_directory(root)
-                                    .map_err(|_| StorageUnavailable)?;
-                            }
-                            directory
-                        }
-                    },
-                    config.reader.mirror_max_bytes,
-                )?),
-                Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
-                    authorization_bytes,
-                ))),
-                None,
-                Default::default(),
-                Default::default(),
-                crate::storage::HeadCache::new(config),
-                None,
-            )
-        };
-        mirror.bind_dataset(&dataset_uri(config))?;
-        let store = mirror.wrap("control", control_backend.clone());
-        // The generation's own head: requests of it never check an older one.
-        // A version check passes the head it decided on, so the open cannot
-        // read a namespace that replaced it since.
-        let head: ServingHead = match head {
-            Some(head) => head,
-            None => Arc::unwrap_or_clone(head_cache.read_fresh(store.as_ref(), &root).await?),
-        };
+            .map_err(|_| StorageConfigurationInvalid)
+    }
+
+    /// Use the exact head the version check decided on, even if a replacement
+    /// has appeared since. A drained generation need not keep its session alive.
+    pub(crate) async fn reopen(
+        namespace: Arc<NamespaceResources>,
+        head: ServingHead,
+        session: std::sync::Weak<NativeSession>,
+        queries: Arc<embedding::QueryEmbeddings>,
+    ) -> Result<Self> {
+        let options = Self::storage_options(&namespace.config)?;
+        Self::open_publication(namespace, options, head, session.upgrade(), Some(queries)).await
+    }
+
+    async fn open_publication(
+        namespace: Arc<NamespaceResources>,
+        options: fyrr_core::config::StorageOptions,
+        head: ServingHead,
+        shared_session: Option<Arc<NativeSession>>,
+        query_embeddings: Option<Arc<embedding::QueryEmbeddings>>,
+    ) -> Result<Self> {
+        let config = &namespace.config;
+        let store = &namespace.control_store;
+        let root = &namespace.control_root;
+        let preparation_budget = &namespace.budget;
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);
         }
         let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
         let (manifest, policy, identity) = Self::read_publication(
             store.as_ref(),
-            &root,
+            root,
             &head,
             pointer,
             config,
-            (&policy_cache, &identity_cache),
+            (&namespace.policy_cache, &namespace.identity_cache),
         )
         .await?;
         // The publication was built with the settings the namespace records.
@@ -146,7 +143,6 @@ impl PreparedReader {
         }
         // The namespace's own settings, not this process's file, define how it is read.
         // A namespace with a reranker needs this file's `[namespace.rerank]`.
-        let process_config = Arc::new(config.clone());
         let config = Arc::new(
             config
                 .with_settings(&policy.settings)
@@ -159,7 +155,7 @@ impl PreparedReader {
                 .spent
                 .query_embeddings(&config.embedding, preparation_budget.permits.clone())?,
         };
-        let mirror = Arc::new(mirror.for_publication(&manifest));
+        let mirror = Arc::new(namespace.mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
             Self::principal_tokens(&config, &identity, &policy, None)?;
         }
@@ -170,7 +166,7 @@ impl PreparedReader {
             if code != StorageUnavailable {
                 return code;
             }
-            match head_cache.read_fresh(store.as_ref(), &root).await {
+            match namespace.fresh_head().await {
                 Ok(latest)
                     if !Self::same_lineage(
                         &latest,
@@ -190,7 +186,7 @@ impl PreparedReader {
                 &manifest,
                 &mirror,
                 shared_session,
-                &preparation_budget,
+                preparation_budget,
                 options.clone(),
             )
             .await
@@ -219,30 +215,23 @@ impl PreparedReader {
             current: RequestState::default(),
             shared: PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
             config: config.clone(),
-            process_config,
+            control_store: store.clone(),
+            namespace,
             dataset,
             manifest: Arc::new(manifest),
             head,
             policy,
             identity,
-            policy_cache,
-            identity_cache,
-            head_cache,
             scope: scope::RequestScope::new(config.reader.http.is_some()),
-            admission_cache,
             rows: RowSelection::Pending,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
             vector_roots: Arc::default(),
             mirror,
             generation_state,
             generation_id: Arc::new(()),
-            preparation_budget,
             preparation_reservation,
             query_embeddings,
             reranker,
-            control_store: store,
-            control_backend,
-            control_root: root,
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
@@ -253,10 +242,7 @@ impl PreparedReader {
         // of the namespace it replaced. A newer publication of the same namespace
         // is for the next version check; the requests check their grants against
         // the head read here.
-        let latest = reader
-            .head_cache
-            .read_fresh(reader.control_store.as_ref(), &reader.control_root)
-            .await?;
+        let latest = reader.fresh_head().await?;
         if !Self::same_lineage(
             &latest,
             &reader.manifest.publication_id,
@@ -424,32 +410,25 @@ impl PreparedReader {
                     .unmirrored
                     .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
             ),
-            control_store: mirror.wrap("control", self.control_backend.clone()),
+            control_store: mirror.wrap("control", self.namespace.control_backend.clone()),
             mirror,
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
             config: self.config.clone(),
-            process_config: self.process_config.clone(),
+            namespace: self.namespace.clone(),
             manifest: self.manifest.clone(),
             head: self.head.clone(),
-            head_cache: self.head_cache.clone(),
             policy: self.policy.clone(),
-            policy_cache: self.policy_cache.clone(),
             identity: self.identity.clone(),
-            identity_cache: self.identity_cache.clone(),
             scope: self.scope.clone(),
-            admission_cache: self.admission_cache.clone(),
             rows: self.rows.for_request(),
             fallback_probes: self.fallback_probes,
             vector_roots: self.vector_roots.clone(),
             generation_state: self.generation_state,
             generation_id: self.generation_id.clone(),
-            preparation_budget: self.preparation_budget.clone(),
             preparation_reservation: self.preparation_reservation.clone(),
             reranker: self.reranker.clone(),
             query_embeddings: self.query_embeddings.clone(),
-            control_backend: self.control_backend.clone(),
-            control_root: self.control_root.clone(),
         }
     }
     /// Keeps what `finished`, a request of this generation, learned. A
@@ -525,10 +504,10 @@ impl PreparedReader {
             .collect::<Vec<_>>();
         let warmed = async {
             self.mirror
-                .prewarm(self.control_backend.clone(), &vector)
+                .prewarm(self.namespace.control_backend.clone(), &vector)
                 .await?;
             self.mirror
-                .prewarm(self.control_backend.clone(), &self.manifest.files)
+                .prewarm(self.namespace.control_backend.clone(), &self.manifest.files)
                 .await
         };
         tokio::select! {
@@ -578,7 +557,7 @@ impl PreparedReader {
                     .reader
                     .memory_max_bytes
                     .as_u64()
-                    .saturating_sub(self.preparation_budget.cap),
+                    .saturating_sub(self.namespace.budget.cap),
                 self.preparation_reservation.warm_bytes(),
                 needed,
             ),

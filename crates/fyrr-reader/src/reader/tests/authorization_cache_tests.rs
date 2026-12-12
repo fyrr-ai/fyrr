@@ -567,7 +567,7 @@ async fn maps_come_with_the_first_dense_search(
     reader: &PreparedReader,
     subject: &crate::auth::AuthenticatedSubject,
 ) {
-    let cache = &reader.admission_cache;
+    let cache = &reader.namespace.admission_cache;
     // The fixture's first document.
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let search =
@@ -877,7 +877,7 @@ async fn maps_come_with_the_first_dense_search(
         .mirror_path
         .map(|path| format!("{path}-flight-cancel"));
     let cold_reader = PreparedReader::open(&cold_cfg).await.unwrap();
-    let cold_cache = &cold_reader.admission_cache;
+    let cold_cache = &cold_reader.namespace.admission_cache;
     let cold_scan = &cold_reader.test_hooks.admission_scan;
     let cold_walk = &cold_reader.test_hooks.partition_walk;
     let (mut cold_slow, mut cold_quick) = (cold_reader.request(), cold_reader.request());
@@ -1108,7 +1108,10 @@ async fn a_walk_past_its_deadline_publishes_no_maps(
     subject: &crate::auth::AuthenticatedSubject,
 ) {
     let reader = PreparedReader::open(&over_http(config)).await.unwrap();
-    let (cache, hooks) = (reader.admission_cache.clone(), reader.test_hooks.clone());
+    let (cache, hooks) = (
+        reader.namespace.admission_cache.clone(),
+        reader.test_hooks.clone(),
+    );
     let vector: Vec<f32> = (0..1024).map(|d| ((d + 7) as f32).sin()).collect();
     let dense: QueryRequest =
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap();
@@ -1234,7 +1237,7 @@ async fn sub_query_stages_count_each_request_once(
 fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
     (
         reader.preparation_reservation.clone(),
-        reader.preparation_budget.clone(),
+        reader.namespace.budget.clone(),
     )
 }
 
@@ -1263,8 +1266,17 @@ fn with_returning_claim(reader: &mut PreparedReader) {
         &reader.config,
         &manifest,
         rows,
-        reader.preparation_budget.permits.clone(),
+        reader.namespace.budget.permits.clone(),
     )
+    .unwrap();
+}
+
+async fn wait_for_request(hooks: &crate::serve::TestHooks) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        hooks.request_finished.notified(),
+    )
+    .await
     .unwrap();
 }
 
@@ -1406,6 +1418,9 @@ async fn no_claim_waits_for_a_dense_search(
                 reservation.bytes(),
                 pool.permits.available_permits(),
             );
+            // The pool fits one batch. The reply can arrive before the job
+            // releases its response claim, so wait for it to finish.
+            wait_for_request(&hooks).await;
         }
         assert_eq!(reservation.bytes(), settled);
         drop((held, service));
@@ -1597,7 +1612,7 @@ async fn authorization_cache_budget_on_storage() {
         assert_eq!(second.mirror.counters(), Default::default());
     }
     reader.prewarm().await.unwrap();
-    let cache = reader.admission_cache.clone();
+    let cache = reader.namespace.admission_cache.clone();
     let hooks = reader.test_hooks.clone();
     hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
     let mut head = reader.head.clone();
@@ -1754,12 +1769,7 @@ async fn authorization_cache_budget_on_storage() {
             request(&service, &subjects[0], &args).await["hits"],
             exact[0]
         );
-        tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            hooks.request_finished.notified(),
-        )
-        .await
-        .unwrap();
+        wait_for_request(&hooks).await;
     }
     assert_eq!(builds() - built, 1, "one mask for twenty requests");
 
@@ -1770,15 +1780,10 @@ async fn authorization_cache_budget_on_storage() {
     // after it build none.
     {
         let mut template = PreparedReader::open(&config).await.unwrap();
-        template.admission_cache =
-            Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(1)));
+        *template.namespace.admission_cache.lock().unwrap() = AuthorizationCache::with_max_bytes(1);
         assert!(template.rows.complete().is_some() && template.config.reader.http.is_none());
         publish_identity_only(&config, &mut head).await;
-        template
-            .head_cache
-            .read_fresh(template.control_store.as_ref(), &template.control_root)
-            .await
-            .unwrap();
+        template.fresh_head().await.unwrap();
         let built = builds();
         let listing = serde_json::from_value(serde_json::json!({"order": "updated_at"})).unwrap();
         let mut copy = template.request();
@@ -1803,11 +1808,7 @@ async fn authorization_cache_budget_on_storage() {
         // the mask of the older head. The template takes the newer head
         // without that mask.
         publish_identity_only(&config, &mut head).await;
-        template
-            .head_cache
-            .read_fresh(template.control_store.as_ref(), &template.control_root)
-            .await
-            .unwrap();
+        template.fresh_head().await.unwrap();
         let mut failed = template.request();
         let mut manifest = (*failed.manifest).clone();
         manifest.publication_id = "another publication".into();
@@ -1933,32 +1934,20 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     );
     publish("denied");
 
-    let (store, root) = namespace_store(&config).unwrap();
-    let kept = store.clone();
-    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
-        .await
-        .unwrap();
-    let new = PreparedReader::open_shared(
-        &config,
-        Some((
-            (store, root),
-            Arc::downgrade(&old.shared.native_session),
-            old.mirror.clone(),
-            old.admission_cache.clone(),
-            old.query_embeddings.clone(),
-            old.policy_cache.clone(),
-            old.identity_cache.clone(),
-            old.head_cache.clone(),
-            head,
-        )),
-        old.preparation_budget.clone(),
-        AUTHORIZATION_CACHE_MAX_BYTES,
-        None,
+    let head = old.fresh_head().await.unwrap();
+    let new = PreparedReader::reopen(
+        old.namespace.clone(),
+        Arc::unwrap_or_clone(head),
+        Arc::downgrade(&old.shared.native_session),
+        old.query_embeddings.clone(),
     )
     .await
     .unwrap();
     // The new generation reads its head through the backend it was given.
-    assert!(Arc::ptr_eq(&new.control_backend, &kept));
+    assert!(Arc::ptr_eq(
+        &new.namespace.control_backend,
+        &old.namespace.control_backend
+    ));
     assert_ne!(new.manifest.incarnation, old.manifest.incarnation);
     assert_eq!(new.manifest.lance_version, old.manifest.lance_version);
     assert_eq!(new.head.identity, old.head.identity);
@@ -1967,7 +1956,8 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     hooks.admission_scan.release.add_permits(1);
     build.await.unwrap();
     assert!(
-        old.admission_cache
+        old.namespace
+            .admission_cache
             .lock()
             .unwrap()
             .iter()
@@ -2001,26 +1991,12 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     );
     writer(&path, &["writer", "sync", "allowed"]);
     writer(&path, &["writer", "commit"]);
-    let (store, root) = namespace_store(&stdio).unwrap();
-    let head = read_contract(store.as_ref(), &root.clone().join("head.json"))
-        .await
-        .unwrap();
-    let mut newer = PreparedReader::open_shared(
-        &stdio,
-        Some((
-            (store, root),
-            Arc::downgrade(&older.shared.native_session),
-            older.mirror.clone(),
-            older.admission_cache.clone(),
-            older.query_embeddings.clone(),
-            older.policy_cache.clone(),
-            older.identity_cache.clone(),
-            older.head_cache.clone(),
-            head,
-        )),
-        older.preparation_budget.clone(),
-        AUTHORIZATION_CACHE_MAX_BYTES,
-        None,
+    let head = older.fresh_head().await.unwrap();
+    let mut newer = PreparedReader::reopen(
+        older.namespace.clone(),
+        Arc::unwrap_or_clone(head),
+        Arc::downgrade(&older.shared.native_session),
+        older.query_embeddings.clone(),
     )
     .await
     .unwrap();

@@ -42,13 +42,13 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
     #[cfg(test)]
     let observed_native_slots = native_slots.clone();
     let template = reader;
-    // Each refresh lays the namespace's settings over the process configuration again.
-    let config = template.process_config.as_ref().clone();
     let (sender, input) = mpsc::channel::<Job>(cap * 2);
     let publication = Arc::new(tokio::sync::RwLock::new(template.readiness_state()));
     let served = publication.clone();
-    let context = PreparationContext::from_reader(&template, config.clone());
-    let overtaken = template.head_cache.past(template.manifest.sequence);
+    let overtaken = template
+        .namespace
+        .head_cache
+        .past(template.manifest.sequence);
     // A newer publication met by the open may have revoked rows of this one.
     let first_check = overtaken.then_some(Duration::from_secs(1));
     let (reload, control) = mpsc::channel::<oneshot::Sender<Result<Value>>>(1);
@@ -74,8 +74,6 @@ pub(crate) async fn start_guarded<G: Send + 'static>(
             .unwrap_or_else(|error| panic!("reader runtime: {error:?}"));
         runtime.block_on(async move {
             Scheduler::new(
-                context,
-                config,
                 first_check,
                 sleeps,
                 prewarm_asked,
@@ -144,7 +142,6 @@ const VERSION_WAIT: Duration = Duration::from_secs(2);
 
 struct Scheduler {
     context: PreparationContext,
-    config: fyrr_core::config::Config,
     interval: Duration,
     next_check: Instant,
     /// The last pass of the loop, on the monotonic and the wall clock.
@@ -207,31 +204,9 @@ struct Scheduler {
     sample_events: tokio::sync::broadcast::Sender<Value>,
 }
 
-impl PreparationContext {
-    fn from_reader(template: &PreparedReader, config: fyrr_core::config::Config) -> Self {
-        Self {
-            policy_cache: template.policy_cache.clone(),
-            identity_cache: template.identity_cache.clone(),
-            head_cache: template.head_cache.clone(),
-            control_backend: template.control_backend.clone(),
-            control_root: template.control_root.clone(),
-            reranker: template.reranker.clone(),
-            #[cfg(test)]
-            test_hooks: template.test_hooks.clone(),
-            config,
-            mirror: template.mirror.clone(),
-            query_embeddings: template.query_embeddings.clone(),
-            cache: template.admission_cache.clone(),
-            budget: template.preparation_budget.clone(),
-        }
-    }
-}
-
 impl Scheduler {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        context: PreparationContext,
-        config: fyrr_core::config::Config,
         first_check: Option<Duration>,
         sleeps: bool,
         prewarm_asked: mpsc::Receiver<Instant>,
@@ -245,7 +220,16 @@ impl Scheduler {
         cap: usize,
         #[cfg(test)] sample_events: tokio::sync::broadcast::Sender<Value>,
     ) -> Self {
-        let interval = config
+        let context = PreparationContext {
+            namespace: template.namespace.clone(),
+            reranker: template.reranker.clone(),
+            query_embeddings: template.query_embeddings.clone(),
+            #[cfg(test)]
+            test_hooks: template.test_hooks.clone(),
+        };
+        let interval = context
+            .namespace
+            .config
             .reader
             .version_check_interval
             .as_duration()
@@ -269,7 +253,6 @@ impl Scheduler {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             context,
-            config,
             interval,
             next_check,
             alive: (started, fyrr_core::clock::now()),
@@ -340,9 +323,10 @@ impl Scheduler {
                 // A fill that goes on would ask storage for files while asleep.
                 self.warm.cancel();
             }
-            let reserved = self.context.budget.cap.saturating_sub(
-                self.context.budget.permits.available_permits() as u64
-                    * crate::generation::PAGE_BYTES,
+            let namespace = &self.context.namespace;
+            let budget = &namespace.budget;
+            let reserved = budget.cap.saturating_sub(
+                budget.permits.available_permits() as u64 * crate::generation::PAGE_BYTES,
             );
             // At most one line, and one read of the resident memory, per
             // `ACCOUNTING_INTERVAL`: a change within it is reported once it
@@ -354,8 +338,8 @@ impl Scheduler {
                 emit(format_args!(
                     "telemetry generation_preparation=accounting reserved_bytes={reserved} \
                         capacity_bytes={} budget_bytes={} rss_bytes={}",
-                    self.context.budget.cap,
-                    self.config.reader.memory_max_bytes.as_u64(),
+                    budget.cap,
+                    namespace.config.reader.memory_max_bytes.as_u64(),
                     crate::generation::PreparationReservation::rss().unwrap_or(0)
                 ));
                 self.reported_reserved = Some(reserved);
@@ -368,7 +352,8 @@ impl Scheduler {
                 && self.preparation.is_none()
             {
                 if self.template.take().is_some() {
-                    let removed = crate::sync::lock(&self.context.cache).retain_content(u64::MAX);
+                    let removed = crate::sync::lock(&self.context.namespace.admission_cache)
+                        .retain_content(u64::MAX);
                     drop(removed);
                     self.next_check = now;
                 }
@@ -488,7 +473,7 @@ impl Scheduler {
             || self.warm.active.is_some()
             || self.warm.requested_until.is_some()
             || self.handover
-            || (self.warm_due(now) && self.context.mirror.requests() > 0)
+            || (self.warm_due(now) && self.context.namespace.mirror.requests() > 0)
     }
     /// When an idle loop must pass next: unless dormant, at its idle tick and
     /// its next version check; when it falls dormant; when a warming is due;
@@ -737,12 +722,12 @@ impl Scheduler {
                 new.report_cache_degradation(self.served.read().await.cache_degraded);
                 self.warm.cancel();
                 let reader = self.template.insert(new);
-                let removed = crate::sync::lock(&self.context.cache)
+                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
                     .retain_content(reader.manifest.lance_version);
                 drop(removed);
                 self.context.adopt(reader);
                 // A newer publication that this preparation met may have revoked its rows.
-                if reader.head_cache.past(reader.manifest.sequence) {
+                if reader.namespace.head_cache.past(reader.manifest.sequence) {
                     self.next_check = self.next_check.min(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
@@ -813,7 +798,8 @@ impl Scheduler {
                     Some(SampleSkip::InFlight)
                 } else if !self.pending.is_empty()
                     || !self.input.is_empty()
-                    || (self.config.embedding.reader_live && !self.running.is_empty())
+                    || (self.context.namespace.config.embedding.reader_live
+                        && !self.running.is_empty())
                 {
                     Some(SampleSkip::ForegroundQueued)
                 } else if self.handover
@@ -1128,15 +1114,11 @@ mod accounting_tests {
     fn scheduler_for(reader: PreparedReader) -> (Scheduler, mpsc::Sender<Job>) {
         let cap = reader.config.reader.concurrency;
         let worker_count = crate::generation::PreparationReservation::worker_count(&reader.config);
-        let config = reader.process_config.as_ref().clone();
-        let context = PreparationContext::from_reader(&reader, config.clone());
         let (sender, input) = mpsc::channel::<Job>(cap * 2);
         let (_, control) = mpsc::channel(1);
         let (_, prewarm_asked) = mpsc::channel(1);
         let served = Arc::new(tokio::sync::RwLock::new(reader.readiness_state()));
         let scheduler = Scheduler::new(
-            context,
-            config,
             None,
             true,
             prewarm_asked,

@@ -587,10 +587,12 @@ mod completion_grant_tests {
         });
         let store: Arc<dyn ObjectStore> = Arc::new(hooked);
         reader.control_store = store.clone();
-        reader.control_root = root.clone();
-        reader.head_cache =
+        let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
+        namespace.control_root = root.clone();
+        namespace.head_cache =
             crate::storage::HeadCache::with_interval(std::time::Duration::from_secs(60));
         reader
+            .namespace
             .head_cache
             .read_fresh(store.as_ref(), &root)
             .await

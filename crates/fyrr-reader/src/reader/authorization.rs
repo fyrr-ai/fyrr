@@ -126,6 +126,7 @@ impl PreparedReader {
         let mut stale = None;
         let existing = {
             let mut cache = self
+                .namespace
                 .admission_cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?;
@@ -160,6 +161,7 @@ impl PreparedReader {
                 let mut stale = None;
                 let plan = {
                     let mut cache = self
+                        .namespace
                         .admission_cache
                         .lock()
                         .map_err(|_| AuthorizationUnavailable)?;
@@ -180,7 +182,7 @@ impl PreparedReader {
                             self.shared.indexes.clone(),
                             self.policy.clone(),
                             self.fallback_probes,
-                            self.admission_cache.clone(),
+                            self.namespace.admission_cache.clone(),
                             key.clone(),
                         );
                         #[cfg(test)]
@@ -365,6 +367,7 @@ impl PreparedReader {
         let mut stale = None;
         let plan = {
             let mut cache = self
+                .namespace
                 .admission_cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?;
@@ -395,7 +398,7 @@ impl PreparedReader {
                 );
                 let (fallback_probes, admission_cache, flight_key) = (
                     self.fallback_probes,
-                    self.admission_cache.clone(),
+                    self.namespace.admission_cache.clone(),
                     key.clone(),
                 );
                 #[cfg(test)]
@@ -488,7 +491,7 @@ impl PreparedReader {
         let _ = self
             .mirror
             .prewarm_if_room(
-                self.control_backend.clone(),
+                self.namespace.control_backend.clone(),
                 &PreparationReservation::vector_index_files(&self.manifest)
                     .cloned()
                     .collect::<Vec<_>>(),
@@ -603,6 +606,7 @@ impl PreparedReader {
                 let (incarnation, version) =
                     (&self.manifest.incarnation, self.manifest.lance_version);
                 let kept = self
+                    .namespace
                     .admission_cache
                     .lock()
                     .ok()
@@ -617,6 +621,7 @@ impl PreparedReader {
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
         Ok(self
+            .namespace
             .admission_cache
             .lock()
             .map_err(|_| AuthorizationUnavailable)?
@@ -1394,15 +1399,20 @@ impl PreparedReader {
         rebuild: bool,
         read: &mut Option<Arc<ServingHead>>,
     ) -> Result<bool> {
-        let root = &self.control_root;
+        let root = &self.namespace.control_root;
         let store = self.control_store.clone();
-        let current = self.head_cache.read(&store, root).await.map_err(|code| {
-            if code == crate::storage::StorageError::StorageUnavailable {
-                StorageUnavailable
-            } else {
-                AuthorizationUnavailable
-            }
-        })?;
+        let current = self
+            .namespace
+            .head_cache
+            .read(&store, root)
+            .await
+            .map_err(|code| {
+                if code == crate::storage::StorageError::StorageUnavailable {
+                    StorageUnavailable
+                } else {
+                    AuthorizationUnavailable
+                }
+            })?;
         *read = Some(current.clone());
         if current.namespace != self.config.namespace.name {
             return Err(AuthorizationUnavailable);
@@ -1417,6 +1427,7 @@ impl PreparedReader {
         }
         if policy_changed {
             self.policy = self
+                .namespace
                 .policy_cache
                 .get_or_load(
                     &self.config,
@@ -1443,6 +1454,7 @@ impl PreparedReader {
                 // admission must never rebuild under the newer generation.
                 let removed = {
                     let mut cache = self
+                        .namespace
                         .admission_cache
                         .lock()
                         .map_err(|_| AuthorizationUnavailable)?;
@@ -1451,6 +1463,7 @@ impl PreparedReader {
                 drop(removed);
             }
             self.identity = self
+                .namespace
                 .identity_cache
                 .get_or_load(
                     &self.config,
