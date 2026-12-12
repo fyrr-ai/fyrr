@@ -21,6 +21,7 @@ examine_globs = [
   "crates/fyrr-reader/src/http/admission.rs",
   "crates/fyrr-reader/src/hashing.rs",
   "crates/fyrr-writer/src/membership.rs",
+  "crates/fyrr-writer/src/membership/*.rs",
   "crates/fyrr-writer/src/directory.rs",
   "crates/fyrr-writer/src/apply/permissions.rs",
   "crates/fyrr-writer/src/prepare/permissions.rs",
