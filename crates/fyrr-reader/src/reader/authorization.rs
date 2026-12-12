@@ -1,4 +1,5 @@
 use super::*;
+use crate::lru::Lru;
 use futures::{
     FutureExt, StreamExt,
     future::{BoxFuture, Shared, WeakShared},
@@ -1739,24 +1740,38 @@ fn entry_estimated_bytes(key: &AuthorizationCacheKey, admission: &Admission) -> 
         + admission.estimated_private_bytes()
 }
 
-#[derive(Debug)]
-struct CacheNode {
-    key: Arc<AuthorizationCacheKey>,
+struct Resident {
     entry: Arc<CachedAdmission>,
-    permits: usize,
     estimated_bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
+}
+
+impl Resident {
+    fn reclaimable(&self) -> usize {
+        if Arc::strong_count(&self.entry) == 1 && Arc::strong_count(&self.entry._cache_claim) == 1 {
+            self.entry._cache_claim.num_permits()
+        } else {
+            0
+        }
+    }
+
+    fn remove(self, total: &mut usize) -> Arc<CachedAdmission> {
+        *total = total.saturating_sub(self.estimated_bytes);
+        self.entry
+    }
+
+    fn evict(
+        self,
+        total: &mut usize,
+        deferred: &mut Vec<Arc<Admission>>,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let entry = Arc::try_unwrap(self.remove(total)).ok()?;
+        deferred.push(entry.admission);
+        Some(entry._cache_claim)
+    }
 }
 
 pub(crate) struct AuthorizationCache {
-    index: HashMap<Arc<AuthorizationCacheKey>, usize>,
-    nodes: Vec<Option<CacheNode>>,
-    free: Vec<usize>,
-    /// Oldest (LRU) entry; `next` walks toward MRU (`tail`).
-    head: Option<usize>,
-    /// Newest (MRU) entry; `prev` walks toward LRU (`head`).
-    tail: Option<usize>,
+    residents: Lru<Arc<AuthorizationCacheKey>, Resident>,
     /// Running sum of `entry_estimated_bytes` over all resident entries.
     total_estimated_bytes: usize,
     pub(super) admission_flights: FlightTable<Result<Arc<Admission>>>,
@@ -1774,7 +1789,7 @@ impl std::fmt::Debug for AuthorizationCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AuthorizationCache")
-            .field("len", &self.index.len())
+            .field("len", &self.residents.len())
             .field("total_estimated_bytes", &self.total_estimated_bytes)
             .field("max_bytes", &self.max_bytes)
             .field("in_flight_admissions", &self.admission_flights.len())
@@ -1790,11 +1805,7 @@ impl Default for AuthorizationCache {
 impl AuthorizationCache {
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            index: HashMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
+            residents: Lru::default(),
             total_estimated_bytes: 0,
             admission_flights: FlightTable::default(),
             route_flights: FlightTable::default(),
@@ -1806,11 +1817,11 @@ impl AuthorizationCache {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.index.len()
+        self.residents.len()
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.residents.len() == 0
     }
     #[cfg(test)]
     pub(super) fn total_estimated_bytes(&self) -> usize {
@@ -1818,25 +1829,20 @@ impl AuthorizationCache {
     }
     #[cfg(test)]
     pub(super) fn backing_capacity(&self) -> usize {
-        self.nodes.capacity() + self.free.capacity() + self.index.capacity()
+        self.residents.backing_capacity()
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.release_empty_storage();
+        self.residents = Lru::default();
+        self.total_estimated_bytes = 0;
     }
-    /// Resident entries in LRU (`head`) -> MRU (`tail`) order.
+    /// Resident entries from oldest to newest.
     #[cfg(test)]
     pub(super) fn iter(&self) -> Vec<(&AuthorizationCacheKey, &Arc<CachedAdmission>)> {
-        let mut out = Vec::with_capacity(self.index.len());
-        let mut cursor = self.head;
-        while let Some(slot) = cursor {
-            let Some(node) = self.nodes[slot].as_ref() else {
-                break;
-            };
-            out.push((node.key.as_ref(), &node.entry));
-            cursor = node.next;
-        }
-        out
+        self.residents
+            .iter()
+            .map(|(key, value)| (key.as_ref(), &value.entry))
+            .collect()
     }
     #[cfg(test)]
     pub(super) fn subjects(&self) -> Vec<String> {
@@ -1857,116 +1863,17 @@ impl AuthorizationCache {
         )
     }
 
-    fn release_empty_storage(&mut self) {
-        self.index = HashMap::new();
-        self.nodes = Vec::new();
-        self.free = Vec::new();
-        self.head = None;
-        self.tail = None;
-        self.total_estimated_bytes = 0;
-    }
-
-    fn unlink(&mut self, slot: usize) {
-        let Some(node) = self.nodes[slot].as_mut() else {
-            return;
-        };
-        let (prev, next) = (node.prev.take(), node.next.take());
-        match prev {
-            Some(p) => {
-                if let Some(n) = self.nodes[p].as_mut() {
-                    n.next = next;
-                }
-            }
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => {
-                if let Some(node) = self.nodes[n].as_mut() {
-                    node.prev = prev;
-                }
-            }
-            None => self.tail = prev,
-        }
-    }
-
-    fn link_mru(&mut self, slot: usize) {
-        let old_tail = self.tail.replace(slot);
-        if let Some(t) = old_tail {
-            if let Some(node) = self.nodes[t].as_mut() {
-                node.next = Some(slot);
-            }
-        } else {
-            self.head = Some(slot);
-        }
-        if let Some(node) = self.nodes[slot].as_mut() {
-            node.prev = old_tail;
-            node.next = None;
-        }
-    }
-
-    fn touch(&mut self, slot: usize) {
-        if self.tail != Some(slot) {
-            self.unlink(slot);
-            self.link_mru(slot);
-        }
-    }
-
-    fn remove_slot(&mut self, slot: usize) -> Option<CacheNode> {
-        self.unlink(slot);
-        let node = self.nodes[slot].take()?;
-        self.index.remove(node.key.as_ref());
-        self.total_estimated_bytes = self
-            .total_estimated_bytes
-            .saturating_sub(node.estimated_bytes);
-        self.free.push(slot);
-        Some(node)
-    }
-
-    fn slot_reclaimable_permits(&self, slot: usize) -> usize {
-        self.nodes[slot].as_ref().map_or(0, |node| {
-            if Arc::strong_count(&node.entry) == 1
-                && Arc::strong_count(&node.entry._cache_claim) == 1
-            {
-                node.permits
-            } else {
-                0
-            }
-        })
-    }
-
-    fn evict_slot_deferred(
+    fn retain_residents(
         &mut self,
-        slot: usize,
-        deferred: &mut Vec<Arc<Admission>>,
-    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let node = self.remove_slot(slot)?;
-        match Arc::try_unwrap(node.entry) {
-            Ok(unwrapped) => {
-                deferred.push(unwrapped.admission);
-                Some(unwrapped._cache_claim)
-            }
-            Err(_) => None,
-        }
-    }
-
-    fn retain_nodes(
-        &mut self,
-        mut keep: impl FnMut(&AuthorizationCacheKey) -> bool,
+        keep: impl Fn(&AuthorizationCacheKey) -> bool,
     ) -> Vec<Arc<CachedAdmission>> {
-        let mut removed = Vec::new();
-        let mut cursor = self.head;
-        while let Some(slot) = cursor {
-            let Some(node) = self.nodes[slot].as_ref() else {
-                break;
-            };
-            let (next, should_keep) = (node.next, keep(node.key.as_ref()));
-            if !should_keep && let Some(node) = self.remove_slot(slot) {
-                removed.push(node.entry);
-            }
-            cursor = next;
-        }
-        if self.index.is_empty() {
-            self.release_empty_storage();
+        let removed = self
+            .residents
+            .extract_if(|key, _| !keep(key))
+            .map(|value| value.remove(&mut self.total_estimated_bytes))
+            .collect();
+        if self.residents.len() == 0 {
+            self.residents = Lru::default();
         }
         removed
     }
@@ -1975,7 +1882,7 @@ impl AuthorizationCache {
     /// caller can drop the displaced `Arc<CachedAdmission>` values after
     /// releasing the cache mutex.
     pub(crate) fn retain_content(&mut self, version: u64) -> Vec<Arc<CachedAdmission>> {
-        let removed = self.retain_nodes(|key| key.content == version);
+        let removed = self.retain_residents(|key| key.content == version);
         if self
             .content_rows
             .as_ref()
@@ -1987,7 +1894,7 @@ impl AuthorizationCache {
     }
 
     pub(super) fn remove_subject(&mut self, subject: &str) -> Vec<Arc<CachedAdmission>> {
-        self.retain_nodes(|key| key.subject != subject)
+        self.retain_residents(|key| key.subject != subject)
     }
 
     /// The cell of the content rows of `version` of `incarnation`: the one kept
@@ -2011,11 +1918,7 @@ impl AuthorizationCache {
     }
 
     pub(super) fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
-        let slot = *self.index.get(key)?;
-        self.touch(slot);
-        self.nodes[slot]
-            .as_ref()
-            .map(|node| Arc::clone(&node.entry))
+        Some(self.residents.get(key)?.entry.clone())
     }
 
     /// Evict before reserving; held entries keep their permits after eviction.
@@ -2043,75 +1946,62 @@ impl AuthorizationCache {
             return None;
         }
         let incoming_u32 = u32::try_from(incoming).ok()?;
-        let existing_slot = self.index.get(key).copied();
-        if existing_slot.is_none()
-            && self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
+        let existing = self.residents.peek(key);
+        if existing.is_none()
+            && self.residents.len() < AUTHORIZATION_CACHE_SUBJECTS
             && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
         {
             return Some(Arc::new(claim));
         }
 
-        // Pre-flight check: ensure available permits plus unpinned entries
-        // suffice before evicting anything.
+        // Prove the reservation can fit before displacing any entry.
         let available = self.budget.available_permits();
-        let existing_reclaimable =
-            existing_slot.map_or(0, |slot| self.slot_reclaimable_permits(slot));
-        let mut reclaimable = available.saturating_add(existing_reclaimable);
-        if reclaimable < incoming {
-            let mut cursor = self.head;
-            while let Some(slot) = cursor {
-                if Some(slot) != existing_slot {
-                    reclaimable = reclaimable.saturating_add(self.slot_reclaimable_permits(slot));
-                    if reclaimable >= incoming {
-                        break;
-                    }
+        if available.saturating_add(existing.map_or(0, Resident::reclaimable)) < incoming {
+            let mut reclaimable = available;
+            for (_, value) in self.residents.iter() {
+                reclaimable = reclaimable.saturating_add(value.reclaimable());
+                if reclaimable >= incoming {
+                    break;
                 }
-                cursor = self.nodes[slot].as_ref().and_then(|node| node.next);
             }
             if reclaimable < incoming {
                 return None;
             }
         }
 
-        if let Some(slot) = existing_slot
-            && let Some(claim) = self.evict_slot_deferred(slot, deferred)
+        let total = &mut self.total_estimated_bytes;
+        if existing.is_some()
+            && let Some(value) = self.residents.remove(key)
+            && let Some(claim) = value.evict(total, deferred)
+            && claim.num_permits() == incoming
+            && Arc::strong_count(&claim) == 1
         {
-            if claim.num_permits() == incoming && Arc::strong_count(&claim) == 1 {
-                return Some(claim);
-            }
-            drop(claim);
+            return Some(claim);
         }
 
-        let mut cursor = self.head;
-        loop {
-            if self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
-                && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
-            {
-                return Some(Arc::new(claim));
-            }
-            let need_permits = self.budget.available_permits() < incoming;
-            let mut victim = None;
-            while let Some(slot) = cursor {
-                let next = self.nodes[slot].as_ref().and_then(|node| node.next);
-                cursor = next;
-                if !need_permits || self.slot_reclaimable_permits(slot) > 0 {
-                    victim = Some(slot);
-                    break;
-                }
-            }
-            let Some(slot) = victim else {
-                if self.index.len() >= AUTHORIZATION_CACHE_SUBJECTS
-                    && let Some(oldest) = self.head
-                {
-                    let _ = self.evict_slot_deferred(oldest, deferred);
-                    if let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32) {
-                        return Some(Arc::new(claim));
-                    }
-                }
-                return None;
-            };
-            let _ = self.evict_slot_deferred(slot, deferred);
+        let claim = || {
+            self.budget
+                .clone()
+                .try_acquire_many_owned(incoming_u32)
+                .ok()
+                .map(Arc::new)
+        };
+        if self.residents.len() < AUTHORIZATION_CACHE_SUBJECTS
+            && let Some(permit) = claim()
+        {
+            return Some(permit);
         }
+        // Skip pinned entries while short of bytes. When only the subject
+        // count is full, evict the oldest regardless of who still holds it.
+        for value in self.residents.extract_if(|_, value| {
+            self.budget.available_permits() >= incoming || value.reclaimable() > 0
+        }) {
+            value.evict(total, deferred);
+            if let Some(permit) = claim() {
+                return Some(permit);
+            }
+        }
+        None
     }
 
     /// Retains a complete admission and returns the one of its key to bind: an
@@ -2157,7 +2047,6 @@ impl AuthorizationCache {
                     admission: admission.clone(),
                 },
                 estimated,
-                &mut deferred,
             );
         }
         (admission, deferred)
@@ -2166,9 +2055,7 @@ impl AuthorizationCache {
     #[cfg(test)]
     pub(super) fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
         let estimated = key.memory_bound() + value.estimated_private_bytes();
-        let mut deferred = Vec::new();
-        self.insert_sized(key, value, estimated, &mut deferred);
-        drop(deferred);
+        self.insert_sized(key, value, estimated);
     }
 
     fn insert_sized(
@@ -2176,27 +2063,16 @@ impl AuthorizationCache {
         key: AuthorizationCacheKey,
         value: CachedAdmission,
         estimated_bytes: usize,
-        deferred: &mut Vec<Arc<Admission>>,
     ) {
-        if let Some(&existing) = self.index.get(&key) {
-            let _ = self.evict_slot_deferred(existing, deferred);
-        }
-        let slot = self.free.pop().unwrap_or_else(|| {
-            self.nodes.push(None);
-            self.nodes.len() - 1
-        });
-        let key = Arc::new(key);
-        let permits = value._cache_claim.num_permits();
-        self.nodes[slot] = Some(CacheNode {
-            key: Arc::clone(&key),
-            entry: Arc::new(value),
-            permits,
-            estimated_bytes,
-            prev: None,
-            next: None,
-        });
-        self.index.insert(key, slot);
-        self.link_mru(slot);
+        // A successful reservation already removed the previous entry
+        // under this lock, including when its permits were reused.
+        self.residents.insert_new(
+            Arc::new(key),
+            Resident {
+                entry: Arc::new(value),
+                estimated_bytes,
+            },
+        );
         self.total_estimated_bytes = self.total_estimated_bytes.saturating_add(estimated_bytes);
         let estimated = self.total_estimated_bytes;
         let accounted = self.max_bytes - self.budget.available_permits();
@@ -2204,7 +2080,7 @@ impl AuthorizationCache {
         crate::telemetry::emit(format_args!(
             "authorization_cache subjects={} estimated_private_bytes={estimated} \
                 accounted_bytes={accounted} capacity_subjects={AUTHORIZATION_CACHE_SUBJECTS} capacity_bytes={}",
-            self.index.len(),
+            self.residents.len(),
             self.max_bytes
         ));
     }
