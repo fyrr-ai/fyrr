@@ -540,8 +540,11 @@ mod tests {
             ),
             (("fyrr-writer/src/directory_pull.rs", "read_groups"), 2),
             // The operators' readers, and the closed identity's literal ones.
-            (("fyrr-writer/src/membership.rs", "operator_grants"), 1),
-            (("fyrr-writer/src/membership.rs", "closed"), 1),
+            (
+                ("fyrr-writer/src/membership/grants.rs", "operator_grants"),
+                1,
+            ),
+            (("fyrr-writer/src/membership/gate.rs", "closed"), 1),
             // SCIM users and groups: `usr:` and `grp:scim:`.
             (("fyrr-writer/src/scim.rs", "snapshot"), 2),
         ]
