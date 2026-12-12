@@ -194,6 +194,59 @@ pub(crate) async fn verify_deferred(
     }
 }
 
+enum Revision {
+    Apply,
+    // Connectors may replay a revision. The API requires a new one.
+    Replay,
+    Conflict,
+}
+
+/// Decide from the version seen by the producer and the current document.
+/// A delete wins over a replacement that saw neither the delete nor a later head.
+fn revision(
+    envelope: &PreparedEnvelope,
+    document: &EnvelopeDocument,
+    old: Option<&DocumentState>,
+) -> Revision {
+    let Some(old) = old else {
+        return if document.expected_prior_revision.is_some() {
+            Revision::Conflict
+        } else {
+            Revision::Apply
+        };
+    };
+    let replace = document.intent == DocumentIntent::Replace;
+    if replace
+        && old.deleted
+        && !old
+            .delete_sequence
+            .is_some_and(|deleted| envelope.sequence > deleted)
+        && envelope
+            .base_head
+            .as_ref()
+            .is_none_or(|b| b.content_sequence < old.publication_sequence)
+    {
+        return Revision::Conflict;
+    }
+    let live = !old.deleted && !old.content_purged;
+    let orders = document.revision_order.zip(old.revision_order);
+    if (replace && live && document.source_revision == old.revision)
+        || orders.is_some_and(|(incoming, applied)| {
+            incoming < applied || (incoming == applied && !old.content_purged)
+        })
+    {
+        return Revision::Replay;
+    }
+    // A rowless replacement can only confirm the revision already served.
+    let prior = if live { old.revision.as_ref() } else { None };
+    if (replace && document.records == 0)
+        || (orders.is_none() && document.expected_prior_revision.as_ref() != prior)
+    {
+        return Revision::Conflict;
+    }
+    Revision::Apply
+}
+
 pub(crate) enum PreparedRows {
     Memory(RecordBatch),
     Files(super::VerifiedFragments),
@@ -229,10 +282,11 @@ fn queued_rows(config: &Config, dataset: &Dataset, batch: RecordBatch) -> Result
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// stay untouched. The committer writes the accepted rows of this envelope.
-/// `verified_fragments` carries fragments and object-version pins already bound
-/// by [`verify_deferred`] on a warm commit; when `None` (a first publication or
-/// direct call), this call runs [`verified_staged`] and propagates
-/// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
+/// Prepared rows come from the API queue or from fragments already bound
+/// by [`verify_deferred`] on a warm commit. When `verified_fragments` is
+/// `None` (a first publication or direct call), this call runs
+/// [`verified_staged`] and propagates `StorageUnavailable` to retry.
+/// A refusal of the envelope adds its ID to
 /// `rejected` and gives no rows; the documents it replaces and those its
 /// filters may write in place of a change are added to `written`. Returns the
 /// roots it changes, their new rows and whether it narrows who
@@ -274,22 +328,6 @@ pub(crate) async fn content(
             reject(config, envelope, reason.as_str(), rejected).await?;
             return Ok((Vec::new(), Vec::new(), false));
         }
-    };
-    // The one-row slices of an API envelope leave out the attribute columns,
-    // which are taken whole at the end.
-    let typed = staged.clone();
-    let staged = if envelope.source_id == fyrr_core::connector::API_SOURCE_ID {
-        let built_in = crate::prepare::schema(
-            config.embedding.dimensions,
-            config.namespace.settings.dense_element,
-        )
-        .fields()
-        .len();
-        staged
-            .project(&(0..built_in).collect::<Vec<_>>())
-            .map_err(|_| WriterError::ChangedRowsInvalid)?
-    } else {
-        staged
     };
     // The filters are evaluated here, once, against the state this envelope
     // is applied to: what the envelopes before it left.
@@ -341,8 +379,7 @@ pub(crate) async fn content(
     let mut acl_changed = false;
     let mut changed = Vec::new();
     let mut output = Vec::new();
-    let mut rows = Vec::new();
-    let mut taken = Vec::new();
+    let mut rows = super::row_state::ApiRows::default();
     let mut replaced = BTreeMap::new();
     let mut deleted = BTreeSet::new();
     // The rows and bytes of the stored rows a patch loads, held until they are
@@ -377,66 +414,16 @@ pub(crate) async fn content(
                 Some(true) => {}
             }
         }
-        if let Some(old) = old {
-            if document.intent == DocumentIntent::Replace
-                && old.deleted
-                && !old
-                    .delete_sequence
-                    .is_some_and(|deleted| envelope.sequence > deleted)
-                && envelope
-                    .base_head
-                    .as_ref()
-                    .is_none_or(|b| b.content_sequence < old.publication_sequence)
-            {
+        match revision(envelope, document, old) {
+            Revision::Apply => {}
+            Revision::Replay if !api => continue,
+            Revision::Replay | Revision::Conflict => {
                 reject(config, envelope, "revision_conflict", rejected).await?;
                 if api {
                     return Ok(refused);
                 }
                 continue;
             }
-            if document.intent == DocumentIntent::Replace
-                && !old.deleted
-                && !old.content_purged
-                && document.source_revision == old.revision
-            {
-                if api {
-                    reject(config, envelope, "revision_conflict", rejected).await?;
-                    return Ok(refused);
-                }
-                continue;
-            }
-            let orders = document.revision_order.zip(old.revision_order);
-            if let Some((incoming, applied)) = orders
-                && (incoming < applied || (incoming == applied && !old.content_purged))
-            {
-                if api {
-                    reject(config, envelope, "revision_conflict", rejected).await?;
-                    return Ok(refused);
-                }
-                continue;
-            }
-            let prior = if old.deleted || old.content_purged {
-                None
-            } else {
-                old.revision.clone()
-            };
-            // A replacement without records states that the document is as it is
-            // served. One that is was skipped above, so this one does not hold, and
-            // there are no rows to write for it.
-            let rowless = document.intent == DocumentIntent::Replace && document.records == 0;
-            if rowless || (orders.is_none() && document.expected_prior_revision != prior) {
-                reject(config, envelope, "revision_conflict", rejected).await?;
-                if api {
-                    return Ok(refused);
-                }
-                continue;
-            }
-        } else if document.expected_prior_revision.is_some() {
-            reject(config, envelope, "revision_conflict", rejected).await?;
-            if api {
-                return Ok(refused);
-            }
-            continue;
         }
         changed.push(document.root_id.clone());
         let mut next = old.cloned().unwrap_or_default();
@@ -540,7 +527,11 @@ pub(crate) async fn content(
             .into_iter()
             .flatten()
         {
-            let (batch, narrowed) = stage_row(
+            let mut metadata: serde_json::Value =
+                serde_json::from_str(strings(&staged, "metadata_json")?.value(row))
+                    .map_err(|_| WriterError::ChangedRowsInvalid)?;
+            let (permissions, narrowed) = row_permissions(
+                &metadata,
                 &staged,
                 fixed_readers.as_deref(),
                 document,
@@ -549,22 +540,24 @@ pub(crate) async fn content(
                 readers,
             )?;
             acl_changed |= narrowed;
+            metadata["_fyrr"] =
+                serde_json::to_value(&next).map_err(|_| WriterError::DocumentStateInvalid)?;
+            let metadata = metadata.to_string();
             if api {
-                rows.push(batch);
-                taken.push(crate::narrow_u32(row as u64));
+                rows.metadata.push(metadata);
+                rows.permissions.push(permissions);
+                rows.taken.push(crate::narrow_u32(row as u64));
             } else {
-                output.push(batch);
+                output.push(super::row_state::with_metadata(
+                    &staged.slice(row, 1),
+                    metadata,
+                    &permissions,
+                )?);
             }
         }
     }
-    if !rows.is_empty() {
-        output.push(with_typed(
-            &rows,
-            &taken,
-            &typed,
-            &config.namespace.settings.attributes,
-            &config.namespace.settings.vectors,
-        )?);
+    if !rows.taken.is_empty() {
+        output.push(rows.finish(config, &staged)?);
     }
     // A stored row of a changed document that no new row took is dropped.
     acl_changed |= changed.iter().any(|root| {
@@ -1043,28 +1036,27 @@ pub(super) async fn state_within(
 
     Ok((previous, previous_readers))
 }
-fn stage_row(
+fn row_permissions(
+    metadata: &serde_json::Value,
     staged: &RecordBatch,
     fixed_readers: Option<&[String]>,
     document: &EnvelopeDocument,
     next: &mut DocumentState,
     row: usize,
     previous_readers: &mut RecordReaders,
-) -> Result<(RecordBatch, bool)> {
-    let row_batch = staged.slice(row, 1);
-    let incoming = state(staged, row)?;
+) -> Result<(Vec<String>, bool)> {
+    let incoming = super::row_state::metadata_state(metadata)?;
     if let Some(readers) = fixed_readers {
         next.permission = Some(PermissionState {
             revision: None,
             readers: readers.to_vec(),
             containers: Vec::new(),
         });
-        let batch = with_state(&row_batch, next, readers)?;
         previous_readers.remove(&(
             document.root_id.clone(),
             strings(staged, "record_id")?.value(row).to_owned(),
         ));
-        return Ok((batch, false));
+        return Ok((readers.to_vec(), false));
     }
     // A change staged without a permission statement narrows nothing.
     // Any other narrows the applied state to its readers, and
@@ -1092,15 +1084,17 @@ fn stage_row(
             current.revision = None;
         }
     }
-    let tokens = effective_readers(own_readers(staged, row)?.as_deref(), &current.readers);
+    let tokens = effective_readers(
+        super::row_state::section_readers(metadata)?.as_deref(),
+        &current.readers,
+    );
     if let Some(old_readers) = previous_readers.remove(&(
         document.root_id.clone(),
         strings(staged, "record_id")?.value(row).to_owned(),
     )) {
         acl_changed |= any_dropped(&old_readers, &tokens);
     }
-    let batch = with_state(&row_batch, next, &tokens)?;
-    Ok((batch, acl_changed))
+    Ok((tokens, acl_changed))
 }
 
 /// Whether a reader of `before` is not among `after`.

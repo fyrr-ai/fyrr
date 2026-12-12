@@ -41,7 +41,6 @@ pub(crate) use reconcile::{part_of, reconcile};
 pub(crate) use row_state::{DocumentState, PermissionState, keys_filter, rows_filter};
 pub(crate) use row_state::{
     OWN_READERS, effective_readers, has_readers, marker_row, own_readers, with_patch, with_state,
-    with_typed,
 };
 pub use row_state::{SourceTokens, state, state_source, strings, tokens};
 pub(crate) use staged::{

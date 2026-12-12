@@ -41,58 +41,77 @@ pub struct PermissionState {
 /// itself. A row without it takes its document's readers.
 pub(crate) const OWN_READERS: &str = "_fyrr_own_readers";
 
-/// `rows`, one-row batches of the built-in columns, as one batch followed by the
-/// attribute columns of the staged rows (`taken`) that they were made from, in
-/// the order of the staged rows' columns, which is the table's: the fragment
-/// written from the batch names its columns by position.
-pub(crate) fn with_typed(
-    rows: &[RecordBatch],
-    taken: &[u32],
-    staged: &RecordBatch,
-    attributes: &fyrr_core::attributes::AttributeSchema,
-    vectors: &fyrr_core::attributes::VectorAttributes,
-) -> Result<RecordBatch> {
-    let all = arrow_select::concat::concat_batches(&rows[0].schema(), rows)
-        .map_err(|_| WriterError::ChangedRowsInvalid)?;
-    let indices = arrow_array::UInt32Array::from(taken.to_vec());
-    let mut fields = all.schema().fields().iter().cloned().collect::<Vec<_>>();
-    let mut arrays = all.columns().to_vec();
-    let built_in = fields.len();
-    let staged_schema = staged.schema();
-    for (field, column) in staged_schema
-        .fields()
-        .iter()
-        .zip(staged.columns())
-        .skip(built_in)
-    {
-        // A vector attribute is a column of its own type, the staged one.
-        let data_type = match attributes.get(field.name()) {
-            Some(kind) => kind.arrow_type(),
-            None if vectors.contains_key(field.name()) => column.data_type().clone(),
-            None => continue,
-        };
-        arrays.push(
-            arrow_select::take::take(column.as_ref(), &indices, None)
-                .map_err(|_| WriterError::ChangedRowsInvalid)?,
-        );
-        fields.push(Arc::new(arrow_schema::Field::new(
-            field.name(),
-            data_type,
-            true,
-        )));
+/// Keep the prepared columns intact until the API request has been judged.
+/// Only metadata and reader tokens change. Take other columns once, and only
+/// if the accepted rows differ from the staged rows in number or order.
+#[derive(Default)]
+pub(super) struct ApiRows {
+    pub(super) taken: Vec<u32>,
+    pub(super) metadata: Vec<String>,
+    pub(super) permissions: Vec<Vec<String>>,
+}
+
+impl ApiRows {
+    pub(super) fn finish(self, config: &Config, staged: &RecordBatch) -> Result<RecordBatch> {
+        let settings = &config.namespace.settings;
+        let built_in = fyrr_core::attributes::BUILT_IN_COLUMNS.len();
+        let indices = (self.taken.len() != staged.num_rows()
+            || self
+                .taken
+                .iter()
+                .enumerate()
+                .any(|(i, &row)| row as usize != i))
+        .then(|| arrow_array::UInt32Array::from(self.taken));
+        let schema = staged.schema();
+        let mut fields = Vec::with_capacity(staged.num_columns());
+        let mut arrays = Vec::with_capacity(staged.num_columns());
+        let metadata: ArrayRef = Arc::new(StringArray::from(self.metadata));
+        let permissions: ArrayRef = Arc::new(crate::prepare::string_lists(
+            self.permissions.iter().map(Vec::as_slice),
+        ));
+        for (i, (field, column)) in schema.fields().iter().zip(staged.columns()).enumerate() {
+            if i < built_in {
+                fields.push(field.clone());
+            } else {
+                let data_type = match settings.attributes.get(field.name()) {
+                    Some(kind) => kind.arrow_type(),
+                    None if settings.vectors.contains_key(field.name()) => {
+                        column.data_type().clone()
+                    }
+                    None => continue,
+                };
+                fields.push(Arc::new(arrow_schema::Field::new(
+                    field.name(),
+                    data_type,
+                    true,
+                )));
+            }
+            arrays.push(match field.name().as_str() {
+                "metadata_json" => metadata.clone(),
+                "readers" => permissions.clone(),
+                _ => match &indices {
+                    Some(indices) => arrow_select::take::take(column.as_ref(), indices, None)
+                        .map_err(|_| WriterError::ChangedRowsInvalid)?,
+                    None => column.clone(),
+                },
+            });
+        }
+        if fields.len() != built_in + settings.attributes.len() + settings.vectors.len() {
+            return Err(WriterError::ChangedRowsInvalid);
+        }
+        RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
+            .map_err(|_| WriterError::ChangedRowsInvalid)
     }
-    // Every attribute of the settings is a column of the staged rows.
-    if fields.len() - built_in != attributes.len() + vectors.len() {
-        return Err(WriterError::ChangedRowsInvalid);
-    }
-    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)
-        .map_err(|_| WriterError::ChangedRowsInvalid)
 }
 
 pub(crate) fn own_readers(batch: &RecordBatch, row: usize) -> Result<Option<Vec<String>>> {
     let metadata: serde_json::Value =
         serde_json::from_str(strings(batch, "metadata_json")?.value(row))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
+    section_readers(&metadata)
+}
+
+pub(super) fn section_readers(metadata: &serde_json::Value) -> Result<Option<Vec<String>>> {
     metadata
         .get(OWN_READERS)
         .map(|own| {
@@ -246,6 +265,10 @@ pub fn state(batch: &RecordBatch, row: usize) -> Result<DocumentState> {
     let metadata: serde_json::Value =
         serde_json::from_str(strings(batch, "metadata_json")?.value(row))
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
+    metadata_state(&metadata)
+}
+
+pub(super) fn metadata_state(metadata: &serde_json::Value) -> Result<DocumentState> {
     let value = metadata
         .get("_fyrr")
         .ok_or(WriterError::DocumentStateInvalid)?;
@@ -272,10 +295,18 @@ pub(crate) fn with_state(
             .map_err(|_| WriterError::ChangedRowsInvalid)?;
     metadata["_fyrr"] =
         serde_json::to_value(state).map_err(|_| WriterError::DocumentStateInvalid)?;
+    with_metadata(batch, metadata.to_string(), permissions)
+}
+
+pub(super) fn with_metadata(
+    batch: &RecordBatch,
+    metadata: String,
+    permissions: &[String],
+) -> Result<RecordBatch> {
     let result = replace(
         batch,
         "metadata_json",
-        Arc::new(StringArray::from(vec![metadata.to_string()])),
+        Arc::new(StringArray::from(vec![metadata])),
     )?;
     replace(&result, "readers", readers(permissions))
 }
