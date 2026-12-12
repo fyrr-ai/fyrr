@@ -351,7 +351,7 @@ impl PreparedReader {
         } else {
             Arc::new(Float32Array::from(vector.to_vec()))
         };
-        let (start, before) = (Instant::now(), self.mirror.counters());
+        let start = Instant::now();
         let (rows, _) = self
             .native_dense_rows(
                 column,
@@ -363,7 +363,7 @@ impl PreparedReader {
                 telemetry,
             )
             .await?;
-        self.stage(telemetry, "dense_named", start, before);
+        Self::stage_time(telemetry, "dense_named", start);
         Ok(rows)
     }
 
@@ -427,7 +427,6 @@ impl PreparedReader {
         };
         let indexed = self.rows.maps_enabled() && plan.indexed && !exact;
         loop {
-            let before = self.mirror.counters();
             let start = Instant::now();
             // Whether the index itself found a row: the unindexed tail is
             // scanned, whatever it holds.
@@ -445,9 +444,8 @@ impl PreparedReader {
             } else {
                 None
             };
-            self.stage(telemetry, "dense_routing_ann", start, before);
+            Self::stage_time(telemetry, "dense_routing_ann", start);
             let refine_start = Instant::now();
-            let refine_counters = self.mirror.counters();
             let has_index = self
                 .generation
                 .publication
@@ -462,7 +460,7 @@ impl PreparedReader {
                 {
                     DenseRefinement::Rows(rows) => rows,
                     DenseRefinement::Expand(next) => {
-                        self.stage(telemetry, "dense_refinement", refine_start, refine_counters);
+                        Self::stage_time(telemetry, "dense_refinement", refine_start);
                         shortlist = next;
                         continue;
                     }
@@ -502,7 +500,7 @@ impl PreparedReader {
             if rows.len() != wanted {
                 return Err(StorageUnavailable);
             }
-            self.stage(telemetry, "dense_refinement", refine_start, refine_counters);
+            Self::stage_time(telemetry, "dense_refinement", refine_start);
             telemetry.unindexed_rows_scanned +=
                 selected_unindexed(&admission.unindexed, self.selected_rows());
             return Ok((rows, by_index));
@@ -521,7 +519,6 @@ impl PreparedReader {
         let tie_bound = k * RESCORE_MAXIMUM;
 
         let sparse_start = Instant::now();
-        let sparse_counters = self.mirror.counters();
         // Admit the unindexed tail as well as indexed candidates before
         // the sparse read of vectors or metadata. This finite mask
         // is authoritative; an equivalent SQL refine would reread ACLs.
@@ -540,14 +537,8 @@ impl PreparedReader {
             .try_into_batch()
             .await
             .map_err(|_| StorageUnavailable)?;
-        self.stage(
-            telemetry,
-            "dense_sparse_read",
-            sparse_start,
-            sparse_counters,
-        );
+        Self::stage_time(telemetry, "dense_sparse_read", sparse_start);
         let rescore_start = Instant::now();
-        let rescore_counters = self.mirror.counters();
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
         let batch = lance_index::vector::flat::compute_distance(
             key,
@@ -557,12 +548,7 @@ impl PreparedReader {
         )
         .await
         .map_err(|_| StorageUnavailable)?;
-        self.stage(
-            telemetry,
-            "float16_rescore",
-            rescore_start,
-            rescore_counters,
-        );
+        Self::stage_time(telemetry, "float16_rescore", rescore_start);
         let distances = column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
         let mut ranked: Vec<_> = (0..batch.num_rows()).collect();
         ranked.sort_unstable_by(|a, b| distances.value(*a).total_cmp(&distances.value(*b)));

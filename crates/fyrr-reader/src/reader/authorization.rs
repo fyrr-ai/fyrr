@@ -285,14 +285,13 @@ impl PreparedReader {
     /// Concurrent cold routes for the same cache key share one walk; a walk
     /// that fails or is cancelled leaves none, so Lance's own search under the
     /// permission predicate answers and the next such request walks again.
-    pub(super) async fn route(&mut self, telemetry: &mut Telemetry) -> Result<()> {
+    pub(super) async fn route(&mut self) -> Result<()> {
         if self.rows.complete().is_none()
             || self.rows.maps_enabled()
             || !self.generation.reservation.warm()
         {
             return Ok(());
         }
-        let (stage, before) = (Instant::now(), self.mirror.counters());
         let key = self.cache_key()?;
         // Another worker may have walked for this grant meanwhile.
         if let Some(admission) = self.cached(&key)?
@@ -303,7 +302,6 @@ impl PreparedReader {
         }
         let roots_started = Instant::now();
         if !matches!(self.settle_roots().await, Ok(true)) || self.generation.roots().is_none() {
-            self.stage(telemetry, "admission", stage, before);
             return Ok(());
         }
         let roots_elapsed = roots_started.elapsed();
@@ -350,14 +348,10 @@ impl PreparedReader {
         };
         drop(stale);
         match plan {
-            AdmissionPlan::Cached(admission) => {
-                self.bind(admission);
-                self.stage(telemetry, "admission", stage, before);
-            }
+            AdmissionPlan::Cached(admission) => self.bind(admission),
             AdmissionPlan::Wait(shared) => {
                 let result = shared.await;
                 self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
-                self.stage(telemetry, "admission", stage, before);
                 if result.cache_unavailable {
                     return Err(AuthorizationUnavailable);
                 }
@@ -373,7 +367,7 @@ impl PreparedReader {
     /// its walk is outside every request.
     pub(crate) async fn prepare_admission(&mut self) -> Result<()> {
         self.rebuild_admission().await?;
-        self.route(&mut Telemetry::default()).await
+        self.route().await
     }
 
     /// The first binding of a warm generation settles its reservation; a

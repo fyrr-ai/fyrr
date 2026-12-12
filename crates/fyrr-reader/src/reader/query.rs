@@ -2,8 +2,18 @@ use super::dense::RESCORED_ROWS;
 use super::*;
 use lance::cache::DeepSizeOf;
 
-type LexicalQuery = Result<(Vec<Candidate>, u64, u64)>;
+type LexicalRows = (Vec<Candidate>, u64, u64);
 type DenseQuery = Result<(Vec<Candidate>, Option<Arc<[f32]>>)>;
+
+fn record_lexical(
+    telemetry: &mut Telemetry,
+    (rows, fetched, bound_hits): LexicalRows,
+) -> Vec<Candidate> {
+    telemetry.lexical_candidates_fetched += fetched;
+    telemetry.lexical_tie_bound_hits += bound_hits;
+    rows
+}
+
 impl PreparedReader {
     /// Runs one search, as `fyrr reader search` and the MCP `search` tool do.
     pub async fn search(&mut self, args: &QueryRequest) -> Result<SearchOutput> {
@@ -206,7 +216,10 @@ impl PreparedReader {
             && args.search.exact != Some(true)
             && (self.config.embedding.reader_live || vectors.vectors.iter().all(Result::is_ok))
         {
-            self.route(&mut telemetry).await?;
+            // Routing precedes both lanes here, so its reads belong to admission.
+            let (start, before) = (Instant::now(), self.mirror.counters());
+            self.route().await?;
+            self.stage(&mut telemetry, "admission", start, before);
         }
         let start = Instant::now();
         let counters = self.mirror.counters();
@@ -233,14 +246,6 @@ impl PreparedReader {
             }
         };
         let (dense, embedding_failed) = dense?;
-        // Shared mirror counters cannot attribute overlapping reads to a lane.
-        // Keep lane timers, but charge concurrent I/O exactly once to this stage.
-        telemetry
-            .stage_s3_requests
-            .retain(|name, _| !name.starts_with("dense_") && name != "float16_rescore");
-        telemetry
-            .stage_s3_bytes
-            .retain(|name, _| !name.starts_with("dense_") && name != "float16_rescore");
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
         let ranked_queries = self
             .compose_queries(
@@ -478,17 +483,16 @@ impl PreparedReader {
                     .await
                     .map(Some)
                 };
-                let stages = (
-                    telemetry.stage_s3_requests.clone(),
-                    telemetry.stage_s3_bytes.clone(),
-                );
                 let (start, counters) = (Instant::now(), self.mirror.counters());
                 let dense_lane = async {
                     let Ok(vector) = &vector else {
                         return Ok(Vec::new());
                     };
                     if sub.vector_attribute.is_none() {
-                        self.route(&mut telemetry).await?;
+                        // Here routing overlaps the lexical lane.
+                        let route_start = Instant::now();
+                        self.route().await?;
+                        Self::stage_time(&mut telemetry, "admission", route_start);
                     }
                     self.dense_attribute(
                         sub.vector_attribute.as_deref(),
@@ -503,16 +507,8 @@ impl PreparedReader {
                 let (lexical_rows, dense_rows) = tokio::try_join!(lexical_lane, async {
                     Ok::<_, ReaderError>(dense_lane.await)
                 })?;
-                // Shared mirror counters cannot attribute overlapping reads to a
-                // lane, and the dense stages nest. Charge the lanes' I/O once,
-                // to this stage, as a batch does.
-                (telemetry.stage_s3_requests, telemetry.stage_s3_bytes) = stages;
                 self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-                let lexical = lexical_rows.map(|(rows, fetched, bound_hits)| {
-                    telemetry.lexical_candidates_fetched += fetched;
-                    telemetry.lexical_tie_bound_hits += bound_hits;
-                    rows
-                });
+                let lexical = lexical_rows.map(|rows| record_lexical(&mut telemetry, rows));
                 (dense_rows?, lexical)
             };
             let (stage, counters) = (Instant::now(), self.mirror.counters());
@@ -539,7 +535,7 @@ impl PreparedReader {
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
-    ) -> Vec<LexicalQuery> {
+    ) -> Vec<Result<LexicalRows>> {
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
         // queries of the request: the grant's rows, and its SQL where the text
@@ -718,7 +714,7 @@ impl PreparedReader {
         &mut self,
         args: &QueryRequest,
         predicate: &str,
-        lexical: Vec<LexicalQuery>,
+        lexical: Vec<Result<LexicalRows>>,
         dense: Vec<DenseQuery>,
         completion: &mut Option<(&mut Option<DenseCompletion>, usize)>,
         telemetry: &mut Telemetry,
@@ -728,9 +724,7 @@ impl PreparedReader {
         for (query_index, (lexical, dense)) in lexical.into_iter().zip(dense).enumerate() {
             let (dense, vector) = dense?;
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            let (lexical, fetched, bound_hits) = lexical?;
-            telemetry.lexical_candidates_fetched += fetched;
-            telemetry.lexical_tie_bound_hits += bound_hits;
+            let lexical = record_lexical(telemetry, lexical?);
             #[cfg(test)]
             self.trace_stages(|stages| {
                 let keys = |rows: &[Candidate]| {
@@ -815,6 +809,12 @@ impl PreparedReader {
         .await
     }
 
+    /// Nested stages share mirror counters with the other lane. Keep their
+    /// timers and charge all overlapping reads once to `retrieval_concurrent`.
+    pub(super) fn stage_time(telemetry: &mut Telemetry, name: &str, start: Instant) {
+        *telemetry.stage_us.entry(name.into()).or_default() += micros(start.elapsed());
+    }
+
     pub(crate) fn stage(
         &self,
         telemetry: &mut Telemetry,
@@ -823,20 +823,9 @@ impl PreparedReader {
         before: crate::mirror::IoSnapshot,
     ) {
         let after = self.mirror.counters();
-        telemetry
-            .stage_us
-            .entry(name.into())
-            .and_modify(|us| *us += micros(start.elapsed()))
-            .or_insert_with(|| micros(start.elapsed()));
-        telemetry
-            .stage_s3_requests
-            .entry(name.into())
-            .and_modify(|count| *count += after.requests - before.requests)
-            .or_insert(after.requests - before.requests);
-        telemetry
-            .stage_s3_bytes
-            .entry(name.into())
-            .and_modify(|bytes| *bytes += after.bytes - before.bytes)
-            .or_insert(after.bytes - before.bytes);
+        Self::stage_time(telemetry, name, start);
+        *telemetry.stage_s3_requests.entry(name.into()).or_default() +=
+            after.requests - before.requests;
+        *telemetry.stage_s3_bytes.entry(name.into()).or_default() += after.bytes - before.bytes;
     }
 }
