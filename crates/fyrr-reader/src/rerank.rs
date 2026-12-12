@@ -421,6 +421,10 @@ pub(crate) async fn rerank(
         return Ok(false);
     };
     let column = scored_column(reader, choice)?;
+    let override_queries = choice
+        .and_then(|r| r.query.as_deref())
+        .map(|text| vec![text; queries.len()]);
+    let queries = override_queries.as_deref().unwrap_or(queries);
     let start = Instant::now();
     let deadline = start + config.deadline.as_duration();
     let refused_admission = Arc::new(AtomicBool::new(false));
@@ -474,11 +478,18 @@ async fn rerank_inner(
     let Some(reranker) = reader.reranker.clone() else {
         return Err(StorageUnavailable);
     };
-    if ranked.iter().all(Vec::is_empty) {
+    // A vector-only sub-query has no scoring text unless the caller
+    // supplied an override. Its rows keep their original order.
+    let scored = ranked
+        .iter()
+        .zip(queries)
+        .filter(|(rows, query)| !rows.is_empty() && !query.is_empty())
+        .count();
+    if scored == 0 {
         return Ok(false);
     }
     // Account decoded text, escaped JSON and provider scratch through the serving pool.
-    let scratch = ranked.iter().filter(|rows| !rows.is_empty()).count() * MAX_TEXT_BYTES * 8;
+    let scratch = scored * MAX_TEXT_BYTES * 8;
     let claim = reader
         .namespace
         .budget
@@ -592,9 +603,9 @@ async fn prepare_rerank_documents(
     column: &str,
 ) -> Result<Vec<Result<Vec<String>>>> {
     let mut documents = Vec::with_capacity(ranked.len());
-    for rows in ranked.iter() {
+    for (rows, &query) in ranked.iter().zip(queries) {
         let head = &rows[..rows.len().min(config.settings.candidates)];
-        if head.is_empty() {
+        if head.is_empty() || query.is_empty() {
             documents.push(Ok(Vec::new()));
             continue;
         }
@@ -615,8 +626,8 @@ async fn prepare_rerank_documents(
         let ids = ids(&batch)?;
         let text = strings(&batch, column)?;
         let mut texts = Vec::new();
-        let wanted = terms(queries[documents.len()]);
-        let mut bytes = queries[documents.len()].len();
+        let wanted = terms(query);
+        let mut bytes = query.len();
         let mut oversized = false;
         for row in head {
             let index = ids

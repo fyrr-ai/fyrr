@@ -209,6 +209,19 @@ class Embeddings(http.server.ThreadingHTTPServer):
         return self.cache[key]
 
 
+def request_body(handler):
+    if handler.headers.get("Transfer-Encoding", "").lower() != "chunked":
+        return handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
+    data = b""
+    while True:
+        size = int(handler.rfile.readline().split(b";")[0], 16)
+        if size == 0:
+            handler.rfile.readline()
+            return data
+        data += handler.rfile.read(size)
+        handler.rfile.readline()
+
+
 class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -225,7 +238,11 @@ class EmbeddingHandler(http.server.BaseHTTPRequestHandler):
         self.reply({"data": [{"id": "BAAI/bge-m3"}]})
 
     def do_POST(self):
-        call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        call = json.loads(request_body(self))
+        if self.path == "/v1/rerank":
+            # Reverse the candidate order so cutting a list too early is visible.
+            rows = [{"index": n, "relevance_score": n} for n in range(len(call["documents"]))]
+            return self.reply({"results": rows})
         if not self.server.released.is_set():
             with self.server.lock:
                 self.server.held += 1
@@ -835,18 +852,6 @@ class S3ProxyHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def body(self):
-        if self.headers.get("Transfer-Encoding", "").lower() != "chunked":
-            return self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        data = b""
-        while True:
-            size = int(self.rfile.readline().split(b";")[0], 16)
-            if size == 0:
-                self.rfile.readline()
-                return data
-            data += self.rfile.read(size)
-            self.rfile.readline()
-
     def label(self):
         """The request as the store sees it: a method and an object."""
         url = urllib.parse.urlsplit(self.path)
@@ -872,7 +877,7 @@ class S3ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def forward(self):
         server, run = self.server, self.server.run
-        data = self.body()
+        data = request_body(self)
         method, key = self.label()
         with run.lock:
             run.paths.add(key)
@@ -1072,7 +1077,9 @@ fixture = "{self.root / "input.json"}"
             config = extra.get("all", "") + extra.get(host, "") + config
             if host != "snapshot":
                 # The snapshot's reader serves MCP on stdio, whatever the hosts serve.
-                config += self.ported(fixture.get("append", ""))
+                config += self.ported(fixture.get("append", "")).replace(
+                    "{reranker}", f"{self.embeddings.endpoint}/rerank"
+                )
             if self.keycloak:
                 config += (
                     f"\n[identity.directory]\nprovider = 'keycloak'\n"
