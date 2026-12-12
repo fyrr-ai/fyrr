@@ -937,6 +937,7 @@ class Run:
         self.results = []
         self.unexpected = []
         self.step_env = {}
+        self.publications = {}
         self.step_name = ""
         self.launched = 0
         self.background = {}
@@ -1168,7 +1169,8 @@ fixture = "{self.root / "input.json"}"
             endpoint = os.environ["FYRR_TEST_S3_ENDPOINT"]
             original = self.configs[host].read_text()
             config.write_text(original.replace(f'"{endpoint}"', f'"{proxy.endpoint}"'))
-        argv = [str(binary), "--config", str(config), *self.expanded(step["run"], environment)]
+        args = self.expanded(step["run"], environment | self.publications)
+        argv = [str(binary), "--config", str(config), *args]
         return argv, environment, self.configs[host].parent, record, proxy
 
     def launched_as(self, child, events, proxy):
@@ -1728,6 +1730,9 @@ fixture = "{self.root / "input.json"}"
                     }
                 )
             history, manifest = [], (head or {}).get("content", {}) or {}
+            if manifest.get("publication_id"):
+                name = f"FYRR_DVM_PUBLICATION_{manifest['sequence']}"
+                self.publications[name] = manifest["publication_id"]
             manifest = manifest.get("manifest")
             while manifest:
                 body = self.read(f"{namespace}/{manifest}")

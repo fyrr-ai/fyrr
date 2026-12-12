@@ -133,6 +133,8 @@ files = { "sources/0.txt" = false }      # write (a string) or delete (false) fi
 storage = [{ do = "replace", target = "envelopes/env:allowed/content/", pick = "last", bytes = "half" }]
 record = ["revisions-seen.json"]         # fixture files the provider writes
 snapshot = true               # false skips state.*
+# A snapshot with history or settings makes its served publication ID
+# available as $FYRR_DVM_PUBLICATION_N in later run arguments (N is its sequence).
 snapshot_parts = ["history", "settings", "objects", "rows", "status"]  # parts of state.* (default all)
 timeout = 600                 # seconds before the step's process is killed
 want = { base = 1, head = 0 } # the exit code the step must end with (or `want = 0` on both sides)

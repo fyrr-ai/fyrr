@@ -1,11 +1,12 @@
 use super::*;
+use crate::prepare::QueuedRows;
 
 #[derive(Debug)]
 pub(super) struct ContentWork<'a> {
     pub(super) config: &'a Config,
     pub(super) lease: &'a LeaseGuard,
     pub(super) dataset: Option<Dataset>,
-    pub(super) queued: BTreeMap<String, arrow_array::RecordBatch>,
+    pub(super) queued: BTreeMap<&'a str, &'a QueuedRows>,
     pub(super) lineage: CommitLineage,
     pub(super) acl_changed: bool,
     pub(super) written: crate::apply::Written,
@@ -119,9 +120,26 @@ impl<'a> ContentWork<'a> {
                 let mut kept = Vec::with_capacity(content_envelopes.len());
                 for &envelope in content_envelopes {
                     lease.head().await?;
-                    if self.queued.contains_key(&envelope.envelope_id) {
-                        kept.push(envelope);
-                        continue;
+                    if let Some(rows) = self.queued.get(envelope.envelope_id.as_str()) {
+                        // An older restore may have reordered columns. Both a
+                        // spill and an in-memory batch address them by position.
+                        // Retry from fresh input if the prepared prefix changed.
+                        let schema = match rows {
+                            QueuedRows::Memory { batch, .. } => batch.schema(),
+                            QueuedRows::Spill(schema) => schema.clone(),
+                        };
+                        let fields = ds.schema().fields.iter().map(|f| &f.name);
+                        if !fields
+                            .take(schema.fields().len())
+                            .eq(schema.fields().iter().map(|f| f.name()))
+                        {
+                            deferred.unread.push(envelope.envelope_id.clone());
+                            continue;
+                        }
+                        if matches!(rows, QueuedRows::Memory { .. }) {
+                            kept.push(envelope);
+                            continue;
+                        }
                     }
                     if let Some(verified) = crate::apply::verify_deferred(
                         config,
@@ -229,8 +247,13 @@ impl<'a> ContentWork<'a> {
                 lease.head().await?;
                 let verified = self
                     .queued
-                    .remove(&envelope.envelope_id)
-                    .map(crate::apply::PreparedRows::Memory)
+                    .remove(envelope.envelope_id.as_str())
+                    .and_then(|rows| match rows {
+                        QueuedRows::Memory { batch, .. } => {
+                            Some(crate::apply::PreparedRows::Memory(batch.clone()))
+                        }
+                        QueuedRows::Spill(_) => None,
+                    })
                     .or_else(|| {
                         verified_fragments
                             .remove(envelope.envelope_id.as_str())

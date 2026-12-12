@@ -341,8 +341,8 @@ pub(super) async fn restore_held(
             age(m.committed_at).is_none_or(|age| age < config.writer.purge_window.as_duration())
         })
         .ok_or(WriterError::RestoreHorizonExpired)?;
-    let mut dataset = pinned(config, &head)
-        .await?
+    let served = pinned(config, &head).await?;
+    let mut dataset = served
         .checkout_version(target.lance_version)
         .await
         .map_err(|_| WriterError::RestoreHorizonExpired)?;
@@ -374,6 +374,7 @@ pub(super) async fn restore_held(
         lease,
         &mut dataset,
         &mut work,
+        Some(&served),
     ))
     .await?;
     // An index that the settings have switched off since does not come back.

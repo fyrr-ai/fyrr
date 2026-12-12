@@ -369,6 +369,7 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
     };
     let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+    let before = super::hosts::publication(&config).await.1;
     // Hold publication while a settings request adds a column. The earlier
     // request has already resolved its schema when it asks for the embedding.
     let parked = crate::common::park("maintenance");
@@ -395,6 +396,27 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
     );
     assert_eq!(
         stored(&config, "root_id = 'queued' AND z IS NULL")
+            .await
+            .num_rows(),
+        1
+    );
+
+    // Restoring a version from before both columns were added must keep
+    // their physical order for writes already prepared against this table.
+    let add = json!({"settings": {"attributes": {"a": "int"}}});
+    assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &add).await.0, 200);
+    embed(&root, &["restoring"]);
+    root.embedding.hold();
+    let pending = json!({"upserts": [{"id": "q", "text": "restoring", "z": 19, "a": 73}]});
+    let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &pending), async {
+        held(&root, "restoring").await;
+        let restored = run_when_free(&config, &["writer", "restore", &before.publication_id]).await;
+        root.embedding.release();
+        assert_eq!(restored["from_publication"], before.publication_id);
+    });
+    assert_eq!(answer, one);
+    assert_eq!(
+        stored(&config, "root_id = 'q' AND z = 19 AND a = 73")
             .await
             .num_rows(),
         1

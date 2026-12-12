@@ -600,7 +600,7 @@ async fn publish_groups(
                 .iter()
                 .filter_map(|write| {
                     let rows = write.rows.as_ref()?;
-                    Some((write.envelope.envelope_id.clone(), rows.batch.clone()))
+                    Some((write.envelope.envelope_id.as_str(), rows))
                 })
                 .collect();
             let result = Box::pin(commit_as(
@@ -682,9 +682,9 @@ async fn group(
     while let Some(at) = queue.first(&config.namespace.name) {
         let write = &queue.waiting[at];
         let (mut more_rows, mut more_bytes) = envelope_work(config, &write.envelope)?;
-        if let Some(rows) = &write.rows {
-            more_rows = more_rows.saturating_add(rows.batch.num_rows() as u64);
-            more_bytes = more_bytes.saturating_add(rows.batch.get_array_memory_size() as u64);
+        if let Some(crate::prepare::QueuedRows::Memory { batch, .. }) = &write.rows {
+            more_rows = more_rows.saturating_add(batch.num_rows() as u64);
+            more_bytes = more_bytes.saturating_add(batch.get_array_memory_size() as u64);
         }
         rows = rows.saturating_add(more_rows);
         bytes = bytes.saturating_add(more_bytes);
