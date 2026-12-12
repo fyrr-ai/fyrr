@@ -119,7 +119,7 @@ impl Scheduler {
     }
 
     pub(super) fn warm_at(&self) -> Option<Instant> {
-        (!self.dormant && self.template.as_ref().is_some_and(Self::can_warm))
+        (!self.checks.dormant() && self.template.as_ref().is_some_and(Self::can_warm))
             .then_some(self.warm.next)
     }
 
@@ -169,7 +169,7 @@ impl Scheduler {
         let Some(until) = self.warm.requested_until else {
             return;
         };
-        let settled = !self.dormant
+        let settled = !self.checks.dormant()
             && self.preparation.is_none()
             && self.warm.active.is_none()
             && self
@@ -186,11 +186,11 @@ impl Scheduler {
         if self.warm.requested_until.is_some() {
             return;
         }
-        self.wake();
+        self.checks.wake();
         self.warm.requested_until = Some(until);
         // A warming that failed is repeated when its delay has passed.
         if self.warm.loss.is_none() {
-            self.warm.next = self.last_request;
+            self.warm.next = self.checks.last_request;
         }
     }
 
@@ -236,7 +236,7 @@ impl Scheduler {
             if superseded {
                 // Newer than the version the reader holds: look for it now.
                 if self.warm.requested_until.is_some() {
-                    self.next_check = Instant::now();
+                    self.checks.next = Instant::now();
                 }
             } else if !asked {
                 self.warm.requested_until = None;
