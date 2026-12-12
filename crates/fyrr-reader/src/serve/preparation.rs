@@ -93,7 +93,7 @@ pub(super) fn prepare_version(
     context: &PreparationContext,
     reader: Option<&PreparedReader>,
     trigger: Trigger,
-    cancel_warm: CancellationToken,
+    cancel_warm: Option<CancellationToken>,
 ) -> VersionPreparation {
     let context = context.clone();
     let current = reader.map(|r| {
@@ -160,7 +160,9 @@ pub(super) fn prepare_version(
                     }
                     return Ok(None);
                 }
-                cancel_warm.cancel();
+                if let Some(cancel) = cancel_warm {
+                    cancel.cancel();
+                }
                 pin.retire();
                 let age = (fyrr_core::clock::now() - *committed)
                     .to_std()
