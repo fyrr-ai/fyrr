@@ -332,10 +332,11 @@ async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_
         held(&root, "embedded text").await;
         // Well within the provider's timeout of 30 s, which would fail the
         // large write.
-        let small = tokio::time::timeout(
-            Duration::from_secs(15),
-            writer.post(WRITE_KEY, "dense-fixture", &row("small")),
-        )
+        let small = tokio::time::timeout(Duration::from_secs(15), async {
+            // Creating a sibling needs an exclusive schema gate.
+            assert_eq!(writer.post(WRITE_KEY, "shop-b", &row("other")).await, one);
+            writer.post(WRITE_KEY, "dense-fixture", &row("small")).await
+        })
         .await;
         // A cache hit in another namespace needs no provider turn.
         let hit = tokio::time::timeout(

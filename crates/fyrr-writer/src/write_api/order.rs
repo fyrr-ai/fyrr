@@ -45,6 +45,7 @@ struct State {
 
 #[derive(Debug)]
 struct Entry {
+    gate: Arc<tokio::sync::RwLock<()>>,
     namespace: String,
     /// Whether it has read the namespace and taken the gate it prepares under.
     decided: bool,
@@ -58,7 +59,15 @@ impl Order {
         let mut state = self.lock();
         state.arrived += 1;
         let at = state.arrived;
+        // At most IN_FLIGHT entries. Dropping the last turn drops the gate.
+        let gate = state
+            .waiting
+            .values()
+            .find(|e| e.namespace == namespace)
+            .map(|e| e.gate.clone())
+            .unwrap_or_default();
         let entry = Entry {
+            gate,
             namespace: namespace.to_owned(),
             decided: false,
             touches: None,
@@ -86,6 +95,10 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    pub(super) fn gate(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.order.lock().waiting[&self.at].gate.clone()
+    }
+
     /// Waits until every request that arrived before this one in its
     /// namespace has decided.
     pub(super) async fn after_earlier_decisions(&self) {

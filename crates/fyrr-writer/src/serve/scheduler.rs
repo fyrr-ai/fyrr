@@ -1,10 +1,10 @@
-//! What the namespace tasks of `writer serve` share: one publication of the API and one turn of
-//! maintenance at a time. It is the only place where the work of a namespace waits for another's.
+//! Bound concurrent publications and maintenance turns across namespace tasks.
+//! Each task still runs serially.
 //!
 //! The configured namespace takes no publication permit: its timer commits, its pull and its own
-//! writes are the work it does one at a time, beside one API publication and one turn.
+//! writes are the work it does one at a time, beside the other namespace tasks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -23,15 +23,15 @@ pub(crate) struct Scheduler {
 
 #[derive(Debug, Default)]
 struct State {
-    /// The namespace that publishes writes of the API.
-    publishing: Option<String>,
+    slots: usize,
+    publishing: HashSet<String>,
     /// The writes accepted and not answered yet, by acceptance number.
     accepted: BTreeMap<u64, String>,
     next: u64,
     /// When each namespace's writes are due, as its task last said.
     due: HashMap<String, Due>,
-    /// The namespace that the maintenance permit is granted to, and whether its task took it.
-    maintaining: Option<(String, bool)>,
+    /// Maintenance grants by namespace. True once the task takes the grant.
+    maintaining: HashMap<String, bool>,
     /// The namespace whose write round the permit waits for.
     reserved: Option<String>,
     places: Vec<Place>,
@@ -85,9 +85,7 @@ struct Place {
 impl State {
     /// Whether `name` currently holds the maintenance permit and cannot enter `publication`.
     fn busy_maintaining(&self, name: &str) -> bool {
-        self.maintaining
-            .as_ref()
-            .is_some_and(|(held, taken)| *taken && held == name)
+        self.maintaining.get(name) == Some(&true)
     }
 
     /// The namespace whose oldest write, among those that are due now and not blocked in
@@ -95,7 +93,7 @@ impl State {
     fn first_due(&self, now: Instant) -> (Option<&str>, Option<Instant>) {
         let mut next: Option<Instant> = None;
         for name in self.accepted.values() {
-            if self.busy_maintaining(name) {
+            if self.busy_maintaining(name) || self.publishing.contains(name) {
                 continue;
             }
             let due = self.due.get(name).map_or(Some(now), |due| due.at(now));
@@ -109,7 +107,7 @@ impl State {
     }
 
     fn is_due(&self, name: &str, now: Instant) -> bool {
-        if self.busy_maintaining(name) {
+        if self.busy_maintaining(name) || self.publishing.contains(name) {
             return false;
         }
         let due = self.due.get(name).map_or(Some(now), |due| due.at(now));
@@ -134,28 +132,38 @@ impl State {
     /// Gives a free maintenance permit to the first place whose task can take it now, returning
     /// its notifier so only the granted task is woken.
     fn grant(&mut self) -> Option<Arc<Notify>> {
-        if self.maintaining.is_some() {
+        if self.maintaining.len() >= self.slots {
             return None;
         }
-        if let Some(reserved) = self.reserved.clone() {
+        if let Some(reserved) = self
+            .reserved
+            .clone()
+            .filter(|n| !self.maintaining.contains_key(n))
+        {
             match self
                 .place(&reserved)
                 .map(|place| (place.ready, place.notify.clone()))
             {
                 Some((Readiness::Ready, notify)) => {
-                    self.maintaining = Some((reserved, false));
+                    self.maintaining.insert(reserved, false);
                     return Some(notify);
                 }
                 // Its write round ends within one `direct`.
-                Some((Readiness::Writes, _)) => return None,
+                Some((Readiness::Writes, _)) if self.maintaining.len() + 1 == self.slots => {
+                    return None;
+                }
+                Some((Readiness::Writes, _)) => {}
                 // Gone, pulling, or behind a lease of another process: nothing to wait for.
                 _ => self.reserved = None,
             }
         }
         let mut skipped = Vec::new();
         for at in self.order() {
+            if self.maintaining.contains_key(&self.places[at].name) {
+                continue;
+            }
             if self.places[at].ready == Readiness::Ready {
-                self.maintaining = Some((self.places[at].name.clone(), false));
+                self.maintaining.insert(self.places[at].name.clone(), false);
                 let notify = self.places[at].notify.clone();
                 for at in skipped {
                     self.skip(at);
@@ -184,13 +192,13 @@ impl State {
     }
 
     fn release(&mut self) -> Option<Arc<Notify>> {
-        self.maintaining = None;
         self.releases += 1;
         if self.reserved.is_none() {
             // A reservation waits for no place before it that can take the permit now.
             let first = self.order().into_iter().find(|&at| {
                 let place = &self.places[at];
-                place.reserve || place.ready == Readiness::Ready
+                !self.maintaining.contains_key(&place.name)
+                    && (place.reserve || place.ready == Readiness::Ready)
             });
             if let Some(at) = first.filter(|&at| self.places[at].reserve) {
                 self.places[at].reserve = false;
@@ -220,11 +228,15 @@ impl Drop for Ticket {
 /// The publication permit, held for one `commit::direct`.
 #[derive(Debug)]
 pub(crate) struct Publishing {
+    namespace: String,
     scheduler: Arc<Scheduler>,
 }
 impl Drop for Publishing {
     fn drop(&mut self) {
-        self.scheduler.lock_state().publishing = None;
+        self.scheduler
+            .lock_state()
+            .publishing
+            .remove(&self.namespace);
         self.scheduler.changed.notify_waiters();
     }
 }
@@ -232,16 +244,15 @@ impl Drop for Publishing {
 /// The maintenance permit, held for one turn.
 #[derive(Debug)]
 pub(crate) struct Maintaining {
+    namespace: String,
     scheduler: Arc<Scheduler>,
 }
 impl Drop for Maintaining {
     fn drop(&mut self) {
         let (granted, wake_pub) = {
             let mut state = self.scheduler.lock_state();
-            let wake_pub = state
-                .maintaining
-                .as_ref()
-                .is_some_and(|(held, _)| state.accepted.values().any(|name| name == held));
+            state.maintaining.remove(&self.namespace);
+            let wake_pub = state.accepted.values().any(|name| name == &self.namespace);
             let granted = state.release();
             (granted, wake_pub)
         };
@@ -256,9 +267,17 @@ impl Drop for Maintaining {
 
 impl Scheduler {
     pub(crate) fn new(configured: &str) -> Arc<Self> {
+        // Use the effective runtime size, including when writer.threads is unset.
+        let slots = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .min(2);
         Arc::new(Self {
             configured: configured.to_owned(),
-            state: std::sync::Mutex::default(),
+            state: std::sync::Mutex::new(State {
+                slots,
+                ..State::default()
+            }),
             changed: Arc::default(),
         })
     }
@@ -321,12 +340,8 @@ impl Scheduler {
             if state.reserved.as_deref() == Some(namespace) {
                 state.reserved = None;
             }
-            if state
-                .maintaining
-                .as_ref()
-                .is_some_and(|(name, taken)| name == namespace && !taken)
-            {
-                state.maintaining = None;
+            if !state.busy_maintaining(namespace) {
+                state.maintaining.remove(namespace);
             }
             (state.grant(), due_removed)
         };
@@ -362,9 +377,16 @@ impl Scheduler {
                 let mut state = self.lock_state();
                 let now = Instant::now();
                 let (first, next) = state.first_due(now);
-                if state.publishing.is_none() && first.is_none_or(|first| first == namespace) {
-                    state.publishing = Some(namespace.to_owned());
+                if state.publishing.len() < state.slots
+                    && !state.busy_maintaining(namespace)
+                    && first.is_none_or(|first| first == namespace)
+                    && state.publishing.insert(namespace.to_owned())
+                {
+                    if state.publishing.len() < state.slots {
+                        self.changed.notify_waiters();
+                    }
                     return Some(Publishing {
+                        namespace: namespace.to_owned(),
                         scheduler: self.clone(),
                     });
                 }
@@ -389,6 +411,9 @@ impl Scheduler {
     pub(crate) fn maintain(self: &Arc<Self>, namespace: &str) -> Option<Maintaining> {
         let (permit, granted, wake_pub) = {
             let mut state = self.lock_state();
+            if state.busy_maintaining(namespace) || state.publishing.contains(namespace) {
+                return None;
+            }
             if state.place(namespace).is_none() {
                 let arrival = state.arrivals;
                 state.arrivals += 1;
@@ -403,7 +428,8 @@ impl Scheduler {
             }
             let granted = Self::ready_in(&mut state, namespace, Readiness::Ready);
             let (permit, wake_pub) = self.take(&mut state, namespace);
-            let granted = permit.is_none().then_some(granted).flatten();
+            // A second free slot may have been granted to another task.
+            // Its notification must survive even if we took our own grant.
             (permit, granted, wake_pub)
         };
         if let Some(notify) = granted {
@@ -416,8 +442,8 @@ impl Scheduler {
     }
 
     fn take(self: &Arc<Self>, state: &mut State, namespace: &str) -> (Option<Maintaining>, bool) {
-        match &mut state.maintaining {
-            Some((name, taken)) if name == namespace && !*taken => *taken = true,
+        match state.maintaining.get_mut(namespace) {
+            Some(taken) if !*taken => *taken = true,
             _ => return (None, false),
         }
         state.places.retain(|place| place.name != namespace);
@@ -427,6 +453,7 @@ impl Scheduler {
         let wake_pub = state.accepted.values().any(|name| name == namespace);
         (
             Some(Maintaining {
+                namespace: namespace.to_owned(),
                 scheduler: self.clone(),
             }),
             wake_pub,
@@ -455,10 +482,8 @@ impl Scheduler {
     fn ready_in(state: &mut State, namespace: &str, ready: Readiness) -> Option<Arc<Notify>> {
         let at = state.places.iter().position(|p| p.name == namespace)?;
         state.places[at].ready = ready;
-        if ready != Readiness::Ready
-            && state.maintaining.as_ref() == Some(&(namespace.to_owned(), false))
-        {
-            state.maintaining = None;
+        if ready != Readiness::Ready && state.maintaining.get(namespace) == Some(&false) {
+            state.maintaining.remove(namespace);
             state.skip(at);
         }
         if ready == Readiness::Foreign && state.reserved.as_deref() == Some(namespace) {
@@ -525,8 +550,8 @@ impl Scheduler {
             if state.reserved.as_deref() == Some(namespace) {
                 state.reserved = None;
             }
-            if state.maintaining.as_ref() == Some(&(namespace.to_owned(), false)) {
-                state.maintaining = None;
+            if state.maintaining.get(namespace) == Some(&false) {
+                state.maintaining.remove(namespace);
             }
             state.grant()
         };
@@ -550,6 +575,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn publications_follow_the_order_of_acceptance() {
         let scheduler = Scheduler::new("configured");
+        let concurrent = Scheduler::new("configured");
+        concurrent.lock_state().slots = 2;
+        let stop_token = stop();
+        let [a, _b, _c] = ["a", "b", "c"].map(|name| concurrent.accept(name).unwrap());
+        let first = concurrent.publication("a", &stop_token).await.unwrap();
+        let second = futures::poll!(Box::pin(concurrent.publication("b", &stop_token)));
+        assert!(matches!(second, std::task::Poll::Ready(Some(_))));
+        assert!(futures::poll!(Box::pin(concurrent.publication("c", &stop_token))).is_pending());
+        drop(first);
+        drop(a);
+        assert!(futures::poll!(Box::pin(concurrent.publication("c", &stop_token))).is_ready());
+        let _one = concurrent.maintain("x").unwrap();
+        let two = concurrent.maintain("y").unwrap();
+        assert!(concurrent.maintain("z").is_none());
+        drop(two);
+        assert!(concurrent.maintain("z").is_some());
+
         assert!(scheduler.accept("configured").is_none());
         let a = scheduler.accept("a").unwrap();
         let _b = scheduler.accept("b").unwrap();
@@ -940,7 +982,7 @@ mod tests {
 
         let state = scheduler.lock_state();
         assert!(state.accepted.is_empty());
-        assert!(state.publishing.is_none());
-        assert!(state.maintaining.is_none());
+        assert!(state.publishing.is_empty());
+        assert!(state.maintaining.is_empty());
     }
 }

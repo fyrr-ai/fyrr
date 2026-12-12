@@ -172,13 +172,10 @@ async fn ask(
 pub(crate) struct Queue {
     arriving: mpsc::UnboundedReceiver<Write>,
     waiting: Vec<Write>,
-    /// By namespace, until the next try of its writes.
-    tried: BTreeMap<String, Tried>,
-    /// By namespace, until it was left alone for [`GAP`].
-    turns: BTreeMap<String, Turn>,
-    /// By namespace, until the committer takes the lease.
-    asked: BTreeMap<String, Asked>,
-    /// One of `asked` is ready.
+    /// The router creates one queue per namespace.
+    tried: Option<Tried>,
+    turn: Option<Turn>,
+    asked: Option<Asked>,
     wake: Arc<Notify>,
     /// Told too when one of `asked` is ready.
     also: Option<Arc<Notify>>,
@@ -193,9 +190,9 @@ impl Queue {
             Self {
                 arriving,
                 waiting: Vec::new(),
-                tried: BTreeMap::new(),
-                turns: BTreeMap::new(),
-                asked: BTreeMap::new(),
+                tried: None,
+                turn: None,
+                asked: None,
                 wake: Arc::default(),
                 also: None,
                 received: 0,
@@ -206,10 +203,10 @@ impl Queue {
     /// Answers the writes that were not begun: nothing of them is written.
     pub(crate) async fn close(self) {
         drop((self.arriving, self.waiting));
-        for asked in self.asked.into_values() {
-            if let Some((held, _)) = asked.take().await {
-                let _ = held.release().await;
-            }
+        if let Some(asked) = self.asked
+            && let Some((held, _)) = asked.take().await
+        {
+            let _ = held.release().await;
         }
     }
 
@@ -218,7 +215,7 @@ impl Queue {
     pub(crate) async fn ready(&mut self) {
         loop {
             let now = Instant::now();
-            let due = self.names().filter_map(|name| self.due(name, now)).min();
+            let due = self.due(now);
             let wake = self.wake.clone();
             let wait = async {
                 match due {
@@ -237,38 +234,31 @@ impl Queue {
         }
     }
 
-    /// The namespaces to go to now, the one whose write waits longest first.
-    pub(crate) fn namespaces(&mut self) -> Vec<String> {
+    /// Refresh the queue before starting a round. A caller may have left
+    /// since the task woke up, or another process may still hold the lease.
+    pub(crate) fn due_now(&mut self) -> bool {
         self.take_in();
         let now = Instant::now();
-        self.turns.retain(|_, turn| now < turn.due + GAP);
-        let mut due = Vec::new();
-        for name in self.names().filter(|name| self.is_due(name, now)) {
-            if !due.contains(name) {
-                due.push(name.clone());
-            }
+        if self.turn.as_ref().is_some_and(|t| now >= t.due + GAP) {
+            self.turn = None;
         }
-        due
+        self.due(now).is_some_and(|due| due <= now)
     }
 
-    /// Whether `namespace` is currently in its post-turn free `GAP` reserved
-    /// for another writer process, even when no local write is waiting.
-    pub(crate) fn in_gap(&self, namespace: &str) -> bool {
-        self.turns
-            .get(namespace)
-            .is_some_and(|turn| turn.gap && Instant::now() < turn.due)
+    pub(crate) fn in_gap(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|t| t.gap && Instant::now() < t.due)
     }
 
-    /// Whether there is a namespace to go to, now or after its gap.
     pub(crate) fn waits(&mut self) -> bool {
         self.take_in();
-        let now = Instant::now();
-        self.names().any(|name| self.waits_for(name, now))
+        self.waits_for_turn()
     }
 
-    fn waits_for(&self, namespace: &str, now: Instant) -> bool {
-        let gap = !self.asks(namespace) && self.turns.get(namespace).is_some_and(|turn| turn.gap);
-        gap || self.is_due(namespace, now)
+    fn waits_for_turn(&self) -> bool {
+        let now = Instant::now();
+        self.due(now).is_some_and(|due| due <= now || self.in_gap())
     }
 
     /// A turn of maintenance ended: no other one goes before the writes that wait now.
@@ -281,26 +271,22 @@ impl Queue {
 
     /// Whether a write is to be published now that a turn went before.
     pub(crate) fn passed(&self) -> bool {
-        let now = Instant::now();
-        let mut passed = self.waiting.iter().filter(|write| write.passed);
-        passed.any(|write| self.waits_for(&write.namespace, now))
+        self.waiting.iter().any(|write| write.passed) && self.waits_for_turn()
     }
 
-    /// Whether a write to `namespace` waits, whenever it is to be published.
-    pub(crate) fn holds(&mut self, namespace: &str) -> bool {
+    pub(crate) fn holds(&mut self) -> bool {
         self.take_in();
-        self.names().any(|name| name == namespace)
+        !self.waiting.is_empty() || self.asks()
     }
 
-    /// Whether the lease of `namespace` is asked for.
-    pub(crate) fn asks(&self, namespace: &str) -> bool {
-        self.asked.contains_key(namespace)
+    pub(crate) fn asks(&self) -> bool {
+        self.asked.is_some()
     }
 
-    /// Whether the lease of `namespace` is asked for and another process holds it.
-    pub(crate) fn asks_another(&self, namespace: &str) -> bool {
-        let asked = self.asked.get(namespace);
-        asked.is_some_and(|asked| !asked.ready.load(Ordering::Acquire))
+    pub(crate) fn asks_another(&self) -> bool {
+        self.asked
+            .as_ref()
+            .is_some_and(|asked| !asked.ready.load(Ordering::Acquire))
     }
 
     /// Also tells `also` when a lease asked for is ready.
@@ -314,11 +300,11 @@ impl Queue {
         self.received
     }
 
-    /// When the writes to `namespace` are due, for the scheduler of `writer serve`.
-    pub(crate) fn due_of(&self, namespace: &str) -> crate::serve::scheduler::Due {
+    /// When the writes are due, for the scheduler of `writer serve`.
+    pub(crate) fn due_of(&self) -> crate::serve::scheduler::Due {
         crate::serve::scheduler::Due {
-            turn: self.turns.get(namespace).map(|turn| turn.due),
-            asked: (self.asked.get(namespace)).map(|asked| asked.ready.clone()),
+            turn: self.turn.as_ref().map(|turn| turn.due),
+            asked: self.asked.as_ref().map(|asked| asked.ready.clone()),
         }
     }
 
@@ -327,26 +313,29 @@ impl Queue {
     /// write waits for is forgotten unread, as the next group would.
     pub(crate) fn empty_from(&mut self) -> Option<Instant> {
         self.take_in();
-        if self.waiting.is_empty() {
-            self.tried.clear();
+        if !self.waiting.is_empty() {
+            return None;
         }
-        if !self.waiting.is_empty() || !self.asked.is_empty() || !self.tried.is_empty() {
+        self.tried = None;
+        if self.asks() {
             return None;
         }
         let now = Instant::now();
-        self.turns.retain(|_, turn| now < turn.due + GAP);
-        let last = self.turns.values().map(|turn| turn.due + GAP).max();
-        Some(last.unwrap_or(now))
+        Some(
+            self.turn
+                .as_ref()
+                .map_or(now, |turn| (turn.due + GAP).max(now)),
+        )
     }
 
-    /// Gives back the lease of `namespace` asked for, unless a write to it waits: a round that
+    /// Gives back the requested lease, unless a write to it waits: a round that
     /// only does this publishes nothing. False when a write waits; its round gives the lease back.
-    pub(crate) async fn give_back(&mut self, namespace: &str) -> Result<bool> {
+    pub(crate) async fn give_back(&mut self) -> Result<bool> {
         self.take_in();
-        if self.first(namespace).is_some() {
+        if !self.waiting.is_empty() {
             return Ok(false);
         }
-        if let Some(asked) = self.asked.remove(namespace)
+        if let Some(asked) = self.asked.take()
             && let Some((held, _)) = asked.take().await
         {
             held.release().await?;
@@ -354,47 +343,37 @@ impl Queue {
         Ok(true)
     }
 
-    /// A name for each write, and for each lease asked for.
-    fn names(&self) -> impl Iterator<Item = &String> {
-        let waiting = self.waiting.iter().map(|w| &w.namespace);
-        waiting.chain(self.asked.keys())
-    }
-
-    /// From when on to go to `namespace`; none while another holds its lease.
-    fn due(&self, namespace: &str, now: Instant) -> Option<Instant> {
-        match self.asked.get(namespace) {
+    fn due(&self, now: Instant) -> Option<Instant> {
+        match &self.asked {
             Some(asked) => asked.ready.load(Ordering::Acquire).then_some(now),
-            None => Some(self.turns.get(namespace).map_or(now, |turn| turn.due)),
+            None if self.waiting.is_empty() => None,
+            None => Some(self.turn.as_ref().map_or(now, |turn| turn.due)),
         }
     }
 
-    fn is_due(&self, namespace: &str, now: Instant) -> bool {
-        self.due(namespace, now).is_some_and(|due| due <= now)
-    }
-
-    /// Begins to publish to `namespace`, or goes on, with the lease held since
+    /// Starts or continues publication, with the lease held since
     /// `since`. Returns when the turn ends.
-    fn begin(&mut self, namespace: &str, since: Instant) -> Instant {
+    fn begin(&mut self, since: Instant) -> Instant {
         let new = Turn {
             began: None,
             due: since,
             gap: false,
         };
-        let turn = self.turns.entry(namespace.to_owned()).or_insert(new);
+        let turn = self.turn.get_or_insert(new);
         *turn.began.get_or_insert(since) + TURN
     }
 
-    /// The process gave the lease of `namespace` back, or did not get it.
-    pub(crate) fn end(&mut self, namespace: &str, failed: bool) {
-        self.end_after(namespace, failed, Duration::ZERO);
+    /// The process gave the lease back, or did not get it.
+    pub(crate) fn end(&mut self, failed: bool) {
+        self.end_after(failed, Duration::ZERO);
     }
 
     /// Same as [`Self::end`], excluding `excluded` (the time spent in
     /// maintenance after the write round) from `TURN` so maintenance does not
     /// trigger spurious `GAP` delays, while starting any real `GAP` only after
     /// maintenance has released the lease.
-    pub(crate) fn end_after(&mut self, namespace: &str, failed: bool, excluded: Duration) {
-        if let Some(turn) = self.turns.get_mut(namespace) {
+    pub(crate) fn end_after(&mut self, failed: bool, excluded: Duration) {
+        if let Some(turn) = self.turn.as_mut() {
             let over = turn
                 .began
                 .is_some_and(|began| began.elapsed().saturating_sub(excluded) >= TURN);
@@ -458,7 +437,7 @@ pub(crate) async fn direct(
     contended: &Contended<'_>,
 ) -> Result<Tick> {
     let name = &config.namespace.name;
-    let asked = match queue.asked.remove(name) {
+    let asked = match queue.asked.take() {
         Some(asked) => asked.take().await,
         None => None,
     };
@@ -479,7 +458,7 @@ pub(crate) async fn direct(
             (Held::acquire(config).await, since)
         }
     };
-    let turn = queue.begin(name, since);
+    let turn = queue.begin(since);
     let until = if one_group { since } else { turn };
     let mut begun = Vec::new();
     let mut published = None;
@@ -504,7 +483,7 @@ pub(crate) async fn direct(
     };
     if result.as_ref().err() == Some(&WriterError::CommitterBusy) {
         let asked = Asked::new(config, &queue.wake, queue.also.as_ref());
-        queue.asked.insert(name.clone(), asked);
+        queue.asked = Some(asked);
     }
     settle(config, name, queue, begun, published, uncertain, result).await
 }
@@ -536,7 +515,7 @@ async fn settle(
         }
         queue.waiting.splice(..0, begun);
         let mut refuse_all = |refusal: &dyn Fn(&Write) -> ApiError| {
-            queue.tried.remove(name);
+            queue.tried = None;
             while let Some(at) = queue.first(name) {
                 let write = queue.waiting.remove(at);
                 let refused = refusal(&write);
@@ -645,7 +624,7 @@ async fn publish_groups(
                         writes,
                         outcome,
                     };
-                    queue.tried.insert(config.namespace.name.clone(), tried);
+                    queue.tried = Some(tried);
                     *uncertain = true;
                 }
                 return Err(error);
@@ -673,9 +652,8 @@ async fn group(
     queue: &mut Queue,
     begun: &mut Vec<Write>,
 ) -> Result<Vec<PreparedEnvelope>> {
-    let name = &config.namespace.name;
     // The answer of the try before this one may be lost: what it published stands.
-    if let Some(tried) = queue.tried.get(name) {
+    if let Some(tried) = queue.tried.as_ref() {
         let held = |write: &Write| tried.writes.contains(&write.envelope.envelope_id);
         // Nobody waits for it otherwise.
         let served = match queue.waiting.iter().any(held) {
@@ -691,7 +669,7 @@ async fn group(
                 write.answer(Err(ApiError::OUTCOME_UNKNOWN));
             }
         }
-        queue.tried.remove(name);
+        queue.tried = None;
     }
     let base_head = head.content.as_ref().map(|content| BaseHead {
         content_publication_id: content.publication_id.clone(),
@@ -1030,7 +1008,7 @@ pub(crate) mod tests {
                 writes: vec![failed.envelope.envelope_id.clone()],
                 outcome: Outcome::default(),
             };
-            queue.tried.insert(config.namespace.name.clone(), tried);
+            queue.tried = Some(tried);
             assert!(writes.send(failed).is_ok());
             let kept = waits.then_some(answer);
             let (mut next, _answer) = write(&config, &head.incarnation);
@@ -1040,7 +1018,7 @@ pub(crate) mod tests {
             let mut begun = Vec::new();
             let group = group(&config, &head, false, &mut queue, &mut begun).await;
             assert_eq!(group.map(|group| group.len()).ok(), (!waits).then_some(1));
-            assert_eq!(queue.tried.is_empty(), !waits);
+            assert_eq!(queue.tried.is_none(), !waits);
             drop(kept);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1052,7 +1030,7 @@ pub(crate) mod tests {
     async fn a_taken_lease_is_held_for_the_committer_for_a_turn() {
         let (config, root) = crate::lease::tests::local_config("asked");
         crate::lease::tests::put_head(&config).await;
-        let name = config.namespace.name.as_str();
+
         let (stop, (writes, mut queue)) = (AtomicBool::new(false), Queue::new());
         let (waits, answer) = write(&config, "");
         assert!(writes.send(waits).is_ok());
@@ -1068,17 +1046,17 @@ pub(crate) mod tests {
             .await
             .err();
         assert_eq!(busy, Some(WriterError::CommitterBusy));
-        queue.end(name, true);
+        queue.end(true);
         tokio::time::sleep(RETRY * 3).await;
-        assert!(queue.namespaces().is_empty());
+        assert!(!queue.due_now());
         other.release().await.unwrap();
         let released = Instant::now();
         queue.ready().await;
         assert!(released.elapsed() <= RETRY && !free().await);
-        assert_eq!(queue.namespaces(), [name]);
+        assert!(queue.due_now());
         // The committer is at another namespace for longer than a turn.
         tokio::time::sleep(TURN + GAP / 2).await;
-        assert!(queue.namespaces().is_empty() && free().await);
+        assert!(!queue.due_now() && free().await);
         queue.ready().await;
         assert!(!free().await);
         // What waited gave up.
@@ -1086,7 +1064,7 @@ pub(crate) mod tests {
         let tick = direct(&config, &mut queue, false, &stop, &|| false)
             .await
             .unwrap();
-        assert!(!tick.published && queue.namespaces().is_empty() && free().await);
+        assert!(!tick.published && !queue.due_now() && free().await);
 
         // The committer stops meanwhile.
         let (waits, _answer) = write(&config, "");
@@ -1108,29 +1086,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A namespace whose write waits longest comes first, and one in its gap does
-    /// not end the turn of another.
-    #[tokio::test(start_paused = true)]
-    async fn the_namespaces_come_in_the_order_of_their_writes() {
-        let (config, _) = crate::lease::tests::local_config("rounds");
-        let (writes, mut queue) = Queue::new();
-        let mut answers = Vec::new();
-        for name in ["c", "a", "c", "b"] {
-            let (write, answer) = write(&crate::write_api::named(&config, name), "");
-            assert!(writes.send(write).is_ok());
-            answers.push(answer);
-        }
-        assert_eq!(queue.namespaces(), ["c", "a", "b"]);
-        for name in ["b", "c"] {
-            queue.begin(name, Instant::now());
-            queue.end(name, true);
-        }
-        assert_eq!(queue.namespaces(), ["a"]);
-        answers.remove(1).close();
-        queue.ready().await;
-        assert!(queue.namespaces().is_empty());
-    }
-
     /// A process that always has a write leaves the lease once per turn, for longer
     /// than another that waits for it takes to try again, and one that pauses as
     /// long by itself leaves nothing more.
@@ -1141,44 +1096,44 @@ pub(crate) mod tests {
         let (writes, mut queue) = Queue::new();
         let (waits, _answer) = write(&config, "");
         assert!(writes.send(waits).is_ok());
-        let name = config.namespace.name.as_str();
-        let due = |queue: &mut Queue| queue.namespaces().iter().any(|due| due == name);
+
+        let due = |queue: &mut Queue| queue.due_now();
         let start = Instant::now();
         queue.ready().await;
         assert!(due(&mut queue));
         // Short pauses are of the turn.
         for _ in 0..4 {
-            assert_eq!(queue.begin(name, Instant::now()), start + TURN);
+            assert_eq!(queue.begin(Instant::now()), start + TURN);
             tokio::time::advance(TURN / 5).await;
-            queue.end(name, false);
+            queue.end(false);
             assert!(due(&mut queue));
             tokio::time::advance(GAP / 2).await;
             assert!(due(&mut queue));
         }
-        assert_eq!(queue.begin(name, Instant::now()), start + TURN);
+        assert_eq!(queue.begin(Instant::now()), start + TURN);
         tokio::time::advance(TURN).await;
-        queue.end(name, false);
+        queue.end(false);
         let ended = Instant::now();
         // The gap is another process's, not that of this one's maintenance.
         assert!(!due(&mut queue) && queue.waits());
         queue.ready().await;
         assert!(ended.elapsed() >= GAP && due(&mut queue));
-        assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
+        assert_eq!(queue.begin(Instant::now()), Instant::now() + TURN);
         // A pause as long as the gap is one, and so is a failure's.
-        queue.end(name, false);
+        queue.end(false);
         tokio::time::advance(GAP).await;
         assert!(due(&mut queue));
-        assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
-        queue.end(name, true);
+        assert_eq!(queue.begin(Instant::now()), Instant::now() + TURN);
+        queue.end(true);
         let failed = Instant::now();
         assert!(!due(&mut queue) && !queue.waits());
         queue.ready().await;
         assert!(failed.elapsed() >= RETRY && due(&mut queue));
         // It counts from when the lease was taken.
-        assert_eq!(queue.begin(name, failed), failed + TURN);
-        queue.end(name, true);
+        assert_eq!(queue.begin(failed), failed + TURN);
+        queue.end(true);
         queue.ready().await;
-        assert_eq!(queue.begin(name, Instant::now()), Instant::now() + TURN);
+        assert_eq!(queue.begin(Instant::now()), Instant::now() + TURN);
     }
 
     #[test]

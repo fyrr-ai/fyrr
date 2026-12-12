@@ -95,12 +95,9 @@ pub(crate) struct WriteApi {
     bytes: Arc<Semaphore>,
     /// The units of a body of the largest size.
     units: u32,
-    /// A request that may change the namespace's schema, or create it, prepares
-    /// alone; the others share it. Each is checked against the schema it finds.
-    gate: Arc<RwLock<()>>,
     /// The writer's bounded LRU of opened embedding caches and provider
-    /// clients, kept for the process: one request at a time uses them, the one
-    /// that embeds texts.
+    /// clients. Requests take turns in their cache scope only when
+    /// they embed texts.
     embedding: SharedEmbedding,
     /// What the embedding calls of every request of the process reserved,
     /// against `[embedding.spend] limit_microusd`: one limit for the process.
@@ -154,7 +151,6 @@ impl WriteApi {
             queue,
             bytes: Arc::new(Semaphore::new(units as usize)),
             units,
-            gate: Arc::default(),
             embedding: Arc::default(),
             spent: Arc::default(),
             order: Arc::default(),
@@ -519,7 +515,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     let held = Admitted {
         batches: api.batches.clone(),
         room,
-        gate: api.gate.clone(),
+        gate: turn.gate(),
         cache: api.embedding.clone(),
         spent: api.spent.clone(),
         turn,
@@ -737,8 +733,10 @@ mod tests {
     #[tokio::test]
     async fn a_chunked_body_releases_excess_byte_units_after_read() {
         let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
-        // Hold `api.gate` exclusively so `execute` pauses before dropping `room`.
-        let gate = api.gate.clone().write_owned().await;
+        // Hold the namespace gate exclusively so `execute` pauses before dropping `room`.
+        let earlier = api.order.arrive(&config.namespace.name);
+        let gate = earlier.gate().write_owned().await;
+        earlier.decided();
         // 3 chunks totaling 2,551 bytes (3 KiB units, > 1) so a bug that always
         // shrinks down to 1 permit fails.
         let chunk_a = axum::body::Bytes::from_static(b"{\"upserts\":[{\"id\":\"a\",\"text\":\"");
@@ -755,7 +753,7 @@ mod tests {
             async move { accept(&api, &config, request).await }
         });
         // Wait until `accept` has read the body, shrunk `room`, and entered `execute`
-        // (waiting on `api.gate`), leaving `room` held at `expected_kept` units.
+        // (waiting on the namespace gate), leaving `room` held at `expected_kept` units.
         let expected_available = api.units as usize - expected_kept;
         tokio::time::timeout(Duration::from_secs(10), async {
             while api.bytes.available_permits() != expected_available {
@@ -767,6 +765,7 @@ mod tests {
         assert_eq!(api.bytes.available_permits(), expected_available);
         task.abort();
         drop(gate);
+        drop(earlier);
         api.finish().await;
         let _ = std::fs::remove_dir_all(root);
     }
