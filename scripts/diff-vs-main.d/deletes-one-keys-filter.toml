@@ -83,3 +83,7 @@ run = ["writer", "maintain"]
 [[expect]]
 match = '^commit content \| (request GET ok dataset\.lance/(data|_indices)/\S+|requests by kind GET dataset\.lance): \d+ -> \d+$'
 why = "the envelopes of a commit step read the stored state once, not once each (#1096): a few data pages fewer or more, read in one scan, and the index pages it looks up in another order"
+
+[[expect]]
+match = '^(commit content \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 5|commit content \| request GET ok publications/pub-\{hex\}\.json: 11 -> 6|commit permissions \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit permissions \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit the listing \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 2|commit the listing \| request GET ok publications/pub-\{hex\}\.json: 5 -> 3)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

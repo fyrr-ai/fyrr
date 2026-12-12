@@ -105,3 +105,7 @@ why = "a configured source is known without a read (#912 W5-13)"
 [[expect]]
 match = '^(commit the reads \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27|commit the reads \| requests by kind GET dataset\.lance: 74 -> 71|commit it after the purge \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit it after the purge \| requests by kind GET dataset\.lance: 79 -> 78)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(commit the reads \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the reads \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|purge denied \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|purge denied \| request GET ok publications/pub-\{hex\}\.json: 8 -> 7|commit it after the purge \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit it after the purge \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

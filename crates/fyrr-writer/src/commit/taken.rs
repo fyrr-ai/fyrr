@@ -8,8 +8,9 @@ use fyrr_core::connector::{LastEnvelope, SyncKind};
 use fyrr_core::envelope::*;
 use fyrr_core::publication::*;
 use fyrr_reader::storage::{namespace_location, namespace_store};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use object_store::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock};
 
 /// What the served head took of each chain, and the rejections that nothing
 /// replaced.
@@ -136,14 +137,28 @@ pub(super) fn replaced(rejected: &ChainPosition, reads: &[&PreparedEnvelope]) ->
 pub(super) struct Held {
     pub(super) namespace: (String, String),
     pub(super) manifest: String,
+    /// The manifest's sequence: a read of an older one never replaces it.
+    pub(super) sequence: u64,
     /// The manifest itself, unless it holds more than `TAKEN_BYTES_KEPT`.
     pub(super) served: Option<Arc<ContentManifest>>,
+    /// The e-tag of the GET that read the manifest: a read of it at the moment of
+    /// a commit asks for it only if storage no longer holds these bytes.
+    pub(super) e_tag: Option<String>,
     pub(super) taken: Arc<Taken>,
     /// [`held_bytes`] of `served` and `taken`.
     pub(super) bytes: usize,
 }
 pub(super) static TAKEN: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
 pub(super) const TAKEN_MAX: usize = 16;
+/// The manifest of a publication, what it took and the e-tag of its GET, or how
+/// that one read failed.
+type Read1 = std::result::Result<(Arc<ContentManifest>, Arc<Taken>, Option<String>), WriterError>;
+/// The reads of manifests under way, by namespace and manifest: callers that miss
+/// `TAKEN` together share one read, and its failure. A caller dropped while it
+/// reads hands the read to the next one waiting. A caller that comes after a
+/// read failed reads again.
+type Reading = HashMap<((String, String), String), Arc<tokio::sync::OnceCell<Read1>>>;
+static READING: LazyLock<std::sync::Mutex<Reading>> = LazyLock::new(Default::default);
 /// Bytes the manifests and what they took hold in all: a file of a manifest
 /// is about 100 bytes held.
 pub(super) const TAKEN_BYTES_MAX: usize = 20 * 1024 * 1024;
@@ -173,8 +188,9 @@ pub(super) fn chains_bytes(chains: &Chains) -> usize {
         .sum()
 }
 
-/// What `taken` holds in memory, and `manifest` beside it: its files, envelopes,
-/// chains, open rejections and transactions. shortcut: its settings and indexes
+/// What `taken` holds in memory, and `manifest` beside it: its files with their
+/// digests, envelopes, chains, open rejections and transactions with their ids.
+/// shortcut: its settings and indexes
 /// are not counted, they are bounded by the attributes of a namespace; count
 /// them if a namespace can hold many more.
 pub(super) fn held_bytes(manifest: Option<&ContentManifest>, taken: &Taken) -> usize {
@@ -184,26 +200,37 @@ pub(super) fn held_bytes(manifest: Option<&ContentManifest>, taken: &Taken) -> u
             manifest
                 .files
                 .iter()
-                .map(|file| std::mem::size_of::<FileRef>() + file.path.len())
+                .map(|file| std::mem::size_of::<FileRef>() + file.path.len() + file.digest.len())
                 .sum::<usize>()
                 + strings_bytes(&manifest.envelope_ids)
                 + chains_bytes(&manifest.chains)
                 + strings_bytes(&manifest.open_rejections)
-                + manifest.lineage.transactions.len()
-                    * std::mem::size_of::<fyrr_core::publication::LineageTransaction>()
+                + manifest
+                    .lineage
+                    .transactions
+                    .iter()
+                    .map(|tx| std::mem::size_of::<LineageTransaction>() + tx.transaction_id.len())
+                    .sum::<usize>()
         })
 }
 
 /// Keeps what `served` read of `namespace`, least recently used out first, within
 /// `TAKEN_MAX` and `TAKEN_BYTES_MAX`. The manifest is kept only up to
-/// `TAKEN_BYTES_KEPT`.
+/// `TAKEN_BYTES_KEPT`. A namespace holding a newer manifest keeps it.
 pub(super) fn hold_taken(
     cache: &mut Vec<Held>,
     namespace: (String, String),
     manifest_object: &str,
     manifest: &Arc<ContentManifest>,
     taken: &Arc<Taken>,
+    e_tag: Option<String>,
 ) {
+    if cache
+        .iter()
+        .any(|held| held.namespace == namespace && held.sequence > manifest.sequence)
+    {
+        return;
+    }
     cache.retain(|held| held.namespace != namespace);
     let whole = held_bytes(Some(manifest), taken);
     let (served, bytes) = if whole <= TAKEN_BYTES_KEPT {
@@ -223,7 +250,9 @@ pub(super) fn hold_taken(
     cache.push(Held {
         namespace,
         manifest: manifest_object.to_owned(),
+        sequence: manifest.sequence,
         served,
+        e_tag,
         taken: taken.clone(),
         bytes,
     });
@@ -236,31 +265,91 @@ pub(super) async fn served(
     pointer: &ContentPointer,
 ) -> Result<(Option<Arc<ContentManifest>>, Arc<Taken>)> {
     let namespace = (namespace_location(config)?, head.incarnation.clone());
-    let cache = || TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable);
+    served_with(namespace, &pointer.manifest, || async {
+        let (store, root) = namespace_store(config)?;
+        let path = Path::from(format!("{root}/{}", pointer.manifest));
+        let read = fyrr_reader::storage::Held::<ContentManifest>::read(store.as_ref(), &path);
+        Ok(read.await?)
+    })
+    .await
+}
+
+/// The manifest `pointer` names, as [`served`] holds it with the e-tag of the GET
+/// that read it, if it does.
+pub(crate) fn held_manifest(
+    config: &Config,
+    head: &ServingHead,
+    pointer: &ContentPointer,
+) -> Result<Option<(Arc<ContentManifest>, String)>> {
+    let namespace = (namespace_location(config)?, head.incarnation.clone());
+    let cache = lock(&TAKEN)?;
+    Ok(cache
+        .iter()
+        .find(|held| held.namespace == namespace && held.manifest == pointer.manifest)
+        .and_then(|held| held.served.clone().zip(held.e_tag.clone())))
+}
+
+fn lock<T>(mutex: &'static std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'static, T>> {
+    mutex.lock().map_err(|_| WriterError::RuntimeUnavailable)
+}
+
+/// [`served`], with `read` the one read of the manifest that misses `TAKEN`.
+async fn served_with<F, Fut>(
+    namespace: (String, String),
+    manifest_object: &str,
+    read: F,
+) -> Result<(Option<Arc<ContentManifest>>, Arc<Taken>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<fyrr_reader::storage::Held<ContentManifest>>>,
+{
     {
-        let mut cache = cache()?;
+        let mut cache = lock(&TAKEN)?;
         if let Some(at) = cache.iter().position(|held| held.namespace == namespace) {
             let held = cache.remove(at);
             let found = (held.served.clone(), held.taken.clone());
-            let current = held.manifest == pointer.manifest;
+            let current = held.manifest == manifest_object;
             cache.push(held);
             if current {
                 return Ok(found);
             }
         }
     }
-    let (store, root) = namespace_store(config)?;
-    let manifest =
-        fyrr_reader::storage::read_manifest(store.as_ref(), &root, &pointer.manifest).await?;
-    let taken = Arc::new(Taken::of(&manifest));
-    let manifest = Arc::new(manifest);
-    hold_taken(
-        &mut *cache()?,
-        namespace,
-        &pointer.manifest,
-        &manifest,
-        &taken,
-    );
+    let key = (namespace, manifest_object.to_owned());
+    let reading = {
+        let mut readings = lock(&*READING)?;
+        let reading = readings.entry(key.clone()).or_default();
+        if reading.get().is_some_and(|read| read.is_err()) {
+            *reading = Arc::default();
+        }
+        reading.clone()
+    };
+    let found = reading
+        .get_or_init(|| async move {
+            let read = read().await?;
+            let taken = Arc::new(Taken::of(&read.value));
+            Ok((Arc::new(read.value), taken, read.e_tag))
+        })
+        .await
+        .clone();
+    // Held before the read is forgotten: a caller that comes in between finds it.
+    if let Ok((manifest, taken, e_tag)) = &found {
+        let namespace = key.0.clone();
+        let held = &mut *lock(&TAKEN)?;
+        hold_taken(held, namespace, &key.1, manifest, taken, e_tag.clone());
+    }
+    {
+        let mut readings = lock(&*READING)?;
+        if readings
+            .get(&key)
+            .is_some_and(|other| Arc::ptr_eq(other, &reading))
+        {
+            readings.remove(&key);
+        }
+        // Reads whose callers were all dropped: nobody waits for them.
+        readings.retain(|_, other| Arc::strong_count(other) > 1);
+    }
+    let (manifest, taken, _) = found?;
     Ok((Some(manifest), taken))
 }
 
@@ -332,11 +421,12 @@ pub(crate) fn hold_published(
     let namespace = (namespace_location(config)?, incarnation);
     let taken = Arc::new(Taken::of(&manifest));
     hold_taken(
-        &mut *TAKEN.lock().map_err(|_| WriterError::RuntimeUnavailable)?,
+        &mut *lock(&TAKEN)?,
         namespace,
         &pointer.manifest,
         &Arc::new(manifest),
         &taken,
+        None,
     );
     Ok(())
 }
@@ -351,4 +441,125 @@ pub(super) fn blocked_sources(rejections: &[String], policy: &PolicyArtifact) ->
         .filter(|at| !policy.retired_sources.contains_key(at.source_id))
         .map(|at| at.source_id.to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn manifest() -> fyrr_reader::storage::Held<ContentManifest> {
+        let path = crate::repo().join("fixtures/contracts/content-manifest/manifest.json");
+        fyrr_reader::storage::Held {
+            value: fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap(),
+            e_tag: Some("e".to_owned()),
+        }
+    }
+
+    type Found = (Option<Arc<ContentManifest>>, Arc<Taken>);
+
+    /// When a read ends.
+    enum Until {
+        Notified(Arc<Notify>),
+        Never,
+        Now,
+    }
+
+    /// A read of `name` that counts itself in `reads`, says it began on `began`,
+    /// ends as `until` says and then fails if `fails`.
+    fn reading(
+        name: &str,
+        reads: &Arc<AtomicUsize>,
+        began: &Arc<Notify>,
+        until: Until,
+        fails: bool,
+    ) -> tokio::task::JoinHandle<Result<Found>> {
+        let namespace = (format!("{name}-{}", std::process::id()), "inc".to_owned());
+        let (reads, began) = (reads.clone(), began.clone());
+        tokio::spawn(async move {
+            served_with(namespace, "publications/p.json", || async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                began.notify_one();
+                match until {
+                    Until::Notified(end) => end.notified().await,
+                    Until::Never => std::future::pending().await,
+                    Until::Now => {}
+                }
+                if fails {
+                    return Err(WriterError::StorageUnavailable);
+                }
+                Ok(manifest())
+            })
+            .await
+        })
+    }
+
+    /// Callers that miss together share one read; one dropped while it reads hands
+    /// the read to a caller that waits; callers waiting for a read that fails share
+    /// its failure, and the next caller reads again.
+    #[tokio::test]
+    async fn misses_of_one_manifest_share_one_read() {
+        let (reads, began, end) = <(Arc<AtomicUsize>, Arc<Notify>, Arc<Notify>)>::default();
+        let first = reading(
+            "shared",
+            &reads,
+            &began,
+            Until::Notified(end.clone()),
+            false,
+        );
+        began.notified().await;
+        let second = reading("shared", &reads, &began, Until::Now, false);
+        tokio::task::yield_now().await;
+        end.notify_waiters();
+        let (first, second) = (
+            first.await.unwrap().unwrap(),
+            second.await.unwrap().unwrap(),
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first.0.unwrap(), &second.0.unwrap()));
+        assert!(Arc::ptr_eq(&first.1, &second.1));
+
+        let (reads, began, end) = <(Arc<AtomicUsize>, Arc<Notify>, Arc<Notify>)>::default();
+        let dropped = reading("dropped", &reads, &began, Until::Never, false);
+        began.notified().await;
+        let waiting = reading(
+            "dropped",
+            &reads,
+            &began,
+            Until::Notified(end.clone()),
+            false,
+        );
+        tokio::task::yield_now().await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        began.notified().await;
+        end.notify_one();
+        assert!(waiting.await.unwrap().unwrap().0.is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+        let (reads, began, end) = <(Arc<AtomicUsize>, Arc<Notify>, Arc<Notify>)>::default();
+        let failing = reading("failed", &reads, &began, Until::Notified(end.clone()), true);
+        began.notified().await;
+        let waiting = reading("failed", &reads, &began, Until::Now, false);
+        tokio::task::yield_now().await;
+        end.notify_waiters();
+        let failed = Some(WriterError::StorageUnavailable);
+        assert_eq!(failing.await.unwrap().err(), failed);
+        // It waited for the read that failed and did not read after it.
+        assert_eq!(waiting.await.unwrap().err(), failed);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        let again = reading("failed", &reads, &began, Until::Now, false);
+        assert!(again.await.unwrap().unwrap().0.is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // No read stays behind for a namespace of this test.
+        let ours =
+            ["shared", "dropped", "failed"].map(|name| format!("{name}-{}", std::process::id()));
+        let readings = lock(&*READING).unwrap();
+        assert!(
+            !readings
+                .keys()
+                .any(|((namespace, _), _)| ours.contains(namespace))
+        );
+    }
 }

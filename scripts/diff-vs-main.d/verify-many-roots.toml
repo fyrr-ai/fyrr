@@ -2304,3 +2304,7 @@ why = "one state scan of 1,100 roots reads each data file of the first publicati
 [[expect]]
 match = '^commit the (first|second) read \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): (\d+) -> (\d+)$'
 why = "fewer pages read the unindexed data files fewer times (#908)"
+
+[[expect]]
+match = '^(commit the first read \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the first read \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit the second read \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the second read \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

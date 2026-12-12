@@ -771,12 +771,13 @@ async fn serve_metrics_count_publications_without_identity_on_storage() {
 }
 
 /// The second of two single-row writes reads the manifest it builds on, which
-/// the stored head names, at most twice: the commit checks it and the
-/// publication reuses it.
+/// the stored head names, at most twice, and each time only if storage no longer
+/// holds the bytes the receipt of the first write read (`If-None-Match`): every
+/// one of those GETs is answered `304` (#1211).
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
-async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
+async fn a_write_asks_for_the_manifest_it_builds_on_only_if_it_changed() {
     use super::write_service::{WRITE_KEY, Writer, configure, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
@@ -811,6 +812,15 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
     let key = fyrr_core::limits::digest(manifest.as_bytes());
     let key = key.trim_start_matches("sha256:");
     let mark = records().len();
+    let gets = |records: &[Value]| -> Vec<Value> {
+        records
+            .iter()
+            .filter(|record| record["method"] == "GET" && record["key_sha256"] == key)
+            .cloned()
+            .collect()
+    };
+    // The receipt of the first write read it: the key names the manifest.
+    assert!(!gets(&records()).is_empty(), "no GET of {manifest}");
     write(1).await;
     let second = records().split_off(mark);
     let mut methods = std::collections::BTreeMap::<String, usize>::new();
@@ -819,16 +829,19 @@ async fn a_write_reads_the_manifest_it_builds_on_at_most_twice_on_storage() {
             .entry(record["method"].as_str().unwrap().into())
             .or_default() += 1;
     }
-    let predecessor = second
-        .iter()
-        .filter(|record| record["method"] == "GET" && record["key_sha256"] == key)
-        .count();
+    let predecessor = gets(&second);
     eprintln!(
-        "second write: {predecessor} GET of the manifest it builds on; operations {methods:?}"
+        "second write: {predecessor:?} GET of the manifest it builds on; operations {methods:?}"
     );
     assert!(
-        (1..=2).contains(&predecessor),
-        "{predecessor} GET of {manifest}; operations {methods:?}"
+        (1..=2).contains(&predecessor.len()),
+        "{predecessor:?} GET of {manifest}; operations {methods:?}"
+    );
+    assert!(
+        predecessor
+            .iter()
+            .all(|record| record["error_code"] == "not_modified"),
+        "{predecessor:?}"
     );
 }
 

@@ -131,3 +131,7 @@ why = "a write's staged file is read back once fewer: its prepare takes the dige
 [[expect]]
 match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 14 -> 8|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind GET dataset\.lance: 75 -> 69|first \| requests by kind PUT dataset\.lance: 64 -> 63)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(delete existing first at size limit \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|delete existing first at size limit \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

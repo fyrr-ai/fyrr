@@ -131,3 +131,7 @@ why = "the envelopes of a commit step read the stored state once, not once each 
 [[expect]]
 match = '^(commit the first syncs \| request GET ok dataset\.lance/data/\{hex\}\.lance: 61 -> 59|commit the first syncs \| requests by kind GET dataset\.lance: 138 -> 136)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(commit the first syncs \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 3|commit the first syncs \| request GET ok publications/pub-\{hex\}\.json: 7 -> 4|commit the second syncs \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 2|commit the second syncs \| request GET ok publications/pub-\{hex\}\.json: 5 -> 3|commit the third sync \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 2|commit the third sync \| request GET ok publications/pub-\{hex\}\.json: 5 -> 3)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

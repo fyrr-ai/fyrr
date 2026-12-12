@@ -127,3 +127,7 @@ required = true
 match = '^copy \| requests by kind GET copy:members: 1 -> 0$'
 why = "copy writes carried inputs directly with PutMode::Create without destination readback (#1211)"
 required = true
+
+[[expect]]
+match = '^(commit \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 3|commit \| request GET ok publications/pub-\{hex\}\.json: 7 -> 4|commit the permissions on the copy \| request GET not_modified copy:publications/pub-\{hex\}\.json: 0 -> 1|commit the permissions on the copy \| request GET ok copy:publications/pub-\{hex\}\.json: 3 -> 2|commit the listing on the copy \| request GET not_modified copy:publications/pub-\{hex\}\.json: 0 -> 1|commit the listing on the copy \| request GET ok copy:publications/pub-\{hex\}\.json: 3 -> 2|commit the members on the copy \| request GET not_modified copy:publications/pub-\{hex\}\.json: 0 -> 1|commit the members on the copy \| request GET ok copy:publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

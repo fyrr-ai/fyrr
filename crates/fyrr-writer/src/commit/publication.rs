@@ -18,8 +18,8 @@ pub(crate) struct PublishOptions<'a> {
     /// before's by default. An index that is not in it was built by this work,
     /// with the analyzer of the settings.
     pub(crate) carry: Option<&'a AttributeIndexes>,
-    /// The manifest a caller has read with [`rewritable_manifest`], and the head
-    /// pointer it read it by.
+    /// The manifest a caller has read with [`rewritable_again`] (or
+    /// [`rewritable_manifest`]), and the head pointer it read it by.
     pub(crate) checked: Option<(&'a ContentPointer, &'a ContentManifest)>,
     /// A manifest whose files this publication takes as they are, with the
     /// digests recorded there: a restore's target. A copy's source is the
@@ -105,8 +105,8 @@ pub(crate) async fn write_manifest(
     let previous_manifest = match checked {
         Some((pointer, manifest)) if head.content.as_ref() == Some(pointer) => Some(manifest),
         _ => {
-            read = rewritable_manifest(store.as_ref(), &root, head).await?;
-            read.as_ref()
+            read = rewritable_again(config, head).await?;
+            read.as_deref()
         }
     };
     let actual = dataset.load_indices().await?;
@@ -375,6 +375,40 @@ fn longest_lists(
             Some((name.clone(), longest.fold(known, u64::max)))
         })
         .collect()
+}
+
+/// [`rewritable_manifest`] in its one GET, which asks for the manifest only if
+/// storage no longer holds the bytes of the one [`held_manifest`] holds
+/// (`If-None-Match`): `304` keeps that one. Any other answer is the plain GET's.
+pub(crate) async fn rewritable_again(
+    config: &Config,
+    head: &ServingHead,
+) -> Result<Option<Arc<ContentManifest>>> {
+    let Some(pointer) = &head.content else {
+        return Ok(None);
+    };
+    let (store, root) = namespace_store(config)?;
+    let Some((held, e_tag)) = held_manifest(config, head, pointer)? else {
+        return Ok(rewritable_manifest(store.as_ref(), &root, head)
+            .await?
+            .map(Arc::new));
+    };
+    let path = Path::from(format!("{root}/{}", pointer.manifest));
+    let manifest = match fyrr_reader::storage::Held::<ContentManifest>::read_unless(
+        store.as_ref(),
+        &path,
+        &e_tag,
+    )
+    .await?
+    {
+        Some(read) => Arc::new(read.value),
+        None => held,
+    };
+    if manifest.chunk_profile != chunk_identity() {
+        return Err(WriterError::ChunkProfileMismatch);
+    }
+    crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
+    Ok(Some(manifest))
 }
 
 /// [`previous_manifest`], whose next one this build writes.

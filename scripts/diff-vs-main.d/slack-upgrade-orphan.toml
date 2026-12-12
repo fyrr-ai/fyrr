@@ -121,3 +121,7 @@ ignore_requests = ['auxiliary\.idx$']
 [[expect]]
 match = '''^(commit main's publications \| request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 21|commit main's publications \| requests by kind GET dataset\.lance: 66 -> 65|commit the replacement, the orphan still present \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|commit the replacement, the orphan still present \| requests by kind GET dataset\.lance: 83 -> 82)$'''
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '''^(commit main's publications \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit main's publications \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit the replacement, the orphan still present \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the replacement, the orphan still present \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'''
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

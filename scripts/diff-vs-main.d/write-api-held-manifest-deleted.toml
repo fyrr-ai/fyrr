@@ -1,0 +1,66 @@
+# #1211 R1: the receipt of a write reads the manifest it published into what the
+# process holds; that manifest then goes from storage; the next write must fail
+# as main's does (its GET of the manifest finds nothing), not publish on top of
+# the copy held in memory. The commit asks for the manifest only if storage no
+# longer holds the bytes it read (`If-None-Match`), at main's moment.
+
+storage = ["local"]
+
+[origin]
+pr = 1280
+base = "d0e43f98"
+head = "fbcf11d5"
+finds = [
+  { match = '^write after the manifest went \| ', why = "the write publishes on top of the held manifest where main fails" },
+]
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed, whose manifest goes after its receipt read it"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "seed", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+events = [{ phase = "after", method = "GET", path = '/publications/pub-[^/]*\.json$', do = "delete" }]
+
+[[step]]
+name = "write after the manifest went"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p1", text = "p1", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "verify"
+host = "commit"
+run = ["writer", "verify"]

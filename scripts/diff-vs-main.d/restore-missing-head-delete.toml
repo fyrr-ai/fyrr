@@ -50,3 +50,7 @@ run = ["writer", "commit"]
 name = "writer verify"
 host = "commit"
 run = ["writer", "verify"]
+
+[[expect]]
+match = '^(commit whose manifest goes \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit whose manifest goes \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

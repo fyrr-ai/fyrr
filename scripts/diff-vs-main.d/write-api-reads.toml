@@ -105,3 +105,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(creates a namespace \| request GET ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|creates a namespace \| request PUT ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|creates a namespace \| requests by kind GET namespaces: 83 -> 78|creates a namespace \| requests by kind PUT namespaces: 71 -> 70)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(plain \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|plain \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|infers \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|infers \| request GET ok publications/pub-\{hex\}\.json: 4 -> 3|plain again \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|plain again \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|schema \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|schema \| request GET ok publications/pub-\{hex\}\.json: 1 -> 0)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"
