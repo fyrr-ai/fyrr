@@ -94,8 +94,8 @@ match = '^rank arrays \| answer\.metadata\.telemetry\.lexical_candidates_fetched
 why = "The refill skips the 210 elements of a and fetches only b."
 
 [[expect]]
-match = '^write arrays \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (1 -> 2|2 -> 1)|requests by kind GET dataset\.lance: (91 -> 92|92 -> 91))$'
-why = "The writer reads auxiliary.idx once or twice during setup, also when comparing 006e139cb with itself. All reader requests are compared."
+match = '^write arrays \| (request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (1 -> 2|2 -> 1)|requests by kind GET dataset\.lance: (91 -> 92|92 -> 91|84 -> 85|85 -> 84))$'
+why = "The writer reads auxiliary.idx once or twice during setup. Comparing fed57dac38 with itself gives 84 or 85 GETs, down from 91 or 92 on 006e139cb. All reader requests are compared."
 
 [[expect]]
 match = '^(write arrays \| request GET ok dataset\.lance/data/\{hex\}\.lance: 22 -> 16|write arrays \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|write arrays \| requests by kind GET dataset\.lance: 91 -> 86|write arrays \| requests by kind PUT dataset\.lance: 75 -> 74)$'

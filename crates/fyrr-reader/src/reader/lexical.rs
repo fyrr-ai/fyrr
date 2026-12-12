@@ -13,6 +13,16 @@ use lance_index::scalar::{
 };
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy)]
+pub(super) enum LexicalTarget {
+    Candidates(usize),
+    /// A single-source, one-row-per-document lane with no other ranking inputs.
+    Page {
+        limit: usize,
+        weight: f64,
+    },
+}
+
 /// The first characters of a term that no edit may change: few misspellings change the
 /// first letter, and fewer words of the index are near.
 const FUZZY_PREFIX: u32 = 1;
@@ -631,18 +641,18 @@ impl PreparedReader {
         query: &str,
         text: &TextMatch,
         rights: Option<&FuzzyRights<'_>>,
-        candidates: usize,
+        target: LexicalTarget,
     ) -> Result<(Vec<Candidate>, u64, u64)> {
         let eligible_count = eligible.max_len().unwrap_or(0);
         if eligible_count == 0 {
             return Ok((Vec::new(), 0, 0));
         }
         let text_query = text.query(dataset, rights, query).await?;
-        let limit = candidates;
-        let fetch_bound = candidates
-            .saturating_mul(1024)
-            .div_ceil(50)
-            .max(candidates + 1);
+        let limit = match target {
+            LexicalTarget::Candidates(count) => count,
+            LexicalTarget::Page { .. } => LEXICAL_CANDIDATES,
+        };
+        let fetch_bound = limit.saturating_mul(1024).div_ceil(50).max(limit + 1);
         // One lookahead is sufficient when the cutoff is strictly above its lookahead.
         // Lance's top-k does not resolve equal scores by our logical key.
         let mut window = limit + 1;
@@ -693,10 +703,33 @@ impl PreparedReader {
             let mut seen = HashSet::new();
             rows.retain(|row| seen.insert(row.0));
             // Once every eligible row has a score, even a full page is complete.
-            let unresolved = saturated
+            let mut unresolved = saturated
                 && (rows.len() as u64) < eligible_count
                 && (rows.len() <= limit
                     || cutoff.is_some_and(|cutoff| rows[limit - 1].1.total_cmp(&cutoff).is_eq()));
+            // The first window already has the scores for normalization. A tie
+            // below the page needs no keys, even if it straddles the lane cutoff.
+            // Compare final scores: weighting can turn distinct scores into ties.
+            let page = match target {
+                LexicalTarget::Page { limit: k, weight } => {
+                    let lane = &rows[..rows.len().min(limit)];
+                    let normalize = crate::retrieval::Normalization::fit(
+                        lane.iter().map(|row| f64::from(row.1)),
+                    );
+                    let score = move |s| normalize.apply(s) * weight;
+                    if k < lane.len() {
+                        let cutoff = score(f64::from(rows[k - 1].1));
+                        if cutoff > score(f64::from(lane[lane.len() - 1].1)) {
+                            unresolved = false;
+                            rows.truncate(
+                                rows.partition_point(|row| score(f64::from(row.1)) >= cutoff),
+                            );
+                        }
+                    }
+                    Some((k, score))
+                }
+                LexicalTarget::Candidates(_) => None,
+            };
             if unresolved && window != fetch_bound {
                 // A plain tie without repeated rows needs no exclusion mask.
                 if requested == window && rows.len() == window {
@@ -725,7 +758,15 @@ impl PreparedReader {
                 return Err(SearchResultInvalid);
             }
             let scores = Float32Array::from_iter_values(rows.into_iter().map(|row| row.1));
-            let rows = Self::scored_lane_rows(&keys, &scores, false, eligible, limit)?;
+            let mut rows = Self::scored_lane_rows(&keys, &scores, false, eligible, limit)?;
+            if let Some((k, score)) = page {
+                for row in &mut rows {
+                    row.lexical = Some(row.score);
+                    row.score = score(row.score);
+                }
+                rows = crate::retrieval::sorted(rows)?;
+                rows.truncate(k);
+            }
             // At the bound only the fetched subset is stable-key ordered;
             // telemetry explicitly records incomplete cutoff-tie coverage.
             return Ok((rows, fetched, u64::from(unresolved)));

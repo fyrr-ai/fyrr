@@ -1020,7 +1020,7 @@ name = "{self.namespace}"
 [storage]
 {storage}[embedding]
 endpoint = "{self.embeddings.endpoint}"
-reader_live = true
+reader_live = {str(fixture.get("reader_live", True)).lower()}
 api_key = {{ env = "FYRR_TEST_SECRET" }}
 local_cache = "{self.root / "fixture-writer-cache"}"
 spend = {{ limit_microusd = 1000000, max_call_microusd = 10 }}
@@ -2140,7 +2140,7 @@ SCENARIO = {
             [
                 *("documents", "namespace", "publish", "sources", "incremental"),
                 "incremental_type",
-                *("reader", "mirror_max_bytes", "append", "env", "copy", "sibling"),
+                *("reader", "reader_live", "mirror_max_bytes", "append", "env", "copy", "sibling"),
             ]
         ),
         "config": dict.fromkeys(["all", "worker", "commit", "snapshot"]),
