@@ -394,6 +394,45 @@ fn a_storage_failure_keeps_a_closed_cause_and_the_one_wire_code() {
     assert_eq!(WriterError::LeaseLost.cause_field(), "");
 }
 
+/// A directory pull and a commit's scratch space keep their one wire code; only
+/// the operator's log names the cause, from a closed set.
+#[test]
+fn a_pull_and_a_scratch_failure_keep_their_wire_code_and_log_a_closed_cause() {
+    use super::PullCause as P;
+    let pulls = [
+        (P::ClientUnavailable, "client_unavailable"),
+        (P::RequestFailed, "request_failed"),
+        (P::RetriesExhausted, "retries_exhausted"),
+        (P::Unauthorized, "unauthorized"),
+        (P::Status, "status"),
+        (P::BodyTooLarge, "body_too_large"),
+        (P::BodyInvalid, "body_invalid"),
+        (P::ShapeInvalid, "shape_invalid"),
+        (P::FieldInvalid, "field_invalid"),
+        (P::DuplicateId, "duplicate_id"),
+        (P::GroupLimit, "group_limit"),
+        (P::UnknownGroup, "unknown_group"),
+        (P::SnapshotInvalid, "snapshot_invalid"),
+    ];
+    for (cause, name) in pulls {
+        let error = WriterError::DirectoryPull(cause);
+        assert_eq!(error.as_str(), "directory_pull_failed");
+        assert_eq!(
+            serde_json::to_value(error).unwrap(),
+            "directory_pull_failed"
+        );
+        assert_eq!(String::from(error), "directory_pull_failed");
+        assert!(!error.provider_allowed());
+        assert!(!error.is_storage_unavailable());
+        assert_eq!(error.cause_field(), format!(" cause={name}"));
+    }
+    assert_eq!(WriterError::DirectoryPullFailed.cause_field(), "");
+    let scratch = crate::scratch::UNAVAILABLE;
+    assert_eq!(scratch.as_str(), "storage_unavailable");
+    assert!(scratch.provider_allowed() && scratch.is_storage_unavailable());
+    assert_eq!(scratch.cause_field(), " cause=scratch");
+}
+
 #[test]
 fn a_worker_diagnostic_logs_the_code_its_report_spells() {
     use crate::worker::Diagnostic as D;

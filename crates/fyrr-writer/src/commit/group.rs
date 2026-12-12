@@ -1471,7 +1471,9 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(sc_err, WriterError::StorageUnavailable);
+        // The log names the scratch space; the code is `storage_unavailable`.
+        assert_eq!(sc_err, crate::scratch::UNAVAILABLE);
+        assert_eq!(sc_err.as_str(), "storage_unavailable");
         assert!(sc_rej.is_empty(), "{sc_rej:?}");
         assert!(sc_def.refused.is_empty(), "{:?}", sc_def.refused);
         assert!(

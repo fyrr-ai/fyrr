@@ -659,7 +659,7 @@ pub(crate) async fn verified_staged(
         .await
         .map_err(|error| {
             if error == crate::scratch::ERROR {
-                WriterError::StorageUnavailable
+                crate::scratch::UNAVAILABLE
             } else {
                 error
             }
