@@ -739,42 +739,33 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
         before.push((name, at));
     }
     advance(HOUR);
-    let [looked, go]: [Arc<AtomicBool>; 2] = Default::default();
+    let [found, go, looked]: [Arc<AtomicBool>; 3] = Default::default();
     let hook = {
-        let (looked, go) = (looked.clone(), go.clone());
+        let (found, go, looked) = (found.clone(), go.clone(), looked.clone());
         move |request: &str, _: &[u8], after: bool| {
             looked.fetch_or(after && reads_manifest(request, "shop-e"), Ordering::SeqCst);
-            // The look waits for the first schema change to wait.
-            if !after && reads_head(request, "shop-b") {
+            // Capture the unleased head before acquiring the competing lease.
+            // A sweep skips a namespace whose head already shows a live lease.
+            if after && reads_head(request, "shop-b") && !found.swap(true, Ordering::SeqCst) {
                 until(&go);
+            } else if !after && reads_head(request, "shop-b") && go.load(Ordering::SeqCst) {
+                // Hold the schema retry so the waiter spans a full turn.
+                until(&looked);
             }
         }
     };
-    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='1s'");
-    let lease = held_lease(&long).await;
     let (_guard, writer) = deployment.serve_behind(hook).await;
-    // shop-b has the place, shop-c waits to be taken, shop-d to be handed over and shop-e to be
-    // looked at.
-    let stop = AtomicBool::new(false);
-    // Each waits 5 seconds; one begins every second.
-    let changes = futures::future::join_all((0..6).map(|lane| {
-        let (writer, stop) = (&writer, &stop);
-        async move {
-            tokio::time::sleep(Duration::from_secs(lane)).await;
-            let mut n = 0;
-            while !stop.load(Ordering::SeqCst) {
-                let attribute = format!("n{lane}x{n}");
-                let body = json!({"settings": {"attributes": {attribute: "int"}}});
-                let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
-                assert_eq!(status, 503, "{answer}");
-                n += 1;
-            }
-        }
-    }));
+    reached(&found).await;
+    let long = deployment.long_lease("dense-fixture", "shop-b");
+    let lease = held_lease(&long).await;
+    // Only a schema change in shop-b can cause shop-b to yield its place.
+    let body = json!({"settings": {"attributes": {"n": "int"}}});
     let watch = async {
         deployment.logged("writer_busy holder=").await;
+        let began = std::time::Instant::now();
         go.store(true, Ordering::SeqCst);
-        // Within the lease, which the schema changes would get then.
+        // shop-b has the place, shop-c waits to be taken and shop-d to be handed over.
+        // Reading shop-e requires the sweep to have moved past shop-b.
         wait_until_async(
             "the look goes on",
             Duration::from_secs(40),
@@ -782,14 +773,14 @@ async fn maintenance_of_an_idle_namespace_gives_its_place_up_on_storage() {
             async || looked.load(Ordering::SeqCst).then_some(()).ok_or("stopped"),
         )
         .await;
-        assert!(
-            !deployment.log().contains("event=maintained"),
-            "{}",
-            deployment.log()
+        assert!(began.elapsed() >= Duration::from_secs(10));
+        assert_eq!(
+            publication(&long).await.1.maintenance_completed_at,
+            before[0].1
         );
-        stop.store(true, Ordering::SeqCst);
     };
-    tokio::join!(changes, watch);
+    let ((status, answer), ()) = tokio::join!(writer.post(WRITE_KEY, "shop-b", &body), watch);
+    assert_eq!(status, 503, "{answer}");
     lease.release().await.unwrap();
     // Between two turns: a turn under way would lose its lease to the moved clock halfway.
     let parked = crate::common::park("maintenance");
@@ -820,22 +811,13 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
     let (before_b, before_c) = (completed("shop-b").await, completed("shop-c").await);
     advance(HOUR);
     // The first step of shop-b, and the turn of shop-d after it, each take longer than a turn.
-    let [go, looked, slow_b, b_done, slow_d, d_done]: [Arc<AtomicBool>; 6] = Default::default();
+    let [slow_b, b_done, d_done]: [Arc<AtomicBool>; 3] = Default::default();
     let hook = {
-        let (go, looked) = (go.clone(), looked.clone());
-        let (slow_b, b_done, slow_d, d_done) = (
-            slow_b.clone(),
-            b_done.clone(),
-            slow_d.clone(),
-            d_done.clone(),
-        );
+        let (slow_b, b_done, d_done) = (slow_b.clone(), b_done.clone(), d_done.clone());
+        let slow_d = AtomicBool::new(false);
         move |request: &str, _: &[u8], after: bool| {
             if after {
-                looked.fetch_or(reads_manifest(request, "shop-c"), Ordering::SeqCst);
                 return;
-            }
-            if reads_head(request, "shop-b") {
-                until(&go);
             }
             let put = request.starts_with("PUT ");
             let data = put && request.contains("/data/");
@@ -853,26 +835,17 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
             }
         }
     };
+    // One maintenance slot puts shop-d behind shop-b while publication remains independent.
     // No tick of the timer comes between the turns.
-    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='10m'");
-    let lease = held_lease(&long).await;
+    let long = deployment.long_lease(
+        "threads=2\n[writer.commit]\ncoalescing_timer='1s'",
+        "threads=1\n[writer.commit]\ncoalescing_timer='10m'",
+    );
     let (_guard, writer) = deployment.serve_as(&long, hook).await;
-    // A schema change waits 5 s for the lease the test holds, and no turn begins meanwhile: the
-    // run of shop-d, which the write notes, comes behind the one of shop-b.
-    let change = async {
-        let body = json!({"settings": {"attributes": {"n0": "int"}}});
-        writer.post(WRITE_KEY, "dense-fixture", &body).await.0
-    };
-    let rest = async {
-        deployment.logged("writer_busy holder=").await;
-        go.store(true, Ordering::SeqCst);
-        reached(&looked).await;
-        let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
-        post(&writer, "shop-d", &body).await;
-    };
-    let (status, ()) = tokio::join!(change, rest);
-    assert_eq!(status, 503);
-    lease.release().await.unwrap();
+    reached(&slow_b).await;
+    let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
+    post(&writer, "shop-d", &body).await;
+    assert!(!b_done.load(Ordering::SeqCst));
     reached(&d_done).await;
     deployment.completed("shop-b", before_b).await;
     deployment.completed("shop-c", before_c).await;

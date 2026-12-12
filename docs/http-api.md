@@ -1009,7 +1009,11 @@ published: `409 namespace_not_published`.
   attribute is `409 attribute_removal_refused`. Any other setting, a name that
   is not declared or an option the type cannot have is refused as it is for a
   namespace that is created (`409 namespace_settings_fixed`, `400 settings_invalid`).
-  A change of the schema waits about 5 s for the committer to publish, then is `503 busy`: send it again.
+  A schema change waits up to 10 minutes for the same writer's maintenance turn
+  in that namespace to yield. This normally happens after the current step.
+  Overdue maintenance keeps its usual priority. For other lease holders the
+  writer retries for about 5 s.
+  If the lease remains busy, retry the request after `503 busy`.
 
 ### Conditions
 

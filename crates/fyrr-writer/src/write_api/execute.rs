@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::oneshot;
 
 /// How long a request waits for its publication before the outcome is unknown.
-const ANSWER_DEADLINE: Duration = Duration::from_secs(600);
+pub(super) const ANSWER_DEADLINE: Duration = Duration::from_secs(600);
 
 fn api_source() -> SourceConfig {
     SourceConfig {
@@ -272,13 +272,14 @@ fn checked_request(
 /// the attributes the request adds, so that the column is there, null for every
 /// older row, when the envelope is applied. Returns the head that serves it.
 async fn publish_settings(
+    schema: &SchemaAccess,
     request: &CheckedRequest,
     existing: Option<ServingHead>,
 ) -> Result<ServingHead, ApiError> {
     let config = &request.config;
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
     match &existing {
-        Some(head) => add_inferred(config, head, &request.added).await?,
+        Some(head) => add_inferred(schema, config, head, &request.added).await?,
         None => {
             let mut repeated = false;
             loop {
@@ -331,6 +332,7 @@ pub(super) async fn execute(
     held: super::Admitted,
 ) -> Result<WriteResponse, ApiError> {
     let super::Admitted {
+        schema,
         batches,
         room,
         gate,
@@ -390,7 +392,7 @@ pub(super) async fn execute(
         }
         // The change is made again under the lease, to the settings it finds
         // there.
-        change_schema_waiting(config, &head.incarnation, |current| {
+        change_schema_waiting(&schema, config, &head.incarnation, |current| {
             changed_schema(current, requested.as_ref())
         })
         .await?;
@@ -427,7 +429,7 @@ pub(super) async fn execute(
                 &request.attributes,
             )?;
             embedding.embed_ahead(&calls).await?;
-            publish_settings(&request, existing).await?
+            publish_settings(&schema, &request, existing).await?
         }
     };
     let changes = std::mem::take(&mut request.changes);

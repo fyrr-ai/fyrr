@@ -53,7 +53,7 @@ use parse::{
     Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
-pub(crate) use schema::schema_change_waits;
+use schema::SchemaAccess;
 use schema::{
     add_inferred, attribute_order, change_schema_waiting, changed_schema, columns_unchanged,
     resolve_namespace, same_namespace, writable_policy,
@@ -88,6 +88,7 @@ pub(crate) fn named(config: &Config, name: &str) -> Config {
 pub(crate) struct WriteApi {
     /// To the committer. It holds a write of each request in flight at most.
     queue: UnboundedSender<Write>,
+    schema: SchemaAccess,
     /// The bodies in preparation, from their receipt until their rows are
     /// written, take the units of their length: together at most one body of the
     /// largest size is in memory. A body without a length takes them all while
@@ -135,7 +136,12 @@ impl Removals {
     }
 }
 impl WriteApi {
-    pub(crate) fn new(queue: UnboundedSender<Write>, config: &Config) -> Self {
+    pub(crate) fn new(
+        queue: UnboundedSender<Write>,
+        config: &Config,
+        scheduler: Arc<crate::serve::scheduler::Scheduler>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> Self {
         let max_body = config.writer.envelope_max_bytes().as_u64();
         // Keep room for preparation and for the rest of a group (patches,
         // deletes and metadata). The test clock can force the spill path.
@@ -149,6 +155,7 @@ impl WriteApi {
         let units = units(None, max_body.div_ceil(UNIT));
         Self {
             queue,
+            schema: SchemaAccess { scheduler, stop },
             bytes: Arc::new(Semaphore::new(units as usize)),
             units,
             embedding: Arc::default(),
@@ -513,6 +520,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     turn.after_earlier_decisions().await;
     let removals = api.removals.clone();
     let held = Admitted {
+        schema: api.schema.clone(),
         batches: api.batches.clone(),
         room,
         gate: turn.gate(),
@@ -595,6 +603,7 @@ fn shrink_room(
 
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
+    schema: SchemaAccess,
     batches: Arc<Semaphore>,
     /// The units of its body.
     room: OwnedSemaphorePermit,
@@ -706,7 +715,12 @@ mod tests {
             .await
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let api = Arc::new(WriteApi::new(tx, &config));
+        let api = Arc::new(WriteApi::new(
+            tx,
+            &config,
+            crate::serve::scheduler::Scheduler::new(&config.namespace.name),
+            tokio_util::sync::CancellationToken::new(),
+        ));
         (config, root, api, secret)
     }
 

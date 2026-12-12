@@ -51,7 +51,7 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     staged(&config, data, 2).await;
     gone.abort();
     assert_eq!(writer.post(WRITE_KEY, "shop-a", &row("a")).await, one);
-    // Longer than a schema change waits for the lease.
+    // Longer than a schema change waits for a foreign lease.
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert!(!waiting.is_finished());
     assert_eq!(
@@ -67,7 +67,18 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
     let data = objects(&config, "dataset.lance/data").len();
     let waiting = tokio::spawn(send("stopped"));
     staged(&config, data, 1).await;
+    let policies = objects(&config, "policy");
+    let mut schema = row("schema");
+    schema["upserts"][0]["extra"] = json!(1);
+    let changing = tokio::spawn(
+        writer
+            .documents("dense-fixture")
+            .bearer_auth(secret(WRITE_KEY))
+            .json(&schema)
+            .send(),
+    );
     tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!changing.is_finished());
     Command::new("kill")
         .args(["-TERM", &writer.child.id().to_string()])
         .status()
@@ -78,7 +89,18 @@ async fn identity_write_api_waits_for_a_lease_that_another_process_holds_on_stor
         answer.json::<Value>().await.unwrap(),
         json!({"error": "unavailable"})
     );
+    let refused = tokio::time::timeout(Duration::from_secs(3), changing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(refused.status(), 503);
+    assert_eq!(
+        refused.json::<Value>().await.unwrap(),
+        json!({"error":"unavailable"})
+    );
     exits(&mut writer, Duration::from_secs(30)).await;
+    assert_eq!(objects(&config, "policy"), policies);
     lease.release().await.unwrap();
     drop(writer);
     assert_eq!(objects(&config, "dataset.lance/data").len(), data);
