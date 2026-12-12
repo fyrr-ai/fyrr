@@ -559,8 +559,7 @@ impl PreparedReader {
             }
             let scan = self.contains_query(condition, text, all).await?;
             selected = std::sync::Arc::new(
-                Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
-                    .await?,
+                Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget).await?,
             );
         }
         if let Some(phrase) = phrase
@@ -568,8 +567,7 @@ impl PreparedReader {
         {
             let scan = self.phrase_query(phrase).await?;
             selected = std::sync::Arc::new(
-                Self::contains_rows(&self.dataset, scan, &selected, &self.preparation_budget)
-                    .await?,
+                Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget).await?,
             );
         }
         if selected.max_len() == Some(0) {

@@ -128,7 +128,7 @@ impl Scheduler {
             && self.preparation.is_none()
             && self.warm.active.is_none()
             && self.warm_due(now)
-            && self.context.mirror.requests() == 0
+            && self.context.namespace.mirror.requests() == 0
             && let Some(reader) = &self.template
             && let Ok(copy) = self.copies.clone().try_acquire_owned()
         {
@@ -214,7 +214,7 @@ impl Scheduler {
                     log_refresh("ready", reader.manifest.sequence);
                     emit(format_args!(
                         "telemetry namespace=warmed name={}",
-                        self.config.namespace.name
+                        self.context.namespace.config.namespace.name
                     ));
                 }
                 // Requests came first: warm again once none holds a pin.

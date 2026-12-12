@@ -21,8 +21,8 @@ async fn readiness_refuses_failed_scheduler_on_storage() {
     let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
-        reader.process_config.clone(),
-        reader.preparation_budget.clone(),
+        reader.namespace.config.clone(),
+        reader.namespace.budget.clone(),
     );
     let service = crate::serve::start(reader).await.unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -346,8 +346,8 @@ async fn an_open_under_way_is_not_an_open_namespace_on_storage() {
     let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE);
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
-        reader.process_config.clone(),
-        reader.preparation_budget.clone(),
+        reader.namespace.config.clone(),
+        reader.namespace.budget.clone(),
     );
     let service = crate::serve::start(reader).await.unwrap();
     let namespaces = Namespaces::new(

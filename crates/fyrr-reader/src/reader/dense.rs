@@ -639,7 +639,7 @@ impl PreparedReader {
         let attribute = (column != "vector").then_some(column);
         let (batch_rows, holds) = self.flat_scan(attribute)?;
         let _flat = match self.current.response_claim {
-            Some(_) => Some(self.preparation_budget.try_claim(holds).ok_or(Busy)?),
+            Some(_) => Some(self.namespace.budget.try_claim(holds).ok_or(Busy)?),
             None => None,
         };
         loop {

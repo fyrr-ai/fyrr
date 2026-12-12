@@ -1333,8 +1333,8 @@ pub(crate) async fn serve(
         .with_stale_wake(api_keys_wake.clone());
     let admission = Served::admission_of(&reader, api_keys.clone());
     let (process, budget) = (
-        reader.process_config.clone(),
-        reader.preparation_budget.clone(),
+        reader.namespace.config.clone(),
+        reader.namespace.budget.clone(),
     );
     // Only a reader that declares API keys takes bearers for them, so only it
     // reads the published ones: at start, on SIGHUP, on coalesced thaw

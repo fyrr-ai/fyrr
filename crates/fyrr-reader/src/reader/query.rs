@@ -293,7 +293,7 @@ impl PreparedReader {
             // structured + textual MCP output through transport buffering.
             .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
         Ok(Arc::new(
-            self.preparation_budget.try_claim(bytes).ok_or(Busy)?,
+            self.namespace.budget.try_claim(bytes).ok_or(Busy)?,
         ))
     }
 
@@ -363,7 +363,8 @@ impl PreparedReader {
                 if let std::collections::btree_map::Entry::Vacant(slot) = masks.entry(sql) {
                     if retained_bytes > 0 {
                         mask_claims.push(
-                            self.preparation_budget
+                            self.namespace
+                                .budget
                                 .try_claim(retained_bytes)
                                 .ok_or(Busy)?,
                         );
