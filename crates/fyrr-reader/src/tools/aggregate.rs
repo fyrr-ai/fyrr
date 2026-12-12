@@ -250,7 +250,10 @@ impl Measure {
         match (self.op, value) {
             (_, Scalar::Int(value)) if self.sums() => acc.int += i128::from(value),
             (_, Scalar::Uint(value)) if self.sums() => acc.int += i128::from(value),
-            (AggregateOp::Sum, Scalar::Float(value)) => acc.float += value.0,
+            (AggregateOp::Sum, Scalar::Float(value)) => {
+                let part = acc.take_carry(value.0);
+                acc.float = acc.take_carry(acc.float + part);
+            }
             // A running mean: the sum of two large finite values overflows,
             // their mean does not. Two-sum on `value - mean` plus the FMA
             // division remainder keeps constant streams, subnormals, scaled
@@ -327,7 +330,11 @@ impl Measure {
             AggregateOp::Count => acc.count.into(),
             _ if acc.count == 0 => Value::Null,
             AggregateOp::Sum => match self.column {
-                Some((_, AttributeType::Float)) => float_json(acc.float),
+                // Round once: two units alone overflow, but a negative
+                // remainder can bring the result back into range.
+                Some((_, AttributeType::Float)) => {
+                    float_json((acc.int as f64).mul_add(Acc::UNIT, acc.float))
+                }
                 // shortcut: a sum past the 64-bit range is an approximate float; exact sums wait for a request that needs them
                 _ => i64::try_from(acc.int)
                     .map(Value::from)
@@ -350,11 +357,26 @@ impl Measure {
 #[derive(Clone, Default)]
 struct Acc {
     count: u64,
-    /// The sum of whole numbers.
+    /// The sum of whole numbers, or the signed carry for a float sum.
     int: i128,
-    /// The sum of floats, or their running mean for `avg`.
+    /// The remainder of a float sum, or the running mean for `avg`.
     float: f64,
     best: Option<Cell>,
+}
+
+impl Acc {
+    /// 2^1023. Two remainders strictly below this magnitude add without
+    /// overflowing. Subtracting this power of two from a larger magnitude
+    /// is exact, and leaves the small values at their original scale.
+    const UNIT: f64 = f64::from_bits(0x7fe0_0000_0000_0000);
+
+    fn take_carry(&mut self, value: f64) -> f64 {
+        if value.abs() < Self::UNIT {
+            return value;
+        }
+        self.int += if value.is_sign_negative() { -1 } else { 1 };
+        value - Self::UNIT.copysign(value)
+    }
 }
 
 /// Open-addressing slots for the group keys: at most half full.
@@ -555,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn the_average_of_large_finite_floats_is_finite() {
+    fn large_finite_floats_overflow_only_when_the_result_does() {
         let batch = batch(&[1e308, 1e308, 1e308], &[0, 0, 0]);
         let average = run(AggregateOp::Avg, "f", AttributeType::Float, &batch);
         assert_eq!(average.as_f64(), Some(1e308));
@@ -586,6 +608,17 @@ mod tests {
         // The mean of a constant is that constant, to the bit.
         for value in [10.0, 0.3, -0.3, 1e-305, -1e-305] {
             assert_eq!(average(&[value; 10]), Some(value));
+        }
+        let sum = |values: &[f64]| {
+            let batch = self::batch(values, &vec![0; values.len()]);
+            run(AggregateOp::Sum, "f", AttributeType::Float, &batch).as_f64()
+        };
+        for x in [1e308, -1e308, f64::MAX, f64::MIN] {
+            assert_eq!(sum(&[x, x, -x]), Some(x));
+            assert_eq!(sum(&[x, -x, x]), Some(x));
+            assert_eq!(sum(&[-x, x, x]), Some(x));
+            assert_eq!(sum(&[x, x, x, -x, -x, -x, min_sub]), Some(min_sub));
+            assert_eq!(sum(&[x, x]), None);
         }
         // The sum does overflow, and JSON holds no infinity.
         assert_eq!(

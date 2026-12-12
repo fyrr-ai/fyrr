@@ -22,6 +22,7 @@ env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000
 append = """
 [namespace.attributes]
 parity = "string"
+amount = "float"
 [namespace.write_api]
 open = false
 [[identity.api_keys]]
@@ -76,9 +77,9 @@ snapshot = false
 [[step]]
 name = "twenty rows, every tenth for usr:p10 too"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
-  { id = "r0", text = "row 0", vector = { "$vector" = 0 }, parity = "even", readers = ["grp:all", "usr:p10"] },
-  { id = "r1", text = "row 1", vector = { "$vector" = 1 }, parity = "odd", readers = ["grp:all"] },
-  { id = "r2", text = "row 2", vector = { "$vector" = 2 }, parity = "even", readers = ["grp:all"] },
+  { id = "r0", text = "row 0", amount = 1e308, vector = { "$vector" = 0 }, parity = "even", readers = ["grp:all", "usr:p10"] },
+  { id = "r1", text = "row 1", amount = 1e308, vector = { "$vector" = 1 }, parity = "odd", readers = ["grp:all"] },
+  { id = "r2", text = "row 2", amount = -1e308, vector = { "$vector" = 2 }, parity = "even", readers = ["grp:all"] },
   { id = "r3", text = "row 3", vector = { "$vector" = 3 }, parity = "odd", readers = ["grp:all"] },
   { id = "r4", text = "row 4", vector = { "$vector" = 4 }, parity = "even", readers = ["grp:all"] },
   { id = "r5", text = "row 5", vector = { "$vector" = 5 }, parity = "odd", readers = ["grp:all"] },
@@ -213,6 +214,15 @@ ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
 [[step]]
+name = "all sums amounts"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_ALL_KEY" }, body = { deadline_ms = 120000, aggregations = [{ op = "sum", field = "amount" }] } }
+snapshot = false
+
+[[step]]
 name = "stop the reader"
 stop = "reader"
 snapshot = false
+
+[[expect]]
+match = '^all sums amounts \| answer\.groups: \[\{"key": \[\], "values": \[null\]\}\] -> \[\{"key": \[\], "values": \[1e\+308\]\}\]$'
+why = "Adding 1e308 twice overflows a float, but the third amount brings the sum back to 1e308."
