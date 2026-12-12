@@ -155,7 +155,7 @@ pub(super) async fn execute(
         settle(&mut reader, granted, result).await
     };
     #[cfg(test)]
-    reader.test_hooks.completion.wait().await;
+    reader.test_hooks.building_answer.wait_once().await;
     let expires = job.subject.as_ref().map(|subject| subject.expires);
     *crate::sync::lock(&job.response_claims.scratch) = reader.current.response_claim.take();
     let result = outcome.and_then(|answer| match answer {
@@ -176,12 +176,19 @@ pub(super) async fn execute(
             Ok(value)
         }
     });
+    // Sizing and encoding are synchronous. Count that work against the
+    // deadline, but keep an answer completed in time even if delivery waits.
+    let late = result.is_ok() && Instant::now() >= context.deadline;
+    #[cfg(test)]
+    reader.test_hooks.completion.wait().await;
     let result = if job
         .subject
         .as_ref()
         .is_some_and(|s| !s.grant_still_valid(fyrr_core::clock::now().timestamp()))
     {
         Err(AuthorizationUnavailable)
+    } else if late {
+        Err(DeadlineExceeded)
     } else {
         result
     };
@@ -675,10 +682,28 @@ mod completion_grant_tests {
         assert!(rx.await.unwrap().is_ok());
         assert!(reader.current.grant.is_none());
 
+        // A report can reach its deadline while building the answer.
+        let hooks = reader.test_hooks.clone();
+        hooks.building_answer.enabled.store(true, Ordering::SeqCst);
+        tokio::time::pause();
+        let (job, timing, rx) = make_job(subject.clone());
+        let deadline = timing.deadline;
+        let ((reader, _), ()) = tokio::join!(execute(reader, job, timing), async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                hooks.building_answer.entered.notified(),
+            )
+            .await
+            .expect("execute starts building the answer");
+            tokio::time::advance(deadline - Instant::now()).await;
+            hooks.building_answer.release.add_permits(1);
+        });
+        tokio::time::resume();
+        assert_eq!(rx.await.unwrap(), Err(DeadlineExceeded));
+
         // Pause right at `completion`, revoke the key in `api-keys.json`, and
         // release: delivery must fail with `AuthorizationUnavailable` and 0
         // extra storage reads.
-        let hooks = reader.test_hooks.clone();
         hooks.completion.enabled.store(true, Ordering::SeqCst);
         let (job, timing, rx) = make_job(subject);
         let ((reader, _), gets_before_release) =

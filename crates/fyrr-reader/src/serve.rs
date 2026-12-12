@@ -254,6 +254,7 @@ pub(crate) struct TestHooks {
     pub(crate) copy_waited: tokio::sync::Notify,
     pub(crate) native_work: TestGate,
     pub(crate) sample_plan: std::sync::atomic::AtomicBool,
+    pub(crate) building_answer: TestGate,
     pub(crate) completion: TestGate,
     pub(crate) authorization_output: TestGate,
     pub(crate) admission_scan: TestGate,
