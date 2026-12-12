@@ -1,4 +1,4 @@
-use super::publication::rewritable_manifest;
+use super::publication::rewritable_again;
 use super::*;
 
 mod accept;
@@ -64,7 +64,7 @@ pub(crate) async fn commit_as(
     if head.namespace != config.namespace.name {
         return Err(WriterError::PublicationNamespaceInvalid);
     }
-    let previous_manifest = rewritable_manifest(store.as_ref(), &root, &head).await?;
+    let previous_manifest = rewritable_again(config, &head).await?;
     let read_by = head.content.clone();
     let taken = taken(config, &head).await?;
     let markers = RejectionFences::new(&taken.open_rejections);
@@ -254,14 +254,14 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "listings", listings_start);
     }
     rejected.sort();
-    if needs_index_build(content_changed, previous_manifest.as_ref(), config) {
+    if needs_index_build(content_changed, previous_manifest.as_deref(), config) {
         build_indexes(
             config,
             lease,
             &mut dataset,
             &mut lineage,
             head.content.is_none(),
-            previous_manifest.as_ref(),
+            previous_manifest.as_deref(),
             stage_timings,
         )
         .await?;
@@ -277,7 +277,7 @@ pub(crate) async fn commit_as(
         PublishOptions {
             applied: &applied,
             acl_changed,
-            checked: read_by.as_ref().zip(previous_manifest.as_ref()),
+            checked: read_by.as_ref().zip(previous_manifest.as_deref()),
             ..PublishOptions::default()
         },
     )

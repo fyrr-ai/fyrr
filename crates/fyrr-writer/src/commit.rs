@@ -78,10 +78,11 @@ pub(crate) use publication::{
 pub(crate) use select::commit_group;
 use select::envelope_work;
 #[cfg(test)]
-use taken::{TAKEN_BYTES_KEPT, TAKEN_BYTES_MAX, hold_taken};
+use taken::{TAKEN_BYTES_KEPT, TAKEN_BYTES_MAX, held_bytes, hold_taken};
 pub use taken::{Taken, taken};
 pub(crate) use taken::{
-    advance, authorization_pending, hold_published, open_rejections, served_files, served_manifest,
+    advance, authorization_pending, held_manifest, hold_published, open_rejections, served_files,
+    served_manifest,
 };
 use taken::{blocked_sources, served};
 
@@ -859,6 +860,7 @@ mod taken_tests {
             "m",
             &manifest,
             &taken,
+            None,
         );
         assert_eq!(cache.len(), 1);
         assert!(cache[0].served.is_none());
@@ -871,12 +873,43 @@ mod taken_tests {
                 "m",
                 &manifest,
                 &taken,
+                None,
             );
             assert!(cache.last().unwrap().served.is_some());
         }
         let held: usize = cache.iter().map(|held| held.bytes).sum();
         assert!(held <= TAKEN_BYTES_MAX, "{held}");
         assert!(cache.len() < 10, "{}", cache.len());
+        // A read of an older manifest that ends last does not replace the newer one.
+        let namespace = || ("s".to_owned(), "9".to_owned());
+        let (mut older, taken) = sized(1, 1024);
+        Arc::make_mut(&mut older).sequence = cache.last().unwrap().sequence - 1;
+        hold_taken(&mut cache, namespace(), "old", &older, &taken, None);
+        let held = cache.iter().find(|held| held.namespace == namespace());
+        assert_eq!(held.unwrap().manifest, "m");
+    }
+
+    /// What a manifest holds counts the digests of its files and the ids of its
+    /// transactions.
+    #[test]
+    fn held_bytes_counts_file_digests_and_transaction_ids() {
+        let path = crate::repo().join("fixtures/contracts/content-manifest/manifest.json");
+        let mut manifest: ContentManifest =
+            fyrr_core::parse_contract(&std::fs::read(path).unwrap()).unwrap();
+        let taken = Taken::of(&manifest);
+        let before = held_bytes(Some(&manifest), &taken);
+        manifest.files[0].digest.push_str(&"a".repeat(2048));
+        let digest = held_bytes(Some(&manifest), &taken);
+        assert_eq!(digest - before, 2048);
+        manifest.lineage.transactions.push(LineageTransaction {
+            version: 99,
+            transaction_id: "t".repeat(2048),
+        });
+        let transaction = held_bytes(Some(&manifest), &taken);
+        assert_eq!(
+            transaction - digest,
+            2048 + std::mem::size_of::<LineageTransaction>()
+        );
     }
 
     /// A watermark only rises, and only for its own source and kind.

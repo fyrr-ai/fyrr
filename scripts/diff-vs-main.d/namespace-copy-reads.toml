@@ -135,3 +135,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(write 5 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|write 5 \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|write 5 \| requests by kind GET dataset\.lance: 51 -> 47|write 5 \| requests by kind PUT dataset\.lance: 28 -> 27)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(write 1 \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|write 1 \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|write 2 \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|write 2 \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|write 3 \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|write 3 \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|write 4 \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|write 4 \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|write 5 \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|write 5 \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

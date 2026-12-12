@@ -70,3 +70,7 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^(settle \(2\)|maintain after) \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: (18 -> 17|26 -> 25)|request GET ok dataset\.lance/data/\{hex\}\.lance: (31 -> 30|43 -> 42)|requests by kind GET dataset\.lance: (369 -> 367|549 -> 547))$'
 why = "a compaction loop skips purge_denied's scans while no authorization envelope drained and the head is its own (#1212)"
+
+[[expect]]
+match = '^(commit initial \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 3|commit initial \| request GET ok publications/pub-\{hex\}\.json: 7 -> 4|settle \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|settle \| request GET ok publications/pub-\{hex\}\.json: 25 -> 24|settle \(2\) \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|settle \(2\) \| request GET ok publications/pub-\{hex\}\.json: 44 -> 43|maintain with a revoke in the merge phase \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 2|maintain with a revoke in the merge phase \| request GET ok publications/pub-\{hex\}\.json: 60 -> 58|maintain after \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|maintain after \| request GET ok publications/pub-\{hex\}\.json: 79 -> 78)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

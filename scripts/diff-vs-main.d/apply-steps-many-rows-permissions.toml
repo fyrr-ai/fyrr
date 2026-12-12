@@ -251,3 +251,7 @@ snapshot = false
 name = "commit the first content"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(commit 48 documents \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 6|commit 48 documents \| request GET ok publications/pub-\{hex\}\.json: 13 -> 7|commit the upsert \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 4|commit the upsert \| request GET ok publications/pub-\{hex\}\.json: 9 -> 5|commit the permissions \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the permissions \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit absent-only permissions \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit absent-only permissions \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit the first content \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the first content \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

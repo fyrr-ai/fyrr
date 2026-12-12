@@ -104,3 +104,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(a row without a vector is embedded \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a row without a vector is embedded \| requests by kind PUT dataset\.lance: 37 -> 36)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a row without a vector is embedded \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|a row without a vector is embedded \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|patches of declared attributes \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|patches of declared attributes \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|a patch of an attribute not declared before \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|a patch of an attribute not declared before \| request GET ok publications/pub-\{hex\}\.json: 4 -> 3)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

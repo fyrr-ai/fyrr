@@ -84,3 +84,7 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^commit the first reads \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (5 -> 4|4 -> 5)$'
 why = "Lance reads the index auxiliary file 4 or 5 times in a commit, whichever build runs it"
+
+[[expect]]
+match = '^(commit the first reads \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 5|commit the first reads \| request GET ok publications/pub-\{hex\}\.json: 11 -> 6|commit the second reads \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 6|commit the second reads \| request GET ok publications/pub-\{hex\}\.json: 14 -> 8)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

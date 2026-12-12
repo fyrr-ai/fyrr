@@ -139,3 +139,11 @@ snapshot = false
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 26 -> 25|commit \| requests by kind GET dataset\.lance: 102 -> 101)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(commit \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 3|commit \| request GET ok publications/pub-\{hex\}\.json: 7 -> 4|commit \(2\) \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit \(2\) \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit \(3\) \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit \(3\) \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit the rotated key \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the rotated key \| request GET ok publications/pub-\{hex\}\.json: 3 -> 1)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"
+
+[[expect]]
+match = '^(commit the rotated key \| requests by kind GET publications: 3 -> 2)$'
+why = "a read of the served manifest the process already holds is not sent again: misses of one manifest share one read, and a read of an older manifest no longer replaces the newer one held (#1211)"

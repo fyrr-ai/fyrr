@@ -96,3 +96,7 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(conditions, patches and a delete \| requests by kind PUT dataset\.lance: 29 -> 28|filter writes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 19 -> 15|filter writes \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|filter writes \| requests by kind PUT dataset\.lance: 29 -> 28)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(upserts with readers \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|upserts with readers \| request GET ok publications/pub-\{hex\}\.json: 4 -> 3|conditions, patches and a delete \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|conditions, patches and a delete \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|filter writes \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|filter writes \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|delete where \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|delete where \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

@@ -106,3 +106,7 @@ run = ["writer", "sync", "notion", "--kind", "reconcile", "--full"]
 name = "commit the listing"
 host = "commit"
 run = ["writer", "commit"]
+
+[[expect]]
+match = '^(commit the listing \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the listing \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

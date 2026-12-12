@@ -1,0 +1,82 @@
+# #1211: a commit asks for the manifest its head serves only if storage no longer
+# holds the bytes the process read of it (`If-None-Match`, at main's moment), and
+# misses of one manifest share one read; the receipt still reads back what a
+# commit published. Between writes another process publishes (`writer maintain`):
+# the write after it must read the manifest that head names, not the one held.
+# Answers, rows, publications and request counts must stay main's.
+
+[fixture]
+sources = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = true
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[writer]
+threads = 2
+[writer.commit]
+coalescing_timer = "10m"
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "seed"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "seed", text = "seed", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+
+[[step]]
+name = "plain"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p1", text = "p1", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+
+[[step]]
+name = "delete"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { deletes = ["seed"] }, settle = 0.3 }
+
+[[step]]
+name = "another process publishes"
+host = "commit"
+run = ["writer", "maintain"]
+
+[[step]]
+name = "write after the other publication"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p2", text = "p2", vector = { "$vector" = 0 } }] }, settle = 0.3 }
+
+[[step]]
+name = "schema"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { settings = { attributes = { w = "int" } } }, settle = 0.3 }
+
+[[step]]
+name = "write after the schema"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [{ id = "p3", text = "p3", vector = { "$vector" = 0 }, w = 3 }] }, settle = 0.3 }
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "verify"
+host = "commit"
+run = ["writer", "verify"]
+
+
+[[expect]]
+match = '^(plain \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|plain \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|delete \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|delete \| request GET ok publications/pub-\{hex\}\.json: 2 -> 1|schema \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|schema \| request GET ok publications/pub-\{hex\}\.json: 1 -> 0)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"

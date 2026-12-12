@@ -74,16 +74,29 @@ impl<T: Contract> Held<T> {
             *self = Self::read(store, path).await?;
             return Ok(());
         };
+        if let Some(read) = Self::read_unless(store, path, e_tag).await? {
+            *self = read;
+        }
+        Ok(())
+    }
+
+    /// The object at `path` in one GET, as [`read_contract`] reads it, unless its
+    /// e-tag is still `e_tag` (`If-None-Match`): `None` for `304`. Any other
+    /// failure fails as a plain GET does.
+    pub async fn read_unless(
+        store: &dyn ObjectStore,
+        path: &Path,
+        e_tag: &str,
+    ) -> Result<Option<Self>, StorageError> {
         let options = object_store::GetOptions {
-            if_none_match: Some(e_tag.clone()),
+            if_none_match: Some(e_tag.to_owned()),
             ..Default::default()
         };
         match store.get_opts(path, options).await {
-            Ok(result) => *self = Self::of(result).await?,
-            Err(object_store::Error::NotModified { .. }) => {}
-            Err(_) => return Err(StorageError::StorageUnavailable),
+            Ok(result) => Ok(Some(Self::of(result).await?)),
+            Err(object_store::Error::NotModified { .. }) => Ok(None),
+            Err(_) => Err(StorageError::StorageUnavailable),
         }
-        Ok(())
     }
 }
 

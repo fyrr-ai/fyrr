@@ -96,3 +96,7 @@ name = "commit repeated sync"
 host = "commit"
 run = ["writer", "commit"]
 ignore_requests = ['auxiliary\.idx$']
+
+[[expect]]
+match = '^(commit the first sync \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit the first sync \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2|commit repeated sync \| request GET not_modified publications/pub-\{hex\}\.json: 0 -> 1|commit repeated sync \| request GET ok publications/pub-\{hex\}\.json: 3 -> 2)$'
+why = "a commit asks for the manifest its head serves with If-None-Match on the e-tag of the read the process holds: the same GET at main's moment, answered 304 instead of 200 (#1211)"
