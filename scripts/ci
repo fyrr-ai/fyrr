@@ -318,7 +318,8 @@ cases_start() {
   # A row the pool does not summarize failed; never read an earlier run's summary.
   for row in "${POOL_ROWS[@]}"; do rm -f "$LOGS/$row/summary.txt"; done
   log "scheduling independent Rust cases with up to $JOBS workers"
-  "$ROOT/scripts/ci-cases" pool "$LOGS" "$JOBS" "${selected_rows[@]}" >"$LOGS/case-pool.log" 2>&1 &
+  # Keep per-case JSON in the artifact and stream worker diagnostics to the job.
+  "$ROOT/scripts/ci-cases" pool "$LOGS" "$JOBS" "${selected_rows[@]}" >"$LOGS/case-pool.log" &
   POOL_PID=$!
 }
 
@@ -455,6 +456,11 @@ not_evaluated() {
 }
 
 finish_summary() {
+  # Pool workers inherit FYRR_CI_PREBUILT without a --prebuilt argument.
+  local compiler=prebuilt
+  if ((BUILD_ATTEMPTED)) || [[ "${FYRR_CI_PREBUILT:-}" != 1 ]]; then
+    compiler="$(rustc --version 2>/dev/null || echo prebuilt)"
+  fi
   for name in "${!REQUESTED_STEPS[@]}" "${!SKIPPED_STEPS[@]}"; do
     if [[ ! ${SEEN_STEPS["$name"]+known} ]]; then
       log "unknown CI step: $name"
@@ -463,7 +469,7 @@ finish_summary() {
   done
 
   {
-    echo "fyrr ci $STAMP  tier $TIER  commit ${FYRR_CI_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)}  $(rustc --version 2>/dev/null || echo prebuilt)"
+    echo "fyrr ci $STAMP  tier $TIER  commit ${FYRR_CI_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo unavailable)}  $compiler"
     printf '%-38s %-5s %7s %7s %8s %7s  %s\n' step status passed failed ignored time log
     printf '%s\n' "${ROWS[@]}"
     echo "steps: $STEP, failed: $FAILED"

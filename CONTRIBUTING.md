@@ -109,7 +109,15 @@ and reader-only artifacts in a bounded pool. Set `--jobs=N` or
 from the mbx scheduler, which the builds of every checkout on the machine
 share, so concurrent runs in several worktrees wait for cores instead of
 slowing each other's cases past their deadlines. Do not lower `--jobs` to
-make room for another checkout. Each case owns its fixtures; failed
+make room for another checkout.
+
+The pool reports slow workers every minute in the job log and `ci.log`,
+including up to three pending cases and the path to the worker log.
+Each worker has 10 minutes in the quick tier or 30 minutes in the full
+tier, including its wait for cores. On timeout the pool stops that worker's
+process group, fails its whole batch and continues with the other workers.
+
+Each case owns its fixtures; failed
 fixtures and all logs remain for diagnosis (`FYRR_CI_KEEP_FIXTURES=1` also
 keeps successful fixtures). A case that cuts storage at every write
 position and makes a fixture for each runs two positions at a time, each

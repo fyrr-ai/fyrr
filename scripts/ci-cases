@@ -42,6 +42,8 @@ MANIFEST = ROOT / "scripts/ci-cases.json"
 SHARDS = ROOT / "scripts/ci-shards.json"
 BUILD = ROOT / "target/ci-build/manifest.json"
 CASE_CPUS = 2
+REPORT_SECONDS = 60
+WORKER_SECONDS = {"quick": 10 * 60, "full": 30 * 60}
 # Python projects with their own tests: the CI row that runs them and their `uv` extras.
 PYTHON_PROJECTS = {
     "connectors": ("python-sdk", ["--all-extras"]),
@@ -576,6 +578,16 @@ def shard_rows(expanded, rows, index, count):
     return buckets[index - 1]
 
 
+def libtest_results(directory):
+    finished = {}
+    for path in Path(directory).glob("*.libtest"):
+        group = unquote(path.name.removesuffix(".libtest"))
+        for line in path.read_text(errors="replace").splitlines():
+            # A result may carry a message (`failed: …`); test names hold no spaces.
+            finished[f"{group}/{line.rsplit(' ', 1)[-1]}"] = line.split(" ", 1)[0]
+    return finished
+
+
 def outcomes(directory, cases):
     """Each Rust case's (status, passed, failed, ignored, reason), from libtest's `--logfile`.
 
@@ -584,12 +596,7 @@ def outcomes(directory, cases):
     A `<group>.error` file names a harness error in that binary's run, which fails
     every case of the run.
     """
-    finished = {}
-    for path in Path(directory).glob("*.libtest"):
-        group = unquote(path.name.removesuffix(".libtest"))
-        for line in path.read_text(errors="replace").splitlines():
-            # A result may carry a message (`failed: …`); test names hold no spaces.
-            finished[f"{group}/{line.rsplit(' ', 1)[-1]}"] = line.split(" ", 1)[0]
+    finished = libtest_results(directory)
     errors = {
         unquote(path.name.removesuffix(".error")): path.read_text(errors="replace").strip()
         for path in Path(directory).glob("*.error")
@@ -712,6 +719,50 @@ def run_group(group, names, command, cwd, env, logs):
     return None
 
 
+async def wait_worker(process, row, cases, directory, began):
+    limit = WORKER_SECONDS[os.environ.get("FYRR_CI_TIER", "full")]
+    while True:
+        remaining = limit - (time.monotonic() - began)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=min(REPORT_SECONDS, remaining))
+            return None
+        except TimeoutError:
+            elapsed = time.monotonic() - began
+            finished = libtest_results(directory)
+            pending = [case for case in cases if case not in finished]
+            if not pending:
+                stage = "worker exit"
+            elif not (directory / "ci.log").exists():
+                stage = "reservation or startup"
+            else:
+                stage = "test run"
+            detail = ", ".join(cases if len(cases) == 1 else pending[:3])
+            state = "timed out" if elapsed >= limit else "waiting"
+            print(
+                f"ci-worker {row} {state} after {elapsed:.1f}s ({stage}, "
+                f"{len(pending)}/{len(cases)} pending) {detail} (log: {directory}/runner.log)",
+                file=sys.stderr,
+                flush=True,
+            )
+            if elapsed >= limit:
+                return f"worker timed out after {limit}s"
+
+
+async def stop_worker(process):
+    # The scheduler can exit before the test or its fixture cleanup does.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            async with asyncio.timeout(30):
+                await process.wait()
+                while True:
+                    os.killpg(process.pid, 0)
+                    await asyncio.sleep(0.1)
+        except TimeoutError:
+            os.killpg(process.pid, signal.SIGKILL)
+    await process.wait()
+
+
 async def pool(manifest, logs, jobs, rows):
     """Schedule independent parents; every worker owns its fixture and process.
 
@@ -826,28 +877,23 @@ async def pool(manifest, logs, jobs, rows):
                 )
                 active[process.pid] = key
                 stopped = True
+                timeout = None
                 try:
-                    await process.wait()
-                    stopped = False
+                    timeout = await wait_worker(process, row, cases, directory, began)
+                    stopped = timeout is not None
                 finally:
                     if stopped:
-                        # This process group was created above for this case only.
-                        try:
-                            os.killpg(process.pid, signal.SIGTERM)
-                            await asyncio.wait_for(process.wait(), timeout=30)
-                        except TimeoutError:
-                            os.killpg(process.pid, signal.SIGKILL)
-                            await process.wait()
-                        except ProcessLookupError:
-                            await process.wait()
+                        await stop_worker(process)
                     active.pop(process.pid, None)
                     # Record what finished even when the pool is stopped.
                     duration = time.monotonic() - began
                     row_seconds[row] += duration
-                    if process.returncode:
+                    if timeout or process.returncode:
                         broken.add(row)
                     found = outcomes(directory, cases)
-                    if (
+                    if timeout:
+                        found = dict.fromkeys(cases, ("FAIL", 0, 1, 0, timeout))
+                    elif (
                         not stopped
                         and process.returncode
                         and all(result[0] != "FAIL" for result in found.values())
