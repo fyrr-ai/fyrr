@@ -334,7 +334,7 @@ async fn warming_waits_for_a_pin_that_outlives_its_request() {
     let mirror = std::env::temp_dir().join(format!("fyrr-warming-pin-{}", std::process::id()));
     config.reader.mirror_path = Some(mirror.to_string_lossy().into_owned());
     let reader = PreparedReader::open(&config).await.unwrap();
-    let lease = reader.shared.mirror_pin.clone();
+    let lease = reader.generation.publication.mirror_pin.clone();
     let hooks = reader.test_hooks.clone();
     hooks.cache_warming.enabled.store(true, Ordering::SeqCst);
     hooks.completion.enabled.store(true, Ordering::SeqCst);

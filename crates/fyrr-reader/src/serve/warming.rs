@@ -8,10 +8,17 @@ const WARM_DELAY: Duration = Duration::from_secs(30);
 /// The two cancellation paths have different outcomes. A version change
 /// discards the result. A foreground request yields the copy for a retry.
 pub(super) struct WarmTask {
-    source_id: Arc<()>,
+    // Identifies the source without keeping its session or memory claim alive.
+    source: std::sync::Weak<crate::search::Generation>,
     pub(super) task: VersionPreparation,
     pub(super) cancel: CancellationToken,
     pub(super) yield_to_request: CancellationToken,
+}
+
+impl WarmTask {
+    fn matches(&self, reader: &PreparedReader) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(&reader.generation)
+    }
 }
 
 pub(super) struct Warming {
@@ -33,7 +40,7 @@ impl Warming {
             requested_until: None,
             next: started,
             delay: WARM_DELAY,
-            loss: (!reader.preparation_reservation.warm()).then_some("memory_budget"),
+            loss: (!reader.generation.reservation.warm()).then_some("memory_budget"),
             room,
             room_made: false,
         }
@@ -108,7 +115,7 @@ impl Scheduler {
     /// An invalid estimate cannot recover by retrying the same generation.
     fn can_warm(reader: &PreparedReader) -> bool {
         reader.generation_state != GenerationState::WarmReady
-            && reader.preparation_reservation.estimate_valid()
+            && reader.generation.reservation.estimate_valid()
     }
 
     pub(super) fn warm_at(&self) -> Option<Instant> {
@@ -135,7 +142,7 @@ impl Scheduler {
             let cancel = CancellationToken::new();
             let yield_to_request = CancellationToken::new();
             self.warm.active = Some(WarmTask {
-                source_id: reader.generation_id.clone(),
+                source: Arc::downgrade(&reader.generation),
                 task: prepare_warm(reader, copy, cancel.clone(), yield_to_request.clone()),
                 cancel,
                 yield_to_request,
@@ -143,10 +150,10 @@ impl Scheduler {
         }
     }
 
-    pub(super) async fn release_template_roots(&mut self) {
+    pub(super) async fn refresh_template_state(&mut self) {
         if let Some(reader) = &mut self.template {
             reader.expire_pin();
-            if reader.release_unreserved_roots() {
+            if reader.observe_reservation() {
                 self.served
                     .write()
                     .await
@@ -198,8 +205,7 @@ impl Scheduler {
             match warmed {
                 Ok(Ok(Some(mut new)))
                     if self.template.as_ref().is_some_and(|r| {
-                        Arc::ptr_eq(&r.generation_id, &active.source_id)
-                            && r.manifest.sequence == new.manifest.sequence
+                        active.matches(r) && r.manifest.sequence == new.manifest.sequence
                     }) =>
                 {
                     new.report_cache_degradation(self.served.read().await.cache_degraded);
@@ -241,7 +247,7 @@ impl Scheduler {
             && self
                 .template
                 .as_ref()
-                .is_none_or(|reader| !Arc::ptr_eq(&reader.generation_id, &active.source_id))
+                .is_none_or(|reader| !active.matches(reader))
         {
             return;
         }

@@ -199,26 +199,15 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
             &mut stale,
             move |id| {
                 async move {
-                    let mut guard = FlightGuard::new(
-                        flight_cache.clone(),
-                        flight_key.clone(),
-                        id,
-                        FlightKind::Admission,
-                    );
+                    let guard =
+                        FlightGuard::new(flight_cache, flight_key, id, FlightKind::Admission);
                     builds.fetch_add(1, Ordering::SeqCst);
                     entered.notify_one();
                     let _ = gate.wait_for(|open| *open).await;
                     if fail {
                         return Err(StorageUnavailable);
                     }
-                    let admission = Arc::new(Admission::nothing());
-                    flight_cache.lock().unwrap().remove_flight(
-                        FlightKind::Admission,
-                        &flight_key,
-                        id,
-                    );
-                    guard.disarm();
-                    Ok(admission)
+                    guard.keep(Arc::new(Admission::nothing()))
                 }
                 .boxed()
             },
@@ -245,6 +234,10 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
     ];
     assert_eq!(builds.load(Ordering::SeqCst), 1);
     assert!(results.iter().all(|a| Arc::ptr_eq(a, &results[0])));
+    assert!(Arc::ptr_eq(
+        &cache.lock().unwrap().get(&k).unwrap().admission,
+        &results[0]
+    ));
     assert_eq!(cache.lock().unwrap().in_flight_counts(), (0, 0));
 
     // 2. Cancelling the leader leaves sibling waiter completing; cancelling the
@@ -307,12 +300,7 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
             &mut stale,
             move |id| {
                 async move {
-                    let mut guard = FlightGuard::new(
-                        flight_cache.clone(),
-                        flight_key.clone(),
-                        id,
-                        FlightKind::Route,
-                    );
+                    let guard = FlightGuard::new(flight_cache, flight_key, id, FlightKind::Route);
                     walks.fetch_add(1, Ordering::SeqCst);
                     entered.notify_one();
                     let _ = gate.wait_for(|open| *open).await;
@@ -328,13 +316,8 @@ async fn single_flight_coalesces_survives_leader_cancel_and_retries_errors() {
                         fallback_probes: 32,
                         ..Admission::nothing()
                     });
-                    flight_cache
-                        .lock()
-                        .unwrap()
-                        .remove_flight(FlightKind::Route, &flight_key, id);
-                    guard.disarm();
                     RouteResult {
-                        outcome: Ok(Some(routed)),
+                        outcome: guard.keep(routed).map(Some),
                         fallback_probes: 32,
                         cache_unavailable: false,
                     }
@@ -605,10 +588,9 @@ async fn maps_come_with_the_first_dense_search(
     // roots take what the claim holds beyond them, so the reader itself has
     // none): the first walk reads the table and every later grant counts its
     // maps from it without a read.
-    let table_of = |roots: &Arc<tokio::sync::OnceCell<Option<VectorRoots>>>| {
-        roots
-            .get()
-            .and_then(Option::as_ref)
+    let table_of = |generation: &Generation| {
+        generation
+            .roots()
             .unwrap()
             .table
             .get()
@@ -616,12 +598,12 @@ async fn maps_come_with_the_first_dense_search(
             .flatten()
             .unwrap()
     };
-    let fresh = Arc::<tokio::sync::OnceCell<Option<VectorRoots>>>::default();
-    let room = reader.preparation_reservation.settled_for_test(true);
-    for worker in [&mut first, &mut second] {
-        worker.vector_roots = fresh.clone();
-        worker.preparation_reservation = room.clone();
-    }
+    let fresh = Generation::new(
+        reader.generation.publication.clone(),
+        reader.generation.reservation.settled_for_test(true),
+    );
+    first.generation = fresh.clone();
+    second.generation = fresh.clone();
 
     // A walk dropped after its first partition leaves no maps, no table and
     // the rows of the binding.
@@ -633,15 +615,7 @@ async fn maps_come_with_the_first_dense_search(
     }
     assert!(Arc::ptr_eq(&rows, first.admission()) && !first.rows.maps_enabled());
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
-    assert!(
-        fresh
-            .get()
-            .and_then(Option::as_ref)
-            .unwrap()
-            .table
-            .get()
-            .is_none()
-    );
+    assert!(fresh.roots().unwrap().table.get().is_none());
 
     // The next dense search walks, and shares what it found with a worker that
     // was bound before it.
@@ -702,15 +676,14 @@ async fn maps_come_with_the_first_dense_search(
     for lane in [&dense, &sub_queries] {
         cache.lock().unwrap().clear();
         let mut worker = reader.request();
-        worker.vector_roots = fresh.clone();
-        worker.preparation_reservation = room.clone();
+        worker.generation = fresh.clone();
         worker.bind_subject(subject, true).await.unwrap();
         assert!(!worker.rows.maps_enabled());
         let answer = worker.search(lane).await.unwrap();
         assert!(worker.rows.maps_enabled());
         assert_eq!(answer.metadata.telemetry.dense_candidates_fetched, routed);
         assert!(
-            Arc::ptr_eq(&table_of(&worker.vector_roots), &walked),
+            Arc::ptr_eq(&table_of(&worker.generation), &walked),
             "one table for every grant"
         );
         let found = |hits: &[fyrr_core::mcp::SearchHit]| -> Vec<(String, f64)> {
@@ -724,8 +697,10 @@ async fn maps_come_with_the_first_dense_search(
     // none: every grant walks by row, as on main, with the same maps and hits.
     cache.lock().unwrap().clear();
     let mut walker = reader.request();
-    walker.vector_roots = Arc::default();
-    walker.preparation_reservation = reader.preparation_reservation.settled_for_test(false);
+    walker.generation = Generation::new(
+        reader.generation.publication.clone(),
+        reader.generation.reservation.settled_for_test(false),
+    );
     walker.bind_subject(subject, true).await.unwrap();
     let by_row = r#"fyrr_reader_partition_walk_seconds_count{phase="partitions"}"#;
     let walks = || series(by_row).get(by_row).cloned();
@@ -734,9 +709,8 @@ async fn maps_come_with_the_first_dense_search(
     assert!(walker.rows.maps_enabled());
     assert!(
         walker
-            .vector_roots
-            .get()
-            .and_then(Option::as_ref)
+            .generation
+            .roots()
             .unwrap()
             .table
             .get()
@@ -834,7 +808,7 @@ async fn maps_come_with_the_first_dense_search(
     let mut template = reader.request();
     let probes = template.fallback_probes;
     let mut older = reader.request();
-    older.generation_id = Arc::new(());
+    template.upgrade_generation().unwrap();
     older.fallback_probes = probes + 4096;
     template.learn(older);
     assert_eq!(template.fallback_probes, probes);
@@ -927,9 +901,13 @@ async fn maps_come_with_the_first_dense_search(
     // Concurrent cold dense searches for one key coalesce into one partition walk,
     // and cancelling the leader does not cancel the sibling's walk or credit the
     // leader's next request with the remaining partition reads.
-    let route_room = cold_reader.preparation_reservation.settled_for_test(true);
+    let route = Arc::new(Generation {
+        roots: cold_reader.generation.roots.clone(),
+        publication: cold_reader.generation.publication.clone(),
+        reservation: cold_reader.generation.reservation.settled_for_test(true),
+    });
     for worker in [&mut cold_slow, &mut cold_quick] {
-        worker.preparation_reservation = route_room.clone();
+        worker.generation = route.clone();
         worker.bind_subject(subject, true).await.unwrap();
         assert!(!worker.rows.maps_enabled());
     }
@@ -1236,7 +1214,7 @@ async fn sub_query_stages_count_each_request_once(
 
 fn served_memory(reader: &PreparedReader) -> (Arc<PreparationReservation>, MemoryPool) {
     (
-        reader.preparation_reservation.clone(),
+        reader.generation.reservation.clone(),
         reader.namespace.budget.clone(),
     )
 }
@@ -1262,7 +1240,7 @@ fn with_returning_claim(reader: &mut PreparedReader) {
     let rows = (reader.dataset.manifest().fragments.iter())
         .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
         .sum();
-    reader.preparation_reservation = PreparationReservation::acquire(
+    Arc::get_mut(&mut reader.generation).unwrap().reservation = PreparationReservation::acquire(
         &reader.config,
         &manifest,
         rows,
@@ -1317,18 +1295,12 @@ async fn no_claim_waits_for_a_dense_search(
         worker.bind_subject(subject, true).await.unwrap();
         worker.search(&dense).await.unwrap();
         // The search opened the roots and settled the claim, which stays warm.
-        assert!(
-            reader.preparation_reservation.warm() && !reader.preparation_reservation.unsettled()
-        );
-        let settled = reader.preparation_reservation.bytes();
+        assert!(reader.generation.reservation.warm() && !reader.generation.reservation.unsettled());
+        let settled = reader.generation.reservation.bytes();
         worker.search(&batch(text)).await.unwrap();
         let claimed = worker.current.response_claim.take().unwrap().num_permits();
-        assert!(settled < reader.preparation_reservation.warm_bytes());
-        measured.push((
-            settled,
-            claimed,
-            reader.preparation_reservation.warm_bytes(),
-        ));
+        assert!(settled < reader.generation.reservation.warm_bytes());
+        measured.push((settled, claimed, reader.generation.reservation.warm_bytes()));
         files = PreparationReservation::vector_index_files(&reader.manifest)
             .map(|file| indices.join(file.path.split('/').nth(1).unwrap()))
             .collect();
@@ -1478,7 +1450,7 @@ async fn no_claim_waits_for_a_dense_search(
     let second = open().await;
     // The readers this closure opens claim as the second does, without the
     // returning claim of the first.
-    let warm = second.preparation_reservation.warm_bytes();
+    let warm = second.generation.reservation.warm_bytes();
     let warming = second.test_hooks.clone();
     warming.cache_warming.enabled.store(true, Ordering::SeqCst);
     let _second = crate::serve::start(second).await.unwrap();
@@ -1938,7 +1910,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let new = PreparedReader::reopen(
         old.namespace.clone(),
         Arc::unwrap_or_clone(head),
-        Arc::downgrade(&old.shared.native_session),
+        Arc::downgrade(&old.generation.publication.native_session),
         old.query_embeddings.clone(),
     )
     .await
@@ -1995,7 +1967,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let mut newer = PreparedReader::reopen(
         older.namespace.clone(),
         Arc::unwrap_or_clone(head),
-        Arc::downgrade(&older.shared.native_session),
+        Arc::downgrade(&older.generation.publication.native_session),
         older.query_embeddings.clone(),
     )
     .await

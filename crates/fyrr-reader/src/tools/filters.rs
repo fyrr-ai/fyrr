@@ -662,11 +662,12 @@ impl PreparedReader {
         array: bool,
     ) -> Result<ContainsScan> {
         let cached = self
-            .shared
+            .generation
+            .publication
             .fts_indexes
             .get_or_open(
                 &self.dataset,
-                &self.shared.indexes,
+                &self.generation.publication.indexes,
                 index,
                 column,
                 IncompatibleIndex,
@@ -680,7 +681,8 @@ impl PreparedReader {
             0
         };
         let tokenizer = self
-            .shared
+            .generation
+            .publication
             .tokenizers
             .get(analyzer)
             .map_err(|_| IncompatibleIndex)?;

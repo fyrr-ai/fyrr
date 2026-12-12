@@ -28,18 +28,11 @@ pub(super) fn prepare_warm(
     prepared.current.copy_claim = Some(Arc::new(copy));
     #[cfg(test)]
     let seed_hook = reader.test_hooks.clone();
-    let reservation = reader.preparation_reservation.clone();
     tokio::spawn(async move {
         let preparation = async {
             #[cfg(test)]
             seed_hook.cache_warming.wait().await;
-            let upgraded = reservation.upgrade(prepared.namespace.budget.permits.clone())?;
-            prepared.preparation_reservation = upgraded;
-            prepared.generation_id = Arc::new(());
-            if !reservation.warm() {
-                prepared.vector_roots = Arc::default();
-            }
-            prepared.generation_state = crate::generation::GenerationState::Serving;
+            prepared.upgrade_generation()?;
             if prepared.config.reader.http.is_none() {
                 prepared.prepare_admission().await?;
             }
@@ -96,7 +89,7 @@ pub(super) fn prepare_version(
             r.manifest.sequence,
             r.manifest.lance_version,
             r.manifest.committed_at,
-            r.shared.mirror_pin.clone(),
+            r.generation.publication.mirror_pin.clone(),
             (
                 r.manifest.publication_id.clone(),
                 r.manifest.incarnation.clone(),
@@ -104,7 +97,7 @@ pub(super) fn prepare_version(
         )
     });
     let session = reader
-        .map(|r| Arc::downgrade(&r.shared.native_session))
+        .map(|r| Arc::downgrade(&r.generation.publication.native_session))
         .unwrap_or_default();
     tokio::spawn(async move {
         let preparation = async {

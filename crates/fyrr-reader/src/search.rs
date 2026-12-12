@@ -121,24 +121,45 @@ pub struct PreparedReader {
     scope: scope::RequestScope,
     pub(crate) rows: RowSelection,
     fallback_probes: usize,
-    // Native v2 reconstruction allocates scratch per root. Subjects and workers
-    // share these publication-bound roots; admissions are immutable and shared.
-    // `Some(None)` records an over-budget settlement so siblings never pin roots.
-    pub(crate) vector_roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
     pub(crate) mirror: Arc<MirrorStore>,
-    pub(crate) shared: Arc<PublicationResources>,
+    pub(crate) generation: Arc<Generation>,
+    /// A worker observes a failed settlement independently of its siblings.
     pub(crate) generation_state: GenerationState,
-    pub(crate) generation_id: Arc<()>,
-    pub(crate) preparation_reservation: Arc<PreparationReservation>,
     pub(crate) reranker: Option<Arc<crate::rerank::Reranker>>,
     pub(crate) query_embeddings: Arc<embedding::QueryEmbeddings>,
     pub(crate) control_store: Arc<dyn object_store::ObjectStore>,
     pub(crate) current: RequestState,
 }
 
-/// Opened once per publication and shared by every request and warming copy.
-/// A cold-to-warm upgrade can replace the reservation and vector roots
-/// independently, so those stay on the reader.
+/// One activation of a publication. Its Arc identifies the workers that
+/// may teach the template, even when warming reuses the same publication.
+#[derive(Debug)]
+pub(crate) struct Generation {
+    // Drop the roots before the session and the reservation paying for them.
+    // Some(None) records a failed settlement for every worker.
+    roots: Arc<tokio::sync::OnceCell<Option<VectorRoots>>>,
+    pub(crate) publication: Arc<PublicationResources>,
+    pub(crate) reservation: Arc<PreparationReservation>,
+}
+
+impl Generation {
+    fn new(
+        publication: Arc<PublicationResources>,
+        reservation: Arc<PreparationReservation>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            roots: Arc::default(),
+            publication,
+            reservation,
+        })
+    }
+
+    fn roots(&self) -> Option<&VectorRoots> {
+        self.roots.get().and_then(Option::as_ref)
+    }
+}
+
+/// Opened once per publication and shared across warm upgrades.
 #[derive(Debug)]
 pub(crate) struct PublicationResources {
     /// The generation's dataset without the mirror, whose Lance store every

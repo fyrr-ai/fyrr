@@ -270,7 +270,7 @@ impl PreparedReader {
                     rows.text_batch.as_ref().ok_or(StorageUnavailable)?,
                     "searchable_text",
                 )?;
-                let pin = Arc::new(self.shared.mirror_pin.request()?);
+                let pin = Arc::new(self.generation.publication.mirror_pin.request()?);
                 let scratch = self.current.response_claim.clone();
                 // Share Arrow buffers and query terms; each CPU task only reads
                 // already admitted text. Small agent outputs stay inline. No
@@ -285,7 +285,7 @@ impl PreparedReader {
                         let claims = (
                             pin.clone(),
                             self.current.execution_slot.clone(),
-                            self.preparation_reservation.clone(),
+                            self.generation.reservation.clone(),
                             scratch.clone(),
                         );
                         lance_core::utils::tokio::spawn_cpu(move || {
@@ -508,7 +508,8 @@ impl PreparedReader {
         // Excerpts are selected with the tokens of the index analyzer, as highlights match.
         let tokenizer = (excerpts > 0)
             .then(|| {
-                self.shared
+                self.generation
+                    .publication
                     .tokenizers
                     .get(&self.config.namespace.settings.analyzer)
                     .map_err(|_| ConfigurationInvalid)
