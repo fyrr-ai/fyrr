@@ -25,7 +25,7 @@ const MAX_SHARED_CLIENTS: usize = 8;
 /// Age after which a leftover `.`-prefixed temporary file is considered stale
 /// even if its PID is no longer verifiable as dead.
 const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
-/// The embedding calls of one text that wait at once (see `embed_batches`).
+/// Maximum concurrent provider calls across the shared cache scopes.
 const BATCHES_AT_ONCE: usize = 4;
 
 fn checksum(key: &str, dimensions: u32, bytes: &[u8]) -> [u8; 71] {
@@ -61,7 +61,8 @@ pub(crate) struct WriterEmbedding {
     /// The cache directory and spend cap of the scope (deferred for `open_shared`).
     scope: ScopeState,
     /// The cache and the client this one uses.
-    slot: Slot,
+    shared: SharedEmbedding,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
     /// The calls made ahead ([`Self::embed_ahead`]), in order: the texts of each
     /// and the vectors it gave, which the same call of [`Self::embed`] gives
     /// again without a look at the cache or the provider.
@@ -153,8 +154,11 @@ impl PartialEq for ClientKey {
 }
 
 /// The opened scope caches and provider clients kept for a `writer serve`
-/// process, which requests take turns at ([`WriterEmbedding::open_shared`]).
+/// process. Keep active turns separate from the LRU so eviction cannot
+/// let a second request enter a scope while its owner is still working.
 pub(crate) struct SharedEmbeddings {
+    turns: HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
+    calls: Arc<tokio::sync::Semaphore>,
     scopes: Lru<PathBuf, Arc<std::sync::Mutex<LocalCache>>>,
     clients: Lru<ClientKey, Arc<EmbeddingClient>>,
 }
@@ -178,19 +182,11 @@ impl std::fmt::Debug for SharedEmbeddings {
 impl SharedEmbeddings {
     fn with_limits(max_scopes: usize, max_clients: usize) -> Self {
         Self {
+            turns: HashMap::new(),
+            calls: Arc::new(tokio::sync::Semaphore::new(BATCHES_AT_ONCE)),
             scopes: Lru::new(max_scopes),
             clients: Lru::new(max_clients),
         }
-    }
-
-    async fn local_cache(&mut self, root: &Path) -> Result<Arc<std::sync::Mutex<LocalCache>>> {
-        if let Some(cache) = self.scopes.get_cloned(|key| key.as_path() == root) {
-            return Ok(cache);
-        }
-        let opened = open_local_cache(root.to_owned()).await?;
-        let cache = Arc::new(std::sync::Mutex::new(opened));
-        self.scopes.insert(root.to_owned(), Arc::clone(&cache));
-        Ok(cache)
     }
 
     fn client(
@@ -198,12 +194,12 @@ impl SharedEmbeddings {
         config: &EmbeddingConfig,
         cap: Option<u64>,
         spent: &Option<Arc<std::sync::atomic::AtomicU64>>,
-    ) -> Result<Arc<EmbeddingClient>> {
+    ) -> Result<(Arc<EmbeddingClient>, Arc<tokio::sync::Semaphore>)> {
         if let Some(client) = self
             .clients
             .get_cloned(|key| key.matches(config, cap, spent))
         {
-            return Ok(client);
+            return Ok((client, self.calls.clone()));
         }
         let client = Arc::new(new_client(config, cap, spent)?);
         self.clients.insert(
@@ -214,36 +210,49 @@ impl SharedEmbeddings {
             },
             Arc::clone(&client),
         );
-        Ok(client)
+        Ok((client, self.calls.clone()))
     }
 }
 
-/// The turn on the process's caches and clients: one request at a time has it.
+/// Shared only for lookup. A request holds its own scope through preparation.
 pub(crate) type SharedEmbedding = Arc<tokio::sync::Mutex<SharedEmbeddings>>;
 
-enum Slot {
-    /// Opened for this pass alone.
-    Own(Box<SharedEmbeddings>),
-    /// The process's, taken at the first text to embed and held until
-    /// [`WriterEmbedding::release`].
-    Shared {
-        cell: SharedEmbedding,
-        turn: Option<tokio::sync::OwnedMutexGuard<SharedEmbeddings>>,
-    },
-}
-
-impl Slot {
-    /// The process's (or this pass's) caches and clients, waiting for a turn on
-    /// a shared slot once.
-    async fn acquire(&mut self) -> &mut SharedEmbeddings {
-        match self {
-            Self::Own(kept) => kept,
-            Self::Shared { cell, turn } => match turn {
-                Some(guard) => guard,
-                None => turn.insert(cell.clone().lock_owned().await),
-            },
-        }
+async fn acquire_scope(
+    shared: &SharedEmbedding,
+    turn: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+    root: &Path,
+) -> Result<Arc<std::sync::Mutex<LocalCache>>> {
+    if turn.is_none() {
+        let gate = {
+            let mut state = shared.lock().await;
+            state.turns.retain(|_, gate| gate.strong_count() > 0);
+            let entry = state.turns.entry(root.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let gate = Arc::default();
+                *entry = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        *turn = Some(gate.lock_owned().await);
     }
+    if let Some(cache) = shared
+        .lock()
+        .await
+        .scopes
+        .get_cloned(|key| key.as_path() == root)
+    {
+        return Ok(cache);
+    }
+    // Only the owner of this scope may open it. Do not hold the LRU lock
+    // while listing the cache directory.
+    let opened = open_local_cache(root.to_owned()).await?;
+    let cache = Arc::new(std::sync::Mutex::new(opened));
+    shared
+        .lock()
+        .await
+        .scopes
+        .insert(root.to_owned(), cache.clone());
+    Ok(cache)
 }
 
 async fn open_local_cache(root: PathBuf) -> Result<LocalCache> {
@@ -278,7 +287,7 @@ impl WriterEmbedding {
         Ok(Self::with(
             config,
             ScopeState::Resolved { root, cap },
-            Slot::Own(Box::new(kept)),
+            Arc::new(tokio::sync::Mutex::new(kept)),
         ))
     }
 
@@ -300,25 +309,24 @@ impl WriterEmbedding {
             namespace: config.namespace.name.clone(),
             source: source.to_owned(),
         };
-        let mut opened = Self::with(config, scope, Slot::Shared { cell, turn: None });
+        let mut opened = Self::with(config, scope, cell);
         opened.spent = Some(spent);
         Ok(opened)
     }
 
-    /// Gives up the turn on the process's cache and client, which stay open.
+    /// Gives up the turn on this cache scope.
     pub(crate) fn release(&mut self) {
-        if let Slot::Shared { turn, .. } = &mut self.slot {
-            *turn = None;
-        }
+        self.turn = None;
     }
 
-    fn with(config: &Config, scope: ScopeState, slot: Slot) -> Self {
+    fn with(config: &Config, scope: ScopeState, shared: SharedEmbedding) -> Self {
         Self {
             config: config.embedding.clone(),
             element: config.namespace.settings.dense_element,
             spent: None,
             scope,
-            slot,
+            shared,
+            turn: None,
             ahead: VecDeque::new(),
             hits: 0,
             misses: 0,
@@ -494,7 +502,7 @@ impl WriterEmbedding {
             return Ok(Vec::new());
         }
         let (root, cap) = resolve_scope(&mut self.scope, &self.config).await?;
-        let local = self.slot.acquire().await.local_cache(root).await?;
+        let local = acquire_scope(&self.shared, &mut self.turn, root).await?;
         let keys = texts
             .iter()
             .map(|text| cache_key(&self.config, text, Role::Document))
@@ -530,9 +538,9 @@ impl WriterEmbedding {
         if missing.is_empty() {
             return answer(&keys, vectors);
         }
-        let client = self
-            .slot
-            .acquire()
+        let (client, calls) = self
+            .shared
+            .lock()
             .await
             .client(&self.config, cap, &self.spent)?;
         let batches = missing
@@ -542,7 +550,7 @@ impl WriterEmbedding {
         // failure reports what the calls sent with it reserved.
         let mut stats = vec![ProviderStats::default(); batches.len()];
         let outcome = embed_batches(
-            &client,
+            (&client, &calls),
             &batches,
             &mut stats,
             &local,
@@ -584,9 +592,16 @@ impl WriterEmbedding {
             return Ok(());
         }
         let (root, cap) = resolve_scope(&mut self.scope, &self.config).await?;
-        let state = self.slot.acquire().await;
-        let _ = state.local_cache(root).await?;
-        let client = state.client(&self.config, cap, &self.spent)?;
+        let _ = acquire_scope(&self.shared, &mut self.turn, root).await?;
+        let (client, calls) = self
+            .shared
+            .lock()
+            .await
+            .client(&self.config, cap, &self.spent)?;
+        let _permit = calls
+            .acquire()
+            .await
+            .map_err(|_| WriterError::EmbeddingUnavailable)?;
         client
             .verify_model(&mut self.stats)
             .await
@@ -604,7 +619,7 @@ impl WriterEmbedding {
 /// at once. A client that has checked no model checks it first, once, counted
 /// into `stats[0]`, and its failure sends no batch.
 async fn embed_batches(
-    client: &EmbeddingClient,
+    (client, calls): (&EmbeddingClient, &tokio::sync::Semaphore),
     batches: &[&[(String, &str)]],
     stats: &mut [ProviderStats],
     local: &Arc<std::sync::Mutex<LocalCache>>,
@@ -617,6 +632,10 @@ async fn embed_batches(
     // checked) checks it here, once: inside the calls, each would check it
     // with retries of its own.
     if let Some(stats) = stats.first_mut() {
+        let _permit = calls
+            .acquire()
+            .await
+            .map_err(|_| WriterError::EmbeddingUnavailable)?;
         client
             .verify_model(stats)
             .await
@@ -631,11 +650,26 @@ async fn embed_batches(
         } else {
             1
         };
-        while failed.is_none()
-            && sent.len() < at_once
-            && let Some((batch, stats)) = waiting.next()
-        {
-            sent.push(embed_batch(client, batch, stats));
+        while failed.is_none() && sent.len() < at_once && waiting.len() > 0 {
+            // Poll outstanding calls before waiting for capacity. A failed
+            // call must stop admission of batches that have not started.
+            let permit = if sent.is_empty() {
+                calls
+                    .acquire()
+                    .await
+                    .map_err(|_| WriterError::EmbeddingUnavailable)?
+            } else if let Ok(permit) = calls.try_acquire() {
+                permit
+            } else {
+                break;
+            };
+            let Some((batch, stats)) = waiting.next() else {
+                break;
+            };
+            sent.push(async move {
+                let _permit = permit;
+                embed_batch(client, batch, stats).await
+            });
         }
         let Some((batch, embedded)) = sent.next().await else {
             break;
@@ -1417,14 +1451,18 @@ mod tests {
     /// An embedding of `scratch` against `endpoint`, in batches of 32, where
     /// each call reserves 1. Like the write API's, its client has checked no
     /// model yet.
-    async fn embedding_against(scratch: &Scratch, endpoint: &str) -> WriterEmbedding {
-        let config = scratch_config(
+    fn provider_config(scratch: &Scratch, endpoint: &str) -> Config {
+        scratch_config(
             scratch,
             &format!(
                 "endpoint='{endpoint}'\nmodel='test/embed'\ndimensions=512\nbatch_size=32\n\
                  spend={{limit_microusd=1000,max_call_microusd=1}}"
             ),
-        );
+        )
+    }
+
+    async fn embedding_against(scratch: &Scratch, endpoint: &str) -> WriterEmbedding {
+        let config = provider_config(scratch, endpoint);
         WriterEmbedding::open(&config, "source").await.unwrap()
     }
 
@@ -1432,7 +1470,7 @@ mod tests {
         numbers.map(|n| format!("chunk {n}")).collect()
     }
 
-    /// The batches of a text's chunks are embedded four at a time, each call
+    /// Two cache scopes share four provider calls at a time, each call
     /// reserving as before. 1,280 texts in batches of 32 against a provider
     /// that answers after 50 ms.
     #[tokio::test]
@@ -1443,19 +1481,30 @@ mod tests {
             |_, _| Answer::After(std::time::Duration::from_millis(50), 200),
         )
         .await;
-        let mut embedding = embedding_against(&scratch, &endpoint).await;
+        let config = provider_config(&scratch, &endpoint);
+        let shared = SharedEmbedding::default();
+        let spent = Arc::default();
+        let mut embedding =
+            WriterEmbedding::open_shared(&config, "a", shared.clone(), Arc::clone(&spent)).unwrap();
+        let mut other = WriterEmbedding::open_shared(&config, "b", shared, spent).unwrap();
         let texts = chunks(0..1280);
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         let started = std::time::Instant::now();
-        let vectors = embedding.embed(&texts).await.unwrap();
+        let (left, right) =
+            tokio::try_join!(embedding.embed(&texts[..640]), other.embed(&texts[640..])).unwrap();
+        let vectors = left.into_iter().chain(right);
         let elapsed = started.elapsed();
-        for (n, vector) in vectors.iter().enumerate() {
-            assert_eq!(vector, &vec![n as f32 + 1.0; 512], "text {n}");
+        for (n, vector) in vectors.enumerate() {
+            assert_eq!(vector, vec![n as f32 + 1.0; 512], "text {n}");
         }
         assert_eq!(seen.most.load(Ordering::SeqCst), 4, "calls at once");
-        let stats = &embedding.stats;
+        let (a, b) = (&embedding.stats, &other.stats);
         assert_eq!(
-            (stats.calls, stats.embedding_calls, stats.reserved_microusd),
+            (
+                a.calls + b.calls,
+                a.embedding_calls + b.embedding_calls,
+                a.reserved_microusd + b.reserved_microusd
+            ),
             (41, 40, 41),
             "{elapsed:?}"
         );
@@ -2068,10 +2117,16 @@ mod tests {
                 .unwrap();
         let io_task = tokio::spawn(async move { cancelled_io.embed(&["chunk 1"]).await });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while lock.try_lock().is_ok() {
+        while !lock
+            .lock()
+            .await
+            .turns
+            .get(&root)
+            .is_some_and(|gate| gate.strong_count() > 0)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "cancelled_io never acquired SharedEmbedding"
+                "cancelled_io never acquired its cache scope"
             );
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
