@@ -1,9 +1,7 @@
-# From the review of #865 (Astra, round 3): maintenance of another namespace
-# during the pull, held 18 s, delayed the configured namespace beyond the
-# accepted bound. No namespace runs maintenance while a pull holds the
-# configured one, as on main where nothing ran during it; the configured write
-# goes first after the pull. A first service publishes to `diff-other`, so that
-# the second has its maintenance to do.
+# Hold maintenance of diff-other for 18 seconds during a directory pull.
+# The configured write must still finish after its pull. With a second
+# maintenance slot its cleanup can also publish before diff-other resumes.
+# Compare the intermediate history as well as the final served identity.
 
 # The first service answers the seed write to `diff-other` during its pull on
 # the branch and after it on main (accepted by the owner, 2026-12-05), so the
@@ -100,3 +98,7 @@ snapshot = false
 name = "stop writer"
 stop = "writer"
 snapshot_parts = ["identity"]
+
+[[expect]]
+match = '^start the writer > inspect configured namespace while foreign maintenance holds the lease \| (state\.head\.content\.sequence: 1 -> 2|state\.history: \[("#1 v14 rows=1 files=23 deletions=0 ")\] -> \[\2, "#2 v14 rows=1 files=23 deletions=0 "\])$'
+why = "A second maintenance slot lets the configured namespace complete maintenance while its sibling holds the lease. The data version, files, deletions and rows are unchanged."
