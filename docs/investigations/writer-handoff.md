@@ -10,12 +10,18 @@ across envelopes would change when a deleted document leaves retained versions.
 Reserve at most 512 MiB of Arrow array memory per write service, independently
 of HTTP body admission. Cap that budget at a quarter of worker memory and
 half of the maximum commit group size. Charge retained buffers, including
-slices, before the
-handoff. Never wait for bytes while an earlier request can be waiting for this
-request to release them. When a batch does not fit, use the existing file
+slices, before the handoff. Never wait for bytes while an earlier request
+can be waiting for this request to release them. When a batch does not fit, use the existing file
 handoff. Keep the reservation with the queued write, even if its client times
 out. This bounds additional retained arrays, not peak memory during preparation,
 index construction or compaction.
+
+The commit group limit counts Arrow array bytes for queued batches and file
+bytes for staged fragments. Compression can make those sizes differ, so a
+group may close earlier and require another publication under load.
+
+If a schema change appends attributes while a batch waits, the committer
+fills the new columns with nulls in table order, as a fragment scan does.
 
 ## Visibility and recovery
 

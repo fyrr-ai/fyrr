@@ -359,6 +359,37 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
     };
     let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+    // Hold publication while a settings request adds a column. The earlier
+    // request has already resolved its schema when it asks for the embedding.
+    let parked = crate::common::park("maintenance");
+    parked.reached().await;
+    embed(&root, &["queued"]);
+    root.embedding.hold();
+    let queued = json!({"upserts": [{"id": "queued", "text": "queued"}]});
+    let (answer, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            writer.post(WRITE_KEY, "dense-fixture", &queued)
+        ),
+        async {
+            held(&root, "queued").await;
+            root.embedding.release();
+            let add = json!({"settings": {"attributes": {"z": "int"}}});
+            assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &add).await.0, 200);
+            drop(parked);
+        },
+    );
+    assert_eq!(
+        answer.expect("queued write publishes after schema change"),
+        one
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'queued' AND z IS NULL")
+            .await
+            .num_rows(),
+        1
+    );
+
     let (x, y) = (row("x", ("x", json!(1))), row("y", ("y", json!("v"))));
     // Both are checked while the lease is held, unless the second waits for
     // the first; the lease is released well within the 5 s they wait for it.

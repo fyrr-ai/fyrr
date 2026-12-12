@@ -199,6 +199,33 @@ pub(crate) enum PreparedRows {
     Files(super::VerifiedFragments),
 }
 
+/// A schema change can append scalar attributes while the request waits for
+/// publication. Match the null columns a scan of the old fragment would return.
+fn queued_rows(config: &Config, dataset: &Dataset, batch: RecordBatch) -> Result<RecordBatch> {
+    let table = &dataset.schema().fields;
+    if table.len() == batch.num_columns() {
+        return Ok(batch);
+    }
+    let (schema, mut columns, rows) = batch.into_parts();
+    let mut fields = schema.fields().to_vec();
+    let added = table
+        .get(fields.len()..)
+        .ok_or(WriterError::ChangedRowsInvalid)?;
+    for field in added {
+        let kind = config
+            .namespace
+            .settings
+            .attributes
+            .get(&field.name)
+            .ok_or(WriterError::ChangedRowsInvalid)?;
+        let ty = kind.arrow_type();
+        columns.push(arrow_array::new_null_array(&ty, rows));
+        fields.push(Arc::new(arrow_schema::Field::new(&field.name, ty, true)));
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(|_| WriterError::ChangedRowsInvalid)
+}
+
 /// Stage one bounded envelope of a step against the actual currently
 /// published/locally rebased pin, whose stored state `step` holds. Old fragments
 /// stay untouched. The committer writes the accepted rows of this envelope.
@@ -230,9 +257,8 @@ pub(crate) async fn content(
         return Ok((Vec::new(), Vec::new(), false));
     }
     let staged_res = match verified_fragments {
-        Some(PreparedRows::Memory(batch)) => {
-            super::staged::check_rows(config, envelope, payload, batch)
-        }
+        Some(PreparedRows::Memory(batch)) => queued_rows(config, dataset, batch)
+            .and_then(|rows| super::staged::check_rows(config, envelope, payload, rows)),
         Some(PreparedRows::Files(verified)) => {
             super::staged::verified_staged_fragments(
                 config, dataset, envelope, payload, verified, false,
