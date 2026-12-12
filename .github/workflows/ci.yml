@@ -140,7 +140,8 @@ jobs:
         ))
       ) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Allow for a cold dependency cache when main also seeds quick-checks.
+    timeout-minutes: ${{ github.event_name == 'push' && 100 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -200,6 +201,17 @@ jobs:
           compression-level: 0
           overwrite: true
           retention-days: 1
+
+      # ci-cases builds test executables, but neither Clippy's metadata nor
+      # the standalone reader library tests. Seed those same dependency sets
+      # for both pull requests and merge groups, without enlarging rows-build.
+      - name: Warm compiler checks and reader-only tests for the shared cache
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          scripts/ci --quick \
+            "--step=clippy (full workspace)" \
+            "--step=clippy (reader-only build)" \
+            "--step=reader-only binary (normal features)"
 
       # A fresh checkout gives every workspace source a new mtime, so workspace
       # crates and test executables always rebuild. Drop them before the mbx
