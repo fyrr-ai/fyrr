@@ -1999,13 +1999,13 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     let provider = super::rerank_provider::Provider::open().await;
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();
-    // Room for six provider calls of at most 10 millionths of a dollar.
+    // Room for seven provider calls of at most 10 millionths of a dollar.
     configure(
         &config,
         &address,
         &format!(
             "[namespace.rerank]\nendpoint='{}'\nmodel='fixture-rerank'\napi_key={{env='FYRR_TEST_SECRET'}}\n\
-             candidates=75\nweight=1\ndeadline='5s'\nspend_limit_microusd=65\nmax_call_cost_microusd=10\n",
+             candidates=75\nweight=1\ndeadline='5s'\nspend_limit_microusd=75\nmax_call_cost_microusd=10\n",
             provider.endpoint
         ),
     );
@@ -2155,6 +2155,24 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     );
     assert_eq!(provider.calls(), 5);
 
+    // Only the text arm spends a call. Its last candidate wins, and only
+    // that winner can join the vector arm in the fused answer.
+    let mixed = json!({
+        "sub_queries": [
+            {"vector": vector(0, 1024), "limit": 1,
+             "filter": {"field": "root_id", "op": "eq", "value": fused[0]}},
+            {"query": "alpha", "limit": 1}
+        ],
+        "fusion": {"method": "rrf", "weights": [2.0, 1.0]},
+        "limit": 4, "output": "metadata"
+    });
+    let answer = ask(&reader, mixed).await;
+    assert_eq!(roots(&answer), [fused[0].as_str(), reversed[0].as_str()]);
+    assert_eq!(answer.1["hits"][1]["query_index"], 1);
+    assert_eq!(provider.calls(), 6);
+    assert_eq!(last_request()["query"], "alpha");
+    assert_eq!(documents(&last_request()), texts);
+
     // The provider scores as many fused candidates as the namespace asks for,
     // whatever the limit of the request.
     let fillers: Vec<Value> = (0..80)
@@ -2170,7 +2188,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     let pooled = json!({"query": "filler", "vector": vector(100, 1024), "limit": 4,
                         "output": "metadata", "consistency": "strong"});
     assert_eq!(roots(&ask(&reader, pooled).await).len(), 4);
-    assert_eq!(provider.calls(), 6);
+    assert_eq!(provider.calls(), 7);
     assert_eq!(documents(&last_request()).len(), 75);
 
     // The spend limit is the namespace's, whoever asks: the next call is not
@@ -2179,7 +2197,7 @@ async fn identity_write_api_reranks_as_a_query_asks_within_the_spend_limit_on_st
     let spent = ask(&reader, search(json!({"query": "again"}))).await;
     assert_eq!(roots(&spent), fused);
     assert_eq!(spent.1["metadata"]["degraded"], json!(["rerank"]));
-    assert_eq!(provider.calls(), 6);
+    assert_eq!(provider.calls(), 7);
 }
 
 /// A namespace declares named vector attributes beside the built-in `vector`,

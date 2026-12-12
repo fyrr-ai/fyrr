@@ -101,6 +101,7 @@ mirror_max_bytes = 40000       # the reader's mirror budget (default 16 MiB)
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host
 append = "\n[reader.http]\nlisten = '127.0.0.1:{port2}'\n"          # appended to every host;
                               # {port} = {port1}, {port2}, {port3}: free local ports
+                              # {reranker} scores later candidates higher on the fixture server
 env = { FYRR_TEST_KEY = "..." }        # more environment for every process
 keycloak = { users = 40, groups = 5, delay_ms = 20 }  # a fake Keycloak realm and [identity.directory] on every host
 fake = { script = "jira/fake_jira.py", source = "[[sources]] … api_endpoint = '{endpoint}' …" }
