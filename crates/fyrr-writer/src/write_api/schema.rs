@@ -125,7 +125,13 @@ pub(super) async fn resolve_namespace(
     rewritten::<ServingHead>(head.schema_version)?;
     let (store, root) = fyrr_reader::storage::namespace_store(config)?;
     let policy = writable_policy(config, store.as_ref(), &root, &head).await?;
-    let settings = changed_schema(&policy.settings, requested)?;
+    let settings = match requested {
+        // Validated as they were read, so their fingerprint is that of their
+        // profile and no attribute index is the default: `changed_schema`
+        // would only rebuild the same settings through JSON.
+        None => policy.settings.clone(),
+        Some(_) => changed_schema(&policy.settings, requested)?,
+    };
     // Refused before anything is embedded or written. The committer judges it
     // again, under the namespace lease, as it publishes the write.
     if policy.read_only {
@@ -319,6 +325,108 @@ mod tests {
         // A request cannot create a namespace that the API does not write.
         assert_eq!(resolve(json!({})).await, Err((400, "settings_invalid")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Creates a namespace of the write API on local storage with what
+    /// `requested` adds to the settings of the configuration.
+    async fn created(config: &Config, requested: Value) -> NamespaceSettings {
+        let mut base = crate::commit::namespace_settings(config);
+        // The connector columns of a configuration without a write API.
+        base.namespace.attributes.clear();
+        base.namespace.attribute_indexes.clear();
+        let settings = laid_over(&base, Some(&requested)).unwrap();
+        crate::commit::create_with(config, settings.clone())
+            .await
+            .unwrap();
+        settings
+    }
+
+    /// A request without settings takes the stored ones, in every member: they
+    /// are what a schema change that asks for nothing would make of them.
+    #[tokio::test]
+    async fn a_write_without_settings_takes_the_stored_ones() {
+        let (mut config, root) = crate::lease::tests::local_config("stored-settings");
+        config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+        let dimensions = config.embedding.dimensions;
+        let stored = created(
+            &config,
+            json!({
+                "embedding": {"settings": {
+                    "roles": {"document": {"prefix": "d: "}, "query": {"input_type": "query"}},
+                    "send_dimensions": true,
+                }},
+                "rerank": {"model": "r", "candidates": 9, "weight": 0.1, "text_chars": 500},
+                "retrieval": {"dense_weight": 0.3, "source_cap": 0, "max_documents": 10},
+                "fts_positions": true,
+                "analyzer": {"language": "english", "ascii_folding": true},
+                "dense_metric": "dot",
+                "dense_element": "f16",
+                "attributes": {"title": "string", "tags": {"array": "string"}, "rank": "float"},
+                "attribute_indexes": {
+                    "title": {"full_text": true, "analyzer": {}},
+                    "rank": {"index": false},
+                },
+                "vectors": {"summary": {"dimensions": dimensions, "from": "title"}},
+                "write_api": {"text_attribute": "body", "open": true},
+            }),
+        )
+        .await;
+        let (existing, settings) = resolve_namespace(&config, None).await.unwrap();
+        let (_, policy) = existing.unwrap();
+        assert_eq!(settings, stored);
+        assert_eq!(settings, policy.settings);
+        assert_eq!(changed_schema(&policy.settings, None).unwrap(), settings);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// What the settings of an ordinary write cost, with few and with many
+    /// attributes: the whole read of the namespace, and beside it a schema
+    /// change that asks for nothing and a clone of the settings. Optimized:
+    /// `CARGO_PROFILE_DEV_OPT_LEVEL=2 mbx test --locked -p fyrr-writer
+    /// --features fyrr-reader/test-store --lib -- --ignored --nocapture
+    /// write_settings_timing`
+    #[tokio::test]
+    #[ignore = "a timing run, not a check"]
+    #[allow(clippy::print_stdout)]
+    async fn write_settings_timing() {
+        const RUNS: usize = 4001;
+        fn median(mut times: Vec<Duration>) -> Duration {
+            times.sort_unstable();
+            times[times.len() / 2]
+        }
+        fn timed<T>(mut work: impl FnMut() -> T) -> Duration {
+            median(
+                (0..RUNS)
+                    .map(|_| {
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(work());
+                        started.elapsed()
+                    })
+                    .collect(),
+            )
+        }
+        for count in [0, 8, 128] {
+            let (mut config, root) = crate::lease::tests::local_config("settings-timing");
+            config.identity.hashing_key = Some(fyrr_core::config::SecretRef { env: "PATH".into() });
+            let attributes: serde_json::Map<_, _> = (0..count)
+                .map(|n| (format!("attribute_{n:03}"), json!("string")))
+                .collect();
+            let requested = json!({"write_api": {}, "attributes": attributes});
+            let stored = created(&config, requested).await;
+            let mut resolved = Vec::with_capacity(RUNS);
+            for _ in 0..RUNS {
+                let started = std::time::Instant::now();
+                std::hint::black_box(resolve_namespace(&config, None).await.unwrap());
+                resolved.push(started.elapsed());
+            }
+            println!(
+                "{count} attributes: resolve_namespace {:?}, changed_schema {:?}, clone {:?}",
+                median(resolved),
+                timed(|| changed_schema(std::hint::black_box(&stored), None).unwrap()),
+                timed(|| std::hint::black_box(&stored).clone()),
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     fn generated_json(rng: &mut fyrr_core::testgen::Rng, depth: u32) -> Value {
