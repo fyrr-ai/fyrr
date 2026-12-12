@@ -393,12 +393,10 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     }
 }
 
-/// An array indexed per element returns a row once for each element that
-/// matches, and the fetch is bounded (41 elements for 2 candidates): a row
-/// whose matching elements fit the bound leaves the other rows in the answer, a
-/// row with more of them fills it and pushes them out, and the lane says so.
+/// A refill skips the row that filled the first page, even when its matching
+/// elements outnumber the largest window (41 elements for two candidates).
 #[tokio::test]
-async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
+async fn a_lexical_refill_skips_already_ranked_array_rows() {
     use arrow_array::{ListArray, RecordBatchIterator};
     use arrow_buffer::OffsetBuffer;
     use arrow_schema::{DataType, Field, Schema};
@@ -418,7 +416,9 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
         attributes: vec![("tags".into(), 1.0)],
     };
     // `many` holds `elements` elements that outscore the one of `other`.
-    for (elements, reported) in [(30, 0), (60, 1)] {
+    // The first page holds three elements. If it covers both rows, stop.
+    // Otherwise the refill needs only the one element from `other`.
+    for (elements, expected_elements) in [(60, 4), (30, 4), (2, 3)] {
         let rows: [(&str, Vec<&str>); 2] = [
             ("many", vec!["alpha"; elements]),
             ("other", vec!["alpha beta"]),
@@ -460,7 +460,7 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
             .await
             .unwrap();
         let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]));
-        let (found, _, bound_hits) = PreparedReader::lexical(
+        let (found, fetched, bound_hits) = PreparedReader::lexical(
             &dataset,
             &eligible,
             None,
@@ -472,16 +472,11 @@ async fn a_row_with_more_matching_elements_than_the_fetch_bound_is_reported() {
         .await
         .unwrap();
         let roots: Vec<_> = found.iter().map(|row| row.root.as_str()).collect();
-        assert_eq!(bound_hits, reported, "{elements} elements");
-        // Within the bound both rows are candidates, once each; beyond it only
-        // the row that fills the fetch is.
+        assert_eq!(roots, ["many", "other"], "{elements} elements");
         assert_eq!(
-            roots,
-            if reported == 0 {
-                vec!["many", "other"]
-            } else {
-                vec!["many"]
-            }
+            (fetched, bound_hits),
+            (expected_elements, 0),
+            "{elements} elements"
         );
     }
 }
