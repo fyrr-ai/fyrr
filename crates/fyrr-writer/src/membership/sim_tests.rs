@@ -1,10 +1,13 @@
 //! Deterministic model-based simulation tests for nested group expansion
-//! (`directory::expand`), incremental container grant merging (`membership::merge`),
+//! (`directory::expand`), incremental container grant merging (`membership::input::merge`),
 //! transitive container propagation (`apply_container_grants`), and principal
 //! revocation (`set_principals`).
 
-use super::*;
+use super::grants::{UserTokens, apply_container_grants, set_principals};
+use super::input::{Grants, merge};
 use fyrr_core::connector::ContainerGrant;
+use fyrr_core::envelope::PermissionsPayload;
+use fyrr_core::identity::IdentityArtifact;
 use fyrr_core::sim::{Choice, Config as SimConfig, Failure, Model, Tape, replay, run};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -215,7 +218,7 @@ impl MembershipHarness {
         }
 
         let mut artifact: IdentityArtifact = serde_json::from_str(include_str!(
-            "../../../fixtures/contracts/identity-artifact/artifact.json"
+            "../../../../fixtures/contracts/identity-artifact/artifact.json"
         ))
         .unwrap();
         artifact.namespace = "sim-membership".into();
