@@ -51,45 +51,6 @@ pub(crate) fn referenced(identity: &IdentityArtifact) -> Result<Vec<&IdentityInp
     Ok(inputs(identity)?.iter().chain(carried).collect())
 }
 
-/// How a stored identity input is kept: sealed with the namespace's
-/// encryption key, at most so many bytes, or as a plain contract.
-pub(crate) enum Stored {
-    Sealed(u64),
-    Contract,
-}
-
-/// The stored identity input at `object`. One that a writer wrote, of a newer
-/// minor, is refused first, as `newer_release_required`: a newer release wrote
-/// it, and the digest is of fields this build may not know. `version` gives the
-/// version of such an input, and none for a connector's batch: the connector
-/// SDK, not a writer, chose its version, and it is read as it parses, with the
-/// fields this build does not know dropped. Then its digest must be `digest`,
-/// or it is `invalid`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_stored<T: fyrr_core::Contract>(
-    config: &Config,
-    store: &dyn ObjectStore,
-    root: &Path,
-    object: &str,
-    digest: &str,
-    stored: Stored,
-    version: impl Fn(&T) -> Option<fyrr_core::SchemaVersion>,
-    invalid: WriterError,
-) -> Result<T> {
-    let path = Path::from(format!("{root}/{object}"));
-    let value: T = match stored {
-        Stored::Sealed(max) => crate::secrets::read(config, store, &path, max).await?,
-        Stored::Contract => fyrr_reader::storage::read_contract(store, &path).await?,
-    };
-    if let Some(version) = version(&value) {
-        rewritten::<T>(version)?;
-    }
-    if digest_json(&value, Json::Contract) != digest {
-        return Err(invalid);
-    }
-    Ok(value)
-}
-
 /// `epoch` is that of the namespace lease the caller holds, which is in the keys
 /// of the objects written here: the epoch grows with every holder, so a delete
 /// that an older one sent cannot hit them, whenever it lands. The identity's own
@@ -138,14 +99,12 @@ pub(crate) async fn build(
     let gate = recovery.filter(|r| r.accepted_at.is_none());
     let mut cleared = BTreeSet::new();
     // The permission reads that clear, by the index of their first envelope.
+    let running = gate.map(|_| running(config)).unwrap_or_default();
     let clearing_reads = match gate {
-        Some(gate) => {
-            let running = running(config);
-            clearing(envelopes, &|entry| {
-                !gate.cleared.contains(entry)
-                    && (gate.required.contains(entry) || running.contains(entry))
-            })
-        }
+        Some(gate) => clearing(envelopes, &|entry| {
+            !gate.cleared.contains(entry)
+                && (gate.required.contains(entry) || running.contains(entry))
+        }),
         None => BTreeMap::new(),
     };
     // The container grants of each source that has permission envelopes here, by the
@@ -198,8 +157,7 @@ pub(crate) async fn build(
                 let (grants, newest) = match held.entry(id.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let prior =
-                            prior_grants(config, store.as_ref(), &root, &id, &inputs).await?;
+                        let prior = prior_grants(store.as_ref(), &root, &id, &inputs).await?;
                         entry.insert((prior, envelope))
                     }
                 };
@@ -232,7 +190,7 @@ pub(crate) async fn build(
     if let Some(recovery) = gate {
         let mut recovery = recovery.clone();
         // A source the configuration runs stays required once it was seen.
-        recovery.required.extend(running(config));
+        recovery.required.extend(running);
         if let Some(carried) = &mut recovery.carried {
             carried.retain(not_retired);
         }
@@ -589,15 +547,12 @@ async fn member_input(
     // clearing a recovery gate or writing any objects, and reuse the parsed
     // snapshot in `source_grants`.
     if payload.part == 0 {
-        let batch: ConnectorBatch = read_stored(
+        let batch = crate::io::member_batch(
             config,
             store,
             root,
             &payload.snapshot_object,
             &payload.snapshot_digest,
-            Stored::Sealed(crate::secrets::SEAL_MAX),
-            |_: &ConnectorBatch| None,
-            WriterError::MembershipSnapshotInvalid,
         )
         .await?;
         let snapshot = check_member_part(batch, envelope, payload, true)?;
@@ -621,7 +576,7 @@ async fn member_input(
         let id = previous.ok_or(WriterError::MembershipSnapshotIncomplete)?;
         let link = match group.iter().find(|item| item.envelope_id == id) {
             Some(link) => link.clone(),
-            None => crate::commit::stored_link(store, root, &id)
+            None => crate::io::stored_link(store, root, &id)
                 .await?
                 .ok_or(WriterError::MembershipSnapshotIncomplete)?,
         };
@@ -647,17 +602,9 @@ async fn member_input(
         groups: Vec::new(),
     };
     for p in parts.into_iter().rev() {
-        let batch: ConnectorBatch = read_stored(
-            config,
-            store,
-            root,
-            &p.snapshot_object,
-            &p.snapshot_digest,
-            Stored::Sealed(crate::secrets::SEAL_MAX),
-            |_: &ConnectorBatch| None,
-            WriterError::MembershipSnapshotInvalid,
-        )
-        .await?;
+        let batch =
+            crate::io::member_batch(config, store, root, &p.snapshot_object, &p.snapshot_digest)
+                .await?;
         let part = check_member_part(batch, envelope, &p, p.part == payload.part)?;
         snapshot.users.extend(part.users);
         snapshot.groups.extend(part.groups);
@@ -680,17 +627,7 @@ async fn member_input(
     }) {
         // Verify the reused combined object is still present and matches its
         // digest before referencing it in the new identity artifact.
-        let _: ConnectorBatch = read_stored(
-            config,
-            store,
-            root,
-            &held.object,
-            &held.digest,
-            Stored::Sealed(crate::secrets::SEAL_MAX),
-            |_: &ConnectorBatch| None,
-            WriterError::MembershipSnapshotInvalid,
-        )
-        .await?;
+        crate::io::member_batch(config, store, root, &held.object, &held.digest).await?;
         held.object.clone()
     } else {
         let object = format!("members/{epoch}-{}.json", &hash[7..]);
@@ -715,7 +652,6 @@ type Grants = BTreeMap<String, fyrr_core::connector::ContainerGrant>;
 
 /// The container grants that the input `id` of `inputs` holds.
 async fn prior_grants(
-    config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     id: &str,
@@ -723,17 +659,7 @@ async fn prior_grants(
 ) -> Result<Grants> {
     let mut grants = Grants::new();
     if let Some(old) = inputs.iter().find(|i| i.id == id) {
-        let prior: PreparedEnvelope = read_stored(
-            config,
-            store,
-            root,
-            &old.object,
-            &old.digest,
-            Stored::Contract,
-            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
-            WriterError::PermissionSnapshotInvalid,
-        )
-        .await?;
+        let prior = crate::io::permission_input(store, root, old).await?;
         if let EnvelopePayload::Permissions(p) = prior.payload {
             for g in p.container_grants {
                 grants.insert(g.container_id.clone(), g);
@@ -784,43 +710,26 @@ async fn read_directory(
     hashing: &fyrr_core::identity::HashingScheme,
     written: Option<(&fyrr_core::directory::DirectorySnapshot, &str)>,
 ) -> Result<Option<fyrr_core::directory::DirectorySnapshot>> {
-    let directory_inputs: Vec<_> = inputs
+    let mut directories = inputs
         .iter()
-        .filter(|i| i.kind == IdentityInputKind::Directory)
-        .collect();
-    if directory_inputs.len() > 1 {
+        .filter(|i| i.kind == IdentityInputKind::Directory);
+    let Some(input) = directories.next() else {
+        return Ok(None);
+    };
+    if directories.next().is_some() {
         return Err(WriterError::DirectorySnapshotInvalid);
     }
-    let directory = if let Some(input) = directory_inputs.first() {
-        let snapshot: fyrr_core::directory::DirectorySnapshot = match written {
-            Some((snapshot, digest)) if digest == input.digest => {
-                rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
-                snapshot.clone()
-            }
-            _ => {
-                read_stored(
-                    config,
-                    store,
-                    root,
-                    &input.object,
-                    &input.digest,
-                    Stored::Sealed(crate::secrets::DIRECTORY_READ_MAX),
-                    |snapshot: &fyrr_core::directory::DirectorySnapshot| {
-                        Some(snapshot.schema_version)
-                    },
-                    WriterError::DirectorySnapshotInvalid,
-                )
-                .await?
-            }
-        };
-        if snapshot.namespace != config.namespace.name || snapshot.hashing != *hashing {
-            return Err(WriterError::DirectorySnapshotInvalid);
+    let snapshot = match written {
+        Some((snapshot, digest)) if digest == input.digest => {
+            rewritten::<fyrr_core::directory::DirectorySnapshot>(snapshot.schema_version)?;
+            snapshot.clone()
         }
-        Some(snapshot)
-    } else {
-        None
+        _ => crate::io::directory_snapshot(config, store, root, input).await?,
     };
-    Ok(directory)
+    if snapshot.namespace != config.namespace.name || snapshot.hashing != *hashing {
+        return Err(WriterError::DirectorySnapshotInvalid);
+    }
+    Ok(Some(snapshot))
 }
 
 type UserTokens = BTreeMap<String, BTreeSet<String>>;
@@ -913,17 +822,8 @@ async fn source_grants(
     let snapshot = match verified {
         Some(snapshot) => snapshot,
         None => {
-            let batch: ConnectorBatch = read_stored(
-                config,
-                store,
-                root,
-                &input.object,
-                &input.digest,
-                Stored::Sealed(crate::secrets::SEAL_MAX),
-                |_: &ConnectorBatch| None,
-                WriterError::MembershipSnapshotInvalid,
-            )
-            .await?;
+            let batch =
+                crate::io::member_batch(config, store, root, &input.object, &input.digest).await?;
             let BatchBody::PrincipalSnapshot(snapshot) = batch.body else {
                 return Err(WriterError::MembershipSnapshotInvalid);
             };
@@ -1024,17 +924,7 @@ async fn container_grants(
         if input.kind != IdentityInputKind::Source || !input.id.starts_with("permissions:") {
             continue;
         }
-        let snapshot: PreparedEnvelope = read_stored(
-            config,
-            store,
-            root,
-            &input.object,
-            &input.digest,
-            Stored::Contract,
-            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
-            WriterError::PermissionSnapshotInvalid,
-        )
-        .await?;
+        let snapshot = crate::io::permission_input(store, root, input).await?;
         let EnvelopePayload::Permissions(payload) = snapshot.payload else {
             return Err(WriterError::PermissionSnapshotInvalid);
         };
@@ -1172,17 +1062,9 @@ pub(crate) async fn published_members_equal(
     else {
         return Ok(false);
     };
-    let published: ConnectorBatch = read_stored(
-        config,
-        store.as_ref(),
-        &root,
-        &input.object,
-        &input.digest,
-        Stored::Sealed(crate::secrets::SEAL_MAX),
-        |_: &ConnectorBatch| None,
-        WriterError::MembershipSnapshotInvalid,
-    )
-    .await?;
+    let published =
+        crate::io::member_batch(config, store.as_ref(), &root, &input.object, &input.digest)
+            .await?;
     let BatchBody::PrincipalSnapshot(published) = published.body else {
         return Ok(false);
     };
@@ -1280,13 +1162,12 @@ pub(crate) async fn published_container_grants(
     };
     let (store, root) = namespace_store(config)?;
     let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
-    container_grants_of(config, store.as_ref(), &root, &identity, source).await
+    container_grants_of(store.as_ref(), &root, &identity, source).await
 }
 
 /// The container grants of `source` that `identity` holds, by container ID,
 /// their readers as tokens.
 pub(crate) async fn container_grants_of(
-    config: &Config,
     store: &dyn ObjectStore,
     root: &Path,
     identity: &IdentityArtifact,
@@ -1296,17 +1177,7 @@ pub(crate) async fn container_grants_of(
     let Some(input) = inputs(identity)?.iter().find(|i| i.id == id) else {
         return Ok(BTreeMap::new());
     };
-    let snapshot: PreparedEnvelope = read_stored(
-        config,
-        store,
-        root,
-        &input.object,
-        &input.digest,
-        Stored::Contract,
-        |envelope: &PreparedEnvelope| Some(envelope.schema_version),
-        WriterError::PermissionSnapshotInvalid,
-    )
-    .await?;
+    let snapshot = crate::io::permission_input(store, root, input).await?;
     let EnvelopePayload::Permissions(payload) = snapshot.payload else {
         return Err(WriterError::PermissionSnapshotInvalid);
     };
@@ -1411,11 +1282,9 @@ mod tests {
         let mut newer = envelope.clone();
         newer.schema_version.minor += 1;
         let (store, root) = (&store, &root);
-        let (config, _) = crate::lease::tests::local_config("newer-grants");
-        let config = &config;
         let build = async |envelope: &PreparedEnvelope, inputs: &[IdentityInput], epoch| {
             let id = format!("permissions:{}", envelope.source_id);
-            let mut grants = prior_grants(config, store, root, &id, inputs).await?;
+            let mut grants = prior_grants(store, root, &id, inputs).await?;
             merge(&mut grants, payload);
             grant_input(store, root, envelope, grants, epoch).await
         };
@@ -1496,18 +1365,9 @@ mod tests {
         };
         assert_eq!(input.object, format!("grants/{}", put[0]));
         assert_eq!(input.read_at, envelopes[2].created_at);
-        let held: PreparedEnvelope = read_stored(
-            &config,
-            store.as_ref(),
-            &root,
-            &input.object,
-            &input.digest,
-            Stored::Contract,
-            |envelope: &PreparedEnvelope| Some(envelope.schema_version),
-            WriterError::PermissionSnapshotInvalid,
-        )
-        .await
-        .unwrap();
+        let held = crate::io::permission_input(store.as_ref(), &root, input)
+            .await
+            .unwrap();
         assert_eq!(held.created_at, envelopes[2].created_at);
         let EnvelopePayload::Permissions(payload) = held.payload else {
             unreachable!()
@@ -1598,7 +1458,6 @@ mod tests {
         // The container grants a new grant read merges with.
         assert_eq!(
             prior_grants(
-                config,
                 store,
                 root,
                 &permissions.id,
@@ -1881,7 +1740,7 @@ mod tests {
             read_at: envelope.created_at,
         };
         assert_eq!(
-            prior_grants(config, store, root, &prior.id, std::slice::from_ref(&prior))
+            prior_grants(store, root, &prior.id, std::slice::from_ref(&prior))
                 .await
                 .err(),
             Some(WriterError::PermissionSnapshotInvalid)
@@ -2462,7 +2321,7 @@ mod tests {
             .unwrap()
         };
         let held = async |identity: &IdentityArtifact| -> Vec<String> {
-            container_grants_of(&config, store.as_ref(), &root, identity, "chat")
+            container_grants_of(store.as_ref(), &root, identity, "chat")
                 .await
                 .unwrap()
                 .into_keys()

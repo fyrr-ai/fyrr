@@ -217,14 +217,8 @@ impl Preparation<'_> {
             let grants = if awaited {
                 Default::default()
             } else {
-                crate::membership::container_grants_of(
-                    config,
-                    store.as_ref(),
-                    &root,
-                    &identity,
-                    &source.id,
-                )
-                .await?
+                crate::membership::container_grants_of(store.as_ref(), &root, &identity, &source.id)
+                    .await?
             };
             if awaited {
                 state.cursor = None;

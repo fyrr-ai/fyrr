@@ -8,8 +8,8 @@ use fyrr_core::envelope::*;
 use fyrr_core::publication::*;
 use fyrr_reader::embedding::digest;
 use fyrr_reader::storage::{namespace_store, read_older_manifest};
+use object_store::ObjectStore;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an envelope that is not [`Taken`] is in its lifecycle. The committer, cleanup, `writer
@@ -351,29 +351,6 @@ impl Link for PreparedEnvelope {
     }
 }
 
-/// The envelope `id` of the log, read by its ID: none when it is not there,
-/// [`WriterError::PublicationInvalid`] when it does not parse or holds another.
-pub(crate) async fn stored_link(
-    store: &dyn ObjectStore,
-    root: &Path,
-    id: &str,
-) -> Result<Option<PreparedEnvelope>> {
-    let path = root.clone().join("envelopes").join(format!("{id}.json"));
-    let object = match store.get(&path).await {
-        Ok(object) => object,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(_) => return Err(WriterError::StorageUnavailable),
-    };
-    let bytes = object
-        .bytes()
-        .await
-        .map_err(|_| WriterError::StorageUnavailable)?;
-    match fyrr_core::parse_contract::<PreparedEnvelope>(&bytes) {
-        Ok(envelope) if envelope.envelope_id == id => Ok(Some(envelope)),
-        _ => Err(WriterError::PublicationInvalid),
-    }
-}
-
 /// Walks the chain of `source` and `kind` by ID from `last`, the newest
 /// envelope its cursor confirmed, back to `end`: `None` when it does not
 /// reach it, or when `last` is missing while there is an `end`. The
@@ -411,7 +388,7 @@ pub(super) async fn walk<L: Link>(
         let mut read = None;
         let link = match listed.get(&id) {
             Some(link) => link,
-            None => match stored_link(store, root, &id).await {
+            None => match crate::io::stored_link(store, root, &id).await {
                 Ok(Some(envelope))
                     if envelope.namespace == config.namespace.name && envelope.kind == kind =>
                 {

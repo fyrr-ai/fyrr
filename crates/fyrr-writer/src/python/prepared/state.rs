@@ -481,7 +481,7 @@ impl Preparation<'_> {
                 index.get(crate::scratch::index::Evidence::Preparation, path.as_ref())?;
             let envelope = match cached {
                 Some((_, held)) => held.value,
-                None => match crate::commit::stored_link(store, root, &id).await {
+                None => match crate::io::stored_link(store, root, &id).await {
                     Ok(Some(envelope)) => envelope,
                     Ok(None) => break,
                     Err(WriterError::PublicationInvalid) if unlisted => break,

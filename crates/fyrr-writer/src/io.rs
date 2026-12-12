@@ -3,7 +3,11 @@ use crate::{Result, WriterError};
 use futures::{StreamExt, stream::FuturesUnordered};
 use fyrr_core::{
     config::Config,
-    identity::IdentityArtifact,
+    connector::ConnectorBatch,
+    directory::DirectorySnapshot,
+    envelope::PreparedEnvelope,
+    identity::{IdentityArtifact, IdentityInput},
+    limits::{Json, digest_json},
     publication::{PolicyArtifact, ServingHead},
 };
 use fyrr_reader::storage::{artifact, namespace_store};
@@ -11,6 +15,87 @@ use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The envelope `id` of the log, read by its ID: none when it is not there,
+/// [`WriterError::PublicationInvalid`] when it does not parse or holds another.
+pub(crate) async fn stored_link(
+    store: &dyn ObjectStore,
+    root: &Path,
+    id: &str,
+) -> Result<Option<PreparedEnvelope>> {
+    let path = root.clone().join("envelopes").join(format!("{id}.json"));
+    let object = match store.get(&path).await {
+        Ok(object) => object,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(_) => return Err(WriterError::StorageUnavailable),
+    };
+    let bytes = object
+        .bytes()
+        .await
+        .map_err(|_| WriterError::StorageUnavailable)?;
+    match fyrr_core::parse_contract::<PreparedEnvelope>(&bytes) {
+        Ok(envelope) if envelope.envelope_id == id => Ok(Some(envelope)),
+        _ => Err(WriterError::PublicationInvalid),
+    }
+}
+
+fn checked_digest<T: fyrr_core::Contract>(
+    value: T,
+    digest: &str,
+    invalid: WriterError,
+) -> Result<T> {
+    if digest_json(&value, Json::Contract) != digest {
+        return Err(invalid);
+    }
+    Ok(value)
+}
+
+/// Connector batches use the SDK version. Accept what parses without applying
+/// the writer's rewrite rule to fields the connector may have added.
+pub(crate) async fn member_batch(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    object: &str,
+    digest: &str,
+) -> Result<ConnectorBatch> {
+    let path = Path::from(format!("{root}/{object}"));
+    let batch = crate::secrets::read(config, store, &path, crate::secrets::SEAL_MAX).await?;
+    checked_digest(batch, digest, WriterError::MembershipSnapshotInvalid)
+}
+
+/// Check the writer version before the digest, which may cover unknown fields.
+pub(crate) async fn permission_input(
+    store: &dyn ObjectStore,
+    root: &Path,
+    input: &IdentityInput,
+) -> Result<PreparedEnvelope> {
+    let path = Path::from(format!("{root}/{}", input.object));
+    let envelope: PreparedEnvelope = fyrr_reader::storage::read_contract(store, &path).await?;
+    crate::lease::rewritten::<PreparedEnvelope>(envelope.schema_version)?;
+    checked_digest(
+        envelope,
+        &input.digest,
+        WriterError::PermissionSnapshotInvalid,
+    )
+}
+
+pub(crate) async fn directory_snapshot(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    input: &IdentityInput,
+) -> Result<DirectorySnapshot> {
+    let path = Path::from(format!("{root}/{}", input.object));
+    let snapshot: DirectorySnapshot =
+        crate::secrets::read(config, store, &path, crate::secrets::DIRECTORY_READ_MAX).await?;
+    crate::lease::rewritten::<DirectorySnapshot>(snapshot.schema_version)?;
+    checked_digest(
+        snapshot,
+        &input.digest,
+        WriterError::DirectorySnapshotInvalid,
+    )
+}
 
 /// Keep the incarnation and the generation pointer together. Callers preparing
 /// to rewrite a policy still use the uncached read in `rewritable_policy`.

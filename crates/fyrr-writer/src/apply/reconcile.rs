@@ -47,7 +47,7 @@ pub(crate) async fn reconcile(
             .find(|before| before.envelope_id == id && part_of(before, part, envelope).is_some())
         {
             Some(before) => before,
-            None => match crate::commit::stored_link(store.as_ref(), &root, &id).await? {
+            None => match crate::io::stored_link(store.as_ref(), &root, &id).await? {
                 Some(before) => {
                     stored = before;
                     &stored

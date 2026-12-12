@@ -37,7 +37,7 @@ mod taken;
 use chain::walk;
 pub(crate) use chain::{
     Chain, Facts, Link, State, chains, chains_of, classify, confirmed, delivered_since_read,
-    every_chain, named_by, publishes, stored_link,
+    every_chain, named_by, publishes,
 };
 pub(crate) use copy::copy;
 pub(crate) use direct::{GAP, Queue, TURN, Write, direct};
