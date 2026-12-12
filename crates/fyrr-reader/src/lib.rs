@@ -20,6 +20,7 @@ mod generation;
 mod hashing;
 mod http;
 pub mod listener;
+mod lru;
 pub mod metrics;
 mod mirror;
 mod provider;
