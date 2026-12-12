@@ -7,14 +7,6 @@
 # `native_step_and_apply_staged_preserve_not_found_cause`); one gone after the
 # check, before the transaction is written, commits on both sides alike.
 
-[[expect]]
-match = '^commit \| requests by kind (GET|HEAD|LIST) dataset\.lance: \d+ -> \d+$'
-why = "a commit step onto a handle with a known manifest ETag (one a commit of this process wrote) no longer opens the latest version from the URI: one HEAD of its read version's manifest in place of resolving the latest version and reading its manifest. A CLI commit's first step has no ETag and commits as on main"
-
-[[expect]]
-match = '^commit(( again)?|, read version gone) \| (request (GET|HEAD|LIST) \S+ dataset\.lance/_versions\S*|requests by kind (GET|HEAD|LIST) dataset\.lance): \d+ -> \d+$'
-why = "as above, for each commit step"
-
 [fixture]
 documents = 8
 publish = true
