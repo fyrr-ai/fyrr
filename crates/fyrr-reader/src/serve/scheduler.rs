@@ -1,5 +1,9 @@
 use super::*;
 
+#[path = "checks.rs"]
+mod checks;
+use checks::{TICK, VersionChecks};
+
 #[path = "warming.rs"]
 mod warming;
 use warming::Warming;
@@ -114,20 +118,6 @@ type ExecutionResult = (
 );
 type PreparationCompletion = <VersionPreparation as std::future::Future>::Output;
 
-/// How often the scheduler loop passes while it has work: a request pending
-/// or running, a check, a warming or a prewarm. Idle, it passes when
-/// something wakes it, when one of its timers is due, and, unless dormant,
-/// every [`IDLE_TICK`].
-const TICK: Duration = Duration::from_millis(10);
-/// A gap between two passes of the scheduler loop, or past a timer of an
-/// idle loop, that means the process did not run: far above the tick and a
-/// busy host's scheduling delay.
-const STALL: Duration = Duration::from_secs(1);
-/// How often an idle scheduler that is not dormant passes: well below
-/// [`STALL`], so that a gap from a pass at most this old says the process did
-/// not run. A dormant one has no tick: it answers no request before a check
-/// has read the head.
-const IDLE_TICK: Duration = Duration::from_millis(500);
 /// The shortest time between two accounting lines of the preparation budget.
 const ACCOUNTING_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -136,32 +126,9 @@ const ACCOUNTING_INTERVAL: Duration = Duration::from_secs(1);
 fn accounting_due(reported: Option<Instant>, now: Instant) -> bool {
     reported.is_none_or(|at| now >= at + ACCOUNTING_INTERVAL)
 }
-/// How long requests wait for the version check that follows such a gap
-/// before they are answered from the version the reader holds.
-const VERSION_WAIT: Duration = Duration::from_secs(2);
-
 struct Scheduler {
     context: PreparationContext,
-    interval: Duration,
-    next_check: Instant,
-    /// The last pass of the loop, on the monotonic and the wall clock.
-    alive: (Instant, chrono::DateTime<chrono::Utc>),
-    check_started: Instant,
-    /// When the latest check that read the head and ended well started. A
-    /// strong read waits for one that started after it arrived.
-    checked: Option<Instant>,
-    /// When the loop found that the process had not run for a while and a
-    /// version check was due or cut off; cleared by a check started later.
-    stalled: Option<Instant>,
-    /// Whether the scheduler stops its checks when idle (`start_guarded`).
-    sleeps: bool,
-    /// No check runs, and no request is answered before one has read the head.
-    dormant: bool,
-    /// When the last request arrived while dormant: only a check that started
-    /// after it ends the dormancy.
-    woke: Option<Instant>,
-    /// The last request that arrived or finished; the only measure of idleness.
-    last_request: Instant,
+    checks: VersionChecks,
     /// The requests to prewarm (`McpService::prewarm`).
     prewarm_asked: mpsc::Receiver<Instant>,
     preparation: Option<VersionPreparation>,
@@ -180,8 +147,6 @@ struct Scheduler {
     pending: VecDeque<Job>,
     hup: tokio::signal::unix::Signal,
     tick: tokio::time::Interval,
-    /// Set when the loop last waited idle: until its next timer, if any.
-    asleep: Option<Option<Instant>>,
     eof: bool,
     reload_reply: Option<oneshot::Sender<Result<Value>>>,
     reload_force: bool,
@@ -232,10 +197,8 @@ impl Scheduler {
             .config
             .reader
             .version_check_interval
-            .as_duration()
-            .min(Duration::from_secs(30));
+            .as_duration();
         let started = Instant::now();
-        let next_check = started + first_check.map_or(interval, |d| d.min(interval));
         #[cfg(test)]
         let held_tick = context
             .test_hooks
@@ -253,16 +216,7 @@ impl Scheduler {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self {
             context,
-            interval,
-            next_check,
-            alive: (started, fyrr_core::clock::now()),
-            check_started: started,
-            checked: None,
-            stalled: None,
-            sleeps,
-            dormant: false,
-            woke: None,
-            last_request: started,
+            checks: VersionChecks::new(started, interval, first_check, sleeps),
             prewarm_asked,
             warm: Warming::new(&template, started, room),
             preparation: None,
@@ -279,7 +233,6 @@ impl Scheduler {
             hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
                 .unwrap_or_else(|error| panic!("signal: {error:?}")),
             tick,
-            asleep: None,
             eof: false,
             reload_reply: None,
             reload_force: false,
@@ -303,23 +256,22 @@ impl Scheduler {
         // cancellation, or stall detection.
         let mut sampling: FuturesUnordered<tokio::task::JoinHandle<SampleResult>> =
             FuturesUnordered::new();
+        // When the loop waited idle, remember its timer (if any).
+        let mut idle_wait = None;
         loop {
             let now = Instant::now();
-            self.notice_stall(now);
+            self.checks.notice_stall(now, idle_wait);
             let sampling_idle = sampling.is_empty();
             self.end_prewarm(now);
-            if self.sleeps
-                && !self.dormant
-                && now >= self.last_request + self.interval
-                && self.pending.is_empty()
+            if self.pending.is_empty()
                 && self.input.is_empty()
                 && self.running.is_empty()
                 && sampling_idle
                 && self.preparation.is_none()
                 && self.warm.requested_until.is_none()
                 && !self.handover
+                && self.checks.sleep_if_due(now)
             {
-                self.dormant = true;
                 // A fill that goes on would ask storage for files while asleep.
                 self.warm.cancel();
             }
@@ -345,32 +297,7 @@ impl Scheduler {
                 self.reported_reserved = Some(reserved);
             }
             self.refresh_template_state().await;
-            if self.handover
-                && self.running.is_empty()
-                && sampling_idle
-                && self.warm.active.is_none()
-                && self.preparation.is_none()
-            {
-                if self.template.take().is_some() {
-                    let removed = crate::sync::lock(&self.context.namespace.admission_cache)
-                        .retain_content(u64::MAX);
-                    drop(removed);
-                    self.next_check = now;
-                }
-                if now >= self.next_check {
-                    self.prepare(Trigger::Reload);
-                    self.next_check = now + self.interval;
-                }
-            } else if !self.handover
-                && self.preparation.is_none()
-                && now >= self.next_check
-                && (!self.dormant
-                    || !self.pending.is_empty()
-                    || self.warm.requested_until.is_some())
-            {
-                self.prepare(Trigger::Collect);
-                self.next_check = now + self.interval;
-            }
+            self.prepare_if_due(now, sampling_idle);
             self.start_warming(now);
             if self.eof
                 || !self.pending.is_empty()
@@ -408,7 +335,7 @@ impl Scheduler {
             }
             let busy = self.busy(now, sampling.is_empty());
             let timer = if busy { None } else { self.timer(now) };
-            self.asleep = (!busy).then_some(timer);
+            idle_wait = (!busy).then_some(timer);
             tokio::select! {
                 _ = self.tick.tick(), if busy => {},
                 () = self.released.notified() => {},
@@ -418,9 +345,14 @@ impl Scheduler {
                     self.warm.room.as_ref().map(|room| room.reply.made.notified())
                 ) => self.warm.room_made(),
                 Some(until) = self.prewarm_asked.recv() => self.on_prewarm(until),
-                _ = self.hup.recv() => self.on_hup(),
+                _ = self.hup.recv() => self.request_reload(),
                 request = self.control.recv(), if self.reload_reply.is_none() => {
-                    self.on_control(request);
+                    if let Some(reply) = request {
+                        self.reload_reply = Some(reply);
+                        self.request_reload();
+                    } else {
+                        self.sample_cancel.cancel();
+                    }
                 },
                 Some(prepared) = futures::future::OptionFuture::from(self.preparation.as_mut()),
                     if self.preparation.is_some() => self.on_prepared(prepared).await,
@@ -482,9 +414,7 @@ impl Scheduler {
     fn timer(&self, now: Instant) -> Option<Instant> {
         let template = self.template.as_ref();
         let due = [
-            (!self.dormant).then_some(now + IDLE_TICK),
-            (!self.dormant).then_some(self.next_check),
-            (self.sleeps && !self.dormant).then_some(self.last_request + self.interval),
+            self.checks.timer(now),
             self.warm_at(),
             template
                 .and_then(PreparedReader::pin_expires_in)
@@ -496,64 +426,38 @@ impl Scheduler {
         ];
         due.into_iter().flatten().min()
     }
-    /// A process that did not run for a while missed its version checks: an
-    /// environment frozen between requests runs only while it serves one, and
-    /// a suspended host does not run at all. A busy loop passes every 10 ms
-    /// and an idle one at least every [`IDLE_TICK`], so a longer gap from the
-    /// last pass, on either clock, says the process did not run. A dormant
-    /// loop has no tick: it is taken to have run until it woke or until its
-    /// timer, whichever came first. When a check is due after such a gap it starts in this
-    /// pass, or again once a check the gap cut off ends, and requests wait for
-    /// it ([`VERSION_WAIT`] from the gap) rather than answer from a version
-    /// the check is about to replace.
-    fn notice_stall(&mut self, now: Instant) {
-        // Only a dormant loop, which has no tick, is taken to have run until
-        // its timer or until it woke; any other loop's gap is from its last
-        // pass.
-        if let Some(timer) = self.asleep.take().filter(|_| self.dormant) {
-            let ran = timer
-                .map_or(now, |timer| timer.min(now))
-                .saturating_duration_since(self.alive.0);
-            self.alive.0 += ran;
-            self.alive.1 += chrono::Duration::from_std(ran).unwrap_or_default();
+    fn prepare_if_due(&mut self, now: Instant, sampling_idle: bool) {
+        if self.preparation.is_some() {
+            return;
         }
-        if self.stalled.is_some_and(|at| now >= at + VERSION_WAIT) {
-            self.stalled = None;
-        }
-        let wall = fyrr_core::clock::now();
-        let (seen, seen_wall) = std::mem::replace(&mut self.alive, (now, wall));
-        let gap = now - seen;
-        // A monotonic clock may stand still while the process is frozen.
-        // Below a tick the difference is the distance between the two reads.
-        let hidden = (wall - seen_wall)
-            .to_std()
-            .unwrap_or_default()
-            .saturating_sub(gap);
-        if hidden >= TICK {
-            self.next_check = self.next_check.checked_sub(hidden).unwrap_or(now);
-        }
-        if gap + hidden >= STALL && now >= self.next_check {
-            self.stalled = Some(now);
+        let trigger = if self.handover {
+            // Release the old generation only after its users have drained.
+            if !self.running.is_empty() || !sampling_idle || self.warm.active.is_some() {
+                return;
+            }
+            if self.template.take().is_some() {
+                let removed = crate::sync::lock(&self.context.namespace.admission_cache)
+                    .retain_content(u64::MAX);
+                drop(removed);
+                self.checks.next = now;
+            }
+            Trigger::Reload
+        } else {
+            if self.checks.dormant()
+                && self.pending.is_empty()
+                && self.warm.requested_until.is_none()
+            {
+                return;
+            }
+            Trigger::Collect
+        };
+        if self.checks.advance_if_due(now) {
+            self.prepare(trigger);
         }
     }
-    /// Whether `job` still waits for a check. After a gap it waits no longer
-    /// than [`VERSION_WAIT`], and no longer than half of the time it has. A
-    /// dormant scheduler holds none of the version it would answer from, so it
-    /// waits for the check as long as the request has time.
-    fn awaits_check(&self, job: &Job, now: Instant) -> bool {
-        let wait = VERSION_WAIT.min((job.timing.deadline - job.timing.arrived) / 2);
-        self.dormant
-            || self.unchecked(job)
-            || (self.stalled.is_some() && now < job.timing.arrived + wait)
-    }
-    /// A strong read, which no check that started after it arrived has
-    /// confirmed yet. It waits for one as long as it has time, and never
-    /// runs on the view held before.
-    fn unchecked(&self, job: &Job) -> bool {
-        job.strong && !self.checked.is_some_and(|at| at >= job.timing.arrived)
-    }
+
     fn prepare(&mut self, trigger: Trigger) {
-        self.check_started = Instant::now();
+        self.checks.started = Instant::now();
         self.preparation = Some(prepare_version(
             &self.context,
             self.template.as_ref(),
@@ -572,7 +476,7 @@ impl Scheduler {
             && let Some(next) = self
                 .pending
                 .iter()
-                .position(|job| !self.awaits_check(job, now))
+                .position(|job| !self.checks.awaits_check(job, now))
         {
             let Ok(copy) = self.copies.clone().try_acquire_owned() else {
                 if let Some(active) = &self.warm.active {
@@ -668,7 +572,7 @@ impl Scheduler {
             }));
         }
     }
-    fn on_hup(&mut self) {
+    fn request_reload(&mut self) {
         self.sample_cancel.cancel();
         self.reload_force = true;
         if self.preparation.is_none() && !self.handover {
@@ -676,45 +580,15 @@ impl Scheduler {
             self.reload_force = false;
         }
     }
-    fn on_control(&mut self, request: Option<oneshot::Sender<Result<Value>>>) {
-        self.sample_cancel.cancel();
-        if let Some(request) = request {
-            self.reload_reply = Some(request);
-            self.reload_force = true;
-            if self.preparation.is_none() && !self.handover {
-                self.prepare(Trigger::Reload);
-                self.reload_force = false;
-            }
-        }
-    }
     async fn on_prepared(&mut self, prepared: PreparationCompletion) {
         self.preparation = None;
-        // A check from before the gap read the head before it: run another.
-        let outdated = self.stalled.is_some_and(|at| self.check_started < at);
-        // A check from before the request that woke the namespace likewise.
-        let early = self.woke.is_some_and(|at| self.check_started < at);
-        // A check whose namespace was replaced meanwhile, or that started before
-        // a strong read arrived, leaves that read waiting for the next one.
         let superseded = matches!(prepared, Ok(Err(PreparationSuperseded)));
-        let behind = self
-            .pending
-            .iter()
-            .any(|job| job.strong && (superseded || self.check_started < job.timing.arrived));
-        if matches!(prepared, Ok(Ok(_))) {
-            self.checked = Some(self.check_started);
-        }
         // Readiness follows the last check that was not superseded.
         if !superseded {
             let failed = !matches!(prepared, Ok(Ok(_)) | Ok(Err(PreparationBudgetExhausted)));
             self.served.write().await.check_failed = failed;
         }
-        if outdated || early {
-            self.next_check = Instant::now();
-        } else if matches!(prepared, Ok(Ok(_))) {
-            self.stalled = None;
-            self.dormant = false;
-            self.woke = None;
-        }
+        self.checks.finish(matches!(prepared, Ok(Ok(_))));
         match prepared {
             Ok(Ok(Some(new))) => {
                 // Serving readiness retains the last active state
@@ -728,7 +602,10 @@ impl Scheduler {
                 self.context.adopt(reader);
                 // A newer publication that this preparation met may have revoked its rows.
                 if reader.namespace.head_cache.past(reader.manifest.sequence) {
-                    self.next_check = self.next_check.min(Instant::now() + Duration::from_secs(1));
+                    self.checks.next = self
+                        .checks
+                        .next
+                        .min(Instant::now() + Duration::from_secs(1));
                 }
                 self.handover = false;
                 *self.served.write().await = reader.readiness_state();
@@ -751,13 +628,16 @@ impl Scheduler {
                 let (failed, kept) = std::mem::take(&mut self.pending)
                     .into_iter()
                     .partition::<VecDeque<_>, _>(|job| {
-                        job.strong && !superseded && job.timing.arrived <= self.check_started
+                        job.strong && !superseded && job.timing.arrived <= self.checks.started
                     });
                 self.pending = kept;
                 for job in failed {
                     let _ = job.reply.send(Err(StorageUnavailable));
                 }
-                if self.dormant {
+                // Only strong reads that arrived later or whose check was
+                // superseded still need another check.
+                let behind = self.pending.iter().any(|job| job.strong);
+                if self.checks.dormant() {
                     // Nothing older may answer what waited for this check.
                     for job in self.pending.drain(..) {
                         let _ = job.reply.send(Err(StorageUnavailable));
@@ -768,11 +648,7 @@ impl Scheduler {
                     "retry",
                     self.template.as_ref().map_or(0, |r| r.manifest.sequence),
                 );
-                if behind {
-                    self.next_check = Instant::now();
-                } else if !outdated {
-                    self.next_check = Instant::now() + Duration::from_secs(1);
-                }
+                self.checks.retry(behind);
                 if let Some(reply) = self.reload_reply.take() {
                     let _ = reply.send(Err(StorageUnavailable));
                 }
@@ -789,7 +665,7 @@ impl Scheduler {
     }
     fn on_finished(&mut self, result: ExecutionResult, sampling_idle: bool) -> Option<SampleWork> {
         let (reader, dense) = result;
-        self.last_request = Instant::now();
+        self.checks.last_request = Instant::now();
         if let Some((completion, expires)) = dense {
             self.successful_dense += 1;
             if self.successful_dense.is_multiple_of(100) {
@@ -877,14 +753,6 @@ impl Scheduler {
             template.learn(reader);
         }
     }
-    /// Notes that a request arrived, which ends the dormancy.
-    fn wake(&mut self) {
-        self.last_request = Instant::now();
-        if self.dormant {
-            self.next_check = self.last_request;
-            self.woke = Some(self.last_request);
-        }
-    }
     fn on_job(&mut self, job: Option<Job>) {
         let Some(job) = job else {
             self.sample_cancel.cancel();
@@ -897,21 +765,7 @@ impl Scheduler {
             return;
         }
         self.sample_cancel.cancel();
-        self.wake();
-        #[cfg(feature = "test-store")]
-        if crate::storage::test_store::version_check()
-            == Some(crate::storage::test_store::VersionCheck::Every)
-        {
-            let now = Instant::now();
-            self.next_check = now;
-            self.stalled = Some(now);
-        }
-        // A strong read starts a check, unless the one running began after it arrived.
-        if self.unchecked(&job)
-            && (self.preparation.is_none() || self.check_started < job.timing.arrived)
-        {
-            self.next_check = self.last_request;
-        }
+        self.checks.on_job(&job, self.preparation.is_some());
         self.pending.push_back(job);
     }
 
@@ -1228,10 +1082,9 @@ mod accounting_tests {
         let (mut scheduler, _tx) = scheduler_for(fixture.open_reader().await);
         let past = Instant::now() - Duration::from_secs(60);
         let future = Instant::now() + Duration::from_secs(60);
-        scheduler.dormant = true;
-        scheduler.last_request = past;
-        scheduler.next_check = future;
-        scheduler.woke = None;
+        scheduler.checks.last_request = past;
+        assert!(scheduler.checks.sleep_if_due(Instant::now()));
+        scheduler.checks.next = future;
 
         let make_job = |queued: bool| {
             let (reply, _rx) = oneshot::channel();
@@ -1262,16 +1115,26 @@ mod accounting_tests {
 
         scheduler.on_job(Some(make_job(false)));
         assert!(!scheduler.sample_cancel.is_cancelled());
-        assert!(scheduler.dormant && scheduler.woke.is_none());
+        assert!(scheduler.checks.dormant());
         assert_eq!(
-            (scheduler.last_request, scheduler.next_check),
+            (scheduler.checks.last_request, scheduler.checks.next),
             (past, future)
         );
         assert!(scheduler.pending.is_empty());
 
         scheduler.on_job(Some(make_job(true)));
-        assert!(scheduler.sample_cancel.is_cancelled() && scheduler.woke.is_some());
-        assert!(scheduler.next_check < future && scheduler.pending.len() == 1);
+        assert!(scheduler.sample_cancel.is_cancelled());
+        let woke = scheduler.checks.last_request;
+        assert_eq!(scheduler.checks.next, woke);
+        assert!(woke < future && scheduler.pending.len() == 1);
+
+        // A check started before the wake cannot release the live job.
+        scheduler.checks.started = past;
+        scheduler.on_prepared(Ok(Ok(None))).await;
+        assert!(scheduler.checks.dormant());
+        scheduler.checks.started = woke;
+        scheduler.on_prepared(Ok(Ok(None))).await;
+        assert!(!scheduler.checks.dormant());
 
         scheduler.sample_cancel = CancellationToken::new();
         scheduler.on_job(None);
