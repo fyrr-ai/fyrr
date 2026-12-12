@@ -276,10 +276,25 @@ fn query_body(case: &str, bytes: &[u8], repeat: usize) {
 
 fn vector_queries() {
     let vector: Vec<_> = (1..=1024).map(|i| f64::from(i) / 10_000.0).collect();
+    let short = vec![vec![0.125; 1024]; 16];
+    let text = json!({"query": "quarterly revenue forecast", "limit": 10});
     let single = json!({"vector": vector});
+    let filtered =
+        json!({"vector": vector, "filter": {"field": "project", "op": "eq", "value": "n"}});
+    let scoped = json!({"vector": vector, "sources": ["jira-acme"]});
+    let ungrouped = json!({"vector": vector, "group_documents": false});
+    let multi16 = json!({"vectors": short, "vector_attribute": "embeddings"});
     let multi = json!({"vectors": vec![vector; 32], "vector_attribute": "embeddings"});
-    for (case, body) in [("1024-dim vector", single), ("32x1024-dim vectors", multi)] {
-        query_body(case, &serde_json::to_vec(&body).unwrap(), 101);
+    for (case, body, repeat) in [
+        ("small text", text, 10_001),
+        ("1024-dim vector", single, 1_001),
+        ("1024-dim vector with filter", filtered, 1_001),
+        ("1024-dim vector with sources", scoped, 1_001),
+        ("1024-dim vector without grouping", ungrouped, 1_001),
+        ("16x1024 short vectors", multi16, 101),
+        ("32x1024-dim vectors", multi, 101),
+    ] {
+        query_body(case, &serde_json::to_vec(&body).unwrap(), repeat);
     }
 }
 

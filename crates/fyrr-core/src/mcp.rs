@@ -21,6 +21,7 @@ use crate::version::SchemaVersion;
 mod aggregate;
 mod fetch;
 mod filter;
+mod flat;
 mod member;
 mod output;
 mod query;
@@ -30,6 +31,7 @@ mod search;
 pub use aggregate::*;
 pub use fetch::*;
 pub use filter::*;
+pub(crate) use flat::query as flat_query;
 pub use member::*;
 pub use output::*;
 pub use query::*;
@@ -299,11 +301,14 @@ pub fn decode<T: serde::de::DeserializeOwned + JsonSchema + 'static>(
     decoded(&arguments, |_| None)
 }
 
-/// A JSON body as `T`, as [`decode`] reads arguments, refused also when an
-/// object of it, at any depth, repeats a member: the body is read once, by
-/// [`parse_unique`]. A member a body flattens is named by
-/// [`Body::refusal_in_parts`].
+/// Read a JSON body as [`decode`] reads arguments, also refusing duplicate
+/// members at any depth. When [`Body::flat`] returns `None`, [`parse_unique`]
+/// checks the whole body and [`Body::refusal_in_parts`] names a failed member
+/// in a flattened part.
 pub fn decode_bytes<T: Body>(bytes: &[u8]) -> Result<T, Refused> {
+    if let Some(body) = T::flat(bytes) {
+        return Ok(body);
+    }
     let body = parse_unique(bytes).ok_or_else(Refused::default)?;
     decoded(&body, T::refusal_in_parts)
 }

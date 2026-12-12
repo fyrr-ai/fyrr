@@ -84,6 +84,21 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "query by a supplied vector alone"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, sources = ["incremental"], limit = 5, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "refuse supplied vectors without their attribute"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 400, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vectors = [{ "$vector" = 0 }, { "$vector" = 1 }] } }
+snapshot = false
+
+[[step]]
+name = "refuse a vector of text"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 400, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = ["1"] } }
+snapshot = false
+
+[[step]]
 name = "fuzzy query"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "documnt", query_fuzziness = 1, output = "metadata", consistency = "strong", deadline_ms = 120000 } }
 snapshot = false
