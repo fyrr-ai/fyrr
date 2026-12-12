@@ -61,6 +61,53 @@ pub(super) async fn newest_model(
     Ok(Some((segment.clone(), column, model)))
 }
 
+/// Opens each live segment other than `newest` at most once (with bounded
+/// concurrency) to collect its indexed row count and whether its IVF centroids
+/// differ from `newest`, preserving manifest order.
+async fn inspect_other_segments<'a>(
+    dataset: &Dataset,
+    column: &str,
+    segments: &'a [(IndexMetadata, Vec<u32>)],
+    newest: &IndexMetadata,
+    model: &dyn lance_index::vector::VectorIndex,
+) -> lance::Result<Vec<(&'a (IndexMetadata, Vec<u32>), u64, bool)>> {
+    let newest_centroids = model.ivf_model().centroids_array().map(|c| c.to_data());
+    let mut pending: Vec<(usize, &'a (IndexMetadata, Vec<u32>))> = segments
+        .iter()
+        .enumerate()
+        .filter(|(_, (segment, covered))| !covered.is_empty() && segment.uuid != newest.uuid)
+        .collect();
+    pending.reverse();
+    let mut in_flight = FuturesUnordered::new();
+    let mut results = Vec::with_capacity(pending.len());
+    loop {
+        while in_flight.len() < SEGMENT_OPEN_CONCURRENCY {
+            let Some((pos, segment)) = pending.pop() else {
+                break;
+            };
+            let ref_centroids = &newest_centroids;
+            in_flight.push(async move {
+                let other = dataset
+                    .open_vector_index(column, &segment.0.uuid, &NoOpMetricsCollector)
+                    .await?;
+                let num_rows = other.num_rows();
+                let stale =
+                    other.ivf_model().centroids_array().map(|c| c.to_data()) != *ref_centroids;
+                Ok::<_, lance::Error>((pos, segment, num_rows, stale))
+            });
+        }
+        let Some(res) = in_flight.next().await else {
+            break;
+        };
+        results.push(res?);
+    }
+    results.sort_unstable_by_key(|(pos, _, _, _)| *pos);
+    Ok(results
+        .into_iter()
+        .map(|(_, segment, num_rows, stale)| (segment, num_rows, stale))
+        .collect())
+}
+
 /// One step of a vector index: its kind and the rows it rewrote (of an encode step, the vectors),
 /// 0 if the index is as it should be. A row of a multi-vector attribute counts as the vectors its
 /// fragment's data files have room for (`vectors_held`).
@@ -133,21 +180,16 @@ pub(super) async fn vector_step(
         (4 * wanted >= 5 * current && wanted >= (MODEL_GROWTH * current).min(largest))
             .then_some(wanted)
     };
-    // The vectors the fragments have room for bound those of the index (a row of a multi-vector
-    // attribute holds several), so only their count opens every segment. The vectors are those
-    // its segments index, not rows that leave the column null (a segment may still hold some of
-    // rows since deleted).
+    // Inspect every live segment other than `newest` at most once (with bounded
+    // concurrency): the single pass yields both the indexed vector count (for
+    // rows that do not leave the column null) and which segments still use an
+    // older IVF model, avoiding a second open pass when `partitions(sum)` is
+    // `Some` and `partitions(indexed)` is `None`.
+    let inspected =
+        inspect_other_segments(dataset, &column, &segments, &newest, model.as_ref()).await?;
     let mut wanted = partitions(vectors.values().sum());
     if wanted.is_some() {
-        let mut indexed = 0;
-        for (segment, covered) in &segments {
-            if !covered.is_empty() {
-                indexed += dataset
-                    .open_vector_index(&column, &segment.uuid, &NoOpMetricsCollector)
-                    .await?
-                    .num_rows();
-            }
-        }
+        let indexed = model.num_rows() + inspected.iter().map(|(_, rows, _)| *rows).sum::<u64>();
         wanted = partitions(indexed);
     }
     // shortcut: training runs in the step's process and cannot stop at the deadline. It holds
@@ -187,20 +229,10 @@ pub(super) async fn vector_step(
             budget,
         )
     } else {
-        let mut stale = Vec::new();
-        for segment in &segments {
-            if segment.0.uuid == newest.uuid || segment.1.is_empty() {
-                continue;
-            }
-            let other = dataset
-                .open_vector_index(&column, &segment.0.uuid, &NoOpMetricsCollector)
-                .await?;
-            if other.ivf_model().centroids_array().map(|c| c.to_data())
-                != model.ivf_model().centroids_array().map(|c| c.to_data())
-            {
-                stale.push(segment);
-            }
-        }
+        let stale: Vec<_> = inspected
+            .into_iter()
+            .filter_map(|(segment, _, stale)| stale.then_some(segment))
+            .collect();
         let budget = encode_rows(current, 1.0);
         ("encode", None, stale, budget)
     };
@@ -388,6 +420,9 @@ pub(crate) async fn append_indexes(
 
 /// Maximum number of index-append tasks built at once.
 const APPEND_CONCURRENCY: usize = 4;
+/// Maximum number of vector segments opened concurrently during `vector_step`
+/// inspection, bounding in-flight centroid memory and worker load.
+const SEGMENT_OPEN_CONCURRENCY: usize = APPEND_CONCURRENCY;
 
 /// Total unindexed rows across concurrent index-append tasks before concurrency scales down.
 /// Small and medium writes run up to `APPEND_CONCURRENCY` index builds in parallel; large writes
@@ -1357,6 +1392,227 @@ mod tests {
                 .collect();
             assert_eq!(covered, live, "{name} did not cover every live fragment");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// When `partitions(vectors.values().sum())` is `Some` (due to null vector
+    /// rows) and `partitions(indexed)` is `None`, `vector_step` opens each live
+    /// segment once rather than twice and still detects stale models in
+    /// manifest order.
+    #[tokio::test]
+    async fn vector_step_opens_each_segment_once_when_indexed_vectors_fall_below_growth() {
+        use arrow_array::{
+            FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        };
+        use arrow_buffer::NullBuffer;
+        use arrow_schema::{DataType, Field, Schema};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct CountOpens(Arc<Mutex<BTreeMap<String, usize>>>);
+
+        impl lance::io::WrappingObjectStore for CountOpens {
+            fn wrap(
+                &self,
+                _storage_prefix: &str,
+                original: Arc<dyn object_store::ObjectStore>,
+            ) -> Arc<dyn object_store::ObjectStore> {
+                let counts = self.0.clone();
+                Arc::new(fyrr_reader::storage::hooked::Hooked::new(original).on_get(
+                    move |inner, path, options| {
+                        let counts = counts.clone();
+                        async move {
+                            let s = path.as_ref();
+                            if let Some(rest) = s
+                                .split_once("_indices/")
+                                .and_then(|(_, r)| r.strip_suffix("/index.idx"))
+                            {
+                                *counts.lock().unwrap().entry(rest.to_owned()).or_default() += 1;
+                            }
+                            inner.get_opts(&path, options).await
+                        }
+                    },
+                ))
+            }
+
+            fn wrap_paginated(
+                &self,
+                _storage_prefix: &str,
+                _original: Arc<dyn object_store::list::PaginatedListStore>,
+            ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
+                None
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "fyrr-vector-step-once-{}-{}",
+            std::process::id(),
+            fyrr_core::clock::now().timestamp_micros()
+        ));
+        let uri = root.to_str().unwrap().to_owned();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int32, false),
+            Field::new("vector", DataType::FixedSizeList(item.clone(), 8), true),
+        ]));
+        // Each fragment has 301 rows: 16 non-null vectors + 285 null rows.
+        // With `dense_partition_rows = 128` and `step_max_duration = 1ms`
+        // (`largest_model = 17`, `copy_rows = 600`):
+        // - sum of fragment rows = 903 -> `partitions(sum) = Some(7)`
+        // - sum of indexed vectors = 48 -> `partitions(indexed) = None`
+        // - each neighbor pair is 602 > `copy_rows` (600) -> returns `("copy", 0)`.
+        let make_fragment = |offset: i32| {
+            let total = 301usize;
+            let live = 16usize;
+            let numbers = Int32Array::from_iter_values(offset..offset + total as i32);
+            let values = (0..total * 8).map(|i| (((offset as usize * 8 + i) as f32) * 0.1).sin());
+            let validity: Vec<bool> = (0..total).map(|i| i < live).collect();
+            let vectors = FixedSizeListArray::try_new(
+                item.clone(),
+                8,
+                Arc::new(Float32Array::from_iter_values(values)),
+                Some(NullBuffer::from(validity)),
+            )
+            .unwrap();
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(numbers), Arc::new(vectors)]);
+            RecordBatchIterator::new([batch], schema.clone())
+        };
+
+        let mut dataset = Dataset::write(make_fragment(0), uri.as_str(), None)
+            .await
+            .unwrap();
+        let params = commit::vector_index_params(16, 1, 128, Default::default());
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vector_idx".to_owned()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let vector_col = |name: &str| (name == "vector_idx").then_some("vector");
+        for offset in [301, 602] {
+            dataset.append(make_fragment(offset), None).await.unwrap();
+            append(&mut dataset, vector_col, None).await.unwrap();
+        }
+        let segments = index_segments(
+            &dataset.load_indices().await.unwrap(),
+            "vector_idx",
+            &fragment_rows(&dataset),
+        );
+        assert_eq!(segments.len(), 3);
+
+        // Reopen with a zero-size index cache and counting wrapper so every
+        // `open_vector_index` hits storage.
+        let opens = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+        let mut tracked = lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(lance::session::Session::new(0, 0, Arc::default())))
+            .load()
+            .await
+            .unwrap()
+            .with_object_store_wrappers([
+                Arc::new(CountOpens(opens.clone())) as Arc<dyn lance::io::WrappingObjectStore>
+            ]);
+        let mut config = fyrr_core::config::parse(&format!(
+            "[namespace]\nname='vec-once'\n[storage]\nuri='file://{}'\n\
+             [embedding]\nendpoint='http://127.0.0.1:9/v1'\ndimensions=8\n",
+            root.display()
+        ))
+        .unwrap()
+        .config;
+        config.namespace.settings.dense_partition_rows = 128;
+        config.writer.maintenance.step_max_duration =
+            fyrr_core::units::ConfigDuration::from_millis(1);
+
+        let result = vector_step(
+            &config,
+            &mut tracked,
+            "vector_idx",
+            OptimizeOptions::merge(usize::MAX),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, ("copy", 0));
+
+        // Every live segment's index file is opened at most once (never twice).
+        let baseline = opens.lock().unwrap().clone();
+        assert_eq!(
+            baseline.len(),
+            3,
+            "expected all 3 segments opened: {baseline:?}"
+        );
+        let probe = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+        let single = lance::dataset::builder::DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(lance::session::Session::new(0, 0, Arc::default())))
+            .load()
+            .await
+            .unwrap()
+            .with_object_store_wrappers([
+                Arc::new(CountOpens(probe.clone())) as Arc<dyn lance::io::WrappingObjectStore>
+            ]);
+        single
+            .open_vector_index("vector", &segments[0].0.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let per_open = probe.lock().unwrap()[&segments[0].0.uuid.to_string()];
+        for (segment, _) in &segments {
+            let uuid = segment.uuid.to_string();
+            assert_eq!(
+                baseline[&uuid], per_open,
+                "segment {uuid} opened more than once: {baseline:?} (per_open={per_open})"
+            );
+        }
+
+        // Verify stale-model detection preserves manifest order when an older
+        // segment has a different IVF model than the newest segment.
+        let mut stale_params = commit::vector_index_params(16, 1, 128, Default::default());
+        let StageParams::Ivf(ivf) = &mut stale_params.stages[0] else {
+            unreachable!();
+        };
+        ivf.num_partitions = Some(2);
+        let newest_seg = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &stale_params)
+            .name("vector_idx".to_owned())
+            .replace(true)
+            .fragments(vec![2])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let newest_uuid = newest_seg.uuid;
+        let read_version = dataset.version().version;
+        let replaces = vec![segments[2].0.uuid];
+        commit_optimize_indices(
+            &mut dataset,
+            vec![IndexSegmentResult {
+                plan_id: newest_uuid,
+                read_version,
+                group: 0,
+                segment: newest_seg,
+                replaces,
+            }],
+            &OptimizeOptions::merge(usize::MAX),
+        )
+        .await
+        .unwrap();
+        let segments = index_segments(
+            &dataset.load_indices().await.unwrap(),
+            "vector_idx",
+            &fragment_rows(&dataset),
+        );
+        let (newest, column, model) = newest_model(&dataset, &segments).await.unwrap().unwrap();
+        let inspected =
+            inspect_other_segments(&dataset, &column, &segments, &newest, model.as_ref())
+                .await
+                .unwrap();
+        let stale_uuids: Vec<_> = inspected
+            .iter()
+            .filter_map(|(seg, _, stale)| stale.then_some(seg.0.uuid))
+            .collect();
+        assert_eq!(stale_uuids, vec![segments[0].0.uuid, segments[1].0.uuid]);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

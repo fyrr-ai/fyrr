@@ -1,0 +1,135 @@
+# #1212 item 4: `purge_denied` scans its denied roots in one pass, and the
+# compaction loop of a turn skips it again until an authorization envelope
+# drains or the head moves; `vector_step` opens each other segment once.
+# Three documents lose every reader and are purged together; a fourth is
+# revoked while the maintenance compacts, after its first publication, and
+# must be purged in the same run as on main. Then one purge step holds two
+# documents that each lose one section (g, h) next to one denied whole (i),
+# whose sections all read alike, so a search answers with ties.
+
+storage = ["local"]
+
+[[expect]]
+match = '^(maintain with a revoke of d after its first publication|maintain after) \| (request GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: (77 -> 75|18 -> 17)|request GET ok dataset\.lance/data/\{hex\}\.lance: (131 -> 129|38 -> 37)|requests by kind GET dataset\.lance: (839 -> 835|427 -> 425))$'
+why = "a compaction loop skips purge_denied's scans while no authorization envelope drained and the head is its own (#1212)"
+
+[[expect]]
+match = '^maintain the section revokes \| (request GET ok dataset\.lance/data/\{hex\}\.lance: 44 -> 40|request GET ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: 25 -> 26|requests by kind GET dataset\.lance: 628 -> 625)$'
+why = "purged() scans the three denied roots once, not once each; its write holds g's and h's kept rows in scan order and i's marker after them, where main wrote i's marker first, so an index lookup reads one more page (#1212)"
+
+[fixture]
+documents = 6
+
+[[step]]
+name = "initial"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0", "fixture section a"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1", "fixture section b"] },
+    { id = "c", revision = "r1", texts = ["fixture document 2"] },
+    { id = "d", revision = "r1", texts = ["fixture document 3"] },
+    { id = "e", revision = "r1", texts = ["fixture document 4"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+    { id = "c", revision = "p1", readers = ["grp:group"] },
+    { id = "d", revision = "p1", readers = ["grp:group"] },
+    { id = "e", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit initial"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "upsert f and delete e"
+input = { epoch = 2, content = [[
+    { id = "f", revision = "r1", texts = ["fixture document 5"] },
+    { id = "e", delete = true },
+  ]], permissions = [[{ id = "f", revision = "p1", readers = ["grp:group"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit f and the deletion"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "revoke a, b and c"
+input = { epoch = 3, permissions = [[
+    { id = "a", revision = "p2", readers = [] },
+    { id = "b", revision = "p2", readers = [] },
+    { id = "c", revision = "p2", readers = [] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the revokes"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "maintain with a revoke of d after its first publication"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+events = [
+  { phase = "after", method = "PUT", path = '/head\.json$', nth = 2, do = "run", steps = [
+    { name = "revoke d", input = { epoch = 4, permissions = [[{ id = "d", revision = "p2", readers = [] }]] }, run = ["writer", "sync", "incremental", "--kind", "permissions"], snapshot = false },
+  ] },
+]
+
+[[step]]
+name = "maintain after"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "content of g, h and i"
+input = { epoch = 5, content = [[
+    { id = "i", revision = "r1", permission_revision = "p1", readers = ["grp:allow"], texts = ["tied section", "tied section"] },
+    { id = "g", revision = "r1", permission_revision = "p1", readers = ["grp:allow", "usr:gone"], texts = ["tied section", "tied section", "tied section"], section_readers = [["grp:allow"], ["usr:gone"], ["grp:allow"]] },
+    { id = "h", revision = "r1", permission_revision = "p1", readers = ["grp:allow", "usr:gone"], texts = ["tied section", "tied section", "tied section"], section_readers = [["usr:gone"], ["grp:allow"], ["grp:allow", "usr:gone"]] },
+  ]], permissions = [[
+    { id = "i", revision = "p1", readers = ["grp:allow"] },
+    { id = "g", revision = "p1", readers = ["grp:allow", "usr:gone"] },
+    { id = "h", revision = "p1", readers = ["grp:allow", "usr:gone"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }, { id = "allow", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit g, h and i"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "revoke a section of g and of h, and all of i"
+input = { epoch = 6, permissions = [[
+    { id = "i", revision = "p2", readers = [] },
+    { id = "g", revision = "p2", readers = ["grp:allow"] },
+    { id = "h", revision = "p2", readers = ["grp:allow"] },
+  ]] }
+run = ["writer", "sync", "incremental", "--kind", "permissions"]
+snapshot = false
+
+[[step]]
+name = "commit the section revokes"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "maintain the section revokes"
+host = "commit"
+run = ["writer", "maintain"]
+requests = "local"
+
+[[step]]
+name = "search the tied sections"
+run = ["reader", "search", "tied section", "--limit", "20"]
+snapshot = false
