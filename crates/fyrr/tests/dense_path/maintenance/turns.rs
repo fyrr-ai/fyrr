@@ -369,7 +369,10 @@ async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage()
             until(&resume);
         }
     });
-    let (_guard, writer) = fixture.serve(&watch).await;
+    // Exactly two scalar indexes fit at 65 rows each. The third must wait for another turn.
+    let (_guard, writer) = fixture
+        .serve_with(&watch, &[("FYRR_TEST_STEP_ROWS", "130")])
+        .await;
     reached(&heading).await;
     let data = objects(&fixture.config, "dataset.lance/data").len();
     let body = row("w1");
@@ -383,7 +386,7 @@ async fn maintenance_lets_a_write_queued_right_after_one_index_pass_on_storage()
         fixture.publication(first).await,
     );
     let merged = merged_between(&before, &step);
-    assert_eq!(merged.len(), SCALAR_INDEXES, "{merged:?}");
+    assert_eq!(merged.len(), 2, "{merged:?}");
     let written = fixture.publication(first + 1).await;
     assert_eq!(written.stats.rows, step.stats.rows + 1);
 }

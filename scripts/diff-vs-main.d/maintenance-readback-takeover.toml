@@ -6,10 +6,6 @@
 storage = ["local"]
 
 [[expect]]
-match = '^(writer maintain( again)?) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
-why = "no step reads back the manifest the step before it wrote; after the takeover the next turn reads the other process's from storage"
-
-[[expect]]
 match = '^writer maintain( again)? \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|5 -> 6|6 -> 8)$'
 why = "#884/#1207: history and version cleanup read the head in storage before each non-empty delete chunk"
 
@@ -53,5 +49,33 @@ match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[expect]]
-match = '^[^|]+ \| (requests? |report\[0\]: \{"(compaction_steps|envelope_ids)": |events\[0\]: |state\.history: |state\.head\.content\.(sequence|lance_version): |state\.status\.(content_sequence|warnings): )'
-why = "#1098: the small scalar indexes merge in one step, so a run publishes fewer versions and makes fewer requests; the rows, fragments and index segments it ends with are the same"
+match = '^writer maintain \| requests by kind (?:GET dataset\.lance: 467 -> 315|GET publications: 28 -> 14|HEAD dataset\.lance: 218 -> 78|LIST envelopes: 48 -> 20|PUT dataset\.lance: 121 -> 79|PUT head\.json: 24 -> 10|PUT publications: 20 -> 6)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^writer maintain again \| requests by kind (?:GET dataset\.lance: 473 -> 281|GET publications: 45 -> 17|HEAD dataset\.lance: 229 -> 89|LIST envelopes: 45 -> 17|PUT dataset\.lance: 158 -> 116|PUT head\.json: 23 -> 9|PUT publications: 21 -> 7)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| request (?:GET|HEAD|PUT) (?:ok|not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn|_deletions/\d+-\d+-\{hex\}\.arrow): \d+ -> \d+$'
+why = "#1098: fewer versions renumber the manifest, transaction and deletion paths. Totals are checked separately"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| request (?:GET ok dataset\.lance/_versions/latest_version_hint\.json: (?:43 -> 15|46 -> 18)|GET ok publications/pub-\{hex\}\.json: (?:28 -> 14|45 -> 17)|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: (?:87 -> 31|91 -> 35)|LIST ok envelopes: (?:48 -> 20|45 -> 17)|PUT ok dataset\.lance/_versions/latest_version_hint\.json: (?:20 -> 6|22 -> 8)|PUT ok head\.json: (?:24 -> 10|23 -> 9)|PUT ok publications/pub-\{hex\}\.json: (?:20 -> 6|21 -> 7))$'
+why = "#1098: measured object counts with the grouped publication"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| state\.(?:head\.content\.sequence|status\.content_sequence): (?:23 -> 9|44 -> 16)$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| state\.head\.content\.lance_version: (?:43 -> 29|65 -> 37)$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| state\.history: \[.*"#\d+ v\d+ (rows=[^"]+)"\] -> \[.*"#\d+ v\d+ \1"\]$'
+why = "#1098: fewer intermediate versions with the same final row, file and deletion counts"
+
+[[expect]]
+match = '^(?:writer maintain|writer maintain again) \| report\[0\]: (\{"compaction_steps": .*"index_merge_steps": )1[78](, "protected_fragment_files": .*\}) -> \1[34]\2$'
+why = "#1098: only the number of merge steps changes"

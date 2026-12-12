@@ -6,10 +6,6 @@
 storage = ["local"]
 
 [[expect]]
-match = '^(writer maintain crashed after a manifest|writer maintain with a reply lost|writer maintain after both) \| (request GET ok publications/pub-\{hex\}\.json|requests by kind GET publications): \d+ -> \d+$'
-why = "no step reads back the manifest the step before it wrote; the run after the crash and the lost reply reads the served one from storage, as main does"
-
-[[expect]]
 match = '^writer maintain( crashed after a manifest| with a reply lost| after both) \| (request GET ok head\.json|requests by kind GET head\.json): (3 -> 4|3 -> 5|5 -> 7)$'
 why = "#884/#1207: history and version cleanup read the head in storage before each non-empty delete chunk"
 
@@ -64,9 +60,45 @@ match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
 
 [[expect]]
-match = '^[^|]+ \| (requests? |report\[0\]: \{"(compaction_steps|envelope_ids)": |events\[0\]: |state\.history: |state\.head\.content\.(sequence|lance_version): |state\.status\.(content_sequence|warnings): )'
-why = "#1098: the small scalar indexes merge in one step, so a run publishes fewer versions and makes fewer requests; the rows, fragments and index segments it ends with are the same"
+match = '^writer maintain crashed after a manifest \| requests by kind (?:GET dataset\.lance: 117 -> 164|PUT dataset\.lance: 46 -> 67)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
 
 [[expect]]
-match = '^writer maintain (crashed after a manifest|with a reply lost) \| state\.status\.index_segments\.'
-why = "#1098: the step that crashes merged all the small scalar indexes, not one of them; the run after it ends with the same segments"
+match = '^writer maintain with a reply lost \| requests by kind (?:GET dataset\.lance: 33 -> 25|LIST envelopes: 5 -> 9)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^writer maintain after both \| requests by kind (?:GET dataset\.lance: 387 -> 165|GET publications: 26 -> 12|HEAD dataset\.lance: 201 -> 81|LIST envelopes: 45 -> 31|PUT dataset\.lance: 82 -> 19|PUT head\.json: 21 -> 7|PUT publications: 19 -> 5)$'
+why = "#1098: request totals for the grouped scalar merges in this step"
+
+[[expect]]
+match = '^(?:writer maintain crashed after a manifest|writer maintain after both) \| request (?:GET|HEAD|PUT) (?:ok|not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn|_deletions/\d+-\d+-\{hex\}\.arrow): \d+ -> \d+$'
+why = "#1098: fewer versions renumber the manifest, transaction and deletion paths. Totals are checked separately"
+
+[[expect]]
+match = '^(?:writer maintain with a reply lost|writer maintain after both) \| request (?:LIST ok envelopes: (?:5 -> 9|45 -> 31)|GET ok dataset\.lance/_versions/latest_version_hint\.json: 39 -> 11|GET ok publications/pub-\{hex\}\.json: 26 -> 12|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 80 -> 34|PUT ok dataset\.lance/_versions/latest_version_hint\.json: 18 -> 4|PUT ok head\.json: 21 -> 7|PUT ok publications/pub-\{hex\}\.json: 19 -> 5)$'
+why = "#1098: measured object counts with the grouped publication"
+
+[[expect]]
+match = '^(?:writer maintain crashed after a manifest|writer maintain with a reply lost|writer maintain after both) \| request (?:GET ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: (?:15 -> 27|6 -> 1|27 -> 1)|GET ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: (?:4 -> 5|0 -> 3)|GET ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: (?:3 -> 24|21 -> 0)|GET ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: (?:17 -> 24|21 -> 0)|GET ok dataset\.lance/data/\{hex\}\.lance: (?:24 -> 28|6 -> 0|12 -> 0)|PUT ok dataset\.lance/_indices/\{uuid\}/bitmap_page_lookup\.lance: (?:8 -> 14|1 -> 0|7 -> 0)|PUT ok dataset\.lance/_indices/\{uuid\}/metadata\.lance: (?:2 -> 3|0 -> 1)|PUT ok dataset\.lance/_indices/\{uuid\}/page_data\.lance: (?:9 -> 16|7 -> 0)|PUT ok dataset\.lance/_indices/\{uuid\}/page_lookup\.lance: (?:9 -> 16|7 -> 0))$'
+why = "#1098: measured object counts with the grouped publication"
+
+[[expect]]
+match = '^writer maintain after both \| state\.(?:head\.content\.sequence|status\.content_sequence): 24 -> 10$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^writer maintain after both \| state\.head\.content\.lance_version: 45 -> 31$'
+why = "#1098: fewer maintenance publications"
+
+[[expect]]
+match = '^(?:writer maintain crashed after a manifest|writer maintain with a reply lost|writer maintain after both) \| state\.history: \[.*"#\d+ v\d+ (rows=\d+) files=\d+ (deletions=\d+ )"\] -> \[.*"#\d+ v\d+ \1 files=\d+ \2"\]$'
+why = "#1098: the interrupted step already merged the group, changing the intermediate file count"
+
+[[expect]]
+match = '^writer maintain after both \| report\[0\]: (\{"compaction_steps": .*"index_merge_steps": )1[78](, "protected_fragment_files": .*\}) -> \1[34]\2$'
+why = "#1098: only the number of merge steps changes"
+
+[[expect]]
+match = '^(?:writer maintain crashed after a manifest|writer maintain with a reply lost) \| state\.status\.index_segments\.\w+_idx: 3 -> 1$'
+why = "#1098: the interrupted publication already merged the scalar group"
