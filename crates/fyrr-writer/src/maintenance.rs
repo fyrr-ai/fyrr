@@ -108,13 +108,11 @@ async fn command_recover(
 #[derive(Default)]
 pub(crate) struct Run {
     incarnation: String,
-    /// Of a namespace that nobody writes to: when the maintenance before it was complete.
-    idle: Option<Option<chrono::DateTime<Utc>>>,
+    /// Of a namespace that nobody writes to.
+    idle: Option<Idle>,
     /// It was found by a look at the deployment: it keeps the identity and the policy that the
     /// namespace has, also once this process writes to it.
     swept: bool,
-    /// Of a namespace that nobody writes to: since when it is passed over, with no turn since.
-    waits: Option<tokio::time::Instant>,
     /// A step is due at once.
     step: bool,
     /// A crowded index was merged: the next steps join neighbors, which its merge made possible,
@@ -127,9 +125,7 @@ pub(crate) struct Run {
     full: bool,
     /// Since when the run is due.
     since: Option<chrono::DateTime<Utc>>,
-    /// It read the history to its end, or as far as this manifest.
-    verified: bool,
-    history: Option<String>,
+    phase: Phase,
     /// The newest fragment that it compacts. A later one waits for the next run, so that this one
     /// ends however much is written.
     newest: Option<u64>,
@@ -139,9 +135,6 @@ pub(crate) struct Run {
     /// The indexes it has merged, and those that no step of it could merge.
     merged: BTreeSet<String>,
     skipped: BTreeSet<String>,
-    /// The parts of the cleanup that are done, and the oldest version that its files remain of.
-    cleanup: u8,
-    oldest: Option<u64>,
     vector_steps: usize,
     compaction_steps: u64,
     index_merge_steps: u64,
@@ -153,6 +146,35 @@ pub(crate) struct Run {
     purge_narrowed: u32,
     /// What it read of the publication chain.
     chain: Chain,
+}
+
+/// The run of a namespace that nobody writes to.
+struct Idle {
+    /// When the maintenance before it was complete.
+    completed: Option<chrono::DateTime<Utc>>,
+    /// Since when it is passed over, with no turn since.
+    waits: Option<tokio::time::Instant>,
+}
+
+/// How far a full run has come. Each turn compacts and merges indexes before its cleanup part;
+/// the compaction is no phase, since on an empty namespace the cleanup goes on without it.
+#[derive(Debug, PartialEq)]
+enum Phase {
+    /// It reads the history to its end, on from the manifest a turn before came to.
+    Verify(Option<String>),
+    /// The cleanup of the log's inputs and of the envelopes.
+    Inputs,
+    /// That of the version files.
+    Versions,
+    /// That of the publication history, by the oldest version that its files remain of.
+    History(Option<u64>),
+    Done,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self::Verify(None)
+    }
 }
 
 /// Of a publication manifest, what maintenance reads.
@@ -258,7 +280,10 @@ impl Run {
     pub(crate) fn idle(due: &Due, completed: Option<chrono::DateTime<Utc>>) -> Self {
         let mut run = Self::default();
         run.note(due);
-        run.idle = Some(completed);
+        run.idle = Some(Idle {
+            completed,
+            waits: None,
+        });
         run.swept = true;
         run
     }
@@ -266,16 +291,16 @@ impl Run {
     /// It had no turn where one could come: a write, a schema change or a pause went first.
     /// `took` is what the turns of other runs took meanwhile, which does not count.
     pub(crate) fn passed_over(&mut self, took: std::time::Duration) {
-        if self.is_idle() {
+        if let Some(Idle { waits, .. }) = &mut self.idle {
             let now = tokio::time::Instant::now;
-            self.waits = Some(self.waits.map_or_else(now, |since| since + took));
+            *waits = Some(waits.map_or_else(now, |since| since + took));
         }
     }
 
     /// It waited `waited` for the turns of other runs, which do not count: a wait since it was
     /// passed over moves on by as much, and none begins.
     pub(crate) fn other_turns(&mut self, waited: std::time::Duration) {
-        if let Some(since) = &mut self.waits {
+        if let Some(since) = self.idle.as_mut().and_then(|idle| idle.waits.as_mut()) {
             *since += waited;
         }
     }
@@ -284,7 +309,7 @@ impl Run {
     /// ([`commit::TURN`]), the turns of other runs not counted: it then gives its place up to the
     /// next namespace, and is looked at again the next time.
     pub(crate) fn waited_out(&self) -> bool {
-        let waits = self.waits.filter(|_| self.is_idle());
+        let waits = self.idle.as_ref().and_then(|idle| idle.waits);
         waits.is_some_and(|since| since.elapsed() >= commit::TURN)
     }
 
@@ -408,11 +433,11 @@ pub(crate) async fn turn(
             if !run.incarnation.is_empty() && run.incarnation != head.incarnation {
                 return Ok(Outcome::Ended);
             }
-            if let Some(completed) = run.idle {
+            if let Some(idle) = &run.idle {
                 // Maintained by another process meanwhile: no longer due.
                 let manifest = commit::previous_manifest(store.as_ref(), &root, &head).await?;
                 let due =
-                    |manifest: ContentManifest| manifest.maintenance_completed_at == completed;
+                    |manifest: ContentManifest| manifest.maintenance_completed_at == idle.completed;
                 if !manifest.is_some_and(due) {
                     return Ok(Outcome::Ended);
                 }
@@ -466,7 +491,9 @@ pub(crate) async fn turn(
         }
     })
     .await;
-    run.waits = None;
+    if let Some(idle) = &mut run.idle {
+        idle.waits = None;
+    }
     outcome
 }
 
@@ -482,10 +509,15 @@ async fn turn_held(
     log_read: &mut commit::Read,
 ) -> Result<Outcome> {
     let began = lease.head().await?;
-    if !turn.one_step && !run.verified {
+    if !turn.one_step
+        && let Phase::Verify(from) = &mut run.phase
+    {
         // Before anything is recovered or deleted.
-        run.verified = verify_history(config, &began, run, turn).await?;
-        if !run.verified || turn.waited_for() {
+        let verified = verify_history(config, &began, from, &mut run.chain, turn).await?;
+        if verified {
+            run.phase = Phase::Inputs;
+        }
+        if !verified || turn.waited_for() {
             return Ok(Outcome::GoesOn);
         }
     }
@@ -685,11 +717,16 @@ async fn turn_held(
     // Once the history is cut, or while files of a version stay protected, no part
     // left reads the retained set.
     let mut kept = Vec::new();
-    if run.cleanup < 2 || (run.cleanup == 2 && run.protected == 0) {
-        let walk = retained_kept(config, &head, run.oldest, &mut run.chain);
+    let oldest = match run.phase {
+        Phase::History(oldest) if run.protected == 0 => Some(oldest),
+        Phase::Inputs | Phase::Versions => Some(None),
+        _ => None,
+    };
+    if let Some(oldest) = oldest {
+        let walk = retained_kept(config, &head, oldest, &mut run.chain);
         kept = within_step(config, walk).await?;
     }
-    if run.cleanup == 0 {
+    if run.phase == Phase::Inputs {
         // Before the cleanup lists the log: what a members cursor confirmed under an
         // epoch that it has left is then in it.
         let inputs = within_step(
@@ -717,7 +754,7 @@ async fn turn_held(
                 );
             }
         }
-        run.cleanup = 1;
+        run.phase = Phase::Versions;
         if turn.step() {
             return Ok(Outcome::GoesOn);
         }
@@ -727,7 +764,7 @@ async fn turn_held(
             head = now;
         }
     }
-    if run.cleanup == 1 {
+    if run.phase == Phase::Versions {
         let (removed, protected, unverified_protected, cleaned) = Box::pin(cleanup_versions(
             config,
             lease,
@@ -757,24 +794,20 @@ async fn turn_held(
                 },
             );
         }
-        run.oldest = kept.iter().map(|manifest| manifest.lance_version).min();
-        run.cleanup = 2;
+        let oldest = kept.iter().map(|manifest| manifest.lance_version).min();
+        run.phase = Phase::History(oldest);
         if turn.step() {
             return Ok(Outcome::GoesOn);
         }
         let now = lease.head().await?;
         if now.content != head.content {
-            kept = within_step(
-                config,
-                retained_kept(config, &now, run.oldest, &mut run.chain),
-            )
-            .await?;
+            kept = within_step(config, retained_kept(config, &now, oldest, &mut run.chain)).await?;
             head = now;
         }
     }
     // A manifest is the proof that its version's files were removed: it goes
     // only once the version cleanup of this run has left none behind.
-    if run.cleanup == 2 && run.protected == 0 {
+    if matches!(run.phase, Phase::History(_)) && run.protected == 0 {
         let (removed, history_outcome) =
             Box::pin(superseded_history(config, lease, log_read, &head, &kept)).await?;
         run.deleted_files += removed;
@@ -786,7 +819,7 @@ async fn turn_held(
                 },
             );
         }
-        run.cleanup = 3;
+        run.phase = Phase::Done;
         if turn.step() {
             return Ok(Outcome::GoesOn);
         }
@@ -1264,9 +1297,8 @@ mod purge_tests {
         let mut run = Run {
             incarnation: lease.head().await.unwrap().incarnation,
             full: true,
-            verified: true,
             narrow: true,
-            cleanup: 3,
+            phase: Phase::Done,
             ..Run::default()
         };
         let mut log_read = commit::Read::default();
@@ -1444,9 +1476,8 @@ mod purge_tests {
         let mut run = Run {
             incarnation: lease.head().await.unwrap().incarnation,
             full: true,
-            verified: true,
             narrow: true,
-            cleanup: 3,
+            phase: Phase::Done,
             ..Run::default()
         };
         let mut log_read = commit::Read::default();
@@ -1954,12 +1985,13 @@ mod merge_run_tests {
     }
 
     /// At the `turn_held` level, an incomplete cleanup phase (`Deadline` or
-    /// `HeadMoved`) must leave `run.cleanup` un-advanced and must not stamp
+    /// `HeadMoved`) must leave the phase un-advanced and must not stamp
     /// `maintenance_completed_at` on the served manifest.
     #[tokio::test]
     async fn turn_held_does_not_advance_cleanup_or_stamp_completed_on_incomplete_cleanup() {
         use super::{
-            Boundaries, LeaseGuard, Outcome, Run, WriterError, commit, namespace_store, turn_held,
+            Boundaries, LeaseGuard, Outcome, Phase, Run, WriterError, commit, namespace_store,
+            turn_held,
         };
         use object_store::ObjectStoreExt;
         use std::sync::atomic::AtomicBool;
@@ -2028,9 +2060,8 @@ mod merge_run_tests {
         let mut run = Run {
             incarnation: head.incarnation.clone(),
             full: true,
-            verified: true,
             compacted: true,
-            cleanup: 1,
+            phase: Phase::Versions,
             ..Run::default()
         };
         let mut log_read = commit::Read::default();
@@ -2046,7 +2077,7 @@ mod merge_run_tests {
         // Case 1: `head.content` moves in storage under the same lease holder/epoch
         // before `orphan_sidecars` deletes -> `cleanup_versions` propagates `HeadMoved`,
         // `turn_held` skips `local_staging`, returns `Outcome::GoesOn`, leaves
-        // `run.cleanup == 1`, and does not stamp `maintenance_completed_at`.
+        // `Phase::Versions`, and does not stamp `maintenance_completed_at`.
         let mut moved = head.clone();
         moved.content.as_mut().unwrap().publication_id = format!("pub-{}", "f".repeat(32));
         store
@@ -2067,8 +2098,9 @@ mod merge_run_tests {
         .unwrap();
         assert_eq!(outcome, Outcome::GoesOn);
         assert_eq!(
-            run.cleanup, 1,
-            "HeadMoved during cleanup_versions must leave run.cleanup un-advanced"
+            run.phase,
+            Phase::Versions,
+            "HeadMoved during cleanup_versions must leave the phase un-advanced"
         );
         assert!(
             orphan.exists(),
@@ -2090,7 +2122,7 @@ mod merge_run_tests {
         // Case 2: restore `head.json` and trigger the step deadline *inside phase 1
         // deletion* (`orphan_sidecars` -> `delete_each` -> `held_in_storage()`, after
         // `retained_kept` has succeeded) -> returns `MaintenanceStepDeadline`, leaves
-        // `run.cleanup == 1`, leaves `orphan` and `staging_file` on disk, and does
+        // `Phase::Versions`, leaves `orphan` and `staging_file` on disk, and does
         // not stamp `maintenance_completed_at`.
         let mut clean_head = head.clone();
         clean_head.lease = None;
@@ -2124,7 +2156,7 @@ mod merge_run_tests {
             ))
         });
         tokio::time::pause();
-        run.cleanup = 1;
+        run.phase = Phase::Versions;
         let err = Box::pin(turn_held(
             &deadline_config,
             &deadline_lease,
@@ -2141,8 +2173,9 @@ mod merge_run_tests {
         );
         assert_eq!(err, WriterError::MaintenanceStepDeadline);
         assert_eq!(
-            run.cleanup, 1,
-            "deadline during phase 1 cleanup must leave run.cleanup un-advanced"
+            run.phase,
+            Phase::Versions,
+            "deadline during the versions cleanup must leave the phase un-advanced"
         );
         assert!(
             orphan.exists(),
@@ -2178,7 +2211,7 @@ mod merge_run_tests {
             .await
             .unwrap();
         let fresh_lease = LeaseGuard::acquire(&config).await.unwrap();
-        run.cleanup = 1;
+        run.phase = Phase::Versions;
         let outcome = Box::pin(turn_held(
             &config,
             &fresh_lease,
@@ -2189,7 +2222,7 @@ mod merge_run_tests {
         .await
         .unwrap();
         assert_eq!(outcome, Outcome::Completed);
-        assert_eq!(run.cleanup, 3);
+        assert_eq!(run.phase, Phase::Done);
         assert!(!orphan.exists());
         assert!(!staging_file.exists());
         let finished = fresh_lease.head().await.unwrap();

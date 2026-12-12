@@ -1,6 +1,6 @@
 //! History cleanup: what a namespace keeps, and the superseded objects it deletes.
 
-use super::{Boundaries, Chain, Kept, Run, StepDeadline, age, boundary, within_step};
+use super::{Boundaries, Chain, Kept, StepDeadline, age, boundary, within_step};
 use crate::{Result, WriterError};
 use crate::{commit, lease::LeaseGuard};
 use chrono::Utc;
@@ -145,12 +145,13 @@ pub(super) fn manifest_id(path: &str) -> Option<&str> {
 pub(super) async fn verify_history(
     config: &Config,
     head: &ServingHead,
-    run: &mut Run,
+    history: &mut Option<String>,
+    held: &mut Chain,
     turn: &mut Boundaries<'_>,
 ) -> Result<bool> {
     let (store, root) = namespace_store(config)?;
     let first = head.content.as_ref().map(|p| p.manifest.clone());
-    let first = run.history.clone().or(first);
+    let first = history.clone().or(first);
     let mut chain = fyrr_reader::storage::manifest_chain(store, root, first.clone());
     // Where the next manifest of the walk is read.
     let mut at = first;
@@ -162,16 +163,15 @@ pub(super) async fn verify_history(
                 Ok(None) => return Ok(true),
                 // Another process cut the history before the manifest that this walk came to:
                 // it begins again, and finds what is really lost.
-                Err(_) if read == 0 && run.history.take().is_some() => return Ok(false),
+                Err(_) if read == 0 && history.take().is_some() => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
             crate::lease::rewritten::<ContentManifest>(manifest.schema_version)?;
-            run.history = Some(format!("publications/{}.json", manifest.publication_id));
+            *history = Some(format!("publications/{}.json", manifest.publication_id));
             let previous = (manifest.previous_publication_id.as_ref())
                 .map(|id| format!("publications/{id}.json"));
             let path = std::mem::replace(&mut at, previous);
-            run.chain
-                .insert(path.as_deref().unwrap_or_default(), manifest);
+            held.insert(path.as_deref().unwrap_or_default(), manifest);
             read += 1;
             // The first one is the last one of the turn before.
             if read > 1 && turn.waited_for() {

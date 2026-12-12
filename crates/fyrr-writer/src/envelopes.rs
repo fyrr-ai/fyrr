@@ -1368,7 +1368,7 @@ mod tests {
         );
 
         // `limit + 1` eligible expired envelopes must report `complete = false` so
-        // maintenance does not advance `run.cleanup` while eligible envelopes remain.
+        // maintenance does not leave its inputs cleanup while eligible envelopes remain.
         // Both expired envelopes (seq 2 and seq 4) sit strictly below the watermark (seq 5).
         let old2 = make(
             4,
