@@ -523,12 +523,15 @@ async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
     let batch = scan.try_into_batch().await.unwrap();
     let located: RowAddrTreeMap = ids(&batch).unwrap().values().iter().copied().collect();
     assert_eq!(batch.num_rows(), 2, "0.txt of both sources");
-    let granted = reader.admission.clone();
-    let rest = granted.eligible.allow_list().unwrap().clone() - &located;
-    reader.admission = Arc::new(Admission {
-        eligible: Arc::new(RowAddrMask::from_allowed(rest)),
-        ..Admission::nothing()
-    });
+    let granted = reader.rows.for_request();
+    let rest = granted.eligible().allow_list().unwrap().clone() - &located;
+    reader.rows = RowSelection::Complete {
+        admission: Arc::new(Admission {
+            eligible: Arc::new(RowAddrMask::from_allowed(rest)),
+            ..Admission::nothing()
+        }),
+        maps_enabled: false,
+    };
     let rows = || series("fyrr_reader_filter_mask_rows_total");
     let fetches = || series("fyrr_reader_filter_mask_seconds_count");
     let count = |series: &BTreeMap<String, String>, key: &str| -> u64 {
@@ -546,7 +549,7 @@ async fn fetch_counts_admitted_rows_only(reader: &mut PreparedReader) {
             "{document}"
         );
     }
-    reader.admission = granted;
+    reader.rows = granted;
     let before = rows();
     let answer = reader.fetch(&root("0.txt")).await.unwrap();
     assert_eq!(answer.documents.len(), 1);
@@ -592,10 +595,10 @@ async fn maps_come_with_the_first_dense_search(
     // Two workers binding one subject share the cache's allocation: a hit
     // copies nothing, and nothing a worker does can change another's mask.
     second.bind_subject(subject, true).await.unwrap();
-    let rows = first.admission.clone();
-    assert!(Arc::ptr_eq(&rows, &second.admission));
+    let rows = first.admission().clone();
+    assert!(Arc::ptr_eq(&rows, second.admission()));
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
-    assert!(rows.maps.is_none() && !first.maps_enabled);
+    assert!(rows.maps.is_none() && !first.rows.maps_enabled());
 
     // These workers get a generation cell nobody has walked, settled with room
     // for the partition table (the fixture's index is small enough that its
@@ -628,7 +631,7 @@ async fn maps_come_with_the_first_dense_search(
         () = walk.entered.notified() => {},
         result = first.search(&dense) => panic!("searched without a walk: {result:?}"),
     }
-    assert!(Arc::ptr_eq(&rows, &first.admission) && !first.maps_enabled);
+    assert!(Arc::ptr_eq(&rows, first.admission()) && !first.rows.maps_enabled());
     assert!(Arc::ptr_eq(&rows, &cached(cache, subject)));
     assert!(
         fresh
@@ -643,7 +646,7 @@ async fn maps_come_with_the_first_dense_search(
     // The next dense search walks, and shares what it found with a worker that
     // was bound before it.
     let after_fetch = first.search(&dense).await.unwrap();
-    assert!(first.maps_enabled && first.admission.maps.is_some());
+    assert!(first.rows.maps_enabled() && first.admission().maps.is_some());
     // The walk and the mask build are on `/metrics`.
     let text = crate::metrics::render();
     for series in [
@@ -659,19 +662,19 @@ async fn maps_come_with_the_first_dense_search(
     ] {
         assert!(text.contains(series), "{series}\n{text}");
     }
-    assert_eq!(first.admission.eligible, rows.eligible);
-    assert_eq!(first.admission.unindexed, rows.unindexed);
-    assert!(Arc::ptr_eq(&first.admission, &cached(cache, subject)));
+    assert_eq!(first.admission().eligible, rows.eligible);
+    assert_eq!(first.admission().unindexed, rows.unindexed);
+    assert!(Arc::ptr_eq(first.admission(), &cached(cache, subject)));
     assert!(rows.maps.is_none(), "a bound admission never changes");
     second.search(&dense).await.unwrap();
-    assert!(second.maps_enabled && Arc::ptr_eq(&first.admission, &second.admission));
+    assert!(second.rows.maps_enabled() && Arc::ptr_eq(first.admission(), second.admission()));
     // The walk read the partition table, which the other worker counted from.
     let walked = table_of(&fresh);
     assert_eq!(
         cached(cache, subject).memory_bound(),
         rows.memory_bound()
-            + first.admission.partition_bytes()
-            + first.admission.maps.as_ref().unwrap().len() * 128,
+            + first.admission().partition_bytes()
+            + first.admission().maps.as_ref().unwrap().len() * 128,
         "the cache is charged for the maps"
     );
 
@@ -702,9 +705,9 @@ async fn maps_come_with_the_first_dense_search(
         worker.vector_roots = fresh.clone();
         worker.preparation_reservation = room.clone();
         worker.bind_subject(subject, true).await.unwrap();
-        assert!(!worker.maps_enabled);
+        assert!(!worker.rows.maps_enabled());
         let answer = worker.search(lane).await.unwrap();
-        assert!(worker.maps_enabled);
+        assert!(worker.rows.maps_enabled());
         assert_eq!(answer.metadata.telemetry.dense_candidates_fetched, routed);
         assert!(
             Arc::ptr_eq(&table_of(&worker.vector_roots), &walked),
@@ -728,7 +731,7 @@ async fn maps_come_with_the_first_dense_search(
     let walks = || series(by_row).get(by_row).cloned();
     let before = walks();
     let answer = walker.search(&dense).await.unwrap();
-    assert!(walker.maps_enabled);
+    assert!(walker.rows.maps_enabled());
     assert!(
         walker
             .vector_roots
@@ -755,8 +758,8 @@ async fn maps_come_with_the_first_dense_search(
             .collect()
     };
     assert_eq!(
-        maps(&walker.admission),
-        maps(&first.admission),
+        maps(walker.admission()),
+        maps(first.admission()),
         "the table's maps"
     );
     let found: Vec<_> = answer
@@ -794,7 +797,7 @@ async fn maps_come_with_the_first_dense_search(
     );
     let before = (value(admitted), value(built));
     retiring.bind_subject(subject, true).await.unwrap();
-    assert_eq!(retiring.admission.admitted, Some(0));
+    assert_eq!(retiring.admission().admitted, 0);
     assert_eq!((value(admitted), value(built)), (before.0, before.1 + 1.0));
     cache.lock().unwrap().clear();
     // Concurrent cold bindings for one key coalesce into a single scan, and
@@ -824,8 +827,8 @@ async fn maps_come_with_the_first_dense_search(
         builds_before + 1.0,
         "one scan for two cold bindings"
     );
-    assert!(Arc::ptr_eq(&slow.admission, &quick.admission));
-    assert!(Arc::ptr_eq(&quick.admission, &cached(cache, subject)));
+    assert!(Arc::ptr_eq(slow.admission(), quick.admission()));
+    assert!(Arc::ptr_eq(quick.admission(), &cached(cache, subject)));
     // A template learns probes only from requests of its own generation: a
     // request that finishes after a switch searched the index before.
     let mut template = reader.request();
@@ -842,22 +845,26 @@ async fn maps_come_with_the_first_dense_search(
     // A same-head request without maps never downgrades a template that already
     // holds certified maps.
     let mut without_maps = template.request();
-    without_maps.maps_enabled = false;
-    let had_maps = template.maps_enabled;
+    without_maps.rows.disable_maps();
+    let had_maps = template.rows.maps_enabled();
     template.learn(without_maps);
-    assert_eq!(template.maps_enabled, had_maps);
+    assert_eq!(template.rows.maps_enabled(), had_maps);
     // A listing's page stays with its request: the template keeps the
     // admission it held (this stdio subject's mask), so no page outlives its
     // request beside the mask the next request binds.
-    let (kept, admitted) = (template.admission.clone(), template.rows_admitted);
+    let kept = template.admission().clone();
     let mut listing = template.request();
     listing.bind_subject(subject, false).await.unwrap();
     let page = search(serde_json::json!({"order": "updated_at"}));
     assert!(!listing.search(&page).await.unwrap().hits.is_empty());
-    assert!(!Arc::ptr_eq(&listing.admission, &kept));
+    assert!(matches!(listing.rows, RowSelection::Page(_)));
+    assert_eq!(
+        listing.request().rows.eligible().max_len(),
+        Some(0),
+        "a new request cannot inherit a listing page"
+    );
     template.learn(listing);
-    assert!(Arc::ptr_eq(&template.admission, &kept));
-    assert_eq!(template.rows_admitted, admitted);
+    assert!(Arc::ptr_eq(template.admission(), &kept));
 
     // Leader cancel during cold admission build and cold route walk still
     // completes for the sibling, starts only one flight each, performs real
@@ -913,7 +920,7 @@ async fn maps_come_with_the_first_dense_search(
         "cancelling leader after waiter joins must not start a second admission flight"
     );
     assert!(Arc::ptr_eq(
-        &cold_quick.admission,
+        cold_quick.admission(),
         &cached(cold_cache, subject)
     ));
 
@@ -924,7 +931,7 @@ async fn maps_come_with_the_first_dense_search(
     for worker in [&mut cold_slow, &mut cold_quick] {
         worker.preparation_reservation = route_room.clone();
         worker.bind_subject(subject, true).await.unwrap();
-        assert!(!worker.maps_enabled);
+        assert!(!worker.rows.maps_enabled());
     }
     let walk_counts_key = r#"fyrr_reader_partition_walk_seconds_count{phase="count"}"#;
     let walks_before = value(walk_counts_key);
@@ -970,7 +977,8 @@ async fn maps_come_with_the_first_dense_search(
         "cancelling leader after waiter joins must not start a second route flight"
     );
     assert!(
-        cold_quick.maps_enabled && Arc::ptr_eq(&cold_quick.admission, &cached(cold_cache, subject))
+        cold_quick.rows.maps_enabled()
+            && Arc::ptr_eq(cold_quick.admission(), &cached(cold_cache, subject))
     );
     // Worker B's uncached partition reads inside `search_partitions` on shared
     // `vector_roots` credit worker B alone (never worker A, which settled
@@ -994,12 +1002,12 @@ async fn maps_come_with_the_first_dense_search(
     worker_b.route(&mut Telemetry::default()).await.unwrap();
     worker_c.bind_subject(subject, true).await.unwrap();
     worker_c.route(&mut Telemetry::default()).await.unwrap();
-    assert!(worker_b.maps_enabled && worker_c.maps_enabled);
+    assert!(worker_b.rows.maps_enabled() && worker_c.rows.maps_enabled());
     let a_before = worker_a.mirror.counters();
     let totals_before_b = attrib_reader.mirror.totals();
     worker_b.mirror.start_request(false);
     let plan = super::dense::FilterPlan::new(
-        worker_b.admission.maps.as_deref().unwrap(),
+        worker_b.admission().maps.as_deref().unwrap(),
         0,
         worker_b.config.reader.nprobes,
         16,
@@ -1050,7 +1058,7 @@ async fn maps_come_with_the_first_dense_search(
     worker.bind_subject(subject, true).await.unwrap();
     let recall = serde_json::from_value(serde_json::json!({"count": 1})).unwrap();
     assert!(worker.recall(&recall, None).await.unwrap().approximate);
-    assert!(worker.maps_enabled);
+    assert!(worker.rows.maps_enabled());
 }
 
 /// Publishes the namespace's identity again under the next generation, with
@@ -1151,7 +1159,7 @@ async fn a_lexical_failure_answers_before_a_stalled_walk(
     let reader = PreparedReader::open(&config).await.unwrap();
     let mut worker = reader.request();
     worker.bind_subject(subject, true).await.unwrap();
-    assert!(!worker.maps_enabled, "the request walks");
+    assert!(!worker.rows.maps_enabled(), "the request walks");
     let data = std::path::Path::new(config.storage.uri.strip_prefix("file://").unwrap())
         .join("namespaces")
         .join(&config.namespace.name)
@@ -1574,12 +1582,12 @@ async fn authorization_cache_budget_on_storage() {
         let reader = PreparedReader::open(&unmirrored).await.unwrap();
         // The stdio subject's maps are ready before any request, in the opened
         // reader and in its requests.
-        assert!(reader.maps_enabled && reader.admission.maps.is_some());
-        assert!(reader.request().maps_enabled);
+        assert!(reader.rows.maps_enabled() && reader.admission().maps.is_some());
+        assert!(reader.request().rows.maps_enabled());
         let before = reader.mirror.totals();
         let (first, second) = (reader.request(), reader.request());
-        assert!(first.maps_enabled);
-        assert!(Arc::ptr_eq(&reader.admission, &first.admission));
+        assert!(first.rows.maps_enabled());
+        assert!(Arc::ptr_eq(reader.admission(), first.admission()));
         assert_eq!(reader.mirror.totals(), before, "a request opens no version");
         assert_eq!(first.mirror.counters(), Default::default());
         let mut scan = first.dataset.scan();
@@ -1764,7 +1772,7 @@ async fn authorization_cache_budget_on_storage() {
         let mut template = PreparedReader::open(&config).await.unwrap();
         template.admission_cache =
             Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(1)));
-        assert!(template.rows_admitted && template.config.reader.http.is_none());
+        assert!(template.rows.complete().is_some() && template.config.reader.http.is_none());
         publish_identity_only(&config, &mut head).await;
         template
             .head_cache
@@ -1788,7 +1796,7 @@ async fn authorization_cache_budget_on_storage() {
             "{answers:?}"
         );
         assert_eq!(builds() - built, 1, "one stdio mask for five searches");
-        assert!(template.rows_admitted);
+        assert!(template.rows.complete().is_some());
 
         // A request whose refresh takes a newer head and then fails its
         // authorization check (here: content the head no longer names) keeps
@@ -1808,13 +1816,13 @@ async fn authorization_cache_budget_on_storage() {
         assert!(failed.refresh_authorization().await.is_err());
         assert_eq!(failed.head.identity, head.identity);
         assert!(
-            failed.rows_admitted,
+            failed.rows.complete().is_some(),
             "the failed refresh kept the older mask"
         );
         template.learn(failed);
         assert_eq!(template.head.identity, head.identity);
         assert!(
-            !template.rows_admitted,
+            template.rows.complete().is_none(),
             "a mask taken for a head it was not certified with"
         );
     }
@@ -1987,7 +1995,10 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
     let mut finished = older.request();
     let hits = finished.search(&args).await.unwrap().hits;
     assert!(hits.is_empty(), "{hits:?}");
-    assert!(finished.rows_admitted, "the request built its mask");
+    assert!(
+        finished.rows.complete().is_some(),
+        "the request built its mask"
+    );
     writer(&path, &["writer", "sync", "allowed"]);
     writer(&path, &["writer", "commit"]);
     let (store, root) = namespace_store(&stdio).unwrap();

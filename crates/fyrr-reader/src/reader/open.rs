@@ -230,9 +230,7 @@ impl PreparedReader {
             head_cache,
             scope: scope::RequestScope::new(config.reader.http.is_some()),
             admission_cache,
-            admission: Arc::new(Admission::nothing()),
-            rows_admitted: false,
-            maps_enabled: false,
+            rows: RowSelection::Pending,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
             vector_roots: Arc::default(),
             mirror,
@@ -441,9 +439,7 @@ impl PreparedReader {
             identity_cache: self.identity_cache.clone(),
             scope: self.scope.clone(),
             admission_cache: self.admission_cache.clone(),
-            admission: self.admission.clone(),
-            rows_admitted: self.rows_admitted,
-            maps_enabled: self.maps_enabled,
+            rows: self.rows.for_request(),
             fallback_probes: self.fallback_probes,
             vector_roots: self.vector_roots.clone(),
             generation_state: self.generation_state,
@@ -485,7 +481,7 @@ impl PreparedReader {
         let newer = head.policy != self.head.policy || head.identity != self.head.identity;
         let certified = self.config.reader.http.is_none()
             && finished.scope.http_key().is_none()
-            && finished.rows_admitted
+            && finished.rows.complete().is_some()
             && finished.scope.identity_for_refresh() == Some(&head.identity);
         if !certified && !newer {
             return;
@@ -494,17 +490,16 @@ impl PreparedReader {
         self.policy = finished.policy;
         self.identity = finished.identity;
         if certified {
-            if newer || !self.rows_admitted || (finished.maps_enabled && !self.maps_enabled) {
+            if newer
+                || self.rows.complete().is_none()
+                || (finished.rows.maps_enabled() && !self.rows.maps_enabled())
+            {
                 self.scope = finished.scope;
-                self.admission = finished.admission;
-                self.rows_admitted = true;
-                self.maps_enabled = finished.maps_enabled;
+                self.rows = finished.rows;
             }
         } else {
             self.scope.refuse();
-            self.admission = Arc::new(Admission::nothing());
-            self.rows_admitted = false;
-            self.maps_enabled = false;
+            self.rows = RowSelection::Pending;
         }
     }
     /// Verify all immutable mirror inputs before advertising warm readiness.
@@ -554,7 +549,7 @@ impl PreparedReader {
         }
         let changed = self.generation_state != GenerationState::Cold;
         self.generation_state = GenerationState::Cold;
-        self.maps_enabled = false;
+        self.rows.disable_maps();
         if self.vector_roots.get().and_then(Option::as_ref).is_some() {
             self.vector_roots = Arc::default();
         }

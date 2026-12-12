@@ -5,7 +5,75 @@ use futures::{
 };
 use std::collections::HashMap;
 
+/// Only a complete mask may be reused across requests or routed through
+/// partition maps. A listing can hydrate its page without building that mask.
+#[derive(Debug)]
+pub(crate) enum RowSelection {
+    Pending,
+    Page(Arc<RowAddrMask>),
+    Complete {
+        admission: Arc<Admission>,
+        // Cached maps may describe different roots or exceed this reader's budget.
+        maps_enabled: bool,
+    },
+}
+
+impl RowSelection {
+    pub(super) fn for_request(&self) -> Self {
+        match self {
+            Self::Complete {
+                admission,
+                maps_enabled,
+            } => Self::Complete {
+                admission: admission.clone(),
+                maps_enabled: *maps_enabled,
+            },
+            Self::Pending | Self::Page(_) => Self::Pending,
+        }
+    }
+
+    pub(crate) fn eligible(&self) -> &Arc<RowAddrMask> {
+        match self {
+            Self::Pending => {
+                static EMPTY: std::sync::LazyLock<Arc<RowAddrMask>> =
+                    std::sync::LazyLock::new(|| Arc::new(RowAddrMask::allow_nothing()));
+                &EMPTY
+            }
+            Self::Page(rows) => rows,
+            Self::Complete { admission, .. } => &admission.eligible,
+        }
+    }
+
+    pub(super) fn complete(&self) -> Option<&Arc<Admission>> {
+        match self {
+            Self::Complete { admission, .. } => Some(admission),
+            Self::Pending | Self::Page(_) => None,
+        }
+    }
+
+    pub(super) fn maps_enabled(&self) -> bool {
+        matches!(
+            self,
+            Self::Complete {
+                maps_enabled: true,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn disable_maps(&mut self) {
+        if let Self::Complete { maps_enabled, .. } = self {
+            *maps_enabled = false;
+        }
+    }
+}
+
 impl PreparedReader {
+    #[cfg(test)]
+    pub(crate) fn admission(&self) -> &Arc<Admission> {
+        self.rows.complete().expect("expected a complete row mask")
+    }
+
     /// `rows`: whether the request takes the row mask of its grant. A count and
     /// a listing read under the permission predicate alone.
     pub(crate) async fn request_prologue(
@@ -23,7 +91,7 @@ impl PreparedReader {
         if self.config.reader.http.is_some() && self.scope.principal().is_none() {
             return Err(AuthorizationUnavailable);
         }
-        if rows && !self.rows_admitted {
+        if rows && self.rows.complete().is_none() {
             self.rebuild_admission()
                 .await
                 .map_err(|_| AuthorizationUnavailable)?;
@@ -39,9 +107,7 @@ impl PreparedReader {
         self.scope.refuse();
         self.current.filter = None;
         self.current.admission_build_us = 0;
-        self.admission = Arc::new(Admission::nothing());
-        self.rows_admitted = false;
-        self.maps_enabled = false;
+        self.rows = RowSelection::Pending;
         self.admission_predicate()?;
         self.scope.admitted(self.head.identity.clone());
         Ok(())
@@ -240,7 +306,7 @@ impl PreparedReader {
         let eligible = Arc::new(RowAddrMask::from_allowed(eligible));
         let admission = Arc::new(Admission {
             eligible,
-            admitted: Some(admitted),
+            admitted,
             unindexed,
             maps: None,
             fallback_probes,
@@ -273,7 +339,10 @@ impl PreparedReader {
     /// that fails or is cancelled leaves none, so Lance's own search under the
     /// permission predicate answers and the next such request walks again.
     pub(super) async fn route(&mut self, telemetry: &mut Telemetry) -> Result<()> {
-        if !self.rows_admitted || self.maps_enabled || !self.preparation_reservation.warm() {
+        if self.rows.complete().is_none()
+            || self.rows.maps_enabled()
+            || !self.preparation_reservation.warm()
+        {
             return Ok(());
         }
         let (stage, before) = (Instant::now(), self.mirror.counters());
@@ -319,7 +388,10 @@ impl PreparedReader {
                     self.shared.indexes.clone(),
                     self.vector_roots.clone(),
                     self.preparation_reservation.clone(),
-                    self.admission.clone(),
+                    self.rows
+                        .complete()
+                        .ok_or(AuthorizationUnavailable)?
+                        .clone(),
                 );
                 let (fallback_probes, admission_cache, flight_key) = (
                     self.fallback_probes,
@@ -404,7 +476,7 @@ impl PreparedReader {
         use lance::cache::DeepSizeOf;
         if !self.preparation_reservation.warm() {
             self.generation_state = GenerationState::Cold;
-            self.maps_enabled = false;
+            self.rows.disable_maps();
             return Ok(false);
         }
         // The files are copied whole first: the roots are opened from them, and
@@ -485,7 +557,7 @@ impl PreparedReader {
                 self.vector_roots = Arc::default();
             }
             self.generation_state = GenerationState::Cold;
-            self.maps_enabled = false;
+            self.rows.disable_maps();
         }
         Ok(warm)
     }
@@ -511,8 +583,8 @@ impl PreparedReader {
     /// content version, not when a subject binds; a count that failed admits no
     /// grant as every document.
     pub(super) async fn every_content_row(&self) -> bool {
-        match self.admission.admitted {
-            Some(admitted) => self.content_rows().await == Some(admitted),
+        match self.rows.complete() {
+            Some(admission) => self.content_rows().await == Some(admission.admitted),
             None => false,
         }
     }
@@ -553,22 +625,20 @@ impl PreparedReader {
     }
 
     fn bind(&mut self, admission: Arc<Admission>) {
-        self.maps_enabled = self.preparation_reservation.warm() && self.maps_match(&admission);
+        let maps_enabled = self.preparation_reservation.warm() && self.maps_match(&admission);
         self.fallback_probes = self.fallback_probes.max(admission.fallback_probes);
-        self.admission = admission;
-        self.rows_admitted = true;
+        self.rows = RowSelection::Complete {
+            admission,
+            maps_enabled,
+        };
     }
 
     /// Admits the rows of a listing's page, which its scan selected under the
     /// permission predicate, unless the mask of the grant is complete: then the
-    /// page is checked against it. The page stays until the next listing, mask
-    /// build or grant; no request that takes the mask reads it (`rows_admitted`).
-    pub(crate) fn admit_page(&mut self, page: RowAddrTreeMap) {
-        if !self.rows_admitted {
-            self.admission = Arc::new(Admission {
-                eligible: Arc::new(RowAddrMask::from_allowed(page)),
-                ..Admission::nothing()
-            });
+    /// page is checked against it.
+    pub(crate) fn admit_page(&mut self, page: impl Iterator<Item = u64>) {
+        if self.rows.complete().is_none() {
+            self.rows = RowSelection::Page(Arc::new(RowAddrMask::from_allowed(page.collect())));
         }
     }
 
@@ -1516,10 +1586,8 @@ impl AuthorizationCacheKey {
 #[derive(Debug)]
 pub(crate) struct Admission {
     pub(crate) eligible: Arc<RowAddrMask>,
-    /// The rows the certified grant admits; none for a listing's page and
-    /// before a binding. Equal to the live rows that hold a document, the grant
-    /// admits every document (`PreparedReader::every_content_row`).
-    pub(crate) admitted: Option<u64>,
+    /// Number of live document rows the certified grant admits.
+    pub(super) admitted: u64,
     /// Eligible rows of fragments outside the vector index coverage.
     pub(super) unindexed: RowAddrTreeMap,
     pub(super) maps: Option<Vec<PartitionMap>>,
@@ -1529,11 +1597,11 @@ impl Admission {
     /// Charged per roaring container on top of the serialized bitmap size.
     pub(super) const CONTAINER_OVERHEAD_BYTES: usize = 128;
 
-    /// Admits nothing; the state of a reader before its first binding.
-    pub(crate) fn nothing() -> Self {
+    #[cfg(test)]
+    pub(super) fn nothing() -> Self {
         Self {
             eligible: Arc::new(RowAddrMask::allow_nothing()),
-            admitted: None,
+            admitted: 0,
             unindexed: RowAddrTreeMap::new(),
             maps: None,
             fallback_probes: 0,

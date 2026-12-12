@@ -25,8 +25,8 @@ match = '^(start before the first commit|readyz before the first commit|query be
 why = "main exits before the first publication; the branch waits for it, answers 503 publication_unavailable meanwhile, then serves (#926)"
 
 [[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=711 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=815 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=791 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=679 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=791 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=783 accounted_bytes=2296 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
 
 [[step]]
 name = "initial"

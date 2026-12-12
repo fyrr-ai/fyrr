@@ -30,8 +30,8 @@ match = '^refused filter \| (status: 503 -> 400|answer\.error: "incompatible_ind
 why = "a time of a year Lance cannot plan is invalid_argument, refused before any read (#399 N129)"
 
 [[expect]]
-match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=711 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=919 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=895 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728")$'
-why = "Admission::eligible is now Arc<RowAddrMask>, reducing size_of::<Admission>() by 24 bytes per cached subject while keeping accounted_bytes identical (#1198)"
+match = '^stop the reader \| messages\[\d+\]: ("authorization_cache subjects=1 estimated_private_bytes=687 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=679 accounted_bytes=2064 capacity_subjects=1024 capacity_bytes=134217728"|"authorization_cache subjects=1 estimated_private_bytes=895 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728" -> "authorization_cache subjects=1 estimated_private_bytes=887 accounted_bytes=2528 capacity_subjects=1024 capacity_bytes=134217728")$'
+why = "A complete admission stores its row count as u64, saving 8 bytes per cached subject. The reservation is unchanged."
 
 [[step]]
 name = "initial"
