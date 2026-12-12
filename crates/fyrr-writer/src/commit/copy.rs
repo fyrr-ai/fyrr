@@ -700,29 +700,8 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
     // retired or a directory published since must stay in force. The copy is
     // writable whether or not the source is frozen.
     let policy = rewritable_policy(from, source_store.as_ref(), &source_root, &head).await?;
-    // Read as the reader reads it, and its text kept: the inputs a copy
-    // carries must be of a form this build knows whole, which the parse that
-    // serves, tolerant of what it does not know, cannot tell.
-    let stored = source_store
-        .get(&Path::from(format!(
-            "{source_root}/{}",
-            head.identity.object
-        )))
-        .await?
-        .bytes()
-        .await?;
-    let unavailable = fyrr_reader::storage::StorageError::AuthorizationUnavailable;
-    if fyrr_core::limits::digest(&stored) != head.identity.digest {
-        return Err(unavailable.into());
-    }
-    let identity: std::sync::Arc<IdentityArtifact> =
-        std::sync::Arc::new(fyrr_reader::storage::parse_stored(&stored, unavailable)?);
-    if !fyrr_core::identity::inputs_known_whole(&stored) {
-        return Err(WriterError::NewerReleaseRequired);
-    }
-    let carried = inputs::carried(&identity)?;
-    let carried =
-        inputs::Carried::checked(from, source_store.as_ref(), &source_root, carried).await?;
+    let (identity, carried) =
+        inputs::read_identity(from, source_store.as_ref(), &source_root, &head).await?;
 
     let source = from
         .with_settings(&policy.settings)
@@ -778,7 +757,7 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         },
     )?;
     let checked = destination.clone();
-    tokio::task::spawn_blocking(move || inputs::supported(&checked))
+    tokio::task::spawn_blocking(move || inputs::supported(checked))
         .await
         .map_err(|_| WriterError::RuntimeUnavailable)??;
     // Sealed objects are opened with the source's key and sealed again with
@@ -793,44 +772,41 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         ..policy
     };
     // The copy's first holder writes above every epoch the source wrote under.
-    let epoch = match &recovery {
-        Some(_) => {
-            let epoch = head
-                .lease
-                .as_ref()
-                .map_or(0, |lease| lease.epoch)
-                .max(carried.epoch());
-            epoch
-                .checked_add(1)
-                .ok_or(WriterError::LeaseEpochOverflow)?;
-            for (_, state) in &cursors {
-                let source_epoch = state.lease.as_ref().map_or(0, |lease| lease.epoch);
-                copied_cursor_epoch(epoch, source_epoch)?;
-            }
-            epoch.max(1)
+    let (epoch, new_identity) = if let Some(recovery) = &recovery {
+        let epoch = head
+            .lease
+            .as_ref()
+            .map_or(0, |lease| lease.epoch)
+            .max(carried.epoch())
+            .max(1);
+        epoch
+            .checked_add(1)
+            .ok_or(WriterError::LeaseEpochOverflow)?;
+        for (_, state) in &cursors {
+            copied_cursor_epoch(epoch, state.lease.as_ref().map_or(0, |lease| lease.epoch))?;
         }
-        None => 1,
-    };
-    let new_identity = match &recovery {
-        Some(recovery) => {
-            let configured = configured_identity(&destination, 1)?;
-            crate::membership::build(
-                &destination,
-                &[],
-                Some(recovery),
-                &new_policy,
-                &[],
-                configured,
-                epoch,
-                None,
-            )
-            .await?
-        }
-        None => IdentityArtifact {
-            schema_version: IDENTITY_CONTRACT_VERSION,
-            generation: 1,
-            ..(*identity).clone()
-        },
+        let configured = configured_identity(&destination, 1)?;
+        let rebuilt = crate::membership::build(
+            &destination,
+            &[],
+            Some(recovery),
+            &new_policy,
+            &[],
+            configured,
+            epoch,
+            None,
+        )
+        .await?;
+        (epoch, rebuilt)
+    } else {
+        (
+            1,
+            IdentityArtifact {
+                schema_version: IDENTITY_CONTRACT_VERSION,
+                generation: 1,
+                ..identity
+            },
+        )
     };
     // A gate that opens at once refers to nothing it carried.
     let carried =
@@ -889,15 +865,16 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
             &new_policy,
         )
         .await?;
+        let holder = format!("copy-{}", created.incarnation);
         if new_identity.recovery.is_some() {
             created.lease = Some(Lease {
-                holder: format!("copy-{}", created.incarnation),
+                holder: holder.clone(),
                 epoch,
                 expires_at: chrono::DateTime::UNIX_EPOCH,
             });
         }
         let lineage = CommitLineage {
-            holder: format!("copy-{}", created.incarnation),
+            holder,
             epoch,
             base_version: cloned.version().version,
             recovery_version: None,
@@ -958,19 +935,12 @@ pub(crate) async fn copy(from: &Config, to: &Config) -> Result<serde_json::Value
         Ok(copied)
     }
     .await;
-    let copied = match result {
-        Ok(copied) => {
-            claim.release().await;
-            copied
-        }
-        Err(error) => {
-            if let Some(keepalive) = keepalive.take() {
-                let _ = keepalive.stop().await;
-            }
-            claim.release().await;
-            return Err(error);
-        }
-    };
+    // On early failure the renewal task may still be running.
+    if let Some(keepalive) = keepalive {
+        let _ = keepalive.stop().await;
+    }
+    claim.release().await;
+    let copied = result?;
     Ok(serde_json::json!({
         "copied": true,
         "namespace": destination.namespace.name,

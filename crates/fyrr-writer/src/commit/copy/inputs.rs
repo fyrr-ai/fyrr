@@ -16,10 +16,35 @@ fn source_of(entry: &str) -> Option<&str> {
     entry.split_once(':').map(|(source, _)| source)
 }
 
+/// Check the original bytes as well as the parsed identity. The serving
+/// parser tolerates unknown fields that the copy could silently discard.
+pub(super) async fn read_identity(
+    from: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<(IdentityArtifact, Carried)> {
+    let stored = store
+        .get(&Path::from(format!("{root}/{}", head.identity.object)))
+        .await?
+        .bytes()
+        .await?;
+    let unavailable = fyrr_reader::storage::StorageError::AuthorizationUnavailable;
+    if fyrr_core::limits::digest(&stored) != head.identity.digest {
+        return Err(unavailable.into());
+    }
+    let identity = fyrr_reader::storage::parse_stored(&stored, unavailable)?;
+    if !fyrr_core::identity::inputs_known_whole(&stored) {
+        return Err(WriterError::NewerReleaseRequired);
+    }
+    let carried = Carried::checked(from, store, root, carried(&identity)?).await?;
+    Ok((identity, carried))
+}
+
 /// The inputs a copy carries: the source's own, or, while its gate is closed,
 /// the ones it carried, a read made again since in place of what it replaced.
 /// A read that found nothing replaces with nothing.
-pub(super) fn carried(identity: &IdentityArtifact) -> Result<Vec<IdentityInput>> {
+fn carried(identity: &IdentityArtifact) -> Result<Vec<IdentityInput>> {
     let inputs = crate::membership::inputs(identity)?;
     let Some(recovery) = identity.closed() else {
         return Ok(inputs.to_vec());
@@ -121,7 +146,7 @@ impl Carried {
     /// Reads every object of `inputs` from the source once, the sealed ones
     /// opened with `from`'s key, and the SCIM state a directory snapshot names,
     /// and checks each against its digest, before the copy writes anything.
-    pub(super) async fn checked(
+    async fn checked(
         from: &Config,
         store: &dyn ObjectStore,
         root: &Path,
@@ -350,8 +375,7 @@ pub(super) async fn row_sources(dataset: &Dataset) -> Result<BTreeSet<String>> {
 /// provider that cannot read them all again after a copy: one without a
 /// permissions read or a listing. Discovers the providers of those sources.
 #[allow(clippy::print_stderr)]
-pub(super) fn supported(to: &Config) -> Result<()> {
-    let mut synced = to.clone();
+pub(super) fn supported(mut synced: Config) -> Result<()> {
     synced
         .sources
         .retain(|source| source.permissions == PermissionsMode::Sync);
