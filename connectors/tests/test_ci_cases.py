@@ -1,7 +1,9 @@
 """The CI ownership guard must not let a test fall out of every row."""
 
+import asyncio
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -185,14 +187,51 @@ def test_shard_rows_partitions_every_row_once_and_balances_load():
         ci_cases.shard_rows(expanded, rows, 4, 3)
 
 
-def test_doctor_prebuilt_accepts_flag_without_rustup():
-    root = Path(__file__).parents[2]
+def test_doctor_prebuilt_accepts_flag_without_rustup(tmp_path):
+    for name in ("scripts", "connectors", "mise.toml"):
+        (tmp_path / name).symlink_to(SCRIPT.parents[1] / name)
+    rustc = tmp_path / "rustc"
+    rustc.write_text("#!/bin/sh\ntouch rustc-called\n")
+    rustc.chmod(0o755)
+    logs = tmp_path / "logs"
     result = subprocess.run(
-        ["bash", "scripts/doctor", "--local", "--prebuilt"],
-        cwd=root,
+        ["bash", "scripts/ci", "--quick", "--prebuilt", "--step=doctor"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "FYRR_CI_REVISION": "test",
+            "FYRR_CI_LOG_DIR": str(logs),
+            "CARGO_HOME": str(tmp_path),
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        },
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Rust toolchain" not in result.stdout
-    assert "doctor: OK" in result.stdout
+    doctor = (logs / "01-doctor.log").read_text()
+    assert "Rust toolchain" not in doctor
+    assert "doctor: OK" in doctor
+    assert not (tmp_path / "rustc-called").exists()
+    assert "commit test  prebuilt" in (logs / "summary.txt").read_text()
+
+
+def test_pool_fails_a_stuck_worker_even_after_libtest_passes(tmp_path, monkeypatch, capsys):
+    # Simulate a worker stuck writing its summary, exiting cleanly on TERM.
+    worker = tmp_path / "mbx"
+    worker.write_text(
+        '#!/bin/sh\ntrap "exit 0" TERM\necho ok example > "$FYRR_CI_LOG_DIR/group.libtest"\n'
+        "sleep 3\n"
+    )
+    worker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("FYRR_CI_TIER", "quick")
+    monkeypatch.setattr(ci_cases, "REPORT_SECONDS", 0.1)
+    monkeypatch.setattr(ci_cases, "WORKER_SECONDS", {"quick": 0.5})
+    cases = {"group/example": {**QUICK, "seconds": 0}}
+    row = {"kind": "rust", "title": "sample", "cases": cases}
+    asyncio.run(ci_cases.pool({"sample": row}, tmp_path, 1, ["sample"]))
+    [result] = json.loads((tmp_path / "sample/cases.json").read_text())
+    assert result["status"] == "FAIL" and "timed out" in result["reason"]
+    progress = capsys.readouterr().err
+    assert "ci-worker sample waiting" in progress and "group/example" in progress
+    assert "timed out" in progress and "worker exit, 0/1 pending" in progress
