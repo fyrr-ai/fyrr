@@ -265,15 +265,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
             }
         }
     }
-    let policy: std::sync::Arc<fyrr_core::publication::PolicyArtifact> =
-        fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.policy,
-        )
-        .await?;
+    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     // The chains the committer walks: the pending count follows them.
     let walked: BTreeSet<_> = unresolved
         .values()
@@ -336,15 +328,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     if !retired_configured.is_empty() {
         warnings.push("retired_source_configured");
     }
-    let identity: std::sync::Arc<fyrr_core::identity::IdentityArtifact> =
-        fyrr_reader::storage::artifact(
-            config,
-            store.as_ref(),
-            &root,
-            &head.incarnation,
-            &head.identity,
-        )
-        .await?;
+    let identity = crate::io::identity_in(config, store.as_ref(), &root, &head).await?;
     let directory = serde_json::json!({"provider":config.identity.directory.provider,"identity_generation":head.identity.generation,"principals":identity.principals.len(),"tokens":identity.tokens.len(),"sync_interval_ms":config.identity.directory.sync_interval.as_millis(),"encrypted_inputs":config.identity.encryption_key.is_some()});
     // The shape of the served version: the data files of its rows and the
     // segments of each index, which the cost of a read and of a commit follows.

@@ -7,7 +7,7 @@ use crate::{commit, lease::LeaseGuard};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::publication::{
-    ContentManifest, ContentPointer, HISTORY_CUT_OBJECT, HistoryCut, PolicyArtifact, ServingHead,
+    ContentManifest, ContentPointer, HISTORY_CUT_OBJECT, HistoryCut, ServingHead,
 };
 use fyrr_reader::storage::{namespace_store, pinned};
 use lance::Dataset;
@@ -317,15 +317,7 @@ pub(super) async fn newest_whole(
 /// The namespace kind is fixed at creation, so the policy of `head` tells a
 /// write API namespace whatever the configuration lists.
 pub(super) async fn restorable(config: &Config, head: &ServingHead) -> Result<()> {
-    let (store, root) = namespace_store(config)?;
-    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy(config, head).await?;
     if policy.settings.namespace.write_api.is_none() || !policy.retired_sources.is_empty() {
         return Err(WriterError::RestoreUnsupported);
     }
@@ -676,15 +668,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let _: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-            &stale_config,
-            store.as_ref(),
-            &ns,
-            &latest.incarnation,
-            &latest.policy,
-        )
-        .await
-        .unwrap();
+        crate::io::policy_in(&stale_config, store.as_ref(), &ns, &latest)
+            .await
+            .unwrap();
         store
             .delete(&Path::from(format!("{ns}/{}", latest.policy.object)))
             .await

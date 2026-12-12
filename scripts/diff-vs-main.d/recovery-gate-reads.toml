@@ -2,11 +2,8 @@
 # permissions are synchronized is published and copied; the copy then reads its
 # permissions, its listing and its members again, and commits after each.
 #
-# Everything on the source namespace, and the copy itself, must be main's. On
-# the copy, main's gate never opens. Here the permissions read, though it
-# changes nothing, reads the copy's identity once (its head says `recovering`)
-# and writes its end envelope; each commit clears what its reads confirmed, and
-# the last opens the gate.
+# Each commit clears the inputs its reads confirmed. The last opens the gate.
+# Require the same storage requests on both sides, including the carried inputs.
 
 [fixture]
 documents = 1
@@ -75,55 +72,3 @@ requests = false
 [[expect]]
 match = '^copy \| report\[0\]: \{"bytes": \d+, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "seconds": [\d.e-]+\}$'
 why = "the bytes of the source's files vary between runs; every other field but the duration is equal"
-
-[[expect]]
-match = '^copy \| (request (PUT ok copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL ok copy:\.namespace-copy\.json: 0 -> 1|GET not_found copy:\.namespace-delete\.json: 0 -> 1|GET not_found copy:head\.json: 1 -> 2)|requests by kind (PUT copy:\.namespace-copy\.json: 0 -> 2|DELETE_CONDITIONAL copy:\.namespace-copy\.json: 0 -> 1|GET copy:\.namespace-delete\.json: 0 -> 1|GET copy:head\.json: 1 -> 2))$'
-why = "copy coordinates the destination prefix with a renewed .namespace-copy.json claim, post-clone head check, final deletion-fence check, and conditional If-Match release (#1207)"
-
-[[expect]]
-match = '^(permissions|listing|members) on the copy \| (request GET not_found|requests by kind GET) (copy:\.namespace-delete\.json: 0 -> 2|\{unresolved\}: 2 -> 0)$'
-why = "the 2 existing GET not_found probes of copy:.namespace-delete.json are now resolved from the copy step's key map instead of {unresolved} (#1207)"
-
-[[expect]]
-match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 15 -> 14|commit \| requests by kind GET dataset\.lance: 86 -> 85)$'
-why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
-
-[[expect]]
-match = '^copy \| request HEAD ok members/incremental-1-\{hex\}\.json: 2 -> 0$'
-why = "copy reads sealed carried inputs with a single bounded GET instead of HEAD before GET (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| request GET ok members/incremental-1-\{hex\}\.json: 2 -> 1$'
-why = "copy reuses verified carried plaintext instead of re-reading source during write (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| request HEAD ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0$'
-why = "copy writes carried inputs directly with PutMode::Create without destination HEAD (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| request GET ok copy:members/incremental-1-\{hex\}\.json: 1 -> 0$'
-why = "copy writes carried inputs directly with PutMode::Create without destination readback (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| requests by kind HEAD members: 2 -> 0$'
-why = "copy reads sealed carried inputs with a single bounded GET instead of HEAD before GET (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| requests by kind GET members: 2 -> 1$'
-why = "copy reuses verified carried plaintext instead of re-reading source during write (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| requests by kind HEAD copy:members: 1 -> 0$'
-why = "copy writes carried inputs directly with PutMode::Create without destination HEAD (#1211)"
-required = true
-
-[[expect]]
-match = '^copy \| requests by kind GET copy:members: 1 -> 0$'
-why = "copy writes carried inputs directly with PutMode::Create without destination readback (#1211)"
-required = true

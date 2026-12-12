@@ -68,7 +68,7 @@ pub(crate) use namespace::sources_allowed;
 pub(crate) use namespace::tests as namespace_tests;
 pub(crate) use namespace::{configured_identity, takes_row_key};
 pub(crate) use namespace::{create, set_read_only};
-pub(crate) use namespace::{create_with, in_use, remove};
+pub(crate) use namespace::{create_with, in_use};
 pub use namespace::{delete, set_read_only_held};
 pub(crate) use namespace::{deleting, fence_of};
 pub(crate) use namespace::{ensure_writable, publish_policy, rewritable_policy};
@@ -233,17 +233,8 @@ async fn tick(
     let head = crate::lease::LeaseGuard::peek(config).await?;
     // Every tick takes the namespace's current settings: a long-running service
     // must not judge batches by the settings of a namespace it served before.
-    let (store, root) = namespace_store(config)?;
     // An idle tick takes the policy this process holds; a commit reads it again.
-    let mut policy: PolicyArtifact = (*fyrr_reader::storage::artifact::<PolicyArtifact>(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?)
-        .clone();
+    let mut policy = (*crate::io::policy(config, &head).await?).clone();
     policy.schema_version = crate::lease::rewritten::<PolicyArtifact>(policy.schema_version)?;
     // What the idle check reads of the log, the drain need not read again.
     let mut read = Read::default();

@@ -5,10 +5,8 @@ use crate::lease::LeaseGuard;
 use crate::{Result, WriterError};
 use fyrr_core::config::{Config, DirectoryProvider};
 use fyrr_core::identity::{IdentityArtifact, IdentityInput, IdentityInputKind, Recovery};
-use fyrr_core::publication::ServingHead;
 use fyrr_reader::storage::namespace_store;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 /// `writer namespace recovery confirm --directory`: the SCIM directory the
 /// identity holds now is the whole of what the identity provider provisioned
@@ -28,7 +26,7 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
     // Recovery only publishes identity (and an empty SCIM directory snapshot),
     // never content, so no background sidecar scan is needed or depended on.
     LeaseGuard::with_unscanned(config, |lease| async move {
-        let mut current = identity(config, &lease.head().await?).await?;
+        let mut current = crate::io::identity(config, &lease.head().await?).await?;
         if !crate::membership::awaited(&current, fyrr_core::identity::RECOVERY_DIRECTORY) {
             return Err(WriterError::RecoveryNotPending);
         }
@@ -36,7 +34,7 @@ pub(crate) async fn confirm_directory(config: &Config) -> Result<serde_json::Val
             None => {
                 let empty = crate::directory_pull::base(config, "scim");
                 crate::directory::publish_read(config, &empty, &lease, None, None).await?;
-                current = identity(config, &lease.head().await?).await?;
+                current = crate::io::identity(config, &lease.head().await?).await?;
             }
             // A SCIM change names SCIM and stores its state with the
             // directory, which a pulled one never holds, whatever it names.
@@ -99,7 +97,7 @@ pub(crate) async fn accept_backup_rights(config: &Config) -> Result<serde_json::
     // Recovery only publishes identity (and an empty SCIM directory snapshot),
     // never content, so no background sidecar scan is needed or depended on.
     LeaseGuard::with_unscanned(config, |lease| async move {
-        let current = identity(config, &lease.head().await?).await?;
+        let current = crate::io::identity(config, &lease.head().await?).await?;
         let gate = current.closed().ok_or(WriterError::RecoveryNotPending)?;
         let inputs = accepted_inputs(crate::membership::inputs(&current)?, gate)?;
         let accepted = Recovery {
@@ -142,19 +140,6 @@ pub(crate) fn accepted_inputs(
     Ok(inputs.iter().chain(kept).cloned().collect())
 }
 
-/// The identity `head` names.
-async fn identity(config: &Config, head: &ServingHead) -> Result<Arc<IdentityArtifact>> {
-    let (store, root) = namespace_store(config)?;
-    Ok(fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.identity,
-    )
-    .await?)
-}
-
 /// The directory input of `identity`, if it holds one.
 fn directory_of(identity: &IdentityArtifact) -> Result<Option<&IdentityInput>> {
     Ok(crate::membership::inputs(identity)?
@@ -177,14 +162,7 @@ async fn publish(
         .generation
         .checked_add(1)
         .ok_or(WriterError::IdentityGenerationOverflow)?;
-    let policy = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     let next = crate::membership::build(
         config,
         inputs,
@@ -339,7 +317,11 @@ mod tests {
                 .unwrap();
 
             // Put a closed recovery gate on identity generation 2 and point head at it.
-            let mut id = identity(&config, &head).await.unwrap().as_ref().clone();
+            let mut id = crate::io::identity(&config, &head)
+                .await
+                .unwrap()
+                .as_ref()
+                .clone();
             id.generation = 2;
             id.inputs = Some(Vec::new());
             id.recovery = Some(Recovery {

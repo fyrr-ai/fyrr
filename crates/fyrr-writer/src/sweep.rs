@@ -232,24 +232,21 @@ async fn look_in(
     // `head.policy` holds the desired indexes and analyzers from schema changes.
     // Skip the policy read when the namespace has no attributes and its policy
     // pointer matches the served manifest (then `manifest.settings` is exact).
-    let settings = if !manifest.settings.namespace.attributes.is_empty()
-        || head.policy != manifest.policy
-    {
-        let policy: std::sync::Arc<PolicyArtifact> =
-            fyrr_reader::storage::artifact(config, store, root, &head.incarnation, &head.policy)
-                .await?;
-        if policy.namespace != *name || policy.generation != head.policy.generation {
-            return Err(WriterError::AuthorizationUnavailable);
-        }
-        if crate::lease::rewritten::<PolicyArtifact>(policy.schema_version).is_err()
-            || policy.settings.namespace.write_api.is_none()
-        {
-            return Ok(Look::NotDue);
-        }
-        Cow::Owned(policy.settings.clone())
-    } else {
-        Cow::Borrowed(&manifest.settings)
-    };
+    let settings =
+        if !manifest.settings.namespace.attributes.is_empty() || head.policy != manifest.policy {
+            let policy = crate::io::policy_in(config, store, root, head).await?;
+            if policy.namespace != *name || policy.generation != head.policy.generation {
+                return Err(WriterError::AuthorizationUnavailable);
+            }
+            if crate::lease::rewritten::<PolicyArtifact>(policy.schema_version).is_err()
+                || policy.settings.namespace.write_api.is_none()
+            {
+                return Ok(Look::NotDue);
+            }
+            Cow::Owned(policy.settings.clone())
+        } else {
+            Cow::Borrowed(&manifest.settings)
+        };
     let Some(config) = config.with_settings(&settings) else {
         return Ok(Look::Unreachable);
     };

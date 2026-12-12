@@ -1,10 +1,46 @@
-//! Bound independent store operations and drain admitted work before releasing authority.
+//! Reads of published generations and bounded storage operations.
 use crate::{Result, WriterError};
 use futures::{StreamExt, stream::FuturesUnordered};
+use fyrr_core::{
+    config::Config,
+    identity::IdentityArtifact,
+    publication::{PolicyArtifact, ServingHead},
+};
+use fyrr_reader::storage::{artifact, namespace_store};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Keep the incarnation and the generation pointer together. Callers preparing
+/// to rewrite a policy still use the uncached read in `rewritable_policy`.
+pub(crate) async fn policy_in(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<Arc<PolicyArtifact>> {
+    Ok(artifact(config, store, root, &head.incarnation, &head.policy).await?)
+}
+
+pub(crate) async fn identity_in(
+    config: &Config,
+    store: &dyn ObjectStore,
+    root: &Path,
+    head: &ServingHead,
+) -> Result<Arc<IdentityArtifact>> {
+    Ok(artifact(config, store, root, &head.incarnation, &head.identity).await?)
+}
+
+pub(crate) async fn policy(config: &Config, head: &ServingHead) -> Result<Arc<PolicyArtifact>> {
+    let (store, root) = namespace_store(config)?;
+    policy_in(config, store.as_ref(), &root, head).await
+}
+
+pub(crate) async fn identity(config: &Config, head: &ServingHead) -> Result<Arc<IdentityArtifact>> {
+    let (store, root) = namespace_store(config)?;
+    identity_in(config, store.as_ref(), &root, head).await
+}
 
 pub(crate) const CONCURRENCY: usize = 8;
 /// The objects a caller deletes between two checks of its lease, fence or head:
@@ -53,6 +89,13 @@ pub(crate) async fn delete_all(
     Ok(gone)
 }
 
+pub(crate) async fn remove(store: &dyn ObjectStore, path: &Path) -> Result<()> {
+    match store.delete(path).await {
+        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(_) => Err(WriterError::StorageUnavailable),
+    }
+}
+
 /// Deletes `paths` one request each, [`CONCURRENCY`] at a time as [`bounded`]
 /// runs them, each after a check of `lease`: once the lease is lost no delete
 /// starts, and after a failure the admitted ones still finish. One that is not
@@ -64,7 +107,7 @@ pub(crate) async fn delete_held(
 ) -> Result<usize> {
     let gone = bounded(paths, |path| async move {
         lease.check().await?;
-        crate::commit::remove(store, &path).await
+        remove(store, &path).await
     })
     .await?;
     Ok(gone.len())

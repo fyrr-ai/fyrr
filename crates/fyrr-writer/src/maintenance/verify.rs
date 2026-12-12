@@ -6,7 +6,7 @@ use crate::apply;
 use arrow_array::{Array, FixedSizeListArray, ListArray, RecordBatch};
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
-use fyrr_core::publication::{ContentManifest, PolicyArtifact};
+use fyrr_core::publication::ContentManifest;
 use fyrr_reader::storage::{namespace_store, pinned, read_contract};
 use object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,14 +29,7 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
     )
     .await?;
     // The same check as the reader's: the publication matches the namespace's settings.
-    let policy: std::sync::Arc<PolicyArtifact> = fyrr_reader::storage::artifact(
-        config,
-        store.as_ref(),
-        &root,
-        &head.incarnation,
-        &head.policy,
-    )
-    .await?;
+    let policy = crate::io::policy_in(config, store.as_ref(), &root, &head).await?;
     if policy.namespace != config.namespace.name || policy.generation != head.policy.generation {
         return Err(WriterError::AuthorizationUnavailable);
     }
