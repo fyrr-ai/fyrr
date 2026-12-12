@@ -109,7 +109,8 @@ impl PreparedReader {
         self.current.filter = None;
         self.current.admission_build_us = 0;
         self.rows = RowSelection::Pending;
-        self.admission_predicate()?;
+        // Certify the principal even on a cache hit. Only a scan needs SQL.
+        self.check_principal()?;
         self.scope.admitted(self.head.identity.clone());
         Ok(())
     }
@@ -123,96 +124,75 @@ impl PreparedReader {
         // selected, and the next request that takes rows builds the mask again.
         self.grant()?;
         let build_started = Instant::now();
-        let key = self.cache_key()?;
-        let mut stale = None;
-        let existing = {
-            let mut cache = self
-                .namespace
-                .admission_cache
-                .lock()
-                .map_err(|_| AuthorizationUnavailable)?;
-            if let Some(entry) = cache.get(&key) {
-                ExistingFlight::Cached(entry.admission.clone())
-            } else if let Some(shared) =
-                cache
-                    .admission_flights
-                    .join(&key, Result::is_err, &mut stale)
-            {
-                ExistingFlight::Wait(shared)
-            } else {
-                ExistingFlight::Miss
-            }
+        let (admission, built) = match self.admission_plan()? {
+            AdmissionPlan::Cached(admission) => (admission, false),
+            AdmissionPlan::Wait(shared) => (shared.await?, true),
         };
-        drop(stale);
-        let shared = match existing {
-            ExistingFlight::Cached(admission) => {
-                self.bind(admission);
-                self.settle_once().await;
-                return Ok(());
-            }
-            ExistingFlight::Wait(shared) => shared,
-            ExistingFlight::Miss => {
-                let predicate = Self::predicate(
-                    &self.config,
-                    &self.identity,
-                    &self.policy,
-                    self.scope.principal(),
-                )?;
-                let flight_mirror = self.mirror.for_current_request();
-                let mut stale = None;
-                let plan = {
-                    let mut cache = self
-                        .namespace
-                        .admission_cache
-                        .lock()
-                        .map_err(|_| AuthorizationUnavailable)?;
-                    if let Some(entry) = cache.get(&key) {
-                        Ok(entry.admission.clone())
-                    } else {
-                        Err(cache.admission_flights.join_or_start(
-                            &key,
-                            Result::is_err,
-                            &mut stale,
-                            |id| {
-                                let publication = &self.generation.publication;
-                                Self::build_admission_flight(
-                                    publication.unmirrored.clone(),
-                                    flight_mirror,
-                                    publication.mirror_pin.clone(),
-                                    publication.indexes.clone(),
-                                    self.policy.clone(),
-                                    predicate,
-                                    self.fallback_probes,
-                                    FlightGuard::new(
-                                        self.namespace.admission_cache.clone(),
-                                        key.clone(),
-                                        id,
-                                        FlightKind::Admission,
-                                    ),
-                                    #[cfg(test)]
-                                    self.test_hooks.clone(),
-                                )
-                                .boxed()
-                            },
-                        ))
-                    }
-                };
-                drop(stale);
-                match plan {
-                    Ok(admission) => {
-                        self.bind(admission);
-                        self.settle_once().await;
-                        return Ok(());
-                    }
-                    Err(shared) => shared,
-                }
-            }
-        };
-        let admission = shared.await?;
         self.bind(admission);
         self.settle_once().await;
-        self.current.admission_build_us = micros(build_started.elapsed());
+        if built {
+            self.current.admission_build_us = micros(build_started.elapsed());
+        }
         Ok(())
+    }
+
+    fn admission_plan(&self) -> Result<AdmissionPlan<AdmissionResult>> {
+        let key = self.cache_key()?;
+        // Declare stale handles before the guard so they drop after unlocking.
+        let mut stale = None;
+        {
+            let mut cache = self.lock_admissions()?;
+            if let Some(entry) = cache.get(&key) {
+                return Ok(AdmissionPlan::Cached(entry.admission.clone()));
+            }
+            if let Some(shared) = cache
+                .admission_flights
+                .join(&key, Result::is_err, &mut stale)
+            {
+                return Ok(AdmissionPlan::Wait(shared));
+            }
+        }
+        drop(stale);
+
+        // Prepare the scan outside the mutex, then recheck for a worker
+        // that finished or started one in the meantime.
+        let predicate = Self::predicate(
+            &self.config,
+            &self.identity,
+            &self.policy,
+            self.scope.principal(),
+        )?;
+        let flight_mirror = self.mirror.for_current_request();
+        let mut stale = None;
+        let mut cache = self.lock_admissions()?;
+        if let Some(entry) = cache.get(&key) {
+            return Ok(AdmissionPlan::Cached(entry.admission.clone()));
+        }
+        let shared =
+            cache
+                .admission_flights
+                .join_or_start(&key, Result::is_err, &mut stale, |id| {
+                    let publication = &self.generation.publication;
+                    Self::build_admission_flight(
+                        publication.unmirrored.clone(),
+                        flight_mirror,
+                        publication.mirror_pin.clone(),
+                        publication.indexes.clone(),
+                        self.policy.clone(),
+                        predicate,
+                        self.fallback_probes,
+                        FlightGuard::new(
+                            self.namespace.admission_cache.clone(),
+                            key.clone(),
+                            id,
+                            FlightKind::Admission,
+                        ),
+                        #[cfg(test)]
+                        self.test_hooks.clone(),
+                    )
+                    .boxed()
+                });
+        Ok(AdmissionPlan::Wait(shared))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -226,7 +206,7 @@ impl PreparedReader {
         fallback_probes: usize,
         guard: FlightGuard,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
-    ) -> Result<Arc<Admission>> {
+    ) -> AdmissionResult {
         let dataset = unmirrored
             .with_object_store_wrappers([Arc::new(flight_mirror) as Arc<dyn WrappingObjectStore>]);
         let started = Instant::now();
@@ -329,18 +309,14 @@ impl PreparedReader {
         let roots_elapsed = roots_started.elapsed();
         let mut stale = None;
         let plan = {
-            let mut cache = self
-                .namespace
-                .admission_cache
-                .lock()
-                .map_err(|_| AuthorizationUnavailable)?;
+            let mut cache = self.lock_admissions()?;
             if let Some(entry) = cache.get(&key)
                 && self.maps_match(&entry.admission)
             {
-                Ok(entry.admission.clone())
+                AdmissionPlan::Cached(entry.admission.clone())
             } else {
                 let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
-                Err(cache.route_flights.join_or_start(
+                AdmissionPlan::Wait(cache.route_flights.join_or_start(
                     &key,
                     |result| result.outcome.is_err(),
                     &mut stale,
@@ -374,11 +350,11 @@ impl PreparedReader {
         };
         drop(stale);
         match plan {
-            Ok(admission) => {
+            AdmissionPlan::Cached(admission) => {
                 self.bind(admission);
                 self.stage(telemetry, "admission", stage, before);
             }
-            Err(shared) => {
+            AdmissionPlan::Wait(shared) => {
                 let result = shared.await;
                 self.fallback_probes = self.fallback_probes.max(result.fallback_probes);
                 self.stage(telemetry, "admission", stage, before);
@@ -539,9 +515,7 @@ impl PreparedReader {
                 let (incarnation, version) =
                     (&self.manifest.incarnation, self.manifest.lance_version);
                 let kept = self
-                    .namespace
-                    .admission_cache
-                    .lock()
+                    .lock_admissions()
                     .ok()
                     .map(|mut cache| cache.content_rows(incarnation, version));
                 match kept {
@@ -552,12 +526,16 @@ impl PreparedReader {
             .await
     }
 
-    fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
-        Ok(self
-            .namespace
+    fn lock_admissions(&self) -> Result<std::sync::MutexGuard<'_, AuthorizationCache>> {
+        self.namespace
             .admission_cache
             .lock()
-            .map_err(|_| AuthorizationUnavailable)?
+            .map_err(|_| AuthorizationUnavailable)
+    }
+
+    fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
+        Ok(self
+            .lock_admissions()?
             .get(key)
             .map(|entry| entry.admission.clone()))
     }
@@ -1166,15 +1144,21 @@ impl PreparedReader {
             return Err(StorageUnavailable);
         }
         if self.config.reader.http.is_none() || self.scope.principal().is_some() {
-            Self::principal_tokens(
-                &self.config,
-                &self.identity,
-                &self.policy,
-                self.scope.principal(),
-            )?;
+            self.check_principal()?;
         }
         Ok(())
     }
+
+    fn check_principal(&self) -> Result<()> {
+        Self::principal_tokens(
+            &self.config,
+            &self.identity,
+            &self.policy,
+            self.scope.principal(),
+        )
+        .map(|_| ())
+    }
+
     pub(crate) fn admission_predicate(&self) -> Result<String> {
         let predicate = Self::predicate(
             &self.config,
@@ -1366,14 +1350,7 @@ impl PreparedReader {
                 // A principal belongs to the artifact that resolved it. A fresh
                 // request resolves its binding again in bind_subject; an older
                 // admission must never rebuild under the newer generation.
-                let removed = {
-                    let mut cache = self
-                        .namespace
-                        .admission_cache
-                        .lock()
-                        .map_err(|_| AuthorizationUnavailable)?;
-                    cache.remove_subject(subject)
-                };
+                let removed = self.lock_admissions()?.remove_subject(subject);
                 drop(removed);
             }
             self.identity = self
@@ -1666,10 +1643,12 @@ impl<T: Clone + Send + 'static> FlightTable<T> {
     }
 }
 
-enum ExistingFlight<T> {
+type AdmissionResult = Result<Arc<Admission>>;
+
+/// Both the row scan and the routing walk can reuse a cached admission.
+enum AdmissionPlan<T> {
     Cached(Arc<Admission>),
     Wait(SharedFlight<T>),
-    Miss,
 }
 
 #[derive(Clone, Copy)]
@@ -1709,7 +1688,7 @@ impl FlightGuard {
     }
     /// Publish the admission and retire exactly this flight under one lock.
     /// Drop any evicted entries after releasing the cache.
-    pub(super) fn keep(mut self, admission: Arc<Admission>) -> Result<Arc<Admission>> {
+    pub(super) fn keep(mut self, admission: Arc<Admission>) -> AdmissionResult {
         let key = self.key.as_ref().expect("active flight");
         let incoming = key.memory_bound() + admission.memory_bound();
         let estimated = entry_estimated_bytes(key, &admission);
@@ -1774,7 +1753,7 @@ pub(crate) struct AuthorizationCache {
     residents: Lru<Arc<AuthorizationCacheKey>, Resident>,
     /// Running sum of `entry_estimated_bytes` over all resident entries.
     total_estimated_bytes: usize,
-    pub(super) admission_flights: FlightTable<Result<Arc<Admission>>>,
+    pub(super) admission_flights: FlightTable<AdmissionResult>,
     pub(super) route_flights: FlightTable<RouteResult>,
     /// The live rows of one content version of one namespace incarnation that
     /// hold a document, not a state marker; counted once per version
