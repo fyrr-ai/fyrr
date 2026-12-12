@@ -140,6 +140,19 @@ impl HeldKeycloak {
         assert!(!wait.timed_out(), "{} Keycloak requests", state.0);
     }
 
+    /// Points the directory of `config` at this Keycloak, its token in
+    /// `KEYCLOAK_TOKEN`.
+    fn configure(&self, config: &Path) {
+        let text = std::fs::read_to_string(config).unwrap()
+            + &format!(
+                "\n[identity.directory]\nprovider = 'keycloak'\nendpoint = '{}'\nrealm = 'held'\n\
+                 verified_domains = ['example.test']\ncredentials = {{ env = 'KEYCLOAK_TOKEN' }}\n\
+                 sync_interval = '15m'\n",
+                self.endpoint
+            );
+        std::fs::write(config, text).unwrap();
+    }
+
     fn open(&self, open: bool) {
         let (lock, changed) = &*self.state;
         lock.lock().unwrap().1 = open;
@@ -158,14 +171,7 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
     let address = free_address();
     configure(&config, &address, "open = true");
     let keycloak = HeldKeycloak::start();
-    let text = std::fs::read_to_string(&config).unwrap()
-        + &format!(
-            "\n[identity.directory]\nprovider = 'keycloak'\nendpoint = '{}'\nrealm = 'held'\n\
-             verified_domains = ['example.test']\ncredentials = {{ env = 'KEYCLOAK_TOKEN' }}\n\
-             sync_interval = '15m'\n",
-            keycloak.endpoint
-        );
-    std::fs::write(&config, text).unwrap();
+    keycloak.configure(&config);
     success(&config, &["writer", "namespace", "create"]);
     let token = [("KEYCLOAK_TOKEN", "held-fixture-token")];
     // The first tick of the directory timer starts a pull, which waits for Keycloak.
@@ -183,6 +189,45 @@ async fn identity_write_api_a_stop_ends_a_directory_pull_and_frees_the_lease_on_
         .expect("the stopped pull released the lease");
     lease.release().await.unwrap();
     keycloak.open(true);
+    drop(writer);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A directory pull that Keycloak answers with a 5xx on every try is logged
+/// with its code, as a client sees it, and the closed cause: a bad credential
+/// or a malformed answer would log the same code.
+#[tokio::test]
+#[ignore = "real writer on local storage; scripts/ci"]
+async fn identity_write_api_a_failed_directory_pull_logs_its_cause_on_storage() {
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "open = true");
+    let keycloak = HeldKeycloak::start();
+    keycloak.open(true);
+    keycloak.configure(&config);
+    success(&config, &["writer", "namespace", "create"]);
+    let token = [("KEYCLOAK_TOKEN", "held-fixture-token")];
+    // The first tick of the directory timer starts a pull; every try fails.
+    let mut writer = Writer::start_with(&config, &root, address, &token).await;
+    let expected = "writer_service event=directory_pull_failed code=directory_pull_failed \
+                    cause=retries_exhausted\n";
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let log = loop {
+        let log = std::fs::read_to_string(root.join("service.stderr")).unwrap_or_default();
+        if log.contains(expected) || std::time::Instant::now() > deadline {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(log.contains(expected), "{log}");
+    assert!(!log.contains("held-fixture-token"), "{log}");
+    // The first request and its three retries.
+    keycloak.arrived(4);
+    Command::new("kill")
+        .args(["-TERM", &writer.child.id().to_string()])
+        .status()
+        .unwrap();
+    exits(&mut writer, Duration::from_secs(60)).await;
     drop(writer);
     std::fs::remove_dir_all(root).unwrap();
 }
