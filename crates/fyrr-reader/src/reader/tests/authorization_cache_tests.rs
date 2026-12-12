@@ -975,11 +975,11 @@ async fn maps_come_with_the_first_dense_search(
         attrib_reader.request(),
     );
     worker_a.bind_subject(subject, true).await.unwrap();
-    worker_a.route(&mut Telemetry::default()).await.unwrap();
+    worker_a.route().await.unwrap();
     worker_b.bind_subject(subject, true).await.unwrap();
-    worker_b.route(&mut Telemetry::default()).await.unwrap();
+    worker_b.route().await.unwrap();
     worker_c.bind_subject(subject, true).await.unwrap();
-    worker_c.route(&mut Telemetry::default()).await.unwrap();
+    worker_c.route().await.unwrap();
     assert!(worker_b.rows.maps_enabled() && worker_c.rows.maps_enabled());
     let a_before = worker_a.mirror.counters();
     let totals_before_b = attrib_reader.mirror.totals();
