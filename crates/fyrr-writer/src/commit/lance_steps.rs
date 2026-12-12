@@ -8,6 +8,7 @@ use fyrr_core::publication::*;
 use lance::Dataset;
 use lance::dataset::transaction::Operation;
 use lance_index::IndexType;
+use object_store::ObjectStoreExt;
 use std::sync::Arc;
 
 pub(crate) async fn apply_staged(
@@ -62,17 +63,59 @@ pub(crate) async fn apply_staged(
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
     };
+    let read = Arc::new(dataset.clone());
+    let e_tag = read.manifest_location().e_tag.clone();
+    let params = e_tag.is_none().then(|| store_params(config)).transpose()?;
     *dataset = native_step(
         lease,
-        Dataset::commit(
-            fyrr_reader::storage::dataset_uri(config).as_str(),
-            operation,
-            Some(before),
-            Some(store_params(config)?),
-            None,
-            dataset.session(),
-            false,
-        ),
+        async {
+            // Main's commit from the URI opened the latest version first, which
+            // failed a commit whose read version is gone (the namespace deleted,
+            // or written again with fewer versions) as not found before it
+            // wrote anything. Onto the handle in hand, with its store and
+            // commit handler, Lance still lists the versions after `before`
+            // and resolves conflicts with them, but builds on the handle's
+            // manifest: one HEAD of that manifest keeps the failure, and a
+            // different ETag there (the namespace re-created over the same
+            // path) fails it too rather than publish the old fragments. A
+            // handle without an ETag commits as on main.
+            let Some(e_tag) = e_tag else {
+                return Dataset::commit(
+                    fyrr_reader::storage::dataset_uri(config).as_str(),
+                    operation,
+                    Some(before),
+                    params,
+                    None,
+                    read.session(),
+                    false,
+                )
+                .await;
+            };
+            let path = &read.manifest_location().path;
+            let meta = read
+                .object_store(None)
+                .await?
+                .inner
+                .head(path)
+                .await
+                .map_err(lance::Error::from)?;
+            if meta.e_tag.as_deref() != Some(e_tag.as_str()) {
+                return Err(lance::Error::from(object_store::Error::NotFound {
+                    path: path.to_string(),
+                    source: "the read version's manifest was replaced".into(),
+                }));
+            }
+            Dataset::commit(
+                read.clone(),
+                operation,
+                Some(before),
+                None,
+                None,
+                read.session(),
+                false,
+            )
+            .await
+        },
         WriterError::NativeUpdateFailed,
     )
     .await?;
@@ -269,9 +312,26 @@ mod tests {
         )
         .unwrap();
         let uri = fyrr_reader::storage::dataset_uri(&config);
-        let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], schema.clone()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        // New rows staged while the dataset existed, then the dataset deleted:
+        // the commit of only new fragments stages nothing that reads it.
+        let staged = lance::dataset::InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&lance::dataset::WriteParams {
+                mode: lance::dataset::WriteMode::Append,
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch.clone()])
             .await
             .unwrap();
+        let Operation::Append { fragments } = staged.operation else {
+            unreachable!("a staged insert is an Append");
+        };
         std::fs::remove_dir_all(root.join("namespaces/lance-not-found/dataset.lance")).unwrap();
         let mut lineage = crate::maintenance::lineage(&lease, &lease.head().await.unwrap());
         let err = apply_staged(
@@ -285,6 +345,50 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        let err = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            Vec::new(),
+            fragments.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        assert!(
+            !root
+                .join("namespaces/lance-not-found/dataset.lance/_versions")
+                .exists(),
+            "a commit onto a deleted dataset writes no version"
+        );
+        // The dataset written again over the same manifest path: the handle's
+        // manifest is not the one there now, so the commit fails before it
+        // writes instead of publishing the old handle's fragments.
+        Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), &uri, None)
+            .await
+            .unwrap();
+        let err = apply_staged(
+            &config,
+            &mut dataset,
+            &lease,
+            &mut lineage,
+            Vec::new(),
+            fragments,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, WriterError::Storage(crate::StorageCause::NotFound));
+        assert_eq!(
+            Dataset::open(&uri)
+                .await
+                .unwrap()
+                .latest_version_id()
+                .await
+                .unwrap(),
+            1,
+            "a commit onto a re-created dataset writes no version"
+        );
         lease.release().await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
