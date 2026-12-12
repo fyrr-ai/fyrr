@@ -2279,10 +2279,10 @@ async fn synthetic_reader_in(
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     PreparedReader {
         test_hooks: Arc::default(),
-        stage_trace: None,
+        current: RequestState::default(),
+        shared: PublicationResources::new(dataset.clone(), indexes, mirror_pin, native_session),
         config: config.clone(),
         process_config: config.clone(),
-        unmirrored: Arc::clone(&dataset),
         dataset,
         manifest,
         head,
@@ -2293,21 +2293,14 @@ async fn synthetic_reader_in(
         identity_cache: Default::default(),
         scope: scope::RequestScope::new(false),
         admission_cache: Arc::default(),
-        admission_build_us: 0,
         admission: Arc::new(Admission::nothing()),
         rows_admitted: true,
         maps_enabled: false,
-        indexes,
         fallback_probes: 0,
         vector_roots: Arc::default(),
-        content_rows: Default::default(),
-        fts_indexes: Arc::default(),
-        tokenizers: Arc::default(),
         mirror,
-        mirror_pin,
         generation_state: GenerationState::WarmReady,
         generation_id: Arc::new(()),
-        native_session,
         preparation_budget,
         preparation_reservation,
         reranker: None,
@@ -2315,11 +2308,6 @@ async fn synthetic_reader_in(
         control_store: store.clone(),
         control_backend: store,
         control_root: Path::default(),
-        filter_selection: None,
-        response_claim: None,
-        execution_slot: None,
-        copy_claim: None,
-        request_grant: None,
     }
 }
 
@@ -2545,16 +2533,16 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
         .await
         .unwrap();
-    assert_eq!(reader.fts_indexes.opens(), 0);
+    assert_eq!(reader.shared.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    assert!(reader.filter_selection.as_ref().unwrap().masked);
+    assert!(reader.current.filter.as_ref().unwrap().masked);
 
     // Non-empty admission with an empty filter selection also short-circuits.
     reader.admission = Arc::new(Admission {
         eligible: Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0, 1]))),
         ..Admission::nothing()
     });
-    reader.filter_selection = Some(FilterSelection {
+    reader.current.filter = Some(FilterSelection {
         predicate: "plain = 'none'".into(),
         eligible: Arc::new(RowAddrMask::allow_nothing()),
         masked: false,
@@ -2563,16 +2551,16 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .apply_contains(Some(&[cond("tags", Some("alpha"))]), Some(&phrase))
         .await
         .unwrap();
-    assert_eq!(reader.fts_indexes.opens(), 0);
+    assert_eq!(reader.shared.fts_indexes.opens(), 0);
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    let selection = reader.filter_selection.as_ref().unwrap();
+    let selection = reader.current.filter.as_ref().unwrap();
     assert!(selection.masked);
     assert_eq!(selection.predicate, "plain = 'none'");
 
     // When an intermediate `contains` narrows the mask to 0 rows, later
     // `contains` and `phrase` conditions short-circuit without opening their indexes.
     reader.preparation_budget = contains_pool(32 << 20);
-    reader.filter_selection = None;
+    reader.current.filter = None;
     reader
         .apply_contains(
             Some(&[cond("tags", Some("missing")), cond("other", Some("alpha"))]),
@@ -2581,16 +2569,16 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         .await
         .unwrap();
     assert_eq!(reader.selected_rows().max_len(), Some(0));
-    assert!(reader.filter_selection.as_ref().unwrap().masked);
+    assert!(reader.current.filter.as_ref().unwrap().masked);
     assert_eq!(
-        reader.fts_indexes.opens(),
+        reader.shared.fts_indexes.opens(),
         1,
         "only `tags` opened before intermediate empty mask short-circuited"
     );
 
     // Repeated `contains` and `phrase` calls reuse cached stats (one open per index).
     for _ in 0..2 {
-        reader.filter_selection = None;
+        reader.current.filter = None;
         reader
             .apply_contains(
                 Some(&[cond("tags", Some("alpha")), cond("tags", Some("alpha"))]),
@@ -2602,7 +2590,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         assert!(reader.selected_rows().selected(0));
     }
     assert_eq!(
-        reader.fts_indexes.opens(),
+        reader.shared.fts_indexes.opens(),
         2,
         "`tags` reused from earlier open and `searchable_text` opened once"
     );

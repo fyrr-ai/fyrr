@@ -14,21 +14,22 @@ impl PreparedReader {
     /// the composed order (`[source, root, record]`) for tests.
     #[cfg(test)]
     pub(crate) fn record_stages(&mut self) {
-        self.stage_trace = Some(serde_json::Value::Null);
+        self.current.stage_trace = Some(serde_json::Value::Null);
     }
     /// The stage keys recorded since `record_stages`; stops recording.
     #[cfg(test)]
     pub(crate) fn take_stages(&mut self) -> Option<serde_json::Value> {
-        self.stage_trace.take()
+        self.current.stage_trace.take()
     }
     #[cfg(test)]
     fn trace_stages(&mut self, trace: impl FnOnce(&mut serde_json::Value)) {
-        if let Some(stages) = &mut self.stage_trace {
+        if let Some(stages) = &mut self.current.stage_trace {
             trace(stages);
         }
     }
     pub(crate) fn selected_rows(&self) -> &Arc<RowAddrMask> {
-        self.filter_selection
+        self.current
+            .filter
             .as_ref()
             .map_or(&self.admission.eligible, |filter| &filter.eligible)
     }
@@ -37,7 +38,8 @@ impl PreparedReader {
     }
     /// The SQL of the request: the grant's `authorization` and the filter.
     fn with_request_filter(&self, authorization: &str) -> String {
-        self.filter_selection
+        self.current
+            .filter
             .as_ref()
             .map_or(authorization.to_owned(), |filter| {
                 format!("({authorization}) AND ({})", filter.predicate)
@@ -74,7 +76,7 @@ impl PreparedReader {
         let embedding_deadline = deadline
             - std::time::Duration::from_millis(50)
                 .min(deadline.saturating_duration_since(Instant::now()) / 10);
-        self.response_claim = None;
+        self.current.response_claim = None;
         let outcome = self
             .search_admitted(args, &queries, embedding_deadline, telemetry, completion)
             .await;
@@ -162,7 +164,7 @@ impl PreparedReader {
         let predicate = self.with_request_filter(&authorization);
         // The request's SQL and the grant's, where the text lane needs SQL.
         let lexical_predicates =
-            Self::fts_requires_sql_prefilter(&self.dataset, &self.indexes, &text)
+            Self::fts_requires_sql_prefilter(&self.dataset, &self.shared.indexes, &text)
                 .then_some((predicate.as_str(), authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
@@ -181,7 +183,7 @@ impl PreparedReader {
         }
         // Reserve added batch scratch from the same pool as serving generations.
         // Default requests retain their existing claims and executable path.
-        self.response_claim =
+        self.current.response_claim =
             if args.search.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
                 let attribute = args.search.vector_attribute.as_deref();
                 Some(self.batch_claim(
@@ -213,7 +215,7 @@ impl PreparedReader {
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
         let (lexical, dense) = {
-            let slot = self.execution_slot.as_deref().filter(|_| waiting);
+            let slot = self.current.execution_slot.as_deref().filter(|_| waiting);
             let mut lexical =
                 std::pin::pin!(self.lexical_batch(args, queries, lexical_predicates, &text));
             let embed = self.embed_batch(args, queries, embedding_deadline, &runtime, &mut vectors);
@@ -309,7 +311,7 @@ impl PreparedReader {
         mut telemetry: Telemetry,
     ) -> Result<SearchOutput> {
         self.authorization()?;
-        self.filter_selection = None;
+        self.current.filter = None;
         // An unknown field or a mistyped value is refused even when nothing
         // matches, before any scan. Each filter is compiled once.
         let compile =
@@ -390,7 +392,7 @@ impl PreparedReader {
         if args.members.fusion.is_some() {
             documents = documents.min(args.effective_limit() as usize);
         }
-        self.response_claim = Some(self.batch_claim(arms.len(), documents, rescored)?);
+        self.current.response_claim = Some(self.batch_claim(arms.len(), documents, rescored)?);
         let runtime = self.query_embeddings.clone();
         let texts: Vec<&str> = arms
             .iter()
@@ -401,6 +403,7 @@ impl PreparedReader {
         // A request waiting for the provider gives its slot to another and keeps
         // its publication pin and its claim.
         let slot = self
+            .current
             .execution_slot
             .clone()
             .filter(|_| self.config.embedding.reader_live)
@@ -424,7 +427,7 @@ impl PreparedReader {
         let mut ranked = vec![Vec::new(); subs.len()];
         let mut embedding_failed = false;
         for (index, sub) in arms {
-            self.filter_selection = filters[index].as_ref().and_then(|sql| masks[sql].clone());
+            self.current.filter = filters[index].as_ref().and_then(|sql| masks[sql].clone());
             let vector = match sub.dense_key() {
                 Some(key) => Ok(Arc::<[f32]>::from(key.as_ref())),
                 None => embedded
@@ -449,7 +452,7 @@ impl PreparedReader {
                 let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
                 let prefilter = Self::fts_requires_sql_prefilter(
                     &self.dataset,
-                    &self.indexes,
+                    &self.shared.indexes,
                     &TextMatch::default(),
                 );
                 let lexical_lane = async {
@@ -524,7 +527,7 @@ impl PreparedReader {
         }
         // Every row was admitted by the caller's permissions and its own
         // sub-query's filter; reranking and hydration check the permissions again.
-        self.filter_selection = None;
+        self.current.filter = None;
         drop(masks);
         drop(mask_claims);
         let mut degraded = if embedding_failed {
@@ -773,7 +776,7 @@ impl PreparedReader {
                 && query_index == *completion_query
                 && completion.is_none()
                 // The recall reference scans by SQL, which `contains` is not.
-                && self.filter_selection.as_ref().is_none_or(|f| !f.masked)
+                && self.current.filter.as_ref().is_none_or(|f| !f.masked)
                 // The recall reference searches the built-in vector.
                 && args.search.vector_attribute.is_none()
             {

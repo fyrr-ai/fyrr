@@ -979,7 +979,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     // Fuzzy search opens via Lance's session index cache and rebinds to each
     // worker's mirror: worker B's fuzzy I/O never credits worker A's counters,
     // and FtsIndexCache pins no InvertedIndex handles outside Lance's cache.
-    assert_eq!(reader.fts_indexes.opens(), 0);
+    assert_eq!(reader.shared.fts_indexes.opens(), 0);
     let mut worker_a = reader.request();
     let mut worker_b = reader.request();
     worker_a

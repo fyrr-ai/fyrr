@@ -694,7 +694,7 @@ impl Scheduler {
             };
             job.recall_query_index = query_index;
             let mut reader = template.request();
-            reader.copy_claim = Some(Arc::new(copy));
+            reader.current.copy_claim = Some(Arc::new(copy));
             #[cfg(test)]
             let hooks = {
                 // Every copy alive holds one of the permits, this one's too.
@@ -703,7 +703,7 @@ impl Scheduler {
                     .fetch_max(live, std::sync::atomic::Ordering::SeqCst);
                 self.context.test_hooks.clone()
             };
-            reader.execution_slot = Some(ExecutionSlot::new(
+            reader.current.execution_slot = Some(ExecutionSlot::new(
                 self.native_slots.clone(),
                 self.released.clone(),
                 permit,
@@ -715,7 +715,7 @@ impl Scheduler {
                 authorization_build_us: 0,
             };
             job.timing.cancelled = CancellationToken::new();
-            let pin = reader.mirror_pin.request();
+            let pin = reader.shared.mirror_pin.request();
             // A request does CPU work (decoding, scoring, excerpts) between
             // its awaits. Polled on a blocking thread of its own, which
             // `blocking_thread_limit` reserves, it keeps that work off the
@@ -750,11 +750,11 @@ impl Scheduler {
                             if code == DeadlineExceeded {
                                 clean_up(&mut reader).await;
                             }
-                            reader.execution_slot.take();
+                            reader.current.execution_slot.take();
                             return (reader, None);
                         }
                     }
-                    timing.authorization_build_us = reader.admission_build_us;
+                    timing.authorization_build_us = reader.current.admission_build_us;
                     let finished = execute(reader, job, timing).await;
                     #[cfg(test)]
                     hooks.request_return.wait_once().await;
@@ -936,7 +936,7 @@ impl Scheduler {
                     }) =>
                 {
                     new.report_cache_degradation(self.served.read().await.cache_degraded);
-                    let old_copy = new.copy_claim.take();
+                    let old_copy = new.current.copy_claim.take();
                     let reader = self.template.insert(new);
                     drop(old_copy);
                     self.context.adopt(reader);
@@ -1062,7 +1062,7 @@ impl Scheduler {
                     self.report_sample(Err(reason));
                 } else {
                     let sample = reader.recall_sample(completion, expires);
-                    let pin = reader.mirror_pin.request();
+                    let pin = reader.shared.mirror_pin.request();
                     self.sample_cancel = CancellationToken::new();
                     let cancelled = self.sample_cancel.clone();
                     self.report_sample(Ok(json!({"recall_started":1,"recall_in_flight":1})));

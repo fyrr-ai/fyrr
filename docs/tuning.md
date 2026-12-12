@@ -425,9 +425,11 @@ the start of a reader fail with `incompatible_index`, and a running HTTP reader
 answers `503 authorization_unavailable` with `Retry-After: 1` for such a namespace
 in the request path, also when it is repeated.
 
-Reranker calls run at most four at once and occupy one reader concurrency
-slot until they finish or the deadline expires. There are no retries or
-redirects.
+Each search batch runs up to four reranker calls at once. Preparation
+and all calls share one deadline. While waiting for the provider, the
+request keeps its publication pinned and releases its native execution
+slot so another request can run. It reacquires a slot before fetching
+the results. The reader never retries calls or follows redirects.
 
 ## Advanced tuning
 
