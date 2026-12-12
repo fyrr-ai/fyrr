@@ -811,22 +811,13 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
     let (before_b, before_c) = (completed("shop-b").await, completed("shop-c").await);
     advance(HOUR);
     // The first step of shop-b, and the turn of shop-d after it, each take longer than a turn.
-    let [go, looked, slow_b, b_done, slow_d, d_done]: [Arc<AtomicBool>; 6] = Default::default();
+    let [slow_b, b_done, d_done]: [Arc<AtomicBool>; 3] = Default::default();
     let hook = {
-        let (go, looked) = (go.clone(), looked.clone());
-        let (slow_b, b_done, slow_d, d_done) = (
-            slow_b.clone(),
-            b_done.clone(),
-            slow_d.clone(),
-            d_done.clone(),
-        );
+        let (slow_b, b_done, d_done) = (slow_b.clone(), b_done.clone(), d_done.clone());
+        let slow_d = AtomicBool::new(false);
         move |request: &str, _: &[u8], after: bool| {
             if after {
-                looked.fetch_or(reads_manifest(request, "shop-c"), Ordering::SeqCst);
                 return;
-            }
-            if reads_head(request, "shop-b") {
-                until(&go);
             }
             let put = request.starts_with("PUT ");
             let data = put && request.contains("/data/");
@@ -844,26 +835,17 @@ async fn maintenance_of_an_idle_namespace_keeps_its_place_behind_long_turns_on_s
             }
         }
     };
+    // One maintenance slot puts shop-d behind shop-b while publication remains independent.
     // No tick of the timer comes between the turns.
-    let long = deployment.long_lease("coalescing_timer='1s'", "coalescing_timer='10m'");
-    let lease = held_lease(&long).await;
+    let long = deployment.long_lease(
+        "threads=2\n[writer.commit]\ncoalescing_timer='1s'",
+        "threads=1\n[writer.commit]\ncoalescing_timer='10m'",
+    );
     let (_guard, writer) = deployment.serve_as(&long, hook).await;
-    // A schema change waits 5 s for the lease the test holds, and no turn begins meanwhile: the
-    // run of shop-d, which the write notes, comes behind the one of shop-b.
-    let change = async {
-        let body = json!({"settings": {"attributes": {"n0": "int"}}});
-        writer.post(WRITE_KEY, "dense-fixture", &body).await.0
-    };
-    let rest = async {
-        deployment.logged("writer_busy holder=").await;
-        go.store(true, Ordering::SeqCst);
-        reached(&looked).await;
-        let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
-        post(&writer, "shop-d", &body).await;
-    };
-    let (status, ()) = tokio::join!(change, rest);
-    assert_eq!(status, 503);
-    lease.release().await.unwrap();
+    reached(&slow_b).await;
+    let body = json!({"upserts": [{"id": "w", "text": "w", "vector": vector(4, 1024)}]});
+    post(&writer, "shop-d", &body).await;
+    assert!(!b_done.load(Ordering::SeqCst));
     reached(&d_done).await;
     deployment.completed("shop-b", before_b).await;
     deployment.completed("shop-c", before_c).await;
