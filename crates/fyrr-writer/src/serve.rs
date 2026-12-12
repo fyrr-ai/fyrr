@@ -95,7 +95,14 @@ pub(crate) async fn run(
         None => None,
     };
     let (writes, intake) = tokio::sync::mpsc::unbounded_channel();
-    let admin = crate::admin::start(&loaded.config, stop_admin.clone(), writes).await?;
+    let scheduler = scheduler::Scheduler::new(&loaded.config.namespace.name);
+    let admin = crate::admin::start(
+        &loaded.config,
+        stop_admin.clone(),
+        writes,
+        scheduler.clone(),
+    )
+    .await?;
     let (found, idle) = tokio::sync::mpsc::channel(1);
     let serve = &loaded.config.writer.serve;
     let api = loaded.config.namespace.settings.write_api.is_some() && admin.is_some();
@@ -242,7 +249,7 @@ pub(crate) async fn run(
     let park = fyrr_core::clock::PARKS.then(Arc::default);
     let shared = Arc::new(namespace::Shared {
         config: loaded.config.clone(),
-        scheduler: scheduler::Scheduler::new(&loaded.config.namespace.name),
+        scheduler,
         stop: stop.clone(),
         stop_admin: stop_admin.clone(),
         park: park.clone(),

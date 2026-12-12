@@ -32,6 +32,8 @@ struct State {
     due: HashMap<String, Due>,
     /// Maintenance grants by namespace. True once the task takes the grant.
     maintaining: HashMap<String, bool>,
+    /// The exclusive preparation gate admits one schema change per namespace.
+    schema: HashMap<String, Arc<Notify>>,
     /// The namespace whose write round the permit waits for.
     reserved: Option<String>,
     places: Vec<Place>,
@@ -252,6 +254,9 @@ impl Drop for Maintaining {
         let (granted, wake_pub) = {
             let mut state = self.scheduler.lock_state();
             state.maintaining.remove(&self.namespace);
+            if let Some(waiter) = state.schema.get(&self.namespace) {
+                waiter.notify_one();
+            }
             let wake_pub = state.accepted.values().any(|name| name == &self.namespace);
             let granted = state.release();
             (granted, wake_pub)
@@ -265,7 +270,48 @@ impl Drop for Maintaining {
     }
 }
 
+/// Asks the current turn to yield at its next boundary. Registration lasts
+/// through lease acquisition so maintenance cannot take another turn in the gap.
+pub(crate) struct SchemaWait<'a> {
+    scheduler: &'a Scheduler,
+    name: &'a str,
+    released: Arc<Notify>,
+}
+
+impl SchemaWait<'_> {
+    pub(crate) async fn retry_after(&self, pause: std::time::Duration) {
+        if self.scheduler.lock_state().busy_maintaining(self.name) {
+            // notify_one retains the permit if release races this check.
+            self.released.notified().await;
+        } else {
+            tokio::time::sleep(pause).await;
+        }
+    }
+}
+
+impl Drop for SchemaWait<'_> {
+    fn drop(&mut self) {
+        self.scheduler.lock_state().schema.remove(self.name);
+    }
+}
+
 impl Scheduler {
+    pub(crate) fn schema_change_waits(&self, name: &str) -> bool {
+        self.lock_state().schema.contains_key(name)
+    }
+
+    pub(crate) fn wait_for_schema<'a>(&'a self, name: &'a str) -> SchemaWait<'a> {
+        let released = Arc::new(Notify::new());
+        self.lock_state()
+            .schema
+            .insert(name.to_owned(), released.clone());
+        SchemaWait {
+            scheduler: self,
+            name,
+            released,
+        }
+    }
+
     pub(crate) fn new(configured: &str) -> Arc<Self> {
         // Use the effective runtime size, including when writer.threads is unset.
         let slots = tokio::runtime::Handle::current()

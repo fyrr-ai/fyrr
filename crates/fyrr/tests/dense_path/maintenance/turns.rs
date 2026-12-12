@@ -530,8 +530,8 @@ pub(super) fn storage_of(config: &Path, namespace: &str) -> PathBuf {
         .join(namespace)
 }
 
-/// A write that adds an attribute takes the lease in its request, for which it waits 5 seconds:
-/// it gets it after the step that it found. The steps after that one would take 20 seconds each.
+/// A schema change waits through the current step even past the ordinary five-second
+/// lease retry window. Another namespace can still publish during that wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_storage() {
@@ -561,6 +561,9 @@ async fn maintenance_lets_a_write_that_adds_an_attribute_pass_after_one_step_on_
     body["upserts"][0]["n"] = json!(1);
     let (answer, ()) = tokio::join!(writer.post(WRITE_KEY, NAMESPACE, &body), async {
         fixture.logged("writer_busy holder=", 1).await;
+        let sibling = writer.post(WRITE_KEY, "shop-b", &row("b0")).await;
+        assert_eq!(sibling.0, 200, "{}", sibling.1);
+        tokio::time::sleep(Duration::from_secs(7)).await;
         watch.go();
     });
     assert_eq!(answer.0, 200, "{}", answer.1);

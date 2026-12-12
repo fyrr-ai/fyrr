@@ -519,6 +519,7 @@ pub(crate) async fn start(
     config: &Config,
     stop: tokio_util::sync::CancellationToken,
     writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
+    scheduler: Arc<crate::serve::scheduler::Scheduler>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
         return Err(WriterError::WriteApiNeedsCommitter);
@@ -567,7 +568,7 @@ pub(crate) async fn start(
         .settings
         .write_api
         .is_some()
-        .then(|| WriteApi::new(writes, config));
+        .then(|| WriteApi::new(writes, config, scheduler, stop.clone()));
     let state = Arc::new(AdminState {
         config: config.clone(),
         operator,
@@ -718,9 +719,14 @@ mod tests {
 
     async fn refused(config: &Config) -> WriterError {
         let (writes, _held) = tokio::sync::mpsc::unbounded_channel();
-        start(config, tokio_util::sync::CancellationToken::new(), writes)
-            .await
-            .expect_err("the service does not start")
+        start(
+            config,
+            tokio_util::sync::CancellationToken::new(),
+            writes,
+            crate::serve::scheduler::Scheduler::new(&config.namespace.name),
+        )
+        .await
+        .expect_err("the service does not start")
     }
 
     /// What `fyrr writer serve` checks before it listens: each refusal has

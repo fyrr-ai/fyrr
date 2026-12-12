@@ -387,7 +387,8 @@ impl Task {
         };
         let (overdue, next_step) = (run.overdue(), run.next_step());
         let stop = self.shared.stop.load(Ordering::Acquire);
-        let waits = stop || crate::write_api::schema_change_waits(&self.name) || self.queue.waits();
+        let waits =
+            stop || self.shared.scheduler.schema_change_waits(&self.name) || self.queue.waits();
         (!written && (waits || self.queue.in_gap()))
             || self.queue.passed()
             || (written && !overdue && !next_step)
@@ -460,7 +461,7 @@ impl Task {
         let (stop, queue) = (&self.shared.stop, &mut self.queue);
         let mut waits = || {
             stop.load(Ordering::Acquire)
-                || crate::write_api::schema_change_waits(&self.name)
+                || self.shared.scheduler.schema_change_waits(&self.name)
                 || queue.waits()
         };
         let turn = crate::maintenance::turn(&namespace, &mut run, one_step, &mut waits).await;
