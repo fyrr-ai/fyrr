@@ -725,8 +725,7 @@ impl PreparedReader {
                 return Err(SearchResultInvalid);
             }
             let scores = Float32Array::from_iter_values(rows.into_iter().map(|row| row.1));
-            let mut rows = Self::scored_lane_rows(&keys, &scores, false, eligible)?;
-            rows.truncate(limit);
+            let rows = Self::scored_lane_rows(&keys, &scores, false, eligible, limit)?;
             // At the bound only the fetched subset is stable-key ordered;
             // telemetry explicitly records incomplete cutoff-tie coverage.
             return Ok((rows, fetched, u64::from(unresolved)));
@@ -739,7 +738,7 @@ impl PreparedReader {
         eligible: &RowAddrMask,
     ) -> Result<Vec<Candidate>> {
         let scores = column::<Float32Array>(batch, score_column, SearchResultInvalid)?;
-        Self::scored_lane_rows(batch, scores, distance, eligible)
+        Self::scored_lane_rows(batch, scores, distance, eligible, batch.num_rows())
     }
 
     pub(super) fn scored_lane_rows(
@@ -747,32 +746,51 @@ impl PreparedReader {
         scores: &Float32Array,
         distance: bool,
         eligible: &RowAddrMask,
+        limit: usize,
     ) -> Result<Vec<Candidate>> {
-        let mut rows = Vec::new();
+        // A cutoff tie can span thousands of keys. Borrow them until selection
+        // and use the batch position to preserve input order on identical keys.
+        type Ranked<'a> = (f64, (&'a str, &'a str, &'a str), usize);
+        if batch.num_rows() == 0 {
+            return Ok(Vec::new());
+        }
+        let ids = ids(batch)?;
+        let sources = strings(batch, "source_id");
+        let roots = strings(batch, "root_id");
+        let records = strings(batch, "record_id");
+        let mut rows = Vec::with_capacity(batch.num_rows());
         for row in 0..batch.num_rows() {
-            let id = ids(batch)?.value(row);
-            if !eligible.selected(id) {
+            if !eligible.selected(ids.value(row)) {
                 return Err(AuthorizationUnavailable);
             }
             let score = f64::from(scores.value(row)) * if distance { -1.0 } else { 1.0 };
             if !score.is_finite() {
                 return Err(StorageUnavailable);
             }
-            rows.push(Candidate {
-                row_id: id,
-                source: strings(batch, "source_id")?.value(row).into(),
-                root: strings(batch, "root_id")?.value(row).into(),
-                record: strings(batch, "record_id")?.value(row).into(),
+            let key = (sources?.value(row), roots?.value(row), records?.value(row));
+            rows.push((score, key, row));
+        }
+        let order = |a: &Ranked<'_>, b: &Ranked<'_>| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+        };
+        if limit < rows.len() {
+            rows.select_nth_unstable_by(limit, order);
+            rows.truncate(limit);
+        }
+        rows.sort_unstable_by(order);
+        Ok(rows
+            .into_iter()
+            .map(|(score, (source, root, record), row)| Candidate {
+                row_id: ids.value(row),
+                source: source.into(),
+                root: root.into(),
+                record: record.into(),
                 score,
                 lexical: None,
                 distance: None,
-            });
-        }
-        rows.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then((&a.source, &a.root, &a.record).cmp(&(&b.source, &b.root, &b.record)))
-        });
-        Ok(rows)
+            })
+            .collect())
     }
 }
