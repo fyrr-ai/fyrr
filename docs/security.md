@@ -255,7 +255,9 @@ holds a usable head and identity answers an unknown or malformed key with
 
 No Python runs in the `fyrr` executable. Provider code runs in a Python
 host process that a `fyrr writer __worker` child process starts, one host per
-sync kind of a source (provider discovery uses its own worker). The host stays
+sync kind of a source. A source's worker discovers its provider in the host
+that then runs its first kind; a command's discovery of the installed
+providers uses workers of its own. The host stays
 in the worker's process group, so the worker's timeout kills it and every
 descendant. Each of the two processes has the memory limit
 (`writer.worker_memory_max_bytes`, applied per process), no core dumps and no

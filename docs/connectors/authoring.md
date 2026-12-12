@@ -404,10 +404,13 @@ or `[tool.uv.sources]` pointing at `connectors/` in a checkout, as
 Providers run in a Python host process that fyrr's worker starts. This is
 what a provider author can observe:
 
-- **A fresh process per sync kind.** Each kind of each sync (content,
-  permissions, members, reconcile) runs in a new Python process, and
-  discovery runs in another. Module-level state, caches and open connections
-  do not carry from one kind to the next; keep what must last in the cursor.
+- **A process of its own per sync kind.** No two kinds of a sync (content,
+  permissions, members, reconcile) run in the same Python process. A worker
+  first discovers the source's provider, and the first kind it reads runs in
+  that process: the entry point is loaded and its `info` function called
+  there once more before the connector is opened. Module-level state, caches
+  and open connections do not carry from one kind to the next; keep what must
+  last in the cursor.
   The memory limit `writer.worker_memory_max_bytes` applies to that process
   separately from the worker.
 - **A provider that aborts reports "the provider failed".** `os.abort()`,

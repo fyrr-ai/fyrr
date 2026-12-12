@@ -56,6 +56,7 @@ pub(super) async fn prepared_kind(
     source_id: &str,
     run: KindRun,
     cache: &mut CommandCache,
+    spare: &mut Option<Host>,
     credentials: &Credentials,
 ) -> Result<KindOutcome> {
     let KindRun { kind, due, .. } = run;
@@ -67,7 +68,8 @@ pub(super) async fn prepared_kind(
     }
     let mut embedding = None;
     let result = crate::sync_lease::CursorLease::with(&config, &source.id, kind, |lease| {
-        let (config, source, cache, embedding) = (&config, &source, &mut *cache, &mut embedding);
+        let (config, source, cache, embedding, spare) =
+            (&config, &source, &mut *cache, &mut embedding, &mut *spare);
         async move {
             let preparation = Preparation {
                 config,
@@ -77,7 +79,7 @@ pub(super) async fn prepared_kind(
                 credentials,
                 revision_orders: run.revision_orders,
             };
-            preparation.prepare(cache, run, embedding).await
+            preparation.prepare(cache, run, embedding, spare).await
         }
     })
     .await;
@@ -158,6 +160,7 @@ impl Preparation<'_> {
         cache: &mut CommandCache,
         run: KindRun,
         embedding: &mut Option<WriterEmbedding>,
+        spare: &mut Option<Host>,
     ) -> Result<KindOutcome> {
         let KindRun {
             kind,
@@ -262,6 +265,7 @@ impl Preparation<'_> {
                     revisions: revision_batches,
                 },
                 embedding,
+                spare,
             )
             .await?;
         // A completed read, even one that found nothing, moves the schedule and
@@ -323,6 +327,7 @@ impl Preparation<'_> {
         context: ReadContext<'_>,
         view: RevisionView<'_>,
         embedding: &mut Option<WriterEmbedding>,
+        spare: &mut Option<Host>,
     ) -> Result<KindStats> {
         let ReadContext {
             base,
@@ -354,7 +359,7 @@ impl Preparation<'_> {
             (RowPolicy::Forbidden, ErrMap::NON_CONTENT)
         };
         let mut callbacks = RevisionCallbacks::new(view);
-        let mut host = Host::start(self.credentials)
+        let mut host = kind_host(spare, self.credentials)
             .await
             .map_err(|_| WriterError::ProviderFailure)?;
         let limits = crate::batch::Limits::for_source(self.config, self.source);

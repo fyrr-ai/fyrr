@@ -27,17 +27,31 @@ use host::Host;
 pub(crate) use host::StartError;
 pub(crate) use prepared::served_identity;
 
-/// Starts a provider host and runs `body` with it; the host ends with it.
-pub(crate) async fn with_host<R>(
+/// Starts a provider host and reads the metadata of the provider of `source`
+/// in it ([`checked_provider`]). The host is the worker's spare one: the first
+/// kind that reads the provider takes it ([`kind_host`]).
+pub(crate) async fn checked_host(
     credentials: &Credentials,
-    body: impl AsyncFnOnce(&mut Host) -> Result<R, String>,
-) -> Result<R, String> {
-    body(
-        &mut Host::start(credentials)
-            .await
-            .map_err(|error| error.to_string())?,
-    )
-    .await
+    index: usize,
+    source: &fyrr_core::config::SourceConfig,
+) -> Result<(Host, crate::providers::Discovery), String> {
+    let mut host = Host::start(credentials)
+        .await
+        .map_err(|error| error.to_string())?;
+    let discovery = checked_provider(&mut host, index, source).await?;
+    Ok((host, discovery))
+}
+
+/// The host one kind reads its provider in: the spare one of the discovery, or
+/// else a new one. No two kinds share a host.
+async fn kind_host(
+    spare: &mut Option<Host>,
+    credentials: &Credentials,
+) -> Result<Host, StartError> {
+    match spare.take() {
+        Some(host) => Ok(host),
+        None => Host::start(credentials).await,
+    }
 }
 
 /// Starts a provider host for a discovery worker, which reports why it could
@@ -46,15 +60,16 @@ pub(crate) async fn start_host() -> Result<Host, StartError> {
     Host::start(&[]).await
 }
 
-/// Runs one sync kind of one source in a host of its own and checks every
-/// batch at the boundary.
+/// Runs one sync kind of one source in a host no other kind uses
+/// ([`kind_host`]) and checks every batch at the boundary.
 pub(crate) async fn run_kind(
+    spare: &mut Option<Host>,
     credentials: &Credentials,
     source_json: &str,
     kind: SyncKind,
     checker: &mut BatchChecker,
 ) -> Result<(), Diagnostic> {
-    let mut host = Host::start(credentials)
+    let mut host = kind_host(spare, credentials)
         .await
         .map_err(|_| Diagnostic::ProviderFailure)?;
     let request = driver::Request {
@@ -108,7 +123,7 @@ pub(crate) async fn discover_provider(host: &mut Host, name: &str) -> Result<Str
 /// The metadata of the provider of `source` (`index` locates it in the file),
 /// checked as `fyrr config check` checks it: parsed metadata may belong to a
 /// refused provider, so no kind runs until the source matches it.
-pub(crate) async fn checked_provider(
+async fn checked_provider(
     host: &mut Host,
     index: usize,
     source: &fyrr_core::config::SourceConfig,
@@ -140,7 +155,7 @@ pub(crate) mod fuzz {
     pub use super::wire::fuzz::{CLOSED, MALFORMED, OVERSIZE, kinds, read, write};
 }
 
-/// One process loads only its own provider and runs independent leased kinds.
+/// One worker loads only its own provider and runs independent leased kinds.
 pub(crate) fn prepared_sync(
     loaded: &fyrr_core::config::LoadedConfig,
     source_id: &str,
@@ -161,22 +176,22 @@ pub(crate) fn prepared_sync(
             .ok_or(WriterError::SourceInvalid)?;
         // Whether the provider delivers permissions through its own stream, and
         // whether it may state a revision order.
-        let (kinds, permission_stream, revision_orders) = with_host(credentials, async |host| {
-            // The checks of a dry run, before any kind runs, serve jobs included.
-            let discovery = checked_provider(host, index, source).await?;
-            let info = discovery
-                .find(&source.provider)
-                .and_then(|p| p.info.as_ref())
-                .ok_or(WriterError::ProviderInvalid)?;
-            let defaults = crate::providers::default_kinds(info, source);
-            Ok((
-                crate::providers::select_kinds(defaults, requested).0,
-                info.sync_kinds.contains(&SyncKind::Permissions),
-                info.revision_orders,
-            ))
-        })
-        .await
-        .map_err(|_| WriterError::ProviderInvalid)?;
+        // The checks of a dry run, before any kind runs, serve jobs included.
+        let (host, discovery) = checked_host(credentials, index, source)
+            .await
+            .map_err(|_| WriterError::ProviderInvalid)?;
+        let info = discovery
+            .find(&source.provider)
+            .and_then(|p| p.info.as_ref())
+            .ok_or(WriterError::ProviderInvalid)?;
+        let kinds = crate::providers::select_kinds(
+            crate::providers::default_kinds(info, source),
+            requested,
+        )
+        .0;
+        let permission_stream = info.sync_kinds.contains(&SyncKind::Permissions);
+        let revision_orders = info.revision_orders;
+        let mut spare = Some(host);
         let mut reports = Vec::new();
         let mut cache = prepared::CommandCache::default();
         for kind in kinds {
@@ -188,7 +203,7 @@ pub(crate) fn prepared_sync(
                 revision_orders,
             };
             reports.push(
-                prepared_kind(loaded, source_id, run, &mut cache, credentials)
+                prepared_kind(loaded, source_id, run, &mut cache, &mut spare, credentials)
                     .await
                     .unwrap_or_else(|error| KindOutcome::failed(kind, error)),
             );
