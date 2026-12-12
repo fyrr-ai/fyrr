@@ -85,3 +85,23 @@ why = "a write's staged file is read back once fewer: its prepare takes the dige
 [[expect]]
 match = '^(plain \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|plain \| requests by kind GET dataset\.lance: 44 -> 43|infers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|infers \| requests by kind GET dataset\.lance: 56 -> 55|plain again \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9|plain again \| requests by kind GET dataset\.lance: 51 -> 50)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(seed \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|seed \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|seed \| requests by kind GET dataset\.lance: 73 -> 68|seed \| requests by kind PUT dataset\.lance: 64 -> 63)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(plain \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|plain \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|plain \| requests by kind GET dataset\.lance: 43 -> 39|plain \| requests by kind PUT dataset\.lance: 28 -> 27)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(infers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|infers \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|infers \| requests by kind GET dataset\.lance: 55 -> 51|infers \| requests by kind PUT dataset\.lance: 31 -> 30)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(plain again \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|plain again \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|plain again \| requests by kind GET dataset\.lance: 50 -> 46|plain again \| requests by kind PUT dataset\.lance: 28 -> 27)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(creates a namespace \| request GET ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|creates a namespace \| request PUT ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|creates a namespace \| requests by kind GET namespaces: 83 -> 78|creates a namespace \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

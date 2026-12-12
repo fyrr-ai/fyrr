@@ -376,12 +376,17 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
     );
 
     // No stored document: an upsert applies, a patch or a delete is skipped.
+    // The second upsert must keep its own columns when the first is skipped.
     assert_eq!(
         post(json!({
-            "upserts": [{"id": "a3", "text": "green coat", "version": 1}],
+            "upserts": [
+                {"id": "a1", "text": "blue shirt", "version": 0},
+                {"id": "a3", "text": "green coat", "version": 1},
+            ],
             "patches": [{"id": "zz", "version": 9}],
             "deletes": ["yy"],
             "conditions": {
+                "a1": {"field": "version", "op": "lt", "value": {"row": "version"}},
                 "a3": {"field": "version", "op": "lt", "value": {"row": "version"}},
                 "zz": {"field": "version", "op": "eq", "value": 1},
                 "yy": {"field": "version", "op": "eq", "value": 1},
@@ -390,10 +395,15 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
         .await,
         (
             200,
-            json!({"upserted": 1, "deleted": 0, "patched": 0, "skipped": 2})
+            json!({"upserted": 1, "deleted": 0, "patched": 0, "skipped": 3})
         )
     );
-    assert_eq!(stored(&config, "root_id = 'a3'").await.num_rows(), 1);
+    assert_eq!(
+        stored(&config, "root_id = 'a3' AND version = 1")
+            .await
+            .num_rows(),
+        1
+    );
     assert_eq!(
         stored(&config, "root_id IN ('zz', 'yy')").await.num_rows(),
         0
@@ -527,6 +537,7 @@ async fn identity_write_api_applies_a_change_only_when_its_condition_holds_on_st
 #[tokio::test]
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_lets_one_of_many_unpublished_requests_win_its_condition_on_storage() {
+    let _spill = crate::common::park("api-memory");
     let (config, root, writer) = started("").await;
     embed(&root, &["blue shirt"]);
     assert_eq!(

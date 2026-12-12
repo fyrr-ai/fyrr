@@ -240,12 +240,12 @@ async fn a_writer_service_publishing_four_namespaces_reads_the_newest_segments_o
 /// served manifest were kept by digest, 54 before the prepare of a write took
 /// the digest of its staged file from what it wrote (#1095), 53 before a warm
 /// commit stopped hashing each staged file a second time in `accept::refusal`
-/// (#1095); what a write changes still reads its policy from storage.
+/// (#1095), 52 before API batches bypassed staging.
 const API_WRITE_REQUESTS: [(&str, usize); 5] = [
     ("PUT head.json", 3),
-    ("PUT other", 29),
+    ("PUT other", 28),
     ("GET head.json", 3),
-    ("GET other", 52),
+    ("GET other", 50),
     ("HEAD other", 22),
 ];
 

@@ -65,7 +65,12 @@ jobs:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
+      reused: ${{ steps.queue.outputs.run }}
       quick: ${{ steps.rows.outputs.quick }}
       rows: ${{ steps.rows.outputs.rows }}
     steps:
@@ -87,7 +92,7 @@ jobs:
         run: |
           git fetch --no-tags --depth=1 --filter=blob:none origin "+$BASE_REF:refs/remotes/origin/queue-base"
 
-      - name: Select the full-tier rows the changed paths name
+      - name: Select rows for ${{ github.sha }}
         id: rows
         # `bash` adds `-o pipefail`: a failing `git diff` fails the step.
         shell: bash
@@ -123,6 +128,21 @@ jobs:
             if [[ -s "$RUNNER_TEMP/rows" ]]; then sed 's/^/- /' "$RUNNER_TEMP/rows"; else echo "No row selected."; fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Check for an identical tested merge
+        id: queue
+        if: github.event_name == 'merge_group' && steps.rows.outputs.quick == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROWS: ${{ steps.rows.outputs.rows }}
+        run: |
+          if git diff --quiet --no-renames refs/remotes/origin/queue-base HEAD -- .github/workflows scripts/ci-queue-reuse &&
+             run="$(timeout 30s scripts/ci-queue-reuse "$ROWS")" && [[ "$run" =~ ^[0-9]+$ ]]; then
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+            echo "Reusing [PR CI]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run) for this exact tree and base." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No verified match. Running queue checks."
+          fi
+
   # Build all test executables and binaries once per pull request, merge_group,
   # or push to main. `quick-tests` and `rows` both execute this single archive
   # with FYRR_CI_PREBUILT=1 instead of compiling the workspace twice. On push to
@@ -134,13 +154,14 @@ jobs:
     if: >-
       ${{ always() && !cancelled() && (
         (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-        (needs.select.result == 'success' && (
+        (needs.select.result == 'success' && !needs.select.outputs.reused && (
           needs.select.outputs.quick == 'true' ||
           (needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]')
         ))
       ) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # Allow for a cold dependency cache when main also seeds quick-checks.
+    timeout-minutes: ${{ github.event_name == 'push' && 100 || 60 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,6 +222,17 @@ jobs:
           overwrite: true
           retention-days: 1
 
+      # ci-cases builds test executables, but neither Clippy's metadata nor
+      # the standalone reader library tests. Seed those same dependency sets
+      # for both pull requests and merge groups, without enlarging rows-build.
+      - name: Warm compiler checks and reader-only tests for the shared cache
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          scripts/ci --quick \
+            "--step=clippy (full workspace)" \
+            "--step=clippy (reader-only build)" \
+            "--step=reader-only binary (normal features)"
+
       # A fresh checkout gives every workspace source a new mtime, so workspace
       # crates and test executables always rebuild. Drop them before the mbx
       # action saves target/; dependencies are kept.
@@ -229,7 +261,7 @@ jobs:
     needs: select
     if: >-
       ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          needs.select.outputs.quick == 'true' }}
+          !needs.select.outputs.reused && needs.select.outputs.quick == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -304,7 +336,7 @@ jobs:
     needs: [select, build]
     if: >-
       ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          needs.select.outputs.quick == 'true' }}
+          !needs.select.outputs.reused && needs.select.outputs.quick == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -401,11 +433,16 @@ jobs:
       - name: Verify parallel quick CI jobs
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
+          REUSED: ${{ needs.select.outputs.reused }}
           SELECT_RESULT: ${{ needs.select.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           CHECKS_RESULT: ${{ needs.quick-checks.result }}
           TESTS_RESULT: ${{ needs.quick-tests.result }}
         run: |
+          if [[ "$SELECT_RESULT" == success && "$REUSED" =~ ^[0-9]+$ ]]; then
+            echo "Quick checks passed in PR run $REUSED"
+            exit 0
+          fi
           echo "select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT"
           if [[ "$SELECT_RESULT" != success || "$BUILD_RESULT" != success || "$CHECKS_RESULT" != success || "$TESTS_RESULT" != success ]]; then
             echo "::error::scripts/ci failed (select=$SELECT_RESULT build=$BUILD_RESULT quick-checks=$CHECKS_RESULT quick-tests=$TESTS_RESULT)"
@@ -515,7 +552,7 @@ jobs:
     needs: [select, build]
     if: >-
       ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') &&
-          needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]' }}
+          !needs.select.outputs.reused && needs.select.outputs.rows != '' && needs.select.outputs.rows != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -629,6 +666,7 @@ jobs:
       - name: Check every selected row
         env:
           GH_TOKEN: ${{ github.token }}
+          REUSED: ${{ needs.select.outputs.reused }}
           SELECT: ${{ needs.select.result }}
           SELECTED: ${{ needs.select.outputs.rows }}
         run: |
@@ -636,6 +674,10 @@ jobs:
           if [[ "$SELECT" != success ]]; then
             echo "::error::select full-tier rows: $SELECT"
             exit 1
+          fi
+          if [[ "$REUSED" =~ ^[0-9]+$ ]]; then
+            echo "All selected rows passed in PR run $REUSED"
+            exit 0
           fi
           # One JSON array of row names, none empty or of several lines.
           if ! rows="$(jq -ce 'if type == "array" and all(.[]; type == "string" and . != ""

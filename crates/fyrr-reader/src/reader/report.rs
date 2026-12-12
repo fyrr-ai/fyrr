@@ -11,18 +11,20 @@ impl PreparedReader {
     /// filtered by row permissions.
     pub(crate) async fn report(&self) -> Result<serde_json::Value> {
         let current = self
+            .namespace
             .head_cache
-            .read(&self.control_store, &self.control_root)
+            .read(&self.control_store, &self.namespace.control_root)
             .await
             .map_err(|_| StorageUnavailable)?;
         let read_only = if current.policy == self.head.policy {
             self.policy.read_only
         } else {
-            self.policy_cache
+            self.namespace
+                .policy_cache
                 .get_or_load(
                     &self.config,
                     self.control_store.as_ref(),
-                    &self.control_root,
+                    &self.namespace.control_root,
                     &current.incarnation,
                     &current.policy,
                 )

@@ -23,9 +23,9 @@ impl Served {
     ) -> Arc<admission::Admission> {
         Arc::new(admission::Admission::new(
             reader.control_store.clone(),
-            reader.control_root.clone(),
-            reader.identity_cache.clone(),
-            reader.head_cache.clone(),
+            reader.namespace.control_root.clone(),
+            reader.namespace.identity_cache.clone(),
+            reader.namespace.head_cache.clone(),
             api_keys,
         ))
     }

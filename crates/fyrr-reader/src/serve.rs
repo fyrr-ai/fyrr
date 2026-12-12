@@ -8,7 +8,6 @@ use fyrr_core::mcp::{
     AggregateInput, FetchInput, ListFiltersInput, Member, RecallInput, Refused, SearchInput,
     ToolError,
 };
-use lance_io::object_store::WrappingObjectStore;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
 use serde_json::{Value, json};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -114,16 +113,8 @@ struct PreparationContext {
     reranker: Option<Arc<crate::rerank::Reranker>>,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
-    config: fyrr_core::config::Config,
-    mirror: Arc<crate::mirror::MirrorStore>,
+    namespace: Arc<crate::search::NamespaceResources>,
     query_embeddings: Arc<crate::embedding::QueryEmbeddings>,
-    cache: Arc<std::sync::Mutex<crate::search::AuthorizationCache>>,
-    budget: crate::generation::MemoryPool,
-    control_backend: Arc<dyn object_store::ObjectStore>,
-    control_root: object_store::path::Path,
-    policy_cache: crate::storage::ArtifactCache<fyrr_core::publication::PolicyArtifact>,
-    identity_cache: crate::storage::ArtifactCache<fyrr_core::identity::IndexedIdentity>,
-    head_cache: crate::storage::HeadCache,
 }
 struct RequestTiming {
     arrived: Instant,

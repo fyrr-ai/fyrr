@@ -178,6 +178,7 @@ async fn identity_write_api_refused_writes_block_no_later_write_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::hosts::publication;
     const WRITERS: usize = 8;
     const REQUESTS: usize = 4;
@@ -253,6 +254,7 @@ async fn identity_write_api_publishes_concurrent_writers_together_on_storage() {
 #[tokio::test]
 #[ignore = "real writer on local storage; scripts/ci"]
 async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::hosts::publication;
     const WRITERS: usize = 8;
     // A maintenance step between the writes would be a publication of its own.
@@ -315,25 +317,35 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
 async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_provider_on_storage()
  {
     let (_config, root, writer) = started("open = true").await;
-    embed(&root, &["embedded text"]);
+    embed(&root, &["embedded text", "cached text"]);
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     assert_eq!(
         writer.post(WRITE_KEY, "dense-fixture", &row("first")).await,
         one
     );
+    let cached = |id: &str| json!({"upserts": [{"id": id, "text": "cached text"}]});
+    assert_eq!(writer.post(WRITE_KEY, "other", &cached("seed")).await, one);
     root.embedding.hold();
     let embedded = json!({"upserts": [{"id": "embedded", "text": "embedded text"}]});
     let (large, small) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &embedded), async {
         held(&root, "embedded text").await;
         // Well within the provider's timeout of 30 s, which would fail the
         // large write.
-        let small = tokio::time::timeout(
-            Duration::from_secs(15),
-            writer.post(WRITE_KEY, "dense-fixture", &row("small")),
+        let small = tokio::time::timeout(Duration::from_secs(15), async {
+            // Creating a sibling needs an exclusive schema gate.
+            assert_eq!(writer.post(WRITE_KEY, "shop-b", &row("other")).await, one);
+            writer.post(WRITE_KEY, "dense-fixture", &row("small")).await
+        })
+        .await;
+        // A cache hit in another namespace needs no provider turn.
+        let hit = tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.post(WRITE_KEY, "other", &cached("hit")),
         )
         .await;
         root.embedding.release();
+        assert_eq!(hit.expect("unrelated cache blocked"), one);
         small.expect("the small write waited for the large one")
     });
     assert_eq!(small, one);
@@ -357,6 +369,37 @@ async fn identity_write_api_concurrent_requests_inferring_attributes_both_succee
     };
     let first = json!({"upserts": [{"id": "first", "text": "first", "vector": vector(0, 1024)}]});
     assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &first).await, one);
+    // Hold publication while a settings request adds a column. The earlier
+    // request has already resolved its schema when it asks for the embedding.
+    let parked = crate::common::park("maintenance");
+    parked.reached().await;
+    embed(&root, &["queued"]);
+    root.embedding.hold();
+    let queued = json!({"upserts": [{"id": "queued", "text": "queued"}]});
+    let (answer, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            writer.post(WRITE_KEY, "dense-fixture", &queued)
+        ),
+        async {
+            held(&root, "queued").await;
+            root.embedding.release();
+            let add = json!({"settings": {"attributes": {"z": "int"}}});
+            assert_eq!(writer.post(WRITE_KEY, "dense-fixture", &add).await.0, 200);
+            drop(parked);
+        },
+    );
+    assert_eq!(
+        answer.expect("queued write publishes after schema change"),
+        one
+    );
+    assert_eq!(
+        stored(&config, "root_id = 'queued' AND z IS NULL")
+            .await
+            .num_rows(),
+        1
+    );
+
     let (x, y) = (row("x", ("x", json!(1))), row("y", ("y", json!("v"))));
     // Both are checked while the lease is held, unless the second waits for
     // the first; the lease is released well within the 5 s they wait for it.

@@ -95,12 +95,9 @@ pub(crate) struct WriteApi {
     bytes: Arc<Semaphore>,
     /// The units of a body of the largest size.
     units: u32,
-    /// A request that may change the namespace's schema, or create it, prepares
-    /// alone; the others share it. Each is checked against the schema it finds.
-    gate: Arc<RwLock<()>>,
     /// The writer's bounded LRU of opened embedding caches and provider
-    /// clients, kept for the process: one request at a time uses them, the one
-    /// that embeds texts.
+    /// clients. Requests take turns in their cache scope only when
+    /// they embed texts.
     embedding: SharedEmbedding,
     /// What the embedding calls of every request of the process reserved,
     /// against `[embedding.spend] limit_microusd`: one limit for the process.
@@ -110,6 +107,7 @@ pub(crate) struct WriteApi {
     /// Its own capacity: a request that waits for its answer for minutes does
     /// not take the listener's, which SCIM and administration share.
     capacity: Arc<Semaphore>,
+    batches: Arc<Semaphore>,
     removals: Arc<Removals>,
     /// The published keys, which the administration routes read as well.
     keys: PublishedKeys,
@@ -137,17 +135,27 @@ impl Removals {
     }
 }
 impl WriteApi {
-    pub(crate) fn new(queue: UnboundedSender<Write>, max_body: u64) -> Self {
+    pub(crate) fn new(queue: UnboundedSender<Write>, config: &Config) -> Self {
+        let max_body = config.writer.envelope_max_bytes().as_u64();
+        // Keep room for preparation and for the rest of a group (patches,
+        // deletes and metadata). The test clock can force the spill path.
+        let budget = if fyrr_core::clock::park_asked("api-memory") {
+            0
+        } else {
+            (512 << 20)
+                .min(config.writer.worker_memory_max_bytes.as_u64() / 4)
+                .min(config.writer.commit.group_max_bytes.as_u64() / 2)
+        };
         let units = units(None, max_body.div_ceil(UNIT));
         Self {
             queue,
             bytes: Arc::new(Semaphore::new(units as usize)),
             units,
-            gate: Arc::default(),
             embedding: Arc::default(),
             spent: Arc::default(),
             order: Arc::default(),
             capacity: Arc::new(Semaphore::new(IN_FLIGHT as usize)),
+            batches: Arc::new(Semaphore::new(crate::narrow_usize(budget))),
             removals: Arc::default(),
             keys: PublishedKeys::default(),
         }
@@ -505,8 +513,9 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
     turn.after_earlier_decisions().await;
     let removals = api.removals.clone();
     let held = Admitted {
+        batches: api.batches.clone(),
         room,
-        gate: api.gate.clone(),
+        gate: turn.gate(),
         cache: api.embedding.clone(),
         spent: api.spent.clone(),
         turn,
@@ -586,6 +595,7 @@ fn shrink_room(
 
 /// What an admitted request holds, or may take, while it is prepared.
 struct Admitted {
+    batches: Arc<Semaphore>,
     /// The units of its body.
     room: OwnedSemaphorePermit,
     gate: Arc<RwLock<()>>,
@@ -696,10 +706,7 @@ mod tests {
             .await
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let api = Arc::new(WriteApi::new(
-            tx,
-            config.writer.envelope_max_bytes().as_u64(),
-        ));
+        let api = Arc::new(WriteApi::new(tx, &config));
         (config, root, api, secret)
     }
 
@@ -726,8 +733,10 @@ mod tests {
     #[tokio::test]
     async fn a_chunked_body_releases_excess_byte_units_after_read() {
         let (config, root, api, secret) = write_api_fixture("chunked-shrink").await;
-        // Hold `api.gate` exclusively so `execute` pauses before dropping `room`.
-        let gate = api.gate.clone().write_owned().await;
+        // Hold the namespace gate exclusively so `execute` pauses before dropping `room`.
+        let earlier = api.order.arrive(&config.namespace.name);
+        let gate = earlier.gate().write_owned().await;
+        earlier.decided();
         // 3 chunks totaling 2,551 bytes (3 KiB units, > 1) so a bug that always
         // shrinks down to 1 permit fails.
         let chunk_a = axum::body::Bytes::from_static(b"{\"upserts\":[{\"id\":\"a\",\"text\":\"");
@@ -744,7 +753,7 @@ mod tests {
             async move { accept(&api, &config, request).await }
         });
         // Wait until `accept` has read the body, shrunk `room`, and entered `execute`
-        // (waiting on `api.gate`), leaving `room` held at `expected_kept` units.
+        // (waiting on the namespace gate), leaving `room` held at `expected_kept` units.
         let expected_available = api.units as usize - expected_kept;
         tokio::time::timeout(Duration::from_secs(10), async {
             while api.bytes.available_permits() != expected_available {
@@ -756,6 +765,7 @@ mod tests {
         assert_eq!(api.bytes.available_permits(), expected_available);
         task.abort();
         drop(gate);
+        drop(earlier);
         api.finish().await;
         let _ = std::fs::remove_dir_all(root);
     }

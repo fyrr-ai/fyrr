@@ -148,7 +148,15 @@ Keycloak and long maintenance/history campaigns. Cases excluded by the tier
 are `n/e` in `case-plan.json` and row results; wholly excluded rows are `n/e`
 in `summary.txt`. A mixed row counts only its selected cases as passed.
 
-PRs and pushes to main run `--quick`. Every PR starts the `select` job of
+The merge queue selects tests against the current tip of main. For the first
+entry it can reuse a successful first PR run from the past 24 hours. The
+tested merge must have the same tree and parents matching main and the PR
+head. `scripts/ci-queue-reuse` checks the recorded merge SHA and every
+expected job, including each shard. Both required aggregate checks still run
+and report the source run ID. Changes to workflows or the reuse script,
+missing evidence and API errors all trigger normal queue testing.
+
+Every PR starts the `select` job of
 `.github/workflows/ci.yml`, which reads the whole diff of the PR in seconds:
 it skips the quick job when only docs, the site, Markdown or issue templates
 change (not the quickstart or the guides), as main's `push` filter does, and

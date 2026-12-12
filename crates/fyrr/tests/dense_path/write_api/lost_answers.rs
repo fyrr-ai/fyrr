@@ -128,6 +128,7 @@ enum Meanwhile {
 /// Two writes share a publication that refuses the second, whose rows are gone
 /// meanwhile, and its head's answer is lost, the head written or not.
 async fn lost_head(written: bool, meanwhile: Meanwhile) {
+    let _spill = crate::common::park("api-memory");
     use super::boundary::{RequestGate, proxied, proxy_at_boundary};
     use std::sync::{Arc, atomic::AtomicBool};
     let (config, root) = setup_sized(Backend::Local, 0);

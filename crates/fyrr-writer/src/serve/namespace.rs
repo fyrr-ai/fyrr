@@ -346,12 +346,12 @@ impl Task {
     fn update(&mut self, publishing: bool) {
         let scheduler = &self.shared.scheduler;
         if !self.configured() {
-            scheduler.due(&self.name, self.queue.due_of(&self.name));
+            scheduler.due(&self.name, self.queue.due_of());
         }
         if self.place.is_some() {
-            let ready = if self.queue.asks_another(&self.name) {
+            let ready = if self.queue.asks_another() {
                 Readiness::Foreign
-            } else if publishing || self.queue.holds(&self.name) {
+            } else if publishing || self.queue.holds() {
                 Readiness::Writes
             } else {
                 Readiness::Ready
@@ -387,12 +387,12 @@ impl Task {
         };
         let (overdue, next_step) = (run.overdue(), run.next_step());
         let stop = self.shared.stop.load(Ordering::Acquire);
-        let waits = stop || crate::write_api::schema_change_waits() || self.queue.waits();
-        (!written && (waits || self.queue.in_gap(&self.name)))
+        let waits = stop || crate::write_api::schema_change_waits(&self.name) || self.queue.waits();
+        (!written && (waits || self.queue.in_gap()))
             || self.queue.passed()
             || (written && !overdue && !next_step)
             // Another process has the lease, which a write of this one is to get next.
-            || self.queue.asks(&self.name)
+            || self.queue.asks()
     }
 
     /// A round's or a tick's decision on a turn of its run: now, when the permit is free, or once
@@ -459,7 +459,9 @@ impl Task {
         let namespace = crate::write_api::named(&self.shared.config, &self.name);
         let (stop, queue) = (&self.shared.stop, &mut self.queue);
         let mut waits = || {
-            stop.load(Ordering::Acquire) || crate::write_api::schema_change_waits() || queue.waits()
+            stop.load(Ordering::Acquire)
+                || crate::write_api::schema_change_waits(&self.name)
+                || queue.waits()
         };
         let turn = crate::maintenance::turn(&namespace, &mut run, one_step, &mut waits).await;
         self.queue.pass();
@@ -528,15 +530,15 @@ impl Task {
         let shared = self.shared.clone();
         let _round = shared.between_rounds().await;
         let stop = &shared.stop;
-        let namespaces = match round {
-            Round::Timer => vec![shared.config.clone()],
-            Round::Writes => (self.queue.namespaces().iter())
-                .map(|name| crate::write_api::named(&shared.config, name))
-                .collect(),
-            Round::Pause => Vec::new(),
+        let config = match round {
+            Round::Timer => Some(shared.config.clone()),
+            Round::Writes if self.queue.due_now() => {
+                Some(crate::write_api::named(&shared.config, &self.name))
+            }
+            Round::Writes | Round::Pause => None,
         };
-        let mut ended = Vec::new();
-        for config in namespaces {
+        let mut ended = false;
+        if let Some(config) = config {
             let name = &config.namespace.name;
             let began = std::time::Instant::now();
             let tick = if let Round::Timer = round {
@@ -593,13 +595,13 @@ impl Task {
             }
             if matches!(round, Round::Writes) {
                 if failed {
-                    self.queue.end(name, true);
+                    self.queue.end(true);
                 } else {
-                    ended.push(name.clone());
+                    ended = true;
                 }
             }
         }
-        // One API publication at a time, not one publication and the turn after it.
+        // A maintenance turn uses its own slot. Release the publication slot first.
         drop(permit);
         if let (Round::Timer, Some(timers)) = (&round, timers) {
             timers.ticks.send_modify(|ticks| *ticks += 1);
@@ -611,10 +613,8 @@ impl Task {
         if stop.load(Ordering::Acquire) {
             return true;
         }
-        if written {
-            for name in ended {
-                self.queue.end_after(&name, false, maintain_elapsed);
-            }
+        if ended {
+            self.queue.end_after(false, maintain_elapsed);
         }
         false
     }
@@ -626,7 +626,7 @@ impl Task {
     async fn give_back(&mut self) -> bool {
         let shared = self.shared.clone();
         let _round = shared.between_rounds().await;
-        let failed = match self.queue.give_back(&self.name).await {
+        let failed = match self.queue.give_back().await {
             Ok(false) => return false,
             Ok(true) => {
                 eprintln!("writer_service event=idle");
@@ -643,7 +643,7 @@ impl Task {
         };
         let outcome = if failed { "failed" } else { "idle" };
         fyrr_reader::metrics::add(&crate::telemetry::COMMIT_ROUNDS, &[("outcome", outcome)], 1);
-        self.queue.end(&self.name, failed);
+        self.queue.end(failed);
         true
     }
 
@@ -691,7 +691,7 @@ impl Task {
     /// write waits, which judges the namespace as it is published.
     fn find(&mut self, number: u64, found: Found) {
         self.received += 1;
-        if self.run.is_some() || self.queue.holds(&self.name) {
+        if self.run.is_some() || self.queue.holds() {
             let _ = self.shared.reports.send(Report::Gave(number));
         } else {
             self.run = Some(Run::idle(&found.due, found.completed));
@@ -822,7 +822,7 @@ pub(super) mod tests {
         let stop = AtomicBool::new(false);
         let busy = crate::commit::direct(&config, &mut task.queue, false, &stop, &|| false);
         assert_eq!(busy.await.err(), Some(WriterError::CommitterBusy));
-        task.queue.end(name, true);
+        task.queue.end(true);
         other.release().await.unwrap();
         assert!(!begins(&mut task, false).await);
         task.queue.close().await;
@@ -1155,7 +1155,7 @@ pub(super) mod tests {
         let foreign = Held::acquire(&target).await.unwrap();
         let busy = crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false).await;
         assert_eq!(busy.err(), Some(WriterError::CommitterBusy));
-        queue.end(name, true);
+        queue.end(true);
         drop(gone);
         foreign.release().await.unwrap();
         // Two other namespaces have writes due, accepted before any of its own, and keep them.
@@ -1219,7 +1219,7 @@ pub(super) mod tests {
         let foreign = Held::acquire(&target).await.unwrap();
         let busy = crate::commit::direct(&target, &mut queue, false, &shared.stop, &|| false).await;
         assert_eq!(busy.err(), Some(WriterError::CommitterBusy));
-        queue.end(name, true);
+        queue.end(true);
         drop(gone);
         foreign.release().await.unwrap();
 
@@ -1388,7 +1388,7 @@ pub(super) mod tests {
             task.run.is_none(),
             "overdue maintenance turn must actually run during the round"
         );
-        let due = task.queue.due_of(&name);
+        let due = task.queue.due_of();
         assert!(
             due.turn.is_some_and(|at| at <= Instant::now()),
             "maintenance time injected a spurious GAP or dropped the active turn: due={due:?}, now={:?}",
@@ -1434,7 +1434,7 @@ pub(super) mod tests {
         let seed_end = Instant::now();
         while seed_end.elapsed() + Duration::from_millis(500) < crate::commit::TURN {
             tokio::time::advance(Duration::from_millis(200)).await;
-            task2.queue.end_after(&name2, false, Duration::ZERO);
+            task2.queue.end_after(false, Duration::ZERO);
         }
         tokio::time::advance(Duration::from_millis(500)).await;
         tokio::time::resume();
@@ -1468,7 +1468,7 @@ pub(super) mod tests {
             "overdue maintenance turn must actually run during the second round"
         );
         let after_maintain = Instant::now();
-        let due_after = task2.queue.due_of(&name2);
+        let due_after = task2.queue.due_of();
         assert!(
             due_after.turn.is_some_and(
                 |at| at >= after_maintain + crate::commit::GAP - Duration::from_millis(50)

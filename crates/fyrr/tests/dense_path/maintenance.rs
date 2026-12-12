@@ -3107,6 +3107,7 @@ async fn maintenance_goes_on_narrow_after_a_wide_step_ran_out_of_time_on_storage
 #[tokio::test]
 #[ignore = "real writer executable on local storage; scripts/ci"]
 async fn maintenance_completes_without_a_join_that_runs_out_of_time_on_storage() {
+    let _spill = crate::common::park("api-memory");
     use super::write_service::{WRITE_KEY, vector};
     let (config, root) = setup_sized(Backend::Local, 0);
     let address = free_address();

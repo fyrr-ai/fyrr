@@ -103,3 +103,27 @@ stop = "writer"
 requests = true
 snapshot_parts = ["history"]
 ignore_messages = ['^writer_service event=idle$']
+
+[[expect]]
+match = '^(a write to diff-idle-1 \| request GET ok namespaces/diff-idle-1/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-1 \| request PUT ok namespaces/diff-idle-1/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-1 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-1 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write to diff-idle-2 \| request GET ok namespaces/diff-idle-2/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-2 \| request PUT ok namespaces/diff-idle-2/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-2 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-2 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write to diff-idle-3 \| request GET ok namespaces/diff-idle-3/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-3 \| request PUT ok namespaces/diff-idle-3/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-3 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-3 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write to diff-idle-4 \| request GET ok namespaces/diff-idle-4/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-4 \| request PUT ok namespaces/diff-idle-4/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-4 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-4 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write to diff-idle-5 \| request GET ok namespaces/diff-idle-5/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-5 \| request PUT ok namespaces/diff-idle-5/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-5 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-5 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(a write to diff-idle-6 \| request GET ok namespaces/diff-idle-6/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|a write to diff-idle-6 \| request PUT ok namespaces/diff-idle-6/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|a write to diff-idle-6 \| requests by kind GET namespaces: 83 -> 78|a write to diff-idle-6 \| requests by kind PUT namespaces: 71 -> 70)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

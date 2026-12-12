@@ -1,7 +1,7 @@
 use super::*;
 use crate::commit::takes_row_key;
 use crate::lease::rewritten;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 /// How long a schema change waits for the lease: tries, and the pause between them.
 const LEASE_WAIT_TRIES: u32 = 50;
@@ -221,24 +221,35 @@ pub(super) fn columns_unchanged(predicted: &[String], actual: &[String]) -> Resu
     }
 }
 
-/// The requests of the process that wait for a lease to change a schema, which the queue
-/// of the committer does not hold.
-static WAITING: AtomicUsize = AtomicUsize::new(0);
+/// A schema request waiting on its lease yields maintenance only in its namespace.
+static WAITING: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
-pub(crate) fn schema_change_waits() -> bool {
-    WAITING.load(Ordering::Acquire) > 0
+fn waiting() -> std::sync::MutexGuard<'static, BTreeMap<String, usize>> {
+    WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct Waits;
-impl Waits {
-    fn new() -> Self {
-        WAITING.fetch_add(1, Ordering::AcqRel);
-        Self
+pub(crate) fn schema_change_waits(namespace: &str) -> bool {
+    waiting().contains_key(namespace)
+}
+
+struct Waits<'a>(&'a str);
+impl<'a> Waits<'a> {
+    fn new(namespace: &'a str) -> Self {
+        *waiting().entry(namespace.to_owned()).or_default() += 1;
+        Self(namespace)
     }
 }
-impl Drop for Waits {
+impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        WAITING.fetch_sub(1, Ordering::AcqRel);
+        let mut pending = waiting();
+        if let Some(count) = pending.get_mut(self.0) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(self.0);
+            }
+        }
     }
 }
 
@@ -265,7 +276,7 @@ pub(super) fn change_schema_waiting<'a>(
             match changed {
                 Err(WriterError::CommitterBusy) if waited < LEASE_WAIT_TRIES => {
                     waited += 1;
-                    waits.get_or_insert_with(Waits::new);
+                    waits.get_or_insert_with(|| Waits::new(&config.namespace.name));
                     tokio::time::sleep(LEASE_WAIT).await;
                 }
                 other => break other,

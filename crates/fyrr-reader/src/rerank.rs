@@ -421,6 +421,10 @@ pub(crate) async fn rerank(
         return Ok(false);
     };
     let column = scored_column(reader, choice)?;
+    let override_queries = choice
+        .and_then(|r| r.query.as_deref())
+        .map(|text| vec![text; queries.len()]);
+    let queries = override_queries.as_deref().unwrap_or(queries);
     let start = Instant::now();
     let deadline = start + config.deadline.as_duration();
     let refused_admission = Arc::new(AtomicBool::new(false));
@@ -474,13 +478,21 @@ async fn rerank_inner(
     let Some(reranker) = reader.reranker.clone() else {
         return Err(StorageUnavailable);
     };
-    if ranked.iter().all(Vec::is_empty) {
+    // A vector-only sub-query has no scoring text unless the caller
+    // supplied an override. Its rows keep their original order.
+    let scored = ranked
+        .iter()
+        .zip(queries)
+        .filter(|(rows, query)| !rows.is_empty() && !query.is_empty())
+        .count();
+    if scored == 0 {
         return Ok(false);
     }
     // Account decoded text, escaped JSON and provider scratch through the serving pool.
-    let scratch = ranked.iter().filter(|rows| !rows.is_empty()).count() * MAX_TEXT_BYTES * 8;
+    let scratch = scored * MAX_TEXT_BYTES * 8;
     let claim = reader
-        .preparation_budget
+        .namespace
+        .budget
         .permits
         .clone()
         .try_acquire_many_owned(crate::generation::pages(scratch));
@@ -522,9 +534,9 @@ async fn rerank_inner(
             // Reserve in query order; authorization is rechecked by the body
             // stream after connection setup, not before the HTTP dispatch.
             let store = reader.control_store.clone();
-            let root = reader.control_root.clone();
+            let root = reader.namespace.control_root.clone();
             let admitted = reader.head.clone();
-            let heads = reader.head_cache.clone();
+            let heads = reader.namespace.head_cache.clone();
             let config_snapshot = reader.config.clone();
             let grant = request_grant.clone();
             let refused = refused_admission.clone();
@@ -591,9 +603,9 @@ async fn prepare_rerank_documents(
     column: &str,
 ) -> Result<Vec<Result<Vec<String>>>> {
     let mut documents = Vec::with_capacity(ranked.len());
-    for rows in ranked.iter() {
+    for (rows, &query) in ranked.iter().zip(queries) {
         let head = &rows[..rows.len().min(config.settings.candidates)];
-        if head.is_empty() {
+        if head.is_empty() || query.is_empty() {
             documents.push(Ok(Vec::new()));
             continue;
         }
@@ -614,8 +626,8 @@ async fn prepare_rerank_documents(
         let ids = ids(&batch)?;
         let text = strings(&batch, column)?;
         let mut texts = Vec::new();
-        let wanted = terms(queries[documents.len()]);
-        let mut bytes = queries[documents.len()].len();
+        let wanted = terms(query);
+        let mut bytes = query.len();
         let mut oversized = false;
         for row in head {
             let index = ids
@@ -782,8 +794,9 @@ mod api_key_tests {
         });
         let store: Arc<dyn ObjectStore> = Arc::new(hooked);
         reader.control_store = store.clone();
-        reader.control_root = root.clone();
-        reader.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
+        let namespace = Arc::get_mut(&mut reader.namespace).unwrap();
+        namespace.control_root = root.clone();
+        namespace.head_cache = crate::storage::HeadCache::with_interval(std::time::Duration::ZERO);
 
         let hash = format!("key:{}", "3".repeat(64));
         let api_keys = crate::storage::HeadCache::<ApiKeysArtifact>::with_file(

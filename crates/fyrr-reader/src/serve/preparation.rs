@@ -28,31 +28,19 @@ pub(super) fn prepare_warm(
     prepared.current.copy_claim = Some(Arc::new(copy));
     #[cfg(test)]
     let seed_hook = reader.test_hooks.clone();
-    let reservation = reader.preparation_reservation.clone();
-    let budget = reader.preparation_budget.clone();
-    let config = reader.config.clone();
     tokio::spawn(async move {
         let preparation = async {
             #[cfg(test)]
             seed_hook.cache_warming.wait().await;
-            let upgraded = reservation.upgrade(budget.permits)?;
-            prepared.preparation_reservation = upgraded;
-            prepared.generation_id = Arc::new(());
-            if !reservation.warm() {
-                prepared.vector_roots = Arc::default();
-            }
-            prepared.generation_state = crate::generation::GenerationState::Serving;
-            if config.reader.http.is_none() {
+            prepared.upgrade_generation()?;
+            if prepared.config.reader.http.is_none() {
                 prepared.prepare_admission().await?;
             }
             prepared.prewarm_files().await?;
             if prepared.generation_state != crate::generation::GenerationState::WarmReady {
                 return Ok(None);
             }
-            let latest = prepared
-                .head_cache
-                .read_fresh(prepared.control_store.as_ref(), &prepared.control_root)
-                .await?;
+            let latest = prepared.fresh_head().await?;
             if latest
                 .content
                 .as_ref()
@@ -93,7 +81,7 @@ pub(super) fn prepare_version(
     context: &PreparationContext,
     reader: Option<&PreparedReader>,
     trigger: Trigger,
-    cancel_warm: CancellationToken,
+    cancel_warm: Option<CancellationToken>,
 ) -> VersionPreparation {
     let context = context.clone();
     let current = reader.map(|r| {
@@ -101,7 +89,7 @@ pub(super) fn prepare_version(
             r.manifest.sequence,
             r.manifest.lance_version,
             r.manifest.committed_at,
-            r.shared.mirror_pin.clone(),
+            r.generation.publication.mirror_pin.clone(),
             (
                 r.manifest.publication_id.clone(),
                 r.manifest.incarnation.clone(),
@@ -109,25 +97,25 @@ pub(super) fn prepare_version(
         )
     });
     let session = reader
-        .map(|r| Arc::downgrade(&r.shared.native_session))
+        .map(|r| Arc::downgrade(&r.generation.publication.native_session))
         .unwrap_or_default();
     tokio::spawn(async move {
-        let config = &context.config;
         let preparation = async {
+            let namespace = context.namespace;
+            let config = &namespace.config;
             if let Some((_, version, _, _, _)) = &current {
-                let removed = context
-                    .cache
+                let removed = namespace
+                    .admission_cache
                     .lock()
                     .map_err(|_| AuthorizationUnavailable)?
                     .retain_content(*version);
                 drop(removed);
             }
-            let store = context.control_backend.clone();
-            let root = context.control_root.clone();
-            let store = context.mirror.wrap("control", store);
+            let root = &namespace.control_root;
+            let store = &namespace.control_store;
             // A version check, a refresh and SIGHUP read the head here; the
             // authorization checks of requests see what they saw.
-            let head = context.head_cache.read_fresh(store.as_ref(), &root).await?;
+            let head = namespace.fresh_head().await?;
             let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
             if let Some((sequence, _, committed, pin, (publication_id, incarnation))) = &current {
                 let replaced =
@@ -137,12 +125,12 @@ pub(super) fn prepare_version(
                     // head names in the one place a request holds it, read once
                     // when it changes, so readiness follows it and the next
                     // request uses it.
-                    context
+                    namespace
                         .identity_cache
                         .get_or_load(
                             config,
                             store.as_ref(),
-                            &root,
+                            root,
                             &head.incarnation,
                             &head.identity,
                         )
@@ -152,7 +140,7 @@ pub(super) fn prepare_version(
                     if trigger == Trigger::Collect
                         && let Ok(result) = tokio::time::timeout(
                             Duration::from_millis(10),
-                            context.mirror.evict_unpinned(),
+                            namespace.mirror.evict_unpinned(),
                         )
                         .await
                     {
@@ -160,7 +148,9 @@ pub(super) fn prepare_version(
                     }
                     return Ok(None);
                 }
-                cancel_warm.cancel();
+                if let Some(cancel) = cancel_warm {
+                    cancel.cancel();
+                }
                 pin.retire();
                 let age = (fyrr_core::clock::now() - *committed)
                     .to_std()
@@ -175,7 +165,7 @@ pub(super) fn prepare_version(
                         crate::storage::artifact(
                             config,
                             store.as_ref(),
-                            &root,
+                            root,
                             &head.incarnation,
                             &head.policy,
                         )
@@ -194,33 +184,19 @@ pub(super) fn prepare_version(
                     }
                 }
             }
-            let mut prepared = PreparedReader::open_shared(
-                config,
-                Some((
-                    (
-                        context.control_backend.clone(),
-                        context.control_root.clone(),
-                    ),
-                    session,
-                    context.mirror.clone(),
-                    context.cache.clone(),
-                    context.query_embeddings.clone(),
-                    context.policy_cache.clone(),
-                    context.identity_cache.clone(),
-                    context.head_cache.clone(),
-                    Arc::unwrap_or_clone(head),
-                )),
-                context.budget.clone(),
-                crate::search::AUTHORIZATION_CACHE_MAX_BYTES,
-                None,
+            let mut prepared = PreparedReader::reopen(
+                namespace,
+                Arc::unwrap_or_clone(head),
+                session,
+                context.query_embeddings,
             )
             .await?;
             // The process-lifetime spend counter, unless the namespace gained a reranker.
-            prepared.reranker = context.reranker.clone().or(prepared.reranker.take());
+            prepared.reranker = context.reranker.or(prepared.reranker.take());
             #[cfg(test)]
             let prepared = {
                 let mut prepared = prepared;
-                prepared.test_hooks = context.test_hooks.clone();
+                prepared.test_hooks = context.test_hooks;
                 prepared
             };
             // New generations become serving immediately; physical warming is

@@ -8,6 +8,7 @@
 //! (~75% fewer provider inputs in `docs/investigations/reader-query-and-fetch.md`).
 use super::{EmbeddingClient, ProviderStats, Role, identity};
 use crate::error::*;
+use crate::lru::Lru;
 use crate::metrics;
 use futures::{
     FutureExt, StreamExt,
@@ -40,133 +41,9 @@ fn query_key(profile: &str, query: &str) -> Key {
 }
 
 struct Entry {
-    key: Key,
     vector: Vector,
-    prev: Option<usize>,
-    next: Option<usize>,
     memory: OwnedSemaphorePermit,
     capacity: OwnedSemaphorePermit,
-}
-
-#[derive(Default)]
-struct Lru {
-    index: HashMap<Key, usize>,
-    entries: Vec<Option<Entry>>,
-    free: Vec<usize>,
-    head: Option<usize>,
-    tail: Option<usize>,
-}
-
-impl Lru {
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.index.len()
-    }
-
-    #[cfg(test)]
-    fn contains_key(&self, key: &Key) -> bool {
-        self.index.contains_key(key)
-    }
-
-    fn get(&mut self, key: &Key) -> Option<Vector> {
-        let slot = *self.index.get(key)?;
-        self.touch(slot);
-        self.entries[slot]
-            .as_ref()
-            .map(|entry| Arc::clone(&entry.vector))
-    }
-
-    fn touch_key(&mut self, key: &Key) -> bool {
-        let Some(&slot) = self.index.get(key) else {
-            return false;
-        };
-        self.touch(slot);
-        true
-    }
-
-    fn insert(
-        &mut self,
-        key: Key,
-        vector: Vector,
-        memory: OwnedSemaphorePermit,
-        capacity: OwnedSemaphorePermit,
-    ) {
-        let slot = self.free.pop().unwrap_or_else(|| {
-            self.entries.push(None);
-            self.entries.len() - 1
-        });
-        let old_head = self.head.replace(slot);
-        if let Some(head) = old_head {
-            if let Some(node) = self.entries[head].as_mut() {
-                node.prev = Some(slot);
-            }
-        } else {
-            self.tail = Some(slot);
-        }
-        self.entries[slot] = Some(Entry {
-            key,
-            vector,
-            prev: None,
-            next: old_head,
-            memory,
-            capacity,
-        });
-        self.index.insert(key, slot);
-    }
-
-    /// Removes and returns the LRU entry's `(memory, capacity)` permits so the
-    /// caller can reuse equal-sized permits directly without returning them to
-    /// contended semaphores.
-    fn pop_lru(&mut self) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-        let slot = self.tail?;
-        let entry = self.entries[slot].take()?;
-        self.tail = entry.prev;
-        if let Some(prev) = entry.prev {
-            if let Some(node) = self.entries[prev].as_mut() {
-                node.next = None;
-            }
-        } else {
-            self.head = None;
-        }
-        self.index.remove(&entry.key);
-        self.free.push(slot);
-        Some((entry.memory, entry.capacity))
-    }
-
-    fn touch(&mut self, slot: usize) {
-        if self.head == Some(slot) {
-            return;
-        }
-        let Some(entry) = self.entries[slot].as_ref() else {
-            return;
-        };
-        let (prev, next) = (entry.prev, entry.next);
-        if let Some(prev) = prev
-            && let Some(node) = self.entries[prev].as_mut()
-        {
-            node.next = next;
-        }
-        match next {
-            Some(next) => {
-                if let Some(node) = self.entries[next].as_mut() {
-                    node.prev = prev;
-                }
-            }
-            None => self.tail = prev,
-        }
-        let old_head = self.head.replace(slot);
-        if let Some(head) = old_head
-            && let Some(node) = self.entries[head].as_mut()
-        {
-            node.prev = Some(slot);
-        } else {
-            self.tail = Some(slot);
-        }
-        if let Some(node) = self.entries[slot].as_mut() {
-            node.prev = None;
-            node.next = old_head;
-        }
-    }
 }
 
 struct Pending {
@@ -234,7 +111,7 @@ impl Drop for RecordStats {
 
 #[derive(Default)]
 struct Cache {
-    entries: Lru,
+    entries: Lru<Key, Entry>,
     pending: HashMap<Key, Pending>,
 }
 
@@ -330,48 +207,42 @@ impl QueryEmbeddings {
             return;
         }
         let mut cache = crate::sync::lock(&self.cache);
-        if cache.entries.touch_key(&key) {
+        if cache.entries.get(&key).is_some() {
             return;
         }
-        let mut capacity = self.capacity.clone().try_acquire_many_owned(units).ok();
-        let mut memory = self.memory.clone().try_acquire_many_owned(units).ok();
-        if let (Some(capacity), Some(memory)) = (capacity.take(), memory.take()) {
-            cache.entries.insert(key, vector, memory, capacity);
-            return;
-        }
-        // Directly reuse an equal-sized LRU victim's permits so transient
-        // `self.memory` contention cannot steal freed permits or drain the
-        // cache across a batch of insertions.
         let mut freed = 0_u32;
         loop {
-            let Some((victim_memory, victim_capacity)) = cache.entries.pop_lru() else {
-                return;
-            };
-            if victim_memory.num_permits() == units as usize
-                && victim_capacity.num_permits() == units as usize
-            {
-                drop((capacity, memory));
-                cache
-                    .entries
-                    .insert(key, vector, victim_memory, victim_capacity);
-                return;
-            }
-            let released = u32::try_from(victim_memory.num_permits()).unwrap_or(u32::MAX);
-            drop((victim_memory, victim_capacity));
-            freed = freed.saturating_add(released);
-            if capacity.is_none() {
-                capacity = self.capacity.clone().try_acquire_many_owned(units).ok();
-            }
-            if memory.is_none() {
-                memory = self.memory.clone().try_acquire_many_owned(units).ok();
-            }
-            if let (Some(capacity), Some(memory)) = (capacity.take(), memory.take()) {
-                cache.entries.insert(key, vector, memory, capacity);
+            if let (Ok(capacity), Ok(memory)) = (
+                self.capacity.clone().try_acquire_many_owned(units),
+                self.memory.clone().try_acquire_many_owned(units),
+            ) {
+                cache.entries.insert_new(
+                    key,
+                    Entry {
+                        vector,
+                        memory,
+                        capacity,
+                    },
+                );
                 return;
             }
             if freed >= units {
                 return;
             }
+            // Reuse equal-sized permits directly so competing requests
+            // cannot take them between eviction and insertion.
+            let Some(mut victim) = cache.entries.pop_oldest() else {
+                return;
+            };
+            if victim.memory.num_permits() == units as usize
+                && victim.capacity.num_permits() == units as usize
+            {
+                victim.vector = vector;
+                cache.entries.insert_new(key, victim);
+                return;
+            }
+            freed = freed
+                .saturating_add(u32::try_from(victim.memory.num_permits()).unwrap_or(u32::MAX));
         }
     }
 
@@ -411,9 +282,9 @@ impl QueryEmbeddings {
         if !keys.is_empty() {
             let mut cache = crate::sync::lock(&self.cache);
             for &key in &keys {
-                if let Some(vector) = cache.entries.get(&key) {
+                if let Some(entry) = cache.entries.get(&key) {
                     hits += 1;
-                    vectors.push(Ok(vector));
+                    vectors.push(Ok(entry.vector.clone()));
                 } else {
                     misses += 1;
                     vectors.push(Err(EmbeddingUnavailable));
@@ -522,9 +393,9 @@ impl QueryEmbeddings {
             .retain(|_, entry| entry.call.upgrade().is_some());
         let mut fresh = Vec::new();
         for (key, indices) in missing {
-            if let Some(vector) = cache.entries.get(&key) {
+            if let Some(entry) = cache.entries.get(&key) {
                 for index in indices {
-                    work.vectors[index] = Ok(Arc::clone(&vector));
+                    work.vectors[index] = Ok(entry.vector.clone());
                 }
             } else if let Some(entry) = cache.pending.get(&key)
                 && let Some(call) = entry.call.upgrade()

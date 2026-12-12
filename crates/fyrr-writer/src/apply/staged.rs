@@ -596,6 +596,16 @@ pub(super) async fn verified_staged_fragments(
             .await
             .map_err(|error| scan_error(error, envelope, retry))?
     };
+    check_rows(config, envelope, payload, staged)
+}
+
+/// Both file-backed and in-process rows must match the declared changes.
+pub(super) fn check_rows(
+    config: &Config,
+    envelope: &PreparedEnvelope,
+    payload: &ContentPayload,
+    staged: RecordBatch,
+) -> Result<RecordBatch> {
     let documents: BTreeMap<_, _> = payload
         .documents
         .iter()

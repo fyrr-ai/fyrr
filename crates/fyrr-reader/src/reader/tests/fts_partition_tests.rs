@@ -901,7 +901,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
         subject
     };
     let counted = || {
-        let mut cache = reader.admission_cache.lock().unwrap();
+        let mut cache = reader.namespace.admission_cache.lock().unwrap();
         let rows = cache.content_rows(&reader.manifest.incarnation, reader.manifest.lance_version);
         rows.get().copied()
     };
@@ -958,6 +958,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     // A refresh to a newer version drops the cache's cell of this one, while
     // queries pinned to this publication still run: they count no more.
     reader
+        .namespace
         .admission_cache
         .lock()
         .unwrap()
@@ -979,7 +980,7 @@ async fn fuzzy_checks_follow_the_grant_on_storage() {
     // Fuzzy search opens via Lance's session index cache and rebinds to each
     // worker's mirror: worker B's fuzzy I/O never credits worker A's counters,
     // and FtsIndexCache pins no InvertedIndex handles outside Lance's cache.
-    assert_eq!(reader.shared.fts_indexes.opens(), 0);
+    assert_eq!(reader.generation.publication.fts_indexes.opens(), 0);
     let mut worker_a = reader.request();
     let mut worker_b = reader.request();
     worker_a

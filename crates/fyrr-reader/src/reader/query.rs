@@ -52,10 +52,6 @@ impl PreparedReader {
         deadline: Option<Instant>,
     ) -> Result<SearchOutput> {
         args.validate().map_err(|_| InvalidArgument)?;
-        let queries: Vec<&str> = args.search.queries.as_ref().map_or_else(
-            || vec![args.search.query.as_deref().unwrap_or("")],
-            |queries| queries.iter().map(String::as_str).collect(),
-        );
         let (total, before, telemetry, _pin) = self.request_prologue(!args.is_listing()).await?;
         // An unknown included attribute is refused even when nothing matches.
         self.returned_columns(args.members.fields.as_ref())?;
@@ -78,7 +74,7 @@ impl PreparedReader {
                 .min(deadline.saturating_duration_since(Instant::now()) / 10);
         self.current.response_claim = None;
         let outcome = self
-            .search_admitted(args, &queries, embedding_deadline, telemetry, completion)
+            .search_admitted(args, embedding_deadline, telemetry, completion)
             .await;
         let stage = Instant::now();
         let counters = self.mirror.counters();
@@ -133,7 +129,6 @@ impl PreparedReader {
     async fn search_admitted(
         &mut self,
         args: &QueryRequest,
-        queries: &[&str],
         embedding_deadline: Instant,
         mut telemetry: Telemetry,
         mut completion: Option<(&mut Option<DenseCompletion>, usize)>,
@@ -146,6 +141,13 @@ impl PreparedReader {
         if args.is_listing() {
             return self.listing(args, telemetry).await;
         }
+        let single = [args.search.query.as_deref().unwrap_or("")];
+        let batch = args
+            .search
+            .queries
+            .as_ref()
+            .map(|queries| queries.iter().map(String::as_str).collect::<Vec<_>>());
+        let queries = batch.as_deref().unwrap_or(&single);
         let k = args.effective_limit() as usize;
 
         let stage = Instant::now();
@@ -163,9 +165,12 @@ impl PreparedReader {
         let authorization = self.admission_predicate()?;
         let predicate = self.with_request_filter(&authorization);
         // The request's SQL and the grant's, where the text lane needs SQL.
-        let lexical_predicates =
-            Self::fts_requires_sql_prefilter(&self.dataset, &self.shared.indexes, &text)
-                .then_some((predicate.as_str(), authorization.as_str()));
+        let lexical_predicates = Self::fts_requires_sql_prefilter(
+            &self.dataset,
+            &self.generation.publication.indexes,
+            &text,
+        )
+        .then_some((predicate.as_str(), authorization.as_str()));
         self.stage(&mut telemetry, "predicate", stage, filter_counters);
         // Determine participation before preparing query vectors or consulting
         // the process cache. Refused arms cannot observe shared cache membership.
@@ -183,17 +188,16 @@ impl PreparedReader {
         }
         // Reserve added batch scratch from the same pool as serving generations.
         // Default requests retain their existing claims and executable path.
-        self.current.response_claim =
-            if args.search.queries.is_some() && self.selected_rows().max_len().unwrap_or(0) != 0 {
-                let attribute = args.search.vector_attribute.as_deref();
-                Some(self.batch_claim(
-                    queries.len(),
-                    queries.len() * k,
-                    self.decoded_numbers(attribute, RESCORED_ROWS)?,
-                )?)
-            } else {
-                None
-            };
+        self.current.response_claim = if batch.is_some() {
+            let attribute = args.search.vector_attribute.as_deref();
+            Some(self.batch_claim(
+                queries.len(),
+                queries.len() * k,
+                self.decoded_numbers(attribute, RESCORED_ROWS)?,
+            )?)
+        } else {
+            None
+        };
         let runtime = self.query_embeddings.clone();
         let mut vectors = match args.search.dense_key() {
             Some(key) => embedding::QueryWork::supplied(key.as_ref()),
@@ -293,7 +297,7 @@ impl PreparedReader {
             // structured + textual MCP output through transport buffering.
             .saturating_add(documents.min(max_documents) as u64 * 1024 * 1024);
         Ok(Arc::new(
-            self.preparation_budget.try_claim(bytes).ok_or(Busy)?,
+            self.namespace.budget.try_claim(bytes).ok_or(Busy)?,
         ))
     }
 
@@ -363,7 +367,8 @@ impl PreparedReader {
                 if let std::collections::btree_map::Entry::Vacant(slot) = masks.entry(sql) {
                     if retained_bytes > 0 {
                         mask_claims.push(
-                            self.preparation_budget
+                            self.namespace
+                                .budget
                                 .try_claim(retained_bytes)
                                 .ok_or(Busy)?,
                         );
@@ -442,9 +447,7 @@ impl PreparedReader {
             };
             embedding_failed |= vector.is_err();
             let predicate = self.request_predicate()?;
-            let limit = sub.limit as usize;
-            let mut lexical = Vec::new();
-            let dense = {
+            let (dense, lexical) = {
                 // Both lanes run at once, under the claim the request holds for
                 // both lanes of every sub-query; the dense lane routes first.
                 // The lexical lane holds its own handles of the dataset and of
@@ -452,7 +455,7 @@ impl PreparedReader {
                 let (dataset, selected) = (self.dataset.clone(), Arc::clone(self.selected_rows()));
                 let prefilter = Self::fts_requires_sql_prefilter(
                     &self.dataset,
-                    &self.shared.indexes,
+                    &self.generation.publication.indexes,
                     &TextMatch::default(),
                 );
                 let lexical_lane = async {
@@ -501,28 +504,16 @@ impl PreparedReader {
                 // to this stage, as a batch does.
                 (telemetry.stage_s3_requests, telemetry.stage_s3_bytes) = stages;
                 self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-                if let Some((rows, fetched, bound_hits)) = lexical_rows {
-                    lexical = rows;
+                let lexical = lexical_rows.map(|(rows, fetched, bound_hits)| {
                     telemetry.lexical_candidates_fetched += fetched;
                     telemetry.lexical_tie_bound_hits += bound_hits;
-                }
-                dense_rows?
+                    rows
+                });
+                (dense_rows?, lexical)
             };
             let (stage, counters) = (Instant::now(), self.mirror.counters());
-            let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
-                .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
-            ranked[index] = if sub.query.is_some() {
-                compose(
-                    dense,
-                    lexical,
-                    depth,
-                    &self.config.namespace.settings.retrieval,
-                    &Bonus::new(),
-                    &Selection::default(),
-                )?
-            } else {
-                crate::retrieval::dense_only(dense, depth, &Bonus::new(), &Selection::default())?
-            };
+            ranked[index] =
+                self.rank_candidates(args, sub.limit as usize, dense, lexical, Default::default())?;
             self.stage(&mut telemetry, "fusion", stage, counters);
         }
         // Every row was admitted by the caller's permissions and its own
@@ -530,63 +521,12 @@ impl PreparedReader {
         self.current.filter = None;
         drop(masks);
         drop(mask_claims);
-        let mut degraded = if embedding_failed {
-            vec![Lane::Dense]
-        } else {
-            vec![]
-        };
-        // Nothing to rerank against without text; a request may supply it.
-        let scored_text = args
-            .members
-            .rerank
-            .as_ref()
-            .and_then(|r| r.query.as_deref());
-        let texts: Vec<&str> = subs
-            .iter()
-            .map(|sub| scored_text.or(sub.query.as_deref()).unwrap_or(""))
-            .collect();
-        let unscored: Vec<_> = (0..subs.len())
-            .filter(|index| texts[*index].is_empty())
-            .map(|index| (index, std::mem::take(&mut ranked[index])))
-            .collect();
-        if crate::rerank::rerank(
-            self,
-            &texts,
-            &mut ranked,
-            args.members.rerank.as_ref(),
-            &mut telemetry,
-        )
-        .await?
-        {
-            degraded.push(Lane::Rerank);
-        }
-        for (index, rows) in unscored {
-            ranked[index] = rows;
-        }
-        // Rows past a sub-query's limit, kept for the reranker, never reach the fusion.
-        for (sub, rows) in subs.iter().zip(&mut ranked) {
-            rows.truncate(sub.limit as usize);
-        }
         let queries: Vec<&str> = subs
             .iter()
             .map(|sub| sub.query.as_deref().unwrap_or(""))
             .collect();
-        let selected = select_hits(
-            ranked,
-            &queries,
-            args,
-            args.search.output.unwrap_or(OutputMode::Excerpt),
-            args.effective_limit() as usize,
-            max_documents,
-        );
-        self.hydrate_selected(
-            selected,
-            degraded,
-            telemetry,
-            None,
-            args.members.fields.as_ref(),
-        )
-        .await
+        self.finish_search_batch(args, &queries, ranked, embedding_failed, telemetry)
+            .await
     }
 
     async fn lexical_batch(
@@ -745,6 +685,31 @@ impl PreparedReader {
         Ok::<_, ReaderError>((results, failed))
     }
 
+    /// An empty text lane still participates in hybrid scoring. Only a
+    /// vector-only query keeps the original distance order.
+    fn rank_candidates(
+        &self,
+        args: &QueryRequest,
+        limit: usize,
+        dense: Vec<Candidate>,
+        lexical: Option<Vec<Candidate>>,
+        (bonus, selection): (Bonus, Selection),
+    ) -> Result<Vec<Candidate>> {
+        let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
+            .map_or(limit, |rerank| limit.max(rerank.settings.candidates));
+        match lexical {
+            Some(rows) => compose(
+                dense,
+                rows,
+                depth,
+                &self.config.namespace.settings.retrieval,
+                &bonus,
+                &selection,
+            ),
+            None => crate::retrieval::dense_only(dense, depth, &bonus, &selection),
+        }
+    }
+
     async fn compose_queries(
         &mut self,
         args: &QueryRequest,
@@ -786,22 +751,9 @@ impl PreparedReader {
                     predicate.to_owned(),
                 ));
             }
-            let depth = crate::rerank::configured(self, args.members.rerank.as_ref())
-                .map_or(k, |rerank| k.max(rerank.settings.candidates));
-            let (bonus, selection) =
-                crate::cap::ranking_inputs(self, args, [&dense, &lexical]).await?;
-            let selected = if args.has_text() {
-                compose(
-                    dense,
-                    lexical,
-                    depth,
-                    &self.config.namespace.settings.retrieval,
-                    &bonus,
-                    &selection,
-                )?
-            } else {
-                crate::retrieval::dense_only(dense, depth, &bonus, &selection)?
-            };
+            let inputs = crate::cap::ranking_inputs(self, args, [&dense, &lexical]).await?;
+            let selected =
+                self.rank_candidates(args, k, dense, args.has_text().then_some(lexical), inputs)?;
             #[cfg(test)]
             self.trace_stages(|stages| {
                 stages["composition"] = serde_json::json!(
@@ -828,7 +780,7 @@ impl PreparedReader {
     ) -> Result<SearchOutput> {
         let k = args.effective_limit() as usize;
         let output = args.search.output.unwrap_or(OutputMode::Excerpt);
-        let max_documents = if args.search.queries.is_some() {
+        let max_documents = if args.search.queries.is_some() || args.members.sub_queries.is_some() {
             self.config.namespace.settings.retrieval.max_documents
         } else {
             k
@@ -838,25 +790,10 @@ impl PreparedReader {
         } else {
             vec![]
         };
-        // Nothing to rerank against without text; a request may supply it.
-        let scored_text = args
-            .members
-            .rerank
-            .as_ref()
-            .and_then(|r| r.query.as_deref());
-        let texts: Vec<&str> = queries
-            .iter()
-            .map(|query| scored_text.unwrap_or(query))
-            .collect();
-        if (args.has_text() || scored_text.is_some())
-            && crate::rerank::rerank(
-                self,
-                &texts,
-                &mut ranked_queries,
-                args.members.rerank.as_ref(),
-                &mut telemetry,
-            )
-            .await?
+        let choice = args.members.rerank.as_ref();
+        if (args.has_text() || choice.is_some_and(|r| r.query.is_some()))
+            && crate::rerank::rerank(self, queries, &mut ranked_queries, choice, &mut telemetry)
+                .await?
         {
             degraded.push(Lane::Rerank);
         }

@@ -21,7 +21,7 @@ pub(super) async fn content_page(
         .checked_add(1)
         .ok_or(WriterError::CursorSequenceOverflow)?;
     lease.state().await?;
-    let payload = stage(
+    let (mut payload, rows) = stage(
         config,
         source,
         changes,
@@ -29,9 +29,13 @@ pub(super) async fn content_page(
         cache,
         permission_stream,
         &[],
-        &Arc::default(),
     )
     .await?;
+    if let Some(rows) = rows {
+        payload
+            .fragments
+            .push(write_fragment(config, rows, Arc::default()).await?);
+    }
     let quarantined_count = payload.quarantined.len() as u64;
     fyrr_reader::storage::persist_native_files(
         config,
@@ -56,9 +60,7 @@ pub(super) async fn content_page(
     Ok(quarantined_count)
 }
 
-/// Embeds the rows of `changes` and writes them as data files that no version
-/// of the table names yet, which are in `staged` also when that fails.
-#[allow(clippy::too_many_arguments)]
+/// Builds the same columns for a durable connector page and a queued API request.
 pub(super) async fn stage(
     config: &Config,
     source: &fyrr_core::config::SourceConfig,
@@ -67,9 +69,7 @@ pub(super) async fn stage(
     cache: &mut WriterEmbedding,
     permission_stream: bool,
     attributes: &[(String, ArrayRef)],
-    staged: &Arc<Staged>,
-) -> Result<ContentPayload> {
-    let (store, root) = namespace_store(config)?;
+) -> Result<(ContentPayload, Option<RecordBatch>)> {
     for change in &changes {
         let ContentChange::Write(Judged { change, .. }, _) = change else {
             continue;
@@ -108,28 +108,28 @@ pub(super) async fn stage(
         config,
         source,
         tokens: crate::apply::SourceTokens::new(config, &hasher, &source.id),
-        store: &store,
-        root: &root,
         base_head,
         permission_stream,
         attributes,
-        staged,
     };
     let mut rows = PageRows::default();
     for change in changes {
         rows.append(&page, change, &mut embedded)?;
     }
-    let fragments = rows.columns.fragments(&page).await?;
-    Ok(ContentPayload {
-        embedding: identity(&config.embedding),
-        chunk_profile: chunk_identity(),
-        table_schema_version: fyrr_core::envelope::TABLE_SCHEMA_VERSION,
-        documents: rows.documents,
-        fragments,
-        quarantined: rows.quarantined,
-        filter_writes: rows.filter_writes,
-        longest_lists: crate::prepare::longest_lists(config, attributes),
-    })
+    let batch = rows.columns.batch(&page)?;
+    Ok((
+        ContentPayload {
+            embedding: identity(&config.embedding),
+            chunk_profile: chunk_identity(),
+            table_schema_version: fyrr_core::envelope::TABLE_SCHEMA_VERSION,
+            documents: rows.documents,
+            fragments: Vec::new(),
+            quarantined: rows.quarantined,
+            filter_writes: rows.filter_writes,
+            longest_lists: crate::prepare::longest_lists(config, attributes),
+        },
+        batch,
+    ))
 }
 
 struct Page<'a> {
@@ -137,15 +137,12 @@ struct Page<'a> {
     source: &'a fyrr_core::config::SourceConfig,
     /// The reader and container tokens of the source, for every row of the page.
     tokens: crate::apply::SourceTokens<'a>,
-    store: &'a Arc<dyn ObjectStore>,
-    root: &'a Path,
     base_head: &'a Option<BaseHead>,
     permission_stream: bool,
     /// The typed attribute columns of the rows, in the order of the table's
     /// columns: a fragment names its columns by position, so another order
     /// would store each value under another attribute.
     attributes: &'a [(String, ArrayRef)],
-    staged: &'a Arc<Staged>,
 }
 #[derive(Default)]
 struct PageRows {
@@ -655,82 +652,88 @@ impl RowColumns {
         }
         Ok(count)
     }
-    async fn fragments(self, page: &Page<'_>) -> Result<Vec<PreparedFragment>> {
+    fn batch(self, page: &Page<'_>) -> Result<Option<RecordBatch>> {
         let config = page.config;
-        let store = page.store;
-        let root = page.root;
-        let mut fragments = Vec::new();
-        if !self.records.is_empty() {
-            let reader_array = string_lists(self.readers.iter().map(Vec::as_slice));
-            let vector_array = vector_column(
-                config.namespace.settings.dense_element,
-                config.embedding.dimensions,
-                self.vectors.iter().map(Vec::as_slice),
-            );
-            let attribute_array = string_lists(self.attributes.iter().map(Vec::as_slice));
-            // An API request brings its attribute columns; a connector's rows
-            // take theirs from the metadata of their documents.
-            let typed = self
-                .typed
-                .map_or_else(|| page.attributes.to_vec(), AttributeColumns::finish);
-            let mut columns: Vec<ArrayRef> = vec![
-                Arc::new(StringArray::from(self.sources)),
-                Arc::new(StringArray::from(self.roots)),
-                Arc::new(StringArray::from(self.records)),
-                Arc::new(StringArray::from(self.revisions)),
-                Arc::new(reader_array),
-                vector_array,
-                Arc::new(StringArray::from(self.texts)),
-                Arc::new(StringArray::from(self.metadata)),
-                Arc::new(UInt64Array::from(self.record_orders)),
-                Arc::new(LargeBinaryArray::from_iter(self.maps)),
-                Arc::new(StringArray::from(self.uris)),
-                Arc::new(StringArray::from(self.types)),
-                Arc::new(StringArray::from(self.projects)),
-                Arc::new(StringArray::from(self.authors)),
-                Arc::new(TimestampMicrosecondArray::from(self.updated).with_timezone("UTC")),
-                Arc::new(attribute_array),
-            ];
-            columns.extend(typed.iter().map(|(_, column)| column.clone()));
-            let schema = schema_with(
-                config.embedding.dimensions,
-                config.namespace.settings.dense_element,
-                typed
-                    .iter()
-                    .map(|(name, column)| Field::new(name, column.data_type().clone(), true))
-                    .collect(),
-            );
-            let rows = RecordBatch::try_new(schema.clone(), columns)
-                .map_err(|_| WriterError::PreparedRowsInvalid)?;
-            let params = WriteParams {
-                store_params: Some(store_params(config)?),
-                progress: page.staged.clone(),
-                ..Default::default()
-            };
-            let uri = dataset_uri(config);
-            // One fragment: only then is the file named before it is written.
-            let fragment = FragmentCreateBuilder::new(&uri)
-                .write_params(&params)
-                .write(RecordBatchIterator::new(vec![Ok(rows)], schema), None)
-                .await
-                .map_err(|_| WriterError::FragmentWriteFailed)?;
-            let paths: Vec<_> = fragment
-                .files
-                .iter()
-                .map(|file| format!("data/{}", file.path))
-                .collect();
-            let (files, binding) =
-                bind_files(store.as_ref(), root, &paths, Some(uri.as_str())).await?;
-            fragments.push(PreparedFragment {
-                digest: binding,
-                rows: fragment.physical_rows.unwrap_or(0) as u64,
-                files,
-                lance_fragment: serde_json::to_value(fragment)
-                    .map_err(|_| WriterError::PreparedFragmentInvalid)?,
-            });
+        if self.records.is_empty() {
+            return Ok(None);
         }
-        Ok(fragments)
+        let reader_array = string_lists(self.readers.iter().map(Vec::as_slice));
+        let vector_array = vector_column(
+            config.namespace.settings.dense_element,
+            config.embedding.dimensions,
+            self.vectors.iter().map(Vec::as_slice),
+        );
+        let attribute_array = string_lists(self.attributes.iter().map(Vec::as_slice));
+        // An API request brings its attribute columns; a connector's rows
+        // take theirs from the metadata of their documents.
+        let typed = self
+            .typed
+            .map_or_else(|| page.attributes.to_vec(), AttributeColumns::finish);
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(self.sources)),
+            Arc::new(StringArray::from(self.roots)),
+            Arc::new(StringArray::from(self.records)),
+            Arc::new(StringArray::from(self.revisions)),
+            Arc::new(reader_array),
+            vector_array,
+            Arc::new(StringArray::from(self.texts)),
+            Arc::new(StringArray::from(self.metadata)),
+            Arc::new(UInt64Array::from(self.record_orders)),
+            Arc::new(LargeBinaryArray::from_iter(self.maps)),
+            Arc::new(StringArray::from(self.uris)),
+            Arc::new(StringArray::from(self.types)),
+            Arc::new(StringArray::from(self.projects)),
+            Arc::new(StringArray::from(self.authors)),
+            Arc::new(TimestampMicrosecondArray::from(self.updated).with_timezone("UTC")),
+            Arc::new(attribute_array),
+        ];
+        columns.extend(typed.iter().map(|(_, column)| column.clone()));
+        let schema = schema_with(
+            config.embedding.dimensions,
+            config.namespace.settings.dense_element,
+            typed
+                .iter()
+                .map(|(name, column)| Field::new(name, column.data_type().clone(), true))
+                .collect(),
+        );
+        RecordBatch::try_new(schema, columns)
+            .map(Some)
+            .map_err(|_| WriterError::PreparedRowsInvalid)
     }
+}
+
+pub(super) async fn write_fragment(
+    config: &Config,
+    rows: RecordBatch,
+    staged: Arc<Staged>,
+) -> Result<PreparedFragment> {
+    let (store, root) = namespace_store(config)?;
+    let schema = rows.schema();
+    let params = WriteParams {
+        store_params: Some(store_params(config)?),
+        progress: staged,
+        ..Default::default()
+    };
+    let uri = dataset_uri(config);
+    // One fragment: only then is the file named before it is written.
+    let fragment = FragmentCreateBuilder::new(&uri)
+        .write_params(&params)
+        .write(RecordBatchIterator::new(vec![Ok(rows)], schema), None)
+        .await
+        .map_err(|_| WriterError::FragmentWriteFailed)?;
+    let paths: Vec<_> = fragment
+        .files
+        .iter()
+        .map(|file| format!("data/{}", file.path))
+        .collect();
+    let (files, binding) = bind_files(store.as_ref(), &root, &paths, Some(uri.as_str())).await?;
+    Ok(PreparedFragment {
+        digest: binding,
+        rows: fragment.physical_rows.unwrap_or(0) as u64,
+        files,
+        lance_fragment: serde_json::to_value(fragment)
+            .map_err(|_| WriterError::PreparedFragmentInvalid)?,
+    })
 }
 
 #[cfg(test)]
@@ -766,19 +769,14 @@ mod tests {
             ],
         }))
         .unwrap();
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let (root, staged) = (Path::from("tokens"), Arc::default());
         let hasher = fyrr_reader::storage::Hasher::new(&config);
         let page = Page {
             config: &config,
             source: &source,
             tokens: crate::apply::SourceTokens::new(&config, &hasher, "s"),
-            store: &store,
-            root: &root,
             base_head: &None,
             permission_stream: true,
             attributes: &[],
-            staged: &staged,
         };
         let rows = DocumentRows::new(&page, &change).unwrap();
         let mut columns = RowColumns::default();
@@ -851,7 +849,6 @@ mod tests {
             &mut cache,
             false,
             &[],
-            &Arc::default(),
         )
         .await;
         assert_eq!(refused.err(), Some(WriterError::LocalFilesReadersInvalid));
@@ -995,8 +992,6 @@ mod tests {
         )
         .unwrap()
         .config;
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let (root, staged) = (Path::from("meta-eq"), Arc::default());
         let hasher = fyrr_reader::storage::Hasher::new(&config);
 
         let reference = |page: &Page<'_>,
@@ -1092,12 +1087,9 @@ mod tests {
                 config: &config,
                 source,
                 tokens: crate::apply::SourceTokens::new(&config, &hasher, &source.id),
-                store: &store,
-                root: &root,
                 base_head: &None,
                 permission_stream,
                 attributes: &[],
-                staged: &staged,
             };
             let rows = DocumentRows::new(&page, change).unwrap();
             let tokens = vec!["tok:a".to_owned(), "tok:ž\"\\".to_owned()];

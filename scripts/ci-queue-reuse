@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Print one successful PR run ID, or exit nonzero to run the queue's own CI.
+# The workflow passes the selected rows. Only the first entry on the current
+# main can reuse a run. A later entry also includes other unmerged changes.
+set -euo pipefail
+rows="$1"
+[[ "$GITHUB_REF" =~ ^refs/heads/gh-readonly-queue/main/pr-([0-9]+)-[0-9a-f]{40}$ ]]
+pr="${BASH_REMATCH[1]}"
+base="$(git rev-parse refs/remotes/origin/queue-base)"
+[[ "$(git rev-parse HEAD^1)" == "$base" ]]
+tree="$(git rev-parse 'HEAD^{tree}')"
+
+# Only trust a same-repository PR targeting main. Never use artifacts or
+# executable code from a previous run to decide whether checks passed.
+repo="repos/$GITHUB_REPOSITORY"
+head="$(gh api "$repo/pulls/$pr" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+  select(.state == "open" and .base.ref == "main" and .head.repo.full_name == $repo)
+  | .head.sha | select(test("^[0-9a-f]{40}$"))')"
+run="$(gh api "$repo/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=1" |
+  jq -er --arg repo "$GITHUB_REPOSITORY" --arg head "$head" --argjson pr "$pr" '
+    .workflow_runs[0] | select(.event == "pull_request" and .head_sha == $head
+      and .head_repository.full_name == $repo
+      and .status == "completed" and .conclusion == "success" and .run_attempt == 1
+      and .path == ".github/workflows/ci.yml" and (.created_at | fromdateiso8601) > now - 86400
+      and any(.pull_requests[]; .number == $pr and .base.ref == "main"))
+    | .id | numbers')"
+
+# The pull_request run's head_sha is the branch tip. The selection step
+# records github.sha, the actual merge commit checked out by the test jobs.
+jobs="$(gh api "$repo/actions/runs/$run/attempts/1/jobs?per_page=100")"
+merge="$(jq -er --argjson rows "$rows" '
+  select(.total_count == (.jobs | length))
+  | [.jobs[] | select(.conclusion == "success") | .name] as $passed
+  | ["select full-tier rows", "build test executables", "lint, clippy and python",
+     "scripts/ci", "full-tier rows for changed paths",
+     "quick tests (1/3)", "quick tests (2/3)", "quick tests (3/3)",
+     ($rows[] | "full-tier row (\(.))")] as $required
+  | select(($passed | sort) == ($required | sort))
+  | [.jobs[] | select(.name == "select full-tier rows")
+     | .steps[] | select(.conclusion == "success")
+     | .name | capture("^Select rows for (?<sha>[0-9a-f]{40})$").sha]
+  | select(length == 1) | .[0]' <<< "$jobs")"
+gh api "$repo/git/commits/$merge" | jq -e --arg base "$base" --arg head "$head" --arg tree "$tree" '
+  .tree.sha == $tree and [.parents[].sha] == [$base, $head]' >/dev/null
+echo "$run"

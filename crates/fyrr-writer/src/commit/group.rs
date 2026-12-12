@@ -35,7 +35,16 @@ pub(crate) async fn commit_one(
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
 ) -> Result<u64> {
-    commit_as(config, true, stage_timings, lease, envelopes, outcome).await
+    commit_as(
+        config,
+        true,
+        stage_timings,
+        lease,
+        envelopes,
+        outcome,
+        BTreeMap::new(),
+    )
+    .await
 }
 
 /// [`commit_one`]; unless it `configures`, the identity and the policy stay as they are
@@ -47,6 +56,7 @@ pub(crate) async fn commit_as(
     lease: &LeaseGuard,
     envelopes: Vec<PreparedEnvelope>,
     outcome: &mut Outcome,
+    queued: BTreeMap<String, arrow_array::RecordBatch>,
 ) -> Result<u64> {
     let preparation_start = std::time::Instant::now();
     let (store, root) = namespace_store(config)?;
@@ -142,6 +152,7 @@ pub(crate) async fn commit_as(
         .content
         .is_some()
         .then(crate::apply::DeferredFiles::default);
+    work.queued = queued;
     work.apply_groups(
         &non_content,
         &content,

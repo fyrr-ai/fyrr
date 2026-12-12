@@ -1,6 +1,24 @@
 use super::*;
 
+impl NamespaceResources {
+    pub(crate) async fn fresh_head(&self) -> Result<Arc<ServingHead>> {
+        Ok(self
+            .head_cache
+            .read_fresh(self.control_store.as_ref(), &self.control_root)
+            .await?)
+    }
+}
+
 impl PreparedReader {
+    /// Charge the read to this worker, including a background warming copy.
+    pub(crate) async fn fresh_head(&self) -> Result<Arc<ServingHead>> {
+        Ok(self
+            .namespace
+            .head_cache
+            .read_fresh(self.control_store.as_ref(), &self.namespace.control_root)
+            .await?)
+    }
+
     pub async fn open(config: &Config) -> Result<Self> {
         let budget = PreparationReservation::pool(config)?;
         Self::open_in(config, budget, AUTHORIZATION_CACHE_MAX_BYTES, None).await
@@ -29,115 +47,94 @@ impl PreparedReader {
         authorization_bytes: usize,
         mirror: Option<std::path::PathBuf>,
     ) -> Result<Self> {
-        let reader = Self::open_shared(config, None, budget, authorization_bytes, mirror).await?;
+        let options = Self::storage_options(config)?;
+        let (control_backend, control_root) = namespace_store(config)?;
+        let directory = match mirror {
+            Some(directory) => directory,
+            None => {
+                let directory = Self::mirror_dataset_directory(config)?;
+                if let Some(root) = directory.parent() {
+                    MirrorStore::private_directory(root).map_err(|_| StorageUnavailable)?;
+                }
+                directory
+            }
+        };
+        let mirror = MirrorStore::new(directory, config.reader.mirror_max_bytes)?;
+        mirror.bind_dataset(&dataset_uri(config))?;
+        let namespace = Arc::new(NamespaceResources {
+            config: Arc::new(config.clone()),
+            budget,
+            control_store: mirror.wrap("control", control_backend.clone()),
+            mirror,
+            control_backend,
+            control_root,
+            admission_cache: Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
+                authorization_bytes,
+            ))),
+            policy_cache: Default::default(),
+            identity_cache: Default::default(),
+            head_cache: HeadCache::new(config),
+        });
+        let head = namespace.fresh_head().await?;
+        let reader =
+            Self::open_publication(namespace, options, Arc::unwrap_or_clone(head), None, None)
+                .await?;
         reader.report_cache_degradation(false);
         Ok(reader)
     }
     // Numeric resource telemetry at actual activation only.
     pub(crate) fn report_cache_degradation(&self, previously_degraded: bool) {
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if !previously_degraded && !self.shared.native_session.fits(needed) {
+        if !previously_degraded && !self.generation.publication.native_session.fits(needed) {
             emit(format_args!(
                 "telemetry native_cache=degraded reason=cache_budget needed_bytes={} \
                     available_bytes={}",
                 needed.0.saturating_add(needed.1),
-                self.shared.native_session.bytes()
+                self.generation.publication.native_session.bytes()
             ));
         }
     }
-    pub(crate) async fn open_shared(
-        config: &Config,
-        shared: Option<SharedReaderResources>,
-        preparation_budget: MemoryPool,
-        authorization_bytes: usize,
-        mirror_directory: Option<std::path::PathBuf>,
-    ) -> Result<Self> {
-        let options = config
+    fn storage_options(config: &Config) -> Result<fyrr_core::config::StorageOptions> {
+        config
             .storage
             .object_store_options(&ProcessEnvironment)
-            .map_err(|_| StorageConfigurationInvalid)?;
-        let (
-            (control_backend, root),
-            shared_session,
-            mirror,
-            admission_cache,
-            query_embeddings,
-            policy_cache,
-            identity_cache,
-            head_cache,
-            head,
-        ) = if let Some((
-            control,
-            session,
-            mirror,
-            cache,
-            queries,
-            policies,
-            identities,
-            heads,
-            head,
-        )) = shared
-        {
-            (
-                control,
-                session.upgrade(),
-                mirror,
-                cache,
-                Some(queries),
-                policies,
-                identities,
-                heads,
-                Some(head),
-            )
-        } else {
-            (
-                namespace_store(config)?,
-                None,
-                Arc::new(MirrorStore::new(
-                    match mirror_directory {
-                        Some(directory) => directory,
-                        // A directory of the namespace, in a private root.
-                        None => {
-                            let directory = Self::mirror_dataset_directory(config)?;
-                            if let Some(root) = directory.parent() {
-                                MirrorStore::private_directory(root)
-                                    .map_err(|_| StorageUnavailable)?;
-                            }
-                            directory
-                        }
-                    },
-                    config.reader.mirror_max_bytes,
-                )?),
-                Arc::new(std::sync::Mutex::new(AuthorizationCache::with_max_bytes(
-                    authorization_bytes,
-                ))),
-                None,
-                Default::default(),
-                Default::default(),
-                crate::storage::HeadCache::new(config),
-                None,
-            )
-        };
-        mirror.bind_dataset(&dataset_uri(config))?;
-        let store = mirror.wrap("control", control_backend.clone());
-        // The generation's own head: requests of it never check an older one.
-        // A version check passes the head it decided on, so the open cannot
-        // read a namespace that replaced it since.
-        let head: ServingHead = match head {
-            Some(head) => head,
-            None => Arc::unwrap_or_clone(head_cache.read_fresh(store.as_ref(), &root).await?),
-        };
+            .map_err(|_| StorageConfigurationInvalid)
+    }
+
+    /// Use the exact head the version check decided on, even if a replacement
+    /// has appeared since. A drained generation need not keep its session alive.
+    pub(crate) async fn reopen(
+        namespace: Arc<NamespaceResources>,
+        head: ServingHead,
+        session: std::sync::Weak<NativeSession>,
+        queries: Arc<embedding::QueryEmbeddings>,
+    ) -> Result<Self> {
+        let options = Self::storage_options(&namespace.config)?;
+        Self::open_publication(namespace, options, head, session.upgrade(), Some(queries)).await
+    }
+
+    async fn open_publication(
+        namespace: Arc<NamespaceResources>,
+        options: fyrr_core::config::StorageOptions,
+        head: ServingHead,
+        shared_session: Option<Arc<NativeSession>>,
+        query_embeddings: Option<Arc<embedding::QueryEmbeddings>>,
+    ) -> Result<Self> {
+        let config = &namespace.config;
+        let store = &namespace.control_store;
+        let root = &namespace.control_root;
+        let preparation_budget = &namespace.budget;
         if head.namespace != config.namespace.name {
             return Err(AuthorizationUnavailable);
         }
         let pointer = head.content.as_ref().ok_or(PublicationUnavailable)?;
         let (manifest, policy, identity) = Self::read_publication(
             store.as_ref(),
-            &root,
+            root,
             &head,
             pointer,
             config,
-            (&policy_cache, &identity_cache),
+            (&namespace.policy_cache, &namespace.identity_cache),
         )
         .await?;
         // The publication was built with the settings the namespace records.
@@ -146,7 +143,6 @@ impl PreparedReader {
         }
         // The namespace's own settings, not this process's file, define how it is read.
         // A namespace with a reranker needs this file's `[namespace.rerank]`.
-        let process_config = Arc::new(config.clone());
         let config = Arc::new(
             config
                 .with_settings(&policy.settings)
@@ -159,7 +155,7 @@ impl PreparedReader {
                 .spent
                 .query_embeddings(&config.embedding, preparation_budget.permits.clone())?,
         };
-        let mirror = Arc::new(mirror.for_publication(&manifest));
+        let mirror = Arc::new(namespace.mirror.for_publication(&manifest));
         if config.reader.http.is_none() {
             Self::principal_tokens(&config, &identity, &policy, None)?;
         }
@@ -170,7 +166,7 @@ impl PreparedReader {
             if code != StorageUnavailable {
                 return code;
             }
-            match head_cache.read_fresh(store.as_ref(), &root).await {
+            match namespace.fresh_head().await {
                 Ok(latest)
                     if !Self::same_lineage(
                         &latest,
@@ -184,13 +180,13 @@ impl PreparedReader {
                 _ => code,
             }
         };
-        let (dataset, mirror_pin, generation_state, native_session, preparation_reservation) =
+        let (dataset, mirror_pin, native_session, preparation_reservation) =
             match Self::open_generation(
                 &config,
                 &manifest,
                 &mirror,
                 shared_session,
-                &preparation_budget,
+                preparation_budget,
                 options.clone(),
             )
             .await
@@ -217,32 +213,29 @@ impl PreparedReader {
             #[cfg(test)]
             test_hooks: Arc::default(),
             current: RequestState::default(),
-            shared: PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
+            generation_state: if preparation_reservation.warm() {
+                GenerationState::Serving
+            } else {
+                GenerationState::Cold
+            },
+            generation: Generation::new(
+                PublicationResources::new(unmirrored, indexes, mirror_pin, native_session),
+                preparation_reservation,
+            ),
             config: config.clone(),
-            process_config,
+            control_store: store.clone(),
+            namespace,
             dataset,
             manifest: Arc::new(manifest),
             head,
             policy,
             identity,
-            policy_cache,
-            identity_cache,
-            head_cache,
             scope: scope::RequestScope::new(config.reader.http.is_some()),
-            admission_cache,
             rows: RowSelection::Pending,
             fallback_probes: config.reader.nprobes.saturating_mul(2),
-            vector_roots: Arc::default(),
             mirror,
-            generation_state,
-            generation_id: Arc::new(()),
-            preparation_budget,
-            preparation_reservation,
             query_embeddings,
             reranker,
-            control_store: store,
-            control_backend,
-            control_root: root,
         };
         reader.authorization()?;
         if reader.config.reader.http.is_none() {
@@ -253,10 +246,7 @@ impl PreparedReader {
         // of the namespace it replaced. A newer publication of the same namespace
         // is for the next version check; the requests check their grants against
         // the head read here.
-        let latest = reader
-            .head_cache
-            .read_fresh(reader.control_store.as_ref(), &reader.control_root)
-            .await?;
+        let latest = reader.fresh_head().await?;
         if !Self::same_lineage(
             &latest,
             &reader.manifest.publication_id,
@@ -329,7 +319,6 @@ impl PreparedReader {
     ) -> Result<(
         Arc<Dataset>,
         Arc<MirrorLease>,
-        GenerationState,
         Arc<NativeSession>,
         Arc<PreparationReservation>,
     )> {
@@ -399,18 +388,7 @@ impl PreparedReader {
             .await
             .map_err(|_| StorageUnavailable)?,
         );
-        let generation_state = if preparation_reservation.warm() {
-            GenerationState::Serving
-        } else {
-            GenerationState::Cold
-        };
-        Ok((
-            dataset,
-            mirror_pin,
-            generation_state,
-            native_session,
-            preparation_reservation,
-        ))
+        Ok((dataset, mirror_pin, native_session, preparation_reservation))
     }
     /// The reader of one request: the generation's state, with I/O counters
     /// of its own over the generation's one Lance store.
@@ -418,40 +396,51 @@ impl PreparedReader {
         let mirror = Arc::new(self.mirror.worker());
         Self {
             current: RequestState::default(),
-            shared: self.shared.clone(),
+            generation: self.generation.clone(),
             dataset: Arc::new(
-                self.shared
+                self.generation
+                    .publication
                     .unmirrored
                     .with_object_store_wrappers([mirror.clone() as Arc<dyn WrappingObjectStore>]),
             ),
-            control_store: mirror.wrap("control", self.control_backend.clone()),
+            control_store: mirror.wrap("control", self.namespace.control_backend.clone()),
             mirror,
             #[cfg(test)]
             test_hooks: self.test_hooks.clone(),
             config: self.config.clone(),
-            process_config: self.process_config.clone(),
+            namespace: self.namespace.clone(),
             manifest: self.manifest.clone(),
             head: self.head.clone(),
-            head_cache: self.head_cache.clone(),
             policy: self.policy.clone(),
-            policy_cache: self.policy_cache.clone(),
             identity: self.identity.clone(),
-            identity_cache: self.identity_cache.clone(),
             scope: self.scope.clone(),
-            admission_cache: self.admission_cache.clone(),
             rows: self.rows.for_request(),
             fallback_probes: self.fallback_probes,
-            vector_roots: self.vector_roots.clone(),
             generation_state: self.generation_state,
-            generation_id: self.generation_id.clone(),
-            preparation_budget: self.preparation_budget.clone(),
-            preparation_reservation: self.preparation_reservation.clone(),
             reranker: self.reranker.clone(),
             query_embeddings: self.query_embeddings.clone(),
-            control_backend: self.control_backend.clone(),
-            control_root: self.control_root.clone(),
         }
     }
+    /// Warm a distinct copy. Reuse opened roots only when the old
+    /// reservation already paid for them.
+    pub(crate) fn upgrade_generation(&mut self) -> Result<()> {
+        let old = &self.generation;
+        let reservation = old
+            .reservation
+            .upgrade(self.namespace.budget.permits.clone())?;
+        self.generation = Arc::new(Generation {
+            roots: if old.reservation.warm() {
+                old.roots.clone()
+            } else {
+                Arc::default()
+            },
+            publication: old.publication.clone(),
+            reservation,
+        });
+        self.generation_state = GenerationState::Serving;
+        Ok(())
+    }
+
     /// Keeps what `finished`, a request of this generation, learned. A
     /// request of an older generation teaches nothing: its probe count is of
     /// another index. From one of this generation it keeps the fallback probes
@@ -467,7 +456,7 @@ impl PreparedReader {
     /// mask certified for it drops its own, certified with the older head; the
     /// next request binds its mask again.
     pub(crate) fn learn(&mut self, finished: Self) {
-        if !Arc::ptr_eq(&self.generation_id, &finished.generation_id) {
+        if !Arc::ptr_eq(&self.generation, &finished.generation) {
             return;
         }
         self.fallback_probes = self.fallback_probes.max(finished.fallback_probes);
@@ -513,7 +502,7 @@ impl PreparedReader {
     /// Activation and every subsequent request retain their live head checks.
     pub(crate) async fn prewarm_files(&mut self) -> Result<()> {
         self.authorization()?;
-        if !self.preparation_reservation.warm() {
+        if !self.generation.reservation.warm() {
             return Ok(());
         }
         // The first binding of a subject reads the vector index files whole to
@@ -525,42 +514,47 @@ impl PreparedReader {
             .collect::<Vec<_>>();
         let warmed = async {
             self.mirror
-                .prewarm(self.control_backend.clone(), &vector)
+                .prewarm(self.namespace.control_backend.clone(), &vector)
                 .await?;
             self.mirror
-                .prewarm(self.control_backend.clone(), &self.manifest.files)
+                .prewarm(self.namespace.control_backend.clone(), &self.manifest.files)
                 .await
         };
         tokio::select! {
             biased;
-            () = self.shared.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
+            () = self.generation.publication.mirror_pin.expiry.cancelled() => return Err(StorageUnavailable),
             warmed = warmed => warmed?,
         }
         self.authorization()?;
         let needed = PreparationReservation::cache_bytes(&self.manifest);
-        if self.shared.native_session.fits(needed) {
+        if self.generation.publication.native_session.fits(needed) {
             self.generation_state = GenerationState::WarmReady;
         }
         Ok(())
     }
-    pub(crate) fn release_unreserved_roots(&mut self) -> bool {
-        if self.preparation_reservation.warm() {
+    /// Report a lost reservation once per worker, even when a sibling
+    /// settled the roots and observed the transition first.
+    pub(crate) fn observe_reservation(&mut self) -> bool {
+        if self.generation.reservation.warm() {
             return false;
         }
         let changed = self.generation_state != GenerationState::Cold;
+        self.mark_cold();
+        changed
+    }
+    pub(super) fn mark_cold(&mut self) {
         self.generation_state = GenerationState::Cold;
         self.rows.disable_maps();
-        if self.vector_roots.get().and_then(Option::as_ref).is_some() {
-            self.vector_roots = Arc::default();
-        }
-        changed
+        // Settlement happens once. An over-budget open drops the segments
+        // before publishing None, so no worker can hold unreserved roots.
+        debug_assert!(self.generation.roots().is_none());
     }
     pub fn readiness(&self) -> serde_json::Value {
         self.readiness_state().into_wire()
     }
     pub(crate) fn readiness_state(&self) -> crate::readiness::Readiness {
         let io = self.mirror.totals();
-        let state = if self.preparation_reservation.warm() {
+        let state = if self.generation.reservation.warm() {
             self.generation_state
         } else {
             GenerationState::Cold
@@ -572,19 +566,19 @@ impl PreparedReader {
             state,
             publication_id: self.manifest.publication_id.clone(),
             io,
-            preparation_reserved_bytes: self.preparation_reservation.bytes(),
+            preparation_reserved_bytes: self.generation.reservation.bytes(),
             minimum_memory_bytes: PreparationReservation::minimum_bytes(
                 self.config
                     .reader
                     .memory_max_bytes
                     .as_u64()
-                    .saturating_sub(self.preparation_budget.cap),
-                self.preparation_reservation.warm_bytes(),
+                    .saturating_sub(self.namespace.budget.cap),
+                self.generation.reservation.warm_bytes(),
                 needed,
             ),
             native_cache_needed_bytes: needed.0.saturating_add(needed.1),
-            native_cache_available_bytes: self.shared.native_session.bytes(),
-            cache_degraded: !self.shared.native_session.fits(needed),
+            native_cache_available_bytes: self.generation.publication.native_session.bytes(),
+            cache_degraded: !self.generation.publication.native_session.fits(needed),
             rss_bytes: PreparationReservation::rss().ok(),
         }
     }

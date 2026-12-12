@@ -174,8 +174,8 @@ impl ParkedEmbedding {
             .into();
         let hooks = reader.test_hooks.clone();
         hooks.held_tick.store(held_tick, Ordering::SeqCst);
-        let memory = reader.preparation_budget.permits.clone();
-        let pin = reader.shared.mirror_pin.clone();
+        let memory = reader.namespace.budget.permits.clone();
+        let pin = reader.generation.publication.mirror_pin.clone();
         let head = reader.head.clone();
         let (store, root) = crate::storage::namespace_store(&config).unwrap();
         let policy = (*crate::storage::artifact::<fyrr_core::publication::PolicyArtifact>(
@@ -773,7 +773,7 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
         .config;
     let mut reader = PreparedReader::open(&config).await.unwrap();
     reader.prewarm().await.unwrap();
-    assert!(reader.preparation_reservation.warm());
+    assert!(reader.generation.reservation.warm());
     *reader.test_hooks.flat_plan.lock().unwrap() = Some(String::new());
     let mut vector = vec![0.0; 1024];
     vector[1] = 1.0;
@@ -814,7 +814,7 @@ async fn a_warm_flat_scan_decodes_bounded_batches_on_storage() {
 
 /// Leaves `bytes` of the reader's preparation pool free while the permit lives.
 fn leave_free(reader: &PreparedReader, bytes: u64) -> tokio::sync::OwnedSemaphorePermit {
-    let permits = &reader.preparation_budget.permits;
+    let permits = &reader.namespace.budget.permits;
     let free = u32::try_from(bytes.div_ceil(crate::generation::PAGE_BYTES)).unwrap();
     let held = u32::try_from(permits.available_permits()).unwrap() - free;
     permits.clone().try_acquire_many_owned(held).unwrap()

@@ -84,3 +84,15 @@ why = "verify_publication now scans filter-only delete_where tombstones too (#12
 [[expect]]
 match = '^(upserts with readers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 17 -> 16|conditions, patches and a delete \| request GET ok dataset\.lance/data/\{hex\}\.lance: 29 -> 28|filter writes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 20 -> 19)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^(first \| request GET ok dataset\.lance/data/\{hex\}\.lance: 12 -> 7|first \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|first \| requests by kind PUT dataset\.lance: 64 -> 63|upserts with readers \| request GET ok dataset\.lance/data/\{hex\}\.lance: 16 -> 11)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(upserts with readers \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|upserts with readers \| requests by kind PUT dataset\.lance: 31 -> 30|conditions, patches and a delete \| request GET ok dataset\.lance/data/\{hex\}\.lance: 28 -> 24|conditions, patches and a delete \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 3 -> 2)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(conditions, patches and a delete \| requests by kind PUT dataset\.lance: 29 -> 28|filter writes \| request GET ok dataset\.lance/data/\{hex\}\.lance: 19 -> 15|filter writes \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|filter writes \| requests by kind PUT dataset\.lance: 29 -> 28)$'
+why = "API rows pass directly to the committer without a temporary Lance file (#1095)."

@@ -62,7 +62,9 @@ use lance::dataset::fragment::write::FragmentCreateBuilder;
 use lance::dataset::progress::WriteFragmentProgress;
 use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_table::format::Fragment;
-use object_store::{ObjectStore, ObjectStoreExt, path::Path};
+#[cfg(test)]
+use object_store::ObjectStore;
+use object_store::{ObjectStoreExt, path::Path};
 use std::sync::Arc;
 
 pub(crate) fn store_params(config: &Config) -> Result<ObjectStoreParams> {
@@ -114,6 +116,10 @@ impl Staged {
         self.lock().extend(names.map(|name| format!("data/{name}")));
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// Removes the files, which no version names; maintenance removes what is left
     /// when that fails.
     pub(crate) async fn remove(&self, config: &Config) {
@@ -128,6 +134,12 @@ impl Staged {
     }
 }
 
+/// Retained until the queued write is answered or dropped, including retries.
+pub(crate) struct QueuedRows {
+    pub(crate) batch: RecordBatch,
+    _room: tokio::sync::OwnedSemaphorePermit,
+}
+
 /// One envelope for all of `changes`, which [`check_atomic`] holds to the
 /// bounds of a single page: a request that does not fit is refused, never
 /// split, so that it stays atomic. It is never stored: the committer that
@@ -139,31 +151,51 @@ pub(crate) async fn atomic(
     changes: Vec<ContentChange>,
     cache: &mut WriterEmbedding,
     attributes: &[(String, ArrayRef)],
-    staged: &Arc<Staged>,
-) -> Result<PreparedEnvelope> {
-    let payload = page::stage(
-        config, source, changes, &None, cache, false, attributes, staged,
-    )
-    .await?;
-    Ok(PreparedEnvelope {
-        schema_version: ENVELOPE_CONTRACT_VERSION,
-        envelope_id,
-        namespace: config.namespace.name.clone(),
-        source_id: source.id.clone(),
-        kind: SyncKind::Content,
-        sequence: 0,
-        rejection_generation: 0,
-        cursor: fyrr_core::connector::CursorStep {
-            start: None,
-            end: "api".into(),
+    (staged, room): (&Arc<Staged>, Arc<tokio::sync::Semaphore>),
+) -> Result<(PreparedEnvelope, Option<QueuedRows>)> {
+    let (mut payload, batch) =
+        page::stage(config, source, changes, &None, cache, false, attributes).await?;
+    let mut queued = None;
+    if let Some(batch) = batch {
+        let bytes = batch.get_array_memory_size();
+        // A later request might hold the remaining bytes while waiting for
+        // this request's turn. Fall back immediately instead of waiting.
+        let permit = u32::try_from(bytes)
+            .ok()
+            .and_then(|n| room.try_acquire_many_owned(n).ok());
+        if let Some(permit) = permit {
+            queued = Some(QueuedRows {
+                batch,
+                _room: permit,
+            });
+        } else {
+            payload
+                .fragments
+                .push(page::write_fragment(config, batch, staged.clone()).await?);
+        }
+    }
+    Ok((
+        PreparedEnvelope {
+            schema_version: ENVELOPE_CONTRACT_VERSION,
+            envelope_id,
+            namespace: config.namespace.name.clone(),
+            source_id: source.id.clone(),
+            kind: SyncKind::Content,
+            sequence: 0,
+            rejection_generation: 0,
+            cursor: fyrr_core::connector::CursorStep {
+                start: None,
+                end: "api".into(),
+            },
+            advances_cursor: false,
+            base_head: None,
+            created_at: fyrr_core::clock::now(),
+            lease_generation: 0,
+            previous: None,
+            payload: EnvelopePayload::Content(payload),
         },
-        advances_cursor: false,
-        base_head: None,
-        created_at: fyrr_core::clock::now(),
-        lease_generation: 0,
-        previous: None,
-        payload: EnvelopePayload::Content(payload),
-    })
+        queued,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]

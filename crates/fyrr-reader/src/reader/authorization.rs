@@ -1,4 +1,5 @@
 use super::*;
+use crate::lru::Lru;
 use futures::{
     FutureExt, StreamExt,
     future::{BoxFuture, Shared, WeakShared},
@@ -81,7 +82,7 @@ impl PreparedReader {
         rows: bool,
     ) -> Result<(Instant, crate::mirror::IoSnapshot, Telemetry, MirrorRequest)> {
         self.current.filter = None;
-        let pin = self.shared.mirror_pin.request();
+        let pin = self.generation.publication.mirror_pin.request();
         let start = Instant::now();
         let before = self.mirror.counters();
         let stage = Instant::now();
@@ -126,6 +127,7 @@ impl PreparedReader {
         let mut stale = None;
         let existing = {
             let mut cache = self
+                .namespace
                 .admission_cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?;
@@ -160,56 +162,35 @@ impl PreparedReader {
                 let mut stale = None;
                 let plan = {
                     let mut cache = self
+                        .namespace
                         .admission_cache
                         .lock()
                         .map_err(|_| AuthorizationUnavailable)?;
                     if let Some(entry) = cache.get(&key) {
                         Ok(entry.admission.clone())
                     } else {
-                        let (
-                            unmirrored,
-                            mirror_pin,
-                            indexes,
-                            policy,
-                            fallback_probes,
-                            admission_cache,
-                            flight_key,
-                        ) = (
-                            self.shared.unmirrored.clone(),
-                            self.shared.mirror_pin.clone(),
-                            self.shared.indexes.clone(),
-                            self.policy.clone(),
-                            self.fallback_probes,
-                            self.admission_cache.clone(),
-                            key.clone(),
-                        );
-                        #[cfg(test)]
-                        let test_hooks = self.test_hooks.clone();
                         Err(cache.admission_flights.join_or_start(
                             &key,
                             Result::is_err,
                             &mut stale,
-                            move |flight_id| {
-                                let guard = FlightGuard::new(
-                                    admission_cache.clone(),
-                                    flight_key.clone(),
-                                    flight_id,
-                                    FlightKind::Admission,
-                                );
+                            |id| {
+                                let publication = &self.generation.publication;
                                 Self::build_admission_flight(
-                                    unmirrored,
+                                    publication.unmirrored.clone(),
                                     flight_mirror,
-                                    mirror_pin,
-                                    indexes,
-                                    policy,
+                                    publication.mirror_pin.clone(),
+                                    publication.indexes.clone(),
+                                    self.policy.clone(),
                                     predicate,
-                                    fallback_probes,
-                                    admission_cache,
-                                    flight_key,
-                                    flight_id,
-                                    guard,
+                                    self.fallback_probes,
+                                    FlightGuard::new(
+                                        self.namespace.admission_cache.clone(),
+                                        key.clone(),
+                                        id,
+                                        FlightKind::Admission,
+                                    ),
                                     #[cfg(test)]
-                                    test_hooks,
+                                    self.test_hooks.clone(),
                                 )
                                 .boxed()
                             },
@@ -243,10 +224,7 @@ impl PreparedReader {
         policy: Arc<PolicyArtifact>,
         predicate: String,
         fallback_probes: usize,
-        admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
-        key: AuthorizationCacheKey,
-        flight_id: u64,
-        mut guard: FlightGuard,
+        guard: FlightGuard,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> Result<Arc<Admission>> {
         let dataset = unmirrored
@@ -311,18 +289,7 @@ impl PreparedReader {
             maps: None,
             fallback_probes,
         });
-        let incoming = key.memory_bound() + admission.memory_bound();
-        let estimated = entry_estimated_bytes(&key, &admission);
-        let (kept, deferred) = {
-            let mut cache = admission_cache
-                .lock()
-                .map_err(|_| AuthorizationUnavailable)?;
-            let (kept, deferred) = cache.keep_sized(key.clone(), admission, incoming, estimated);
-            cache.remove_flight(FlightKind::Admission, &key, flight_id);
-            (kept, deferred)
-        };
-        guard.disarm();
-        drop(deferred);
+        let kept = guard.keep(admission)?;
         let labels = [("retired", retired)];
         crate::metrics::observe(&crate::metrics::ADMISSION_BUILD, &labels, started.elapsed());
         crate::metrics::add(
@@ -341,7 +308,7 @@ impl PreparedReader {
     pub(super) async fn route(&mut self, telemetry: &mut Telemetry) -> Result<()> {
         if self.rows.complete().is_none()
             || self.rows.maps_enabled()
-            || !self.preparation_reservation.warm()
+            || !self.generation.reservation.warm()
         {
             return Ok(());
         }
@@ -355,9 +322,7 @@ impl PreparedReader {
             return Ok(());
         }
         let roots_started = Instant::now();
-        if !matches!(self.settle_roots().await, Ok(true))
-            || self.vector_roots.get().and_then(Option::as_ref).is_none()
-        {
+        if !matches!(self.settle_roots().await, Ok(true)) || self.generation.roots().is_none() {
             self.stage(telemetry, "admission", stage, before);
             return Ok(());
         }
@@ -365,6 +330,7 @@ impl PreparedReader {
         let mut stale = None;
         let plan = {
             let mut cache = self
+                .namespace
                 .admission_cache
                 .lock()
                 .map_err(|_| AuthorizationUnavailable)?;
@@ -373,60 +339,33 @@ impl PreparedReader {
             {
                 Ok(entry.admission.clone())
             } else {
-                let (
-                    unmirrored,
-                    flight_mirror,
-                    mirror_pin,
-                    indexes,
-                    vector_roots,
-                    preparation_reservation,
-                    admission,
-                ) = (
-                    self.shared.unmirrored.clone(),
-                    self.mirror.for_current_request(),
-                    self.shared.mirror_pin.clone(),
-                    self.shared.indexes.clone(),
-                    self.vector_roots.clone(),
-                    self.preparation_reservation.clone(),
-                    self.rows
-                        .complete()
-                        .ok_or(AuthorizationUnavailable)?
-                        .clone(),
-                );
-                let (fallback_probes, admission_cache, flight_key) = (
-                    self.fallback_probes,
-                    self.admission_cache.clone(),
-                    key.clone(),
-                );
-                #[cfg(test)]
-                let test_hooks = self.test_hooks.clone();
+                let admission = self.rows.complete().ok_or(AuthorizationUnavailable)?;
                 Err(cache.route_flights.join_or_start(
                     &key,
                     |result| result.outcome.is_err(),
                     &mut stale,
-                    move |flight_id| {
-                        let guard = FlightGuard::new(
-                            admission_cache.clone(),
-                            flight_key.clone(),
-                            flight_id,
-                            FlightKind::Route,
-                        );
+                    |id| {
+                        // A shared walk needs the pin and its roots, but must
+                        // not keep the generation's native cache claim alive.
+                        let publication = &self.generation.publication;
                         Self::build_route_flight(
-                            unmirrored,
-                            flight_mirror,
-                            mirror_pin,
-                            indexes,
-                            vector_roots,
-                            preparation_reservation,
-                            admission,
-                            fallback_probes,
-                            admission_cache,
-                            flight_key,
-                            flight_id,
-                            guard,
+                            publication.unmirrored.clone(),
+                            self.mirror.for_current_request(),
+                            publication.mirror_pin.clone(),
+                            publication.indexes.clone(),
+                            self.generation.roots.clone(),
+                            self.generation.reservation.clone(),
+                            admission.clone(),
+                            self.fallback_probes,
+                            FlightGuard::new(
+                                self.namespace.admission_cache.clone(),
+                                key.clone(),
+                                id,
+                                FlightKind::Route,
+                            ),
                             roots_elapsed,
                             #[cfg(test)]
-                            test_hooks,
+                            self.test_hooks.clone(),
                         )
                         .boxed()
                     },
@@ -464,7 +403,7 @@ impl PreparedReader {
     /// The first binding of a warm generation settles its reservation; a
     /// failure leaves it unsettled, as a failed walk did, for the next one.
     async fn settle_once(&mut self) {
-        if self.preparation_reservation.unsettled() {
+        if self.generation.reservation.unsettled() {
             let _ = self.settle_roots().await;
         }
     }
@@ -474,9 +413,8 @@ impl PreparedReader {
     /// above their estimate leave it cold.
     pub(super) async fn settle_roots(&mut self) -> Result<bool> {
         use lance::cache::DeepSizeOf;
-        if !self.preparation_reservation.warm() {
-            self.generation_state = GenerationState::Cold;
-            self.rows.disable_maps();
+        if !self.generation.reservation.warm() {
+            self.mark_cold();
             return Ok(false);
         }
         // The files are copied whole first: the roots are opened from them, and
@@ -488,13 +426,13 @@ impl PreparedReader {
         let _ = self
             .mirror
             .prewarm_if_room(
-                self.control_backend.clone(),
+                self.namespace.control_backend.clone(),
                 &PreparationReservation::vector_index_files(&self.manifest)
                     .cloned()
                     .collect::<Vec<_>>(),
             )
             .await;
-        let roots = self.vector_roots.clone();
+        let roots = self.generation.roots.clone();
         let roots = roots
             .get_or_try_init(|| async {
                 // Open shared vector roots on their own dedicated mirror handle
@@ -504,14 +442,16 @@ impl PreparedReader {
                 // the initiating request.
                 let roots_mirror = self.mirror.worker();
                 let dataset = self
-                    .shared
+                    .generation
+                    .publication
                     .unmirrored
                     .with_object_store_wrappers([
                         Arc::new(roots_mirror.clone()) as Arc<dyn WrappingObjectStore>
                     ]);
                 let mut segments = Vec::new();
                 for metadata in self
-                    .shared
+                    .generation
+                    .publication
                     .indexes
                     .iter()
                     .filter(|i| i.name == Layout::VECTOR_INDEX)
@@ -536,7 +476,7 @@ impl PreparedReader {
                     self.partition_table_bytes()?
                 };
                 let bytes = segments.iter().map(|root| root.deep_size_of() as u64).sum();
-                let (warm, excess) = self.preparation_reservation.settle(bytes, table)?;
+                let (warm, excess) = self.generation.reservation.settle(bytes, table)?;
                 if !warm {
                     // Drop over-budget roots before returning their excess warm
                     // permits and store `None` so no sibling ever pins them.
@@ -551,13 +491,9 @@ impl PreparedReader {
                 }))
             })
             .await?;
-        let warm = roots.is_some() && self.preparation_reservation.warm();
+        let warm = roots.is_some() && self.generation.reservation.warm();
         if !warm {
-            if self.vector_roots.get().and_then(Option::as_ref).is_some() {
-                self.vector_roots = Arc::default();
-            }
-            self.generation_state = GenerationState::Cold;
-            self.rows.disable_maps();
+            self.mark_cold();
         }
         Ok(warm)
     }
@@ -597,12 +533,13 @@ impl PreparedReader {
         // The publication's own cell first: its workers count at most once,
         // whatever the cache keeps meanwhile; within it the cache's cell, shared
         // with another publication of the same version.
-        let rows = self.shared.content_rows.clone();
+        let rows = self.generation.publication.content_rows.clone();
         *rows
             .get_or_init(|| async {
                 let (incarnation, version) =
                     (&self.manifest.incarnation, self.manifest.lance_version);
                 let kept = self
+                    .namespace
                     .admission_cache
                     .lock()
                     .ok()
@@ -617,6 +554,7 @@ impl PreparedReader {
 
     fn cached(&self, key: &AuthorizationCacheKey) -> Result<Option<Arc<Admission>>> {
         Ok(self
+            .namespace
             .admission_cache
             .lock()
             .map_err(|_| AuthorizationUnavailable)?
@@ -625,7 +563,7 @@ impl PreparedReader {
     }
 
     fn bind(&mut self, admission: Arc<Admission>) {
-        let maps_enabled = self.preparation_reservation.warm() && self.maps_match(&admission);
+        let maps_enabled = self.generation.reservation.warm() && self.maps_match(&admission);
         self.fallback_probes = self.fallback_probes.max(admission.fallback_probes);
         self.rows = RowSelection::Complete {
             admission,
@@ -665,28 +603,26 @@ impl PreparedReader {
     /// vector roots: same segments in the same order with the same partitions.
     fn maps_match(&self, admission: &Admission) -> bool {
         let segments = || {
-            self.shared
+            self.generation
+                .publication
                 .indexes
                 .iter()
                 .filter(|i| i.name == Layout::VECTOR_INDEX)
         };
         admission.maps.as_ref().is_some_and(|maps| {
-            self.vector_roots
-                .get()
-                .and_then(Option::as_ref)
-                .is_some_and(|roots| {
-                    let mut uuid_buf = [0u8; 36];
-                    roots.len() == maps.len()
-                        && segments().count() == maps.len()
-                        && segments()
-                            .zip(roots.iter())
-                            .zip(maps)
-                            .all(|((meta, root), map)| {
-                                &*meta.uuid.hyphenated().encode_lower(&mut uuid_buf)
-                                    == map.segment.as_str()
-                                    && map.admitted.len() == root.total_partitions()
-                            })
-                })
+            self.generation.roots().is_some_and(|roots| {
+                let mut uuid_buf = [0u8; 36];
+                roots.len() == maps.len()
+                    && segments().count() == maps.len()
+                    && segments()
+                        .zip(roots.iter())
+                        .zip(maps)
+                        .all(|((meta, root), map)| {
+                            &*meta.uuid.hyphenated().encode_lower(&mut uuid_buf)
+                                == map.segment.as_str()
+                                && map.admitted.len() == root.total_partitions()
+                        })
+            })
         })
     }
 
@@ -702,10 +638,7 @@ impl PreparedReader {
         preparation_reservation: Arc<PreparationReservation>,
         admission: Arc<Admission>,
         mut fallback_probes: usize,
-        admission_cache: Arc<std::sync::Mutex<AuthorizationCache>>,
-        key: AuthorizationCacheKey,
-        flight_id: u64,
-        mut guard: FlightGuard,
+        guard: FlightGuard,
         roots_elapsed: std::time::Duration,
         #[cfg(test)] test_hooks: Arc<crate::serve::TestHooks>,
     ) -> RouteResult {
@@ -817,26 +750,11 @@ impl PreparedReader {
             maps: Some(maps),
             fallback_probes,
         });
-        let incoming = key.memory_bound() + routed.memory_bound();
-        let estimated = entry_estimated_bytes(&key, &routed);
-        let (kept, deferred) = {
-            let Ok(mut cache) = admission_cache.lock() else {
-                return RouteResult {
-                    outcome: Err(AuthorizationUnavailable),
-                    fallback_probes,
-                    cache_unavailable: true,
-                };
-            };
-            let (kept, deferred) = cache.keep_sized(key.clone(), routed, incoming, estimated);
-            cache.remove_flight(FlightKind::Route, &key, flight_id);
-            (kept, deferred)
-        };
-        guard.disarm();
-        drop(deferred);
+        let kept = guard.keep(routed);
         RouteResult {
-            outcome: Ok(Some(kept)),
+            cache_unavailable: kept.is_err(),
+            outcome: kept.map(Some),
             fallback_probes,
-            cache_unavailable: false,
         }
     }
 
@@ -961,7 +879,7 @@ impl PreparedReader {
 
     /// The bound of the generation's partition table, which its settlement keeps.
     fn partition_table_bytes(&self) -> Result<u64> {
-        Self::partition_table_bytes_of(&self.dataset, &self.shared.indexes)
+        Self::partition_table_bytes_of(&self.dataset, &self.generation.publication.indexes)
     }
 
     fn partition_table_bytes_of(
@@ -1159,7 +1077,8 @@ impl PreparedReader {
     /// How long until [`Self::expire_pin`] releases a retired pin; `None`
     /// for a pin that is not retired or is released already.
     pub(crate) fn pin_expires_in(&self) -> Option<std::time::Duration> {
-        if !self.shared.mirror_pin.retired() || self.shared.mirror_pin.expired() {
+        let pin = &self.generation.publication.mirror_pin;
+        if !pin.retired() || pin.expired() {
             return None;
         }
         let age = (fyrr_core::clock::now() - self.manifest.committed_at)
@@ -1174,7 +1093,7 @@ impl PreparedReader {
         )
     }
     pub(crate) fn expire_pin(&self) {
-        self.shared.mirror_pin.expire(
+        self.generation.publication.mirror_pin.expire(
             (fyrr_core::clock::now() - self.manifest.committed_at)
                 .to_std()
                 .unwrap_or_default(),
@@ -1217,7 +1136,7 @@ impl PreparedReader {
                     .is_some_and(|live| live.sequence < self.manifest.sequence);
             if !older_read {
                 // Never serve a namespace that no longer exists at this URI.
-                self.shared.mirror_pin.retire();
+                self.generation.publication.mirror_pin.retire();
             }
             return Err(AuthorizationUnavailable);
         }
@@ -1227,10 +1146,10 @@ impl PreparedReader {
             .as_ref()
             .is_some_and(|p| p.sequence > self.manifest.sequence)
         {
-            self.shared.mirror_pin.retire();
+            self.generation.publication.mirror_pin.retire();
         }
         self.expire_pin();
-        let expired = self.shared.mirror_pin.expired();
+        let expired = self.generation.publication.mirror_pin.expired();
         if self.policy.namespace != self.config.namespace.name
             || self.identity.namespace != self.config.namespace.name
             || self.policy.generation != self.head.policy.generation
@@ -1394,15 +1313,20 @@ impl PreparedReader {
         rebuild: bool,
         read: &mut Option<Arc<ServingHead>>,
     ) -> Result<bool> {
-        let root = &self.control_root;
+        let root = &self.namespace.control_root;
         let store = self.control_store.clone();
-        let current = self.head_cache.read(&store, root).await.map_err(|code| {
-            if code == crate::storage::StorageError::StorageUnavailable {
-                StorageUnavailable
-            } else {
-                AuthorizationUnavailable
-            }
-        })?;
+        let current = self
+            .namespace
+            .head_cache
+            .read(&store, root)
+            .await
+            .map_err(|code| {
+                if code == crate::storage::StorageError::StorageUnavailable {
+                    StorageUnavailable
+                } else {
+                    AuthorizationUnavailable
+                }
+            })?;
         *read = Some(current.clone());
         if current.namespace != self.config.namespace.name {
             return Err(AuthorizationUnavailable);
@@ -1417,6 +1341,7 @@ impl PreparedReader {
         }
         if policy_changed {
             self.policy = self
+                .namespace
                 .policy_cache
                 .get_or_load(
                     &self.config,
@@ -1443,6 +1368,7 @@ impl PreparedReader {
                 // admission must never rebuild under the newer generation.
                 let removed = {
                     let mut cache = self
+                        .namespace
                         .admission_cache
                         .lock()
                         .map_err(|_| AuthorizationUnavailable)?;
@@ -1451,6 +1377,7 @@ impl PreparedReader {
                 drop(removed);
             }
             self.identity = self
+                .namespace
                 .identity_cache
                 .get_or_load(
                     &self.config,
@@ -1780,8 +1707,21 @@ impl FlightGuard {
             kind,
         }
     }
-    pub(super) fn disarm(&mut self) {
+    /// Publish the admission and retire exactly this flight under one lock.
+    /// Drop any evicted entries after releasing the cache.
+    pub(super) fn keep(mut self, admission: Arc<Admission>) -> Result<Arc<Admission>> {
+        let key = self.key.as_ref().expect("active flight");
+        let incoming = key.memory_bound() + admission.memory_bound();
+        let estimated = entry_estimated_bytes(key, &admission);
+        let (kept, deferred) = {
+            let mut cache = self.cache.lock().map_err(|_| AuthorizationUnavailable)?;
+            let result = cache.keep_sized(key.clone(), admission, incoming, estimated);
+            cache.remove_flight(self.kind, key, self.id);
+            result
+        };
         self.key = None;
+        drop(deferred);
+        Ok(kept)
     }
 }
 impl Drop for FlightGuard {
@@ -1800,24 +1740,38 @@ fn entry_estimated_bytes(key: &AuthorizationCacheKey, admission: &Admission) -> 
         + admission.estimated_private_bytes()
 }
 
-#[derive(Debug)]
-struct CacheNode {
-    key: Arc<AuthorizationCacheKey>,
+struct Resident {
     entry: Arc<CachedAdmission>,
-    permits: usize,
     estimated_bytes: usize,
-    prev: Option<usize>,
-    next: Option<usize>,
+}
+
+impl Resident {
+    fn reclaimable(&self) -> usize {
+        if Arc::strong_count(&self.entry) == 1 && Arc::strong_count(&self.entry._cache_claim) == 1 {
+            self.entry._cache_claim.num_permits()
+        } else {
+            0
+        }
+    }
+
+    fn remove(self, total: &mut usize) -> Arc<CachedAdmission> {
+        *total = total.saturating_sub(self.estimated_bytes);
+        self.entry
+    }
+
+    fn evict(
+        self,
+        total: &mut usize,
+        deferred: &mut Vec<Arc<Admission>>,
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let entry = Arc::try_unwrap(self.remove(total)).ok()?;
+        deferred.push(entry.admission);
+        Some(entry._cache_claim)
+    }
 }
 
 pub(crate) struct AuthorizationCache {
-    index: HashMap<Arc<AuthorizationCacheKey>, usize>,
-    nodes: Vec<Option<CacheNode>>,
-    free: Vec<usize>,
-    /// Oldest (LRU) entry; `next` walks toward MRU (`tail`).
-    head: Option<usize>,
-    /// Newest (MRU) entry; `prev` walks toward LRU (`head`).
-    tail: Option<usize>,
+    residents: Lru<Arc<AuthorizationCacheKey>, Resident>,
     /// Running sum of `entry_estimated_bytes` over all resident entries.
     total_estimated_bytes: usize,
     pub(super) admission_flights: FlightTable<Result<Arc<Admission>>>,
@@ -1835,7 +1789,7 @@ impl std::fmt::Debug for AuthorizationCache {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AuthorizationCache")
-            .field("len", &self.index.len())
+            .field("len", &self.residents.len())
             .field("total_estimated_bytes", &self.total_estimated_bytes)
             .field("max_bytes", &self.max_bytes)
             .field("in_flight_admissions", &self.admission_flights.len())
@@ -1851,11 +1805,7 @@ impl Default for AuthorizationCache {
 impl AuthorizationCache {
     pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            index: HashMap::new(),
-            nodes: Vec::new(),
-            free: Vec::new(),
-            head: None,
-            tail: None,
+            residents: Lru::default(),
             total_estimated_bytes: 0,
             admission_flights: FlightTable::default(),
             route_flights: FlightTable::default(),
@@ -1867,11 +1817,11 @@ impl AuthorizationCache {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.index.len()
+        self.residents.len()
     }
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.residents.len() == 0
     }
     #[cfg(test)]
     pub(super) fn total_estimated_bytes(&self) -> usize {
@@ -1879,25 +1829,20 @@ impl AuthorizationCache {
     }
     #[cfg(test)]
     pub(super) fn backing_capacity(&self) -> usize {
-        self.nodes.capacity() + self.free.capacity() + self.index.capacity()
+        self.residents.backing_capacity()
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.release_empty_storage();
+        self.residents = Lru::default();
+        self.total_estimated_bytes = 0;
     }
-    /// Resident entries in LRU (`head`) -> MRU (`tail`) order.
+    /// Resident entries from oldest to newest.
     #[cfg(test)]
     pub(super) fn iter(&self) -> Vec<(&AuthorizationCacheKey, &Arc<CachedAdmission>)> {
-        let mut out = Vec::with_capacity(self.index.len());
-        let mut cursor = self.head;
-        while let Some(slot) = cursor {
-            let Some(node) = self.nodes[slot].as_ref() else {
-                break;
-            };
-            out.push((node.key.as_ref(), &node.entry));
-            cursor = node.next;
-        }
-        out
+        self.residents
+            .iter()
+            .map(|(key, value)| (key.as_ref(), &value.entry))
+            .collect()
     }
     #[cfg(test)]
     pub(super) fn subjects(&self) -> Vec<String> {
@@ -1918,116 +1863,17 @@ impl AuthorizationCache {
         )
     }
 
-    fn release_empty_storage(&mut self) {
-        self.index = HashMap::new();
-        self.nodes = Vec::new();
-        self.free = Vec::new();
-        self.head = None;
-        self.tail = None;
-        self.total_estimated_bytes = 0;
-    }
-
-    fn unlink(&mut self, slot: usize) {
-        let Some(node) = self.nodes[slot].as_mut() else {
-            return;
-        };
-        let (prev, next) = (node.prev.take(), node.next.take());
-        match prev {
-            Some(p) => {
-                if let Some(n) = self.nodes[p].as_mut() {
-                    n.next = next;
-                }
-            }
-            None => self.head = next,
-        }
-        match next {
-            Some(n) => {
-                if let Some(node) = self.nodes[n].as_mut() {
-                    node.prev = prev;
-                }
-            }
-            None => self.tail = prev,
-        }
-    }
-
-    fn link_mru(&mut self, slot: usize) {
-        let old_tail = self.tail.replace(slot);
-        if let Some(t) = old_tail {
-            if let Some(node) = self.nodes[t].as_mut() {
-                node.next = Some(slot);
-            }
-        } else {
-            self.head = Some(slot);
-        }
-        if let Some(node) = self.nodes[slot].as_mut() {
-            node.prev = old_tail;
-            node.next = None;
-        }
-    }
-
-    fn touch(&mut self, slot: usize) {
-        if self.tail != Some(slot) {
-            self.unlink(slot);
-            self.link_mru(slot);
-        }
-    }
-
-    fn remove_slot(&mut self, slot: usize) -> Option<CacheNode> {
-        self.unlink(slot);
-        let node = self.nodes[slot].take()?;
-        self.index.remove(node.key.as_ref());
-        self.total_estimated_bytes = self
-            .total_estimated_bytes
-            .saturating_sub(node.estimated_bytes);
-        self.free.push(slot);
-        Some(node)
-    }
-
-    fn slot_reclaimable_permits(&self, slot: usize) -> usize {
-        self.nodes[slot].as_ref().map_or(0, |node| {
-            if Arc::strong_count(&node.entry) == 1
-                && Arc::strong_count(&node.entry._cache_claim) == 1
-            {
-                node.permits
-            } else {
-                0
-            }
-        })
-    }
-
-    fn evict_slot_deferred(
+    fn retain_residents(
         &mut self,
-        slot: usize,
-        deferred: &mut Vec<Arc<Admission>>,
-    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
-        let node = self.remove_slot(slot)?;
-        match Arc::try_unwrap(node.entry) {
-            Ok(unwrapped) => {
-                deferred.push(unwrapped.admission);
-                Some(unwrapped._cache_claim)
-            }
-            Err(_) => None,
-        }
-    }
-
-    fn retain_nodes(
-        &mut self,
-        mut keep: impl FnMut(&AuthorizationCacheKey) -> bool,
+        keep: impl Fn(&AuthorizationCacheKey) -> bool,
     ) -> Vec<Arc<CachedAdmission>> {
-        let mut removed = Vec::new();
-        let mut cursor = self.head;
-        while let Some(slot) = cursor {
-            let Some(node) = self.nodes[slot].as_ref() else {
-                break;
-            };
-            let (next, should_keep) = (node.next, keep(node.key.as_ref()));
-            if !should_keep && let Some(node) = self.remove_slot(slot) {
-                removed.push(node.entry);
-            }
-            cursor = next;
-        }
-        if self.index.is_empty() {
-            self.release_empty_storage();
+        let removed = self
+            .residents
+            .extract_if(|key, _| !keep(key))
+            .map(|value| value.remove(&mut self.total_estimated_bytes))
+            .collect();
+        if self.residents.len() == 0 {
+            self.residents = Lru::default();
         }
         removed
     }
@@ -2036,7 +1882,7 @@ impl AuthorizationCache {
     /// caller can drop the displaced `Arc<CachedAdmission>` values after
     /// releasing the cache mutex.
     pub(crate) fn retain_content(&mut self, version: u64) -> Vec<Arc<CachedAdmission>> {
-        let removed = self.retain_nodes(|key| key.content == version);
+        let removed = self.retain_residents(|key| key.content == version);
         if self
             .content_rows
             .as_ref()
@@ -2048,7 +1894,7 @@ impl AuthorizationCache {
     }
 
     pub(super) fn remove_subject(&mut self, subject: &str) -> Vec<Arc<CachedAdmission>> {
-        self.retain_nodes(|key| key.subject != subject)
+        self.retain_residents(|key| key.subject != subject)
     }
 
     /// The cell of the content rows of `version` of `incarnation`: the one kept
@@ -2064,7 +1910,7 @@ impl AuthorizationCache {
         }
     }
 
-    pub(super) fn remove_flight(&mut self, kind: FlightKind, key: &AuthorizationCacheKey, id: u64) {
+    fn remove_flight(&mut self, kind: FlightKind, key: &AuthorizationCacheKey, id: u64) {
         match kind {
             FlightKind::Admission => self.admission_flights.remove(key, id),
             FlightKind::Route => self.route_flights.remove(key, id),
@@ -2072,11 +1918,7 @@ impl AuthorizationCache {
     }
 
     pub(super) fn get(&mut self, key: &AuthorizationCacheKey) -> Option<Arc<CachedAdmission>> {
-        let slot = *self.index.get(key)?;
-        self.touch(slot);
-        self.nodes[slot]
-            .as_ref()
-            .map(|node| Arc::clone(&node.entry))
+        Some(self.residents.get(key)?.entry.clone())
     }
 
     /// Evict before reserving; held entries keep their permits after eviction.
@@ -2104,75 +1946,62 @@ impl AuthorizationCache {
             return None;
         }
         let incoming_u32 = u32::try_from(incoming).ok()?;
-        let existing_slot = self.index.get(key).copied();
-        if existing_slot.is_none()
-            && self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
+        let existing = self.residents.peek(key);
+        if existing.is_none()
+            && self.residents.len() < AUTHORIZATION_CACHE_SUBJECTS
             && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
         {
             return Some(Arc::new(claim));
         }
 
-        // Pre-flight check: ensure available permits plus unpinned entries
-        // suffice before evicting anything.
+        // Prove the reservation can fit before displacing any entry.
         let available = self.budget.available_permits();
-        let existing_reclaimable =
-            existing_slot.map_or(0, |slot| self.slot_reclaimable_permits(slot));
-        let mut reclaimable = available.saturating_add(existing_reclaimable);
-        if reclaimable < incoming {
-            let mut cursor = self.head;
-            while let Some(slot) = cursor {
-                if Some(slot) != existing_slot {
-                    reclaimable = reclaimable.saturating_add(self.slot_reclaimable_permits(slot));
-                    if reclaimable >= incoming {
-                        break;
-                    }
+        if available.saturating_add(existing.map_or(0, Resident::reclaimable)) < incoming {
+            let mut reclaimable = available;
+            for (_, value) in self.residents.iter() {
+                reclaimable = reclaimable.saturating_add(value.reclaimable());
+                if reclaimable >= incoming {
+                    break;
                 }
-                cursor = self.nodes[slot].as_ref().and_then(|node| node.next);
             }
             if reclaimable < incoming {
                 return None;
             }
         }
 
-        if let Some(slot) = existing_slot
-            && let Some(claim) = self.evict_slot_deferred(slot, deferred)
+        let total = &mut self.total_estimated_bytes;
+        if existing.is_some()
+            && let Some(value) = self.residents.remove(key)
+            && let Some(claim) = value.evict(total, deferred)
+            && claim.num_permits() == incoming
+            && Arc::strong_count(&claim) == 1
         {
-            if claim.num_permits() == incoming && Arc::strong_count(&claim) == 1 {
-                return Some(claim);
-            }
-            drop(claim);
+            return Some(claim);
         }
 
-        let mut cursor = self.head;
-        loop {
-            if self.index.len() < AUTHORIZATION_CACHE_SUBJECTS
-                && let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32)
-            {
-                return Some(Arc::new(claim));
-            }
-            let need_permits = self.budget.available_permits() < incoming;
-            let mut victim = None;
-            while let Some(slot) = cursor {
-                let next = self.nodes[slot].as_ref().and_then(|node| node.next);
-                cursor = next;
-                if !need_permits || self.slot_reclaimable_permits(slot) > 0 {
-                    victim = Some(slot);
-                    break;
-                }
-            }
-            let Some(slot) = victim else {
-                if self.index.len() >= AUTHORIZATION_CACHE_SUBJECTS
-                    && let Some(oldest) = self.head
-                {
-                    let _ = self.evict_slot_deferred(oldest, deferred);
-                    if let Ok(claim) = self.budget.clone().try_acquire_many_owned(incoming_u32) {
-                        return Some(Arc::new(claim));
-                    }
-                }
-                return None;
-            };
-            let _ = self.evict_slot_deferred(slot, deferred);
+        let claim = || {
+            self.budget
+                .clone()
+                .try_acquire_many_owned(incoming_u32)
+                .ok()
+                .map(Arc::new)
+        };
+        if self.residents.len() < AUTHORIZATION_CACHE_SUBJECTS
+            && let Some(permit) = claim()
+        {
+            return Some(permit);
         }
+        // Skip pinned entries while short of bytes. When only the subject
+        // count is full, evict the oldest regardless of who still holds it.
+        for value in self.residents.extract_if(|_, value| {
+            self.budget.available_permits() >= incoming || value.reclaimable() > 0
+        }) {
+            value.evict(total, deferred);
+            if let Some(permit) = claim() {
+                return Some(permit);
+            }
+        }
+        None
     }
 
     /// Retains a complete admission and returns the one of its key to bind: an
@@ -2218,7 +2047,6 @@ impl AuthorizationCache {
                     admission: admission.clone(),
                 },
                 estimated,
-                &mut deferred,
             );
         }
         (admission, deferred)
@@ -2227,9 +2055,7 @@ impl AuthorizationCache {
     #[cfg(test)]
     pub(super) fn insert(&mut self, key: AuthorizationCacheKey, value: CachedAdmission) {
         let estimated = key.memory_bound() + value.estimated_private_bytes();
-        let mut deferred = Vec::new();
-        self.insert_sized(key, value, estimated, &mut deferred);
-        drop(deferred);
+        self.insert_sized(key, value, estimated);
     }
 
     fn insert_sized(
@@ -2237,27 +2063,16 @@ impl AuthorizationCache {
         key: AuthorizationCacheKey,
         value: CachedAdmission,
         estimated_bytes: usize,
-        deferred: &mut Vec<Arc<Admission>>,
     ) {
-        if let Some(&existing) = self.index.get(&key) {
-            let _ = self.evict_slot_deferred(existing, deferred);
-        }
-        let slot = self.free.pop().unwrap_or_else(|| {
-            self.nodes.push(None);
-            self.nodes.len() - 1
-        });
-        let key = Arc::new(key);
-        let permits = value._cache_claim.num_permits();
-        self.nodes[slot] = Some(CacheNode {
-            key: Arc::clone(&key),
-            entry: Arc::new(value),
-            permits,
-            estimated_bytes,
-            prev: None,
-            next: None,
-        });
-        self.index.insert(key, slot);
-        self.link_mru(slot);
+        // A successful reservation already removed the previous entry
+        // under this lock, including when its permits were reused.
+        self.residents.insert_new(
+            Arc::new(key),
+            Resident {
+                entry: Arc::new(value),
+                estimated_bytes,
+            },
+        );
         self.total_estimated_bytes = self.total_estimated_bytes.saturating_add(estimated_bytes);
         let estimated = self.total_estimated_bytes;
         let accounted = self.max_bytes - self.budget.available_permits();
@@ -2265,7 +2080,7 @@ impl AuthorizationCache {
         crate::telemetry::emit(format_args!(
             "authorization_cache subjects={} estimated_private_bytes={estimated} \
                 accounted_bytes={accounted} capacity_subjects={AUTHORIZATION_CACHE_SUBJECTS} capacity_bytes={}",
-            self.index.len(),
+            self.residents.len(),
             self.max_bytes
         ));
     }

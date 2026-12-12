@@ -331,10 +331,14 @@ complete maintenance and begins within another hour. The next ones follow
 within `purge_window` of each other (three days and an hour if that is shorter,
 two hours if that is longer). Content that was deleted has so left every
 retained version and its files within `purge_window`, that interval, two hours
-and the time the runs take: with the defaults about two days and two hours. The
-file that a request to the write API came with is in no version: it is
-kept for 7 days after the request, and the first maintenance after those
-deletes it. This is no hard bound: it is later after a process that is stopped, while steps fail, while
+and the time the runs take, about two days and two hours by default.
+
+The write API passes prepared rows in memory where possible. When the queue
+has no room for a batch, it writes a temporary file. The queue holds at most
+512 MiB of arrays, a quarter of worker memory or half the maximum commit
+group size, whichever is smallest. No version references that file. The
+first maintenance after 7 days deletes it. Cleanup may take longer after a
+process stops, while steps fail, while
 storage cannot be read or listed, where the lease is held by others, and where
 many namespaces wait for their turn. For a shorter one run `writer maintain`
 after a delete and again when the versions are `purge_window` old.
@@ -615,7 +619,7 @@ them from its chain, so a part of a read that failed is none of them. The write
 API stores no envelope and no cursor: a write whose process died before its
 publication is gone, and its client gets no answer and repeats it. An attribute
 that such a write added to the schema is published before its rows, and stays.
-The data files of its rows, which no version names, are removed by the first
+Any temporary files of its rows, which no version names, are removed by the first
 maintenance once they are 7 days old; so are those that a commit of connector
 envelopes wrote before it failed or its process died.
 
