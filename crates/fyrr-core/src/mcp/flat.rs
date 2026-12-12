@@ -4,7 +4,7 @@
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, Visitor};
 
-use super::{McpTime, OutputMode, SearchInput};
+use super::{Fuzziness, McpTime, OutputMode, SearchInput, SearchOrder, TermMatch};
 use crate::http_api::{Consistency, QueryRequest};
 
 /// The members of a `query` body that the short cut reads. Each name is one of
@@ -13,10 +13,15 @@ use crate::http_api::{Consistency, QueryRequest};
 #[serde(deny_unknown_fields)]
 struct Body {
     query: Option<String>,
+    queries: Option<Vec<String>>,
     vector: Option<Vec<Number>>,
     vectors: Option<Vec<Vec<Number>>>,
     vector_attribute: Option<String>,
+    text_hits: Option<u32>,
+    excerpt_chars: Option<u32>,
     limit: Option<u32>,
+    offset: Option<u32>,
+    order: Option<SearchOrder>,
     sources: Option<Vec<String>>,
     source_types: Option<Vec<String>>,
     projects: Option<Vec<String>>,
@@ -25,6 +30,9 @@ struct Body {
     updated_before: Option<McpTime>,
     output: Option<OutputMode>,
     exact: Option<bool>,
+    query_match: Option<TermMatch>,
+    query_fuzziness: Option<Fuzziness>,
+    group_documents: Option<bool>,
     consistency: Option<Consistency>,
     deadline_ms: Option<u32>,
 }
@@ -75,12 +83,17 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
     let body: Body = serde_json::from_slice(bytes).ok()?;
     let mut request = QueryRequest::from(SearchInput {
         query: body.query,
+        queries: body.queries,
         vector: body.vector.map(floats),
         vectors: body
             .vectors
             .map(|vectors| vectors.into_iter().map(floats).collect()),
         vector_attribute: body.vector_attribute,
+        text_hits: body.text_hits,
+        excerpt_chars: body.excerpt_chars,
         limit: body.limit,
+        offset: body.offset,
+        order: body.order,
         sources: body.sources,
         source_types: body.source_types,
         projects: body.projects,
@@ -93,5 +106,8 @@ pub(crate) fn query(bytes: &[u8]) -> Option<QueryRequest> {
         ..SearchInput::default()
     });
     request.consistency = body.consistency;
+    request.members.query_match = body.query_match;
+    request.members.query_fuzziness = body.query_fuzziness;
+    request.members.group_documents = body.group_documents;
     Some(request)
 }

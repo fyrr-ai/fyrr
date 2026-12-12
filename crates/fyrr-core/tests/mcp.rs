@@ -197,6 +197,12 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
             "updated_before":"2026-02-01T00:00:00Z"}"#
             .to_owned(),
         r#"{"\u0076ector":[1],"query":null,"limit":null}"#.to_owned(),
+        r#"{"vector":[0.125],"query":"čaj","order":"relevance","text_hits":1,
+            "excerpt_chars":40,"query_match":"any","query_fuzziness":"auto",
+            "group_documents":false}"#
+            .to_owned(),
+        r#"{"order":"updated_at","offset":2}"#.to_owned(),
+        r#"{"queries":["čaj","káva"],"query_fuzziness":1}"#.to_owned(),
     ];
     for body in &short {
         let read = <QueryRequest as Body>::flat(body.as_bytes()).map(|r| format!("{r:?}"));

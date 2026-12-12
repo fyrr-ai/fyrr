@@ -282,6 +282,7 @@ fn vector_queries() {
     let filtered =
         json!({"vector": vector, "filter": {"field": "project", "op": "eq", "value": "n"}});
     let scoped = json!({"vector": vector, "sources": ["jira-acme"]});
+    let ungrouped = json!({"vector": vector, "group_documents": false});
     let multi16 = json!({"vectors": short, "vector_attribute": "embeddings"});
     let multi = json!({"vectors": vec![vector; 32], "vector_attribute": "embeddings"});
     for (case, body, repeat) in [
@@ -289,6 +290,7 @@ fn vector_queries() {
         ("1024-dim vector", single, 1_001),
         ("1024-dim vector with filter", filtered, 1_001),
         ("1024-dim vector with sources", scoped, 1_001),
+        ("1024-dim vector without grouping", ungrouped, 1_001),
         ("16x1024 short vectors", multi16, 101),
         ("32x1024-dim vectors", multi, 101),
     ] {
