@@ -31,7 +31,8 @@ pub(crate) use due::{Due, crowded_pair_rows, due, vector_column};
 #[cfg(test)]
 use due::{MAX_MERGE_SKIPPED, SkipCache};
 use due::{crowded, lacks_index, merge_skipped, skip_merge};
-use index::{build_indexes, fragment_rows, index_segments, merge_once, merge_tier};
+pub(crate) use index::fragment_rows;
+use index::{build_indexes, index_segments, merge_once, merge_tier};
 #[cfg(test)]
 use purge::purged;
 use purge::{PURGE_ROOTS, purge_denied};

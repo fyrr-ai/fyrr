@@ -110,12 +110,7 @@ pub(crate) async fn write_manifest(
         }
     };
     let actual = dataset.load_indices().await?;
-    let fragment_rows: std::collections::HashMap<u32, u64> = dataset
-        .manifest()
-        .fragments
-        .iter()
-        .map(|f| (crate::narrow_u32(f.id), f.num_rows().unwrap_or(0) as u64))
-        .collect();
+    let fragment_rows = crate::maintenance::fragment_rows(dataset);
     let mut indexes = Vec::new();
     let mut vector_segments: std::collections::BTreeMap<String, Vec<(u32, u64)>> =
         std::collections::BTreeMap::new();
@@ -123,49 +118,48 @@ pub(crate) async fn write_manifest(
         if !published_index(config, &index.name) {
             continue;
         }
-        let vector = crate::maintenance::vector_column(config, &index.name);
         let uuid = index.uuid.to_string();
-        let partitions = if let Some(column) = vector {
-            // A segment's partitions never change, so the count of the previous
-            // manifest, or of a copy's source, stands; only a segment neither knows
-            // is read from Lance.
-            let known = previous_manifest.or(copied_from).and_then(|m| {
-                m.indexes
+        let partitions =
+            if let Some(column) = crate::maintenance::vector_column(config, &index.name) {
+                // The first live fragment the segment covers, and the rows of all of them.
+                let live = index
+                    .fragment_bitmap
                     .iter()
-                    .find(|previous| previous.uuid == uuid)
-                    .and_then(|previous| previous.partitions)
-            });
-            match known {
-                Some(count) => Some(count),
-                // The segment's own IVF model: no other segment is opened and no
-                // statistics are serialized.
-                None => {
-                    let segment = dataset
-                        .open_vector_index(column, &index.uuid, &NoOpMetricsCollector)
-                        .await?;
-                    Some(
-                        u32::try_from(segment.total_partitions())
-                            .map_err(|_| WriterError::IndexBuildFailed)?,
-                    )
+                    .flatten()
+                    .filter_map(|id| Some((id, *fragment_rows.get(&id)?)))
+                    .reduce(|(first, total), (_, rows)| (first, total + rows));
+                if let Some(segment) = live {
+                    vector_segments
+                        .entry(index.name.clone())
+                        .or_default()
+                        .push(segment);
                 }
-            }
-        } else {
-            None
-        };
-        if vector.is_some() {
-            let covered = index
-                .fragment_bitmap
-                .iter()
-                .flat_map(|bitmap| bitmap.iter())
-                .filter(|id| fragment_rows.contains_key(id))
-                .collect::<Vec<_>>();
-            if let Some(&first) = covered.first() {
-                vector_segments
-                    .entry(index.name.clone())
-                    .or_default()
-                    .push((first, covered.iter().map(|id| fragment_rows[id]).sum()));
-            }
-        }
+                // A segment's partitions never change, so the count of the previous
+                // manifest, or of a copy's source, stands; only a segment neither knows
+                // is read from Lance.
+                let known = previous_manifest.or(copied_from).and_then(|m| {
+                    m.indexes
+                        .iter()
+                        .find(|previous| previous.uuid == uuid)
+                        .and_then(|previous| previous.partitions)
+                });
+                match known {
+                    Some(count) => Some(count),
+                    // The segment's own IVF model: no other segment is opened and no
+                    // statistics are serialized.
+                    None => {
+                        let segment = dataset
+                            .open_vector_index(column, &index.uuid, &NoOpMetricsCollector)
+                            .await?;
+                        Some(
+                            u32::try_from(segment.total_partitions())
+                                .map_err(|_| WriterError::IndexBuildFailed)?,
+                        )
+                    }
+                }
+            } else {
+                None
+            };
         indexes.push(IndexIdentity {
             name: index.name.clone(),
             uuid,
