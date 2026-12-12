@@ -151,7 +151,11 @@ provider that is down thus costs a text up to 16 reserved attempts before it
 fails, 4 times what one call at a time would reserve. Each text being embedded
 at once may send one provider up to 4 embedding calls at a time: up to
 4 × `--jobs` for `writer sync` and `writer serve`, and 4 more for the write API
-of `writer serve`. The model, dimensions, prefixes,
+of `writer serve`. All namespaces in the write API share those 4 slots and
+the process spend limit. Requests for the same embedding cache take turns.
+A cache hit in another namespace can proceed while a provider call is pending.
+
+The model, dimensions, prefixes,
 roles and `send_dimensions` are recorded when the namespace is created and bind
 it for its life: a process whose file differs serves the namespace with its own
 profile, and a change needs a fresh namespace ([upgrades](operations.md#upgrades)).

@@ -317,13 +317,15 @@ async fn identity_write_api_commits_disjoint_writes_of_a_publication_together_on
 async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_provider_on_storage()
  {
     let (_config, root, writer) = started("open = true").await;
-    embed(&root, &["embedded text"]);
+    embed(&root, &["embedded text", "cached text"]);
     let one = (200, json!({"upserted": 1, "deleted": 0}));
     let row = |id: &str| json!({"upserts": [{"id": id, "text": id, "vector": vector(0, 1024)}]});
     assert_eq!(
         writer.post(WRITE_KEY, "dense-fixture", &row("first")).await,
         one
     );
+    let cached = |id: &str| json!({"upserts": [{"id": id, "text": "cached text"}]});
+    assert_eq!(writer.post(WRITE_KEY, "other", &cached("seed")).await, one);
     root.embedding.hold();
     let embedded = json!({"upserts": [{"id": "embedded", "text": "embedded text"}]});
     let (large, small) = tokio::join!(writer.post(WRITE_KEY, "dense-fixture", &embedded), async {
@@ -335,7 +337,14 @@ async fn identity_write_api_stages_a_small_write_while_a_large_one_waits_on_its_
             writer.post(WRITE_KEY, "dense-fixture", &row("small")),
         )
         .await;
+        // A cache hit in another namespace needs no provider turn.
+        let hit = tokio::time::timeout(
+            Duration::from_secs(5),
+            writer.post(WRITE_KEY, "other", &cached("hit")),
+        )
+        .await;
         root.embedding.release();
+        assert_eq!(hit.expect("unrelated cache blocked"), one);
         small.expect("the small write waited for the large one")
     });
     assert_eq!(small, one);
