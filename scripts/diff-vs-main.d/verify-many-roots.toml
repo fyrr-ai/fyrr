@@ -2304,3 +2304,39 @@ why = "one state scan of 1,100 roots reads each data file of the first publicati
 [[expect]]
 match = '^commit the (first|second) read \| (request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): (\d+) -> (\d+)$'
 why = "fewer pages read the unindexed data files fewer times (#908)"
+
+# One data file per commit step (#1096): what is published, its rows, versions
+# and envelopes, and what is served stay main's; the data files, the fragments
+# and the data requests of a step of several envelopes are fewer.
+
+[[expect]]
+match = '^(?:commit the first read) \| state\.history: (.*)"#2 v21 rows=1104 files=75 deletions=0(.*) -> \1"#2 v21 rows=1104 files=65 deletions=0\2$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit the second read) \| state\.history: (.*)"#2 v21 rows=1104 files=75 deletions=0(.*)"#3 v23 rows=1104 files=86 deletions=0(.*) -> \1"#2 v21 rows=1104 files=65 deletions=0\2"#3 v23 rows=1104 files=66 deletions=0\3$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit the first read|commit the second read) \| state\.status\.fragments: (13 -> 3|24 -> 4)$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^(?:commit the first read|second read|commit the second read|status) \| (request (GET|PUT) ok dataset\.lance/(data/\{hex\}\.lance|_deletions/\S+)|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "fewer data files to write, then to read (#1096)"
+
+[[expect]]
+match = '^(?:status) \| report\[0\]: (\{.*"fragments": )\d+(, .*\}) -> \1\d+\2$'
+why = "writer status counts one fragment per step (#1096)"
+
+# The step's one data file is over `SIDECAR_MIN_BYTES` where each envelope's was
+# not, so it gets a sidecar (#105), written in the background after the head:
+# the job reads the deletion fence and the head before it writes, and the next
+# content commit's repair scan lists `pages/`. No publication waits for it.
+[[expect]]
+match = '^commit the (first|second) read \| state\.objects: \[(.*"identity/[^"]*\.json")(, "policy/.*)\] -> \[\2, "pages/data/\{hex\}\.lance\.\{hex\}"(?:, "pages/data/\{hex\}\.lance\.\{hex\}")?\3\]$'
+why = "a sidecar for the step's one data file over 1 MiB (#1096, #105)"
+
+[[expect]]
+match = '^commit the (first|second) read \| (request (GET not_found \.namespace-delete\.json|GET ok head\.json|LIST ok pages|PUT ok pages/data/\{hex\}\.lance\.\{hex\})|requests by kind (GET \.namespace-delete\.json|GET head\.json|LIST pages|PUT pages)): \d+ -> \d+$'
+why = "the sidecar job reads the deletion fence and the head, then writes the sidecar; the next commit's repair scan lists pages/ (#1096, #105)"

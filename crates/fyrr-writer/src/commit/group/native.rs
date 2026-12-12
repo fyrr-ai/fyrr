@@ -213,16 +213,18 @@ impl<'a> ContentWork<'a> {
             return Ok(());
         };
         // A step reads the stored state once for each run of a page of
-        // roots (#1096), and each envelope writes its own rows, as before.
+        // roots, and writes the rows of all its envelopes together (#1096):
+        // nothing is visible before the step is staged, and an envelope
+        // refused while it is applied gives no rows.
         let mut roots = BTreeMap::<&str, Vec<String>>::new();
-        let mut fragments = Vec::new();
+        let mut rows = crate::apply::Steps::default();
         for run in crate::apply::StepState::runs(step) {
             lease.head().await?;
             let mut state = crate::apply::StepState::read(config, ds, run).await?;
             for envelope in run {
                 lease.head().await?;
                 let verified = verified_fragments.remove(envelope.envelope_id.as_str());
-                let (changed, rows, narrowed) = crate::apply::content(
+                let (changed, output, narrowed) = crate::apply::content(
                     config,
                     ds,
                     envelope,
@@ -238,9 +240,12 @@ impl<'a> ContentWork<'a> {
                     .entry(&envelope.source_id)
                     .or_default()
                     .extend(changed);
-                fragments.extend(rows);
+                for batch in output {
+                    rows.push(config, batch).await?;
+                }
             }
         }
+        let fragments = rows.finish(config).await?;
         roots.retain(|_, roots| !roots.is_empty());
         let keys = roots
             .iter()

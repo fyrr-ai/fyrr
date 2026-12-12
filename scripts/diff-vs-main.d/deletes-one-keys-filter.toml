@@ -8,6 +8,25 @@
 # three roots. The rows deleted and written, what is published and served, the
 # objects and the requests must be main's.
 
+# One data file per step (#1096): the first content read writes one data
+# file fewer, later reads scan one fragment fewer, and the fragments after it
+# are numbered one lower.
+[[expect]]
+match = '^[^|]+ \| state\.history: \[(.*)"#6 v27 rows=17 files=128 (deletions=0 [^"]*)"(.*)\] -> \[\1"#6 v27 rows=17 files=127 \2"\3\]$'
+why = "the same publications with one data file fewer (#1096)"
+
+[[expect]]
+match = '^[^|]+ \| state\.status\.fragments: 6 -> 5$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^(commit content|commit permissions) \| (request (GET|PUT) ok dataset\.lance/data/\{hex\}\.lance|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "one data file fewer to write, then to read (#1096)"
+
+[[expect]]
+match = '^commit the listing \| request (GET|PUT) ok dataset\.lance/_deletions/\d+-29-\{hex\}\.arrow: [01] -> [01]$'
+why = "the same deletion file, of a fragment numbered lower (#1096)"
+
 [fixture]
 documents = 1
 config = { all = "# fyrr-test-group-rows = 8\n" }

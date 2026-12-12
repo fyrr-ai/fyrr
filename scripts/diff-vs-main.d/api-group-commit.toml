@@ -61,6 +61,13 @@ why = "the eight plain writes of one publication are one Lance commit"
 match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#2 \+9( rows=9 [^"]*)"(.*)"#5 \+8( rows=12 [^"]*)"\] -> \[\2"#2 \+2\3"\4"#5 \+[5-7]\5"\]$'
 why = "the eight plain writes are one Lance commit; the mixed run is one per write that reads what is stored and one per run of plain writes between them (+5 to +7 by arrival order), fewer than main's one per write (+8)"
 
+# One data file per step (#1096): the plain writes of a run share a fragment,
+# so a later write that replaces one of them leaves a deletion file on it where
+# main drops that write's own fragment whole.
+[[expect]]
+match = '^(mixed: answer 7|stop the writer at the end) \| state\.history: \[(.*)"#5 \+([5-7]) rows=12 deletions=0 ([^"]*)"\] -> \[\2"#5 \+[5-7] rows=12 deletions=1 \4"\]$'
+why = "the same publications; a deletion file on a fragment that several writes of a step share (#1096)"
+
 [[expect]]
 match = '^the dead writer \| events\[0\]: "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest" -> "crash at after PUT namespaces/diff-fixture/dataset\.lance/_versions/\d+\.manifest"$'
 why = "the same first version of the four writes' publication, at a lower number: the eight writes before it left fewer versions"

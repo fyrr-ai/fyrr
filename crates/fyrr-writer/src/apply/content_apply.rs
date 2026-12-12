@@ -203,8 +203,9 @@ pub(crate) async fn verify_deferred(
 /// `StorageUnavailable` to retry. A refusal of the envelope adds its ID to
 /// `rejected` and gives no rows; the documents it replaces and those its
 /// filters may write in place of a change are added to `written`. Returns the
-/// roots it changes, the fragments of their new rows and whether it narrows who
-/// reads them.
+/// roots it changes, their new rows and whether it narrows who reads them: the
+/// caller writes the rows of its whole step at once (#1096), so the rows of a
+/// refused envelope are never written.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn content(
     config: &Config,
@@ -215,7 +216,7 @@ pub(crate) async fn content(
     sequence: u64,
     rejected: &mut Vec<String>,
     written: &mut Written,
-) -> Result<(Vec<String>, Vec<Fragment>, bool)> {
+) -> Result<(Vec<String>, Vec<RecordBatch>, bool)> {
     let EnvelopePayload::Content(payload) = &envelope.payload else {
         return Err(WriterError::EnvelopeInvalid);
     };
@@ -546,7 +547,7 @@ pub(crate) async fn content(
     }
     written.rows.append(&mut replaced);
     written.deleted.extend(deleted);
-    Ok((changed, write_rows(config, output).await?, acl_changed))
+    Ok((changed, output, acl_changed))
 }
 
 /// Whether each stored document meets the condition of its change, by the

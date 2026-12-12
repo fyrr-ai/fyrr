@@ -1,0 +1,116 @@
+# #1096: a commit step writes the rows of all its envelopes as one data file.
+# Content reads of several multi-document envelopes, each one commit group: a
+# replacement with a new document, a delete with a new document, a change already
+# served, a refused change whose expected prior revision does not hold, and
+# envelopes of new documents. A reader looks at what is served after the first
+# data file of the commit is written, and a second commit crashes there and is
+# retried. What is published, refused and served must stay main's; the commit
+# writes one data file per step instead of one per envelope.
+
+[[expect]]
+match = '^commit the (five|four and crash|four again) \| (request (GET|PUT) ok dataset\.lance/(data/\{hex\}\.lance|_deletions/\S+)|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "a step writes the rows of its envelopes as one data file, not one each (#1096): fewer data PUTs and fewer data files to read, and a crash after the first data file comes after every envelope of the step is applied"
+required = true
+
+[[expect]]
+match = '^commit the (five|four and crash|four again) \| state\.status\.fragments: (7 -> 5|10 -> 7)$'
+why = "one fragment per step instead of one per envelope (#1096)"
+required = true
+
+[[expect]]
+match = '^(commit the five|commit the four and crash) \| state\.history: \[(.*)"#5 v25 rows=11 files=100 (deletions=1 [^"]*)"\] -> \[\2"#5 v25 rows=11 files=98 \3"\]$'
+why = "the same publication with two data files fewer (#1096)"
+
+# On main the replaced a and the deleted e are the only rows of their
+# envelope's fragment, which Lance drops whole; the step's one fragment keeps f,
+# g and h, so it gets a deletion file instead.
+[[expect]]
+match = '^commit the four again \| state\.history: \[(.*)"#5 v25 rows=11 files=100 (deletions=1 [^"]*)", "#6 v27 rows=15 files=133 deletions=1 ([^"]*)"\] -> \[\1"#5 v25 rows=11 files=98 \2", "#6 v27 rows=15 files=131 deletions=2 \3"\]$'
+why = "the same publications with fewer data files; a deletion file on the step's shared fragment where main drops a fragment whole (#1096)"
+
+# The refused envelope's marker is written while the step is applied, before
+# the step's data file instead of after the data file of each envelope before
+# it. It is never later than on main, and nothing is served before the step is
+# staged: state.rows of the read stays main's.
+[[expect]]
+match = '^commit the five > read after the first data file \| state\.objects: \[(.*)\] -> \[\1, "rejections/env:incremental/content/5/0\.json"\]$'
+why = "the rows of a step are written after all its envelopes are applied, so a refusal's marker precedes the step's first data file (#1096)"
+
+[fixture]
+documents = 2
+# A provider that declares it states no revision order: the read's last change wins.
+incremental_type = "incremental-unordered"
+
+[[step]]
+name = "publish a to d"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", texts = ["fixture document 0"] },
+    { id = "b", revision = "r1", texts = ["fixture document 1"] },
+    { id = "c", revision = "r1", texts = ["fixture document 0 c"] },
+    { id = "d", revision = "r1", texts = ["fixture document 1 d"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+    { id = "c", revision = "p1", readers = ["grp:group"] },
+    { id = "d", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a to d"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "five multi-document envelopes"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", texts = ["fixture document 0 a r2"] }, { id = "e", revision = "r1", texts = ["fixture document 0 e"] }],
+  [{ id = "b", delete = true }, { id = "f", revision = "r1", texts = ["fixture document 1 f"] }],
+  [{ id = "c", revision = "r1", texts = ["fixture document 0 c"] }],
+  [{ id = "d", revision = "r2", expected_prior_revision = "never", texts = ["fixture document 1 d r2"] }],
+  [{ id = "g", revision = "r1", texts = ["fixture document 0 g", "fixture document 0 g two"] }, { id = "h", revision = "r1", texts = ["fixture document 1 h"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+# Nothing of the step is served before it is staged whole: a reader that looks
+# after its first data file is written sees what the last commit published.
+[[step]]
+name = "commit the five"
+host = "commit"
+run = ["writer", "commit"]
+events = [
+  { phase = "after", method = "PUT", path = "dataset\\.lance/data/", nth = 1, do = "run", steps = [
+    { name = "read after the first data file", run = ["writer", "status"] },
+  ] },
+]
+
+[[step]]
+name = "four more envelopes"
+input = { epoch = 3, content = [
+  [{ id = "a", revision = "r3", texts = ["fixture document 0 a r3"] }, { id = "i", revision = "r1", texts = ["fixture document 0 i"] }],
+  [{ id = "e", delete = true }],
+  [{ id = "j", revision = "r1", texts = ["fixture document 1 j"] }],
+  [{ id = "k", revision = "r1", texts = ["fixture document 0 k"] }, { id = "l", revision = "r1", texts = ["fixture document 1 l"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+# The commit dies after its first data file: nothing is published, and the retry
+# publishes what main's retry does.
+[[step]]
+name = "commit the four and crash"
+host = "commit"
+run = ["writer", "commit"]
+events = [{ phase = "after", method = "PUT", path = "dataset\\.lance/data/", nth = 1, do = "crash" }]
+
+[[step]]
+name = "the crashed lease expires"
+storage = [{ do = "replace", target = 'head\.json$', set = { "lease.expires_at" = "1970-01-01T00:00:00Z" } }]
+snapshot = false
+
+[[step]]
+name = "commit the four again"
+host = "commit"
+run = ["writer", "commit"]

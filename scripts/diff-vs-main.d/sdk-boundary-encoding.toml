@@ -84,3 +84,23 @@ why = "a warm commit fetches and hashes each staged file once instead of twice (
 [[expect]]
 match = '^commit the first reads \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (5 -> 4|4 -> 5)$'
 why = "Lance reads the index auxiliary file 4 or 5 times in a commit, whichever build runs it"
+
+# One data file per commit step (#1096): what is published, its rows, versions
+# and envelopes, and what is served stay main's; the data files, the fragments
+# and the data requests of a step of several envelopes are fewer.
+
+[[expect]]
+match = '^(?:commit the first reads) \| state\.history: (.*)"#6 v23 rows=11 files=66 deletions=0(.*) -> \1"#6 v23 rows=11 files=65 deletions=0\2$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit the second reads) \| state\.history: (.*)"#6 v23 rows=11 files=66 deletions=0(.*)"#7 v25 rows=11 files=98 deletions=1(.*)"#8 v25 rows=11 files=98 deletions=1(.*)"#9 v25 rows=11 files=98 deletions=1(.*)"#10 v27 rows=11 files=124 deletions=0(.*)"#11 v27 rows=11 files=124 deletions=0(.*)"#12 v29 rows=11 files=157 deletions=1(.*) -> \1"#6 v23 rows=11 files=65 deletions=0\2"#7 v25 rows=11 files=97 deletions=1\3"#8 v25 rows=11 files=97 deletions=1\4"#9 v25 rows=11 files=97 deletions=1\5"#10 v27 rows=11 files=125 deletions=1\6"#11 v27 rows=11 files=125 deletions=1\7"#12 v29 rows=11 files=158 deletions=2\8$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:commit the first reads) \| state\.status\.fragments: (4 -> 3)$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^(?:commit the first reads|read the changed file|commit the second reads) \| (request (GET|PUT) ok dataset\.lance/(data/\{hex\}\.lance|_deletions/\S+)|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "fewer data files to write, then to read (#1096)"

@@ -47,3 +47,19 @@ run = ["writer", "commit"]
 [[expect]]
 match = '^(probed commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 30 -> 27)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+# One data file per commit step (#1096): what is published, its rows, versions
+# and envelopes, and what is served stay main's; the data files, the fragments
+# and the data requests of a step of several envelopes are fewer.
+
+[[expect]]
+match = '^(?:probed commit|commit after) \| state\.history: (.*)"#2 v21 rows=19 files=67 deletions=0(.*) -> \1"#2 v21 rows=19 files=65 deletions=0\2$'
+why = "the same publications with fewer data files (#1096)"
+
+[[expect]]
+match = '^(?:probed commit|commit after) \| state\.status\.fragments: (5 -> 3)$'
+why = "one fragment per step instead of one per envelope (#1096)"
+
+[[expect]]
+match = '^(?:probed commit) \| (request (GET|PUT) ok dataset\.lance/(data/\{hex\}\.lance|_deletions/\S+)|requests by kind (GET|PUT) dataset\.lance): \d+ -> \d+$'
+why = "fewer data files to write, then to read (#1096)"
