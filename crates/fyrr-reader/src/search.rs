@@ -309,7 +309,7 @@ pub(crate) use hydrate::ConnectorColumns;
 mod lexical;
 #[cfg(test)]
 pub(crate) use lexical::open_fts_stats;
-use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, TextMatch};
+use lexical::{FUZZY_CHECKS, FtsIndexCache, FuzzyRights, LexicalTarget, TextMatch};
 #[path = "reader/open.rs"]
 mod open;
 #[path = "reader/query.rs"]

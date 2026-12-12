@@ -32,6 +32,7 @@ const ROWS: usize = 360;
 /// Rows `0..BASE_ROWS` are the first write; the rest are appended as a delta.
 const BASE_ROWS: usize = 300;
 const LIMIT: usize = 20;
+const LANE: LexicalTarget = LexicalTarget::Candidates(LIMIT);
 
 /// Deterministic short rows. Every row carries unique tokens so that a few
 /// hundred rows exceed the 1 MiB build target; rows 20..30 repeat one text so
@@ -201,7 +202,7 @@ async fn report(dataset: &Dataset, delta: bool) -> String {
                     let eligible = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                         rows.iter().map(|&row| address(row, delta)),
                     ));
-                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, None, LIMIT)
+                    PreparedReader::lexical(dataset, &eligible, None, &query, &text, None, LANE)
                         .await
                         .unwrap()
                         .0
@@ -376,7 +377,7 @@ async fn a_fuzzy_text_lane_scores_as_lances_fuzzy_match() {
         let mut best: Vec<f32> = native.values().copied().collect();
         best.sort_by(|a, b| b.total_cmp(a));
         let (rows, _, _) =
-            PreparedReader::lexical(&dataset, &everyone, None, query, &text, None, LIMIT)
+            PreparedReader::lexical(&dataset, &everyone, None, query, &text, None, LANE)
                 .await
                 .unwrap();
         assert_eq!(rows.len(), LIMIT.min(native.len()), "{query}");
@@ -569,7 +570,7 @@ async fn fuzzy_roots(
         checks: std::sync::atomic::AtomicUsize::new(checks),
     });
     let (rows, _, _) =
-        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LIMIT)
+        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LANE)
             .await
             .unwrap();
     rows.into_iter().map(|row| row.root).collect()
@@ -759,7 +760,7 @@ async fn fuzzy_hits(
     });
     FUZZY_HOLDS.with(|count| count.set(0));
     let (rows, _, _) =
-        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LIMIT)
+        PreparedReader::lexical(dataset, eligible, None, term, &text, rights.as_ref(), LANE)
             .await
             .unwrap();
     let hits = rows

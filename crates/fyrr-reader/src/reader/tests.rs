@@ -230,7 +230,7 @@ async fn an_unindexed_tail_is_scored_flat_and_never_returns_a_row_the_caller_may
                 "alpha",
                 &attributes,
                 None,
-                5,
+                LexicalTarget::Candidates(5),
             )
             .await
             .unwrap();
@@ -332,9 +332,17 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
     ] {
         let text = TextMatch::default();
         let lexical = async || {
-            PreparedReader::lexical(&dataset, &eligible, None, query, &text, None, LIMIT)
-                .await
-                .unwrap()
+            PreparedReader::lexical(
+                &dataset,
+                &eligible,
+                None,
+                query,
+                &text,
+                None,
+                LexicalTarget::Candidates(LIMIT),
+            )
+            .await
+            .unwrap()
         };
         // The first call reads the index; the second has it in memory.
         lexical().await;
@@ -467,7 +475,7 @@ async fn a_lexical_refill_skips_already_ranked_array_rows() {
             "alpha",
             &text_attributes,
             None,
-            2,
+            LexicalTarget::Candidates(2),
         )
         .await
         .unwrap();
@@ -522,7 +530,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         "needle",
         &TextMatch::default(),
         None,
-        2,
+        LexicalTarget::Candidates(2),
     )
     .await
     .unwrap();
@@ -567,7 +575,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
             "needle",
             &TextMatch::default(),
             None,
-            2
+            LexicalTarget::Candidates(2)
         )
         .await
         .unwrap()
@@ -615,7 +623,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         "needle",
         &TextMatch::default(),
         None,
-        1,
+        LexicalTarget::Candidates(1),
     )
     .await
     .unwrap();
@@ -656,7 +664,7 @@ async fn lexical_request_mask_precedes_topk_and_preserves_sql_scores() {
         "needle",
         &TextMatch::default(),
         None,
-        1,
+        LexicalTarget::Candidates(1),
     )
     .await
     .unwrap();

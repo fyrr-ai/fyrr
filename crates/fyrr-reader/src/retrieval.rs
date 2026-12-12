@@ -42,7 +42,7 @@ pub(crate) fn lane_row_ids(lanes: [&[Candidate]; 2]) -> Vec<u64> {
         .collect()
 }
 /// The rows best first, ties by key; a nonfinite score is refused.
-fn sorted(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
+pub(crate) fn sorted(mut rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
     if rows.iter().any(|r| !r.score.is_finite()) {
         return Err(StorageUnavailable);
     }
@@ -67,19 +67,32 @@ fn first_of_each(
     rows.retain(|_| keep.next().unwrap_or(false));
     rows
 }
-fn normalize(rows: &mut [Candidate]) {
-    if rows.is_empty() {
-        return;
+/// Fit on the whole lane even when only a page needs document keys.
+#[derive(Debug)]
+pub(crate) struct Normalization {
+    mean: f64,
+    std: f64,
+}
+impl Normalization {
+    pub(crate) fn fit(scores: impl ExactSizeIterator<Item = f64> + Clone) -> Self {
+        let count = scores.len().max(1) as f64;
+        let mean = scores.clone().sum::<f64>() / count;
+        let std = (scores.map(|s| (s - mean).powi(2)).sum::<f64>() / count).sqrt();
+        Self { mean, std }
     }
-    let mean = rows.iter().map(|r| r.score).sum::<f64>() / rows.len() as f64;
-    let std =
-        (rows.iter().map(|r| (r.score - mean).powi(2)).sum::<f64>() / rows.len() as f64).sqrt();
-    for row in rows {
-        row.score = if std == 0.0 {
+
+    pub(crate) fn apply(&self, score: f64) -> f64 {
+        if self.std == 0.0 {
             0.5
         } else {
-            1.0 / (1.0 + (-((row.score - mean) / std).clamp(-60.0, 60.0)).exp())
-        };
+            1.0 / (1.0 + (-((score - self.mean) / self.std).clamp(-60.0, 60.0)).exp())
+        }
+    }
+}
+fn normalize(rows: &mut [Candidate]) {
+    let normalization = Normalization::fit(rows.iter().map(|r| r.score));
+    for row in rows {
+        row.score = normalization.apply(row.score);
     }
 }
 /// What a request changes in the selection of hits. The default is today's:

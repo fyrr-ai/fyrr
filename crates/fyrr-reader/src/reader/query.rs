@@ -229,10 +229,34 @@ impl PreparedReader {
         let waiting = self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
+        // API documents have one row and a single source, so neither grouping
+        // nor the source cap can change the order. The plain text index returns
+        // one score per row. Keep the full lane for any other ranking input.
+        let target = if self.manifest.settings.namespace.write_api.is_some()
+            && !self.config.embedding.reader_live
+            && args.search.vector.is_none()
+            && args.search.vectors.is_none()
+            && args.members.query_attributes.is_none()
+            && args.members.boosts.is_none()
+            && args.members.caps.is_none()
+            && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
+        {
+            LexicalTarget::Page {
+                limit: k,
+                weight: 1.0 - self.config.namespace.settings.retrieval.dense_weight,
+            }
+        } else {
+            LexicalTarget::Candidates(LEXICAL_CANDIDATES)
+        };
         let (lexical, dense) = {
             let slot = self.current.execution_slot.as_deref().filter(|_| waiting);
-            let mut lexical =
-                std::pin::pin!(self.lexical_batch(args, queries, lexical_predicates, &text));
+            let mut lexical = std::pin::pin!(self.lexical_batch(
+                args,
+                queries,
+                lexical_predicates,
+                &text,
+                target
+            ));
             let embed = self.embed_batch(args, queries, embedding_deadline, &runtime, &mut vectors);
             let (ended, embedded) =
                 crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
@@ -247,8 +271,16 @@ impl PreparedReader {
         };
         let (dense, embedding_failed) = dense?;
         self.stage(&mut telemetry, "retrieval_concurrent", start, counters);
-        let ranked_queries = self
-            .compose_queries(
+        let ranked_queries = if matches!(target, LexicalTarget::Page { .. }) {
+            let (start, counters) = (Instant::now(), self.mirror.counters());
+            let ranked = lexical
+                .into_iter()
+                .map(|rows| Ok(record_lexical(&mut telemetry, rows?)))
+                .collect::<Result<_>>()?;
+            self.stage(&mut telemetry, "fusion", start, counters);
+            ranked
+        } else {
+            self.compose_queries(
                 args,
                 predicate,
                 lexical,
@@ -256,7 +288,8 @@ impl PreparedReader {
                 &mut completion,
                 &mut telemetry,
             )
-            .await?;
+            .await?
+        };
         self.finish_search_batch(args, queries, ranked_queries, embedding_failed, telemetry)
             .await
     }
@@ -478,7 +511,7 @@ impl PreparedReader {
                         query,
                         &text,
                         None,
-                        LEXICAL_CANDIDATES,
+                        LexicalTarget::Candidates(LEXICAL_CANDIDATES),
                     )
                     .await
                     .map(Some)
@@ -535,6 +568,7 @@ impl PreparedReader {
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
+        target: LexicalTarget,
     ) -> Vec<Result<LexicalRows>> {
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
@@ -561,7 +595,7 @@ impl PreparedReader {
                     query,
                     text,
                     rights.as_ref(),
-                    LEXICAL_CANDIDATES,
+                    target,
                 )
                 .await
             };

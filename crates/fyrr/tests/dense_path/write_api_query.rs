@@ -66,7 +66,8 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
         .map(|n| {
             let reader = if n % 3 == 0 { "usr:x" } else { "usr:other" };
             let vector = if n < 600 { vec![0.5; 16] } else { vector(n, 16) };
-            json!({"id": format!("r{n:04}"), "text": format!("row {n}"), "vector": vector, "readers": [reader]})
+            let terms = if n < 30 { "čaj čaj" } else { "čaj med" };
+            json!({"id": format!("r{n:04}"), "text": format!("row {n} {terms}"), "vector": vector, "readers": [reader]})
         })
         .collect();
     assert_eq!(
@@ -87,6 +88,7 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     std::fs::write(
         &cold,
         text.replace_exactly("[embedding]\n", "[embedding]\ndimensions = 16\n", 1)
+            .replace_exactly("reader_live = true", "reader_live = false", 1)
             .replace_exactly("mirror_max_bytes = 16777216", "mirror_max_bytes = 0", 1),
     )
     .unwrap();
@@ -96,6 +98,19 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     assert_eq!(
         answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
         76 + 152 + 304
+    );
+    // Ten readable rows tie for first. The tie at 200 affects normalization
+    // but its keys cannot change the first five. Compare the full ranking.
+    let mut query =
+        json!({"query":"čaj", "limit":5, "fields":{"scores":true}, "output":"metadata"});
+    let page = ask(&cold, query.clone()).await;
+    assert_eq!(roots(&page), expected[..5]);
+    query["query_attributes"] = json!([{"attribute":"searchable_text"}]);
+    let full = ask(&cold, query).await;
+    assert_eq!(page.1["hits"], full.1["hits"]);
+    assert_eq!(
+        page.1["metadata"]["telemetry"]["lexical_candidates_fetched"],
+        201
     );
     drop(cold);
     let reader = warm_reader(&config, &root, 16).await;
