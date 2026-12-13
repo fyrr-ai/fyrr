@@ -1809,6 +1809,199 @@ async fn identity_write_api_changes_the_schema_of_a_live_namespace_on_storage() 
     );
 }
 
+/// A change of kind keeps the same name. The reader must serve the old index
+/// under grants until maintenance publishes the new one, even across a failure.
+#[tokio::test]
+#[ignore = "real writer and reader executables on local storage; scripts/ci"]
+async fn identity_write_api_replaces_a_string_index_on_storage() {
+    use super::write_service::run_when_free_with;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (config, root) = setup_sized(Backend::Local, 0);
+    let address = free_address();
+    configure(&config, &address, "");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}\n[writer.serve]\nmaintenance = false\n"),
+    )
+    .unwrap();
+    embed(&root, &["alpha"]);
+    let writer = Writer::start(&config, &root, address).await;
+    let post = async |body: Value| {
+        let (status, answer) = writer.post(WRITE_KEY, "dense-fixture", &body).await;
+        assert_eq!(status, 200, "{body}: {answer}");
+    };
+    let change = async |index: Value| {
+        post(json!({"settings":{"attribute_indexes":{"state":{"index":index}}}})).await;
+    };
+    post(json!({
+        "settings":{"attributes":{"state":"string"},
+                    "attribute_indexes":{"state":{"index":"bitmap","ngram":true}}},
+        "upserts":[
+            {"id":"a","text":"alpha","readers":["usr:x"],"state":"Čeká"},
+            {"id":"b","text":"alpha","readers":["usr:x"],"state":"Done"},
+            {"id":"c","text":"alpha","readers":["usr:x"]},
+            {"id":"hidden","text":"alpha","readers":["grp:allow"],"state":"Čeká"}
+        ]
+    }))
+    .await;
+    let reader = super::http_reader::Reader::start_http(&config, &root).await;
+    let check = async |requested: Value, actual: Value, pending: bool| {
+        for (op, value, expected) in [
+            ("eq", json!("Čeká"), vec!["a"]),
+            ("in", json!(["Done", "Čeká"]), vec!["a", "b"]),
+            ("not_in", json!(["Čeká"]), vec!["b"]),
+            ("gt", json!("Done"), vec!["a"]),
+            ("starts_with", json!("Č"), vec!["a"]),
+            ("eq", Value::Null, vec!["c"]),
+            ("eq", json!("missing"), vec![]),
+        ] {
+            let (code, answer) = super::write_service::ask(
+                &reader,
+                json!({
+                    "consistency":"strong", "output":"metadata",
+                    "order_by":[{"field":"root_id","direction":"asc"}],
+                    "filter":{"field":"state","op":op,"value":value}
+                }),
+            )
+            .await;
+            assert_eq!(code, 200, "{answer}");
+            let ids: Vec<_> = answer["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| hit["root_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{op} {value}");
+        }
+        let report: Value = reader
+            .client
+            .get(format!("{}/v1/namespaces/dense-fixture", reader.base))
+            .bearer_auth(secret(ADMIN_KEY))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            report["settings"]["attribute_indexes"]["state"]["index"], requested,
+            "{report}"
+        );
+        assert_eq!(
+            report["string_indexes"]["state"],
+            json!({"requested":requested,"actual":actual,"pending":pending})
+        );
+        let (_, served) = super::hosts::publication(&config).await;
+        assert!(served.settings.namespace.attribute_indexes["state"].ngram);
+        assert_eq!(report["publication_id"], served.publication_id);
+        served.publication_id
+    };
+    let original = check(json!("bitmap"), json!("bitmap"), false).await;
+    for (name, index) in [("state", "unknown"), ("amount", "bitmap")] {
+        let invalid = json!({"settings":{"attributes":{"amount":"int"},
+            "attribute_indexes":{name:{"index":index}}}});
+        assert_eq!(
+            writer.post(WRITE_KEY, "dense-fixture", &invalid).await,
+            (400, json!({"error":"settings_invalid"}))
+        );
+    }
+    change(json!("btree")).await;
+    let changed = check(json!("btree"), json!("bitmap"), true).await;
+    change(json!("btree")).await;
+    assert_eq!(
+        super::hosts::publication(&config).await.1.publication_id,
+        changed
+    );
+    post(json!({"settings":{"attributes":{"other":"int"}}})).await;
+    post(json!({"upserts":[
+        {"id":"d","text":"alpha","readers":["usr:x"],"state":"Čeká"},
+        {"id":"gone","text":"alpha","readers":["usr:x"],"state":"Čeká"}
+    ]}))
+    .await;
+    let ranked = async || {
+        let (code, answer) = super::write_service::ask(
+            &reader,
+            json!({
+                "query":"alpha","consistency":"strong","output":"metadata",
+                "filter":{"field":"state","op":"eq","value":"Čeká"}
+            }),
+        )
+        .await;
+        assert_eq!(code, 200, "{answer}");
+        answer["hits"].clone()
+    };
+    assert_eq!(ranked().await.as_array().unwrap().len(), 3);
+    post(json!({"patches":[{"id":"d","readers":["grp:allow"]}],"deletes":["gone"]})).await;
+    let pending = check(json!("btree"), json!("bitmap"), true).await;
+    let before = ranked().await;
+    assert_eq!(
+        success(&config, &["writer", "status"])["string_indexes"]["state"],
+        json!({"requested":"btree","actual":"bitmap","pending":true})
+    );
+    // Refuse the new manifest after Lance has committed its private replacement.
+    let refused = Arc::new(AtomicBool::new(false));
+    let observed = refused.clone();
+    let (endpoint, _proxy) = boundary::proxy_at_boundary(
+        "local-storage".into(),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(move |request, _, after| {
+            let refuse =
+                !after && request.starts_with("PUT ") && request.contains("/publications/");
+            if refuse {
+                observed.store(true, Ordering::SeqCst);
+            }
+            refuse
+        }),
+    );
+    // The CLI also publishes identity. Keep the keys of the live clients.
+    let keys: &[(&str, &str)] = &[
+        ("FYRR_TEST_READ_KEY", &secret(READ_KEY)),
+        ("FYRR_TEST_ADMIN_KEY", &secret(ADMIN_KEY)),
+        ("FYRR_TEST_WRITE_KEY", &secret(WRITE_KEY)),
+    ];
+    let failed = run_with(
+        &boundary::proxied(&config, &endpoint),
+        &["writer", "maintain"],
+        keys,
+    );
+    assert!(
+        refused.load(Ordering::SeqCst) && !failed.status.success(),
+        "{}",
+        report(&failed)
+    );
+    assert_eq!(check(json!("btree"), json!("bitmap"), true).await, pending);
+    let maintain = async || run_when_free_with(&config, &["writer", "maintain"], keys).await;
+    maintain().await;
+    check(json!("btree"), json!("btree"), false).await;
+    assert_eq!(ranked().await, before);
+    assert_eq!(
+        listing(&config, json!({"field":"state","op":"eq","value":"Čeká"})),
+        ["d", "hidden"]
+    );
+    run_when_free_with(&config, &["writer", "restore", &original], keys).await;
+    check(json!("btree"), json!("bitmap"), true).await;
+    maintain().await;
+    check(json!("btree"), json!("btree"), false).await;
+    change(json!("bitmap")).await;
+    check(json!("bitmap"), json!("btree"), true).await;
+    maintain().await;
+    check(json!("bitmap"), json!("bitmap"), false).await;
+    change(json!(false)).await;
+    check(json!(false), Value::Null, false).await;
+    change(json!("bitmap")).await;
+    check(json!("bitmap"), Value::Null, true).await;
+    maintain().await;
+    change(json!(true)).await;
+    check(json!(true), json!("bitmap"), true).await;
+    maintain().await;
+    check(json!(true), json!("btree"), false).await;
+    assert_eq!(success(&config, &["writer", "verify"])["verified"], true);
+}
+
 /// A change of the analyzer of a full-text index is a schema change: it is
 /// published at once, and the index it replaces keeps serving with its old
 /// analyzer until maintenance has built the new one and published it. Nothing

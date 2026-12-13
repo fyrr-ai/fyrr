@@ -31,6 +31,7 @@ pub(super) fn derive_defaults(config: &mut Config, raw: &toml::Table) {
                 ..Default::default()
             });
     }
+    config.namespace.settings.normalize_indexes();
     let identity = &mut config.identity;
     if let Some(oidc) = &mut identity.oidc {
         if oidc.issuer.is_empty()

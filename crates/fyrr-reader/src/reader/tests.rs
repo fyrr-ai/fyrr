@@ -2497,7 +2497,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         ns.attribute_indexes.insert(
             name.into(),
             AttributeIndex {
-                index: false,
+                index: fyrr_core::attributes::FilterIndex::Enabled(false),
                 full_text: true,
                 ngram: false,
                 analyzer: None,

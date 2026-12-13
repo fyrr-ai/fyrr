@@ -1,7 +1,6 @@
 //! What maintenance is due, judged from the served manifest, and the merges a turn skips.
 use super::{INDEX_SEGMENT_LIMIT, Run, age, copy_rows, max_dimensions};
 use chrono::Utc;
-use fyrr_core::attributes::stale_analyzers;
 use fyrr_core::config::Config;
 use fyrr_core::limits::{MAX_ENVELOPE_AGE, VERSION_GRACE};
 use fyrr_core::publication::ContentManifest;
@@ -189,7 +188,7 @@ impl Due {
 /// applied envelope is old. A namespace never maintained is due. A run
 /// ends by recording its completion, which restarts both spans. An attribute
 /// index that the settings ask for and the manifest does not hold is due at once,
-/// and so is a full-text index the manifest records with another analyzer.
+/// and so is one built with another kind or analyzer.
 pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
     let window = config
         .writer
@@ -229,17 +228,15 @@ pub(crate) fn due(config: &Config, manifest: &ContentManifest) -> Due {
     }
 }
 
-/// Whether an attribute index is to be built, for the first time or for another analyzer.
+/// Whether an attribute index needs building or replacing.
 pub(super) fn lacks_index(config: &Config, manifest: &ContentManifest) -> bool {
-    let settings = &config.namespace.settings;
-    fyrr_reader::search::attribute_indexes(&settings.attributes, &settings.attribute_indexes)
-        .any(|(_, name, _)| !manifest.indexes.iter().any(|index| index.name == name))
-        || stale_analyzers(
-            &settings.attribute_indexes,
-            &manifest.settings.namespace.attribute_indexes,
-        )
-        .next()
-        .is_some()
+    crate::commit::needed_attribute_indexes(
+        config,
+        &manifest.settings.namespace.attribute_indexes,
+        |name| manifest.indexes.iter().any(|index| index.name == name),
+    )
+    .next()
+    .is_some()
 }
 
 /// The indexes above the limit, the one to merge before anything else first: the one with the

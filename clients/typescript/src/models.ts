@@ -538,6 +538,8 @@ export interface NamespaceReport {
   publication_id: string;
   /** The namespace's settings, as its policy records them. */
   settings: NamespaceSettings;
+  /** Filter index status by string attribute. */
+  string_indexes: Record<string, StringIndexStatus>;
   /** Whether the namespace is frozen: writes are refused while it stays readable. */
   read_only: boolean;
   /** Approximate live rows. */
@@ -755,11 +757,16 @@ export type ElementType = "string" | "int" | "float" | "bool" | "datetime" | "ui
  * used. An index without an analyzer takes the namespace's text analyzer settings.
  */
 export interface AttributeIndex {
-  index: boolean;
+  index: FilterIndex;
   full_text: boolean;
   ngram: boolean;
   analyzer?: Analyzer | null;
 }
+
+/** Choose automatically with `true`, scan with `false`, or pin a string index. */
+export type FilterIndex = boolean | StringIndex;
+
+export type StringIndex = "bitmap" | "btree";
 
 /**
  * A named vector attribute: a nullable column of its own, of vectors of one
@@ -805,6 +812,16 @@ export interface WriteApiSettings {
    * deployment reads every row, and a write that names readers is refused.
    */
   open: boolean;
+}
+
+/**
+ * The requested filter index, the kind on this publication (null for a
+ * scan), and whether maintenance still needs to build the requested kind.
+ */
+export interface StringIndexStatus {
+  requested: FilterIndex;
+  actual: StringIndex | null;
+  pending: boolean;
 }
 
 /** `rows` and `logical_bytes` of the data that no index covers yet. */

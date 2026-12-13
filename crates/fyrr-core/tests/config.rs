@@ -1875,6 +1875,29 @@ fn namespace_attributes_are_declared_by_name_and_type() {
         ["created_at", "labels", "status", "team", "title"]
     );
     assert!(errors(&connector).is_empty());
+    let indexed = |name: &str, choice: &str| {
+        parse(&format!(
+            "{MINIMAL}\n[namespace.attribute_indexes.{name}]\nindex={choice}"
+        ))
+    };
+    for choice in ["'bitmap'", "'btree'", "false"] {
+        let configured = indexed("status", choice).unwrap();
+        assert!(errors(&configured).is_empty());
+        assert_ne!(
+            identity(&configured.config.namespace),
+            identity(&connector.config.namespace)
+        );
+    }
+    let auto = indexed("status", "true").unwrap();
+    assert!(errors(&auto).is_empty());
+    assert_eq!(
+        identity(&auto.config.namespace),
+        identity(&connector.config.namespace)
+    );
+    assert!(indexed("status", "'unknown'").is_err());
+    for name in ["created_at", "labels", "missing"] {
+        assert!(!errors(&indexed(name, "'btree'").unwrap()).is_empty());
+    }
     assert!(
         parse(&format!("{MINIMAL}\n[namespace.write_api]"))
             .unwrap()

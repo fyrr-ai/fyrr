@@ -1,5 +1,6 @@
 //! Verification of a publication's native indexes: kinds, columns and coverage.
 use super::*;
+use fyrr_core::attributes::FilterIndex;
 
 /// Index opens kept in flight at once. Each is a few small reads (footers and
 /// lookup tables), and Lance bounds its own I/O below them.
@@ -17,10 +18,8 @@ pub(super) const INDEX_KINDS: [(&str, &str, IndexType); 8] = [
     ("attributes", "attributes_idx", IndexType::LabelList),
 ];
 
-/// The indexes the attributes have where `options` say so, as column, name and
-/// kind: the scalar index of the attribute's type (a bitmap for `bool`, a label
-/// list for an array, a B-tree for every other type but `bytes`, which has
-/// none) unless the attribute opts out, and the text indexes it asks for.
+/// The scalar and text indexes selected by the policy when building or
+/// by the published manifest when verifying, as column, name and kind.
 pub fn attribute_indexes(
     attributes: &AttributeSchema,
     options: &AttributeIndexes,
@@ -36,7 +35,7 @@ pub fn attribute_indexes(
             let index_type = match option {
                 IndexOption::FullText => IndexType::Inverted,
                 IndexOption::Ngram => IndexType::NGram,
-                IndexOption::Scalar => match kind.index_kind() {
+                IndexOption::Scalar => match kind.index_kind(FilterIndex::of(options, name)) {
                     Some("bitmap") => IndexType::Bitmap,
                     Some("label_list") => IndexType::LabelList,
                     _ => IndexType::BTree,

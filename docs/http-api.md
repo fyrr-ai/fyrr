@@ -164,6 +164,7 @@ namespace's published version, with no storage request of its own:
 | `settings` | The namespace's [settings](configuration.md), as its policy records them. |
 | `settings.dense_metric`, `settings.dense_element` | The distance (`cosine`, `squared_l2` or `dot`) and the element type (`f16` or `f32`) of the namespace's vectors, fixed when it was created. |
 | `settings.attributes` | The typed [attributes](tuning.md#namespaceattributes) of the version, name to type; absent when it has none. |
+| `string_indexes` | For each string attribute, `requested` is the policy's `index` setting, `actual` is `"bitmap"`, `"btree"` or `null` for a scan, and `pending` says whether the requested index still needs building. |
 | `settings.vectors` | The namespace's named [vector attributes](tuning.md#namespacevectors); absent when it has none. |
 | `read_only` | Whether the namespace is [frozen](#freezing-a-namespace). Unlike the rest, it is read from the current head (the one the reader's authorization checks share), because a switch is published without a new version. |
 | `rows` | Approximate live rows (a document is one or more rows). |
@@ -997,7 +998,16 @@ published: `409 namespace_not_published`.
   the settings ask for; `fyrr writer maintain` runs it by hand.
 - An index switched off (`"index": false`) is dropped by the publication of the
   schema, and the attribute is scanned from then on. `"index": true` switches it
-  on again. `full_text` and `ngram` ask for the text indexes of a `string`, and `full_text` for an array of strings.
+  on again and clears any manual choice. An omitted setting keeps its value.
+  `full_text` and `ngram` ask for the text indexes of a `string`, and `full_text` for an array of strings.
+- For a `string`, send
+  `{"settings":{"attribute_indexes":{"status":{"index":"bitmap"}}}}`
+  to pin a bitmap for a few repeated values. Use `"btree"` for many distinct
+  values or `true` for automatic selection (currently a B-tree). Unknown names
+  and pins on other types return `400 settings_invalid`. Queries keep their
+  usual filters. The old index serves until maintenance publishes the new one.
+  During the switch the [namespace report](#namespace-report) can show
+  `"status":{"requested":"bitmap","actual":"btree","pending":true}`.
 - A change of the `analyzer` of a full-text index is published at once; the index
   is built again by the next maintenance, which publishes it, and the index it
   replaces serves until then ([analyzer](tuning.md#analyzer-of-a-full-text-index)).

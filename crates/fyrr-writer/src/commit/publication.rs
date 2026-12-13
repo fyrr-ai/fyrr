@@ -1,5 +1,5 @@
 use super::*;
-use fyrr_core::attributes::{AttributeIndexes, indexes_present, possible_indexes};
+use fyrr_core::attributes::{AttributeIndexes, StringIndex, indexes_present, possible_indexes};
 use fyrr_core::limits::{Json, digest_json};
 use lance::index::DatasetIndexInternalExt;
 use lance::table::format::IndexMetadata;
@@ -35,6 +35,21 @@ pub(crate) fn published_index(config: &Config, name: &str) -> bool {
         || INDEXES.iter().any(|(_, index, _)| *index == name)
         || possible_indexes(&config.namespace.settings.attributes)
             .any(|(_, _, _, index)| index == name)
+}
+
+/// Read the kind of every segment from the already loaded Lance metadata.
+/// A schema change or restore can leave the same name pointing at another kind.
+fn string_index_kind(indexes: &[IndexMetadata], name: &str) -> Option<StringIndex> {
+    let mut kinds = indexes.iter().filter(|i| i.name == name).map(|i| {
+        let details = i.index_details.as_ref()?;
+        match lance_index::registry::display_type_from_url(&details.type_url) {
+            "Bitmap" => Some(StringIndex::Bitmap),
+            "BTree" => Some(StringIndex::BTree),
+            _ => None,
+        }
+    });
+    let kind = kinds.next()??;
+    kinds.all(|other| other == Some(kind)).then_some(kind)
 }
 
 /// Publish native work through the same immutable manifest and fenced head CAS.
@@ -181,6 +196,7 @@ pub(crate) async fn write_manifest(
     let attribute_indexes = indexes_present(
         &config.namespace.settings.attributes,
         |name| indexes.iter().any(|index| index.name == name),
+        |name| string_index_kind(&actual, name),
         |attribute| {
             carry
                 .and_then(|indexes| indexes.get(attribute))
@@ -188,7 +204,8 @@ pub(crate) async fn write_manifest(
                 .or_else(|| config.namespace.settings.attribute_indexes.get(attribute))
                 .and_then(|options| options.analyzer.clone())
         },
-    );
+    )
+    .ok_or(WriterError::IndexBuildFailed)?;
     let mut settings = namespace_settings(config);
     settings.namespace.attribute_indexes = attribute_indexes;
     let reader_coverage = fyrr_reader::storage::coverage(&actual, "readers_idx");

@@ -17,9 +17,8 @@ use lance::index::optimize::{IndexSegmentResult, OptimizeIndicesPlan};
 use lance_index::optimize::OptimizeOptions;
 use std::collections::BTreeMap;
 
-/// The attribute indexes that were switched on appear with this publication,
-/// and so do the full-text ones built again for another analyzer: the old
-/// index serves until then.
+/// Publish the new indexes and any replacements together. Only after every
+/// build succeeds do all full-text indexes use their requested analyzers.
 pub(super) async fn build_indexes(
     config: &Config,
     lease: &LeaseGuard,
@@ -28,17 +27,14 @@ pub(super) async fn build_indexes(
 ) -> Result<()> {
     let mut dataset = pinned(config, &head).await?;
     let mut work = lineage(lease, &head);
-    let mut built = manifest.settings.namespace.attribute_indexes.clone();
-    let rebuilt = Box::pin(commit::build_attribute_indexes(
+    Box::pin(commit::build_attribute_indexes(
         config,
         lease,
         &mut dataset,
         &mut work,
-        &built,
+        &manifest.settings.namespace.attribute_indexes,
     ))
     .await?;
-    // What was built again carries the analyzer of the settings.
-    built.retain(|name, _| !rebuilt.contains(name));
     publish(
         config,
         lease,
@@ -47,7 +43,7 @@ pub(super) async fn build_indexes(
         work,
         false,
         false,
-        Some(&built),
+        Some(&config.namespace.settings.attribute_indexes),
     )
     .await?;
     Ok(())

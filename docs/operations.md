@@ -259,7 +259,7 @@ create` removes the sidecars a delete left behind before it creates the head.
 Maintenance runs in turns: between two steps it gives the namespace lease up,
 also from time to time when no write waits, for another process that may wait
 for it, and goes on later. In order, a run reads the history of publications,
-builds the attribute indexes that are missing or have another analyzer, merges
+builds the attribute indexes that are missing or have another kind or analyzer, merges
 crowded indexes, compacts, merges the other indexes and cleans up, and its
 last publication records the completion (`maintenance_completed_at` of the
 manifest). A run whose version cleanup left something records none and goes
@@ -285,7 +285,7 @@ segments, and the purge of the denied documents of a source, up to 256 of them,
 is one step; both are ended after `step_max_duration`, without a result unless
 the head was already accepted and only its answer is late. A purge step that is
 ended is tried again with half as many documents, down to one. Not bounded by it: building attribute
-indexes, for the first time or for another analyzer, which is one step over
+indexes, for the first time or for another kind or analyzer, which is one step over
 the whole table for all of them together; training a vector model once it
 runs; permission changes that are published at a boundary and the recovery at
 the start of a turn; and, each as a whole, the last publication, history,
@@ -398,7 +398,9 @@ version under the namespace lease: its documents come back as they were then,
 **with the readers they had then**. The namespace's current settings, policy and
 identity stay: an attribute index that the settings have switched off since is
 dropped with the restore, and one switched on since is built by the next
-maintenance. A write the API accepts during the restore is applied after it. A namespace of connector sources is a derived index and fails with
+maintenance. If the restored string index has a different kind, it serves
+until maintenance publishes the requested kind. A write the API accepts during
+the restore is applied after it. A namespace of connector sources is a derived index and fails with
 `restore_unsupported`: sync it again, or copy a backup back (see below). A copy
 of one fails the same way, and so does a namespace with a retired source, whose
 purged rows a restore would bring back. `fyrr

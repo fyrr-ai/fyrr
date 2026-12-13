@@ -191,8 +191,8 @@ and of `patch_where`.
 
 How a test runs depends on the indexes of the field:
 
-- `starts_with` is answered from the B-tree index of a `string` attribute,
-  which it has unless its schema says `index = false`.
+- `starts_with` can use the B-tree index of a `string` attribute. A B-tree is
+  the default. With `index = "bitmap"` or `index = false` a scan may be needed.
 - `contains` and `matches` are answered from an n-gram index, which an
   attribute has when its schema says `ngram = true`
   ([indexes](tuning.md#namespaceattribute_indexes)), and only when the pattern

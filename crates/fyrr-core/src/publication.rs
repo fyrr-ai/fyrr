@@ -455,7 +455,41 @@ fn check_unique(field: &str, ids: &[String]) -> Result<(), String> {
     }
 }
 
+/// The requested filter index, the kind on this publication (null for a
+/// scan), and whether maintenance still needs to build the requested kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StringIndexStatus {
+    pub requested: crate::attributes::FilterIndex,
+    pub actual: Option<crate::attributes::StringIndex>,
+    pub pending: bool,
+}
+
 impl ContentManifest {
+    pub fn string_indexes(
+        &self,
+        policy: &NamespaceSettings,
+    ) -> BTreeMap<String, StringIndexStatus> {
+        use crate::attributes::{AttributeType, FilterIndex};
+        let built = &self.settings.namespace;
+        built
+            .attributes
+            .iter()
+            .filter(|(_, ty)| **ty == AttributeType::String)
+            .map(|(name, _)| {
+                let requested = FilterIndex::of(&policy.namespace.attribute_indexes, name);
+                let actual = FilterIndex::of(&built.attribute_indexes, name).string_kind();
+                (
+                    name.clone(),
+                    StringIndexStatus {
+                        requested,
+                        actual,
+                        pending: requested.string_kind() != actual,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Whether this publication was built with the settings its namespace
     /// records. The built indexes are the manifest's own record.
     pub fn built_with(&self, settings: &NamespaceSettings) -> bool {

@@ -115,6 +115,9 @@ pub struct NamespaceReport {
     pub publication_id: String,
     /// The namespace's settings, as its policy records them.
     pub settings: NamespaceSettings,
+    /// Filter index status by string attribute.
+    #[serde(default)]
+    pub string_indexes: BTreeMap<String, crate::publication::StringIndexStatus>,
     /// Whether the namespace is frozen: writes are refused while it stays readable.
     pub read_only: bool,
     /// Approximate live rows.

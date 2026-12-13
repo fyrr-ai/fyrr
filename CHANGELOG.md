@@ -680,6 +680,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Added
 
+- A string attribute can pin its filter index to `"bitmap"` or `"btree"` in
+  configuration and the Write API. Set `index` to `true` to return to the
+  default. The namespace report shows the requested and published kinds
+  while maintenance replaces the index.
+
 - An `invalid_argument` refusal of a tool call or of a `query`, `fetch`, `aggregate` or
   `recall` body names the member that failed when it can, in a new optional `member`: a
   path in the published input schema such as `caps[1].max`, never a value of the request.
