@@ -349,25 +349,10 @@ pub fn run(command: &WriterCommand, path: &Path) -> ExitCode {
             ),
             WriterCommand::Namespace {
                 action: NamespaceAction::Copy { to_config },
-            } => {
-                let to = match config::load(to_config) {
-                    Ok(loaded) => {
-                        let issues = loaded.validate();
-                        for issue in &issues {
-                            eprintln!("{issue}");
-                        }
-                        if issues.iter().any(|i| i.severity == config::Severity::Error) {
-                            return ExitCode::from(exit::CONFIG);
-                        }
-                        loaded.config
-                    }
-                    Err(issue) => {
-                        eprintln!("{issue}");
-                        return ExitCode::from(exit::CONFIG);
-                    }
-                };
-                runtime_command(runtime, crate::commit::copy(config, &to))
-            }
+            } => match load_config(to_config) {
+                Ok(to) => runtime_command(runtime, crate::commit::copy(config, &to.config)),
+                Err(code) => code,
+            },
             WriterCommand::Namespace {
                 action:
                     NamespaceAction::Recovery {
