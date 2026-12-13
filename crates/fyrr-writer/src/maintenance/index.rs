@@ -182,7 +182,7 @@ fn is_text(indices: &[lance::table::format::IndexMetadata], name: &str) -> bool 
 }
 
 /// The rows of each fragment of the dataset.
-pub(crate) fn fragment_rows(dataset: &Dataset) -> BTreeMap<u32, u64> {
+pub(super) fn fragment_rows(dataset: &Dataset) -> BTreeMap<u32, u64> {
     dataset
         .manifest()
         .fragments
