@@ -2147,34 +2147,36 @@ fn admissions_of_a_fragmented_namespace_stay_within_the_row_state_allowance() {
 #[test]
 fn a_dense_search_scores_on_its_share_of_the_tasks_and_multi_bit_codes_on_one() {
     use super::dense::scoring_tasks;
-    for (width, segments, bits, tasks) in [
-        (4, 0, 1, 4),
-        (4, 1, 1, 4),
-        (4, 2, 1, 2),
-        (4, 3, 1, 1),
-        (4, 4, 1, 1),
-        (4, 15, 1, 1),
-        (1, 1, 1, 1),
-        (4, 1, 2, 1),
-        (4, 1, 4, 1),
+    let segment = |rows, partitions| PartitionMap {
+        segment: String::new(),
+        admitted: vec![1; partitions],
+        indexed_rows: rows,
+        foreign: false,
+    };
+    let maps = [segment(1000, 100), segment(150, 10), segment(30, 10)];
+    // Ten probes inspect 100, 150 and 30 rows. A full scan reverses the
+    // order of the first two segments.
+    for (width, count, probes, expected) in [
+        (3, 2, 10, &[1, 2][..]),
+        (3, 2, 100, &[2, 1]),
+        (4, 3, 10, &[1, 2, 1]),
+        (4, 2, 10, &[2, 2]),
     ] {
-        assert_eq!(
-            scoring_tasks(width, segments, bits),
-            tasks,
-            "{width} {segments} {bits}"
-        );
+        let actual: Vec<_> = scoring_tasks(width, &maps[..count], probes, 1).collect();
+        assert_eq!(actual, expected);
     }
+    let maps: Vec<_> = (0..20).map(|_| segment(100, 10)).collect();
     for width in 1..=4 {
-        for segments in 0..=20 {
+        for segments in 0..=maps.len() {
             for bits in 0..=16 {
-                let tasks = scoring_tasks(width, segments, bits);
-                assert!(tasks >= 1, "{width} {segments} {bits}");
-                assert!(
-                    segments.min(width) * usize::try_from(tasks).unwrap() <= width,
-                    "{width} {segments} {bits}"
-                );
-                if bits != 1 {
-                    assert_eq!(tasks, 1, "{width} {segments} {bits}");
+                let tasks = scoring_tasks(width, &maps[..segments], 10, bits).collect::<Vec<_>>();
+                assert_eq!(tasks.len(), segments);
+                assert!(tasks.iter().all(|n| *n >= 1));
+                if bits != 1 || segments >= width {
+                    assert!(tasks.iter().all(|n| *n == 1));
+                } else if segments > 0 {
+                    let used: i32 = tasks.iter().sum();
+                    assert_eq!(usize::try_from(used).unwrap(), width, "{width} {segments}");
                 }
             }
         }
