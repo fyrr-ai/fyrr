@@ -184,12 +184,12 @@ impl SearchInput {
             }
         }
         for attribute in self.attributes.iter().flatten() {
-            let labels: Vec<_> = attribute
+            let labels = attribute
                 .values
                 .iter()
-                .map(|value| format!("{}={value}", attribute.key))
+                .map(|value| Value::String(format!("{}={value}", attribute.key)))
                 .collect();
-            terms.push(compare("attributes", Op::In, json!(labels)));
+            terms.push(compare("attributes", Op::In, Value::Array(labels)));
         }
         if let Some(excluded) = &self.exclude {
             let documents = excluded

@@ -189,6 +189,12 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
     let numbers = "1.000000059604644775390625000001,9007199791611905,-9007199791611905,\
                    0,-0,-0.0,7,-7,1e-50,1e39,3.4028235e38,18446744073709551615,2.5E-3";
     let short = [
+        serde_json::to_string(&QueryRequest::from(SearchInput {
+            vector: Some(vec![0.125]),
+            ..SearchInput::default()
+        }))
+        .unwrap(),
+        r#"{"vector":[1],"filter":null,"order_by":null,"phrase":null}"#.to_owned(),
         format!(r#"{{"vector":[{numbers}]}}"#),
         format!(" \n\t{{\"vectors\":[[{numbers}],[]],\"vector_attribute\":\"e\"}} "),
         r#"{"query":"é","limit":3,"deadline_ms":5,"consistency":"strong","exact":true,
@@ -209,7 +215,11 @@ fn the_short_cut_for_a_flat_query_body_reads_what_the_whole_decoder_reads() {
         assert!(read.is_some(), "{body}");
         assert_eq!(read, whole(body.as_bytes()), "{body}");
     }
-    let other: [&[u8]; 21] = [
+    let other: [&[u8]; 25] = [
+        br#"{"vector":[1],"filter":null,"filter":null}"#,
+        br#"{"vector":[1],"filter":false}"#,
+        br#"{"vector":[1],"attributes":[]}"#,
+        br#"{"vector":[1],"unknown":null}"#,
         br#"[null,[1]]"#,
         br#"{"vector":[1],"vector":[1]}"#,
         br#"{"limit":null,"limit":1}"#,
