@@ -1,12 +1,12 @@
 //! Which envelopes one commit takes, and the group that publishes them.
 
-use super::{blocked_sources, group, open_rejections, publishes, taken};
+use super::{Taken, blocked_sources, group, open_rejections, publishes, taken};
 use crate::{Result, WriterError};
 use fyrr_core::config::Config;
 use fyrr_core::connector::SyncKind;
-use fyrr_core::envelope::*;
+use fyrr_core::envelope::{DocumentIntent, EnvelopePayload, PreparedEnvelope, chain_position};
 use fyrr_core::limits::{Json, MAX_ENVELOPE_AGE, MAX_PENDING_CONTENT_ENVELOPES, json_len};
-use fyrr_core::publication::*;
+use fyrr_core::publication::{PolicyArtifact, ServingHead};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 
@@ -25,7 +25,7 @@ pub(crate) fn select_group(
     mut pending: Vec<PreparedEnvelope>,
     head: &ServingHead,
     policy: &PolicyArtifact,
-    taken: &super::Taken,
+    taken: &Taken,
 ) -> Result<Vec<PreparedEnvelope>> {
     let published = &taken.open_rejections;
     // A replacement that is pending replaces a rejection for the order of its key.
@@ -41,15 +41,39 @@ pub(crate) fn select_group(
         published
     };
     let blocked = blocked_sources(held_by, policy);
-    pending.retain(|e| {
-        e.kind != fyrr_core::connector::SyncKind::Content || !blocked.contains(&e.source_id)
-    });
-    let first = head.content.is_none()
-        && pending
-            .iter()
-            .any(|e| matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()));
-    let rotation = head.content.as_ref().map_or(0, |p| p.sequence);
+    pending.retain(|e| e.kind != SyncKind::Content || !blocked.contains(&e.source_id));
     // Rotate source order using the published sequence; no separate fairness state.
+    let rotation = head.content.as_ref().map_or(0, |p| p.sequence);
+    sort_for_selection(&mut pending, &unresolved, rotation);
+    if head.content.is_some() {
+        return select_from_sorted(config, pending, head);
+    }
+    // The empty namespace's first IVF training takes everything.
+    // Without content to publish no manifest records an envelope as applied, so
+    // all stay pending. They are judged at once, so that the newest members
+    // snapshot is served, every rejection is recorded and a commit with nothing
+    // else to do writes nothing.
+    let trains = pending
+        .iter()
+        .any(|e| matches!(&e.payload, EnvelopePayload::Content(p) if !p.fragments.is_empty()));
+    if trains || !pending.iter().any(publishes) {
+        return Ok(pending);
+    }
+    // Content that only deletes is bounded: the authorization that waits and
+    // content that publishes nothing never fill its group and are committed with
+    // it, so that the group always takes an envelope that publishes. A listing
+    // finds no rows to delete yet: it waits for the content.
+    pending.retain(|e| e.kind != SyncKind::Reconcile);
+    let (waiting, content): (Vec<_>, Vec<_>) =
+        pending.into_iter().partition(|e| e.kind.is_authorization());
+    let mut group = select_from_sorted(config, content, head)?;
+    group.extend(waiting);
+    Ok(group)
+}
+
+/// Orders `pending` by priority, then by source, rotated by `rotation`, then by
+/// sequence.
+fn sort_for_selection(pending: &mut [PreparedEnvelope], unresolved: &[String], rotation: u64) {
     let order: HashMap<String, usize> = pending
         .iter()
         .map(|e| e.source_id.clone())
@@ -65,38 +89,36 @@ pub(crate) fn select_group(
     // Keep age priorities fixed while the sorter compares envelopes. Each source
     // and kind takes the priority of its oldest envelope, so sequence orders it,
     // and an older envelope keeps its place among the other keys.
-    let mut min_rejected_gen: HashMap<(&str, SyncKind), u32> = HashMap::new();
-    for at in unresolved.iter().filter_map(|id| chain_position(id)) {
-        min_rejected_gen
-            .entry((at.source_id, at.kind))
-            .and_modify(|min| *min = (*min).min(at.rejection_generation))
-            .or_insert(at.rejection_generation);
-    }
+    // `unresolved` holds one rejection generation of each source and kind.
+    let rejected: HashMap<(&str, SyncKind), u32> = unresolved
+        .iter()
+        .filter_map(|id| chain_position(id))
+        .map(|at| ((at.source_id, at.kind), at.rejection_generation))
+        .collect();
     let now = fyrr_core::clock::now();
     let mut oldest: HashMap<(usize, SyncKind), (u64, u8)> = HashMap::new();
-    for e in &pending {
+    for e in pending.iter() {
         let priority = if e.kind.is_authorization()
             && (now - e.created_at)
                 .to_std()
                 .is_ok_and(|age| age > MAX_ENVELOPE_AGE)
         {
             0
-        } else if min_rejected_gen
+        } else if rejected
             .get(&(e.source_id.as_str(), e.kind))
-            .is_some_and(|&min| e.rejection_generation > min)
+            .is_some_and(|&generation| e.rejection_generation > generation)
         {
             1
         } else {
             match e.kind {
-                fyrr_core::connector::SyncKind::Permissions => 2,
-                fyrr_core::connector::SyncKind::Members => 3,
-                fyrr_core::connector::SyncKind::Reconcile => 4,
-                fyrr_core::connector::SyncKind::Content => 5,
+                SyncKind::Permissions => 2,
+                SyncKind::Members => 3,
+                SyncKind::Reconcile => 4,
+                SyncKind::Content => 5,
             }
         };
-        let src = order[&e.source_id];
         let first = oldest
-            .entry((src, e.kind))
+            .entry((order[&e.source_id], e.kind))
             .or_insert((e.sequence, priority));
         if e.sequence < first.0 {
             *first = (e.sequence, priority);
@@ -111,33 +133,6 @@ pub(crate) fn select_group(
             e.sequence,
         )
     });
-    if first {
-        return Ok(pending);
-    } // Only the empty namespace's first IVF training.
-    // Without content to publish no manifest records an envelope as applied, so
-    // all stay pending. They are judged at once, so that the newest members
-    // snapshot is served, every rejection is recorded and a commit with nothing
-    // else to do writes nothing.
-    if head.content.is_none() && !pending.iter().any(publishes) {
-        return Ok(pending);
-    }
-    // Content that only deletes is bounded: the authorization that waits and
-    // content that publishes nothing never fill its group and are committed with
-    // it, so that the group always takes an envelope that publishes. A listing
-    // finds no rows to delete yet: it waits for the content.
-    let waiting: Vec<_> = if head.content.is_none() {
-        let (waiting, rest) = std::mem::take(&mut pending)
-            .into_iter()
-            .filter(|e| e.kind != SyncKind::Reconcile)
-            .partition(|e| e.kind.is_authorization());
-        pending = rest;
-        waiting
-    } else {
-        Vec::new()
-    };
-    let mut group = select_from_sorted(config, pending, head)?;
-    group.extend(waiting);
-    Ok(group)
 }
 
 enum SlotIndex {
@@ -145,24 +140,38 @@ enum SlotIndex {
     Many(Vec<usize>),
 }
 
+impl SlotIndex {
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(index) => std::slice::from_ref(index),
+            Self::Many(indices) => indices,
+        }
+    }
+}
+
 fn take_slots(
     slots: &mut [Option<PreparedEnvelope>],
     indices: &[usize],
     out: &mut Vec<PreparedEnvelope>,
 ) {
-    if indices.len() == 1 {
-        if let Some(envelope) = slots[indices[0]].take() {
-            out.push(envelope);
-        }
-        return;
-    }
     let start = out.len();
-    for &idx in indices {
-        if let Some(envelope) = slots[idx].take() {
-            out.push(envelope);
-        }
-    }
+    out.extend(indices.iter().filter_map(|&idx| slots[idx].take()));
     out[start..].sort_by_key(|e| e.sequence);
+}
+
+/// The envelope of a slot that no group has taken yet.
+fn untaken(slots: &[Option<PreparedEnvelope>], idx: usize) -> &PreparedEnvelope {
+    slots[idx]
+        .as_ref()
+        .unwrap_or_else(|| unreachable!("slot {idx} is taken"))
+}
+
+/// Drops the taken slots at the front of `queue` and returns the first left.
+fn first_untaken(queue: &mut VecDeque<usize>, slots: &[Option<PreparedEnvelope>]) -> Option<usize> {
+    while queue.front().is_some_and(|&i| slots[i].is_none()) {
+        queue.pop_front();
+    }
+    queue.front().copied()
 }
 
 /// Selects one bounded commit group from `pending` (already sorted by priority,
@@ -230,10 +239,7 @@ fn select_from_sorted(
         if head_idx >= n {
             break;
         }
-        let kind = slots[head_idx]
-            .as_ref()
-            .unwrap_or_else(|| unreachable!("head_idx points to an untaken slot"))
-            .kind;
+        let kind = untaken(&slots, head_idx).kind;
         if !group.is_empty() && kind != group[0].kind {
             break;
         }
@@ -277,10 +283,7 @@ fn select_from_sorted(
                     break Some((idx, src));
                 }
                 let q = source_queues.entry(src.clone()).or_default();
-                while q.front().is_some_and(|&i| slots[i].is_none()) {
-                    q.pop_front();
-                }
-                if let Some(&next_idx) = q.front() {
+                if let Some(next_idx) = first_untaken(q, &slots) {
                     round.push(Reverse((next_idx, src)));
                 } else {
                     queued.remove(&src);
@@ -302,16 +305,10 @@ fn select_from_sorted(
         unit_slots.clear();
         {
             let mut unit_ids: Vec<&str> = if kind == SyncKind::Permissions {
-                let source = slots[position]
-                    .as_ref()
-                    .unwrap_or_else(|| unreachable!("position points to an untaken slot"))
-                    .source_id
-                    .as_str();
+                let source = untaken(&slots, position).source_id.as_str();
                 let mut ids = Vec::new();
                 if let Some(perm_q) = perm_by_source.get_mut(source) {
-                    while perm_q.front().is_some_and(|&i| slots[i].is_none()) {
-                        perm_q.pop_front();
-                    }
+                    first_untaken(perm_q, &slots);
                     for &idx in perm_q.iter() {
                         let Some(envelope) = slots[idx].as_ref() else {
                             continue;
@@ -324,13 +321,7 @@ fn select_from_sorted(
                 }
                 ids
             } else {
-                vec![
-                    slots[position]
-                        .as_ref()
-                        .unwrap_or_else(|| unreachable!("position points to an untaken slot"))
-                        .envelope_id
-                        .as_str(),
-                ]
+                vec![untaken(&slots, position).envelope_id.as_str()]
             };
             if !by_part_before.is_empty() {
                 let mut min_idx = 0usize;
@@ -343,50 +334,25 @@ fn select_from_sorted(
                     else {
                         break;
                     };
-                    unit_ids.push(
-                        slots[next_idx]
-                            .as_ref()
-                            .unwrap_or_else(|| unreachable!("next_idx points to an untaken slot"))
-                            .envelope_id
-                            .as_str(),
-                    );
+                    unit_ids.push(untaken(&slots, next_idx).envelope_id.as_str());
                     min_idx = next_idx + 1;
                 }
             }
-            if unit_ids.len() == 1
-                && let Some(SlotIndex::One(idx)) = by_id.get(unit_ids[0])
-            {
-                if slots[*idx].is_some() {
-                    unit_slots.push(*idx);
-                }
-            } else {
-                for id in &unit_ids {
-                    match by_id.get(*id) {
-                        Some(SlotIndex::One(idx)) => {
-                            if slots[*idx].is_some() {
-                                unit_slots.push(*idx);
-                            }
-                        }
-                        Some(SlotIndex::Many(list)) => {
-                            for &idx in list {
-                                if slots[idx].is_some() {
-                                    unit_slots.push(idx);
-                                }
-                            }
-                        }
-                        None => {}
-                    }
-                }
-                unit_slots.sort_unstable();
-                unit_slots.dedup();
-            }
+            unit_slots.extend(
+                unit_ids
+                    .iter()
+                    .filter_map(|id| by_id.get(*id))
+                    .flat_map(SlotIndex::as_slice)
+                    .copied()
+                    .filter(|&idx| slots[idx].is_some()),
+            );
+            unit_slots.sort_unstable();
+            unit_slots.dedup();
         }
         let (mut next_rows, mut next_bytes, mut next_envelopes, mut over) =
             (0u64, 0u64, 0u64, false);
         for &idx in &unit_slots {
-            let envelope = slots[idx]
-                .as_ref()
-                .unwrap_or_else(|| unreachable!("unit_slots holds untaken slots"));
+            let envelope = untaken(&slots, idx);
             if !weighs(envelope) {
                 continue;
             }
@@ -424,17 +390,14 @@ fn select_from_sorted(
         envelopes += next_envelopes;
         take_slots(&mut slots, &unit_slots, &mut group);
         taken_in_round.insert(picked_src.clone());
-        if let Some(q) = source_queues.get_mut(&picked_src) {
-            while q.front().is_some_and(|&i| slots[i].is_none()) {
-                q.pop_front();
-            }
-            if let Some(&next_idx) = q.front() {
-                next_round.push(Reverse((next_idx, picked_src)));
-            } else {
+        match source_queues
+            .get_mut(&picked_src)
+            .and_then(|q| first_untaken(q, &slots))
+        {
+            Some(next_idx) => next_round.push(Reverse((next_idx, picked_src))),
+            None => {
                 queued.remove(&picked_src);
             }
-        } else {
-            queued.remove(&picked_src);
         }
         // A final listing can derive a full bounded group of deletes.
         if !fits || kind == SyncKind::Reconcile {
@@ -500,6 +463,8 @@ pub(super) fn envelope_work(config: &Config, envelope: &PreparedEnvelope) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fyrr_core::envelope::leased_envelope_id;
+    use fyrr_core::publication::ContentPointer;
 
     /// Exact reference implementation of the pre-optimization selection loop
     /// to prove bit-for-bit identical selection order, unit grouping, and
