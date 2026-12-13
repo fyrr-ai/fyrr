@@ -38,6 +38,7 @@ impl PreparedReader {
     pub(crate) async fn recall_reference(
         &mut self,
         sample: &RecallSample,
+        background: bool,
     ) -> Result<(f64, f64, u64), crate::serve::SampleSkip> {
         use crate::serve::SampleSkip;
         self.recall_authorization(sample).await?;
@@ -48,6 +49,12 @@ impl PreparedReader {
             predicate,
         } = &sample.completion;
         let mut scan = self.dataset.scan();
+        if background {
+            // Foreground arrivals cancel this scan. Limit speculative reads to
+            // about one encoded page so cancellation leaves less work in flight.
+            let default = *lance::dataset::scanner::DEFAULT_IO_BUFFER_SIZE;
+            scan.io_buffer_size(default.min(8 * 1024 * 1024));
+        }
         // A one-query batch selects Lance's serial flat-KNN loop (knn.rs
         // execute_batch), instead of its CPU-count-buffered scalar path.
         // At most one distance job survives drop: <=256 KiB of vector
@@ -156,7 +163,7 @@ impl PreparedReader {
                 DenseCompletion::new(vector, &nearest, predicate.clone()),
                 expires,
             );
-            match self.recall_reference(&sample).await {
+            match self.recall_reference(&sample, false).await {
                 Ok((recall_10, recall_75, _)) => {
                     samples += 1;
                     at_10 += recall_10;

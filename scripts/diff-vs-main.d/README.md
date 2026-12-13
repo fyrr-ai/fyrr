@@ -244,6 +244,7 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents",
          settle = 0.3,        # seconds of storage requests to count after the answer
          timeout = 10,        # no answer by then is recorded as "timed out"
          retry = 50,          # a 503 `busy` is sent again up to 50 times
+         repeat = 99,         # synchronous HTTP step only, record each response and its reads in order
          want = 200,          # any other status fails the run
          metrics = { port = 3, prefixes = ["fyrr_reader_filter_mask_"] } }
 http = { async = "A", ... }   # sent now; a later step `collect = "A"` records the answer

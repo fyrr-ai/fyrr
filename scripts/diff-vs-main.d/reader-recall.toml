@@ -1,0 +1,44 @@
+# The hundredth successful dense search schedules an exact reference over
+# the same allowed rows. Include its storage reads and outcome in the diff.
+[fixture]
+reader_live = false
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+metrics_listen = "127.0.0.1:{port2}"
+"""
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the reader"
+background = "reader"
+bin = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "first 99 dense searches"
+http = { repeat = 99, method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, limit = 1, output = "metadata" } }
+snapshot = false
+
+[[step]]
+name = "sample the hundredth search"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 1 }, limit = 1, output = "metadata" }, settle = 0.5, metrics = { port = 2, prefixes = ["fyrr_reader_recall_samples"] } }
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false

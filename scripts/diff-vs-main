@@ -1255,6 +1255,11 @@ fixture = "{self.root / "input.json"}"
                     result.update(self.parallel(step["parallel"]))
                 elif "async" in (request := step["http"]):
                     self.pending[request["async"]] = self.http_async(request)
+                elif "repeat" in request:
+                    count = request["repeat"]
+                    if type(count) is not int or count < 1:
+                        die("http.repeat must be a positive integer")
+                    result["responses"] = [self.http(request) for _ in range(count)]
                 else:
                     result.update(self.http(step["http"]))
             except NoServer as gone:
@@ -2106,7 +2111,7 @@ REQUEST = {
     **dict.fromkeys(
         [
             *("method", "path", "body", "headers", "async", "raw", "hold", "retry", "server"),
-            *("settle", "timeout", "want", "measure", "response_headers"),
+            *("settle", "timeout", "want", "measure", "response_headers", "repeat"),
         ]
     ),
     "metrics": {"port": None, "prefixes": None},
