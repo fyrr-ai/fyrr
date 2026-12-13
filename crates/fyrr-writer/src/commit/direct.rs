@@ -680,19 +680,23 @@ async fn group(
     let mut envelopes: Vec<PreparedEnvelope> = Vec::new();
     let (mut rows, mut bytes) = (0u64, 0u64);
     while let Some(at) = queue.first(&config.namespace.name) {
-        let write = &queue.waiting[at];
-        let (mut more_rows, mut more_bytes) = envelope_work(config, &write.envelope)?;
-        if let Some(crate::prepare::QueuedRows::Memory { batch, .. }) = &write.rows {
-            more_rows = more_rows.saturating_add(batch.num_rows() as u64);
-            more_bytes = more_bytes.saturating_add(batch.get_array_memory_size() as u64);
-        }
-        rows = rows.saturating_add(more_rows);
-        bytes = bytes.saturating_add(more_bytes);
-        if !envelopes.is_empty()
-            && (rows > fyrr_reader::storage::group_max_rows()
-                || bytes > config.writer.commit.group_max_bytes.as_u64())
-        {
-            break;
+        // A lone write shares the bounds with no other: it is not weighed here,
+        // and the commit judges it on its own.
+        if !envelopes.is_empty() || queue.waiting.len() > 1 {
+            let write = &queue.waiting[at];
+            let (mut more_rows, mut more_bytes) = envelope_work(config, &write.envelope)?;
+            if let Some(crate::prepare::QueuedRows::Memory { batch, .. }) = &write.rows {
+                more_rows = more_rows.saturating_add(batch.num_rows() as u64);
+                more_bytes = more_bytes.saturating_add(batch.get_array_memory_size() as u64);
+            }
+            rows = rows.saturating_add(more_rows);
+            bytes = bytes.saturating_add(more_bytes);
+            if !envelopes.is_empty()
+                && (rows > fyrr_reader::storage::group_max_rows()
+                    || bytes > config.writer.commit.group_max_bytes.as_u64())
+            {
+                break;
+            }
         }
         if queue.waiting[at].reply.is_closed() {
             queue.waiting.remove(at);
@@ -813,6 +817,26 @@ pub(crate) mod tests {
             ticket: None,
         };
         (write, answer)
+    }
+
+    /// A publication takes the writes that fit its bounds, the first one counted
+    /// with those that follow.
+    #[tokio::test]
+    async fn a_group_counts_every_write_it_takes_against_its_bytes() {
+        let (mut config, _) = crate::lease::tests::local_config("group-bytes");
+        let head = crate::lease::tests::put_head(&config).await;
+        let weight = envelope_work(&config, &envelope(&config)).unwrap().1;
+        for (bound, taken) in [(2 * weight - 1, 1), (2 * weight, 2)] {
+            config.writer.commit.group_max_bytes = fyrr_core::units::ByteSize::bytes(bound);
+            let (_writes, mut queue) = Queue::new();
+            let (first, _first) = write(&config, &head.incarnation);
+            let (second, _second) = write(&config, &head.incarnation);
+            queue.waiting.extend([first, second]);
+            let envelopes = group(&config, &head, false, &mut queue, &mut Vec::new())
+                .await
+                .unwrap();
+            assert_eq!((envelopes.len(), queue.waiting.len()), (taken, 2 - taken));
+        }
     }
 
     /// A write waits while another holds the lease, and is refused, with nothing
