@@ -45,9 +45,8 @@ pub(super) fn char_bounds(text: &str, begin: usize, end: usize) -> (usize, usize
     (length, begin_byte, end_byte)
 }
 
-/// Looks up `record_order` for `position.after` using only the selective
-/// `root_id` and `record_id` indexes, matching `source_id` in Rust so the broad
-/// `source_id` bitmap is not loaded.
+/// Look up the cursor by root and record. API publications need only
+/// the root index. Match the source in Rust to avoid its broad bitmap.
 pub(super) async fn cursor_order(
     dataset: &lance::Dataset,
     position: &CursorPosition,

@@ -99,13 +99,16 @@ impl PreparedReader {
                 .await;
         }
         let lookup = match (&cursor.selector, &args.window) {
-            (FetchSelector::SourceRoot { root, .. }, Some(window)) => format!(
-                "root_id={} AND record_id={}",
-                sql(root),
-                sql(&window.record_id)
-            ),
-            (FetchSelector::Uri(uri), None) => format!("source_uri={}", sql(uri)),
-            (FetchSelector::SourceRoot { root, .. }, None) => format!("root_id={}", sql(root)),
+            (FetchSelector::SourceRoot { root, .. }, window) => {
+                self.document_locator(root, window.as_ref())
+            }
+            (FetchSelector::Uri(uri), None) => {
+                if self.manifest.settings.namespace.write_api.is_some() {
+                    self.document_locator(uri, None)
+                } else {
+                    format!("source_uri={}", sql(uri))
+                }
+            }
             (FetchSelector::Uri(_), Some(_)) | (FetchSelector::Documents { .. }, _) => {
                 return Err(StaleCursor);
             }
@@ -130,6 +133,22 @@ impl PreparedReader {
             result.next_cursor = Some(self.encode_cursor(&FetchCursor { position, ..cursor })?);
         }
         Ok(result)
+    }
+
+    /// One root identifies one API row, including for URI and window fetches.
+    /// The authorized page still checks the exact selector and record.
+    fn document_locator(&self, root: &str, window: Option<&FetchWindow>) -> String {
+        if self.manifest.settings.namespace.write_api.is_none()
+            && let Some(window) = window
+        {
+            format!(
+                "(root_id={} AND record_id={})",
+                sql(root),
+                sql(&window.record_id)
+            )
+        } else {
+            format!("root_id={}", sql(root))
+        }
     }
 
     /// The page of `documents` from `index` on, where `cursor` stands.
@@ -158,18 +177,7 @@ impl PreparedReader {
         // of thousands of IDs for every document, even with a root index.
         let lookup = documents[index..]
             .iter()
-            .map(|document| {
-                document.window.as_ref().map_or_else(
-                    || format!("root_id={}", sql(&document.root_id)),
-                    |window| {
-                        format!(
-                            "(root_id={} AND record_id={})",
-                            sql(&document.root_id),
-                            sql(&window.record_id)
-                        )
-                    },
-                )
-            })
+            .map(|document| self.document_locator(&document.root_id, document.window.as_ref()))
             .collect::<Vec<_>>()
             .join(" OR ");
         let lookup = self.fetch_index_mask(&lookup, &mut telemetry).await?;

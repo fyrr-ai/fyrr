@@ -5,7 +5,7 @@ use super::*;
 /// lookup tables), and Lance bounds its own I/O below them.
 pub(super) const INDEX_OPEN_CONCURRENCY: usize = 16;
 
-/// The index kinds every namespace carries, in the order they are verified.
+/// The built-in indexes in verification order, with the connector URI locator.
 pub(super) const INDEX_KINDS: [(&str, &str, IndexType); 8] = [
     ("readers", "readers_idx", IndexType::LabelList),
     ("searchable_text", Layout::FTS_INDEX, IndexType::Inverted),
@@ -49,12 +49,19 @@ pub fn attribute_indexes(
 /// The indexes a namespace carries, as column, name and kind, in the order
 /// they are verified: the built-in ones, then those of the attributes.
 pub(crate) fn expected_indexes(
+    root_locator: bool,
     attributes: &AttributeSchema,
     options: &AttributeIndexes,
 ) -> Vec<(String, String, IndexType)> {
     INDEX_KINDS
         .iter()
-        .map(|&(column, name, kind)| (column.to_owned(), name.to_owned(), kind))
+        .map(|&(column, name, kind)| {
+            if root_locator && column == "source_uri" {
+                ("root_id".to_owned(), "root_id_idx".to_owned(), kind)
+            } else {
+                (column.to_owned(), name.to_owned(), kind)
+            }
+        })
         .chain(attribute_indexes(attributes, options))
         .collect()
 }
@@ -90,11 +97,16 @@ pub async fn verify_indices(
     ) {
         return Err(IndexVerificationError::IncompatibleIndex);
     }
+    // Older API publications still declare the URI index. Keep checking
+    // its coverage there, and require the root index in its place on new ones.
+    let root_locator =
+        built.write_api.is_some() && !manifest.indexes.iter().any(|i| i.name == "source_uri_idx");
     verify_loaded_indices(
         &indexes,
         &fragments,
         fts_compatible,
         &expected_indexes(
+            root_locator,
             &manifest.settings.namespace.attributes,
             &manifest.settings.namespace.attribute_indexes,
         ),

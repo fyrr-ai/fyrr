@@ -1,5 +1,5 @@
-# A text-only page on the write API. Two readable hits tie above a third
-# that affects the score. The best matching document is hidden.
+# Search and fetch the same API documents. Two readable hits tie above a
+# third that affects the score. The best matching document is hidden.
 [fixture]
 sources = false
 reader_live = false
@@ -65,6 +65,20 @@ snapshot = false
 [[step]]
 name = "rank one hit"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj", limit = 1, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "fetch by URI"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { uri = " a " } }
+snapshot = false
+
+[[step]]
+name = "fetch a changed window and a denied document"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { documents = [
+  { source_id = "_api", root_id = "a", window = { record_id = "a:0", revision = "older", start = 0, end = 2 } },
+  { source_id = "_api", root_id = "c" },
+  { source_id = "_api", root_id = "b" },
+] } }
 snapshot = false
 
 [[step]]

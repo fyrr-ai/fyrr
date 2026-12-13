@@ -62,6 +62,10 @@ group_requests_per_minute = 1000000
 match = '^all fetches windows of r1 and r2 \| metrics\.fyrr_reader_mirror_hits_total: 8\.0 -> 7\.0$'
 why = "one payload take hydrates the records of both windows, not one take per window (#1199)"
 
+[[expect]]
+match = '^all fetches windows of r1 and r2 \| metrics\.fyrr_reader_mirror_hits_total: 7\.0 -> 4\.0$'
+why = "API window lookups use the root index alone and skip three local reads of the record index"
+
 [[step]]
 name = "publish the keys"
 run = ["writer", "keys"]
