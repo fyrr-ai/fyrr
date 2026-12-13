@@ -751,8 +751,25 @@ impl MirrorStore {
             .populate(location, options, &counters, file, stated, fill)
             .await;
         object.finish().await.map_err(|_| Self::failure())?;
-        result
+        let (answer, verified, writeback) = result?;
+        if let Some(output) = writeback {
+            // Keep the warm slot until the disk catches up, so a large fill
+            // cannot leave gigabytes of dirty pages behind at warm_ready.
+            // The verified blob is already readable and both locks are free.
+            #[cfg(test)]
+            let hold = self.shared.test.writeback.clone();
+            tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                hold.wait_for_release()?;
+                output.sync_data()
+            })
+            .await
+            .map_err(|_| Self::failure())?
+            .map_err(|_| Self::failure())?;
+        }
+        Ok((answer, verified))
     }
+
     // The caller retains a per-object flock through every population outcome.
     async fn populate(
         &self,
@@ -762,7 +779,7 @@ impl MirrorStore {
         file: PathBuf,
         stated: Option<Expected>,
         fill: Option<Fill>,
-    ) -> Result<(GetResult, bool)> {
+    ) -> Result<(GetResult, bool, Option<std::fs::File>)> {
         // A fill states the size and digest of the publication it warms;
         // otherwise the pinned manifest does.
         let expected = fill.as_ref().map(|f| &f.expected).or(stated.as_ref());
@@ -777,7 +794,7 @@ impl MirrorStore {
             if !self.stale_blob(&file, &metadata, &verified_digest, expected) {
                 let result = Self::blob_result(location, file, options, opened, metadata)?;
                 self.record(counters, Io::Hit, 1);
-                return Ok((result, true));
+                return Ok((result, true, None));
             }
             drop(opened);
             self.discard_blob(&file)?;
@@ -818,10 +835,14 @@ impl MirrorStore {
             };
             if !room {
                 if fill.is_some() {
-                    return Ok((Self::head_result(location, &file, size), true));
+                    return Ok((Self::head_result(location, &file, size), true, None));
                 }
                 drop(locked);
-                return Ok((self.pass_through(location, options, counters).await?, false));
+                return Ok((
+                    self.pass_through(location, options, counters).await?,
+                    false,
+                    None,
+                ));
             }
             if !paged_room {
                 let output = std::fs::OpenOptions::new()
@@ -846,7 +867,11 @@ impl MirrorStore {
         }
         if metadata.size > self.shared.max_bytes {
             Self::remember_oversized(&self.shared.oversized, file);
-            return Ok((self.pass_through(location, options, counters).await?, false));
+            return Ok((
+                self.pass_through(location, options, counters).await?,
+                false,
+                None,
+            ));
         }
         let mut output = if let Some(reserved) = reserved {
             reserved
@@ -859,7 +884,11 @@ impl MirrorStore {
             let (locked, room) = self.room(locked, metadata.size, true).await?;
             if !room {
                 drop(locked);
-                return Ok((self.pass_through(location, options, counters).await?, false));
+                return Ok((
+                    self.pass_through(location, options, counters).await?,
+                    false,
+                    None,
+                ));
             }
             let output = std::fs::OpenOptions::new()
                 .write(true)
@@ -919,7 +948,7 @@ impl MirrorStore {
         // Off the runtime, as the writes above; the locks go with it, so a
         // caller that gives up meanwhile does not release them before the
         // blob is published.
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let output = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
             let _budget = hash.budget;
             let checksum = blob.with_extension("checksum");
             // Readers never trust a checksum until it matches the complete immutable blob.
@@ -943,7 +972,7 @@ impl MirrorStore {
             if let Some(parts) = parts {
                 mirror.save_proof(&blob, parts, Some(locked), &fingerprint);
             }
-            Ok(())
+            Ok(output)
         })
         .await
         .map_err(|_| Self::failure())?
@@ -956,9 +985,14 @@ impl MirrorStore {
         if self.stale_blob(&file, &metadata, &verified_digest, expected) {
             return Err(Self::failure());
         }
+        // Only a new large background download needs pacing. Request-time
+        // fills (including authorization) never wait for writeback.
+        let writeback =
+            (fill.is_some_and(|f| f.evict) && metadata.len() >= 1 << 20).then_some(output);
         Ok((
             Self::blob_result(location, file, options, opened, metadata)?,
             true,
+            writeback,
         ))
     }
 
