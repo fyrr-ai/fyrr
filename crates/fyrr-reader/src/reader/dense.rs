@@ -556,47 +556,75 @@ impl PreparedReader {
             .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
                 admitted,
             )));
-        let batch = scan
-            .try_into_batch()
-            .await
-            .map_err(|_| StorageUnavailable)?;
-        Self::stage_time(telemetry, "dense_sparse_read", sparse_start);
-        let rescore_start = Instant::now();
+        // Lance consolidates sparse reads across fragments. Let the next batch
+        // arrive while the current one is scored. Keep only IDs and distances
+        // across batches, including any ties at the global cutoff.
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
-        let batch = lance_index::vector::flat::compute_distance(
-            key,
-            embedding::distance_type(self.config.namespace.settings.dense_metric),
-            "vector",
-            batch,
-        )
-        .await
-        .map_err(|_| StorageUnavailable)?;
-        Self::stage_time(telemetry, "float16_rescore", rescore_start);
-        let distances = column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
-        let mut ranked: Vec<_> = (0..batch.num_rows()).collect();
-        ranked.sort_unstable_by(|a, b| distances.value(*a).total_cmp(&distances.value(*b)));
-        telemetry.dense_candidates_fetched += batch.num_rows() as u64;
-        let unresolved = ranked.len() > wanted
-            && ranked.len() >= shortlist
-            && (ranked.len() as u64) < self.selected_rows().max_len().unwrap_or(0)
-            && distances
-                .value(ranked[wanted - 1])
-                .total_cmp(&distances.value(ranked[ranked.len() - 1]))
-                .is_eq();
-        if unresolved && shortlist < tie_bound {
-            return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
+        let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
+        let mut read_us = 0;
+        let mut batches = scan
+            .batch_size(128)
+            .try_into_stream()
+            .await
+            .map_err(|_| StorageUnavailable)?
+            .map_ok(|batch| {
+                read_us = micros(sparse_start.elapsed());
+                let key = key.clone();
+                async move {
+                    let start = Instant::now();
+                    let batch =
+                        lance_index::vector::flat::compute_distance(key, metric, "vector", batch)
+                            .await?;
+                    Ok((batch, micros(start.elapsed())))
+                }
+            })
+            .try_buffered(2);
+        let mut ranked = Vec::new();
+        let mut score_us = 0;
+        while let Some((batch, elapsed)) =
+            batches.try_next().await.map_err(|_| StorageUnavailable)?
+        {
+            score_us += elapsed;
+            let row_ids = ids(&batch)?;
+            let distances = column::<Float32Array>(&batch, "_distance", SearchResultInvalid)?;
+            ranked.extend(
+                row_ids
+                    .values()
+                    .iter()
+                    .copied()
+                    .zip(distances.values().iter().copied()),
+            );
         }
-        telemetry.dense_tie_bound_hits += u64::from(unresolved);
-        // Only rows at or above the cutoff need document keys. Include every
-        // boundary tie so lane_rows can apply the same lexical tie-break.
-        if ranked.len() > wanted {
-            let cutoff = distances.value(ranked[wanted - 1]);
-            let keep = ranked.partition_point(|i| distances.value(*i).total_cmp(&cutoff).is_le());
-            ranked.truncate(keep);
+        drop(batches);
+        // Read time through the last batch and time spent scoring overlap.
+        *telemetry
+            .stage_us
+            .entry("dense_sparse_read".into())
+            .or_default() += read_us;
+        *telemetry
+            .stage_us
+            .entry("float16_rescore".into())
+            .or_default() += score_us;
+        let fetched = ranked.len();
+        telemetry.dense_candidates_fetched += fetched as u64;
+        if fetched > wanted {
+            let (_, cutoff, _) =
+                ranked.select_nth_unstable_by(wanted - 1, |a, b| a.1.total_cmp(&b.1));
+            let cutoff = cutoff.1;
+            ranked.retain(|(_, distance)| distance.total_cmp(&cutoff).is_le());
+            // If no row fell below the cutoff, the next candidate could tie.
+            if ranked.len() == fetched
+                && fetched >= shortlist
+                && (fetched as u64) < self.selected_rows().max_len().unwrap_or(0)
+            {
+                if shortlist < tie_bound {
+                    return Ok(DenseRefinement::Expand((shortlist * 2).min(tie_bound)));
+                }
+                telemetry.dense_tie_bound_hits += 1;
+            }
         }
-        let row_ids = ids(&batch)?;
-        ranked.sort_unstable_by_key(|i| row_ids.value(*i));
-        let selected: Vec<_> = ranked.iter().map(|i| row_ids.value(*i)).collect();
+        ranked.sort_unstable_by_key(|r| r.0);
+        let selected: Vec<_> = ranked.iter().map(|r| r.0).collect();
         let keys = self
             .rows_by_id(
                 &selected,
@@ -607,7 +635,7 @@ impl PreparedReader {
         if ids(&keys)?.values().as_ref() != selected.as_slice() {
             return Err(SearchResultInvalid);
         }
-        let scores = Float32Array::from_iter_values(ranked.into_iter().map(|i| distances.value(i)));
+        let scores = Float32Array::from_iter_values(ranked.into_iter().map(|r| r.1));
         let rows =
             Self::scored_lane_rows(&keys, &scores, true, self.selected_rows(), wanted, None)?;
         Ok(DenseRefinement::Rows(rows))
