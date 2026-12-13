@@ -98,19 +98,30 @@ pub(super) fn exact_scan_bound(selected: u64) -> Result<()> {
     Ok(())
 }
 
-/// The CPU tasks Lance scores one segment's probes on, when `segments` are
-/// searched at once on `width` tasks: a merged index on all of them, many
-/// segments on one each (#1055). Lance splits a segment's probes over its tasks
-/// only when they hold enough bytes, and for 1-bit codes keeps the same k
-/// nearest either way; only which rows of a tie at the k-th distance it keeps
-/// may differ. Codes of more bits prune a row by a bound against the k-th
-/// distance of the task's own heap, so each task prunes other rows: they score
-/// on one task.
-pub(super) fn scoring_tasks(width: usize, segments: usize, rq_bits: u8) -> i32 {
-    if rq_bits != 1 {
-        return 1;
-    }
-    i32::try_from(width / segments.clamp(1, width.max(1))).map_or(1, |tasks| tasks.max(1))
+/// Split the scoring budget across concurrent segments (#1055). Lance splits
+/// probes only when they hold enough bytes. For one-bit codes the nearest k
+/// are unchanged apart from ties at the cutoff. Multi-bit pruning uses each
+/// task's own heap, so changing the split could drop other rows.
+pub(super) fn scoring_tasks(
+    width: usize,
+    maps: &[PartitionMap],
+    nprobes: usize,
+    rq_bits: u8,
+) -> impl Iterator<Item = i32> {
+    let width = if rq_bits == 1 { width } else { 1 };
+    let segments = maps.len().max(1);
+    let share = i32::try_from((width / segments).max(1)).unwrap_or(1);
+    // With at most four workers, only 3/2 and 4/3 leave a spare task.
+    // Give it to the segment whose probes should inspect the most rows.
+    let spare = if width > segments && !width.is_multiple_of(segments) {
+        maps.iter()
+            .enumerate()
+            .max_by_key(|(_, map)| map.inspected_rows(nprobes))
+            .map(|(i, _)| i)
+    } else {
+        None
+    };
+    (0..maps.len()).map(move |i| share + i32::from(spare == Some(i)))
 }
 
 /// Whether the approximate distances of the ranked rows are flat: the `k`-th
@@ -770,9 +781,10 @@ impl PreparedReader {
         // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
         // derive it from the warm reservation when segment counts or load change.
         let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);
-        let scoring_tasks = scoring_tasks(
+        let tasks = scoring_tasks(
             width,
-            maps.len(),
+            maps,
+            self.config.reader.nprobes,
             self.config.namespace.settings.dense_rq_bits,
         );
         let metrics = Arc::new(DenseSearchMetrics::new());
@@ -786,7 +798,7 @@ impl PreparedReader {
                 )
             });
         let mut ranking = None;
-        let searches = (0..maps.len()).map(|map_no| {
+        let searches = tasks.enumerate().map(|(map_no, scoring_tasks)| {
             let map = &maps[map_no];
             let index = &roots[map_no];
             if map.admitted.len() != index.total_partitions() {
