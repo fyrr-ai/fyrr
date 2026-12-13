@@ -1,0 +1,67 @@
+# A data file above the page-tree threshold. Fill the mirror completely,
+# then ask for scored hits as soon as the next process accepts requests.
+[fixture]
+documents = 280
+publish = false
+reader_live = false
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "commit"
+host = "commit"
+run = ["writer", "commit"]
+# Concurrent index builds on main read this fixture 256 or 259 times.
+ignore_requests = ['^GET ok dataset\.lance/data/\{hex\}\.lance$']
+snapshot = false
+
+[[step]]
+name = "compact into one data file"
+host = "commit"
+run = ["writer", "maintain"]
+snapshot = false
+
+[[step]]
+name = "publish the key"
+host = "commit"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "fill the mirror"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "stop the warm reader"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "restart"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = "/readyz"
+snapshot = false
+
+[[step]]
+name = "score after restart"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", query_attributes = [{ attribute = "searchable_text", weight = 1.0 }], fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "stop the restarted reader"
+stop = "reader"
+snapshot = false

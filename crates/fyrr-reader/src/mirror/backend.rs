@@ -102,6 +102,7 @@ impl MirrorStore {
     /// Removes a complete copy and its checksum; the caller holds the global locks.
     fn discard_blob(&self, file: &std::path::Path) -> Result<()> {
         Self::remove_partial(&file.with_extension("checksum")).map_err(|_| Self::failure())?;
+        Self::remove_partial(&file.with_extension("proof")).map_err(|_| Self::failure())?;
         crate::sync::lock(&self.shared.verified).remove(file);
         Self::remove_partial(file).map_err(|_| Self::failure())
     }
@@ -123,12 +124,13 @@ impl MirrorStore {
         .bytes()
         .await
     }
-    /// Reads multiple validated ranges from one already-open verified `.blob`
-    /// in a single blocking pass, collapsing contiguous or overlapping ranges
-    /// without reading gaps between distant ones.
-    fn read_blob_ranges(
+    /// Reads multiple validated ranges from one open blob in a single
+    /// blocking pass, collapsing contiguous or overlapping ranges. A blob
+    /// without a proof has already been verified in full.
+    pub(super) fn read_blob_ranges(
         file: &std::fs::File,
         ranges: &[std::ops::Range<u64>],
+        proof: Option<&proof::Proof>,
     ) -> Result<Vec<Bytes>> {
         let mut sorted: Vec<std::ops::Range<u64>> = ranges.to_vec();
         sorted.sort_unstable_by_key(|r| r.start);
@@ -143,6 +145,10 @@ impl MirrorStore {
         }
         let mut fetched = Vec::with_capacity(merged.len());
         for span in &merged {
+            if let Some(proof) = proof {
+                fetched.push(proof.read(file, span).ok_or_else(Self::failure)?);
+                continue;
+            }
             let len = usize::try_from(span.end.saturating_sub(span.start))
                 .map_err(|_| Self::failure())?;
             let mut buf = vec![0; len];
@@ -248,6 +254,10 @@ impl MirrorStore {
             )
             .await;
         }
+        if let Some((_, bytes)) = self.proved_ranges(&file, ranges).await {
+            self.record(&counters, Io::Hit, 1);
+            return Ok(bytes);
+        }
         while let Some((opened, metadata, verified_digest)) = self
             .open_verified_blob(&file)
             .await
@@ -269,10 +279,11 @@ impl MirrorStore {
                             })
                     })
                     .collect::<Result<_>>()?;
-                let result =
-                    tokio::task::spawn_blocking(move || Self::read_blob_ranges(&opened, &resolved))
-                        .await
-                        .map_err(|_| Self::failure())??;
+                let result = tokio::task::spawn_blocking(move || {
+                    Self::read_blob_ranges(&opened, &resolved, None)
+                })
+                .await
+                .map_err(|_| Self::failure())??;
                 self.record(&counters, Io::Hit, 1);
                 return Ok(result);
             }
@@ -651,6 +662,25 @@ impl MirrorStore {
                 false,
             ));
         }
+        if let (Some(size), Some(range)) = (size, &options.range)
+            && let Ok(range) = range.as_range(size)
+            && range != (0..size)
+            && let Some((metadata, bytes)) = self
+                .proved_ranges(&file, std::slice::from_ref(&range))
+                .await
+        {
+            let result = GetResult {
+                meta: Self::blob_meta(location, &metadata)?,
+                range,
+                payload: GetResultPayload::Stream(
+                    futures::stream::iter(bytes.into_iter().map(Ok)).boxed(),
+                ),
+                attributes: Default::default(),
+                extensions: Default::default(),
+            };
+            self.record(&counters, Io::Hit, 1);
+            return Ok((result, true));
+        }
         while let Some((opened, metadata, verified_digest)) = self
             .open_verified_blob(&file)
             .await
@@ -842,7 +872,7 @@ impl MirrorStore {
             output
         };
         let mut stream = download.into_stream();
-        let mut table = fyrr_core::pages::Table::new();
+        let mut hash = proof::Hash::new(metadata.size, || expected.is_some());
         let mut written = 0u64;
         let mut batch = Vec::new();
         let mut batched = 0;
@@ -860,8 +890,8 @@ impl MirrorStore {
                 batch.push(chunk);
             }
             if !batch.is_empty() && (ended || batched >= Self::WRITE_BATCH) {
-                (output, table) = self
-                    .write_chunks(output, table, std::mem::take(&mut batch))
+                (output, hash) = self
+                    .write_chunks(output, hash, std::mem::take(&mut batch))
                     .await?;
                 self.record(counters, Io::Bytes, batched as u64);
                 batched = 0;
@@ -873,7 +903,7 @@ impl MirrorStore {
         if written != metadata.size {
             return Err(Self::failure());
         }
-        let computed_digest = table.finish();
+        let (computed_digest, parts) = hash.table.finish_sidecar();
         if expected.is_some_and(|expected| expected.digest != computed_digest) {
             if let Some(name) = file.file_name().and_then(|name| name.to_str()) {
                 Self::digest_mismatch(name);
@@ -883,18 +913,14 @@ impl MirrorStore {
         }
         #[cfg(test)]
         tests::pause("downloaded");
-        let lock = self.shared.lock.clone().lock_owned().await;
-        let host = self.host_lock().await.map_err(|_| Self::failure())?;
+        let locked = self.locked().await.map_err(|_| Self::failure())?;
         let mirror = self.clone();
         let blob = file.clone();
         // Off the runtime, as the writes above; the locks go with it, so a
         // caller that gives up meanwhile does not release them before the
         // blob is published.
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            // Dropped in reverse: the host lock goes first, so a task of this
-            // process that takes the in-process lock next finds it free.
-            let _lock = lock;
-            let _host = host;
+            let _budget = hash.budget;
             let checksum = blob.with_extension("checksum");
             // Readers never trust a checksum until it matches the complete immutable blob.
             let mut proof = Self::private_file(&checksum, true)?;
@@ -911,8 +937,12 @@ impl MirrorStore {
             mirror.remove_pages(&blob)?;
             #[cfg(test)]
             tests::pause("published");
+            let fingerprint = CachedFile::of(&output.metadata()?);
             crate::sync::lock(&mirror.shared.verified)
-                .insert(blob, (CachedFile::of(&output.metadata()?), computed_digest));
+                .insert(blob.clone(), (fingerprint.clone(), computed_digest));
+            if let Some(parts) = parts {
+                mirror.save_proof(&blob, parts, Some(locked), &fingerprint);
+            }
             Ok(())
         })
         .await
@@ -941,9 +971,9 @@ impl MirrorStore {
     async fn write_chunks(
         &self,
         mut output: std::fs::File,
-        mut table: fyrr_core::pages::Table,
+        mut hash: proof::Hash,
         chunks: Vec<axum::body::Bytes>,
-    ) -> Result<(std::fs::File, fyrr_core::pages::Table)> {
+    ) -> Result<(std::fs::File, proof::Hash)> {
         #[cfg(test)]
         let hold = self.shared.test.write_hold.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<_> {
@@ -951,9 +981,9 @@ impl MirrorStore {
             hold.wait(false);
             for chunk in &chunks {
                 output.write_all(chunk)?;
-                table.update(chunk);
+                hash.table.update(chunk);
             }
-            Ok((output, table))
+            Ok((output, hash))
         })
         .await
         .map_err(|_| Self::failure())?
@@ -971,10 +1001,10 @@ impl MirrorStore {
         }
         oversized.insert(file);
     }
-    /// Complete files and page files, counted against the byte budget at their
+    /// Complete files, page files and proofs count against the budget at their
     /// apparent length.
     pub(super) fn counted(name: &str) -> bool {
-        [".blob", ".sparse", ".map"]
+        [".blob", ".sparse", ".map", ".proof"]
             .iter()
             .any(|suffix| Self::cache_name(name, suffix))
     }
@@ -989,7 +1019,8 @@ impl MirrorStore {
     // report was lost. Every counted file is made at its final length and
     // never grows in place (a `.blob` has the size of the object its name
     // addresses, a `.partial` is reserved at the full length of its download,
-    // `.sparse` and `.map` at the lengths their pages need), so a name
+    // `.sparse` and `.map` at the lengths their pages need and `.proof` at the
+    // length of the page tree), so a name
     // reported unchanged keeps its size. Only the evicting path below scans
     // the directory and the leases, and not again while nothing it found has
     // changed.
@@ -1008,15 +1039,34 @@ impl MirrorStore {
                 } else {
                     #[cfg(test)]
                     mirror.shared.test.walk_hold.wait(false);
-                    Ok(mirror.used_bytes()?.saturating_add(incoming) <= mirror.shared.max_bytes)
+                    mirror.fits_without_eviction(incoming)
                 }
             })
             .await
             .map_err(|_| Self::failure())?;
         Ok((locked, room?))
     }
+    /// Optional proofs give way even to a non-evicting fill. No cached data
+    /// or pinned blob loses room to a proof, even across processes.
+    fn fits_without_eviction(&self, incoming: u64) -> Result<bool> {
+        let mut used = self.used_bytes()?;
+        if used.saturating_add(incoming) > self.shared.max_bytes {
+            for (name, &(_, size)) in &crate::sync::lock(&self.shared.usage).sizes {
+                if Self::cache_name(name, ".proof") {
+                    Self::remove_partial(&self.shared.directory.join(name))
+                        .map_err(|_| Self::failure())?;
+                    used = used.saturating_sub(size);
+                    if used.saturating_add(incoming) <= self.shared.max_bytes {
+                        break;
+                    }
+                }
+            }
+            self.shared.reported.set(used);
+        }
+        Ok(used.saturating_add(incoming) <= self.shared.max_bytes)
+    }
     pub(super) fn make_room(&self, incoming: u64) -> Result<bool> {
-        if self.used_bytes()?.saturating_add(incoming) <= self.shared.max_bytes {
+        if self.fits_without_eviction(incoming)? {
             return Ok(true);
         }
         if let Some(used) = crate::sync::lock(&self.shared.usage).full_scan() {
@@ -1041,8 +1091,8 @@ impl MirrorStore {
         let locked = self.locked().await.map_err(|_| Self::failure())?;
         Ok(self.room(locked, size, false).await?.1)
     }
-    // Apparent bytes of every counted file (`.blob`, `.partial`, `.sparse` and
-    // `.map`). A dead partial stays counted until the eviction path or a sweep
+    // Apparent bytes of every counted file and reservation. A dead
+    // partial stays counted until the eviction path or a sweep
     // removes it, which only makes this count conservative.
     pub(super) fn used_bytes(&self) -> Result<u64> {
         watch::Usage::refresh(&self.shared.directory, &self.shared.usage);
@@ -1211,6 +1261,10 @@ impl MirrorStore {
                     }
                     Err(_) => return Err(Self::failure()),
                 }
+                continue;
+            }
+            if Self::cache_name(&name, ".proof") {
+                Self::remove_partial(&entry.path()).map_err(|_| Self::failure())?;
                 continue;
             }
             if !Self::counted(&name) {

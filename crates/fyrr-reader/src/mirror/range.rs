@@ -57,7 +57,7 @@ pub(super) const GAP_PAGES: u64 = 16;
 /// Byte gap corresponding to [`GAP_PAGES`] (64 KiB), used to coalesce `get_ranges`.
 pub(super) const COALESCE_GAP: u64 = GAP_PAGES * PAGE;
 /// The largest single request, Lance's `max_iop_size` (16 MiB).
-const FETCH_PAGES: u64 = (16 << 20) / PAGE;
+pub(super) const FETCH_PAGES: u64 = (16 << 20) / PAGE;
 /// Requests of one read in flight at once.
 const FETCH_CONCURRENCY: usize = 16;
 /// A data or index file up to this size is downloaded whole on its first read rather

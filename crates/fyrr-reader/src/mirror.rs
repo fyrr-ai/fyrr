@@ -643,8 +643,10 @@ impl MirrorStore {
                 if Self::cache_name(&entry.file_name().to_string_lossy(), ".download") {
                     Self::remove_idle_download(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
-                if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum") {
-                    Self::remove_orphan_checksum(&entry.path()).map_err(|_| StorageUnavailable)?;
+                if Self::cache_name(&entry.file_name().to_string_lossy(), ".checksum")
+                    || Self::cache_name(&entry.file_name().to_string_lossy(), ".proof")
+                {
+                    Self::remove_orphan(&entry.path()).map_err(|_| StorageUnavailable)?;
                 }
             }
             Ok(())
@@ -1069,8 +1071,8 @@ impl MirrorStore {
             if Self::cache_name(&name, ".download") {
                 Self::remove_idle_download(&entry.path())?;
             }
-            if Self::cache_name(&name, ".checksum") {
-                Self::remove_orphan_checksum(&entry.path())?;
+            if Self::cache_name(&name, ".checksum") || Self::cache_name(&name, ".proof") {
+                Self::remove_orphan(&entry.path())?;
             }
             if Self::cache_name(&name, ".blob") && !allowed.contains(&name) {
                 expired.insert(entry.path());
@@ -1084,6 +1086,7 @@ impl MirrorStore {
                 std::fs::remove_file(&file)?;
             }
             Self::remove_partial(&file.with_extension("checksum"))?;
+            Self::remove_partial(&file.with_extension("proof"))?;
             crate::sync::lock(&self.shared.verified).remove(&file);
         }
         for blob in expired_pages {
@@ -1117,13 +1120,12 @@ impl MirrorStore {
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
     }
-    /// Removes a checksum whose blob is not there: one written by a process
-    /// that died before it renamed the blob. Both happen under the global
-    /// locks, which the caller holds, so no live download leaves one.
-    fn remove_orphan_checksum(checksum: &std::path::Path) -> std::io::Result<()> {
-        match std::fs::symlink_metadata(checksum.with_extension("blob")) {
+    /// The caller holds the global locks. A checksum or proof without its
+    /// blob can only be left over from an interrupted publication or removal.
+    fn remove_orphan(path: &std::path::Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(path.with_extension("blob")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Self::remove_partial(checksum)
+                Self::remove_partial(path)
             }
             Err(error) => Err(error),
             Ok(_) => Ok(()),
@@ -1250,6 +1252,16 @@ impl MirrorStore {
         Ok(Some((file, metadata, digest)))
     }
 
+    fn blob_meta(location: &Path, metadata: &std::fs::Metadata) -> Result<ObjectMeta> {
+        Ok(ObjectMeta {
+            location: location.clone(),
+            last_modified: metadata.modified().map_err(|_| Self::failure())?.into(),
+            size: metadata.len(),
+            e_tag: Some(crate::storage::local_file_e_tag(metadata)),
+            version: None,
+        })
+    }
+
     fn blob_result(
         location: &Path,
         path: PathBuf,
@@ -1257,13 +1269,7 @@ impl MirrorStore {
         file: std::fs::File,
         metadata: std::fs::Metadata,
     ) -> Result<GetResult> {
-        let meta = ObjectMeta {
-            location: location.clone(),
-            last_modified: metadata.modified().map_err(|_| Self::failure())?.into(),
-            size: metadata.len(),
-            e_tag: Some(crate::storage::local_file_e_tag(&metadata)),
-            version: None,
-        };
+        let meta = Self::blob_meta(location, &metadata)?;
         let range = match options.range {
             Some(range) => range.as_range(meta.size).map_err(|source| Error::Generic {
                 store: "fyrr immutable mirror",
@@ -1294,7 +1300,7 @@ impl MirrorStore {
         fingerprint: &CachedFile,
         checksum: Option<&CachedFile>,
     ) -> std::io::Result<Option<String>> {
-        let mut file = Self::private_file(path, false)?;
+        let file = Self::private_file(path, false)?;
         if CachedFile::of(&file.metadata()?) != *fingerprint {
             return Ok(None);
         }
@@ -1326,18 +1332,26 @@ impl MirrorStore {
         };
         #[cfg(test)]
         self.shared.test.digests.fetch_add(1, Ordering::SeqCst);
+        // An older mirror acquires a missing proof on its first full check.
+        let mut hash = proof::Hash::new(fingerprint.size, || {
+            path.with_extension("proof").symlink_metadata().is_err()
+        });
+        let reader = &file;
         #[cfg(test)]
-        let digest = crate::file_digest::page_tree(&mut InterruptedOnce {
-            file: &mut file,
+        let reader = InterruptedOnce {
+            file: reader,
             pending: self
                 .shared
                 .test
                 .data_read_interrupted
                 .swap(false, Ordering::SeqCst),
             read: false,
-        })?;
-        #[cfg(not(test))]
-        let digest = crate::file_digest::page_tree(&mut file)?;
+        };
+        crate::file_digest::read_tree(&mut reader.take(fingerprint.size), &mut hash.table)?;
+        if hash.table.len() != fingerprint.size {
+            return Ok(None);
+        }
+        let (digest, parts) = hash.table.finish_sidecar();
         if proof != digest.as_bytes()
             || CachedFile::of(&file.metadata()?) != *fingerprint
             || Self::file_fingerprint(&path.with_extension("checksum"))?.as_ref() != checksum
@@ -1346,6 +1360,9 @@ impl MirrorStore {
         }
         crate::sync::lock(&self.shared.verified)
             .insert(path.to_owned(), (fingerprint.clone(), digest.clone()));
+        if let Some(parts) = parts {
+            self.save_proof(path, parts, None, fingerprint);
+        }
         Ok(Some(digest))
     }
     /// Verifies that `path` matches its `<stem>.checksum` page-tree digest and
@@ -1617,13 +1634,14 @@ impl MirrorStore {
 }
 
 mod backend;
+mod proof;
 mod range;
 mod watch;
 
 /// A file read whose second read is interrupted once, for tests.
 #[cfg(test)]
 struct InterruptedOnce<'a> {
-    file: &'a mut std::fs::File,
+    file: &'a std::fs::File,
     pending: bool,
     read: bool,
 }

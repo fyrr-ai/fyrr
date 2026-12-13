@@ -911,6 +911,59 @@ async fn verified_descriptor_never_serves_a_swapped_or_rewritten_blob() {
         "a symlink must never be followed"
     );
     assert_eq!(std::fs::read(external).unwrap(), b"corrupted file");
+
+    // A cold range on a large file must return the very bytes it checked.
+    // Rewriting the descriptor between get_opts and bytes cannot change them.
+    let directory = root.join("large");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let bytes = (0..(2 << 20) + 37)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let files = [file_ref("data/f.lance", &bytes)];
+    let path = Path::from("dataset.lance/data/f.lance");
+    source.put(&path, bytes.clone().into()).await.unwrap();
+    let mirror = bound_mirror(&directory, 4 << 20);
+    mirror.prewarm(source.clone(), &files).await.unwrap();
+    let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let cold = bound_mirror(&directory, 4 << 20).expecting(&files);
+    let store = cold.wrap("s3$bucket", source.clone());
+    let range = 4095..4100;
+    let result = store
+        .get_opts(
+            &path,
+            GetOptions {
+                range: Some(range.clone().into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold.shared.test.digests.load(Ordering::SeqCst), 0);
+    let mut damaged = bytes.clone();
+    damaged[4096] ^= 1;
+    std::fs::write(&blob, &damaged).unwrap();
+    assert_eq!(result.bytes().await.unwrap(), &bytes[4095..4100]);
+    let ranges = [range.clone(), 4096..4097];
+    let got = store.get_ranges(&path, &ranges).await.unwrap();
+    assert_eq!(got[0], &bytes[4095..4100]);
+    assert_eq!(got[1], &bytes[4096..4097]);
+    assert_eq!(
+        (cold.totals().requests, cold.totals().bytes),
+        (1, bytes.len() as u64),
+        "one whole download heals the edit"
+    );
+
+    // A stale local proof cannot authorize another publication of equal size.
+    let other = [file_ref("data/f.lance", &damaged)];
+    let newer = bound_mirror(&directory, 4 << 20).expecting(&other);
+    let store = newer.wrap("s3$bucket", source.clone());
+    source.delete(&path).await.unwrap();
+    assert!(store.get_range(&path, range.clone()).await.is_err());
+    source.put(&path, damaged.clone().into()).await.unwrap();
+    assert_eq!(
+        store.get_range(&path, range).await.unwrap(),
+        &damaged[4095..4100]
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2809,7 +2862,7 @@ fn counted_on_disk(directory: &std::path::Path) -> u64 {
         .map(Result::unwrap)
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            [".blob", ".partial", ".sparse", ".map"]
+            [".blob", ".partial", ".sparse", ".map", ".proof"]
                 .iter()
                 .any(|suffix| MirrorStore::cache_name(&name, suffix))
         })
@@ -3519,24 +3572,95 @@ async fn reads_sharing_a_page_being_stored_serve_its_bytes() {
 #[tokio::test]
 async fn two_live_publications_read_one_file_against_their_own_digest() {
     let directory = temporary_directory("two-publications");
-    let mirror = bound_mirror(&directory, 1 << 20);
     let source = Arc::new(object_store::memory::InMemory::new());
-    let files = numbered_files(&source, 1, 5_000).await;
+    let size = (2 << 20) + 17;
+    let files = numbered_files(&source, 1, size).await;
+    let size = size as u64;
+    let budget = size + fyrr_core::pages::sidecar_len(size);
     let path = Path::from(format!("dataset.lance/{}", files[0].path));
+    let original = bound_mirror(&directory, budget);
+    original.prewarm(source.clone(), &files).await.unwrap();
+    let mirror = bound_mirror(&directory, budget);
     let (first, first_lease) = pinned(&mirror, &files).await;
-    let (second, _second_lease) = pinned(&mirror, &files).await;
+    let (second, second_lease) = pinned(&mirror, &files).await;
     let blob = directory.join(mirror.blob_name("s3$bucket", path.as_ref()).unwrap());
+    let proof = blob.with_extension("proof");
+    assert_eq!(mirror.used_bytes().unwrap(), budget);
+    assert_eq!(counted_on_disk(&directory), budget);
     for handle in [&first, &second] {
-        assert_eq!(handle.manifest_size(&blob), Some(5_000));
+        assert_eq!(handle.manifest_size(&blob), Some(size));
         let store = handle.wrap("s3$bucket", source.clone());
-        assert_eq!(store.get_range(&path, 0..10).await.unwrap(), vec![0; 10]);
+        let ranges = [
+            size - 10..size,
+            1_048_575..1_048_578,
+            0..10,
+            4..7,
+            size - 10..size,
+        ];
+        let got = store.get_ranges(&path, &ranges).await.unwrap();
+        for (r, bytes) in ranges.iter().zip(got) {
+            assert_eq!(bytes, vec![0; usize::try_from(r.end - r.start).unwrap()]);
+        }
+        assert!(!crate::sync::lock(&mirror.shared.verified).contains_key(&blob));
     }
     assert_eq!(mirror.manifest_size(&blob), None);
-    // The first publication ends and a sweep trims the claims: the second
-    // still states the file.
     drop(first_lease);
     mirror.evict_unpinned().await.unwrap();
-    assert_eq!(second.manifest_size(&blob), Some(5_000));
+    assert_eq!(second.manifest_size(&blob), Some(size));
+    assert!(proof.exists());
+    second.prewarm(source.clone(), &files).await.unwrap();
+    assert_eq!(
+        mirror.shared.test.digests.load(Ordering::SeqCst),
+        1,
+        "warmth requires a full check"
+    );
+    assert_eq!(mirror.totals().requests, 0);
+
+    let original = std::fs::read(&proof).unwrap();
+    let mut edited = original.clone();
+    // Change a sibling entry. Checking just the requested leaf would accept it.
+    edited[fyrr_core::pages::ENTRY_BYTES] ^= 1;
+    for invalid in [edited.as_slice(), &original[..original.len() - 1]] {
+        std::fs::write(&proof, invalid).unwrap();
+        let cold = bound_mirror(&directory, budget).expecting(&files);
+        let store = cold.wrap("s3$bucket", source.clone());
+        assert_eq!(store.get_range(&path, 0..10).await.unwrap(), vec![0; 10]);
+        assert_eq!(cold.shared.test.digests.load(Ordering::SeqCst), 1);
+        assert_eq!(cold.totals().requests, 0);
+    }
+    std::fs::write(&proof, original).unwrap();
+    // Even a pinned file gives up its optional proof before a fill goes past the mirror.
+    let small = file_ref("data/another.lance", b"one");
+    source
+        .put(
+            &Path::from("dataset.lance/data/another.lance"),
+            "one".into(),
+        )
+        .await
+        .unwrap();
+    mirror
+        .prewarm_if_room(source.clone(), &[small])
+        .await
+        .unwrap();
+    assert!(!proof.exists() && blob.exists());
+    assert_eq!(mirror.used_bytes().unwrap(), size + 3);
+    assert_eq!(counted_on_disk(&directory), size + 3);
+    mirror.evict_unpinned().await.unwrap();
+    let cold = bound_mirror(&directory, budget).expecting(&files);
+    assert_eq!(
+        cold.wrap("s3$bucket", source)
+            .get_range(&path, 0..10)
+            .await
+            .unwrap(),
+        vec![0; 10]
+    );
+    assert_eq!(cold.shared.test.digests.load(Ordering::SeqCst), 1);
+    assert_eq!(cold.totals().requests, 0);
+    assert!(proof.exists(), "a full check backfills an older mirror");
+    drop(second_lease);
+    mirror.evict_unpinned().await.unwrap();
+    assert!(!blob.exists() && !proof.exists());
+    assert_eq!(mirror.used_bytes().unwrap(), 0);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
