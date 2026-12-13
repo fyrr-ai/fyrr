@@ -2645,17 +2645,35 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
 }
 
 #[tokio::test]
-async fn row_admission_reuses_shared_mask_without_cloning() {
-    use lance_index::prefilter::FilterLoader;
-    let mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
-        1u64, 42,
-    ])));
-    let loaded = Box::new(RowAdmission(Arc::clone(&mask)))
-        .load()
-        .await
-        .unwrap();
-    assert!(Arc::ptr_eq(&loaded, &mask));
-    assert_eq!(Arc::strong_count(&mask), 2);
+async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
+    use lance_table::format::{Fragment, Manifest};
+    let mut fragments = vec![Fragment::new(0), Fragment::new(7)];
+    for fragment in &mut fragments {
+        fragment.physical_rows = Some(2);
+    }
+    let mut manifest = Manifest::new(
+        Default::default(),
+        Arc::new(fragments),
+        Default::default(),
+        Default::default(),
+    );
+    let second = 7u64 << 32;
+    let mask = |ids: &[u64]| Arc::new(RowAddrMask::from_allowed(ids.iter().copied().collect()));
+    let full = mask(&[0, 1, second, second + 1]);
+    assert!(dense::vector_filter(&manifest, &full, true).is_none());
+    assert!(dense::vector_filter(&manifest, &full, false).is_some());
+    // A missing row still requires the filter, even with an extra offset.
+    for selected in [mask(&[0, 1, second]), mask(&[0, 1, second, second + 2])] {
+        let loaded = dense::vector_filter(&manifest, &selected, true)
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&loaded, &selected));
+        assert_eq!(Arc::strong_count(&selected), 2);
+    }
+    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
+    assert!(dense::vector_filter(&manifest, &full, true).is_some());
 }
 
 #[tokio::test]

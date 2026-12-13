@@ -76,6 +76,38 @@ fn partition_order(index: &dyn VectorIndex, query: &Query) -> Result<(UInt32Arra
         .map_err(|_| PartitionMapUnavailable)
 }
 
+/// Lance can score one-bit codes without building a selection vector when
+/// the request admits every physical row. Prove coverage from the request
+/// mask itself, never from partition counts or the total number of rows.
+/// Lance still applies its deletion mask and we check each returned ID.
+pub(super) fn vector_filter(
+    manifest: &lance_table::format::Manifest,
+    selected: &Arc<RowAddrMask>,
+    all_codes_admitted: bool,
+) -> Option<Box<dyn lance_index::prefilter::FilterLoader>> {
+    if all_codes_admitted
+        && !manifest.uses_stable_row_ids()
+        && let Some(allowed) = selected.allow_list()
+        && manifest.fragments.iter().all(|fragment| {
+            let (Ok(id), Some(rows), None) = (
+                u32::try_from(fragment.id),
+                fragment.physical_rows,
+                &fragment.deletion_file,
+            ) else {
+                return false;
+            };
+            // Exactly n distinct offsets below n cover 0..n.
+            allowed.get_fragment_bitmap(id).is_some_and(|bitmap| {
+                bitmap.len() == rows as u64
+                    && bitmap.max().is_none_or(|last| (last as usize) < rows)
+            })
+        })
+    {
+        return None;
+    }
+    Some(Box::new(RowAdmission(Arc::clone(selected))))
+}
+
 /// The rows a search rescores: the deepest pool a tie expands to.
 pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
 
@@ -775,11 +807,6 @@ impl PreparedReader {
                 shortlist
             };
         let indexes = &self.generation.publication.indexes;
-        let prefilter = Arc::new(DatasetPreFilter::new(
-            self.dataset.clone(),
-            indexes.as_ref(),
-            Some(Box::new(RowAdmission(Arc::clone(self.selected_rows())))),
-        ));
         let mut candidates = std::collections::HashMap::<u64, f32>::new();
         let metric = self.config.namespace.settings.dense_metric;
         let RowSelection::Complete {
@@ -794,6 +821,22 @@ impl PreparedReader {
         if roots.len() != maps.len() {
             return Err(PartitionMapUnavailable);
         }
+        // A segment can still hold codes for a fragment it no longer covers.
+        // Keep the mask unless every stored code belongs to an admitted row.
+        let all_codes_admitted = self.config.namespace.settings.dense_rq_bits == 1
+            && maps
+                .iter()
+                .zip(roots.iter())
+                .all(|(map, root)| map.admitted_rows() == root.num_rows());
+        let prefilter = Arc::new(DatasetPreFilter::new(
+            self.dataset.clone(),
+            indexes.as_ref(),
+            vector_filter(
+                self.dataset.manifest(),
+                self.selected_rows(),
+                all_codes_admitted,
+            ),
+        ));
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
         // Cosine partitions are those of the normalized query; the other
         // metrics keep the length that they measure.
