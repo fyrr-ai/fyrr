@@ -43,17 +43,32 @@ pub(crate) fn widened_order(
     let rows = (16 * 1024 / dim).max(1);
     let query = query.values().to_f32_vec();
     let mut distances = vec![0.0; centers.len()];
-    for (i, output) in distances.chunks_mut(rows).enumerate() {
-        let input = values.slice(i * rows * dim, output.len() * dim);
-        let block = cast(&input, &DataType::Float32).ok()?;
-        let scratch = block.as_any().downcast_ref::<Float32Array>()?;
-        l2_distance_batch_into(&query, scratch.values(), dim, output);
+    if cfg!(fyrr_unoptimized) {
+        // The workspace dev profile optimizes Arrow but not the reader.
+        for (i, output) in distances.chunks_mut(rows).enumerate() {
+            let input = values.slice(i * rows * dim, output.len() * dim);
+            let block = cast(&input, &DataType::Float32).ok()?;
+            let scratch = block.as_any().downcast_ref::<Float32Array>()?;
+            l2_distance_batch_into(&query, scratch.values(), dim, output);
+        }
+    } else {
+        score_blocks(values.values(), &query, rows, &mut distances);
     }
     // Use the same full sort as Lance's kmeans_find_partitions.
     let distances = Float32Array::from(distances);
     let ids = sort_to_indices(&distances, None, Some(centers.len())).ok()?;
     let sorted = take(&distances, &ids, None).ok()?;
     Some((ids, sorted.as_any().downcast_ref::<Float32Array>()?.clone()))
+}
+
+fn score_blocks(values: &[half::f16], query: &[f32], rows: usize, distances: &mut [f32]) {
+    let block = rows * query.len();
+    let mut scratch = vec![0.0; block.min(values.len())];
+    for (input, output) in values.chunks(block).zip(distances.chunks_mut(rows)) {
+        let widened = &mut scratch[..input.len()];
+        input.convert_to_f32_slice(widened);
+        l2_distance_batch_into(query, widened, query.len(), output);
+    }
 }
 
 /// Takes `(partition, distance)` pairs in `ranked` order, skipping partitions

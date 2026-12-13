@@ -14,6 +14,23 @@ fn widened_distances_cover_the_last_partial_block_in_partition_order() {
     let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
     let key = centers.value(34);
     let (ids, distances) = widened_order(&centers, key.as_ref()).unwrap();
+    // Exercise the slice kernel even when the dev build uses Arrow.
+    let values = centers
+        .values()
+        .as_any()
+        .downcast_ref::<Float16Array>()
+        .unwrap();
+    let query = key.as_any().downcast_ref::<Float16Array>().unwrap();
+    let mut direct = vec![f32::NAN; centers.len()];
+    score_blocks(
+        values.values(),
+        &query.values().to_f32_vec(),
+        16,
+        &mut direct,
+    );
+    for (i, &id) in ids.values().iter().enumerate() {
+        assert_eq!(direct[id as usize], distances.value(i));
+    }
     let order: Vec<_> = ids
         .values()
         .iter()
