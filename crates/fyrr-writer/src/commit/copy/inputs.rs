@@ -1,13 +1,26 @@
 //! What a copy carries of a namespace's synchronized rights, and the recovery
 //! gate it opens the copy with: the rights it carried serve no one until the
 //! reads they came from have been made again after the copy.
-use super::*;
+use crate::lease::rewritten;
 use crate::membership::entry;
 use crate::secrets::SecretBytes;
-use fyrr_core::config::{PermissionsMode, SourceConfig};
-use fyrr_core::connector::{ConnectorBatch, STATE_SOURCE_PREFIX};
+use crate::{Result, WriterError};
+use futures::TryStreamExt;
+use fyrr_core::config::{Config, PermissionsMode, SourceConfig};
+use fyrr_core::connector::{ConnectorBatch, CursorState, STATE_SOURCE_PREFIX, SyncKind};
 use fyrr_core::directory::{DirectorySnapshot, DirectoryStatePointer};
+use fyrr_core::envelope::PreparedEnvelope;
+use fyrr_core::identity::{
+    IdentityArtifact, IdentityInput, IdentityInputKind, RECOVERY_DIRECTORY, Recovery,
+};
 use fyrr_core::limits::{Json, digest_json};
+use fyrr_core::publication::{Chains, ServingHead};
+#[cfg(test)]
+use fyrr_core::write_contract;
+use lance::Dataset;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
