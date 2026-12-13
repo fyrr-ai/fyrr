@@ -519,7 +519,7 @@ pub(crate) async fn start(
     config: &Config,
     stop: tokio_util::sync::CancellationToken,
     writes: tokio::sync::mpsc::UnboundedSender<crate::commit::Write>,
-    scheduler: Arc<crate::serve::scheduler::Scheduler>,
+    scheduler: Arc<crate::scheduler::Scheduler>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     if config.namespace.settings.write_api.is_some() && !config.writer.serve.committer {
         return Err(WriterError::WriteApiNeedsCommitter);
@@ -723,7 +723,7 @@ mod tests {
             config,
             tokio_util::sync::CancellationToken::new(),
             writes,
-            crate::serve::scheduler::Scheduler::new(&config.namespace.name),
+            crate::scheduler::Scheduler::new(&config.namespace.name),
         )
         .await
         .expect_err("the service does not start")

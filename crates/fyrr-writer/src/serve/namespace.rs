@@ -6,10 +6,10 @@
 //! rounds and the same rules for a turn after them. Where it waits for another namespace, it waits
 //! in the scheduler, in a branch of its `select!` beside its timers.
 
-use super::scheduler::{Maintaining, Publishing, Readiness, Scheduler};
 use crate::WriterError;
 use crate::commit::Queue;
 use crate::maintenance::{Due, Outcome, Run};
+use crate::scheduler::{Maintaining, Publishing, Readiness, Scheduler};
 use crate::sweep::Found;
 use fyrr_core::config::{Config, DirectoryProvider};
 use std::sync::Arc;

@@ -131,7 +131,7 @@ impl WriteApi {
     pub(crate) fn new(
         queue: UnboundedSender<Write>,
         config: &Config,
-        scheduler: Arc<crate::serve::scheduler::Scheduler>,
+        scheduler: Arc<crate::scheduler::Scheduler>,
         stop: tokio_util::sync::CancellationToken,
     ) -> Self {
         let max_body = config.writer.envelope_max_bytes().as_u64();
@@ -713,7 +713,7 @@ mod tests {
         let api = Arc::new(WriteApi::new(
             tx,
             &config,
-            crate::serve::scheduler::Scheduler::new(&config.namespace.name),
+            crate::scheduler::Scheduler::new(&config.namespace.name),
             tokio_util::sync::CancellationToken::new(),
         ));
         (config, root, api, secret)

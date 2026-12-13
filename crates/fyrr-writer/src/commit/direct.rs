@@ -36,7 +36,7 @@ pub(crate) struct Write {
     /// Closed once the request gave up. What is served of it, or why it was refused.
     pub(crate) reply: oneshot::Sender<std::result::Result<Applied, ApiError>>,
     /// Its place in the order of the publications of `writer serve`, while it waits.
-    pub(crate) ticket: Option<crate::serve::scheduler::Ticket>,
+    pub(crate) ticket: Option<crate::scheduler::Ticket>,
 }
 impl Write {
     fn answer(self, answer: std::result::Result<Applied, ApiError>) {
@@ -301,8 +301,8 @@ impl Queue {
     }
 
     /// When the writes are due, for the scheduler of `writer serve`.
-    pub(crate) fn due_of(&self) -> crate::serve::scheduler::Due {
-        crate::serve::scheduler::Due {
+    pub(crate) fn due_of(&self) -> crate::scheduler::Due {
+        crate::scheduler::Due {
             turn: self.turn.as_ref().map(|turn| turn.due),
             asked: self.asked.as_ref().map(|asked| asked.ready.clone()),
         }

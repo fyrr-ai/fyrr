@@ -1,7 +1,6 @@
 //! Optional scheduling; all durable state remains in S3 and the published head.
 mod namespace;
 mod router;
-pub(crate) mod scheduler;
 mod supervisor;
 
 use crate::{Result, WriterError};
@@ -73,7 +72,7 @@ pub(crate) async fn run(
         None => None,
     };
     let (writes, intake) = tokio::sync::mpsc::unbounded_channel();
-    let scheduler = scheduler::Scheduler::new(&config.namespace.name);
+    let scheduler = crate::scheduler::Scheduler::new(&config.namespace.name);
     let admin = crate::admin::start(config, stop_admin.clone(), writes, scheduler.clone()).await?;
     let (found, idle) = tokio::sync::mpsc::channel(1);
     let serve = &config.writer.serve;
