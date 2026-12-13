@@ -150,7 +150,7 @@ async fn admitted<T: fyrr_core::mcp::Body>(
     let config = if state.write.is_none() {
         state.config.clone()
     } else if is_namespace_name(&name) {
-        crate::write_api::named(&state.config, &name)
+        state.config.named(&name)
     } else {
         return Err(ApiError::NOT_FOUND);
     };

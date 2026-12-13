@@ -76,14 +76,6 @@ const UNIT: u64 = 1024;
 /// removed.
 const REMOVAL_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The configuration of the namespace `name`: the process's, which holds the
-/// defaults of a namespace that is created.
-pub(crate) fn named(config: &Config, name: &str) -> Config {
-    let mut config = config.clone();
-    name.clone_into(&mut config.namespace.name);
-    config
-}
-
 #[derive(Debug)]
 pub(crate) struct WriteApi {
     /// To the committer. It holds a write of each request in flight at most.
@@ -458,7 +450,7 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::BUSY)?;
-    let config = &named(config, namespace);
+    let config = &config.named(namespace);
     let headers = request.headers();
     if !headers
         .get(header::CONTENT_TYPE)

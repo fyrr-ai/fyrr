@@ -457,7 +457,7 @@ impl Task {
         let Some(mut run) = self.run.take() else {
             return;
         };
-        let namespace = crate::write_api::named(&self.shared.config, &self.name);
+        let namespace = self.shared.config.named(&self.name);
         let (stop, queue) = (&self.shared.stop, &mut self.queue);
         let mut waits = || {
             stop.load(Ordering::Acquire)
@@ -533,9 +533,7 @@ impl Task {
         let stop = &shared.stop;
         let config = match round {
             Round::Timer => Some(shared.config.clone()),
-            Round::Writes if self.queue.due_now() => {
-                Some(crate::write_api::named(&shared.config, &self.name))
-            }
+            Round::Writes if self.queue.due_now() => Some(shared.config.named(&self.name)),
             Round::Writes | Round::Pause => None,
         };
         let mut ended = false;
@@ -999,7 +997,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_write_that_comes_while_the_task_asks_to_end_is_published() {
         let (target, root) = api_namespace("retiring").await;
-        let config = crate::write_api::named(&target, "configured");
+        let config = target.named("configured");
         let (reports, reported) = mpsc::unbounded_channel();
         let leaving = Arc::new(Leaving::default());
         let shared = observed(&config, reports, Some(leaving.clone()));
@@ -1145,7 +1143,7 @@ pub(super) mod tests {
     async fn a_lease_asked_for_whose_write_went_is_given_back_while_others_are_due() {
         let (target, root) = api_namespace("orphan").await;
         let name = &target.namespace.name;
-        let config = crate::write_api::named(&target, "configured");
+        let config = target.named("configured");
         let (reports, reported) = mpsc::unbounded_channel();
         drop(reported);
         let round = Arc::new(WritesRound::default());
@@ -1209,7 +1207,7 @@ pub(super) mod tests {
     async fn a_round_that_settles_a_lease_asked_for_waits_for_the_permit() {
         let (target, root) = api_namespace("settling").await;
         let name = &target.namespace.name;
-        let config = crate::write_api::named(&target, "configured");
+        let config = target.named("configured");
         let (reports, _reported) = mpsc::unbounded_channel();
         drop(_reported);
         let round = Arc::new(WritesRound::default());
@@ -1338,7 +1336,7 @@ pub(super) mod tests {
     async fn maintenance_duration_is_not_charged_to_the_write_turn() {
         let (target, root) = api_namespace("turn-accounting").await;
         let name = target.namespace.name.clone();
-        let config = crate::write_api::named(&target, "configured");
+        let config = target.named("configured");
         let shared = shared(&config);
         let (writes, queue) = Queue::new();
         let mut task = Task {
@@ -1401,7 +1399,7 @@ pub(super) mod tests {
         // *after* maintenance finishes so a peer writer can acquire the lease during the pause.
         let (target2, root2) = api_namespace("turn-accounting-gap").await;
         let name2 = target2.namespace.name.clone();
-        let config2 = crate::write_api::named(&target2, "configured");
+        let config2 = target2.named("configured");
         let shared2 = tests::shared(&config2);
         let (writes2, queue2) = Queue::new();
         let mut task2 = Task {
@@ -1509,7 +1507,7 @@ pub(super) mod tests {
     async fn a_step_only_run_does_not_escalate_to_a_full_run_on_pause() {
         let (target, root) = api_namespace("step-only").await;
         let name = target.namespace.name.clone();
-        let config = crate::write_api::named(&target, "configured");
+        let config = target.named("configured");
         let shared = shared(&config);
         let (writes, mut queue) = Queue::new();
         let head = fyrr_reader::storage::optional_head(&target)
