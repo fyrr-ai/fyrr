@@ -64,6 +64,18 @@ impl FilterPlan {
     }
 }
 
+fn partition_order(index: &dyn VectorIndex, query: &Query) -> Result<(UInt32Array, Float32Array)> {
+    if index.metric_type() == lance_linalg::distance::DistanceType::Cosine
+        && let Some(centers) = index.ivf_model().centroids_array()
+        && let Some(order) = crate::routing::widened_order(centers, query.key.as_ref())
+    {
+        return Ok(order);
+    }
+    index
+        .find_partitions(query)
+        .map_err(|_| PartitionMapUnavailable)
+}
+
 /// The rows a search rescores: the deepest pool a tie expands to.
 pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
 
@@ -765,6 +777,15 @@ impl PreparedReader {
         );
         let metrics = Arc::new(DenseSearchMetrics::new());
         let roots_before = roots.mirror.counters();
+        let share = roots.len() > 1
+            && *roots.same_routing.get_or_init(|| {
+                crate::routing::same_routing(
+                    roots
+                        .iter()
+                        .map(|root| (root.metric_type(), root.ivf_model().centroids_array())),
+                )
+            });
+        let mut ranking = None;
         let searches = (0..maps.len()).map(|map_no| {
             let map = &maps[map_no];
             let index = &roots[map_no];
@@ -789,9 +810,13 @@ impl PreparedReader {
                 approx_mode: ApproxMode::default(),
                 rq_graph_scoring: Default::default(),
             };
-            let (partitions, distances) = index
-                .find_partitions(&query)
-                .map_err(|_| PartitionMapUnavailable)?;
+            // Share only the unfiltered order. Each segment still walks it
+            // with its own admitted counts, probe target and prefilter.
+            let (partitions, distances) = if share && let Some(order) = &ranking {
+                order
+            } else {
+                ranking.insert(partition_order(index.as_ref(), &query)?)
+            };
             let (selected, selected_distances, _) = take_probes(
                 partitions
                     .values()

@@ -239,6 +239,9 @@ pub(crate) fn column<'a, T: Array + 'static>(
 #[derive(Debug)]
 pub(crate) struct VectorRoots {
     pub(crate) segments: Vec<Arc<dyn VectorIndex>>,
+    /// Only model equality survives a query. Compare on first use, off the
+    /// publication path, and never carry a ranking or a mask across queries.
+    pub(crate) same_routing: std::sync::OnceLock<bool>,
     /// Dedicated mirror handle shared by all operations on `segments` so no
     /// worker's live request counters are ever pinned to shared roots.
     pub(crate) mirror: MirrorStore,

@@ -1,0 +1,89 @@
+# A second write appends a vector segment. Both segments rank the same
+# centroids but admit different rows. Compare scored HTTP hits and reads.
+[fixture]
+sources = false
+reader_live = false
+env = { FYRR_TEST_WRITE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000041", FYRR_TEST_READ_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000051", FYRR_TEST_OPERATOR = "diff-operator-token" }
+append = """
+[namespace.write_api]
+open = false
+[[identity.api_keys]]
+name = "writer"
+key = { env = "FYRR_TEST_WRITE_KEY" }
+roles = ["write"]
+[[identity.api_keys]]
+name = "reader"
+key = { env = "FYRR_TEST_READ_KEY" }
+readers = ["grp:allow"]
+[writer]
+threads = 2
+[writer.serve]
+maintenance = false
+[writer.serve.admin]
+listen = "127.0.0.1:{port1}"
+operator_token = { env = "FYRR_TEST_OPERATOR" }
+[reader.http]
+listen = "127.0.0.1:{port2}"
+public_url = "http://127.0.0.1:{port2}/mcp"
+"""
+
+[[step]]
+name = "publish the keys"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start the writer"
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", status = 401 }
+snapshot = false
+
+[[step]]
+name = "write segment 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r0", text = "row 0", vector = { "$vector" = 0 }, readers = ["grp:allow"] },
+  { id = "r1", text = "row 1", vector = { "$vector" = 1 }, readers = ["grp:allow"] },
+  { id = "r2", text = "row 2", vector = { "$vector" = 2 }, readers = ["grp:deny"] },
+  { id = "r3", text = "row 3", vector = { "$vector" = 3 }, readers = ["grp:deny"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "write segment 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_WRITE_KEY" }, body = { upserts = [
+  { id = "r4", text = "row 4", vector = { "$vector" = 4 }, readers = ["grp:deny"] },
+  { id = "r5", text = "row 5", vector = { "$vector" = 5 }, readers = ["grp:deny"] },
+  { id = "r6", text = "row 6", vector = { "$vector" = 6 }, readers = ["grp:allow"] },
+  { id = "r7", text = "row 7", vector = { "$vector" = 7 }, readers = ["grp:deny"] },
+] } }
+snapshot = false
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+
+[[step]]
+name = "start the reader"
+bin = "reader"
+background = "reader"
+port = 2
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "nearest row in the second segment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 6 }, limit = 3, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "nearest row in the first segment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { vector = { "$vector" = 0 }, limit = 3, fields = { scores = true }, output = "metadata" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
