@@ -153,7 +153,7 @@ async fn pass(config: &Config, found: &mpsc::Sender<Found>, cache: &mut Manifest
         if name == config.namespace.name || !is_namespace_name(&name) {
             continue;
         }
-        match look(&crate::write_api::named(config, &name), cache).await {
+        match look(&config.named(&name), cache).await {
             Ok(Look::NotDue) => {}
             Ok(Look::Due(of)) => {
                 if found.send(of).await.is_err() {
@@ -468,7 +468,7 @@ mod tests {
 
         let names = ["ns-a", "ns-b", "ns-c", "ns-d", "ns-e"];
         for name in names {
-            let ns_cfg = crate::write_api::named(&config, name);
+            let ns_cfg = config.named(name);
             crate::commit::create(&ns_cfg).await.unwrap();
             let head = optional_head(&ns_cfg).await.unwrap().unwrap();
             let (writes, mut queue) = crate::commit::Queue::new();

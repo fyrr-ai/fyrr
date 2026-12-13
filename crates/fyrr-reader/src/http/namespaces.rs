@@ -231,12 +231,6 @@ impl Namespaces {
             closed: Arc::default(),
         }
     }
-    /// The configuration of the namespace `name`.
-    fn config(&self, name: &str) -> Config {
-        let mut config = (*self.process).clone();
-        name.clone_into(&mut config.namespace.name);
-        config
-    }
     pub(super) fn cell(&self, name: &str, create: bool) -> Result<Option<OpenCell<Served>>> {
         let (cell, evicted) = {
             let mut open = crate::sync::lock(&self.open);
@@ -378,7 +372,7 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some((served, false)));
         }
-        if crate::storage::unopened_head(&self.config(name))
+        if crate::storage::unopened_head(&self.process.named(name))
             .await?
             .is_none_or(|head| head.content.is_none())
         {
@@ -398,7 +392,7 @@ impl Namespaces {
                             .await
                             .map_err(|_| Busy)?
                             .map_err(|_| Busy)?;
-                    let config = this.config(&name);
+                    let config = this.process.named(&name);
                     // The mirror of the configured namespace: one budget for all.
                     let mirror =
                         crate::search::PreparedReader::mirror_dataset_directory(&this.process)?;
@@ -481,7 +475,7 @@ impl Namespaces {
         if let Some(served) = self.opened(name)? {
             return Ok(Some(Named::Served(served)));
         }
-        let config = self.config(name);
+        let config = self.process.named(name);
         let Some(heads) = crate::storage::HeadCache::first(&config).await? else {
             return Ok(None);
         };

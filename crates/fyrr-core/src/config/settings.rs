@@ -4,6 +4,15 @@
 use super::{Config, EmbeddingRole, EmbeddingRoles, RerankConfig};
 
 impl Config {
+    /// The configuration of the namespace `name`: this one, which holds the
+    /// defaults of a namespace that is created.
+    #[must_use]
+    pub fn named(&self, name: &str) -> Self {
+        let mut config = self.clone();
+        name.clone_into(&mut config.namespace.name);
+        config
+    }
+
     /// This configuration with the settings the namespace was created with in
     /// place of the defaults the file supplies for a new namespace. What stays
     /// is process configuration: the embedding endpoint, credentials, spend and
