@@ -12,6 +12,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 pub(crate) struct PublishOptions<'a> {
     /// The envelopes it applies; the head names those it rejects.
     pub(crate) applied: &'a [&'a PreparedEnvelope],
+    pub(crate) documents: Option<&'a DocumentLayout>,
     pub(crate) acl_changed: bool,
     pub(crate) maintenance_completed: bool,
     /// The options of the indexes that stand as they were built: the manifest
@@ -93,6 +94,7 @@ pub(crate) async fn write_manifest(
 ) -> Result<(ContentManifest, Option<crate::sidecars::Pending>)> {
     let PublishOptions {
         applied,
+        documents,
         acl_changed,
         maintenance_completed,
         carry,
@@ -228,7 +230,23 @@ pub(crate) async fn write_manifest(
         .iter()
         .map(|fragment| fyrr_reader::storage::fragment_extent(fragment, &sizes))
         .fold((0, 0), |(rows, bytes), (r, b)| (rows + r, bytes + b));
+    // A restore or copy takes its data from the selected version. Only a
+    // normal write combines new observations with the previous guarantees.
+    let prior = known.or(copied_from).or(previous_manifest);
+    let mut layout = prior.map(|m| m.document_layout().into_owned());
+    if let Some(changed) = documents {
+        if let Some(current) = &mut layout {
+            current.one_record_per_document &= changed.one_record_per_document;
+            current.uri_is_root &= changed.uri_is_root;
+            if current.single_source != changed.single_source {
+                current.single_source = None;
+            }
+        } else {
+            layout = Some(changed.clone());
+        }
+    }
     let stats = PublicationStats {
+        documents: layout,
         rows,
         logical_bytes,
         first_published_at: previous_manifest.map_or_else(fyrr_core::clock::now, |previous| {

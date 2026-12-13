@@ -54,7 +54,7 @@ pub(crate) use steps::{
 };
 #[cfg(test)]
 use verify::{PAGE_ROOTS, verified_pages};
-pub(crate) use verify::{pages, verify_publication};
+pub(crate) use verify::{Verified, pages, verify_publication};
 
 #[cfg(test)]
 use arrow_array::RecordBatchIterator;

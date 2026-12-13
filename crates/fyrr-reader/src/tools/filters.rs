@@ -861,10 +861,9 @@ impl PreparedReader {
     }
     /// Scans once the documents the caller may read and `filter` selects, and
     /// calls `visit` with each batch and the rows in it that are the first row
-    /// of a document, which hold `columns`. A connector document has several
-    /// rows; the document key is `source_id` and `root_id`. A document written
-    /// through the API is one row: there the key is not read and every row is
-    /// a document. Counts are of documents, and the scan stops at
+    /// of a document, which hold `columns`. Group by `source_id` and `root_id`
+    /// unless the writer verified one record per document. In that case the
+    /// scan can skip reading the key. Counts are of documents, and the scan stops at
     /// `scan_limit_exceeded` when more than `reader.filter_count_max_rows` readable
     /// rows match. The permission predicate alone bounds the scan, so `visit`
     /// never sees a hidden row and the caller's row mask is not built.
@@ -879,7 +878,7 @@ impl PreparedReader {
             let stage = Instant::now();
             let counters = self.mirror.counters();
             let predicate = self.filtered_predicate(filter)?;
-            let one_row = self.manifest.settings.namespace.write_api.is_some();
+            let one_row = self.manifest.document_layout().one_record_per_document;
             let key: &[&str] = if one_row {
                 &[]
             } else {

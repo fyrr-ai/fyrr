@@ -370,9 +370,40 @@ pub struct ContentManifest {
 /// of the cursor back to it.
 pub type Chains = BTreeMap<String, BTreeMap<SyncKind, LastEnvelope>>;
 
+/// Guarantees about live document rows. A false flag or an absent source
+/// means unknown. A later write can invalidate a guarantee but cannot prove
+/// it again for unchanged documents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentLayout {
+    pub one_record_per_document: bool,
+    pub uri_is_root: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_source: Option<String>,
+}
+
+impl ContentManifest {
+    /// Publications before layout tracking guaranteed one record with the
+    /// root as its URI only for the dedicated API source.
+    pub fn document_layout(&self) -> std::borrow::Cow<'_, DocumentLayout> {
+        use std::borrow::Cow;
+        match &self.stats.documents {
+            Some(layout) => Cow::Borrowed(layout),
+            None if self.settings.namespace.write_api.is_some() => Cow::Owned(DocumentLayout {
+                one_record_per_document: true,
+                uri_is_root: true,
+                single_source: Some(crate::connector::API_SOURCE_ID.into()),
+            }),
+            None => Cow::Owned(DocumentLayout::default()),
+        }
+    }
+}
+
 /// The size of a published version and when its namespace was first published.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PublicationStats {
+    /// What the writer established while verifying the published rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<DocumentLayout>,
     /// Live rows, deleted ones not counted.
     pub rows: u64,
     /// Bytes of the data files of those rows, indexes and deletion files not counted.
@@ -571,6 +602,14 @@ impl Contract for ContentManifest {
         check_id("incarnation", &self.incarnation)?;
         if self.sequence == 0 {
             return Err("sequence must be positive".into());
+        }
+        if let Some(source) = self
+            .stats
+            .documents
+            .as_ref()
+            .and_then(|d| d.single_source.as_ref())
+        {
+            check_id("stats.documents.single_source", source)?;
         }
         check_digest("chunk_profile.digest", &self.chunk_profile.digest)?;
         check_digest("identity.digest", &self.identity.digest)?;

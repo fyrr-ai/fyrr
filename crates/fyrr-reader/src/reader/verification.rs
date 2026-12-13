@@ -97,10 +97,10 @@ pub async fn verify_indices(
     ) {
         return Err(IndexVerificationError::IncompatibleIndex);
     }
-    // Older API publications still declare the URI index. Keep checking
-    // its coverage there, and require the root index in its place on new ones.
-    let root_locator =
-        built.write_api.is_some() && !manifest.indexes.iter().any(|i| i.name == "source_uri_idx");
+    // A declared URI index must still cover every fragment. Only a proven
+    // URI alias can rely on the root index alone.
+    let root_locator = manifest.document_layout().uri_is_root
+        && !manifest.indexes.iter().any(|i| i.name == "source_uri_idx");
     verify_loaded_indices(
         &indexes,
         &fragments,

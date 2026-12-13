@@ -103,7 +103,7 @@ impl PreparedReader {
                 self.document_locator(root, window.as_ref())
             }
             (FetchSelector::Uri(uri), None) => {
-                if self.manifest.settings.namespace.write_api.is_some() {
+                if self.manifest.document_layout().uri_is_root {
                     self.document_locator(uri, None)
                 } else {
                     format!("source_uri={}", sql(uri))
@@ -135,10 +135,10 @@ impl PreparedReader {
         Ok(result)
     }
 
-    /// One root identifies one API row, including for URI and window fetches.
+    /// A single-record document needs only its root to locate a window.
     /// The authorized page still checks the exact selector and record.
     fn document_locator(&self, root: &str, window: Option<&FetchWindow>) -> String {
-        if self.manifest.settings.namespace.write_api.is_none()
+        if !self.manifest.document_layout().one_record_per_document
             && let Some(window) = window
         {
             format!(

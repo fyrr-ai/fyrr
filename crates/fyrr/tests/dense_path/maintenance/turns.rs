@@ -16,9 +16,6 @@ const NAMESPACE: &str = "dense-fixture";
 const TURN: Duration = Duration::from_secs(10);
 const ROWS: usize = 6 * 3;
 pub(super) const LIMIT: Duration = Duration::from_secs(120);
-/// The indexes of the fixture that are neither a vector nor a full-text index: one step merges
-/// them together while they are small (#1098).
-const SCALAR_INDEXES: usize = 10;
 
 fn row(id: &str) -> Value {
     json!({"upserts": [{"id": id, "text": id, "vector": vector(id.len(), 1024)}]})
@@ -405,6 +402,15 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
     let _spill = crate::common::park("api-memory");
     let fixture = Fixture::single(65).await;
     let first = fixture.pending;
+    let before = fixture.publication(first - 1).await;
+    // The first step merges the fixture's scalar indexes, the second its full-text index.
+    let expected: BTreeSet<_> = before
+        .indexes
+        .iter()
+        .filter(|index| index.partitions.is_none())
+        .map(|index| index.name.clone())
+        .collect();
+    let through_text = expected.len();
     let log = fixture.root.join("syncs.jsonl");
     std::fs::write(&log, "").unwrap();
     let (second, go) = (
@@ -426,7 +432,7 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
         if !segments.iter().any(|seen| seen == uuid) {
             segments.push(uuid.to_owned());
         }
-        if segments.len() == SCALAR_INDEXES + 1 && !held.swap(true, Ordering::SeqCst) {
+        if segments.len() == through_text && !held.swap(true, Ordering::SeqCst) {
             drop(segments);
             until(&resume);
         }
@@ -445,9 +451,8 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
     });
     assert_eq!(answer.0, 200, "{}", answer.1);
     // Each step is a publication of its own; the write is the one after the second.
-    let before = fixture.publication(first - 1).await;
     let step = &fixture.publication(first + 1).await;
-    assert_eq!(merged_between(&before, step).len(), SCALAR_INDEXES + 1);
+    assert_eq!(merged_between(&before, step), expected);
     assert_eq!(
         fixture.publication(first + 2).await.stats.rows,
         step.stats.rows + 1
@@ -489,7 +494,7 @@ async fn maintenance_makes_each_index_durable_as_it_merges_on_storage() {
             merging.push(*name);
         }
     }
-    assert_eq!(merging.len(), 1, "synced after the write came: {merging:?}");
+    assert_eq!(merging, ["fts_idx"], "synced after the write came");
 }
 
 /// A write to another namespace of the process does not wait for the step at all: each

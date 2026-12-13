@@ -882,6 +882,17 @@
     "PublicationStats": {
       "type": "object",
       "properties": {
+        "documents": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DocumentLayout"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "What the writer established while verifying the published rows."
+        },
         "rows": {
           "type": "integer",
           "format": "uint64",
@@ -906,6 +917,28 @@
         "first_published_at"
       ],
       "description": "The size of a published version and when its namespace was first published."
+    },
+    "DocumentLayout": {
+      "type": "object",
+      "properties": {
+        "one_record_per_document": {
+          "type": "boolean"
+        },
+        "uri_is_root": {
+          "type": "boolean"
+        },
+        "single_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "one_record_per_document",
+        "uri_is_root"
+      ],
+      "description": "Guarantees about live document rows. A false flag or an absent source\nmeans unknown. A later write can invalidate a guarantee but cannot prove\nit again for unchanged documents."
     },
     "LastEnvelope": {
       "type": "object",
