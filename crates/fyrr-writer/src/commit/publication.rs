@@ -126,6 +126,19 @@ pub(crate) async fn write_manifest(
         let vector = crate::maintenance::vector_column(config, &index.name);
         let uuid = index.uuid.to_string();
         let partitions = if let Some(column) = vector {
+            // Keep the first live fragment even if it has no rows.
+            let live = index
+                .fragment_bitmap
+                .iter()
+                .flatten()
+                .filter_map(|id| Some((id, *fragment_rows.get(&id)?)))
+                .reduce(|(first, total), (_, rows)| (first, total + rows));
+            if let Some(segment) = live {
+                vector_segments
+                    .entry(index.name.clone())
+                    .or_default()
+                    .push(segment);
+            }
             // A segment's partitions never change, so the count of the previous
             // manifest, or of a copy's source, stands; only a segment neither knows
             // is read from Lance.
@@ -152,20 +165,6 @@ pub(crate) async fn write_manifest(
         } else {
             None
         };
-        if vector.is_some() {
-            let covered = index
-                .fragment_bitmap
-                .iter()
-                .flat_map(|bitmap| bitmap.iter())
-                .filter(|id| fragment_rows.contains_key(id))
-                .collect::<Vec<_>>();
-            if let Some(&first) = covered.first() {
-                vector_segments
-                    .entry(index.name.clone())
-                    .or_default()
-                    .push((first, covered.iter().map(|id| fragment_rows[id]).sum()));
-            }
-        }
         indexes.push(IndexIdentity {
             name: index.name.clone(),
             uuid,
