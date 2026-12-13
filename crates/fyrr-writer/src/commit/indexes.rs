@@ -87,6 +87,13 @@ pub(super) async fn build_indexes(
         if (name == "fts_idx" && !fts_changed) || (name != "fts_idx" && !first) {
             continue;
         }
+        // A write API document is one record and its URI is its root ID.
+        // Existing publications keep their indexes through append and restore.
+        if config.namespace.settings.write_api.is_some()
+            && matches!(column, "record_id" | "source_uri")
+        {
+            continue;
+        }
         let params: &dyn lance_index::IndexParams = match name {
             "vector_idx" => &vector,
             "fts_idx" => &fts,

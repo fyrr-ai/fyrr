@@ -105,9 +105,28 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     assert_eq!(hits(&config, "blue shirt"), ["a1"]);
     assert!(!hits(&config, "red hat").contains(&"a2".to_owned()));
     assert!(!hits(&config, "green coat").contains(&"a3".to_owned()));
-    let fetched =
-        body(Mcp::open(&config).call("fetch", json!({"source_id":"_api","root_id":"a1"})));
+    let mut reader = Mcp::open(&config);
+    let fetched = body(reader.call("fetch", json!({"source_id":"_api","root_id":"a1"})));
     assert!(fetched.to_string().contains("blue shirt"));
+    let by_uri = body(reader.call("fetch", json!({"uri":" a1 "})));
+    assert_eq!(by_uri["documents"], fetched["documents"]);
+    for lookup in [
+        json!({"uri":"a2"}),
+        json!({"source_id":"_api", "root_id":"a1",
+            "window":{"record_id":"a2:0","revision":"other","start":0,"end":2}}),
+    ] {
+        assert_eq!(body(reader.call("fetch", lookup))["documents"], json!([]));
+    }
+    drop(reader);
+    let indexes = manifest
+        .indexes
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>();
+    assert!(indexes.contains(&"root_id_idx"));
+    assert!(indexes.contains(&"updated_at_idx"));
+    assert!(!indexes.contains(&"source_uri_idx"));
+    assert!(!indexes.contains(&"record_id_idx"));
 
     // The namespace's settings are fixed; a row that names an attribute that
     // is not declared and has no value to infer a type from (`null`) is refused.

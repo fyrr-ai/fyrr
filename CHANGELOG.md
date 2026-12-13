@@ -73,6 +73,12 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
   new code `recovery_not_pending` when there is nothing to confirm or accept
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- The first publication of a write API namespace now builds a single B-tree
+  for document lookups. Each document has one record and its URI equals its
+  root ID. Existing publications keep their indexes. Connector namespaces
+  still build separate record and URI indexes. Upgrade readers before writers
+  when running development builds of manifest 6.0. Earlier readers require
+  the URI index and refuse the new layout.
 - **Breaking:** the content manifest and a prepared envelope record a digest for
   every file (`files[].digest`, `fragments[].files[].digest`): the SHA-256 root of
   a tree over the file's 4 KiB pages. The writer takes it from the bytes it writes,

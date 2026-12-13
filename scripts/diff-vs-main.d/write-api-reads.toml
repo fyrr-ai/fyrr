@@ -105,3 +105,31 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(creates a namespace \| request GET ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 12 -> 7|creates a namespace \| request PUT ok namespaces/diff-created/dataset\.lance/data/\{hex\}\.lance: 2 -> 1|creates a namespace \| requests by kind GET namespaces: 83 -> 78|creates a namespace \| requests by kind PUT namespaces: 71 -> 70)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(?:seed|plain|infers|plain again|schema|creates a namespace) \| request (?:GET ok|PUT ok|HEAD ok|HEAD not_found) (?:namespaces/diff-created/)?dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Omitting two index builds shifts subsequent Lance versions by two. Method totals are checked separately."
+
+[[expect]]
+match = '^(?:seed|creates a namespace) \| request (?:(?:GET|PUT) ok (?:namespaces/diff-created/)?dataset\.lance/_versions/latest_version_hint\.json: 14 -> 12|HEAD not_found (?:namespaces/diff-created/)?dataset\.lance/_versions/\{hex\}\.manifest: 27 -> 23)$'
+why = "Two fewer index commits probe and update the latest version less often."
+
+[[expect]]
+match = '^(?:seed|plain|infers|plain again|creates a namespace) \| request (?:GET|PUT) ok (?:namespaces/diff-created/)?dataset\.lance/_indices/\{uuid\}/page_(?:data|lookup)\.lance: 4 -> 2$'
+why = "A write no longer maintains the record and URI B-trees."
+
+[[expect]]
+match = '^(?:seed \| requests by kind (?:GET dataset\.lance: 67 -> 59|HEAD dataset\.lance: 69 -> 59|PUT dataset\.lance: 63 -> 53)|creates a namespace \| requests by kind (?:GET namespaces: 77 -> 69|HEAD namespaces: 69 -> 59|PUT namespaces: 70 -> 60))$'
+why = "The initial publication builds two fewer B-trees."
+
+[[expect]]
+match = '^(?:plain \| requests by kind GET dataset\.lance: 39 -> 37|plain again \| requests by kind GET dataset\.lance: 46 -> 44|plain(?: again)? \| requests by kind PUT dataset\.lance: 27 -> 23|infers \| requests by kind (?:GET dataset\.lance: 51 -> 49|PUT dataset\.lance: 30 -> 26))$'
+why = "Each append skips two lookup reads and four page writes."
+
+[[expect]]
+match = '^stop the writer \| state\.(?:head\.content\.lance_version: 22 -> 20|status\.index_segments\.(?:record_id|source_uri)_idx: 4 -> -)$'
+why = "The four data writes added no record or URI segments."
+
+[[expect]]
+match = '^stop the writer \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v16 rows=2 files=44 deletions=0 ", "#3 v17 rows=2 files=44 deletions=0 ", "#4 v19 rows=3 files=65 deletions=0 ", "#5 v21 rows=4 files=86 deletions=0 ", "#6 v22 rows=4 files=86 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 ", "#3 v15 rows=2 files=36 deletions=0 ", "#4 v17 rows=3 files=53 deletions=0 ", "#5 v19 rows=4 files=70 deletions=0 ", "#6 v20 rows=4 files=70 deletions=0 "\]$'
+why = "The same rows and deletions at each publication, with two fewer initial versions and four fewer files per data write."

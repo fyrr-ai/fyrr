@@ -55,3 +55,55 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/documents", header
 [[step]]
 name = "stop the writer"
 stop = "writer"
+
+[[expect]]
+match = '^(?:first|add z|add a|restore the original table|write the restored table) \| request (?:GET ok|PUT ok|HEAD ok|HEAD not_found) dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Omitting two index builds shifts subsequent Lance versions by two. Method totals are checked separately."
+
+[[expect]]
+match = '^first \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_version_hint\.json: 14 -> 12|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 27 -> 23)$'
+why = "Two fewer index commits probe and update the latest version less often."
+
+[[expect]]
+match = '^(?:first|write the restored table) \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}/page_(?:data|lookup)\.lance: 4 -> 2$'
+why = "API documents use the root B-tree for record and URI lookups."
+
+[[expect]]
+match = '^first \| requests by kind (?:GET dataset\.lance: 67 -> 59|HEAD dataset\.lance: 69 -> 59|PUT dataset\.lance: 63 -> 53)$'
+why = "The initial publication builds two fewer B-trees."
+
+[[expect]]
+match = '^write the restored table \| requests by kind (?:GET dataset\.lance: 41 -> 39|PUT dataset\.lance: 27 -> 23)$'
+why = "The restored table needs two fewer lookup reads and four fewer page writes."
+
+[[expect]]
+match = '^restore the original table \| report\[0\]: \{"from_publication": "pub-\{hex\}", "lance_version": 18, "restored": true\} -> \{"from_publication": "pub-\{hex\}", "lance_version": 16, "restored": true\}$'
+why = "The same publication is restored two Lance versions earlier."
+
+[[expect]]
+match = '^(?:first|add z|add a|restore the original table|write the restored table|stop the writer) \| state\.head\.content\.lance_version: (?:14 -> 12|15 -> 13|16 -> 14|18 -> 16|20 -> 18)$'
+why = "Each version number is two lower after the initial write."
+
+[[expect]]
+match = '^(?:(?:first|add z|add a|restore the original table) \| state\.status\.index_segments\.(?:record_id|source_uri)_idx: 1 -> -|(?:write the restored table|stop the writer) \| state\.status\.index_segments\.(?:record_id|source_uri)_idx: 2 -> -)$'
+why = "Restore and append preserve the smaller set of indexes."
+
+[[expect]]
+match = '^first \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
+
+[[expect]]
+match = '^add z \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v15 rows=1 files=23 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v13 rows=1 files=19 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
+
+[[expect]]
+match = '^add a \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v15 rows=1 files=23 deletions=0 ", "#3 v16 rows=1 files=23 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v13 rows=1 files=19 deletions=0 ", "#3 v14 rows=1 files=19 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
+
+[[expect]]
+match = '^restore the original table \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v15 rows=1 files=23 deletions=0 ", "#3 v16 rows=1 files=23 deletions=0 ", "#4 v18 rows=1 files=23 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v13 rows=1 files=19 deletions=0 ", "#3 v14 rows=1 files=19 deletions=0 ", "#4 v16 rows=1 files=19 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
+
+[[expect]]
+match = '^(?:write the restored table|stop the writer) \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v15 rows=1 files=23 deletions=0 ", "#3 v16 rows=1 files=23 deletions=0 ", "#4 v18 rows=1 files=23 deletions=0 ", "#5 v20 rows=2 files=44 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v13 rows=1 files=19 deletions=0 ", "#3 v14 rows=1 files=19 deletions=0 ", "#4 v16 rows=1 files=19 deletions=0 ", "#5 v18 rows=2 files=36 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
