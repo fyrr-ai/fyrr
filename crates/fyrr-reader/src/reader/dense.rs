@@ -804,8 +804,7 @@ impl PreparedReader {
         } else {
             key
         };
-        // Each root owns its search scratch. Bound simultaneous root searches
-        // and consume their results in segment order.
+        // Each root owns its search scratch. Bound simultaneous root searches.
         // shortcut: a fixed width of 4 measured at 15 segments on 14 cores (#319);
         // derive it from the warm reservation when segment counts or load change.
         let width = lance_core::utils::tokio::get_num_compute_intensive_cpus().clamp(1, 4);
@@ -922,8 +921,10 @@ impl PreparedReader {
                 Ok(batches.map_err(|_| StorageUnavailable))
             })
         });
+        // Start another segment as soon as any search finishes. We merge by
+        // minimum distance per row, then shortlist by (distance, row id).
         let mut batches = futures::stream::iter(searches)
-            .try_buffered(width)
+            .try_buffer_unordered(width)
             .try_flatten();
         let drain_result: Result<()> = async {
             while let Some(batch) = batches.try_next().await? {
