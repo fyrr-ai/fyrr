@@ -157,7 +157,8 @@ struct RowColumns {
     roots: Vec<String>,
     records: Vec<String>,
     revisions: Vec<String>,
-    readers: Vec<Vec<String>>,
+    /// One token list per section, shared by the rows of its chunks.
+    readers: Vec<Arc<[String]>>,
     vectors: Vec<Vec<f32>>,
     texts: Vec<String>,
     metadata: Vec<String>,
@@ -332,7 +333,7 @@ struct DocumentRows<'a> {
     /// which has no rows.
     base: Option<String>,
     /// The reader tokens of the sections that state no readers of their own.
-    tokens: Option<Vec<String>>,
+    tokens: Option<Arc<[String]>>,
 }
 
 impl PageRows {
@@ -499,7 +500,7 @@ impl<'a> DocumentRows<'a> {
             for container in &change.containers {
                 tokens.push(page.tokens.container(container)?);
             }
-            Some(tokens)
+            Some(tokens.into())
         } else {
             None
         };
@@ -586,7 +587,7 @@ impl RowColumns {
             let own;
             let tokens = match (&section.readers, &rows.tokens) {
                 (Some(readers), _) => {
-                    own = section_tokens(page, readers)?;
+                    own = Arc::from(section_tokens(page, readers)?);
                     &own
                 }
                 (None, Some(shared)) => shared,
@@ -614,8 +615,11 @@ impl RowColumns {
                         .clone()
                         .ok_or(WriterError::DocumentRevisionMissing)?,
                 );
-                self.readers
-                    .push(if silent { Vec::new() } else { tokens.to_vec() });
+                self.readers.push(if silent {
+                    Arc::default()
+                } else {
+                    Arc::clone(tokens)
+                });
                 self.vectors.push(vector);
                 self.texts.push(text.to_owned());
                 self.metadata.push(rows.metadata(
@@ -657,7 +661,7 @@ impl RowColumns {
         if self.records.is_empty() {
             return Ok(None);
         }
-        let reader_array = string_lists(self.readers.iter().map(Vec::as_slice));
+        let reader_array = string_lists(self.readers.iter().map(|tokens| &tokens[..]));
         let vector_array = vector_column(
             config.namespace.settings.dense_element,
             config.embedding.dimensions,
@@ -763,9 +767,10 @@ mod tests {
             "metadata": {"source_uri": "u", "source_type": "t", "labels": []},
             "readers": ["usr:other"], "containers": ["space-1"],
             "sections": [
-                {"text": "shared", "location": {"kind": "heading", "label": "a"}},
-                {"text": "own", "location": {"kind": "heading", "label": "b"},
-                 "readers": ["usr:other"]},
+                {"text": "a".repeat(crate::chunk::MAX_BYTES + 1),
+                 "location": {"kind": "heading", "label": "a"}},
+                {"text": "b".repeat(crate::chunk::MAX_BYTES + 1),
+                 "location": {"kind": "heading", "label": "b"}, "readers": ["usr:other"]},
             ],
         }))
         .unwrap();
@@ -780,8 +785,8 @@ mod tests {
         };
         let rows = DocumentRows::new(&page, &change).unwrap();
         let mut columns = RowColumns::default();
-        let mut embedded = [vec![0.0; 4], vec![0.0; 4]].into_iter();
-        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 2);
+        let mut embedded = std::iter::repeat_n(vec![0.0; 4], 4);
+        assert_eq!(columns.append(&page, &rows, &mut embedded).unwrap(), 4);
         // A row of a document without its revision is not staged.
         let mut unrevised = change.clone();
         unrevised.source_revision = None;
@@ -796,12 +801,16 @@ mod tests {
 
         let reader = page.tokens.token("usr:other").unwrap();
         let container = page.tokens.container("space-1").unwrap();
-        assert_eq!(columns.readers[0], [reader.clone(), container]);
-        assert_eq!(columns.readers[1], std::slice::from_ref(&reader));
+        assert_eq!(columns.readers[0][..], [reader.clone(), container]);
+        assert_eq!(columns.readers[2][..], *std::slice::from_ref(&reader));
+        // The chunks of a section hold its tokens once.
+        assert!(Arc::ptr_eq(&columns.readers[0], &columns.readers[1]));
+        assert!(Arc::ptr_eq(&columns.readers[2], &columns.readers[3]));
         let permission = (page.tokens)
             .readers(&change.readers, &change.containers)
             .unwrap();
-        for (row, own) in columns.metadata.iter().zip([None, Some(vec![reader])]) {
+        let own = Some(vec![reader]);
+        for (row, own) in columns.metadata.iter().zip([None, None, own.clone(), own]) {
             let metadata: serde_json::Value = serde_json::from_str(row).unwrap();
             assert_eq!(
                 metadata["_fyrr"]["permission"]["readers"],
