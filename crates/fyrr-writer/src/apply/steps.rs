@@ -31,17 +31,21 @@ async fn write_fragments(config: &Config, rows: Vec<RecordBatch>) -> Result<Vec<
     // written apart: a fragment has one schema.
     let dimensions = config.embedding.dimensions;
     let element = config.namespace.settings.dense_element;
-    let built_in = crate::prepare::schema(dimensions, element).fields().len();
+    let built_in = crate::prepare::schema(dimensions, element);
     let mut groups: Vec<(arrow_schema::SchemaRef, Vec<RecordBatch>)> = Vec::new();
     for row in rows {
         let extra: Vec<_> = row
             .schema()
             .fields()
             .iter()
-            .skip(built_in)
+            .skip(built_in.fields().len())
             .map(|f| arrow_schema::Field::new(f.name(), f.data_type().clone(), true))
             .collect();
-        let schema = crate::prepare::schema_with(dimensions, element, extra);
+        let schema = if extra.is_empty() {
+            built_in.clone()
+        } else {
+            crate::prepare::schema_with(dimensions, element, extra)
+        };
         match groups.iter_mut().find(|(known, _)| *known == schema) {
             Some((_, batches)) => batches.push(row),
             None => groups.push((schema, vec![row])),
