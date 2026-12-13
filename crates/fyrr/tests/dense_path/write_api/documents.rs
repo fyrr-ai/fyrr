@@ -83,6 +83,9 @@ async fn identity_write_api_upserts_searches_fetches_deletes_and_refuses_on_stor
     .await
     .unwrap();
     assert_eq!(manifest.settings.namespace.attributes.len(), 2);
+    let layout = manifest.stats.documents.as_ref().unwrap();
+    assert!(layout.one_record_per_document && layout.uri_is_root);
+    assert_eq!(layout.single_source.as_deref(), Some("_api"));
     assert!(
         manifest
             .envelope_ids

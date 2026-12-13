@@ -157,6 +157,12 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
         // The first publication adds the attribute columns and builds every
         // index, one line each; a group after it appends to them (#1094).
         assert_groups(&timed_commit(&commit), &first_group());
+        let original = publication(&commit).await.1;
+        let layout = original.stats.documents.as_ref().unwrap();
+        // Both local file sources contain the same root IDs, with real file URIs.
+        assert!(layout.one_record_per_document);
+        assert!(layout.single_source.is_none());
+        assert!(!layout.uri_is_root);
         // A tick with nothing to commit reads the receipt of what is served.
         assert_eq!(timed_commit(&commit), ["idle_check", "receipt"]);
         // A changed identity alone is published by a group that commits no data.
@@ -182,9 +188,12 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
             &["incremental", "--kind", "permissions", "--kind", "members"],
         );
         publish(&commit);
+        let mut two = doc("b", "r1", "fixture document 2");
+        two["texts"] = json!(["fixture document 2", "fixture document 3"]);
+        two["section_readers"] = json!([false, false]);
         input(
             &root,
-            json!({"epoch":1,"content":[[doc("a","r1","fixture document 1"),doc("b","r1","fixture document 2")]]}),
+            json!({"epoch":1,"content":[[doc("a","r1","fixture document 1"),two]]}),
         );
         worker_sync(&config, &["incremental", "--kind", "content"]);
         // A later publication times every step of its groups, in order, the
@@ -227,6 +236,12 @@ async fn committer_indexes_and_stale_prepared_acl_on_storage() {
         }
         let loaded = fyrr_core::config::load(&commit).unwrap();
         let (_, manifest) = publication(&commit).await;
+        // A later single-record update and a revocation cannot restore the
+        // guarantee invalidated by b, which still has two records.
+        let layout = manifest.document_layout();
+        assert!(!layout.one_record_per_document);
+        assert!(layout.single_source.is_none());
+        assert!(!layout.uri_is_root);
         let ds = fyrr_reader::storage::open_version(
             &fyrr_reader::storage::dataset_uri(&loaded.config),
             loaded

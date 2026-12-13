@@ -223,7 +223,7 @@ pub(crate) async fn commit_as(
             )
             .await?
         }
-        Some(_) => Some(BTreeMap::new()),
+        Some(_) => Some(crate::apply::Verified::default()),
         None => None,
     };
     stage(stage_timings, "verify", verify_start);
@@ -236,7 +236,7 @@ pub(crate) async fn commit_as(
         stage(stage_timings, "publication", publication_start);
         return Ok(0);
     };
-    *outcome_applied = counted;
+    *outcome_applied = counted.applied;
     // A listing that applied every delete it derives clears what a recovery
     // gate waits for of it, in the publication that serves those deletes.
     if configures {
@@ -276,6 +276,7 @@ pub(crate) async fn commit_as(
         lineage,
         PublishOptions {
             applied: &applied,
+            documents: counted.documents.as_ref(),
             acl_changed,
             checked: read_by.as_ref().zip(previous_manifest.as_ref()),
             ..PublishOptions::default()

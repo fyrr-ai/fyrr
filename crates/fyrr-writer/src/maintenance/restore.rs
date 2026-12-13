@@ -163,6 +163,8 @@ pub(super) async fn restore_missing_held(
     // it may have added longer ones. Unknown, the reader sizes for any length.
     let mut follows = chosen.clone();
     follows.longest_lists.clear();
+    // The missing version could have added sources, records or distinct URIs.
+    follows.stats.documents = None;
     let incarnation = after.incarnation.clone();
     let (_, manifest) = commit::publish(
         config,

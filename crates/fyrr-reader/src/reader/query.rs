@@ -232,10 +232,12 @@ impl PreparedReader {
         let waiting = self.config.embedding.reader_live
             && self.selected_rows().max_len().unwrap_or(0) != 0
             && vectors.vectors.iter().any(Result::is_err);
-        // API documents have one row and a single source, so neither grouping
+        // With one record per document and a single source, neither grouping
         // nor the source cap can change the order. The plain text index returns
         // one score per row. Keep the full lane for any other ranking input.
-        let target = if self.manifest.settings.namespace.write_api.is_some()
+        let layout = self.manifest.document_layout();
+        let target = if layout.one_record_per_document
+            && layout.single_source.is_some()
             && !self.config.embedding.reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()

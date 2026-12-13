@@ -1,0 +1,130 @@
+# One connector initially supplies a single record whose URI equals its ID.
+# A later sync adds a second record, changes its URI and adds another
+# document at that URI. Exercise both layouts through the standalone reader.
+[fixture]
+documents = 0
+publish = false
+reader_live = false
+incremental_type = "sentinel-docs"
+env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000077" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_TITLE_KEY" }
+readers = ["grp:allow", "grp:group"]
+[writer]
+threads = 1
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "sync 1"
+input = { cursor = "1", users = [{id = "u", email = "fixture@example.test"}], documents = [
+    { id = "a", revision = "r1", uri = "a", readers = ["grp:allow"], title = "A", author = "Ann", text = "fixture document 0", sections = [
+        { text = "fixture document 0", readers = ["grp:allow"], location = { kind = "heading", label = "first" } }
+    ] }
+] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit 1"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "start reader 1"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "count 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "search 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 1, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "fetch 1"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { uri = "a" } }
+snapshot = false
+
+[[step]]
+name = "stop reader 1"
+stop = "reader"
+snapshot = false
+
+[[step]]
+name = "sync 2"
+input = { cursor = "2", users = [{id = "u", email = "fixture@example.test"}], documents = [
+    { id = "a", revision = "r2", uri = "test://shared", readers = ["grp:allow"], title = "A", author = "Ann", text = "fixture document 0", sections = [
+        { text = "fixture document 0", readers = ["grp:allow"], location = { kind = "heading", label = "first" } },
+        { text = "fixture document 1", readers = ["grp:allow"], location = { kind = "heading", label = "second" } }
+    ] },
+    { id = "b", uri = "test://shared", readers = ["grp:allow"], title = "B", author = "Bob", text = "fixture document 2", sections = [{ text = "fixture document 2", readers = ["grp:allow"], location = { kind = "heading", label = "b" } }] }
+] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "commit 2"
+host = "commit"
+run = ["writer", "commit"]
+want = 0
+
+[[step]]
+name = "start reader 2"
+bin = "reader"
+background = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "count 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/aggregate", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { aggregations = [{ op = "count" }] } }
+snapshot = false
+
+[[step]]
+name = "search 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture", limit = 1, output = "metadata", fields = { scores = true } } }
+snapshot = false
+
+[[step]]
+name = "fetch 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { uri = "test://shared" } }
+snapshot = false
+
+[[step]]
+name = "old URI 2"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { uri = "a" } }
+snapshot = false
+
+[[step]]
+name = "stop reader 2"
+stop = "reader"
+snapshot = false
+
+[[expect]]
+match = '^commit 2 \| request GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx: (?:3 -> 4|4 -> 3)$'
+why = "The same main binary reads the auxiliary index three or four times on append (#1098)."
+
+[[expect]]
+match = '^commit 2 \| requests by kind GET dataset\.lance: (?:109 -> 110|110 -> 109)$'
+why = "The append total includes the single variable auxiliary index read (#1098)."

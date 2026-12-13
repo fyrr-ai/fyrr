@@ -73,6 +73,11 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
   `accepted_at`, which `writer status` shows and a later copy keeps. Both fail with the
   new code `recovery_not_pending` when there is nothing to confirm or accept
   ([#312](https://github.com/fyrr-ai/fyrr/issues/312)).
+- The reader uses document properties verified at publication to choose
+  how to look up documents, count them and run lexical searches. A connector
+  with one record per document can now use the same shortcuts as API writes.
+  Later writes that add records, sources or distinct URIs invalidate the
+  corresponding shortcuts.
 - The first publication of a write API namespace now builds a single B-tree
   for document lookups. Each document has one record and its URI equals its
   root ID. Existing publications keep their indexes. Connector namespaces

@@ -189,8 +189,8 @@ pub(super) async fn verify_content(
     rejected: &mut Vec<String>,
     sequence: u64,
     written: &crate::apply::Written,
-) -> Result<Option<BTreeMap<String, crate::apply::Applied>>> {
-    let mut verification = Ok(BTreeMap::new());
+) -> Result<Option<crate::apply::Verified>> {
+    let mut verification = Ok(crate::apply::Verified::default());
     // A first publication of the API is applied like a later one.
     let bulk = head.content.is_none() && config.namespace.settings.write_api.is_none();
     if bulk {
@@ -198,7 +198,7 @@ pub(super) async fn verify_content(
             if matches!(envelope.payload, EnvelopePayload::Content(_)) {
                 verification = crate::apply::verified_staged(config, dataset, envelope, true)
                     .await
-                    .map(|_| BTreeMap::new());
+                    .map(|_| crate::apply::Verified::default());
                 if verification.is_err() {
                     break;
                 }

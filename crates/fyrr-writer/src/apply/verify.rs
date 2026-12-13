@@ -5,9 +5,11 @@ use super::{
     Applied, DocumentState, Written, has_readers, keys_filter, state, state_source, strings,
 };
 use crate::{Result, WriterError};
+use arrow_array::Array;
 use futures::TryStreamExt;
 use fyrr_core::config::Config;
 use fyrr_core::envelope::{DocumentIntent, EnvelopeDocument, EnvelopePayload, PreparedEnvelope};
+use fyrr_core::publication::DocumentLayout;
 use fyrr_reader::embedding::digest;
 use lance::Dataset;
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +79,13 @@ struct Found {
     markers: BTreeSet<String>,
 }
 
+#[derive(Default)]
+pub(crate) struct Verified {
+    pub applied: BTreeMap<String, Applied>,
+    /// None when no live record was seen, including a delete-only change.
+    pub documents: Option<DocumentLayout>,
+}
+
 /// Before visibility, independently reread declared changed roots and check logical keys/state.
 /// Returns what it applied of each envelope that has patches or conditions: one that
 /// a later envelope of this publication replaced or deleted is not counted.
@@ -87,8 +96,8 @@ pub(crate) async fn verify_publication(
     sequence: u64,
     rejected: &[String],
     written: &Written,
-) -> Result<BTreeMap<String, Applied>> {
-    let mut applied = BTreeMap::<String, Applied>::new();
+) -> Result<Verified> {
+    let mut verified = Verified::default();
     // What the envelopes say of each root, by source: its rows are read once, however
     // many of them name it, and in one scan with those of a document of every other
     // envelope of a group.
@@ -141,6 +150,7 @@ pub(crate) async fn verify_publication(
             while let Some(batch) = stream.try_next().await.map_err(unread)? {
                 let roots = strings(&batch, "root_id")?;
                 let record_ids = strings(&batch, "record_id")?;
+                let uris = strings(&batch, "source_uri")?;
                 let sources = strings(&batch, "source_id")?;
                 let texts = strings(&batch, "searchable_text")?;
                 let revisions = strings(&batch, "source_revision")?;
@@ -178,6 +188,18 @@ pub(crate) async fn verify_publication(
                             return Err(WriterError::TombstoneInvalid);
                         }
                         continue;
+                    }
+                    // The same scan already sees every changed document in
+                    // full. Writer state rows never participate in a query.
+                    let layout = verified.documents.get_or_insert_with(|| DocumentLayout {
+                        one_record_per_document: true,
+                        uri_is_root: true,
+                        single_source: Some(source.to_owned()),
+                    });
+                    layout.one_record_per_document &= seen.records.len() == 1;
+                    layout.uri_is_root &= uris.is_valid(row) && uris.value(row) == root;
+                    if layout.single_source.as_deref() != Some(source) {
+                        layout.single_source = None;
                     }
                     if current.deleted
                         || current.content_purged
@@ -251,7 +273,10 @@ pub(crate) async fn verify_publication(
                                 && state.deleted == (document.intent == DocumentIntent::Delete)
                         })
                     {
-                        let applied = applied.entry(envelope.envelope_id.clone()).or_default();
+                        let applied = verified
+                            .applied
+                            .entry(envelope.envelope_id.clone())
+                            .or_default();
                         *match document.intent {
                             DocumentIntent::Patch => &mut applied.patched,
                             DocumentIntent::Delete => &mut applied.deleted,
@@ -262,7 +287,7 @@ pub(crate) async fn verify_publication(
             }
         }
     }
-    Ok(applied)
+    Ok(verified)
 }
 
 #[cfg(test)]
