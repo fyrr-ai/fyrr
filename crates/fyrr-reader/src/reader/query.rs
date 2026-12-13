@@ -241,7 +241,7 @@ impl PreparedReader {
             && !self.config.embedding.reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()
-            && args.members.query_attributes.is_none()
+            && text.attributes.is_empty()
             && args.members.boosts.is_none()
             && args.members.caps.is_none()
             && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
