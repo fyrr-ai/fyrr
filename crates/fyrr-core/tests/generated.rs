@@ -222,6 +222,51 @@ fn every_request_body_of_the_http_api_names_all_of_its_members() {
         }
     }
     assert_eq!(closed.len(), 7, "{closed:?}");
+    // A row reference belongs only in a write condition, even inside a group.
+    use fyrr_core::http_api::{QueryRequest, WriteRequest};
+    use fyrr_core::limits::mcp::MAX_FILTER_VALUES;
+    use serde_json::json;
+    let validator = |name: &str| {
+        jsonschema::validator_for(&json!({
+            "$ref": format!("#/components/schemas/{name}"),
+            "components": spec["components"],
+        }))
+        .unwrap()
+    };
+    let query = validator("QueryRequest");
+    let write = validator("WriteRequest");
+    for group in [json!({"and":[]}), json!({"or":[]})] {
+        assert!(!query.is_valid(&json!({"filter":group})));
+        assert!(!write.is_valid(&json!({"conditions":{"a":group}})));
+    }
+    for (value, reads, conditions) in [
+        (json!({"row":"price"}), false, true),
+        (json!({"row":1}), false, false),
+        (json!({"row":""}), false, false),
+        (json!({"row":"price","other":1}), false, false),
+        (json!([{"row":"price"}]), false, false),
+        (json!([]), false, false),
+        (json!([null, true, 1, 0.25, "čaj"]), true, true),
+        (json!(vec![1; MAX_FILTER_VALUES]), true, true),
+        (json!(vec![1; MAX_FILTER_VALUES + 1]), false, false),
+        (json!(null), true, true),
+    ] {
+        let filter = json!({"and":[{"not":{"field":"price","op":"eq","value":value}}]});
+        let body = json!({"query":"x", "filter":filter});
+        assert_eq!(query.is_valid(&body), reads, "{body}");
+        assert_eq!(serde_json::from_value::<QueryRequest>(body).is_ok(), reads);
+        for (body, valid) in [
+            (json!({"conditions":{"a":filter}}), conditions),
+            (json!({"delete_where":filter}), reads),
+            (
+                json!({"patch_where":{"filter":filter,"set":{"price":1}}}),
+                reads,
+            ),
+        ] {
+            assert_eq!(write.is_valid(&body), valid, "{body}");
+            assert_eq!(serde_json::from_value::<WriteRequest>(body).is_ok(), valid);
+        }
+    }
     let row = jsonschema::validator_for(&spec["components"]["schemas"]["WriteRow"]).unwrap();
     for (value, valid) in [
         (serde_json::json!({"id":"a"}), true),

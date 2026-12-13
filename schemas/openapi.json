@@ -1007,7 +1007,8 @@
                 "type": "array",
                 "items": {
                   "$ref": "#/components/schemas/Filter"
-                }
+                },
+                "minItems": 1
               }
             },
             "required": [
@@ -1022,7 +1023,8 @@
                 "type": "array",
                 "items": {
                   "$ref": "#/components/schemas/Filter"
-                }
+                },
+                "minItems": 1
               }
             },
             "required": [
@@ -1060,7 +1062,9 @@
           "op": {
             "$ref": "#/components/schemas/Op"
           },
-          "value": true
+          "value": {
+            "$ref": "#/components/schemas/FilterValue"
+          }
         },
         "required": [
           "field",
@@ -1898,7 +1902,7 @@
           "conditions": {
             "type": "object",
             "additionalProperties": {
-              "$ref": "#/components/schemas/Filter"
+              "$ref": "#/components/schemas/WriteCondition"
             },
             "description": "From an id of the request to the filter that the stored document with\nthat id must meet for the change to apply. Needs the `admin` role."
           },
@@ -1977,6 +1981,140 @@
           "set"
         ],
         "description": "The `patch_where` member of a write."
+      },
+      "FilterScalar": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 4096,
+            "x-maxUtf8Bytes": 4096
+          },
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "FilterValue": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/FilterScalar"
+          },
+          {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/FilterScalar"
+            }
+          }
+        ]
+      },
+      "RowReference": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "row": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
+          }
+        },
+        "required": [
+          "row"
+        ]
+      },
+      "WriteComparison": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "x-maxUtf8Bytes": 128
+          },
+          "op": {
+            "$ref": "#/components/schemas/Op"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FilterValue"
+              },
+              {
+                "$ref": "#/components/schemas/RowReference"
+              }
+            ]
+          }
+        },
+        "required": [
+          "field",
+          "op",
+          "value"
+        ],
+        "description": "A field compared with a value; `in` and `not_in` take an array of values.\nThe reader checks the field and the value against the namespace's schema."
+      },
+      "WriteCondition": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "and": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/WriteCondition"
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "and"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "or": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/WriteCondition"
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "or"
+            ]
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "not": {
+                "$ref": "#/components/schemas/WriteCondition"
+              }
+            },
+            "required": [
+              "not"
+            ]
+          },
+          {
+            "$ref": "#/components/schemas/WriteComparison"
+          }
+        ],
+        "description": "A filter whose comparisons may refer to an incoming row attribute."
       },
       "NamespaceList": {
         "type": "object",
