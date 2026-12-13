@@ -14,10 +14,11 @@ use lance_index::scalar::{
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy)]
-pub(super) enum LexicalTarget {
+pub(super) enum LexicalTarget<'a> {
     Candidates(usize),
     /// A single-source, one-row-per-document lane with no other ranking inputs.
     Page {
+        source: &'a str,
         limit: usize,
         weight: f64,
     },
@@ -645,7 +646,7 @@ impl PreparedReader {
         query: &str,
         text: &TextMatch,
         rights: Option<&FuzzyRights<'_>>,
-        target: LexicalTarget,
+        target: LexicalTarget<'_>,
     ) -> Result<(Vec<Candidate>, u64, u64)> {
         let eligible_count = eligible.max_len().unwrap_or(0);
         if eligible_count == 0 {
@@ -715,7 +716,9 @@ impl PreparedReader {
             // below the page needs no keys, even if it straddles the lane cutoff.
             // Compare final scores: weighting can turn distinct scores into ties.
             let page = match target {
-                LexicalTarget::Page { limit: k, weight } => {
+                LexicalTarget::Page {
+                    limit: k, weight, ..
+                } => {
                     let lane = &rows[..rows.len().min(limit)];
                     let normalize = crate::retrieval::Normalization::fit(
                         lane.iter().map(|row| f64::from(row.1)),
@@ -750,9 +753,18 @@ impl PreparedReader {
             }
             rows.sort_unstable_by_key(|row| row.0);
             let selected: Vec<_> = rows.iter().map(|row| row.0).collect();
+            // A page has one source and unique roots. Use the same projection
+            // for every query in a batch so shared hydration reads each
+            // winner's source and record just once, even with mixed ties.
+            let (columns, source): (&[&str], _) = match target {
+                LexicalTarget::Page { source, .. } => (&["root_id", "_rowid"], Some(source)),
+                LexicalTarget::Candidates(_) => {
+                    (&["source_id", "root_id", "record_id", "_rowid"], None)
+                }
+            };
             let projection = dataset
                 .schema()
-                .project_preserve_system_columns(&["source_id", "root_id", "record_id", "_rowid"])
+                .project_preserve_system_columns(columns)
                 .map_err(|_| IncompatibleIndex)?;
             let keys = dataset
                 .take_rows(&selected, projection)
@@ -762,7 +774,7 @@ impl PreparedReader {
                 return Err(SearchResultInvalid);
             }
             let scores = Float32Array::from_iter_values(rows.into_iter().map(|row| row.1));
-            let mut rows = Self::scored_lane_rows(&keys, &scores, false, eligible, limit)?;
+            let mut rows = Self::scored_lane_rows(&keys, &scores, false, eligible, limit, source)?;
             if let Some((k, score)) = page {
                 for row in &mut rows {
                     row.lexical = Some(row.score);
@@ -783,7 +795,7 @@ impl PreparedReader {
         eligible: &RowAddrMask,
     ) -> Result<Vec<Candidate>> {
         let scores = column::<Float32Array>(batch, score_column, SearchResultInvalid)?;
-        Self::scored_lane_rows(batch, scores, distance, eligible, batch.num_rows())
+        Self::scored_lane_rows(batch, scores, distance, eligible, batch.num_rows(), None)
     }
 
     pub(super) fn scored_lane_rows(
@@ -792,10 +804,11 @@ impl PreparedReader {
         distance: bool,
         eligible: &RowAddrMask,
         limit: usize,
+        single_source: Option<&str>,
     ) -> Result<Vec<Candidate>> {
         // A cutoff tie can span thousands of keys. Borrow them until selection
         // and use the batch position to preserve input order on identical keys.
-        type Ranked<'a> = (f64, (&'a str, &'a str, &'a str), usize);
+        type Ranked<'a> = (f64, crate::retrieval::Key<'a>, usize);
         if batch.num_rows() == 0 {
             return Ok(Vec::new());
         }
@@ -812,7 +825,11 @@ impl PreparedReader {
             if !score.is_finite() {
                 return Err(StorageUnavailable);
             }
-            let key = (sources?.value(row), roots?.value(row), records?.value(row));
+            let root = roots?.value(row);
+            let key = match single_source {
+                Some(source) => (source, root, None),
+                None => (sources?.value(row), root, Some(records?.value(row))),
+            };
             rows.push((score, key, row));
         }
         let order = |a: &Ranked<'_>, b: &Ranked<'_>| {
@@ -831,7 +848,7 @@ impl PreparedReader {
                 row_id: ids.value(row),
                 source: source.into(),
                 root: root.into(),
-                record: record.into(),
+                record: record.map(str::to_owned),
                 score,
                 lexical: None,
                 distance: None,

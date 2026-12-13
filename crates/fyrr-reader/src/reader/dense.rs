@@ -585,7 +585,8 @@ impl PreparedReader {
             return Err(SearchResultInvalid);
         }
         let scores = Float32Array::from_iter_values(ranked.into_iter().map(|i| distances.value(i)));
-        let rows = Self::scored_lane_rows(&keys, &scores, true, self.selected_rows(), wanted)?;
+        let rows =
+            Self::scored_lane_rows(&keys, &scores, true, self.selected_rows(), wanted, None)?;
         Ok(DenseRefinement::Rows(rows))
     }
 

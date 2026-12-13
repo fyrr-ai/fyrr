@@ -637,7 +637,7 @@ async fn prepare_rerank_documents(
                 .ok_or(StorageUnavailable)?;
             if row.source != strings(&batch, "source_id")?.value(index)
                 || row.root != strings(&batch, "root_id")?.value(index)
-                || row.record != strings(&batch, "record_id")?.value(index)
+                || row.record.as_deref() != Some(strings(&batch, "record_id")?.value(index))
             {
                 return Err(StorageUnavailable);
             }
@@ -844,7 +844,7 @@ mod api_key_tests {
             row_id: 0,
             source: "src".into(),
             root: "root-1".into(),
-            record: "rec-1".into(),
+            record: Some("rec-1".into()),
             score: 0.5,
             lexical: None,
             distance: None,

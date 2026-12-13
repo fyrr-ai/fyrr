@@ -20,15 +20,18 @@ pub(crate) struct Candidate {
     pub row_id: u64,
     pub source: String,
     pub root: String,
-    pub record: String,
+    /// A one-record document page may defer the record ID until hydration.
+    pub record: Option<String>,
     pub score: f64,
     /// The raw lexical score and vector distance, kept for `fields.scores`.
     pub lexical: Option<f64>,
     pub distance: Option<f64>,
 }
+pub(crate) type Key<'a> = (&'a str, &'a str, Option<&'a str>);
+
 impl Candidate {
-    fn key(&self) -> (&str, &str, &str) {
-        (&self.source, &self.root, &self.record)
+    fn key(&self) -> Key<'_> {
+        (&self.source, &self.root, self.record.as_deref())
     }
 }
 /// The row ids of the lanes' candidates, each once, in ascending order.
@@ -55,10 +58,7 @@ fn ranked(rows: Vec<Candidate>) -> Result<Vec<Candidate>> {
     Ok(first_of_each(sorted(rows)?, Candidate::key))
 }
 /// The first row of each `unit`, in the order of `rows`.
-fn first_of_each(
-    mut rows: Vec<Candidate>,
-    unit: impl Fn(&Candidate) -> (&str, &str, &str),
-) -> Vec<Candidate> {
+fn first_of_each(mut rows: Vec<Candidate>, unit: impl Fn(&Candidate) -> Key<'_>) -> Vec<Candidate> {
     let mut seen = BTreeSet::new();
     // The units borrow the rows: mark the rows to keep first, then keep them.
     let keep: Vec<bool> = rows.iter().map(|row| seen.insert(unit(row))).collect();
@@ -113,14 +113,6 @@ pub(crate) struct ValueCap {
     pub values: BTreeMap<u64, String>,
 }
 impl Selection {
-    /// What counts as one hit: a document, or with `records` a record.
-    fn unit<'a>(&self, row: &'a Candidate) -> (&'a str, &'a str, &'a str) {
-        (
-            &row.source,
-            &row.root,
-            if self.records { &row.record } else { "" },
-        )
-    }
     /// The best row of each document, or with `records` every row, in the order of `rows`.
     fn group(&self, rows: Vec<Candidate>) -> Vec<Candidate> {
         if self.records {
@@ -128,7 +120,7 @@ impl Selection {
             // and the union holds each record once.
             return rows;
         }
-        first_of_each(rows, |row| self.unit(row))
+        first_of_each(rows, |row| (&row.source, &row.root, None))
     }
 }
 /// How many hits each value of each capped attribute has among those selected.

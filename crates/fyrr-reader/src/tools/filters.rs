@@ -1237,7 +1237,7 @@ impl<'a> FirstDocuments<'a> {
                     row_id: row_ids.value(row),
                     source: source.into(),
                     root: root.into(),
-                    record: records.value(row).into(),
+                    record: Some(records.value(row).into()),
                     score: 0.0,
                     lexical: None,
                     distance: None,

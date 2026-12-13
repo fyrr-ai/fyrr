@@ -6,7 +6,7 @@ fn row(index: usize, score: f64) -> Candidate {
         row_id: index as u64,
         source: "a".into(),
         root: index.to_string(),
-        record: "0".into(),
+        record: Some("0".into()),
         score,
         lexical: None,
         distance: None,

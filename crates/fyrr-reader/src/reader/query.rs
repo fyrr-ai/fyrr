@@ -236,8 +236,8 @@ impl PreparedReader {
         // nor the source cap can change the order. The plain text index returns
         // one score per row. Keep the full lane for any other ranking input.
         let layout = self.manifest.document_layout();
-        let target = if layout.one_record_per_document
-            && layout.single_source.is_some()
+        let target = if let Some(source) = layout.single_source.as_deref()
+            && layout.one_record_per_document
             && !self.config.embedding.reader_live
             && args.search.vector.is_none()
             && args.search.vectors.is_none()
@@ -247,6 +247,7 @@ impl PreparedReader {
             && crate::rerank::configured(self, args.members.rerank.as_ref()).is_none()
         {
             LexicalTarget::Page {
+                source,
                 limit: k,
                 weight: 1.0 - self.config.namespace.settings.retrieval.dense_weight,
             }
@@ -574,7 +575,7 @@ impl PreparedReader {
         queries: &[&str],
         lexical_predicates: Option<(&str, &str)>,
         text: &TextMatch,
-        target: LexicalTarget,
+        target: LexicalTarget<'_>,
     ) -> Vec<Result<LexicalRows>> {
         let lexical_predicate = lexical_predicates.map(|(request, _)| request);
         // What full windows of near words are checked against, over all the
