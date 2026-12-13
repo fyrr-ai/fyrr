@@ -118,6 +118,8 @@ SOURCES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("crates/fyrr-writer/src/prepare/*", STORAGE),
     ("crates/fyrr-writer/src/maintenance.rs", MAINTENANCE),
     ("crates/fyrr-writer/src/maintenance/*", MAINTENANCE),
+    # The step guard that bounds every maintenance step.
+    ("crates/fyrr-writer/src/lease/step.rs", MAINTENANCE),
     # Applying content and listing batches.
     ("crates/fyrr-writer/src/apply.rs", INCREMENTAL),
     ("crates/fyrr-writer/src/apply/*", INCREMENTAL),

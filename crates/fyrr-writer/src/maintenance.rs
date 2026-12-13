@@ -16,9 +16,9 @@ pub(crate) use crate::envelopes::purge_warnings;
 use budget::REWRITE_BYTES_PER_SECOND;
 use budget::{
     Extent, MODEL_GROWTH, Work, compaction_fits, copy_rows, largest_model, max_dimensions,
-    rows_within, scalar_group_budget, step_budget, step_cost, within_step,
+    rows_within, scalar_group_budget, step_budget, step_cost,
 };
-pub(crate) use budget::{StepDeadline, age, enter_critical};
+pub(crate) use budget::{StepDeadline, age};
 use cleanup::{
     DeleteOutcome, cleanup_versions, delete_inputs, manifest_id, retained_kept, superseded_history,
     superseded_inputs, verify_history,
@@ -45,7 +45,10 @@ pub(crate) use verify::verify;
 use crate::apply;
 #[cfg(test)]
 use crate::prepare;
-use crate::{commit, lease::LeaseGuard};
+use crate::{
+    commit,
+    lease::{LeaseGuard, within_step},
+};
 use chrono::Utc;
 use fyrr_core::config::Config;
 use fyrr_core::knobs::Knob;
