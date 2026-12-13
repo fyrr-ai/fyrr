@@ -5,7 +5,7 @@ fn row(source: &str, root: &str, record: &str, score: f64) -> Candidate {
         row_id: 0,
         source: source.into(),
         root: root.into(),
-        record: record.into(),
+        record: Some(record.into()),
         score,
         lexical: None,
         distance: None,
@@ -140,7 +140,9 @@ fn composition_cases() {
                 let result = result.unwrap();
                 assert_eq!(
                     result.iter().map(Candidate::key).collect::<Vec<_>>(),
-                    keys,
+                    keys.into_iter()
+                        .map(|(s, r, id)| (s, r, Some(id)))
+                        .collect::<Vec<_>>(),
                     "{name}"
                 );
                 for (row, score) in result.iter().zip(scores) {
@@ -325,7 +327,7 @@ fn cap(max: usize, values: &[Option<&str>]) -> ValueCap {
 }
 fn keys(rows: &[Candidate]) -> Vec<String> {
     rows.iter()
-        .map(|r| format!("{}:{}", r.root, r.record))
+        .map(|r| format!("{}:{}", r.root, r.record.as_deref().unwrap()))
         .collect()
 }
 

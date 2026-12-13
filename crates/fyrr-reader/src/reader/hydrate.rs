@@ -366,10 +366,13 @@ impl PreparedReader {
             },
             |(count, output)| count as usize >= selected.len() && output != OutputMode::Metadata,
         );
-        // Candidates already carry identity from this pinned generation.
-        // rows_by_id rechecks authorization and admission before native take;
-        // only payload columns need to be read again for selected rows.
+        // A lexical page can rank on roots alone. Complete the selected
+        // identities in the same authorized take as the payload.
         let mut columns = vec!["metadata_json"];
+        let deferred = selected.iter().any(|hit| hit.candidate.record.is_none());
+        if deferred {
+            columns.extend(["source_id", "record_id"]);
+        }
         if all_text {
             columns.push("searchable_text");
         }
@@ -389,6 +392,18 @@ impl PreparedReader {
             .enumerate()
             .map(|(row, id)| (*id, row))
             .collect();
+        if deferred {
+            let sources = strings(&batch, "source_id")?;
+            let records = strings(&batch, "record_id")?;
+            for hit in &mut selected {
+                let candidate = &mut hit.candidate;
+                let row = *rows.get(&candidate.row_id).ok_or(StorageUnavailable)?;
+                if sources.value(row) != candidate.source {
+                    return Err(StorageUnavailable);
+                }
+                candidate.record = Some(records.value(row).to_owned());
+            }
+        }
         let texts = strings(&batch, "metadata_json")?;
         let connector = self.connector_arrays(&batch)?;
         // A row that several sub-queries select is read once: what is read here
@@ -535,6 +550,7 @@ impl PreparedReader {
         let mut hit_terms = Vec::new();
         for (index, hit) in selected.into_iter().enumerate() {
             let candidate = hit.candidate;
+            let record = candidate.record.ok_or(StorageUnavailable)?;
             let RowMetadata {
                 common: metadata,
                 revision,
@@ -560,12 +576,7 @@ impl PreparedReader {
             if let Some(text) = text
                 && (length != text.len() as u64
                     || revision
-                        != record_revision(
-                            &candidate.source,
-                            &candidate.root,
-                            &candidate.record,
-                            text,
-                        ))
+                        != record_revision(&candidate.source, &candidate.root, &record, text))
             {
                 return Err(PublicationRowsInvalid);
             }
@@ -617,7 +628,7 @@ impl PreparedReader {
                 query_index: hit.query_index,
                 source_id: candidate.source,
                 root_id: candidate.root,
-                record_id: candidate.record,
+                record_id: record,
                 revision,
                 source_uri: metadata.source_uri,
                 source_type: metadata.source_type,

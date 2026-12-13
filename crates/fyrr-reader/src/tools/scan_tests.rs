@@ -93,7 +93,7 @@ fn first(batches: &[RecordBatch], page_end: usize) -> Vec<(String, String)> {
     }
     page.kept
         .into_values()
-        .map(|hit| (hit.root.to_string(), hit.record.to_string()))
+        .map(|hit| (hit.root, hit.record.unwrap()))
         .collect()
 }
 

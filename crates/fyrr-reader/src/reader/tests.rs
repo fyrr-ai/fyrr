@@ -398,6 +398,36 @@ async fn a_lexical_tie_is_resolved_before_the_keys_are_read_once() {
         );
         assert_eq!(read.read_iops == 0, query == "absent");
         assert_eq!((searched, bound), (fetched, bound_hits), "{query}");
+
+        if matches!(query, "beacon" | "gamma") {
+            // Tied and untied pages in a batch share the same payload read.
+            let (page, _, _) = PreparedReader::lexical(
+                &dataset,
+                &eligible,
+                None,
+                query,
+                &text,
+                None,
+                LexicalTarget::Page {
+                    source: "source",
+                    limit: LIMIT,
+                    weight: 1.0,
+                },
+            )
+            .await
+            .unwrap();
+            let page_reads = store.io_stats_incremental();
+            assert_eq!(page.len(), found.len());
+            for (hit, expected) in page.iter().zip(&found) {
+                assert_eq!(hit.row_id, expected.row_id);
+                assert_eq!(hit.root, expected.root);
+                assert_eq!(hit.lexical, Some(expected.score));
+                assert!(hit.record.is_none(), "read the record with its payload");
+            }
+            // Lance can coalesce all three columns into one read on small files.
+            assert!(page_reads.read_iops <= once.read_iops);
+            assert!(page_reads.read_bytes <= once.read_bytes);
+        }
     }
 }
 
