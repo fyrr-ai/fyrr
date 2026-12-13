@@ -394,23 +394,21 @@ async fn mirror_population_crash_boundaries_recover_verified_bytes() {
     }
 }
 
-/// A sweep removes a checksum whose blob is not there, as a process that died
-/// between the two leaves it, and keeps the checksum of a pinned blob.
+/// A pin alone does not mean the blob is present. A sweep keeps the checksum
+/// only for the pinned file that survived an interrupted removal.
 #[tokio::test]
 async fn a_sweep_removes_a_checksum_left_without_its_blob() {
     let directory = temporary_directory("orphan-checksum");
     let source = Arc::new(object_store::memory::InMemory::new());
-    let files = numbered_files(&source, 1, 100).await;
+    let files = numbered_files(&source, 2, 100).await;
     let mirror = bound_mirror(&directory, 1000);
     let (mirror, _lease) = pinned(&mirror, &files).await;
-    mirror.prewarm(source.clone(), &files).await.unwrap();
-    let orphan = directory.join(format!("{}.checksum", "d".repeat(64)));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&orphan)
-        .unwrap();
+    mirror.prewarm(source, &files).await.unwrap();
+    let path = format!("dataset.lance/{}", files[0].path);
+    let blob = directory.join(mirror.blob_name("s3$bucket", &path).unwrap());
+    std::fs::remove_file(&blob).unwrap();
+    let orphan = blob.with_extension("checksum");
+    assert!(orphan.exists());
     mirror.evict_unpinned().await.unwrap();
     assert!(!orphan.exists());
     let kept: Vec<_> = std::fs::read_dir(&directory)

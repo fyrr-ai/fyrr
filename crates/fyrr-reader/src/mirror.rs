@@ -858,17 +858,18 @@ impl MirrorStore {
         .await
         .map_err(std::io::Error::other)
     }
-    fn live_files(&self) -> std::io::Result<std::collections::BTreeSet<String>> {
-        Ok(self.live_leases()?.0)
-    }
     /// The files pinned by live leases, and the leases that pin them.
-    fn live_leases(&self) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
+    /// Let a sweep keep the other validated names from this same walk.
+    fn live_leases(
+        &self,
+        mut visit: impl FnMut(std::ffi::OsString),
+    ) -> std::io::Result<(std::collections::BTreeSet<String>, Vec<PathBuf>)> {
         let mut live = std::collections::BTreeSet::new();
         let mut leases = Vec::new();
         for entry in std::fs::read_dir(&self.shared.directory)? {
             let entry = entry?;
             // A partial that a cancelled download removed may be gone by now.
-            let meta = match std::fs::symlink_metadata(entry.path()) {
+            let meta = match entry.metadata() {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -876,7 +877,9 @@ impl MirrorStore {
             if !Self::owned_private_file(&meta) {
                 return Err(std::io::Error::other("storage_unavailable"));
             }
-            if !Self::cache_name(&entry.file_name().to_string_lossy(), ".lease") {
+            let name = entry.file_name();
+            if !Self::cache_name(&name.to_string_lossy(), ".lease") {
+                visit(name);
                 continue;
             }
             let file = match Self::private_file(&entry.path(), false) {
@@ -1051,7 +1054,13 @@ impl MirrorStore {
     fn sweep_locked(&self, preserve_last_cache: bool) -> std::io::Result<()> {
         #[cfg(test)]
         self.shared.test.walk_hold.wait(false);
-        let allowed = self.live_files()?;
+        let mut files = std::collections::HashSet::new();
+        let (allowed, _) = self.live_leases(|name| {
+            // Cache names are ASCII. All entries still pass the ownership check.
+            if let Ok(name) = name.into_string() {
+                files.insert(name);
+            }
+        })?;
         crate::sync::lock(&self.shared.claims).retain(|name, _| allowed.contains(name));
         if preserve_last_cache && allowed.is_empty() {
             return Ok(());
@@ -1062,26 +1071,29 @@ impl MirrorStore {
         });
         let mut expired = std::collections::BTreeSet::new();
         let mut expired_pages = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(&self.shared.directory)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if (Self::cache_name(&name, ".sparse") || Self::cache_name(&name, ".map"))
+        for name in &files {
+            let path = || self.shared.directory.join(name);
+            if (Self::cache_name(name, ".sparse") || Self::cache_name(name, ".map"))
                 && !allowed.contains(&format!("{}.blob", &name[..64]))
             {
-                expired_pages.insert(entry.path().with_extension("blob"));
+                expired_pages.insert(path().with_extension("blob"));
             }
             // A per-object lock protects active downloads outside the global lock.
-            if Self::cache_name(&name, ".partial") {
-                Self::remove_idle_partial(&entry.path())?;
+            if Self::cache_name(name, ".partial") {
+                Self::remove_idle_partial(&path())?;
             }
-            if Self::cache_name(&name, ".download") {
-                Self::remove_idle_download(&entry.path())?;
+            if Self::cache_name(name, ".download") {
+                Self::remove_idle_download(&path())?;
             }
-            if Self::cache_name(&name, ".checksum") || Self::cache_name(&name, ".proof") {
-                Self::remove_orphan(&entry.path())?;
+            // Blob publication and eviction hold the same locks. Recheck a
+            // missing blob on disk before removing either sidecar.
+            if (Self::cache_name(name, ".checksum") || Self::cache_name(name, ".proof"))
+                && !files.contains(&format!("{}.blob", &name[..64]))
+            {
+                Self::remove_orphan(&path())?;
             }
-            if Self::cache_name(&name, ".blob") && !allowed.contains(&name) {
-                expired.insert(entry.path());
+            if Self::cache_name(name, ".blob") && !allowed.contains(name) {
+                expired.insert(path());
             }
         }
         for file in expired {
