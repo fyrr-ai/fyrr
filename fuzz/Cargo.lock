@@ -2606,6 +2606,7 @@ dependencies = [
  "jsonwebtoken",
  "lance",
  "lance-core",
+ "lance-datafusion",
  "lance-index",
  "lance-io",
  "lance-linalg",
