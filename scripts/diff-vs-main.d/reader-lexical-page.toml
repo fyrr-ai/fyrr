@@ -73,6 +73,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "rank the admitted hits under a broad scalar filter"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "čaj", filter = { field = "source_id", op = "eq", value = "_api" }, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "fetch by URI"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/fetch", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { uri = " a " } }
 snapshot = false

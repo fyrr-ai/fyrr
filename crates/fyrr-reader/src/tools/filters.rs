@@ -5,6 +5,14 @@ use arrow_schema::SortOptions;
 use fyrr_core::attributes::{AttributeSchema, AttributeType, parse_datetime, parse_uuid};
 use fyrr_core::limits::mcp::{MAX_REGEX_BYTES, MAX_REGEX_PROGRAM_BYTES};
 use lance::dataset::scanner::ColumnOrdering;
+use lance::deps::datafusion::physical_plan::execution_plan::{
+    ChildrenPropertiesMode, ReplaceChildrenOptions,
+};
+use lance::io::exec::{
+    filtered_read::{EvaluatedIndex, FilteredReadExec},
+    scalar_index::ScalarIndexExec,
+};
+use lance_datafusion::exec::{RecordBatchExec, execute_plan};
 use lance_index::scalar::{
     FullTextSearchQuery,
     inverted::query::{FtsQuery, MatchQuery, Operator, PhraseQuery},
@@ -427,6 +435,43 @@ impl PreparedReader {
             .stage_us
             .insert("total".into(), micros(start.elapsed()));
     }
+    /// Keep the exact, physical matches of live fragments as bitmaps. A
+    /// complement, a whole fragment or a result needing refinement stays
+    /// with Lance, which also handles coverage gaps and deletion vectors.
+    fn indexed_rows(
+        dataset: &lance::Dataset,
+        index: &EvaluatedIndex,
+    ) -> Option<(RowAddrTreeMap, u64)> {
+        let result = index.index_result();
+        if !result.is_exact()
+            || !dataset
+                .fragment_bitmap()
+                .is_subset(index.applicable_fragments())
+        {
+            return None;
+        }
+        let matches = result.upper.allow_list()?;
+        let mut allowed = RowAddrTreeMap::new();
+        let mut count = 0;
+        for fragment in dataset.iter_fragments() {
+            let id = u32::try_from(fragment.id).ok()?;
+            if matches.get(&id).is_none() {
+                continue;
+            }
+            let bitmap = matches.get_fragment_bitmap(id)?;
+            if bitmap.is_empty() {
+                continue;
+            }
+            let size = fragment.physical_rows?;
+            if bitmap.max().is_some_and(|offset| offset as usize >= size) {
+                return None;
+            }
+            count += bitmap.len();
+            allowed.insert_bitmap(id, bitmap.clone());
+        }
+        Some((allowed, count))
+    }
+
     /// The rows of `dataset` that satisfy `predicate`, which is the admission
     /// predicate and the request filter. The scan carries no row mask, so
     /// Lance answers both sides from their scalar indexes; an external mask
@@ -441,11 +486,46 @@ impl PreparedReader {
     ) -> Result<RowAddrTreeMap> {
         let started = Instant::now();
         let scan = Self::filter_scan(dataset, predicate)?;
-        let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
-        let mut stream = scan
-            .try_into_stream()
+        let mut plan = scan
+            .create_plan()
             .await
             .map_err(|_| Self::scan_failed(&scan))?;
+        if let Some(read) = plan.downcast_ref::<FilteredReadExec>()
+            && read.options().refine_filter.is_none()
+            && read.options().overlay_block.is_none()
+            && let Some(input) = read.index_input()
+            && let Some(scalar) = input.downcast_ref::<ScalarIndexExec>()
+            && !scalar.expr().needs_recheck()
+            && !dataset.manifest().uses_stable_row_ids()
+            && dataset.iter_fragments().all(|f| f.deletion_file.is_none())
+        {
+            // ScalarIndexExec emits one batch. Keep it for the same read if
+            // the index covers only part of this publication.
+            let mut stream = input
+                .execute(0, Arc::default())
+                .map_err(|_| StorageUnavailable)?;
+            let batch = stream
+                .try_next()
+                .await
+                .map_err(|_| StorageUnavailable)?
+                .ok_or(StorageUnavailable)?;
+            let index = EvaluatedIndex::try_from_arrow(&batch).map_err(|_| StorageUnavailable)?;
+            if let Some((allowed, count)) = Self::indexed_rows(dataset, &index) {
+                if !admitted.selects_all(&allowed) {
+                    return Err(AuthorizationUnavailable);
+                }
+                Self::mask_measured("filter", started, count);
+                return Ok(allowed);
+            }
+            plan = plan
+                .replace_children(
+                    vec![Arc::new(RecordBatchExec::new(batch))],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .map_err(|_| StorageUnavailable)?;
+        }
+        let (mut allowed, mut scanned) = (RowAddrTreeMap::new(), 0u64);
+        let mut stream = execute_plan(plan, Default::default()).map_err(|_| StorageUnavailable)?;
         while let Some(batch) = stream.try_next().await.map_err(|_| StorageUnavailable)? {
             let batch = ids(&batch)?.values();
             scanned += batch.len() as u64;
