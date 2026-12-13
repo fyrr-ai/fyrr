@@ -165,8 +165,11 @@ impl PreparedReader {
         let filter_counters = self.mirror.counters();
         let present =
             self.present_vector(args.search.vector_attribute.as_deref(), args.has_text())?;
-        self.apply_filters(args.search.filter_tree().as_ref(), present)
-            .await?;
+        self.apply_filters(
+            args.search.filter_tree().as_ref().map(ComposedFilter::tree),
+            present,
+        )
+        .await?;
         self.apply_contains(
             args.members.contains.as_deref(),
             args.search.phrase.as_ref(),
@@ -360,6 +363,7 @@ impl PreparedReader {
             .search
             .filter_tree()
             .as_ref()
+            .map(ComposedFilter::tree)
             .map(compile)
             .transpose()?;
         let filters = subs

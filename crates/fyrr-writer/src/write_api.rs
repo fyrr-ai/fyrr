@@ -1023,7 +1023,7 @@ mod tests {
             upserts: vec![row("a")],
             deletes: vec!["b".into()],
             patches: vec![row("c")],
-            conditions: BTreeMap::from([("a".into(), filter.clone())]),
+            conditions: BTreeMap::from([("a".into(), filter.clone().into())]),
             delete_where: Some(filter.clone()),
             patch_where: Some(PatchWhere {
                 filter,

@@ -16,7 +16,10 @@ async fn filtered_dense(
     let args: QueryRequest = serde_json::from_value(args).unwrap();
     let (_, _, mut telemetry, _pin) = reader.request_prologue(true).await.unwrap();
     reader
-        .apply_filters(args.search.filter_tree().as_ref(), None)
+        .apply_filters(
+            args.search.filter_tree().as_ref().map(ComposedFilter::tree),
+            None,
+        )
         .await
         .unwrap();
     reader.route().await.unwrap();
