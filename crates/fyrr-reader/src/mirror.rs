@@ -76,6 +76,7 @@ struct MirrorTestHooks {
     room_probes: Arc<RoomProbes>,
     /// Holds the next write of a download until released, for tests.
     write_hold: Arc<WriteHold>,
+    writeback: Arc<WriteHold>,
     /// Holds the next sweep or eviction walk of the directory, for tests.
     walk_hold: Arc<WriteHold>,
     /// Makes reading a checksum proof fail, for tests.
@@ -145,11 +146,16 @@ impl WriteHold {
         if self.publication.load(Ordering::SeqCst) != publication {
             return;
         }
+        let _ = self.wait_for_release();
+    }
+
+    fn wait_for_release(&self) -> std::io::Result<()> {
         let release = crate::sync::lock(&self.release).take();
         if let Some(release) = release {
             self.entered.store(true, Ordering::SeqCst);
-            let _ = release.recv();
+            release.recv().map_err(std::io::Error::other)?;
         }
+        Ok(())
     }
 }
 
@@ -1488,7 +1494,9 @@ impl MirrorStore {
     /// are filled at once. While a request holds a pin of this mirror, no
     /// download of a missing file starts: the request reads in pages, and
     /// warming stops with `Busy` once its in-flight fills finish, to run again
-    /// later. The first failure stops new fills and in-flight fills finish. Fills reserve their bytes
+    /// later. New downloads of at least 1 MiB keep their slot through local
+    /// writeback, after publication. The first failure stops new fills and
+    /// in-flight fills finish. Fills reserve their bytes
     /// in the order their responses arrive, so under a tight budget a later
     /// file can take the room of an earlier one: a capacity failure may then
     /// be a consequence of another failure in the same batch. A failure other

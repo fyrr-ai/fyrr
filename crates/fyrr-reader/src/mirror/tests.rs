@@ -461,6 +461,58 @@ async fn a_download_writes_off_the_runtime() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[tokio::test]
+async fn only_background_downloads_wait_for_writeback_after_publication() {
+    let directory = temporary_directory("warm-writeback");
+    let source = Arc::new(object_store::memory::InMemory::new());
+    let files = numbered_files(&source, 3, 1 << 20).await;
+    let (mirror, _lease) = pinned(&bound_mirror(&directory, 4 << 20), &files).await;
+    let hold = &mirror.shared.test.writeback;
+    // A request-time fill must ignore a writeback fault.
+    *crate::sync::lock(&hold.release) = Some(std::sync::mpsc::channel().1);
+    mirror
+        .prewarm_if_room(source.clone(), &files[..1])
+        .await
+        .unwrap();
+    assert!(!hold.entered.load(Ordering::SeqCst));
+
+    for (index, file) in files.iter().enumerate().skip(1) {
+        let (release, held) = std::sync::mpsc::channel();
+        *crate::sync::lock(&hold.release) = Some(held);
+        hold.entered.store(false, Ordering::SeqCst);
+        let fill = tokio::spawn({
+            let (mirror, source, file) = (mirror.clone(), source.clone(), file.clone());
+            async move { mirror.prewarm(source, &[file]).await }
+        });
+        while !hold.entered.load(Ordering::SeqCst) {
+            assert!(!fill.is_finished(), "warming skipped writeback");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(mirror.shared.lock.try_lock().is_ok());
+        let store = mirror.wrap("s3$bucket", source.clone());
+        let path = Path::from(format!("dataset.lance/{}", file.path));
+        let name = mirror.blob_name("s3$bucket", path.as_ref()).unwrap();
+        assert!(!directory.join(name).with_extension("download").exists());
+        assert_eq!(
+            store.get_range(&path, 0..1).await.unwrap()[0],
+            u8::try_from(index).unwrap()
+        );
+        if index == 1 {
+            fill.abort();
+            assert!(fill.await.unwrap_err().is_cancelled());
+            release.send(()).unwrap();
+        } else {
+            drop(release);
+            assert_eq!(fill.await.unwrap(), Err(StorageUnavailable));
+        }
+    }
+    // The verified copies survive cancellation and failure without another GET.
+    *crate::sync::lock(&hold.release) = Some(std::sync::mpsc::channel().1);
+    mirror.prewarm(source, &files).await.unwrap();
+    assert_eq!(mirror.totals().requests, 3);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A mirror binds its dataset once (#1072): a later generation binds the
 /// same one again, and another dataset is refused without renaming the files
 /// the mirror holds.
