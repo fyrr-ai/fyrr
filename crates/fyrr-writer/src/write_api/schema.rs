@@ -229,7 +229,7 @@ pub(super) fn columns_unchanged(predicted: &[String], actual: &[String]) -> Resu
 
 #[derive(Clone, Debug)]
 pub(super) struct SchemaAccess {
-    pub(super) scheduler: Arc<crate::serve::scheduler::Scheduler>,
+    pub(super) scheduler: Arc<crate::scheduler::Scheduler>,
     pub(super) stop: tokio_util::sync::CancellationToken,
 }
 

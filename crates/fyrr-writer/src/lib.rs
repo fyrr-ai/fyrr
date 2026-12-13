@@ -51,6 +51,7 @@ pub mod prepare;
 mod providers;
 mod python;
 mod recovery;
+mod scheduler;
 mod scratch;
 mod serve;
 mod sidecars;
