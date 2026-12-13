@@ -31,11 +31,12 @@ const DUE_CONTENT_REQUESTS: [(&str, usize); 10] = [
 /// A sync of a source with nothing due, which is what a writer service's idle
 /// wake of the source runs, reads the head and the policy once, not once per
 /// helper of each kind. One due content kind with no pending envelope stays
-/// within what was measured.
+/// within what was measured. The first kind a worker reads runs in the host
+/// that discovered its provider, and every other kind in one of its own.
 #[tokio::test]
 #[ignore = "real worker and local storage; scripts/ci"]
 async fn a_sync_worker_stays_within_its_storage_request_budget() {
-    use super::hosts::worker_command;
+    use super::hosts::{earlier_release, worker_command};
     use super::incremental_source::{fixture, publish_initial};
     let (worker, commit, root) = fixture();
     publish_initial(&worker, &commit, &root);
@@ -48,7 +49,12 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
     let seen = Seen::default();
     let text = unrenewed(&worker);
     let (observed, stop, _observer) = behind(root.join("observed.toml"), &text, seen.hook());
+    // Every provider host appends a line as it starts.
+    let log = root.join("hosts.log");
+    let logged = earlier_release(&worker, &format!("open({log:?}, 'a').write('host\\n')"));
+    let started = || std::fs::read_to_string(&log).unwrap().lines().count();
     let output = worker_command(&observed)
+        .env("PYTHONPATH", &logged)
         .args(["writer", "sync", "incremental", "--due"])
         .output()
         .unwrap();
@@ -85,8 +91,12 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
             .collect::<Vec<_>>(),
         "{report}"
     );
+    // The command's inventory worker, a metadata worker for each of the two
+    // providers the configuration names, then the source's worker.
+    assert_eq!(started(), 4);
     let mark = seen.len();
     let output = worker_command(&observed)
+        .env("PYTHONPATH", &logged)
         .args(["writer", "sync", "incremental", "--kind", "content"])
         .output()
         .unwrap();
@@ -96,6 +106,15 @@ async fn a_sync_worker_stays_within_its_storage_request_budget() {
         &seen.all(mark),
         &DUE_CONTENT_REQUESTS,
     );
+    assert_eq!(started(), 4 + 4, "one due kind reads in the discovery host");
+    let output = worker_command(&observed)
+        .env("PYTHONPATH", &logged)
+        .args(["writer", "sync", "incremental"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", super::report(&output));
+    // Reconcile, not asked for by name, is not due: three kinds are read.
+    assert_eq!(started(), 8 + 6, "one host for each kind that is read");
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_dir_all(root).unwrap();
 }

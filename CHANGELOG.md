@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- A source's sync worker starts one Python process less when a kind is due: the
+  process that discovers the provider also runs the first kind it reads. Every
+  other kind still runs in a process of its own.
 - Writes refuse `datetime` attributes with a leap second or a year outside
   0000–9999 in UTC, as filters do. The writer checks stored reconcile listings
   against the connector's ID and count limits before applying deletes.

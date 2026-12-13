@@ -1,0 +1,34 @@
+# A writer service starts its sources' workers, whose first kind reads in the
+# host that discovered the provider (#1101). What they publish, rights
+# included, must be main's.
+
+# When each worker and each commit round runs is timing: how many publications
+# the three sources end in and which requests they make are not compared here
+# (the sync scenarios compare a sync's requests).
+[fixture]
+documents = 2
+append = "\n[writer.commit]\ncoalescing_timer = '2s'\n[writer.serve]\nmetrics_listen = '127.0.0.1:{port}'\n"
+
+[[step]]
+name = "start the writer"
+input = { epoch = 1, content = [[
+  { id = "a", revision = "r1", texts = ["fixture document 0"] },
+  { id = "b", revision = "r1", texts = ["fixture document 1"] },
+]] }
+background = "writer"
+run = ["writer", "serve", "--jobs", "1"]
+ready = "/metrics"
+snapshot = false
+
+[[step]]
+name = "its sources are read and published"
+sleep = 30
+requests = false
+snapshot_parts = ["rows"]
+
+[[step]]
+name = "stop the writer"
+stop = "writer"
+requests = false
+snapshot = false
+ignore_messages = ["^writer_service event=", "^commit"]

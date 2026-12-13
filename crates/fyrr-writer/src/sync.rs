@@ -672,25 +672,20 @@ async fn sync_source(
         };
     };
     let limits = Limits::for_source(config, source);
-    // The discovery host ends with this call, before any kind starts its own:
-    // at most one Python process per worker runs at a time.
-    let checked = python::with_host(credentials, async |host| {
-        python::checked_provider(host, index, source)
-            .await
-            .map(drop)
-    })
-    .await;
-    if checked.is_err() {
+    // The discovery host runs the first kind: at most one Python process per
+    // worker runs at a time.
+    let Ok((host, _)) = python::checked_host(credentials, index, source).await else {
         return SourceReport {
             kinds: Vec::new(),
             error: Some(Diagnostic::InvalidSource),
         };
-    }
+    };
+    let mut spare = Some(host);
     let source_json = source_json(source, limits);
     let mut reports = Vec::with_capacity(kinds.len());
     for &kind in kinds {
         let mut checker = BatchChecker::new(&source.id, kind, limits, None);
-        let error = python::run_kind(credentials, &source_json, kind, &mut checker)
+        let error = python::run_kind(&mut spare, credentials, &source_json, kind, &mut checker)
             .await
             .err();
         reports.push(KindReport {
