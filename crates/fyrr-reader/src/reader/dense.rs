@@ -571,6 +571,7 @@ impl PreparedReader {
         shortlist: usize,
         telemetry: &mut Telemetry,
     ) -> Result<DenseRefinement> {
+        const BATCH: usize = 128;
         let tie_bound = k * RESCORE_MAXIMUM;
 
         let sparse_start = Instant::now();
@@ -582,23 +583,39 @@ impl PreparedReader {
             .filter(|id| self.selected_rows().selected(*id))
             .collect();
         self.authorization()?;
-        let mut scan = self.dataset.scan();
-        scan.project(&["vector"]).map_err(|_| PublicationInvalid)?;
-        scan.with_row_id()
-            .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
-                admitted,
-            )));
-        // Lance consolidates sparse reads across fragments. Let the next batch
-        // arrive while the current one is scored. Keep only IDs and distances
-        // across batches, including any ties at the global cutoff.
+        // A sparse Lance scan delivers batches in order. On fragmented tables
+        // let other fragments progress while one stream waits for its next
+        // batch. Keep each fragment in one scan and share the decode budget.
+        let manifest = self.dataset.manifest();
+        let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
+        let width = if manifest.uses_stable_row_ids() || admitted.len() > tie_bound {
+            1
+        } else {
+            (admitted.len().min(manifest.fragments.len()) / BATCH).clamp(1, threads.min(4))
+        };
+        let mut masks = vec![RowAddrTreeMap::new(); width];
+        for id in admitted {
+            let fragment = lance_core::utils::address::RowAddress::from(id).fragment_id();
+            masks[fragment as usize % width].insert(id);
+        }
+        let streams = futures::future::try_join_all(masks.into_iter().map(|mask| async move {
+            let mut scan = self.dataset.scan();
+            scan.project(&["vector"]).map_err(|_| PublicationInvalid)?;
+            scan.with_row_id()
+                .with_row_id_prefilter(RowAddrMask::from_allowed(mask))
+                .batch_size(BATCH)
+                .batch_readahead(threads / width)
+                .try_into_stream()
+                .await
+                .map_err(|_| StorageUnavailable)
+        }))
+        .await?;
+        // Keep one scoring window and one global cutoff, including ties,
+        // regardless of the order in which the streams return rows.
         let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
         let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
         let mut read_us = 0;
-        let mut batches = scan
-            .batch_size(128)
-            .try_into_stream()
-            .await
-            .map_err(|_| StorageUnavailable)?
+        let mut batches = futures::stream::select_all(streams)
             .map_ok(|batch| {
                 read_us = micros(sparse_start.elapsed());
                 let key = key.clone();
