@@ -1,5 +1,7 @@
 //! Namespace coordination through the existing head lease and conditional writes.
 
+mod step;
+
 use crate::telemetry::{self, HeadWriteStage};
 use crate::{Result, WriterError};
 use chrono::{DateTime, Utc};
@@ -12,6 +14,7 @@ use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 use std::sync::Arc;
 use std::time::Duration;
+pub(crate) use step::within_step;
 // The time of the last renewal is the runtime's, which a test can pause.
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -514,7 +517,7 @@ impl LeaseGuard {
         // Enter the uncancellable critical section immediately before the head
         // CAS write so slow flushes or lock waits past a maintenance step
         // deadline can still cancel without starting a late CAS.
-        let _publishing = crate::maintenance::enter_critical()?;
+        let _publishing = step::enter_critical()?;
         self.write(&mut state, head, HeadWriteStage::Publish)
             .await?;
         state.published = true;
