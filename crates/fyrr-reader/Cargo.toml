@@ -34,6 +34,7 @@ async-trait.workspace = true
 futures.workspace = true
 lance-index.workspace = true
 lance-core.workspace = true
+lance-datafusion.workspace = true
 lance-table.workspace = true
 lance-io.workspace = true
 lance-linalg.workspace = true

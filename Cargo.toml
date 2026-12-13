@@ -68,6 +68,7 @@ object_store = { version = "0.14", features = ["aws"] }
 async-trait = "0.1"
 lance-index = { version = "=15.0.0", default-features = false }
 lance-core = { version = "=15.0.0", default-features = false }
+lance-datafusion = { version = "=15.0.0", default-features = false }
 lance-io = { version = "=15.0.0", default-features = false }
 # `fp16kernels`: SIMD kernels for `f16` distances, where IVF training and re-encoding spend
 # most of their time (#319). Lance picks the kernel at run time. Needs a C compiler with

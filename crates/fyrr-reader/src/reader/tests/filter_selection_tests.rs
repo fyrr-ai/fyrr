@@ -537,6 +537,34 @@ async fn selection_reads_the_scalar_indexes_and_not_the_admitted_rows() {
         "the scan emits the matches only and reads no data page: {analysis}"
     );
 
+    // The same broad filter on an indexed publication, an unindexed
+    // append and a deletion must agree with the masked data scan.
+    let (_tail, changed) = fixture("partial", true).await;
+    let appended = changed
+        .checkout_version(changed.version().version - 1)
+        .await
+        .unwrap();
+    let indexed = changed
+        .checkout_version(changed.version().version - 2)
+        .await
+        .unwrap();
+    let broad = format!("({admission_predicate}) AND (source_id IN ('s0','s1'))");
+    for version in [&indexed, &appended, &changed] {
+        let grant = admission(version, &admission_predicate, &hidden).await;
+        let expected = oracle(version, &broad, &grant).await;
+        let actual = PreparedReader::filter_rows(version, &broad, &grant)
+            .await
+            .unwrap();
+        assert_eq!(rows_of(&actual), rows_of(&expected));
+        let denied = RowAddrMask::from_block(rows_of(&expected)[..1].iter().copied().collect());
+        assert_eq!(
+            PreparedReader::filter_rows(version, &broad, &denied)
+                .await
+                .unwrap_err(),
+            AuthorizationUnavailable,
+        );
+    }
+
     let masked = masked_scan(&dataset, &predicate, &eligible);
     let plan = masked.explain_plan(true).await.unwrap();
     assert!(!plan.contains("ScalarIndexQuery"), "{plan}");
