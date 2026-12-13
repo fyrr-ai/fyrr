@@ -1,10 +1,27 @@
+#[cfg(test)]
+use super::namespace;
 use super::namespace::new_head;
-use super::publication::write_manifest;
-use super::*;
+use super::publication::{PublishOptions, write_manifest};
+use super::{configured_identity, rewritable_policy};
 use crate::io::remove;
 use crate::lease::rewritten;
-use fyrr_core::config::{StorageBackend, StorageConfig};
-use fyrr_core::connector::CursorState;
+use crate::prepare::{put_immutable, store_params};
+use crate::{Result, WriterError};
+use futures::TryStreamExt;
+use fyrr_core::config::{Config, StorageBackend, StorageConfig};
+use fyrr_core::connector::{CursorState, SyncKind};
+#[cfg(test)]
+use fyrr_core::identity::Recovery;
+use fyrr_core::identity::{
+    IDENTITY_CONTRACT_VERSION, IdentityArtifact, IdentityInput, IdentityInputKind,
+};
+use fyrr_core::publication::{CommitLineage, ContentManifest, Lease, PolicyArtifact, ServingHead};
+use fyrr_core::write_contract;
+use fyrr_reader::storage::{dataset_uri, hash_principal, namespace_store};
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 mod inputs;
 
