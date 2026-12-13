@@ -135,7 +135,7 @@ class Comparison(TypedDict):
     """
     field: str
     op: Op
-    value: Any
+    value: FilterValue
 
 
 class Phrase(TypedDict):
@@ -376,7 +376,7 @@ class WriteRequest(TypedDict):
     """IDs to delete."""
     patches: NotRequired[list[WriteRow]]
     """Rows that write some attributes of a document that exists."""
-    conditions: NotRequired[dict[str, Filter]]
+    conditions: NotRequired[dict[str, WriteCondition]]
     """From an id of the request to the filter that the stored document with
     that id must meet for the change to apply. Needs the `admin` role.
     """
@@ -395,6 +395,28 @@ class PatchWhere(TypedDict):
     filter: Filter
     set: dict[str, Any]
     """A patch row without its `id`: attributes and `readers`, never a text."""
+
+
+class RowReference(TypedDict):
+    row: str
+
+
+class WriteComparison(TypedDict):
+    """A field compared with a value; `in` and `not_in` take an array of values.
+    The reader checks the field and the value against the namespace's schema.
+    """
+    field: str
+    op: Op
+    value: FilterValue | RowReference
+
+
+WriteConditionAnd = TypedDict("WriteConditionAnd", {"and": "list[WriteCondition]"})
+
+
+WriteConditionOr = TypedDict("WriteConditionOr", {"or": "list[WriteCondition]"})
+
+
+WriteConditionNot = TypedDict("WriteConditionNot", {"not": "WriteCondition"})
 
 
 class NamespaceList(TypedDict):
@@ -870,6 +892,16 @@ AggregateOp: TypeAlias = Literal["count", "sum", "avg", "min", "max"]
 
 # One row of `upserts` or `patches`.
 WriteRow: TypeAlias = dict[str, Any]
+
+
+FilterScalar: TypeAlias = str | bool | float | int | None
+
+
+FilterValue: TypeAlias = FilterScalar | list[FilterScalar]
+
+
+# A filter whose comparisons may refer to an incoming row attribute.
+WriteCondition: TypeAlias = WriteConditionAnd | WriteConditionOr | WriteConditionNot | WriteComparison
 
 
 # Fixed protocol identity recorded in persisted embedding settings.

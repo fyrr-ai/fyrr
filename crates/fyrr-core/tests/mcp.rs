@@ -832,7 +832,7 @@ fn accepted(name: &str, arguments: &Value) -> bool {
 /// Requests of the tool or JSON route `name` that together hold every bounded
 /// argument, in each mode that takes it.
 fn bound_examples(name: &str) -> Vec<Value> {
-    let filter = json!({"field": "f", "op": "eq", "value": "x"});
+    let filter = json!({"field": "f", "op": "in", "value": ["x"]});
     let search = [
         json!({"query": "q", "vector_attribute": "v", "text_hits": 1, "excerpt_chars": 1,
                "limit": 1, "sources": ["s"], "source_types": ["t"], "projects": ["p"],
@@ -853,7 +853,7 @@ fn bound_examples(name: &str) -> Vec<Value> {
         window
     };
     let (ending, around) = (with(json!({"end": 0})), with(json!({"context": 0})));
-    match name {
+    let mut examples = match name {
         "search" => search.to_vec(),
         "query" => [
             json!({"query": "q", "rerank": {"attribute": "a", "query": "r"},
@@ -886,7 +886,20 @@ fn bound_examples(name: &str) -> Vec<Value> {
                                    "group_by": ["g"], "filter": filter})],
         "recall" => vec![json!({"count": 1, "filter": filter})],
         other => panic!("{other}: no examples"),
+    };
+    // Probe the group bounds at the same positions as the comparison bounds.
+    for i in 0..examples.len() {
+        for path in ["/filter", "/sub_queries/0/filter"] {
+            if examples[i].pointer(path).is_some() {
+                for group in [json!({"and":[filter]}), json!({"or":[filter]})] {
+                    let mut example = examples[i].clone();
+                    *example.pointer_mut(path).unwrap() = group;
+                    examples.push(example);
+                }
+            }
+        }
     }
+    examples
 }
 
 /// Item `i` of a list made from `item`: a name that tells items apart ends in

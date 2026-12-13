@@ -132,7 +132,10 @@ class Generator {
           : isObject(member)
             ? this.inlineObject(member, context)
             : this.expression(member, context);
-      if (!types.includes(type)) types.push(type);
+      // JSON numbers and integers overlap. Keep the integer's bigint alternative.
+      for (const part of type === "number | bigint" ? ["number", "bigint"] : [type]) {
+        if (!types.includes(part)) types.push(part);
+      }
     }
     // `null` last, as the properties of the schema put it.
     return [...types.filter((type) => type !== "null"), ...types.filter((type) => type === "null")].join(" | ");

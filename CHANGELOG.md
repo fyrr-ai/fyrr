@@ -9,6 +9,9 @@ own `major.minor` versions (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Changed
 
+- OpenAPI and the Python and TypeScript clients now distinguish write
+  conditions from ordinary filters. Only a condition can use a row reference
+  such as `{"row":"price"}` in a comparison. The server already enforced this.
 - A source's sync worker starts one Python process less when a kind is due: the
   process that discovers the provider also runs the first kind it reads. Every
   other kind still runs in a process of its own.

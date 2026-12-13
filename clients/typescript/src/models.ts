@@ -154,7 +154,7 @@ export type Filter = FilterAnd | FilterOr | FilterNot | Comparison;
 export interface Comparison {
   field: string;
   op: Op;
-  value: unknown;
+  value: FilterValue;
 }
 
 /**
@@ -459,7 +459,7 @@ export interface WriteRequest {
    * From an id of the request to the filter that the stored document with
    * that id must meet for the change to apply. Needs the `admin` role.
    */
-  conditions?: Record<string, Filter>;
+  conditions?: Record<string, WriteCondition>;
   /**
    * Deletes every document that matches the filter, before the rest of the
    * request is applied. Needs the `admin` role.
@@ -489,6 +489,39 @@ export interface PatchWhere {
   /** A patch row without its `id`: attributes and `readers`, never a text. */
   set: Record<string, unknown>;
 }
+
+export type FilterScalar = string | boolean | number | bigint | null;
+
+export type FilterValue = FilterScalar | FilterScalar[];
+
+export interface RowReference {
+  row: string;
+}
+
+/**
+ * A field compared with a value; `in` and `not_in` take an array of values.
+ * The reader checks the field and the value against the namespace's schema.
+ */
+export interface WriteComparison {
+  field: string;
+  op: Op;
+  value: FilterValue | RowReference;
+}
+
+export interface WriteConditionAnd {
+  and: WriteCondition[];
+}
+
+export interface WriteConditionOr {
+  or: WriteCondition[];
+}
+
+export interface WriteConditionNot {
+  not: WriteCondition;
+}
+
+/** A filter whose comparisons may refer to an incoming row attribute. */
+export type WriteCondition = WriteConditionAnd | WriteConditionOr | WriteConditionNot | WriteComparison;
 
 /** What `GET /v1/namespaces` answers. */
 export interface NamespaceList {
