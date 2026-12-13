@@ -15,13 +15,16 @@ scripts/s3-fixture start && scripts/diff-vs-main --storage s3          # on the 
 It exits 1 on a difference that the scenario does not declare in `expect`, and on
 an event that never fired. `--keep` keeps the fixtures (under
 `/dev/shm/fyrr-dvm-<uid>/`), `--json FILE` writes every record, `--no-build` reuses
-the last binaries. A default run takes about 20 minutes, most of it the two
-builds.
+the last binaries. The runner builds the full binary for fixture setup and
+snapshots. It also builds the standalone reader if a selected step specifies
+`bin = "reader"`, including steps nested in storage changes, gates or events.
+It uses Cargo's integration test target to enable the test clock and storage
+diagnostics. It does not run the configuration test row.
 
 The base checkout is `target/diff-vs-main/base` (and `--head REV`'s is
-`target/diff-vs-main/head`), each with its own `target/` of several GB; mbx shares
-the compiled dependencies, so a rebuild there is quick. `target/diff-vs-main/bin`
-keeps links to the binaries of the revisions the last run used. Delete
+`target/diff-vs-main/head`), each with its own `target/` of several GB. mbx shares
+the compiled dependencies. `target/diff-vs-main/bin` keeps local copies of
+binaries built without the shared cache. Delete
 `target/diff-vs-main` to reclaim the space; it holds nothing else. Runs in one checkout
 take turns: they share its worktrees and binaries, so a second one waits for the
 first. Each run deletes only its own fixture directory under
@@ -31,14 +34,15 @@ first. Each run deletes only its own fixture directory under
 
 With `DIFF_VS_MAIN_BIN_CACHE=DIR` (for example `~/.cache/fyrr-dvm-bins`), every
 checkout on the host takes the binaries of a revision from `DIR/<full sha>/`, and
-only the first run that needs them builds them. A run builds a missing revision
-under that revision's lock, so another run of the same revision waits for that
-one build instead of building it again. Runs that use an entry share its lock
-and never wait for each other. Entries are read-only and appear whole.
+only the first run that needs a given variant builds it. A run builds missing
+variants under the revision's lock. Each binary appears whole and read-only,
+so an interrupted reader build leaves the full binary available. Runs that
+use an entry share its lock while comparing the two revisions.
 
 ```sh
 export DIFF_VS_MAIN_BIN_CACHE=~/.cache/fyrr-dvm-bins
-scripts/diff-vs-main --prebuild origin/main   # fill the cache for a revision, then exit
+scripts/diff-vs-main --prebuild origin/main   # cache both variants, then exit
+scripts/diff-vs-main --prebuild origin/main http-query  # only the full binary
 scripts/diff-vs-main --prune-cache            # prune it, then exit
 ```
 
@@ -46,8 +50,9 @@ A run ends by pruning the cache to the newest `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6)
 entries; an entry that a running scenario uses stays, whatever its age. An entry
 leaves whole too: it is renamed to `.<sha>.gone.*` first, so a pruner killed
 midway leaves no part of it under its SHA, and the next prune deletes the rest.
-`--no-build` fails on a revision the cache does not have. The cache must be
-outside `target/diff-vs-main`, whose cleanup would delete it. The
+`--no-build` fails if a required variant is missing. A fresh full-only build
+of the working tree drops its previous reader to avoid mixing builds.
+The cache must be outside `target/diff-vs-main`, whose cleanup would delete it. The
 working tree is never cached; it is built in its own `target/` as before.
 
 ## What it compares, per step

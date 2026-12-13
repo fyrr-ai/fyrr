@@ -4,8 +4,8 @@
     scripts/diff-vs-main [--base REV] [--head REV] [--storage local|s3] [--no-build]
                          [--keep] [--reproduce] [SCENARIO ...]
 
-Builds the writer and reader of `--base` (default `origin/main`) and of `--head`
-(default the working tree) with `scripts/ci`, then runs every scenario of
+Builds the binaries used by the selected scenarios for `--base` (default
+`origin/main`) and `--head` (default the working tree), then runs the scenarios of
 `scripts/diff-vs-main.d/` (or the named ones) on a fresh fixture for each.
 The base checkout (and `--head REV`) is a worktree under `target/diff-vs-main/`
 with its own `target/`: mbx shares the compiled dependencies between them, and
@@ -2237,6 +2237,27 @@ def self_test():
         failures.append(f"`want` judged {probe.unexpected}")
     if "self.check_exit(step, result)" not in inspect.getsource(Run.run_step):
         failures.append("run_step does not judge `want`")
+    # Only CLI steps select binaries. A request body can have a field called bin.
+    plain = {"step": [{"http": {"body": {"bin": "reader"}}}]}
+    reader = {"run": ["reader", "serve"], "bin": "reader"}
+    event = {"step": [{"events": [{"do": "run", "steps": [reader]}]}]}
+    if variants_for([plain]) != ("full",) or variants_for([plain, event]) != ("full", "reader"):
+        failures.append("wrong binaries selected for an HTTP body or nested reader")
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = BinCache(Path(tmp) / "cache")
+        built = []
+
+        def artifact(variant):
+            built.append(variant)
+            path = Path(tmp) / variant
+            path.write_text(variant)
+            return path
+
+        cache.binaries("abc", ("full",), artifact)
+        both = cache.binaries("abc", ("full", "reader"), artifact)
+        if built != ["full", "reader"] or any(path.read_text() != v for v, path in both.items()):
+            failures.append("adding a reader to the cache rebuilt or replaced the full binary")
+        cache.release()
     for failure in failures:
         print(f"self-test: {failure}")
     print(f"self-test: {'FAILED' if failures else 'passed'}")
@@ -2294,48 +2315,80 @@ def checkout(rev, name):
     return directory
 
 
-def build(directory, name, skip):
-    """`scripts/ci --row=config` builds every variant; keep a link to the
-    binaries so a later build of either checkout cannot swap them mid-run."""
+def variants_for(scenarios):
+    """Fixtures and snapshots use full. Only a step can select the standalone reader."""
+
+    def needs_reader(step):
+        if step.get("bin") == "reader":
+            return True
+        return any(
+            needs_reader(nested)
+            for changes in (
+                step.get("events", []),
+                step.get("storage", []),
+                step.get("gate", {}).get("storage", []),
+            )
+            for change in changes
+            for nested in change.get("steps", [])
+        )
+
+    if any(needs_reader(step) for scenario in scenarios for step in scenario.get("step", [])):
+        return ("full", "reader")
+    return ("full",)
+
+
+def build(directory, name, variant):
+    """Use the integration target for test-clock and test-store, as in scripts/ci-cases.
+    Save each variant before Cargo replaces target/debug/fyrr with the next one.
+    """
+    logs = WORK / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / f"build-{name}-{variant}.log"
+    log(f"{name}: building {variant} in {directory} (log: {path})")
+    command = 'source scripts/lib.sh; cargo test --locked --test integration --no-run "$@"'
+    args = ["mise", "exec", "--", "bash", "-c", command, "diff-vs-main"]
+    if variant == "reader":
+        args.extend(["-p", "fyrr", "--no-default-features"])
+    else:
+        args.append("--workspace")
+    environment = dict(os.environ)
+    environment.setdefault("MBX_CACHE_DIR", str(Path.home() / ".cache/fyrr-mbx"))
+    with path.open("w") as output:
+        status = subprocess.run(
+            args, cwd=directory, env=environment, stdout=output, stderr=subprocess.STDOUT
+        ).returncode
+    if status:
+        die(f"the {variant} build of {name} failed; see {path}")
+    return directory / "target/debug/fyrr"
+
+
+def binaries(directory, name, variants, cache, skip):
+    if cache is not None:
+        sha = git("rev-parse", "HEAD", cwd=directory)
+        return cache.binaries(sha, variants, None if skip else lambda v: build(directory, name, v))
+
     destination = WORK / "bin" / name
+    bins = {v: destination / v for v in variants}
     if not skip:
-        environment = dict(os.environ)
-        environment.setdefault("MBX_CACHE_DIR", str(Path.home() / ".cache/fyrr-mbx"))
-        environment["PATH"] = f"{Path.home() / '.cargo/bin'}:{environment['PATH']}"
-        logs = WORK / "logs"
-        logs.mkdir(parents=True, exist_ok=True)
-        log(f"{name}: building {directory} (log: {logs / f'build-{name}.log'})")
-        with open(logs / f"build-{name}.log", "w") as output:
-            status = subprocess.run(
-                ["mise", "exec", "--", "scripts/ci", "--row=config"],
-                cwd=directory,
-                env=environment,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-            ).returncode
-        if status != 0:
-            die(f"the build of {name} failed; see {logs / f'build-{name}.log'}")
         destination.mkdir(parents=True, exist_ok=True)
-        for variant in ("full", "reader"):
-            source, target = directory / "target/ci-build" / variant / "fyrr", destination / variant
-            target.unlink(missing_ok=True)
-            try:
-                os.link(source, target)
-            except OSError:
-                shutil.copy2(source, target)
-    bins = {variant: destination / variant for variant in ("full", "reader")}
+        if name == "worktree":
+            # A failed build must not leave --no-build a mix of old and new binaries.
+            for variant in ("full", "reader"):
+                (destination / variant).unlink(missing_ok=True)
+        for variant, target in bins.items():
+            source = build(directory, name, variant)
+            temporary = target.with_suffix(".tmp")
+            shutil.copy2(source, temporary)
+            temporary.replace(target)
     if not all(path.exists() for path in bins.values()):
         die(f"no binaries of {name}; run without --no-build")
     return bins
 
 
 class BinCache:
-    """Binaries of revisions shared by every checkout on the host
-    (`DIFF_VS_MAIN_BIN_CACHE`): `<sha>/full` and `<sha>/reader`, read-only,
-    moved into place whole. A run builds a revision only if no entry has it,
-    under the revision's lock, so two runs of one revision build it once. A run
-    holds that lock shared while it uses the entry, and pruning removes only
-    entries nobody holds, keeping the `DIFF_VS_MAIN_BIN_CACHE_KEEP` (6) newest."""
+    """Read-only binaries per revision. Build only missing variants, under the
+    revision's lock. Hold it shared while a pair of revisions is in use.
+    """
 
     def __init__(self, root):
         self.root = Path(root).expanduser().resolve()
@@ -2346,52 +2399,48 @@ class BinCache:
             die(f"DIFF_VS_MAIN_BIN_CACHE must be outside every target/diff-vs-main: {self.root}")
         self.root.mkdir(parents=True, exist_ok=True)
         self.keep = int(os.environ.get("DIFF_VS_MAIN_BIN_CACHE_KEEP", "6"))
-        self.held = []
-        self.entries = {}
+        self.held = {}
 
-    def binaries(self, sha, build):
-        """The entry of `sha`, built by `build()` if no entry has it. A reader
-        sees a complete entry under the SHA or none: entries are moved into
-        place whole and out of it whole."""
-        if sha in self.entries:
-            return self.entries[sha]
+    def release(self):
+        for lock in self.held.values():
+            lock.close()
+        self.held.clear()
+
+    def binaries(self, sha, variants, build):
         entry = self.root / sha
-        variants = {variant: entry / variant for variant in ("full", "reader")}
-        lock = open(self.root / f"{sha}.lock", "a+")  # noqa: SIM115 held for the run
+        bins = {variant: entry / variant for variant in variants}
+        if sha not in self.held:
+            self.held[sha] = open(self.root / f"{sha}.lock", "a+")  # noqa: SIM115
+        lock = self.held[sha]
         while True:
-            # Runs that only use an entry share its lock and never wait for
-            # each other.
             fcntl.flock(lock, fcntl.LOCK_SH)
-            if all(path.exists() for path in variants.values()):
-                log(f"{sha[:10]}: from the shared cache {self.root}")
+            if all(path.is_file() for path in bins.values()):
                 break
+            if build is None:
+                die(f"{sha[:10]} is missing a cached binary; run without --no-build")
             fcntl.flock(lock, fcntl.LOCK_UN)
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not all(path.exists() for path in variants.values()):
-                if entry.exists():
-                    # Only a writer that died mid-way, before entries moved whole, leaves this.
-                    self.discard(entry)
-                log(f"{sha[:10]}: not in the shared cache {self.root}")
-                self.store(entry, build())
+            for variant, path in bins.items():
+                if not path.is_file():
+                    self.store(entry, variant, build(variant))
             # Linux converts a lock by releasing it first: look again, shared.
             fcntl.flock(lock, fcntl.LOCK_UN)
         os.utime(entry)
-        self.held.append(lock)
-        self.entries[sha] = variants
-        return variants
+        log(f"{sha[:10]}: {', '.join(variants)} from the shared cache {self.root}")
+        return bins
 
-    def store(self, entry, built):
-        # A name of its own: a staged directory of a writer that died stays until a prune.
-        staged = Path(tempfile.mkdtemp(prefix=f".{entry.name}.staged.", dir=self.root))
-        for variant, source in built.items():
-            target = staged / variant
-            try:
-                os.link(source, target)
-            except OSError:
-                shutil.copy2(source, target)
+    def store(self, entry, variant, source):
+        # Stage each binary separately. An interrupted reader build leaves full usable.
+        with tempfile.TemporaryDirectory(prefix=f".{entry.name}.staged.", dir=self.root) as tmp:
+            target = Path(tmp) / variant
+            shutil.copy2(source, target)
             target.chmod(0o555)
-        staged.chmod(0o555)
-        os.rename(staged, entry)
+            entry.mkdir(exist_ok=True)
+            entry.chmod(0o755)
+            try:
+                target.replace(entry / variant)
+            finally:
+                entry.chmod(0o555)
 
     def prune(self):
         """Removes the entries beyond the newest `keep` that no run holds."""
@@ -2531,13 +2580,9 @@ def main():
         if cache is None:
             die("--prebuild fills the shared cache: set DIFF_VS_MAIN_BIN_CACHE")
         directory = checkout(arguments.prebuild, "base")
-        sha = git("rev-parse", "HEAD", cwd=directory)
-        if arguments.no_build:
-            cache.binaries(
-                sha, lambda: die(f"{sha[:10]} is not in the shared cache; run without --no-build")
-            )
-        else:
-            cache.binaries(sha, lambda: build(directory, describe(directory), False))
+        variants = variants_for(scenarios) if arguments.scenarios else ("full", "reader")
+        binaries(directory, describe(directory), variants, cache, arguments.no_build)
+        cache.release()
         cache.prune()
         return
     failed = False
@@ -2552,27 +2597,15 @@ def main():
     records = {}
     for (base_rev, head_rev), group in pairs.items():
         built = {}
+        variants = variants_for(group)
         for name, rev in (("base", base_rev), ("head", head_rev)):
             directory = checkout(rev, name)
             label = describe(directory)
-            if rev is not None and cache is not None:
-                sha = git("rev-parse", "HEAD", cwd=directory)
-                if arguments.no_build:
-                    bins = cache.binaries(
-                        sha,
-                        lambda sha=sha: die(
-                            f"{sha[:10]} is not in the shared cache; run without --no-build"
-                        ),
-                    )
-                else:
-                    bins = cache.binaries(
-                        sha,
-                        lambda directory=directory, label=label: build(directory, label, False),
-                    )
-            else:
-                kept = "worktree" if rev is None else label
+            kept = "worktree" if rev is None else label
+            shared_cache = cache if rev is not None else None
+            if shared_cache is None:
                 used.add(kept)
-                bins = build(directory, kept, arguments.no_build)
+            bins = binaries(directory, kept, variants, shared_cache, arguments.no_build)
             built[name] = {"checkout": directory, "bins": bins, "label": label}
         pair = f"base {built['base']['label']} vs head {built['head']['label']}"
         log(f"{pair}, {arguments.storage} storage")
@@ -2635,6 +2668,8 @@ def main():
                 else "no differences"
             )
             failed |= undeclared > 0 or bool(missing) or bool(unfired) or bool(unexpected)
+        if cache is not None:
+            cache.release()
     # Binaries of revisions this run did not use: each is about 1 GB. Shared
     # entries are pruned only by the cache, by age, never by a run.
     for old in (WORK / "bin").glob("*"):
