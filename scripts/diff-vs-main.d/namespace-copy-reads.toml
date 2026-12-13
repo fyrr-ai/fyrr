@@ -1,8 +1,8 @@
 # `writer namespace copy` (#756): the copy takes the partition count of each
 # vector segment from the source's manifest instead of opening the segment. Six
 # writes through the API with no maintenance leave a version of many files and
-# six vector segments. The copy's report, `writer status` and `writer verify` of
-# the copy must be main's; its requests differ only by the segment reads.
+# six vector segments. Check the copied rows, index inventory and request
+# totals, including the smaller layout of new API namespaces.
 
 [fixture]
 sources = false
@@ -135,3 +135,59 @@ why = "API rows pass directly to the committer without a temporary Lance file (#
 [[expect]]
 match = '^(write 5 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 9 -> 5|write 5 \| request PUT ok dataset\.lance/data/\{hex\}\.lance: 2 -> 1|write 5 \| requests by kind GET dataset\.lance: 51 -> 47|write 5 \| requests by kind PUT dataset\.lance: 28 -> 27)$'
 why = "API rows pass directly to the committer without a temporary Lance file (#1095)."
+
+[[expect]]
+match = '^(?:write [0-5]|copy) \| request (?:GET ok|PUT ok|HEAD ok|HEAD not_found) (?:copy:)?dataset\.lance/(?:_versions/\d+\.manifest|_transactions/\d+-\{uuid\}\.txn): \d+ -> \d+$'
+why = "Omitting two index builds shifts subsequent Lance versions by two. Method totals are checked separately."
+
+[[expect]]
+match = '^write 0 \| request (?:(?:GET|PUT) ok dataset\.lance/_versions/latest_version_hint\.json: 14 -> 12|HEAD not_found dataset\.lance/_versions/\{hex\}\.manifest: 27 -> 23)$'
+why = "Two fewer index commits probe and update the latest version less often."
+
+[[expect]]
+match = '^write [0-5] \| request (?:GET|PUT) ok dataset\.lance/_indices/\{uuid\}/page_(?:data|lookup)\.lance: 4 -> 2$'
+why = "API documents use the root B-tree for record and URI lookups."
+
+[[expect]]
+match = '^write 0 \| requests by kind (?:GET dataset\.lance: 67 -> 59|HEAD dataset\.lance: 69 -> 59|PUT dataset\.lance: 63 -> 53)$'
+why = "The initial publication builds two fewer B-trees."
+
+[[expect]]
+match = '^write [1-5] \| requests by kind PUT dataset\.lance: 27 -> 23$'
+why = "Four fewer page writes on each append."
+
+[[expect]]
+match = '^(?:write 1 \| requests by kind GET dataset\.lance: 39 -> 37|write 2 \| requests by kind GET dataset\.lance: 46 -> 43|write 3 \| requests by kind GET dataset\.lance: 43 -> 41|write 4 \| requests by kind GET dataset\.lance: 45 -> 43|write 5 \| requests by kind GET dataset\.lance: 47 -> 45)$'
+why = "Each append skips two lookup reads. The merge on write 2 saves another data read."
+
+[[expect]]
+match = '^write 2 \| request GET ok dataset\.lance/data/\{hex\}\.lance: 10 -> 9$'
+why = "Merging the first small fragments reads the data file once less."
+
+[[expect]]
+match = '^stop the writer \| state\.(?:head\.content\.lance_version: 24 -> 22|status\.index_segments\.(?:record_id|source_uri)_idx: 5 -> -)$'
+why = "The five fragments have no record or URI segments."
+
+[[expect]]
+match = '^copy \| request (?:(?:(?:GET|HEAD) ok dataset|PUT ok copy:dataset)\.lance/_indices/\{uuid\}/page_(?:data|lookup)\.lance: 20 -> 10|HEAD ok copy:dataset\.lance/_indices/\{uuid\}/page_(?:data|lookup)\.lance: 40 -> 20|LIST ok dataset\.lance/_indices/\{uuid\}: 60 -> 50)$'
+why = "Skipping ten segments saves copying and verifying twenty files."
+
+[[expect]]
+match = '^copy \| requests by kind (?:GET dataset\.lance: 112 -> 92|HEAD dataset\.lance: 113 -> 93|HEAD copy:dataset\.lance: 210 -> 170|LIST dataset\.lance: 60 -> 50|PUT copy:dataset\.lance: 108 -> 88)$'
+why = "The copy skips ten segments and twenty files."
+
+[[expect]]
+match = '^copy \| report\[0\]: \{"bytes": \d+, ("copied": true, "credentials_not_copied": 0), "files": 107, "lance_version": 24, (.*), "seconds": [\d.e-]+\} -> \{"bytes": \d+, \1, "files": 87, "lance_version": 22, \2, "seconds": [\d.e-]+\}$'
+why = "The copy publishes twenty fewer files at a version two lower. Bytes and duration vary between runs."
+
+[[expect]]
+match = '^status of the copy \| report\[0\]: (.*"readers_idx": 5, )"record_id_idx": 5, ("root_id_idx": 5, "source_id_idx": 5, "source_type_idx": 5, )"source_uri_idx": 5, ("updated_at_idx": 5, .*) -> \1\2\3$'
+why = "Only record and URI index segments disappear from the copy."
+
+[[expect]]
+match = '^verify the copy \| report\[0\]: \{"lance_version": 24, "rows": 6, "verified": true\} -> \{"lance_version": 22, "rows": 6, "verified": true\}$'
+why = "All six rows still verify at the new version."
+
+[[expect]]
+match = '^stop the writer \| state\.history: \["#1 v14 rows=1 files=23 deletions=0 ", "#2 v16 rows=2 files=44 deletions=0 ", "#3 v18 rows=3 files=44 deletions=0 ", "#4 v20 rows=4 files=65 deletions=0 ", "#5 v22 rows=5 files=86 deletions=0 ", "#6 v24 rows=6 files=107 deletions=0 "\] -> \["#1 v12 rows=1 files=19 deletions=0 ", "#2 v14 rows=2 files=36 deletions=0 ", "#3 v16 rows=3 files=36 deletions=0 ", "#4 v18 rows=4 files=53 deletions=0 ", "#5 v20 rows=5 files=70 deletions=0 ", "#6 v22 rows=6 files=87 deletions=0 "\]$'
+why = "Same rows and deletions with two fewer initial versions and four fewer files per indexed fragment."
