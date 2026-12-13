@@ -106,12 +106,17 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     let page = ask(&cold, query.clone()).await;
     assert_eq!(roots(&page), expected[..5]);
     query["query_attributes"] = json!([{"attribute":"searchable_text"}]);
+    let named = ask(&cold, query.clone()).await;
+    // A cap that admits the whole page keeps the full ranking as an oracle.
+    query["caps"] = json!([{"attribute":"source_type","max":5}]);
     let full = ask(&cold, query).await;
-    assert_eq!(page.1["hits"], full.1["hits"]);
-    assert_eq!(
-        page.1["metadata"]["telemetry"]["lexical_candidates_fetched"],
-        201
-    );
+    for answer in [&page, &named] {
+        assert_eq!(answer.1["hits"], full.1["hits"]);
+        assert_eq!(
+            answer.1["metadata"]["telemetry"]["lexical_candidates_fetched"],
+            201
+        );
+    }
     drop(cold);
     let reader = warm_reader(&config, &root, 16).await;
     let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;

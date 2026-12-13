@@ -536,9 +536,13 @@ impl PreparedReader {
     /// The terms of `queries` that take edits are bounded, over all attributes.
     pub(super) fn text_match(&self, args: &QueryRequest, queries: &[&str]) -> Result<TextMatch> {
         let mut attributes = Vec::new();
-        for named in args.members.query_attributes.iter().flatten() {
+        let fields = args.members.query_attributes.as_deref().unwrap_or_default();
+        for named in fields {
             if named.attribute != TextMatch::TEXT {
                 self.check_full_text(&named.attribute)?;
+            } else if fields.len() == 1 && named.weight() == 1.0 {
+                // Use the same default as TextMatch::scored when the caller spells it out.
+                continue;
             }
             // The weight is validated to lie in (0, 100]: no precision that matters is lost.
             #[allow(clippy::cast_possible_truncation)]
