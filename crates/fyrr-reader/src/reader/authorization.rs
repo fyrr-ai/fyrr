@@ -456,6 +456,7 @@ impl PreparedReader {
                 }
                 Ok::<_, ReaderError>(Some(VectorRoots {
                     segments,
+                    same_routing: Default::default(),
                     mirror: roots_mirror,
                     table: tokio::sync::OnceCell::new(),
                 }))

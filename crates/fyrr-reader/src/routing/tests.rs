@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn widened_distances_cover_the_last_partial_block_in_partition_order() {
+    use arrow_array::types::Float16Type;
+    use half::f16;
+
+    // Two full blocks with equal distances and the nearest center in the tail.
+    let rows = (0..35).map(|i| {
+        let mut row = vec![Some(f16::ZERO); 1024];
+        row[i] = Some(f16::ONE);
+        Some(row)
+    });
+    let centers = FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(rows, 1024);
+    let key = centers.value(34);
+    let (ids, distances) = widened_order(&centers, key.as_ref()).unwrap();
+    let order: Vec<_> = ids
+        .values()
+        .iter()
+        .copied()
+        .zip(distances.values().iter().copied())
+        .collect();
+    assert_eq!(order[0], (34, 0.0));
+    let mut rest = order[1..].to_vec();
+    rest.sort_unstable_by_key(|pair| pair.0);
+    assert!(rest.into_iter().eq((0..34).map(|i| (i, 2.0))));
+}
+
+#[test]
+fn routing_needs_the_same_metric_and_the_same_centroids_in_order() {
+    use DistanceType::{Cosine, L2};
+    use arrow_array::types::Float16Type;
+    use half::f16;
+
+    let make = |values: [f32; 2]| {
+        FixedSizeListArray::from_iter_primitive::<Float16Type, _, _>(
+            values.map(|x| Some([Some(f16::from_f32(x))])),
+            1,
+        )
+    };
+    let a = make([1.0, 2.0]);
+    let b = make([1.0, 2.0]);
+    let reversed = make([2.0, 1.0]);
+    let agrees = |last| same_routing([(Cosine, Some(&a)), (Cosine, Some(&b)), last].into_iter());
+    assert!(agrees((Cosine, Some(&b))));
+    assert!(!agrees((L2, Some(&b))));
+    assert!(!agrees((Cosine, Some(&reversed))));
+    assert!(!agrees((Cosine, None)));
+}
+
+#[test]
 fn probes_stop_at_nprobes_for_full_partitions_and_widen_for_sparse_ones() {
     let ranked = |n: u32| (0..n).map(|p| (p, p as f32));
     // Unrestricted subject, partitions of average size: exactly nprobes.
