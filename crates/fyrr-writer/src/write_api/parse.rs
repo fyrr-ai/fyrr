@@ -1,20 +1,12 @@
 use super::*;
-use serde::de::DeserializeSeed as _;
 use serde_json::value::RawValue;
 
-thread_local! {
-    /// Rows the body may still hold while it is parsed, and whether it held more.
-    /// Kept as a shim for `Deserialize for Payload` while callers migrate to [`PayloadSeed`].
-    pub(super) static ROWS_LEFT: Cell<u64> = const { Cell::new(0) };
-    pub(super) static ROWS_EXCEEDED: Cell<bool> = const { Cell::new(false) };
-}
-/// Remaining row budget carried through [`PayloadSeed`] without thread-local state.
+/// The rows a body may still hold while it is parsed, and whether it held more.
 pub(super) struct RowBudget {
     left: u64,
-    exceeded: bool,
+    pub(super) exceeded: bool,
 }
 impl RowBudget {
-    #[cfg(test)]
     pub(super) fn new(max_rows: u64) -> Self {
         Self {
             left: max_rows,
@@ -80,8 +72,8 @@ pub(super) struct Payload {
     pub(super) patch_where: Option<Object<PatchWhere>>,
 }
 
-/// Deserializes a [`Payload`] while enforcing its shared row budget across
-/// `upserts`, `deletes` and `patches` without thread-local state.
+/// Deserializes a [`Payload`], an object, with one row budget for `upserts`,
+/// `deletes` and `patches` together.
 pub(super) struct PayloadSeed<'a>(pub(super) &'a mut RowBudget);
 impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
     type Value = Payload;
@@ -162,19 +154,6 @@ impl<'de> serde::de::DeserializeSeed<'de> for PayloadSeed<'_> {
         deserializer.deserialize_map(Visitor(self.0))
     }
 }
-impl<'de> Deserialize<'de> for Payload {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut budget = RowBudget {
-            left: ROWS_LEFT.get(),
-            exceeded: ROWS_EXCEEDED.get(),
-        };
-        let result = PayloadSeed(&mut budget).deserialize(deserializer);
-        ROWS_LEFT.set(budget.left);
-        ROWS_EXCEEDED.set(budget.exceeded);
-        result
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PatchWhere {
@@ -1190,9 +1169,10 @@ mod tests {
         config.namespace.settings.write_api =
             Some(serde_json::from_value(json!({})).expect("settings"));
         let answer = |kind: &str, rows: &[&str]| {
-            ROWS_LEFT.set(10);
             let body = format!(r#"{{"{kind}":[{}]}}"#, rows.join(","));
-            let mut body: Payload = serde_json::from_str(&body).expect("body");
+            let mut body = parsed(body.as_bytes())
+                .map_err(|ApiError(status, code)| (status, code))
+                .expect("body");
             checked(&mut body, &config, "text", Vec::new())
                 .map(drop)
                 .map_err(|ApiError(status, code)| (status, code))
@@ -1287,8 +1267,9 @@ mod tests {
         // A table created with `c`, `a` and `img`, then given `b`.
         for order in [["c", "a", "img", "b"], ["a", "b", "c", "img"]] {
             let order: Vec<String> = order.map(String::from).into();
-            ROWS_LEFT.set(10);
-            let mut body: Payload = serde_json::from_str(&row.to_string()).expect("body");
+            let mut body = parsed(row.to_string().as_bytes())
+                .map_err(|ApiError(status, code)| (status, code))
+                .expect("body");
             let (_, columns, _, _) = checked(&mut body, &config, "text", order.clone())
                 .map_err(|ApiError(status, code)| (status, code))
                 .expect("checked");
@@ -1298,11 +1279,9 @@ mod tests {
     }
 
     /// `PayloadSeed` enforces the shared row budget across `upserts`, `deletes`
-    /// and `patches` without reading or mutating thread-local state.
+    /// and `patches`.
     #[test]
-    fn payload_seed_enforces_shared_row_budget_without_thread_locals() {
-        ROWS_LEFT.set(0);
-        ROWS_EXCEEDED.set(false);
+    fn payload_seed_enforces_shared_row_budget() {
         let parse = |json: &str, max_rows: u64| {
             let mut budget = RowBudget::new(max_rows);
             let mut de = serde_json::Deserializer::from_str(json);
@@ -1324,7 +1303,6 @@ mod tests {
         );
         assert_eq!(left, 0);
         assert!(!exceeded);
-        assert!(!ROWS_EXCEEDED.get());
 
         // One row over budget in any list stops early and marks `exceeded`.
         for (over, limit) in [

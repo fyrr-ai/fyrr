@@ -31,10 +31,10 @@ use fyrr_core::publication::{NamespaceSettings, PolicyArtifact, ServingHead};
 use fyrr_reader::PublishedKeys;
 use fyrr_reader::storage::StorageError;
 use serde::Deserialize;
+use serde::de::DeserializeSeed as _;
 #[cfg(test)]
 use serde_json::json;
 use serde_json::{Map, Value};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,7 +50,7 @@ mod schema;
 use execute::execute;
 use fyrr_core::http_api::Object;
 use parse::{
-    Patches, Payload, ROWS_EXCEEDED, ROWS_LEFT, Upsert, checked, checked_filter_writes,
+    Patches, Payload, PayloadSeed, RowBudget, Upsert, checked, checked_filter_writes,
     inferred_attributes,
 };
 use schema::SchemaAccess;
@@ -547,15 +547,18 @@ async fn accept(api: &WriteApi, config: &Config, request: Request) -> Result<Res
 /// it, which the reading of that part refuses later: whatever stops the check
 /// refuses the body.
 fn parsed(bytes: &[u8]) -> Result<Payload, ApiError> {
-    ROWS_LEFT.set(MAX_ROWS);
-    ROWS_EXCEEDED.set(false);
-    let Object(body) = serde_json::from_slice::<Object<Payload>>(bytes).map_err(|_| {
-        if ROWS_EXCEEDED.get() {
-            ApiError::TOO_MANY_ROWS
-        } else {
-            ApiError::BODY_INVALID
-        }
-    })?;
+    let mut budget = RowBudget::new(MAX_ROWS);
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let body = PayloadSeed(&mut budget)
+        .deserialize(&mut json)
+        .and_then(|body| json.end().map(|()| body))
+        .map_err(|_| {
+            if budget.exceeded {
+                ApiError::TOO_MANY_ROWS
+            } else {
+                ApiError::BODY_INVALID
+            }
+        })?;
     if fyrr_core::mcp::repeats_a_member(bytes) {
         return Err(ApiError::BODY_INVALID);
     }

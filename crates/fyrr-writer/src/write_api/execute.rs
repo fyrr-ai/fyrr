@@ -620,9 +620,9 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        ROWS_LEFT.set(MAX_ROWS);
-        let body: Payload =
-            serde_json::from_str(&format!(r#"{{"upserts":[{}]}}"#, rows.join(","))).unwrap();
+        let body = parsed(format!(r#"{{"upserts":[{}]}}"#, rows.join(",")).as_bytes())
+            .map_err(|ApiError(status, code)| (status, code))
+            .unwrap();
         // A namespace with no publication yet: nothing is inferred and no
         // table is read, so the time is the check's.
         let mut head: ServingHead = serde_json::from_str(include_str!(
