@@ -232,6 +232,9 @@ fn search() {
         report(&format!("search {case}: validate"), repeat, || {
             input.validate().unwrap();
         });
+        report(&format!("search {case}: filter tree"), repeat, || {
+            black_box(input.search.filter_tree());
+        });
         query_body(case, &text, repeat);
     }
 }
@@ -279,6 +282,12 @@ fn vector_queries() {
     let short = vec![vec![0.125; 1024]; 16];
     let text = json!({"query": "quarterly revenue forecast", "limit": 10});
     let single = json!({"vector": vector});
+    let request = decode::<QueryRequest>(single.clone()).unwrap();
+    query_body(
+        "serialized 1024-dim vector",
+        &serde_json::to_vec(&request).unwrap(),
+        1_001,
+    );
     let filtered =
         json!({"vector": vector, "filter": {"field": "project", "op": "eq", "value": "n"}});
     let scoped = json!({"vector": vector, "sources": ["jira-acme"]});

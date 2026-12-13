@@ -89,6 +89,11 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
+name = "filter by connector attribute labels"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "fixture document", attributes = [{ key = "category", values = ["čaj", "coffee"] }], output = "metadata", consistency = "strong", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
 name = "refuse supplied vectors without their attribute"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 400, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vectors = [{ "$vector" = 0 }, { "$vector" = 1 }] } }
 snapshot = false

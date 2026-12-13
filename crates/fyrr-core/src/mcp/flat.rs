@@ -35,6 +35,35 @@ struct Body {
     group_documents: Option<bool>,
     consistency: Option<Consistency>,
     deadline_ms: Option<u32>,
+    // QueryRequest also writes absent object and object-list fields as null.
+    // Unit accepts only null in JSON. Give each field its own slot so serde
+    // still detects duplicates, including two nulls.
+    #[serde(default, rename = "order_by")]
+    _order_by: (),
+    #[serde(default, rename = "attributes")]
+    _attributes: (),
+    #[serde(default, rename = "exclude")]
+    _exclude: (),
+    #[serde(default, rename = "filter")]
+    _filter: (),
+    #[serde(default, rename = "phrase")]
+    _phrase: (),
+    #[serde(default, rename = "fields")]
+    _fields: (),
+    #[serde(default, rename = "fusion")]
+    _fusion: (),
+    #[serde(default, rename = "rerank")]
+    _rerank: (),
+    #[serde(default, rename = "sub_queries")]
+    _sub_queries: (),
+    #[serde(default, rename = "query_attributes")]
+    _query_attributes: (),
+    #[serde(default, rename = "contains")]
+    _contains: (),
+    #[serde(default, rename = "boosts")]
+    _boosts: (),
+    #[serde(default, rename = "caps")]
+    _caps: (),
 }
 
 /// An element of a vector, rounded once from the number serde_json reads, as
