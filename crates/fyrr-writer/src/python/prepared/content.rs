@@ -160,20 +160,6 @@ impl Preparation<'_> {
             }
             !unchanged
         });
-        if budget.limited {
-            let unknown: Vec<_> = roots
-                .iter()
-                .filter(|root| !budget.known_counts.contains_key(*root))
-                .cloned()
-                .collect();
-            // The rows of the scan above, in the same pinned version: what
-            // `source_counts` would count.
-            for root in unknown {
-                budget
-                    .known_counts
-                    .insert(root.clone(), counts.get(&root).copied().unwrap_or(0));
-            }
-        }
         // Whether the commit takes each change as it follows: one whose provider states
         // another prior revision is refused there, and stages nothing.
         let mut refused = std::collections::BTreeSet::new();
@@ -196,9 +182,12 @@ impl Preparation<'_> {
                     .iter()
                     .map(|s| crate::chunk::chunks(&s.text).len() as u64)
                     .sum::<u64>();
+                // Of a root that neither waits nor was written by this read, its rows in
+                // the same pinned version: what `source_counts` would count.
                 let previous = budget
                     .known_counts
                     .get(&change.root_id)
+                    .or_else(|| counts.get(&change.root_id))
                     .copied()
                     .unwrap_or(0);
                 let projected = budget

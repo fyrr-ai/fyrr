@@ -796,6 +796,8 @@ async fn incremental_local_files_need_room_to_change_their_paths_at_the_row_limi
     publish(&commit);
     assert_eq!(source_roots(&worker, "roots").await, ["same.txt"]);
     swap(&after, &before);
+    // A document replaced at the limit takes the room of its published rows.
+    std::fs::write(a.join("same.txt"), "fixture document 2").unwrap();
     worker_sync(&worker, &["roots", "--kind", "content"]);
     publish(&commit);
     assert_eq!(source_roots(&worker, "roots").await, ["same.txt"]);
