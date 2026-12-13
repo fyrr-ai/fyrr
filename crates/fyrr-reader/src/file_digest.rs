@@ -4,10 +4,19 @@ use std::io::{self, Read};
 /// Length of a formatted page-tree digest (`sha256:` followed by 64 lowercase hex digits).
 pub(crate) const DIGEST_LEN: usize = "sha256:".len() + 64;
 
-/// An interrupted read is tried again, keeping what the table has taken: it is
-/// no verdict on the file, as `read_to_end` treats it.
+#[cfg(test)]
 pub(crate) fn page_tree(file: &mut impl Read) -> io::Result<String> {
     let mut table = fyrr_core::pages::Table::new();
+    read_tree(file, &mut table)?;
+    Ok(table.finish())
+}
+
+/// An interrupted read is tried again, keeping what the table has taken: it is
+/// no verdict on the file, as `read_to_end` treats it.
+pub(crate) fn read_tree(
+    file: &mut impl Read,
+    table: &mut fyrr_core::pages::Table,
+) -> io::Result<()> {
     let mut buffer = [0; 64 * 1024];
     loop {
         let count = match file.read(&mut buffer) {
@@ -18,7 +27,7 @@ pub(crate) fn page_tree(file: &mut impl Read) -> io::Result<String> {
         };
         table.update(&buffer[..count]);
     }
-    Ok(table.finish())
+    Ok(())
 }
 
 #[cfg(test)]
