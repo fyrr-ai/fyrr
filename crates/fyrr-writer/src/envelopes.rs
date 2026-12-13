@@ -217,26 +217,17 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         crate::commit::Taken::of,
     );
     let prefix = root.clone().join("envelopes");
-    let mut listing = store.list(Some(&prefix)).fuse();
+    let mut pages = store.list(Some(&prefix)).try_chunks(STATUS_PAGE_PATHS);
     let mut envelopes = 0;
     // What no publication resolved, without its body: the committer holds all of
     // it. One of another namespace, which the committer refuses, is not pending.
     let mut unresolved = BTreeMap::<String, StatusLink>::new();
     let mut unreadable = BTreeSet::new();
     let mut quarantine = BTreeMap::<String, u64>::new();
-    loop {
-        let mut objects = Vec::with_capacity(STATUS_PAGE_PATHS);
-        while objects.len() < STATUS_PAGE_PATHS {
-            let Some(object) = listing.try_next().await? else {
-                break;
-            };
-            objects.push(object);
-        }
-        if objects.is_empty() {
-            break;
-        }
+    while let Some(objects) = pages.try_next().await.map_err(|failed| failed.1)? {
         #[cfg(test)]
         tests::page(objects.len());
+        envelopes += objects.len();
         // Bounded concurrent reads over each 128-path page, dropping each
         // decoded envelope body before yielding its summary and replaying
         // results in deterministic listing order.
@@ -244,17 +235,11 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
             read_status_page(store.as_ref(), &objects, &config.namespace.name, &taken).await?
         {
             match item {
-                ReadStatus::Unreadable(id) => {
-                    envelopes += 1;
-                    if let Some(id) = id {
-                        unreadable.insert(id);
-                    }
-                }
+                ReadStatus::Unreadable(id) => unreadable.extend(id),
                 ReadStatus::Ok {
                     unresolved: link,
                     quarantined,
                 } => {
-                    envelopes += 1;
                     if let Some(link) = link {
                         unresolved.insert(link.id.clone(), link);
                     }
@@ -289,7 +274,7 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     let keys: BTreeSet<_> = walked.iter().cloned().chain(taken_chains).collect();
     // An unreadable one that no chain can hold fails `writer status`, as it
     // fails the commit.
-    let (all, links) = crate::commit::chains(
+    let (mut chains, links) = crate::commit::chains(
         config,
         &taken.chains,
         &policy,
@@ -298,24 +283,24 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         &unresolved,
     )
     .await?;
-    let (chains, applied_only): (BTreeMap<_, _>, BTreeMap<_, _>) =
-        all.into_iter().partition(|(key, _)| walked.contains(key));
+    // A source whose chain does not reach what a publication took publishes
+    // nothing of its permissions, content or listings until it is whole again.
+    let blocked_sources: BTreeSet<String> = chains
+        .iter()
+        .filter(|(_, chain)| matches!(chain, crate::commit::Chain::Broken))
+        .map(|((source, _), _)| source.clone())
+        .collect();
+    chains.retain(|key, _| walked.contains(key));
     let facts = crate::commit::Facts {
         retired: &policy.retired_sources,
         chains: &chains,
     };
-    let pending_state = |e: &StatusLink| crate::commit::classify(e, &facts) == State::Pending;
-    let mut pending = unresolved.values().filter(|e| pending_state(e)).count();
     // A link the walk read by ID, which no listing showed, is pending too.
-    pending += links.iter().filter(|link| pending_state(link)).count();
-    // A source whose chain does not reach what a publication took publishes
-    // nothing of its permissions, content or listings until it is whole again.
-    let blocked_sources: BTreeSet<&String> = chains
-        .iter()
-        .chain(&applied_only)
-        .filter(|(_, chain)| matches!(chain, crate::commit::Chain::Broken))
-        .map(|((source, _), _)| source)
-        .collect();
+    let pending = unresolved
+        .values()
+        .chain(&links)
+        .filter(|link| crate::commit::classify(*link, &facts) == State::Pending)
+        .count();
     let mut warnings = crate::maintenance::purge_warnings(config, &head, served).await?;
     // A retired source that the configuration still names: its syncs are
     // refused and its envelopes rejected until it is removed from the file.
@@ -332,17 +317,13 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
     let directory = serde_json::json!({"provider":config.identity.directory.provider,"identity_generation":head.identity.generation,"principals":identity.principals.len(),"tokens":identity.tokens.len(),"sync_interval_ms":config.identity.directory.sync_interval.as_millis(),"encrypted_inputs":config.identity.encryption_key.is_some()});
     // The shape of the served version: the data files of its rows and the
     // segments of each index, which the cost of a read and of a commit follows.
-    let mut fragments = 0;
-    let mut index_segments = BTreeMap::<String, u64>::new();
-    if let Some(manifest) = served {
-        fragments = manifest
-            .files
-            .iter()
-            .filter(|file| file.path.starts_with("data/"))
-            .count();
-        for index in &manifest.indexes {
-            *index_segments.entry(index.name.clone()).or_default() += 1;
-        }
+    let fragments = served.map_or(0, |manifest| {
+        let files = manifest.files.iter();
+        files.filter(|file| file.path.starts_with("data/")).count()
+    });
+    let mut index_segments = BTreeMap::<&str, u64>::new();
+    for index in served.iter().flat_map(|manifest| &manifest.indexes) {
+        *index_segments.entry(&index.name).or_default() += 1;
     }
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
     if let Some(recovery) = &identity.recovery {
