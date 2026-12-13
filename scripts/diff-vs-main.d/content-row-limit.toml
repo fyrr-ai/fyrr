@@ -1,0 +1,83 @@
+# A source at its row limit (`row_error`): a change takes the room of the rows
+# its document holds, whether they are published, waiting or written by an
+# earlier batch of the same read, and a change that does not fit ends the read
+# with `source_row_limit`. What is written, refused and read must stay main's.
+
+[fixture]
+documents = 2
+incremental = "row_error = 3\n"
+
+[[step]]
+name = "publish a of two rows and b of one"
+input = { epoch = 1, content = [[
+    { id = "a", revision = "r1", section_readers = [false, false], texts = ["fixture document 0", "fixture document 1"] },
+    { id = "b", revision = "r1", texts = ["fixture document 0 b"] },
+  ]], permissions = [[
+    { id = "a", revision = "p1", readers = ["grp:group"] },
+    { id = "b", revision = "p1", readers = ["grp:group"] },
+    { id = "c", revision = "p1", readers = ["grp:group"] },
+  ]], members = [{ users = [{ id = "u", email = "fixture@example.test", email_verification = "verified_corporate", active = true }], groups = [{ id = "group", members = ["usr:u"] }] }] }
+run = ["writer", "sync", "incremental", "--kind", "content", "--kind", "permissions", "--kind", "members"]
+snapshot = false
+
+[[step]]
+name = "commit a and b"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "replace published documents at the limit"
+input = { epoch = 2, content = [
+  [{ id = "a", revision = "r2", section_readers = [false, false], texts = ["fixture document 0 r2", "fixture document 1 r2"] }],
+  [{ id = "b", revision = "r2", texts = ["fixture document 0 b r2"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "shrink a waiting document and fill its room"
+input = { epoch = 3, content = [
+  [{ id = "a", revision = "r3", texts = ["fixture document 0 r3"] }],
+  [{ id = "c", revision = "r1", texts = ["fixture document 0 c"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the waiting reads"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "delete b and grow a into its room"
+input = { epoch = 4, content = [
+  [{ id = "b", delete = true }],
+  [{ id = "a", revision = "r4", section_readers = [false, false], texts = ["fixture document 0 r4", "fixture document 1 r4"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the delete and the growth"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "repeat c, then replace it"
+input = { epoch = 5, content = [
+  [{ id = "c", revision = "r1", texts = ["fixture document 0 c"] }],
+  [{ id = "c", revision = "r2", texts = ["fixture document 0 c r2"] }],
+] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+snapshot = false
+
+[[step]]
+name = "commit the replacement"
+host = "commit"
+run = ["writer", "commit"]
+
+[[step]]
+name = "grow a past the limit"
+input = { epoch = 6, content = [[{ id = "a", revision = "r5", section_readers = [false, false, false], texts = ["fixture document 0 r5", "fixture document 1 r5", "fixture document 0 r5 more"] }]] }
+run = ["writer", "sync", "incremental", "--kind", "content"]
+want = 1
