@@ -50,7 +50,8 @@ pub(crate) use group::{
     part_before, switched_off,
 };
 pub(crate) use indexes::{
-    VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, vector_index_params,
+    VECTOR_SAMPLE_RATE, add_attribute_columns, build_attribute_indexes, needed_attribute_indexes,
+    vector_index_params,
 };
 use lance_steps::INDEXES;
 pub(crate) use lance_steps::{apply_staged, is_not_found, native_step, record_transaction};

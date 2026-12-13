@@ -134,14 +134,52 @@ impl AttributeType {
         }
     }
 
-    /// The kind of the attribute's index: a bitmap for `bool`, a label list for
-    /// an array, a B-tree for every other type but `bytes`, which has none.
-    pub fn index_kind(self) -> Option<&'static str> {
+    /// The scalar index for this type and setting.
+    pub fn index_kind(self, index: FilterIndex) -> Option<&'static str> {
+        if index == FilterIndex::Enabled(false) {
+            return None;
+        }
         match self {
             Self::Bytes => None,
             Self::Bool => Some("bitmap"),
             Self::Array(_) => Some("label_list"),
+            Self::String if index.string_kind() == Some(StringIndex::Bitmap) => Some("bitmap"),
             _ => Some("btree"),
+        }
+    }
+}
+
+/// Choose automatically with `true`, scan with `false`, or pin a string index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FilterIndex {
+    Enabled(bool),
+    Pinned(StringIndex),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StringIndex {
+    Bitmap,
+    BTree,
+}
+
+impl Default for FilterIndex {
+    fn default() -> Self {
+        Self::Enabled(true)
+    }
+}
+
+impl FilterIndex {
+    pub fn of(options: &AttributeIndexes, name: &str) -> Self {
+        options.get(name).map_or_else(Self::default, |o| o.index)
+    }
+
+    pub fn string_kind(self) -> Option<StringIndex> {
+        match self {
+            Self::Enabled(false) => None,
+            Self::Enabled(true) => Some(StringIndex::BTree),
+            Self::Pinned(kind) => Some(kind),
         }
     }
 }
@@ -174,7 +212,7 @@ impl AttributeType {
     /// index with one document per element, `bytes` has none.
     pub(crate) fn supports(self, option: IndexOption) -> bool {
         match option {
-            IndexOption::Scalar => self.index_kind().is_some(),
+            IndexOption::Scalar => self != Self::Bytes,
             IndexOption::FullText => {
                 matches!(self, Self::String | Self::Array(ElementType::String))
             }
@@ -188,11 +226,11 @@ impl AttributeType {
 /// index is still filtered and sorted: by a scan of the table. The settings of
 /// the analyzer belong to the full-text index: without one they are kept and not
 /// used. An index without an analyzer takes the namespace's text analyzer settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttributeIndex {
-    #[serde(default = "yes")]
-    pub index: bool,
+    #[serde(default)]
+    pub index: FilterIndex,
     #[serde(default)]
     pub full_text: bool,
     #[serde(default)]
@@ -201,35 +239,12 @@ pub struct AttributeIndex {
     pub analyzer: Option<Analyzer>,
 }
 
-const fn yes() -> bool {
-    true
-}
-
-impl Default for AttributeIndex {
-    fn default() -> Self {
-        Self {
-            index: true,
-            full_text: false,
-            ngram: false,
-            analyzer: None,
-        }
-    }
-}
-
 impl AttributeIndex {
     pub fn has(&self, option: IndexOption) -> bool {
         match option {
-            IndexOption::Scalar => self.index,
+            IndexOption::Scalar => self.index != FilterIndex::Enabled(false),
             IndexOption::FullText => self.full_text,
             IndexOption::Ngram => self.ngram,
-        }
-    }
-
-    fn set(&mut self, option: IndexOption, on: bool) {
-        match option {
-            IndexOption::Scalar => self.index = on,
-            IndexOption::FullText => self.full_text = on,
-            IndexOption::Ngram => self.ngram = on,
         }
     }
 }
@@ -270,26 +285,42 @@ pub fn possible_indexes(
 
 /// The options of the attributes of the schema that `has` an index of, as the
 /// entries that differ from the default. A full-text index that is there has
-/// the `analyzer` that `analyzer` gives for its attribute.
+/// the `analyzer` that `analyzer` gives for its attribute. A present string
+/// index must have one known kind across all its segments.
 pub fn indexes_present(
     attributes: &AttributeSchema,
     has: impl Fn(&str) -> bool,
+    string_kind: impl Fn(&str) -> Option<StringIndex>,
     analyzer: impl Fn(&str) -> Option<Analyzer>,
-) -> AttributeIndexes {
+) -> Option<AttributeIndexes> {
     let mut present = AttributeIndexes::new();
     for (name, kind) in attributes {
         let mut entry = AttributeIndex::default();
         for option in IndexOption::ALL.into_iter().filter(|o| kind.supports(*o)) {
-            entry.set(option, has(&attribute_index_name(name, option)));
-            if option == IndexOption::FullText && entry.full_text {
-                entry.analyzer = analyzer(name);
+            let index = attribute_index_name(name, option);
+            let built = has(&index);
+            match option {
+                IndexOption::Scalar if built && *kind == AttributeType::String => {
+                    // A built B-tree keeps its legacy encoding (true or omitted).
+                    if string_kind(&index)? == StringIndex::Bitmap {
+                        entry.index = FilterIndex::Pinned(StringIndex::Bitmap);
+                    }
+                }
+                IndexOption::Scalar => entry.index = FilterIndex::Enabled(built),
+                IndexOption::FullText => {
+                    entry.full_text = built;
+                    if built {
+                        entry.analyzer = analyzer(name);
+                    }
+                }
+                IndexOption::Ngram => entry.ngram = built,
             }
         }
         if entry != AttributeIndex::default() {
             present.insert(name.clone(), entry);
         }
     }
-    present
+    Some(present)
 }
 
 /// The attributes whose full-text index is built with another analyzer than
@@ -430,6 +461,7 @@ pub(crate) fn check_indexes(
         let differs =
             |option: IndexOption| options.has(option) != AttributeIndex::default().has(option);
         if *options == AttributeIndex::default()
+            || (matches!(options.index, FilterIndex::Pinned(_)) && *kind != AttributeType::String)
             || IndexOption::ALL
                 .into_iter()
                 .any(|option| differs(option) && !kind.supports(option))
@@ -1002,11 +1034,20 @@ mod tests {
 
     #[test]
     fn bytes_have_no_index_and_no_array_type() {
-        assert_eq!(AttributeType::Bytes.index_kind(), None);
-        assert_eq!(AttributeType::Uuid.index_kind(), Some("btree"));
-        assert_eq!(AttributeType::Uint.index_kind(), Some("btree"));
         assert_eq!(
-            AttributeType::Array(ElementType::Bool).index_kind(),
+            AttributeType::Bytes.index_kind(FilterIndex::default()),
+            None
+        );
+        assert_eq!(
+            AttributeType::Uuid.index_kind(FilterIndex::default()),
+            Some("btree")
+        );
+        assert_eq!(
+            AttributeType::Uint.index_kind(FilterIndex::default()),
+            Some("btree")
+        );
+        assert_eq!(
+            AttributeType::Array(ElementType::Bool).index_kind(FilterIndex::default()),
             Some("label_list")
         );
         // The old forms keep their text, and an array is a table.
@@ -1076,14 +1117,20 @@ mod tests {
         );
         // What a table has, as the options that differ from the default.
         let built = ["attr_title_idx", "attrfts_title_idx"];
-        let present = indexes_present(&schema, |name| built.contains(&name), |_| None);
+        let present = indexes_present(
+            &schema,
+            |name| built.contains(&name),
+            |_| Some(StringIndex::BTree),
+            |_| None,
+        )
+        .unwrap();
         assert_eq!(
             present,
             AttributeIndexes::from([
                 (
                     "count".to_owned(),
                     AttributeIndex {
-                        index: false,
+                        index: FilterIndex::Enabled(false),
                         ..Default::default()
                     }
                 ),
@@ -1096,7 +1143,12 @@ mod tests {
                 ),
             ])
         );
-        assert_eq!(indexes_present(&schema, |_| true, |_| None).len(), 1);
+        assert_eq!(
+            indexes_present(&schema, |_| true, |_| Some(StringIndex::Bitmap), |_| None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1127,7 +1179,7 @@ mod tests {
         ]);
         let options = |name: &str, options| AttributeIndexes::from([(name.to_owned(), options)]);
         let off = AttributeIndex {
-            index: false,
+            index: FilterIndex::Enabled(false),
             ..Default::default()
         };
         let text = AttributeIndex {

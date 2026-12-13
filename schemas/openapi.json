@@ -2145,6 +2145,14 @@
             "$ref": "#/components/schemas/NamespaceSettings",
             "description": "The namespace's settings, as its policy records them."
           },
+          "string_indexes": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/StringIndexStatus"
+            },
+            "description": "Filter index status by string attribute.",
+            "default": {}
+          },
           "read_only": {
             "type": "boolean",
             "description": "Whether the namespace is frozen: writes are refused while it stays readable."
@@ -2180,6 +2188,7 @@
           "namespace",
           "publication_id",
           "settings",
+          "string_indexes",
           "read_only",
           "rows",
           "logical_bytes",
@@ -2692,7 +2701,7 @@
         "additionalProperties": false,
         "properties": {
           "index": {
-            "type": "boolean",
+            "$ref": "#/components/schemas/FilterIndex",
             "default": true
           },
           "full_text": {
@@ -2720,6 +2729,24 @@
           "ngram"
         ],
         "description": "The indexes an attribute has: the scalar one unless it says otherwise, and a\nfull-text or an n-gram index when it asks for one. An attribute without an\nindex is still filtered and sorted: by a scan of the table. The settings of\nthe analyzer belong to the full-text index: without one they are kept and not\nused. An index without an analyzer takes the namespace's text analyzer settings."
+      },
+      "FilterIndex": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "$ref": "#/components/schemas/StringIndex"
+          }
+        ],
+        "description": "Choose automatically with `true`, scan with `false`, or pin a string index."
+      },
+      "StringIndex": {
+        "type": "string",
+        "enum": [
+          "bitmap",
+          "btree"
+        ]
       },
       "VectorAttribute": {
         "type": "object",
@@ -2769,6 +2796,33 @@
           "open"
         ],
         "description": "How a namespace written through the HTTP API stores and shows its rows. Fixed\nfor the life of the namespace."
+      },
+      "StringIndexStatus": {
+        "type": "object",
+        "properties": {
+          "requested": {
+            "$ref": "#/components/schemas/FilterIndex"
+          },
+          "actual": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StringIndex"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "requested",
+          "actual",
+          "pending"
+        ],
+        "description": "The requested filter index, the kind on this publication (null for a\nscan), and whether maintenance still needs to build the requested kind."
       },
       "Unindexed": {
         "type": "object",

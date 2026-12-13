@@ -326,6 +326,13 @@ pub(crate) async fn status(config: &Config) -> Result<serde_json::Value> {
         *index_segments.entry(&index.name).or_default() += 1;
     }
     let mut report = serde_json::json!({"directory":directory,"warnings":warnings,"retired_sources_configured":retired_configured,"content_sequence":head.content.map(|p|p.sequence),"envelopes":envelopes,"pending_envelopes":pending,"blocked_sources":blocked_sources,"quarantine":quarantine,"fragments":fragments,"index_segments":index_segments,"source_reads":source_reads(config,&policy).await?});
+    if let Some(manifest) = served {
+        let mut indexes = manifest.string_indexes(&policy.settings);
+        indexes.retain(|_, status| status.pending || status.requested != Default::default());
+        if !indexes.is_empty() {
+            report["string_indexes"] = serde_json::json!(indexes);
+        }
+    }
     if let Some(recovery) = &identity.recovery {
         report["recovery"] = recovery_status(config, recovery, &policy).await?;
     }

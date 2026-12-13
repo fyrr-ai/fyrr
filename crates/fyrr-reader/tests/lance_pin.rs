@@ -774,7 +774,7 @@ async fn every_offered_attribute_type_has_an_index_that_answers_its_filters() {
             (format!("one_{name}"), element.scalar()),
             (format!("many_{name}"), AttributeType::Array(*element)),
         ] {
-            let index = match kind.index_kind().unwrap() {
+            let index = match kind.index_kind(Default::default()).unwrap() {
                 "bitmap" => IndexType::Bitmap,
                 "label_list" => IndexType::LabelList,
                 _ => IndexType::BTree,

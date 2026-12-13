@@ -45,11 +45,7 @@ pub(super) fn laid_over(
     if settings.namespace.write_api.is_none() {
         return Err(invalid);
     }
-    // An option that is the default is not an entry: a schema has one spelling.
-    settings
-        .namespace
-        .attribute_indexes
-        .retain(|_, options| *options != fyrr_core::attributes::AttributeIndex::default());
+    settings.namespace.normalize_indexes();
     Ok(settings)
 }
 

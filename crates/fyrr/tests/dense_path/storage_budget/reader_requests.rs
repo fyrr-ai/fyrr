@@ -91,16 +91,19 @@ const ATTRIBUTE_OPEN_BUDGET: usize = 2;
 /// The storage requests, other than the version check's, of a reader that
 /// opens a one-document namespace declaring `attributes` attributes, answers
 /// its first search and warms the generation.
-async fn open_requests(attributes: usize) -> usize {
+async fn open_requests(attributes: usize, bitmap: bool) -> usize {
     let (config, root) = setup_on(Backend::Local);
     let kinds = ["string", "int", "float", "bool", "datetime"];
     let declared: Vec<_> = (0..attributes)
         .map(|n| (format!("attribute_{n}"), kinds[n % kinds.len()]))
         .collect();
     let declared: Vec<_> = declared.iter().map(|(n, k)| (n.as_str(), *k)).collect();
-    let text = super::hosts::declare(&config, &declared)
+    let mut text = super::hosts::declare(&config, &declared)
         .replace_exactly("# fyrr-test-head-check = every", "", 1)
         .replace_exactly("[reader]", "[reader]\nversion_check_interval = '1s'", 1);
+    if bitmap {
+        text.push_str("\n[namespace.attribute_indexes.status]\nindex = 'bitmap'\n");
+    }
     std::fs::write(&config, &text).unwrap();
     publish_kept(&config, &root);
     let seen = Seen::default();
@@ -128,11 +131,16 @@ async fn open_requests(attributes: usize) -> usize {
 #[ignore = "real executable and local storage; scripts/ci"]
 #[allow(clippy::print_stderr)]
 async fn an_attribute_costs_a_reader_a_bounded_number_of_storage_requests() {
-    let without = open_requests(0).await;
-    let with = open_requests(ATTRIBUTES).await;
+    let without = open_requests(0, false).await;
+    let bitmap = open_requests(0, true).await;
+    assert!(
+        bitmap <= without,
+        "status: {bitmap} bitmap requests versus {without} B-tree"
+    );
+    let with = open_requests(ATTRIBUTES, false).await;
     let added = with.saturating_sub(without);
     eprintln!(
-        "budget attributes: {without} requests without, {with} with {ATTRIBUTES}: {added} added, {:.2} per attribute",
+        "budget attributes: status bitmap {bitmap}, B-tree {without}, {with} with {ATTRIBUTES}: {added} added, {:.2} per attribute",
         added as f64 / ATTRIBUTES as f64
     );
     assert!(

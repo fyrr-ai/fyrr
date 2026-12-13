@@ -28,7 +28,7 @@ and the other `[reader]` and `[writer]` keys in
 | `retrieval` | see below | Fusion weight and output bounds. |
 | `rerank` | absent | Optional hosted reranker; absent makes no reranker calls. |
 | `attributes` | `{}` | Typed attributes of the namespace: name to type, see below. |
-| `attribute_indexes` | `{}` | The attributes whose indexes are not the default: `index = false`, `full_text` and `ngram`, see below. |
+| `attribute_indexes` | `{}` | Per-attribute filter and text indexes. See [attribute indexes](#namespaceattribute_indexes). |
 | `vectors` | `{}` | Named vector attributes besides the built-in `vector`: name to `dimensions` and an optional `from` or `multi`, see below. |
 | `write_api` | absent | Serves the [document write API](http-api.md#write-documents) and creates API namespaces, see below. |
 
@@ -139,7 +139,7 @@ by it with [`query_attributes`](http-api.md#matching-tokens); an entry for
 namespace created without them is refused: recreate it under a new name and
 sync its sources again ([operations](operations.md#upgrades)).
 
-A `string`, number, `datetime` or `uuid` attribute gets a B-tree index, a
+By default a `string`, number, `datetime` or `uuid` attribute gets a B-tree index, a
 `bool` a bitmap index and an array a label-list index. A `bytes` attribute has
 no index: it is stored, and cannot be filtered or sorted by. A reader opens each index: about two storage requests per
 attribute when it opens a namespace (1.8 measured with 64 attributes; the
@@ -239,18 +239,27 @@ the rows that hold vectors, not by the vectors in them.
 ### `[namespace.attribute_indexes]`
 
 ```toml
+[namespace.attribute_indexes.status]
+index = "bitmap"
+
 [namespace.attribute_indexes.note]
 index = false
 ngram = true
 ```
 
-An attribute has the index of its type unless the table says otherwise. The
-keys of an entry are `index` (default `true`: the index above), and
-`full_text` and `ngram` (default `false`: a full-text or an n-gram index on the
-column). A `string` attribute may have both; an array of strings may have
+Omit `index` on creation or set it to `true` for the type default. For a
+`string` this is a B-tree. Pin `"bitmap"` for a status with a few repeated
+values. With many distinct values a bitmap can take more space and slow down
+range filters. Pin `"btree"` for a field such as an external reference.
+Only a scalar `string` accepts these names. A pin survives growth and
+compaction. Set `index` to `true` in a schema request to clear it, or to
+`false` to scan. The attribute keeps its type and uses the same filters.
+
+`full_text` and `ngram` independently enable text indexes and default to
+`false`. A `string` attribute may have both. An array of strings may have
 `full_text`, which indexes one document per element, so that a match never
-spans two elements. An entry names a declared attribute, differs
-from the default and asks only for what the type can have, else the schema is
+spans two elements. An entry names a declared attribute
+and asks only for what the type can have, else the schema is
 refused (`settings_invalid` over HTTP). Each index is one more storage request
 or two when a reader opens the namespace, and one more index to build and to
 update with every publication.
@@ -272,8 +281,10 @@ of the documents does (its [`[namespace.analyzer]`](#the-analyzer-of-the-text),
 A new namespace's first publication builds every index its schema asks for.
 After that the attributes and their indexes change by a
 [schema request](http-api.md#changing-the-schema): the manifest of a publication
-records the indexes that are built, and the next maintenance builds the ones
-that were switched on since.
+records the indexes that are built. The next maintenance builds missing
+indexes and replaces ones whose kind changed. The previous index serves
+until the replacement publishes, even if a build fails. A rebuild holds the
+namespace lease for a [maintenance step](operations.md#maintenance-and-waiting-writes).
 
 A name is a lowercase letter followed by lowercase letters, digits and `_`, at
 most 128 bytes; a built-in column name or a name starting with `_` is refused.

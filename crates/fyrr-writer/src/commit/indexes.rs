@@ -3,7 +3,7 @@
 use crate::commit::{INDEXES, native_step, record_transaction, stage};
 use crate::lease::LeaseGuard;
 use crate::{Result, WriterError};
-use fyrr_core::attributes::{AttributeIndexes, AttributeType, stale_analyzers};
+use fyrr_core::attributes::{AttributeIndexes, AttributeType, FilterIndex, stale_analyzers};
 use fyrr_core::config::Config;
 use fyrr_core::publication::{CommitLineage, ContentManifest};
 use lance::Dataset;
@@ -192,39 +192,51 @@ async fn build_vector_indexes(
     Ok(())
 }
 
-/// Builds the indexes the attributes are to have that the table does not have
-/// yet: all of them in a first publication, the ones switched on since in
-/// maintenance. A full-text index that `built` (the options its manifest
-/// records) shows built with another analyzer is built again: the table keeps
-/// the old index until this work is published, and a reader serves that
-/// publication's version, so the old one serves meanwhile. Until an index is
-/// built, a filter on its attribute is a scan. Returns the attributes whose
-/// full-text index is built again.
+/// The same decision schedules maintenance and selects the builds under
+/// the lease. A change of kind or analyzer keeps the old index name.
+pub(crate) fn needed_attribute_indexes<'a>(
+    config: &'a Config,
+    built: &'a AttributeIndexes,
+    present: impl Fn(&str) -> bool + 'a,
+) -> impl Iterator<Item = (String, String, IndexType)> + 'a {
+    let settings = &config.namespace.settings;
+    let wanted = &settings.attribute_indexes;
+    let stale: BTreeSet<_> = stale_analyzers(wanted, built).collect();
+    fyrr_reader::search::attribute_indexes(&settings.attributes, wanted).filter(
+        move |(column, name, kind)| {
+            !present(name)
+                || match kind {
+                    IndexType::Inverted => stale.contains(column.as_str()),
+                    IndexType::BTree | IndexType::Bitmap => {
+                        settings.attributes[column] == AttributeType::String
+                            && FilterIndex::of(wanted, column).string_kind()
+                                != FilterIndex::of(built, column).string_kind()
+                    }
+                    _ => false,
+                }
+        },
+    )
+}
+
+/// Build missing and changed indexes on the private version. A reader
+/// serves the previous publication until the replacement publishes.
 pub(crate) async fn build_attribute_indexes(
     config: &Config,
     lease: &LeaseGuard,
     dataset: &mut Dataset,
     lineage: &mut CommitLineage,
     built: &AttributeIndexes,
-) -> Result<Vec<String>> {
+) -> Result<()> {
     let present: BTreeSet<_> = dataset
         .load_indices()
         .await?
         .iter()
         .map(|index| index.name.clone())
         .collect();
-    let stale: BTreeSet<_> =
-        stale_analyzers(&config.namespace.settings.attribute_indexes, built).collect();
     let scalar = ScalarIndexParams::default();
-    let mut rebuilt = Vec::new();
-    for (column, name, kind) in fyrr_reader::search::attribute_indexes(
-        &config.namespace.settings.attributes,
-        &config.namespace.settings.attribute_indexes,
-    ) {
-        let again = kind == IndexType::Inverted && stale.contains(column.as_str());
-        if present.contains(&name) && !again {
-            continue;
-        }
+    for (column, name, kind) in
+        needed_attribute_indexes(config, built, |name| present.contains(name))
+    {
         let mut fts;
         let params: &dyn lance_index::IndexParams = if kind == IndexType::Inverted {
             // Without an analyzer of its own the index takes the namespace's
@@ -258,11 +270,8 @@ pub(crate) async fn build_attribute_indexes(
         )
         .await?;
         record_transaction(dataset, lineage, before).await?;
-        if again {
-            rebuilt.push(column);
-        }
     }
-    Ok(rebuilt)
+    Ok(())
 }
 
 /// Adds a nullable column for each declared attribute. Lance records it in the

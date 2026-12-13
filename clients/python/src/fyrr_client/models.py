@@ -433,6 +433,8 @@ class NamespaceReport(TypedDict):
     publication_id: str
     settings: NamespaceSettings
     """The namespace's settings, as its policy records them."""
+    string_indexes: dict[str, StringIndexStatus]
+    """Filter index status by string attribute."""
     read_only: bool
     """Whether the namespace is frozen: writes are refused while it stays readable."""
     rows: int
@@ -604,7 +606,7 @@ class AttributeIndex(TypedDict):
     the analyzer belong to the full-text index: without one they are kept and not
     used. An index without an analyzer takes the namespace's text analyzer settings.
     """
-    index: bool
+    index: FilterIndex
     full_text: bool
     ngram: bool
     analyzer: NotRequired[Analyzer | None]
@@ -627,6 +629,15 @@ class WriteApiSettings(TypedDict):
     that names none by nobody. `true`: every authenticated subject of the
     deployment reads every row, and a write that names readers is refused.
     """
+
+
+class StringIndexStatus(TypedDict):
+    """The requested filter index, the kind on this publication (null for a
+    scan), and whether maintenance still needs to build the requested kind.
+    """
+    requested: FilterIndex
+    actual: StringIndex | None
+    pending: bool
 
 
 class Unindexed(TypedDict):
@@ -930,6 +941,13 @@ AttributeType: TypeAlias = Literal["string", "bool", "int", "float", "datetime",
 
 # The type of the elements of an array: every scalar type but `bytes`.
 ElementType: TypeAlias = Literal["string", "int", "float", "bool", "datetime", "uint", "uuid"]
+
+
+StringIndex: TypeAlias = Literal["bitmap", "btree"]
+
+
+# Choose automatically with `true`, scan with `false`, or pin a string index.
+FilterIndex: TypeAlias = bool | StringIndex
 
 
 # Contract schema version `<major>.<minor>`. Readers accept any minor of their major and reject other majors.

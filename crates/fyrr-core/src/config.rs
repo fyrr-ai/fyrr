@@ -158,6 +158,15 @@ pub struct PersistedSettings {
 }
 
 impl PersistedSettings {
+    /// Files and API patches may spell out the default. Keep unknown names
+    /// for validation, even if they only ask for the default.
+    pub fn normalize_indexes(&mut self) {
+        self.attribute_indexes.retain(|name, options| {
+            !self.attributes.contains_key(name)
+                || *options != crate::attributes::AttributeIndex::default()
+        });
+    }
+
     /// The settings of a file that sets none, as JSON: the names a stored
     /// document must carry. Built once.
     pub(crate) fn defaults() -> &'static serde_json::Map<String, serde_json::Value> {

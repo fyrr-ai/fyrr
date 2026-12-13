@@ -135,7 +135,7 @@ fn manifest_comparison_ignores_only_the_built_indexes() {
         .attribute_indexes
         .entry("priority".into())
         .or_default()
-        .index = false;
+        .index = fyrr_core::attributes::FilterIndex::Enabled(false);
     assert!(manifest.built_with(&policy));
     policy.namespace.fts_positions = !policy.namespace.fts_positions;
     assert!(!manifest.built_with(&policy));
@@ -162,6 +162,19 @@ fn attribute_index_options_are_read_at_the_one_version() {
     // An analyzer without its full-text index is kept.
     policy["settings"]["attribute_indexes"]["title"]["full_text"] = json!(false);
     assert!(parse::<PolicyArtifact>(&policy).is_ok());
+    for choice in ["bitmap", "btree"] {
+        let options = json!({"title": {"index": choice, "full_text": true, "ngram": true}});
+        policy["settings"]["attribute_indexes"] = options.clone();
+        manifest["settings"]["attribute_indexes"] = options.clone();
+        let requested = parse::<PolicyArtifact>(&policy).unwrap();
+        let built = parse::<ContentManifest>(&manifest).unwrap();
+        for settings in [requested.settings, built.settings] {
+            assert_eq!(
+                serde_json::to_value(settings.namespace.attribute_indexes).unwrap(),
+                options
+            );
+        }
+    }
     // An option is of a declared attribute, differs from the default and is one
     // its type can have: a `bytes` has no index and a number no text index.
     for (name, option) in [
@@ -169,6 +182,8 @@ fn attribute_index_options_are_read_at_the_one_version() {
         ("title", json!({})),
         ("title", json!({"index": true, "full_text": false})),
         ("title", json!({"fulltext": true})),
+        ("title", json!({"index": "auto"})),
+        ("count", json!({"index": "bitmap"})),
         ("count", json!({"index": false})),
         ("count", json!({"ngram": true})),
         // The analyzer is of a type that can have a full-text index, known by

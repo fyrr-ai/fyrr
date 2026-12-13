@@ -27,7 +27,7 @@ fn main() {
             .attribute_indexes
             .entry("priority".into())
             .or_default()
-            .index = false;
+            .index = fyrr_core::attributes::FilterIndex::Enabled(false);
         for (case, settings, expected) in [
             ("equal", &policy, true),
             ("different attribute type", &changed, false),

@@ -49,6 +49,7 @@ impl PreparedReader {
         serde_json::to_value(NamespaceReport {
             namespace: manifest.namespace.clone(),
             publication_id: manifest.publication_id.clone(),
+            string_indexes: manifest.string_indexes(&settings),
             settings,
             read_only,
             rows: stats.rows,

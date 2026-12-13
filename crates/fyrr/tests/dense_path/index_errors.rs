@@ -160,7 +160,7 @@ async fn declared_attributes_are_nullable_columns_with_an_index_each_on_storage(
         .namespace
         .attributes
         .iter()
-        .map(|(name, kind)| (name.as_str(), kind.index_kind().unwrap()))
+        .map(|(name, kind)| (name.as_str(), kind.index_kind(Default::default()).unwrap()))
         .collect();
     assert_eq!(
         kinds,

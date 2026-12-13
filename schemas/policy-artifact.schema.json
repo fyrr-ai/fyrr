@@ -553,7 +553,7 @@
       "additionalProperties": false,
       "properties": {
         "index": {
-          "type": "boolean",
+          "$ref": "#/$defs/FilterIndex",
           "default": true
         },
         "full_text": {
@@ -576,6 +576,24 @@
         }
       },
       "description": "The indexes an attribute has: the scalar one unless it says otherwise, and a\nfull-text or an n-gram index when it asks for one. An attribute without an\nindex is still filtered and sorted: by a scan of the table. The settings of\nthe analyzer belong to the full-text index: without one they are kept and not\nused. An index without an analyzer takes the namespace's text analyzer settings."
+    },
+    "FilterIndex": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/StringIndex"
+        }
+      ],
+      "description": "Choose automatically with `true`, scan with `false`, or pin a string index."
+    },
+    "StringIndex": {
+      "type": "string",
+      "enum": [
+        "bitmap",
+        "btree"
+      ]
     },
     "VectorAttribute": {
       "type": "object",
