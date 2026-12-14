@@ -97,11 +97,13 @@ history = "added"             # history shows the Lance versions each publicatio
 [fixture]
 documents = 8                 # sources/N.txt of `allowed` and `denied`
 namespace = "diff-fixture"
+namespace_settings = "dense_partition_rows = 32\n"  # more keys of `[namespace]`
 publish = true                # commit the local files first
 sources = false               # no sources and no setup steps: a write API namespace
 incremental = "row_error = 100\n"      # more keys of the `incremental` source
 incremental_type = "incremental-unordered"  # its provider (default `incremental-test`)
 reader = "concurrency = 1\n"   # more keys of `[reader]`
+nprobes = 1                   # vector partitions to probe
 reader_live = false            # disable live query embeddings (default true)
 mirror_max_bytes = 40000       # the reader's mirror budget (default 16 MiB)
 config = { all = "# fyrr-test-envelope-bytes = 16\n", commit = "" }  # prepended per host

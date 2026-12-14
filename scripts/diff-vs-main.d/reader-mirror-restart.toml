@@ -2,6 +2,11 @@
 # then ask for scored hits as soon as the next process accepts requests.
 [fixture]
 documents = 280
+# 560 rows from both sources give the vector walk more than one wave of partitions.
+namespace_settings = "dense_partition_rows = 32\n"
+# Both writers train independently. Probe all partitions so the candidate
+# count and scores compare the readers regardless of centroid initialization.
+nprobes = 64
 publish = false
 reader_live = false
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000079" }
@@ -59,6 +64,11 @@ snapshot = false
 [[step]]
 name = "score after restart"
 http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { query = "document", query_attributes = [{ attribute = "searchable_text", weight = 1.0 }], fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
+snapshot = false
+
+[[step]]
+name = "first vector search over allowed and denied rows"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, fields = { scores = true }, limit = 10, output = "metadata", deadline_ms = 120000 } }
 snapshot = false
 
 [[step]]
