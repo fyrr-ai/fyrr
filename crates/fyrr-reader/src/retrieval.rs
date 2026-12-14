@@ -12,7 +12,7 @@ pub(crate) const LEXICAL_CANDIDATES: usize = 200;
 /// Rows rescored at first, per dense candidate.
 pub(crate) const RESCORE_INITIAL: usize = 4;
 /// Rows rescored at most, per dense candidate.
-pub(crate) const RESCORE_MAXIMUM: usize = 16;
+pub(crate) const RESCORE_MAXIMUM: usize = fyrr_core::config::MAX_RESCORE_FACTOR;
 
 /// An authorized lane row; text is loaded only after document selection.
 #[derive(Debug, Clone)]

@@ -687,6 +687,18 @@ async fn maps_come_with_the_first_dense_search(
         after_fetch.metadata.telemetry.dense_candidates_fetched,
         routed
     );
+    // Two workers can share an index while using different search settings.
+    let config = Arc::make_mut(&mut second.config);
+    config.reader.vector_search.insert(
+        config.namespace.name.clone(),
+        fyrr_core::config::VectorSearch {
+            nprobes: None,
+            rescore_candidates: Some(96),
+        },
+    );
+    let tuned = second.search(&dense).await.unwrap();
+    assert_eq!(tuned.metadata.telemetry.dense_candidates_fetched, 96);
+    assert_eq!(tuned.hits[0].root_id, after_fetch.hits[0].root_id);
     let mut sub_queries = search(serde_json::json!({}));
     sub_queries.members.sub_queries = Some(vec![
         serde_json::from_value(serde_json::json!({"vector": vector, "limit": 10})).unwrap(),

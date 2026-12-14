@@ -185,14 +185,14 @@ when it names none. A vector attribute is searched, not returned, and the
 
 A search of a vector attribute asks Lance for the nearest rows of its column
 under the same permissions and filters as a search of `vector`, and is checked
-row by row against them. It does not use the partition maps that the built-in
-vector's dense lane does: Lance probes `reader.nprobes` partitions. A request
-with a filter (and a text query, which selects the rows that have a vector)
-makes it a flat scan over the selection, not an index probe, and an answer of
-the index that is shorter than the request asks for is scanned again flat: the
-cost grows with the selection, as an `exact` search does. An attribute that has no vector yet has no index,
-and a search of it reads the column: the commit that brings its first vector
-builds the index.
+row by row against them. Lance probes the [namespace's configured number of
+partitions](#tune-vector-search-for-a-namespace) directly, without the built-in
+vector's partition maps. A request with a filter or a text query scans the
+selection directly. A text query selects the rows that have a vector.
+If the index returns fewer rows than requested, the reader scans the selection
+again. The cost grows with the selection, as an `exact` search does. An
+attribute with no vectors yet has no index, so a search reads the column.
+The commit that brings its first vector builds the index.
 
 `multi = true` makes the attribute hold a list of vectors of `dimensions`
 numbers in each row, for a model that represents a document by one vector per
@@ -450,7 +450,7 @@ at their defaults unless a measurement says otherwise.
 ### Refinement
 
 The dense lane first finds candidates through the vector index, then rescores
-them with their stored vectors. The pool it rescores starts at four times the
+them with their stored vectors. By default the pool starts at four times the
 75 candidates. The partition-map path for a one-bit built-in vector uses the
 square root of the rows the probes inspect (at most the selected rows),
 bounded between four and sixteen times the 75 candidates. A request filter can
@@ -470,7 +470,36 @@ deepen it to sixteen times ([dense search under a request filter](#dense-search-
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `nprobes` | `256` | 1–65536: the fewest vector-index partitions searched per index segment, counting only partitions that hold rows the caller may read. A caller who may read only part of the rows searches more partitions, nearest first, until they hold as many of its rows as `nprobes` partitions of average size hold; see [callers who read few rows](#callers-who-read-few-rows). |
+| `vector_search` | `{}` | [Override the probe floor or initial rescore depth for individual namespaces](#tune-vector-search-for-a-namespace). |
 | `memory_max_bytes` | `2304MiB` | Memory budget for native caches and for preparing a new publication. 128 MiB of it stay unused for requests and allocator overhead; it must exceed them. |
+
+#### Tune vector search for a namespace
+
+Start with the defaults. To tune one dataset, add a table under
+`reader.vector_search` with its exact namespace name. For example, these
+settings affect only `articles`.
+
+```toml
+[reader.vector_search.articles]
+nprobes = 320
+rescore_candidates = 300
+```
+
+- `nprobes` (1–65536) replaces `reader.nprobes` for this namespace. Omit
+  it to inherit that value. A higher floor searches more partitions and
+  can increase recall, latency and storage reads.
+- `rescore_candidates` (76–1200) selects how many approximate candidates
+  to rescore initially with stored vectors on the warm, unfiltered primary
+  index, including its part of a hybrid query. Keep at least one candidate
+  beyond the internal 75-result window to detect ties. Ties and unindexed
+  rows may increase the work. Filters, exact scans, named vectors and the
+  native fallback keep their existing refinement rules. Omit this field
+  to let the reader choose the initial pool automatically.
+
+Restart each reader serving the namespace to apply changes. There is no
+index rebuild. A smaller pool can miss relevant hits or change hybrid
+ranking. Check latency and recall on representative queries and grants
+before rolling out either setting. The example values are illustrative.
 
 #### Callers who read few rows
 

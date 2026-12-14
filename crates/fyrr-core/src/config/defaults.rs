@@ -241,6 +241,7 @@ impl Default for ReaderConfig {
             concurrency: default_concurrency(),
             filter_count_max_rows: default_filter_rows(),
             nprobes: default_nprobes(),
+            vector_search: BTreeMap::new(),
             mirror_path: None,
             mirror_max_bytes: default_mirror_bytes(),
             memory_max_bytes: default_reader_memory(),
