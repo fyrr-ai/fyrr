@@ -7,8 +7,8 @@ impl PreparedReader {
     /// own. Only `read_only` is the current head's: a switch is published
     /// without a new version, so it is read from the head the authorization
     /// checks share (a read when that is old) and a policy of a later
-    /// generation, which is kept for the next report. The numbers are not
-    /// filtered by row permissions.
+    /// generation, which is kept for the next report. A replacement namespace
+    /// cannot report this publication. Counts are independent of row grants.
     pub(crate) async fn report(&self) -> Result<serde_json::Value> {
         let current = self
             .namespace
@@ -16,6 +16,7 @@ impl PreparedReader {
             .read(&self.control_store, &self.namespace.control_root)
             .await
             .map_err(|_| StorageUnavailable)?;
+        self.check_publication(&current)?;
         let read_only = if current.policy == self.head.policy {
             self.policy.read_only
         } else {

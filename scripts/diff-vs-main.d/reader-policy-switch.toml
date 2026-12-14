@@ -3,9 +3,17 @@
 # while both queries and reports describe the same publication.
 storage = ["local"]
 
+[[expect]]
+match = '^report after recreation \| status: 200 -> 503$'
+why = "A live reader refuses to describe the publication of a namespace that has been replaced."
+
+[[expect]]
+match = '^report after recreation \| (request GET ok policy/1-\{hex\}\.json|requests by kind GET policy): 1 -> 0$'
+why = "The lineage check rejects the old report before fetching the replacement namespace's policy."
+
 [fixture]
 documents = 4
-config = { commit = "[namespace.analyzer]\ntokenizer = 'whitespace'\n" }
+config = { snapshot = "# fyrr-test-lease-ttl = 3s\n", commit = "[namespace.analyzer]\ntokenizer = 'whitespace'\n" }
 env = { FYRR_TEST_POLICY_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000094" }
 append = """
 [[identity.api_keys]]
@@ -63,6 +71,27 @@ snapshot = false
 [[step]]
 name = "report the thaw"
 http = { method = "GET", path = "/v1/namespaces/diff-fixture", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" } }
+requests = "local"
+snapshot = false
+
+# HEAD goes through the same grant and report checks as GET. Check the
+# status here. The API key integration case also checks the GET body.
+[[step]]
+name = "delete the namespace"
+host = "snapshot"
+run = ["writer", "namespace", "delete", "--delete-data", "diff-fixture"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "create the same name without a publication"
+run = ["writer", "namespace", "create"]
+want = 0
+snapshot = false
+
+[[step]]
+name = "report after recreation"
+http = { method = "HEAD", path = "/v1/namespaces/diff-fixture", headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" } }
 requests = "local"
 snapshot = false
 

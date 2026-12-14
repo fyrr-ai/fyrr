@@ -288,11 +288,13 @@ pub(super) async fn execute(
         Err(AuthorizationUnavailable)
     } else if late {
         Err(DeadlineExceeded)
-    } else if matches!(request, ToolCall::Report) {
-        result
     } else {
         result.and_then(|answer| {
-            reader.check_answer_grant()?;
+            if matches!(request, ToolCall::Report) {
+                reader.observed_publication()?;
+            } else {
+                reader.check_answer_grant()?;
+            }
             Ok(answer)
         })
     };
@@ -343,9 +345,8 @@ mod completion_grant_tests {
     use object_store::{ObjectStore, ObjectStoreExt, path::Path};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Revoking or narrowing an API key while paused at the `completion` hook
-    /// (after tool execution, right before transport handoff) rejects delivery
-    /// with `AuthorizationUnavailable` and zero extra storage reads.
+    /// Replacing the namespace or narrowing an API key at the completion
+    /// hook rejects the report without reading storage again.
     #[tokio::test]
     async fn completion_hook_rechecks_api_key_grant_right_before_reply_send() {
         let scratch = crate::test_support::TempDir::lance_pin("mcp-completion-grant");
@@ -498,31 +499,60 @@ mod completion_grant_tests {
         tokio::time::resume();
         assert_eq!(rx.await.unwrap(), Err(DeadlineExceeded));
 
-        // Pause right at `completion`, revoke the key in `api-keys.json`, and
-        // release: delivery must fail with `AuthorizationUnavailable` and 0
-        // extra storage reads.
-        hooks.completion.enabled.store(true, Ordering::SeqCst);
-        let (job, rx) = make_job(subject);
-        let ((reader, _), gets_before_release) = tokio::join!(execute(reader, job, 0), async {
-            tokio::time::timeout(Duration::from_secs(5), hooks.completion.entered.notified())
-                .await
-                .expect("execute reaches completion hook");
-            publish_keys(&[ApiKeyRole::Write]).await;
-            api_keys
-                .read_fresh(store.as_ref(), &keys_root)
-                .await
-                .unwrap();
-            let count = gets.load(Ordering::SeqCst);
-            hooks.completion.enabled.store(false, Ordering::SeqCst);
-            hooks.completion.release.add_permits(1);
-            count
-        });
-        assert_eq!(rx.await.unwrap(), Err(AuthorizationUnavailable));
-        assert!(reader.current.grant.is_none());
-        assert_eq!(
-            gets.load(Ordering::SeqCst),
-            gets_before_release,
-            "final completion check must perform 0 extra storage reads"
-        );
+        // A key change and a namespace replacement can each invalidate a
+        // completed report. Only the simulated scheduler refresh may read.
+        let mut reader = reader;
+        for replace in [false, true] {
+            if replace {
+                publish_keys(&[ApiKeyRole::List]).await;
+                api_keys
+                    .read_fresh(store.as_ref(), &keys_root)
+                    .await
+                    .unwrap();
+            }
+            assert!(subject.grant_still_valid(fyrr_core::clock::now().timestamp()));
+            let heads = reader.namespace.head_cache.clone();
+            hooks.completion.enabled.store(true, Ordering::SeqCst);
+            let (job, rx) = make_job(subject.clone());
+            let ((finished, _), gets_before_release) =
+                tokio::join!(execute(reader, job, 0), async {
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        hooks.completion.entered.notified(),
+                    )
+                    .await
+                    .expect("execute reaches completion hook");
+                    if replace {
+                        let mut head = heads.held_in_memory().unwrap().as_ref().clone();
+                        head.incarnation = "a".repeat(32);
+                        remote
+                            .put(
+                                &root.clone().join("head.json"),
+                                write_contract(&head).into(),
+                            )
+                            .await
+                            .unwrap();
+                        heads.read_fresh(store.as_ref(), &root).await.unwrap();
+                    } else {
+                        publish_keys(&[ApiKeyRole::Write]).await;
+                        api_keys
+                            .read_fresh(store.as_ref(), &keys_root)
+                            .await
+                            .unwrap();
+                    }
+                    let count = gets.load(Ordering::SeqCst);
+                    hooks.completion.enabled.store(false, Ordering::SeqCst);
+                    hooks.completion.release.add_permits(1);
+                    count
+                });
+            assert_eq!(
+                rx.await.unwrap().unwrap_err(),
+                AuthorizationUnavailable,
+                "replace={replace}"
+            );
+            assert!(finished.current.grant.is_none());
+            assert_eq!(gets.load(Ordering::SeqCst), gets_before_release);
+            reader = finished;
+        }
     }
 }
