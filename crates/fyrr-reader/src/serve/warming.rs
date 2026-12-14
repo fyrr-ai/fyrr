@@ -212,7 +212,6 @@ impl Scheduler {
                     let old_copy = new.current.copy_claim.take();
                     let reader = self.template.insert(new);
                     drop(old_copy);
-                    self.context.adopt(reader);
                     // Warming never sets or clears a failed check.
                     self.served.write().await.refresh_cache(reader, false);
                     self.warm.loss = None;

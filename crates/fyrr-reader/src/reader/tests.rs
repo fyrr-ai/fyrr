@@ -2316,10 +2316,14 @@ pub(crate) async fn synthetic_reader(
 }
 
 impl PreparedReader {
+    pub(crate) fn fixture_publication(&mut self) -> &mut PublicationResources {
+        let generation = Arc::get_mut(&mut self.generation).unwrap();
+        Arc::get_mut(&mut generation.publication).unwrap()
+    }
+
     /// Change the profile of an isolated fixture before sharing its publication.
     pub(crate) fn configure_publication(&mut self, edit: impl FnOnce(&mut Config)) {
-        let generation = Arc::get_mut(&mut self.generation).unwrap();
-        let publication = Arc::get_mut(&mut generation.publication).unwrap();
+        let publication = self.fixture_publication();
         let mut config = publication.config.clone().into();
         edit(&mut config);
         publication.config = Namespace::configured(Arc::new(config));
@@ -2403,6 +2407,10 @@ async fn synthetic_reader_in(
         generation: Generation::new(
             PublicationResources::new(
                 Namespace::configured(config.clone()),
+                Providers {
+                    query_embeddings,
+                    reranker: None,
+                },
                 dataset.clone(),
                 indexes,
                 mirror_pin,
@@ -2435,8 +2443,6 @@ async fn synthetic_reader_in(
         fallback_probes: 0,
         mirror,
         generation_state: GenerationState::WarmReady,
-        reranker: None,
-        query_embeddings,
         control_store: store,
     }
 }

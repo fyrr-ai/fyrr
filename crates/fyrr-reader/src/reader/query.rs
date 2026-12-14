@@ -242,10 +242,9 @@ impl PreparedReader {
         } else {
             None
         };
-        let runtime = self.query_embeddings.clone();
         let mut vectors = match args.search.dense_key() {
             Some(key) => embedding::QueryWork::supplied(key.as_ref()),
-            None => runtime.prepare(queries)?,
+            None => self.providers().query_embeddings.prepare(queries)?,
         };
         // A missing vector fails the dense lane unless it is fetched below.
         if args.search.vector_attribute.is_none()
@@ -313,7 +312,7 @@ impl PreparedReader {
                 &text,
                 target
             ));
-            let embed = self.embed_batch(args, queries, embedding_deadline, &runtime, &mut vectors);
+            let embed = self.embed_batch(args, queries, embedding_deadline, &mut vectors);
             let (ended, embedded) =
                 crate::serve::ExecutionSlot::wait_beside(slot, &mut lexical, embed).await?;
             let dense = async {
@@ -498,7 +497,7 @@ impl PreparedReader {
             documents = documents.min(args.effective_limit() as usize);
         }
         self.current.response_claim = Some(self.batch_claim(arms.len(), documents, rescored)?);
-        let runtime = self.query_embeddings.clone();
+        let runtime = &self.providers().query_embeddings;
         let texts: Vec<&str> = arms
             .iter()
             .filter(|(_, sub, _)| !sub.has_dense())
@@ -713,12 +712,12 @@ impl PreparedReader {
         args: &QueryRequest,
         queries: &[&str],
         embedding_deadline: Instant,
-        runtime: &embedding::QueryEmbeddings,
         vectors: &mut embedding::QueryWork,
     ) -> Result<()> {
         self.authorization()?;
         self.vector_dimensions(args.search.vector_attribute.as_deref())?;
-        runtime
+        self.providers()
+            .query_embeddings
             .complete(
                 vectors,
                 queries,

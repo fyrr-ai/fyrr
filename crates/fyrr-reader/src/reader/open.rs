@@ -107,10 +107,10 @@ impl PreparedReader {
         namespace: Arc<NamespaceResources>,
         head: ServingHead,
         session: std::sync::Weak<NativeSession>,
-        queries: Arc<embedding::QueryEmbeddings>,
+        providers: Providers,
     ) -> Result<Self> {
         let options = Self::storage_options(&namespace.config)?;
-        Self::open_publication(namespace, options, head, session.upgrade(), Some(queries)).await
+        Self::open_publication(namespace, options, head, session.upgrade(), Some(providers)).await
     }
 
     async fn open_publication(
@@ -118,7 +118,7 @@ impl PreparedReader {
         options: fyrr_core::config::StorageOptions,
         head: ServingHead,
         shared_session: Option<Arc<NativeSession>>,
-        query_embeddings: Option<Arc<embedding::QueryEmbeddings>>,
+        previous: Option<Providers>,
     ) -> Result<Self> {
         let config = &namespace.config;
         let store = &namespace.control_store;
@@ -149,7 +149,10 @@ impl PreparedReader {
             Arc::new(policy.settings.clone()),
         )
         .ok_or(IncompatibleIndex)?;
-        let query_embeddings = match query_embeddings {
+        let (queries, mut reranker) = previous
+            .map(|providers| (Some(providers.query_embeddings), providers.reranker))
+            .unwrap_or_default();
+        let query_embeddings = match queries {
             Some(shared) if shared.serves(published.embedding()) => shared,
             // The first open, or a namespace recreated with another profile.
             _ => preparation_budget
@@ -195,10 +198,11 @@ impl PreparedReader {
             Ok(indexes) => indexes,
             Err(code) => return Err(superseded(code.into()).await),
         };
-        let reranker = published
-            .rerank()
-            .map(|_| preparation_budget.spent.reranker())
-            .transpose()?;
+        // A disabled policy bypasses reranking but keeps the client available
+        // if a later policy re-enables it.
+        if published.rerank().is_some() && reranker.is_none() {
+            reranker = Some(preparation_budget.spent.reranker()?);
+        }
         let mut reader = Self {
             #[cfg(test)]
             test_hooks: Arc::default(),
@@ -211,6 +215,10 @@ impl PreparedReader {
             generation: Generation::new(
                 PublicationResources::new(
                     published,
+                    Providers {
+                        query_embeddings,
+                        reranker,
+                    },
                     unmirrored,
                     indexes,
                     mirror_pin,
@@ -229,8 +237,6 @@ impl PreparedReader {
             fallback_probes: config.vector_nprobes().saturating_mul(2),
             namespace,
             mirror,
-            query_embeddings,
-            reranker,
         };
         reader.authorization()?;
         if reader.namespace.config.reader.http.is_none() {
@@ -406,8 +412,6 @@ impl PreparedReader {
             rows: self.rows.for_request(),
             fallback_probes: self.fallback_probes,
             generation_state: self.generation_state,
-            reranker: self.reranker.clone(),
-            query_embeddings: self.query_embeddings.clone(),
         }
     }
     /// Warm a distinct copy. Reuse opened roots only when the old

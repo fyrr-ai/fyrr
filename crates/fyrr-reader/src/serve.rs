@@ -110,11 +110,10 @@ impl Drop for ExecutionSlot {
 /// Shared local resources, without ownership of a serving generation's claim.
 #[derive(Clone)]
 struct PreparationContext {
-    reranker: Option<Arc<crate::rerank::Reranker>>,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
     namespace: Arc<crate::search::NamespaceResources>,
-    query_embeddings: Arc<crate::embedding::QueryEmbeddings>,
+    providers: crate::search::Providers,
 }
 struct RequestTiming {
     arrived: Instant,

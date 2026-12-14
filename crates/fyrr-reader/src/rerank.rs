@@ -472,7 +472,7 @@ async fn rerank_inner(
     deadline: Instant,
     refused_admission: &Arc<AtomicBool>,
 ) -> Result<bool> {
-    let Some(reranker) = reader.reranker.clone() else {
+    let Some(reranker) = reader.providers().reranker.clone() else {
         return Err(StorageUnavailable);
     };
     // A vector-only sub-query has no scoring text unless the caller
@@ -727,7 +727,7 @@ mod api_key_tests {
             crate::search::synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
         reader.head.namespace = reader.published().name().to_owned();
         reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0])));
-        reader.reranker = Some(Arc::new(Reranker::new().unwrap()));
+        reader.fixture_publication().providers.reranker = Some(Arc::new(Reranker::new().unwrap()));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/rerank", listener.local_addr().unwrap());

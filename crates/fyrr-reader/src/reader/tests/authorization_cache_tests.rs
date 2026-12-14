@@ -1999,10 +1999,15 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         old.namespace.clone(),
         Arc::unwrap_or_clone(head),
         Arc::downgrade(&old.generation.publication.native_session),
-        old.query_embeddings.clone(),
+        old.providers().clone(),
     )
     .await
     .unwrap();
+    // The profile is unchanged. Reuse its query cache, never its admission.
+    assert!(Arc::ptr_eq(
+        &new.providers().query_embeddings,
+        &old.providers().query_embeddings
+    ));
     // The new generation reads its head through the backend it was given.
     assert!(Arc::ptr_eq(
         &new.namespace.control_backend,
@@ -2056,7 +2061,7 @@ async fn a_mask_of_a_replaced_namespace_admits_no_row_on_storage() {
         older.namespace.clone(),
         Arc::unwrap_or_clone(head),
         Arc::downgrade(&older.generation.publication.native_session),
-        older.query_embeddings.clone(),
+        older.providers().clone(),
     )
     .await
     .unwrap();
