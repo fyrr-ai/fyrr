@@ -1301,7 +1301,7 @@ pub(crate) async fn serve(
     reader: crate::search::PreparedReader,
     waited: Option<Waited>,
 ) -> Result<()> {
-    let config = reader.config.clone();
+    let config = reader.namespace.config.clone();
     let h = config.reader.http.as_ref().ok_or(ConfigurationInvalid)?;
     let public: reqwest::Url = h.public_url.parse().map_err(|_| ConfigurationInvalid)?;
     let auth = config
@@ -1332,10 +1332,7 @@ pub(crate) async fn serve(
     let api_keys = crate::storage::HeadCache::for_file(&config, crate::storage::API_KEYS_FILE)
         .with_stale_wake(api_keys_wake.clone());
     let admission = Served::admission_of(&reader, api_keys.clone());
-    let (process, budget) = (
-        reader.namespace.config.clone(),
-        reader.namespace.budget.clone(),
-    );
+    let budget = reader.namespace.budget.clone();
     // Only a reader that declares API keys takes bearers for them, so only it
     // reads the published ones: at start, on SIGHUP, on coalesced thaw
     // wakeups, and at each version check. Until they are read, API-key
@@ -1385,7 +1382,7 @@ pub(crate) async fn serve(
         }
     };
     let namespaces = Arc::new(Namespaces::new(
-        process,
+        config.clone(),
         budget,
         api_keys,
         Arc::new(Served {

@@ -2312,6 +2312,15 @@ pub(crate) async fn synthetic_reader(
 }
 
 impl PreparedReader {
+    /// Change the profile of an isolated fixture before sharing its publication.
+    pub(crate) fn configure_publication(&mut self, edit: impl FnOnce(&mut Config)) {
+        let generation = Arc::get_mut(&mut self.generation).unwrap();
+        let publication = Arc::get_mut(&mut generation.publication).unwrap();
+        let mut config = publication.config.clone().into();
+        edit(&mut config);
+        publication.config = Namespace::configured(Arc::new(config));
+    }
+
     /// Marks `eligible` rows as admitted for an HTTP principal under the
     /// current head identity in unit tests.
     pub(crate) fn admit_synthetic_rows(&mut self, eligible: RowAddrMask) {
@@ -2388,10 +2397,15 @@ async fn synthetic_reader_in(
         test_hooks: Arc::default(),
         current: RequestState::default(),
         generation: Generation::new(
-            PublicationResources::new(dataset.clone(), indexes, mirror_pin, native_session),
+            PublicationResources::new(
+                Namespace::configured(config.clone()),
+                dataset.clone(),
+                indexes,
+                mirror_pin,
+                native_session,
+            ),
             preparation_reservation,
         ),
-        config: config.clone(),
         namespace: Arc::new(NamespaceResources {
             config: config.clone(),
             mirror: dataset_mirror,
@@ -3132,7 +3146,7 @@ async fn over_budget_settle_roots_drops_roots_before_publishing_to_siblings() {
     };
     reader.generation_state = GenerationState::Serving;
     let cold_pages = usize::try_from(
-        PreparationReservation::cold_bytes(&reader.config, &underestimated, 1)
+        PreparationReservation::cold_bytes(&reader.namespace.config, &underestimated, 1)
             .div_ceil(crate::generation::PAGE_BYTES),
     )
     .unwrap();

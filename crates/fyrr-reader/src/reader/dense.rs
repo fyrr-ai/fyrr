@@ -375,11 +375,10 @@ impl PreparedReader {
     /// built-in `vector`. A name the namespace does not declare is refused.
     pub(super) fn vector_dimensions(&self, attribute: Option<&str>) -> Result<u32> {
         match attribute {
-            None => Ok(self.config.embedding.dimensions),
+            None => Ok(self.published().embedding().dimensions),
             Some(name) => self
-                .config
-                .namespace
-                .settings
+                .published()
+                .settings()
                 .vectors
                 .get(name)
                 .map(|vector| vector.dimensions)
@@ -391,7 +390,7 @@ impl PreparedReader {
     /// the built-in `vector`, does not.
     pub(super) fn is_multi(&self, attribute: Option<&str>) -> bool {
         attribute
-            .and_then(|name| self.config.namespace.settings.vectors.get(name))
+            .and_then(|name| self.published().settings().vectors.get(name))
             .is_some_and(|vector| vector.multi)
     }
 
@@ -404,7 +403,7 @@ impl PreparedReader {
     /// than the table; one whose longest list is not known (an older release
     /// wrote it) is read a row at a time and priced at every vector of the table.
     pub(super) fn flat_scan(&self, attribute: Option<&str>) -> Result<(usize, u64)> {
-        let element = self.config.namespace.settings.dense_element.bytes();
+        let element = self.published().settings().dense_element.bytes();
         let vector_bytes = u64::from(self.vector_dimensions(attribute)?) * element;
         let (least, most) = FLAT_BATCH_VECTORS;
         let batch = (FLAT_BATCH_BYTES / vector_bytes).clamp(least, most);
@@ -443,7 +442,7 @@ impl PreparedReader {
             .iter()
             .map(crate::storage::data_bytes)
             .fold(0, u64::saturating_add);
-        (self.config.namespace.settings).vectors_held(name, rows, bytes)
+        self.published().settings().vectors_held(name, rows, bytes)
     }
 
     /// The numbers that `rows` rows of a vector attribute decode, no fewer than
@@ -452,7 +451,7 @@ impl PreparedReader {
     /// than the table, so no more than the data files have room for are counted.
     pub(super) fn decoded_numbers(&self, attribute: Option<&str>, rows: u64) -> Result<u64> {
         let dimensions = u64::from(self.vector_dimensions(attribute)?);
-        let floor = rows.saturating_mul(u64::from(self.config.embedding.dimensions));
+        let floor = rows.saturating_mul(u64::from(self.published().embedding().dimensions));
         let Some(name) = attribute.filter(|_| self.is_multi(attribute)) else {
             return Ok(rows.saturating_mul(dimensions).max(floor));
         };
@@ -469,7 +468,7 @@ impl PreparedReader {
     /// dimensions, or, for a multi-vector attribute, one or more.
     pub(super) fn validate_query(&self, attribute: Option<&str>, key: &[f32]) -> Result<()> {
         let dimensions = self.vector_dimensions(attribute)?;
-        let element = self.config.namespace.settings.dense_element;
+        let element = self.published().settings().dense_element;
         if !self.is_multi(attribute) {
             return Ok(embedding::validate(key, dimensions, element)?);
         }
@@ -492,7 +491,7 @@ impl PreparedReader {
         text: bool,
     ) -> Result<Option<&'a str>> {
         match attribute {
-            Some(name) if !self.config.namespace.settings.vectors.contains_key(name) => {
+            Some(name) if !self.published().settings().vectors.contains_key(name) => {
                 Err(InvalidArgument)
             }
             Some(name) if text => Ok(Some(name)),
@@ -568,7 +567,7 @@ impl PreparedReader {
                 wanted,
                 DENSE_CANDIDATES,
                 self.generation.reservation.warm() && self.current.filter.is_none() && !exact,
-                self.config.vector_nprobes(),
+                self.namespace.config.vector_nprobes(),
                 telemetry,
             )
             .await?;
@@ -601,15 +600,15 @@ impl PreparedReader {
         eligible: usize,
         k: usize,
     ) -> (FilterPlan, usize) {
-        let nprobes = self.config.vector_nprobes();
+        let nprobes = self.namespace.config.vector_nprobes();
         let mut shortlist = k * RESCORE_INITIAL;
         // Filter cost and flat-distance expansion keep their own pool. A tie
         // at the cutoff can still widen an explicitly chosen initial depth.
         if self.current.filter.is_none()
-            && let Some(depth) = self.config.vector_search().rescore_candidates
+            && let Some(depth) = self.namespace.config.vector_search().rescore_candidates
         {
             shortlist = depth;
-        } else if self.config.namespace.settings.dense_rq_bits == 1 {
+        } else if self.published().settings().dense_rq_bits == 1 {
             // One-bit distances rank a growing pool less precisely. Grow the exact
             // rescore pool sublinearly with the rows the probes inspect, up to the
             // depth that the tie expansion could already reach. An index whose partitions follow its
@@ -632,9 +631,9 @@ impl PreparedReader {
                 eligible as u64,
                 nprobes,
                 shortlist,
-                self.config.embedding.dimensions,
-                self.config.namespace.settings.dense_element,
-                self.config.namespace.settings.dense_rq_bits,
+                self.published().embedding().dimensions,
+                self.published().settings().dense_element,
+                self.published().settings().dense_rq_bits,
             ),
         };
         (plan, shortlist)
@@ -652,8 +651,8 @@ impl PreparedReader {
     ) -> Result<(Vec<Candidate>, bool)> {
         embedding::validate(
             vector,
-            self.config.embedding.dimensions,
-            self.config.namespace.settings.dense_element,
+            self.published().embedding().dimensions,
+            self.published().settings().dense_element,
         )?;
         if !(1..=DENSE_CANDIDATES).contains(&k) {
             return Err(InvalidArgument);
@@ -778,8 +777,8 @@ impl PreparedReader {
             .collect();
         self.authorization()?;
         let threads = lance_core::utils::tokio::get_num_compute_intensive_cpus();
-        let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
-        let metric = embedding::distance_type(self.config.namespace.settings.dense_metric);
+        let key = embedding::query_array(vector, self.published().settings().dense_element);
+        let metric = embedding::distance_type(self.published().settings().dense_metric);
         let fragments =
             if admitted.len() <= tie_bound && self.generation_state == GenerationState::WarmReady {
                 score_fragments(
@@ -966,7 +965,7 @@ impl PreparedReader {
         if ids.null_count() != 0 || ids.values().as_ref() != rows || vectors.null_count() != 0 {
             return Err(SearchResultInvalid);
         }
-        let settings = &self.config.namespace.settings;
+        let settings = self.published().settings();
         let key = embedding::query_array(query, settings.dense_element);
         let distances = embedding::distance_type(settings.dense_metric)
             .batch(key.as_ref(), vectors)
@@ -1048,7 +1047,7 @@ impl PreparedReader {
                 .map_err(|_| EmbeddingInvalid)?
                 .use_index(use_index);
             scan.distance_metric(embedding::distance_type(
-                self.config.namespace.settings.dense_metric,
+                self.published().settings().dense_metric,
             ));
             scan.nprobes(nprobes)
                 .refine(u32::try_from((pool / requested).max(1)).map_err(|_| InvalidArgument)?);
@@ -1120,14 +1119,14 @@ impl PreparedReader {
         plan: &FilterPlan,
     ) -> Result<(BTreeSet<u64>, usize, bool)> {
         let deepest =
-            if self.current.filter.is_some() && self.config.namespace.settings.dense_rq_bits == 1 {
+            if self.current.filter.is_some() && self.published().settings().dense_rq_bits == 1 {
                 k * RESCORE_MAXIMUM
             } else {
                 shortlist
             };
         let indexes = &self.generation.publication.indexes;
         let mut candidates = std::collections::HashMap::<u64, f32>::new();
-        let metric = self.config.namespace.settings.dense_metric;
+        let metric = self.published().settings().dense_metric;
         let RowSelection::Complete {
             admission,
             maps_enabled: true,
@@ -1142,7 +1141,7 @@ impl PreparedReader {
         }
         // A segment can still hold codes for a fragment it no longer covers.
         // Keep the mask unless every stored code belongs to an admitted row.
-        let all_codes_admitted = self.config.namespace.settings.dense_rq_bits == 1
+        let all_codes_admitted = self.published().settings().dense_rq_bits == 1
             && maps
                 .iter()
                 .zip(roots.iter())
@@ -1157,14 +1156,14 @@ impl PreparedReader {
             maps.len(),
             filter.is_none() && self.generation_state == GenerationState::WarmReady,
             self.current.copy_claim.as_deref(),
-            PreparationReservation::worker_count(&self.config),
+            PreparationReservation::worker_count(&self.namespace.config),
         );
         let prefilter = Arc::new(DatasetPreFilter::new(
             self.dataset.clone(),
             indexes.as_ref(),
             filter,
         ));
-        let key = embedding::query_array(vector, self.config.namespace.settings.dense_element);
+        let key = embedding::query_array(vector, self.published().settings().dense_element);
         // Cosine partitions are those of the normalized query; the other
         // metrics keep the length that they measure.
         let key = if metric == fyrr_core::config::DenseMetric::Cosine {
@@ -1174,14 +1173,14 @@ impl PreparedReader {
         } else {
             key
         };
-        let nprobes = self.config.vector_nprobes();
+        let nprobes = self.namespace.config.vector_nprobes();
         let cosine_routing =
-            self.current.filter.is_none() && self.config.vector_search().cosine_routing;
+            self.current.filter.is_none() && self.namespace.config.vector_search().cosine_routing;
         let tasks = scoring_tasks(
             width,
             maps,
             nprobes,
-            self.config.namespace.settings.dense_rq_bits,
+            self.published().settings().dense_rq_bits,
         );
         let metrics = Arc::new(DenseSearchMetrics::new());
         let roots_before = roots.mirror.counters();

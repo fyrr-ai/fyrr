@@ -710,7 +710,8 @@ async fn maps_come_with_the_first_dense_search(
         routed
     );
     // Two workers can share an index while using different search settings.
-    let config = Arc::make_mut(&mut second.config);
+    let namespace = Arc::make_mut(&mut second.namespace);
+    let config = Arc::make_mut(&mut namespace.config);
     config.reader.vector_search.insert(
         config.namespace.name.clone(),
         fyrr_core::config::VectorSearch {
@@ -896,7 +897,7 @@ async fn maps_come_with_the_first_dense_search(
     // completes for the sibling, starts only one flight each, performs real
     // storage I/O after the leader resets, and never credits the cancelled
     // worker's next request.
-    let mut cold_cfg = over_http(&reader.config);
+    let mut cold_cfg = over_http(&reader.namespace.config);
     cold_cfg.reader.mirror_max_bytes = 0;
     cold_cfg.reader.mirror_path = cold_cfg
         .reader
@@ -1014,7 +1015,7 @@ async fn maps_come_with_the_first_dense_search(
     // `vector_roots` credit worker B alone (never worker A, which settled
     // `vector_roots`), never double-count `mirror.totals()`, and a subsequent
     // warm Lance `index_cache` hit on worker C attributes 0 reads.
-    let mut attrib_cfg = over_http(&reader.config);
+    let mut attrib_cfg = over_http(&reader.namespace.config);
     attrib_cfg.reader.mirror_max_bytes = 0;
     attrib_cfg.reader.mirror_path = attrib_cfg
         .reader
@@ -1039,13 +1040,13 @@ async fn maps_come_with_the_first_dense_search(
     let plan = super::dense::FilterPlan::new(
         worker_b.admission().maps.as_deref().unwrap(),
         0,
-        worker_b.config.reader.nprobes,
+        worker_b.namespace.config.reader.nprobes,
         16,
-        worker_b.config.embedding.dimensions,
-        worker_b.config.namespace.settings.dense_element,
-        worker_b.config.namespace.settings.dense_rq_bits,
+        worker_b.published().embedding().dimensions,
+        worker_b.published().settings().dense_element,
+        worker_b.published().settings().dense_rq_bits,
     );
-    let query_vec = vec![1.0_f32; worker_b.config.embedding.dimensions as usize];
+    let query_vec = vec![1.0_f32; worker_b.published().embedding().dimensions as usize];
     let (_, _, found) = worker_b.candidates(&query_vec, 4, 16, &plan).await.unwrap();
     assert!(found, "dense candidates should find rows");
     let b_counters = worker_b.mirror.counters();
@@ -1293,7 +1294,7 @@ fn with_returning_claim(reader: &mut PreparedReader) {
         .map(|fragment| fragment.physical_rows.unwrap_or(0) as u64)
         .sum();
     Arc::get_mut(&mut reader.generation).unwrap().reservation = PreparationReservation::acquire(
-        &reader.config,
+        &reader.namespace.config,
         &manifest,
         rows,
         reader.namespace.budget.permits.clone(),
@@ -1805,7 +1806,9 @@ async fn authorization_cache_budget_on_storage() {
     {
         let mut template = PreparedReader::open(&config).await.unwrap();
         *template.namespace.admission_cache.lock().unwrap() = AuthorizationCache::with_max_bytes(1);
-        assert!(template.rows.complete().is_some() && template.config.reader.http.is_none());
+        assert!(
+            template.rows.complete().is_some() && template.namespace.config.reader.http.is_none()
+        );
         publish_identity_only(&config, &mut head).await;
         template.fresh_head().await.unwrap();
         let built = builds();

@@ -13,7 +13,11 @@ impl PreparedReader {
     }
     fn encode_cursor(&self, cursor: &FetchCursor) -> Result<String> {
         let payload = serde_json::to_string(cursor).map_err(|_| StorageUnavailable)?;
-        let mac = hash_principal(&self.config, "cursor", &self.cursor_mac_input(&payload))?;
+        let mac = hash_principal(
+            &self.namespace.config,
+            "cursor",
+            &self.cursor_mac_input(&payload),
+        )?;
         let encoded = format!("{payload}.{}", &mac[7..]);
         if encoded.len() > fyrr_core::limits::mcp::MAX_CURSOR_BYTES {
             return Err(InvalidArgument);
@@ -23,14 +27,14 @@ impl PreparedReader {
     pub(super) fn decode_cursor(&self, value: &str) -> Result<FetchCursor> {
         let (payload, signature) = value.rsplit_once('.').ok_or(StaleCursor)?;
         crate::storage::verify_hash(
-            &self.config,
+            &self.namespace.config,
             "cursor",
             &self.cursor_mac_input(payload),
             &hex::decode(signature).map_err(|_| StaleCursor)?,
         )?;
         let cursor: FetchCursor = serde_json::from_str(payload).map_err(|_| StaleCursor)?;
         let subject = self.principal()?;
-        if cursor.namespace != self.config.namespace.name
+        if cursor.namespace != self.published().name()
             || cursor.subject != subject
             || cursor.content_version != self.manifest.lance_version
             || !crate::auth::unexpired(cursor.expires, fyrr_core::clock::now().timestamp())
@@ -72,7 +76,7 @@ impl PreparedReader {
             self.decode_cursor(value)?
         } else {
             FetchCursor {
-                namespace: self.config.namespace.name.clone(),
+                namespace: self.published().name().to_owned(),
                 subject: self.principal()?,
                 content_version: self.manifest.lance_version,
                 expires: fyrr_core::clock::now().timestamp() + 900,

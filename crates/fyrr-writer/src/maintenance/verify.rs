@@ -91,7 +91,7 @@ pub(crate) async fn verify(config: &Config) -> Result<serde_json::Value> {
         }
     }
     // Use the production reader's native index-kind and coverage verification.
-    fyrr_reader::search::verify_indices(&dataset, &manifest, config)
+    fyrr_reader::search::verify_indices(&dataset, &manifest, &config.namespace.settings)
         .await
         .map_err(WriterError::from)?;
     Ok(serde_json::json!({"verified":true,"lance_version":dataset.version().version,"rows":rows}))

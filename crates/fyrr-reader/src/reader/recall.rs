@@ -62,7 +62,8 @@ impl PreparedReader {
         // The query uses D*4 bytes and distances use at most 256 bytes.
         // Decode fan-out and fragment readahead are also one. Encoded page/I/O
         // buffers are separate; row batching is not a total memory-byte bound.
-        let batch_rows = (256 * 1024 / (self.config.embedding.dimensions as usize * 4)).min(64);
+        let batch_rows =
+            (256 * 1024 / (self.published().embedding().dimensions as usize * 4)).min(64);
         scan.batch_size(batch_rows)
             .batch_readahead(1)
             .fragment_readahead(1)
@@ -85,7 +86,7 @@ impl PreparedReader {
             .map_err(|_| SampleSkip::ReferenceFailed)?
             .use_index(false)
             .distance_metric(embedding::distance_type(
-                self.config.namespace.settings.dense_metric,
+                self.published().settings().dense_metric,
             ))
             .with_row_id();
         scan.project(&["_rowid", "_distance"])

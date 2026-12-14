@@ -92,7 +92,7 @@ impl Warming {
         let Some(reader) = reader else { return false };
         // Closing another namespace cannot help if the files do not fit alone.
         let files: u64 = reader.manifest.files.iter().map(|f| f.size_bytes).sum();
-        files <= reader.config.reader.mirror_max_bytes
+        files <= reader.namespace.config.reader.mirror_max_bytes
             && room
                 .asks
                 .send((room.name.clone(), room.reply.clone()))

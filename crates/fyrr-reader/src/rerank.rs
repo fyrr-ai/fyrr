@@ -366,10 +366,8 @@ pub(crate) fn configured<'a>(
     choice: Option<&RerankChoice>,
 ) -> Option<&'a RerankConfig> {
     reader
-        .config
-        .namespace
-        .rerank
-        .as_ref()
+        .published()
+        .rerank()
         .filter(|r| r.settings.weight > 0.0 && choice.is_none_or(RerankChoice::on))
 }
 
@@ -384,16 +382,15 @@ pub(crate) fn scored_column(
     let Some(choice) = choice.filter(|choice| choice.on()) else {
         return Ok(TEXT.into());
     };
-    if reader.config.namespace.rerank.is_none() {
+    if reader.published().rerank().is_none() {
         return Err(InvalidArgument);
     }
     match choice.attribute.as_deref() {
         None => Ok(TEXT.into()),
         Some(name)
             if reader
-                .config
-                .namespace
-                .settings
+                .published()
+                .settings()
                 .write_api
                 .as_ref()
                 .is_some_and(|api| api.text_attribute == name) =>
@@ -537,7 +534,7 @@ async fn rerank_inner(
             let root = reader.namespace.control_root.clone();
             let admitted = reader.head.clone();
             let heads = reader.namespace.head_cache.clone();
-            let config_snapshot = reader.config.clone();
+            let config_snapshot = reader.namespace.config.clone();
             let grant = request_grant.clone();
             let refused = refused_admission.clone();
             let refused_guard = refused.clone();
@@ -728,7 +725,7 @@ mod api_key_tests {
         );
         let mut reader =
             crate::search::synthetic_reader(&scratch, dataset, Arc::default(), manifest, 1).await;
-        reader.head.namespace = reader.config.namespace.name.clone();
+        reader.head.namespace = reader.published().name().to_owned();
         reader.admit_synthetic_rows(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0])));
         reader.reranker = Some(Arc::new(Reranker::new().unwrap()));
 
@@ -744,7 +741,7 @@ mod api_key_tests {
             "max_call_cost_microusd": 10
         }))
         .unwrap();
-        Arc::make_mut(&mut reader.config).namespace.rerank = Some(rerank_config);
+        reader.configure_publication(|config| config.namespace.rerank = Some(rerank_config));
 
         let remote = Arc::new(object_store::memory::InMemory::new());
         let root = Path::from("namespace");
@@ -827,7 +824,7 @@ mod api_key_tests {
             .await
             .unwrap();
 
-        let namespace = reader.config.namespace.name.clone();
+        let namespace = reader.published().name().to_owned();
         let grant = |expires: i64| crate::auth::RequestGrant {
             expires,
             api_key: Some(crate::auth::ApiKeyGrantCheck::new(

@@ -687,7 +687,7 @@ impl PreparedReader {
             && args.search.vectors.is_none()
             && args.search.vector_attribute.is_none()
             && args.search.exact != Some(true)
-            && !self.config.embedding.reader_live
+            && !self.published().embedding().reader_live
             && self.current.filter.is_none()
             && text.fuzzy.is_none()
             && let [(attribute, 1.0)] = text.attributes.as_slice()

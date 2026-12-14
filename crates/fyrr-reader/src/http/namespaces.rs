@@ -431,7 +431,7 @@ impl Namespaces {
                             CloseOutcome::None => break reader,
                         }
                     };
-                    let config = reader.config.clone();
+                    let config = reader.namespace.config.clone();
                     let admission = Served::admission_of(&reader, this.api_keys.clone());
                     let reply: Arc<crate::serve::RoomReply> = Arc::default();
                     let room = crate::serve::Room {

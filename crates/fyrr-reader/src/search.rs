@@ -18,7 +18,7 @@ use futures::TryStreamExt;
 use fyrr_core::attributes::{
     AttributeIndex, AttributeIndexes, AttributeSchema, IndexOption, possible_indexes,
 };
-use fyrr_core::config::{Config, ProcessEnvironment};
+use fyrr_core::config::{Config, Namespace, PersistedSettings, ProcessEnvironment};
 use fyrr_core::http_api::QueryRequest;
 use fyrr_core::identity::IndexedIdentity;
 use fyrr_core::mcp::*;
@@ -77,8 +77,9 @@ impl lance_index::prefilter::FilterLoader for RowAdmission {
 /// to the dataset only. Each publication adds its own file checks, and each
 /// request gets independent I/O counters.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct NamespaceResources {
-    /// Each publication overlays its own settings on this configuration.
+    /// Process configuration for this name, shared across policy changes.
     pub(crate) config: Arc<Config>,
     pub(crate) budget: MemoryPool,
     pub(crate) mirror: MirrorStore,
@@ -110,8 +111,6 @@ pub(crate) struct FilterSelection {
 pub struct PreparedReader {
     #[cfg(test)]
     pub(crate) test_hooks: Arc<crate::serve::TestHooks>,
-    /// The configuration with the namespace's own settings.
-    pub(crate) config: Arc<Config>,
     pub(crate) namespace: Arc<NamespaceResources>,
     pub(crate) dataset: Arc<Dataset>,
     pub manifest: Arc<ContentManifest>,
@@ -162,6 +161,8 @@ impl Generation {
 /// Opened once per publication and shared across warm upgrades.
 #[derive(Debug)]
 pub(crate) struct PublicationResources {
+    /// Resolved once from the policy checked against this manifest.
+    config: Namespace,
     /// The generation's dataset without the mirror, whose Lance store every
     /// worker of the namespace's session shares.
     pub(crate) unmirrored: Arc<Dataset>,
@@ -180,14 +181,22 @@ pub(crate) struct PublicationResources {
     pub(crate) native_session: Arc<NativeSession>,
 }
 
+impl PreparedReader {
+    pub(crate) fn published(&self) -> &Namespace {
+        &self.generation.publication.config
+    }
+}
+
 impl PublicationResources {
     fn new(
+        config: Namespace,
         unmirrored: Arc<Dataset>,
         indexes: Arc<Vec<lance_table::format::IndexMetadata>>,
         mirror_pin: Arc<MirrorLease>,
         native_session: Arc<NativeSession>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            config,
             unmirrored,
             indexes,
             content_rows: ContentRows::default(),

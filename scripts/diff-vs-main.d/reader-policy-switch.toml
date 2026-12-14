@@ -1,0 +1,72 @@
+# The worker creates the namespace with the default analyzer. The committer
+# and reader have different defaults. Only the live read-only flag can change
+# while both queries and reports describe the same publication.
+storage = ["local"]
+
+[fixture]
+documents = 4
+config = { commit = "[namespace.analyzer]\ntokenizer = 'whitespace'\n" }
+env = { FYRR_TEST_POLICY_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000094" }
+append = """
+[[identity.api_keys]]
+name = "diff"
+key = { env = "FYRR_TEST_POLICY_KEY" }
+roles = ["read", "list"]
+readers = ["grp:allow"]
+[reader.http]
+listen = "127.0.0.1:{port}"
+public_url = "http://127.0.0.1:{port}/mcp"
+"""
+
+[[step]]
+name = "publish the key"
+run = ["writer", "keys"]
+snapshot = false
+
+[[step]]
+name = "open with different file defaults"
+host = "commit"
+background = "reader"
+bin = "reader"
+run = ["reader", "serve"]
+ready = { path = "/readyz", field = "warm_ready" }
+snapshot = false
+
+[[step]]
+name = "freeze the namespace"
+run = ["writer", "namespace", "read-only", "true"]
+snapshot = false
+
+[[step]]
+name = "read the frozen publication"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" }, body = { query = "fixture-document", limit = 2, output = "metadata", consistency = "strong" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "report the freeze"
+http = { method = "GET", path = "/v1/namespaces/diff-fixture", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "thaw the namespace"
+run = ["writer", "namespace", "read-only", "false"]
+snapshot = false
+
+[[step]]
+name = "read the thawed publication"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" }, body = { query = "fixture-document", limit = 2, output = "metadata", consistency = "strong" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "report the thaw"
+http = { method = "GET", path = "/v1/namespaces/diff-fixture", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_POLICY_KEY" } }
+requests = "local"
+snapshot = false
+
+[[step]]
+name = "stop the reader"
+stop = "reader"
+snapshot = false
