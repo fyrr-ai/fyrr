@@ -5,6 +5,7 @@
 
 [fixture]
 documents = 8
+namespace_settings = "fts_positions = true\n"
 mirror_max_bytes = 40000
 env = { FYRR_TEST_TITLE_KEY = "fyrr_key_0000000000000000000000000000000000000000000000000000000000000078" }
 append = """
@@ -106,6 +107,14 @@ requests = "local"
 ignore_requests = ['^GET ok dataset\.lance/_indices/\{uuid\}/auxiliary\.idx$']
 snapshot = false
 
+# Only the initial publication contains this phrase. The partially mirrored
+# reader can skip the vectors from later writes.
+[[step]]
+name = "exact vector with a phrase in one fragment"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_TITLE_KEY" }, body = { vector = { "$vector" = 0 }, phrase = { text = "document 7" }, exact = true, fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+requests = "local"
+snapshot = false
+
 [[step]]
 name = "stop the reader"
 stop = "reader"
@@ -114,3 +123,7 @@ snapshot = false
 [[expect]]
 match = '^(commit \| request GET ok dataset\.lance/data/\{hex\}\.lance: 25 -> 24|commit \| requests by kind GET dataset\.lance: 101 -> 100)$'
 why = "a warm commit fetches and hashes each staged file once instead of twice (#1095)"
+
+[[expect]]
+match = '^exact vector with a phrase in one fragment \| (answer\.metadata\.telemetry\.(s3_bytes: 38866 -> 30674|s3_requests: 6 -> 5|stage_s3_bytes\.retrieval_concurrent: 32768 -> 24576|stage_s3_requests\.retrieval_concurrent: 3 -> 2)|(request GET ok dataset\.lance/data/\{hex\}\.lance|requests by kind GET dataset\.lance): 4 -> 3)$'
+why = "The phrase mask skips a vector read of 8192 bytes outside the selected fragment."

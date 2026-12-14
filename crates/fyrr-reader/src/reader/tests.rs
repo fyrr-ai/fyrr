@@ -2775,7 +2775,8 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
 
     // Two `all` conditions on a string share a scan. Joined, the starts of a
     // value would hold "red sh", and "red" would no longer empty the first
-    // condition; an array's elements may meet them apart, and `any` stays.
+    // condition. Array elements may match separately. Only a single-token
+    // `any` can join a conjunction.
     let any = |attribute: &str, any: &str| Contains {
         attribute: attribute.into(),
         all: None,
@@ -2799,7 +2800,17 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         ),
         (
             vec![cond("title", Some("red")), any("title", "hat")],
-            &[("title", "red"), ("title", "hat")],
+            &[("title", "red hat")],
+            &[1],
+        ),
+        (
+            vec![any("title", "SHOES!"), cond("title", Some("red"))],
+            &[("title", "SHOES! red")],
+            &[0],
+        ),
+        (
+            vec![cond("title", Some("red")), any("title", "hat bag")],
+            &[("title", "red"), ("title", "hat bag")],
             &[1],
         ),
         (
@@ -2824,7 +2835,7 @@ async fn apply_contains_validates_short_circuits_empty_masks_and_caches_stats() 
         reader.generation_state = GenerationState::WarmReady;
         let planned: Vec<_> = reader
             .contains_steps(&validated)
-            .map(|step| (step.attribute, step.texts.join(" ")))
+            .map(|step| (step.attribute, step.joined()))
             .collect();
         let expected: Vec<_> = steps.iter().map(|&(a, t)| (a, t.to_owned())).collect();
         assert_eq!(planned, expected);
@@ -2870,8 +2881,15 @@ async fn vector_filter_reuses_the_mask_unless_every_physical_row_is_selected() {
         assert!(Arc::ptr_eq(&loaded, &selected));
         assert_eq!(Arc::strong_count(&selected), 2);
     }
+    // A flat masked scan needs only the second fragment. Stable row IDs
+    // do not identify their physical fragment.
+    let sparse = mask(&[second + 1]);
+    let scoped = dense::masked_fragments(&manifest, &sparse, 1).unwrap();
+    assert_eq!(scoped.as_slice(), &manifest.fragments[1..]);
+    assert!(dense::masked_fragments(&manifest, &full, 2).is_none());
     manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
     assert!(dense::vector_filter(&manifest, &full, true).is_some());
+    assert!(dense::masked_fragments(&manifest, &sparse, 1).is_none());
 }
 
 #[tokio::test]
