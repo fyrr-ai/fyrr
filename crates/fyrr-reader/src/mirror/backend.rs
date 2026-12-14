@@ -1264,7 +1264,7 @@ impl MirrorStore {
             .fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         self.shared.test.walk_hold.wait(false);
-        let (pinned_files, mut held) = self.live_leases().map_err(|_| Self::failure())?;
+        let (pinned_files, mut held) = self.live_leases(|_| {}).map_err(|_| Self::failure())?;
         let mut entries = Vec::new();
         let mut used = 0_u64;
         for entry in std::fs::read_dir(&self.shared.directory).map_err(|_| Self::failure())? {
