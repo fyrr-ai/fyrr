@@ -609,7 +609,15 @@ async fn maps_come_with_the_first_dense_search(
         "vector": vector,
         "filter": {"field": "root_id", "op": "eq", "value": "0.txt"}
     }));
+    *first.test_hooks.takes.lock().unwrap() = Some(Vec::new());
     let hits = first.search(&narrow).await.unwrap().hits;
+    let takes = first.test_hooks.takes.lock().unwrap().take().unwrap();
+    let vector_rows: Vec<_> = takes
+        .iter()
+        .filter(|(columns, _)| columns.iter().any(|name| name == "vector"))
+        .map(|(_, rows)| *rows)
+        .collect();
+    assert_eq!(vector_rows, [1], "take only the authorized vector");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].root_id, "0.txt");
     assert!(
