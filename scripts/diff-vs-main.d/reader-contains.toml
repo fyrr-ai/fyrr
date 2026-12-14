@@ -1,5 +1,5 @@
-# Two `all` conditions on one string attribute share one full-text scan; an
-# array's elements may meet them apart, so its conditions keep a scan each.
+# A single-token `any` can share a scan with `all` on a string. Different
+# array elements can meet each condition, so each keeps its own scan.
 # Either way the answer, under the caller's grants, and the reads stay main's.
 [fixture]
 sources = false
@@ -67,8 +67,8 @@ http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200
 snapshot = false
 
 [[step]]
-name = "two conditions on a string"
-http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "title", all = "čaj" }, { attribute = "title", all = "MLÉKEM" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
+name = "single-token any and all on a string"
+http = { method = "POST", path = "/v1/namespaces/diff-fixture/query", want = 200, headers = { Authorization = "Bearer $FYRR_TEST_READ_KEY" }, body = { query = "one two three", contains = [{ attribute = "title", any = "ČAJ!" }, { attribute = "title", all = "MLÉKEM" }], fields = { scores = true }, output = "metadata", deadline_ms = 120000 } }
 snapshot = false
 
 [[step]]

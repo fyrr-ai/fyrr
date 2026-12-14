@@ -56,12 +56,12 @@ async fn indexed_answer(
 #[ignore = "real writer and reader executables on local storage; scripts/ci"]
 async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage() {
     let (config, root, writer) = started("").await;
-    // 3,000 rows written in reverse key order; the reader may read every third
+    // 3,603 rows written in reverse key order; the reader may read every third
     // of them, more than the first rescore pool. The first 600 share the query's
     // vector, so 200 readable rows tie at the cutoff of the 75 that the dense
     // lane answers with; the others lie farther away. A cut before the key
     // order would keep an arbitrary 75 of the tie.
-    let rows: Vec<Value> = (0..3000)
+    let rows: Vec<Value> = (0..3603)
         .rev()
         .map(|n| {
             let reader = if n % 3 == 0 { "usr:x" } else { "usr:other" };
@@ -78,7 +78,7 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
                 &json!({"settings": {"embedding": {"dimensions": 16}}, "upserts": rows}),
             )
             .await,
-        (200, json!({"upserted": 3000, "deleted": 0}))
+        (200, json!({"upserted": 3603, "deleted": 0}))
     );
     let expected: Vec<String> = (0..75).map(|n| format!("r{:04}", n * 3)).collect();
     let exact = json!({"vector": vec![0.5; 16], "exact": true, "limit": 75, "output": "metadata"});
@@ -121,23 +121,25 @@ async fn identity_write_api_orders_equal_dense_scores_by_document_key_on_storage
     let reader = warm_reader(&config, &root, 16).await;
     let (found, telemetry) = indexed_answer(&reader, &[0.5; 16], 75).await;
     assert_eq!(found, expected, "{telemetry}");
-    // The refinement ranked the first pool, 300 of the 1,000 rows the reader
+    // The refinement ranked the first pool, 300 of the 1,201 rows the reader
     // may read, and the tie of 200 fit in it.
     assert_eq!(telemetry["dense_candidates_fetched"], 300, "{telemetry}");
     assert!(
         telemetry.get("dense_tie_bound_hits").is_none(),
         "{telemetry}"
     );
-    // Exactly 300 authorized rows fit the initial pool. Take them once
-    // and break the 200-way tie by key before returning the first 75.
-    let mut filtered = exact.clone();
-    filtered["filter"] = json!({"field": "root_id", "op": "lt", "value": "r0900"});
-    let answer = ask(&reader, filtered).await;
-    assert_eq!(roots(&answer), expected);
-    assert_eq!(
-        answer.1["metadata"]["telemetry"]["dense_candidates_fetched"],
-        300
-    );
+    // Take all selected rows through the tie bound, then keep the scan
+    // above it. The same 75 keys must win the 200-way tie in every case.
+    for (end, fetched) in [("r0900", 300), ("r3600", 1200), ("r3601", 76 + 304)] {
+        let mut filtered = exact.clone();
+        filtered["filter"] = json!({"field": "root_id", "op": "lt", "value": end});
+        let answer = ask(&reader, filtered).await;
+        assert_eq!(roots(&answer), expected);
+        assert_eq!(
+            answer.1["metadata"]["telemetry"]["dense_candidates_fetched"], fetched,
+            "{end}"
+        );
+    }
     // With the data mirrored, resolve the same tie in one more scan.
     let answer = ask(&reader, exact).await;
     assert_eq!(roots(&answer), expected);

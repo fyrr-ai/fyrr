@@ -353,12 +353,20 @@ pub(crate) struct ContainsScan {
     /// The positions one term can have in one row, for a phrase; else 0.
     pub(crate) positions: u64,
 }
-/// One scan of `apply_contains`: the texts of conditions on one attribute,
-/// joined by spaces into one match query, all joined by AND or the one by OR.
+/// Adjacent conditions that can share a scan. Keep their original operators
+/// for individual scans if the combined query exceeds the memory budget.
 pub(crate) struct ContainsStep<'a> {
     pub(crate) attribute: &'a str,
-    pub(crate) texts: Vec<&'a str>,
-    pub(crate) all: bool,
+    conditions: &'a [(&'a Contains, &'a str, bool)],
+}
+impl ContainsStep<'_> {
+    pub(crate) fn joined(&self) -> String {
+        self.conditions
+            .iter()
+            .map(|(_, text, _)| *text)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 impl ContainsScan {
     /// What the scan with a limit of `bound` matches may hold. A selected row
@@ -656,9 +664,9 @@ impl PreparedReader {
             while selected.max_len() != Some(0)
                 && let Some(step) = steps.next()
             {
-                if step.texts.len() > 1 {
+                if step.conditions.len() > 1 {
                     let scan = self
-                        .contains_query(step.attribute, &step.texts.join(" "), true)
+                        .contains_query(step.attribute, &step.joined(), true)
                         .await?;
                     match Self::contains_rows(
                         &self.dataset,
@@ -676,11 +684,11 @@ impl PreparedReader {
                         }
                     }
                 }
-                for text in step.texts {
+                for &(_, text, all) in step.conditions {
                     if selected.max_len() == Some(0) {
                         break;
                     }
-                    let scan = self.contains_query(step.attribute, text, step.all).await?;
+                    let scan = self.contains_query(step.attribute, text, all).await?;
                     selected = Arc::new(
                         Self::contains_rows(&self.dataset, scan, &selected, &self.namespace.budget)
                             .await?,
@@ -718,58 +726,56 @@ impl PreparedReader {
         mut validated: &'a [(&'a Contains, &'a str, bool)],
     ) -> impl Iterator<Item = ContainsStep<'a>> + 'a {
         std::iter::from_fn(move || {
-            let &(condition, text, all) = validated.first()?;
-            let attribute = condition.attribute.as_str();
-            let mut texts = vec![text];
-            // A combined match can read the next posting list even when the
-            // first has no visible rows. Only do that on a fully local mirror.
-            if all
-                && self.generation_state == crate::generation::GenerationState::WarmReady
-                && matches!(
-                    self.manifest.settings.namespace.attributes.get(attribute),
-                    Some(AttributeType::String)
-                )
-            {
-                texts.extend(
-                    validated[1..]
-                        .iter()
-                        .take_while(|(next, _, and)| *and && next.attribute == attribute)
-                        .map(|(_, text, _)| *text),
-                );
-                if texts.len() > 1 && !self.joins_as_conjunction(attribute, &texts) {
-                    texts.truncate(1);
-                }
-            }
-            validated = &validated[texts.len()..];
+            let attribute = validated.first()?.0.attribute.as_str();
+            let count = self.conjunction_len(attribute, validated).max(1);
+            let (conditions, rest) = validated.split_at(count);
+            validated = rest;
             Some(ContainsStep {
                 attribute,
-                texts,
-                all,
+                conditions,
             })
         })
     }
     /// A space separates words for the simple and whitespace tokenizers.
-    /// Stemming, case folding and stop-word filtering act on individual words.
-    /// An empty condition must still match nothing, even next to a real word.
-    fn joins_as_conjunction(&self, attribute: &str, texts: &[&str]) -> bool {
+    /// A single-token `any` is a conjunction too. An empty condition must
+    /// still match nothing, even next to a real word.
+    fn conjunction_len(&self, attribute: &str, conditions: &[(&Contains, &str, bool)]) -> usize {
         use fyrr_core::attributes::analyzer::Tokenizer;
+        // A combined match can read the next posting list even when the
+        // first has no visible rows. Only do that on a fully local mirror.
+        if self.generation_state != crate::generation::GenerationState::WarmReady
+            || conditions
+                .get(1)
+                .is_none_or(|(next, _, _)| next.attribute != attribute)
+            || !matches!(
+                self.manifest.settings.namespace.attributes.get(attribute),
+                Some(AttributeType::String)
+            )
+        {
+            return 0;
+        }
         let analyzer = self.full_text_analyzer(attribute);
         if !matches!(
             analyzer.tokenizer,
             Tokenizer::Simple | Tokenizer::Whitespace
         ) {
-            return false;
+            return 0;
         }
         let Ok(tokenizer) = self.generation.publication.tokenizers.get(analyzer) else {
-            return false;
+            return 0;
         };
-        texts.iter().all(|text| {
-            let mut tokenizer = tokenizer.box_clone();
-            matches!(
-                tokenizer.token_stream_for_search(text).try_next(),
-                Ok(Some(_))
-            )
-        })
+        let mut tokenizer = tokenizer.box_clone();
+        conditions
+            .iter()
+            .take_while(|(condition, text, all)| {
+                if condition.attribute != attribute {
+                    return false;
+                }
+                let mut stream = tokenizer.token_stream_for_search(text);
+                matches!(stream.try_next(), Ok(Some(_)))
+                    && (*all || matches!(stream.try_next(), Ok(None)))
+            })
+            .count()
     }
     /// The rows of `selected` that the condition matches. The scan returns a
     /// row once for each matching element of an array, so the matches can

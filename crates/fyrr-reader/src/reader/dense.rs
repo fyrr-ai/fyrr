@@ -113,6 +113,32 @@ pub(super) fn vector_filter(
     Some(Box::new(RowAdmission(Arc::clone(selected))))
 }
 
+/// Flat KNN applies an external mask after reading vectors. With physical
+/// row IDs the mask also tells us which files it can skip entirely.
+pub(super) fn masked_fragments(
+    manifest: &lance_table::format::Manifest,
+    selected: &RowAddrMask,
+    bound: usize,
+) -> Option<Vec<lance_table::format::Fragment>> {
+    if manifest.uses_stable_row_ids() {
+        return None;
+    }
+    let allowed = selected.allow_list()?;
+    // Bound the metadata we clone even for a large selection.
+    let count = allowed.iter().take(bound + 1).count();
+    if count == 0 || count > bound || count >= manifest.fragments.len() {
+        return None;
+    }
+    let mut fragments = Vec::with_capacity(count);
+    for fragment in manifest.fragments.iter() {
+        let id = u32::try_from(fragment.id).ok()?;
+        if allowed.get(&id).is_some() {
+            fragments.push(fragment.clone());
+        }
+    }
+    (fragments.len() == count).then_some(fragments)
+}
+
 /// The rows a search rescores: the deepest pool a tie expands to.
 pub(super) const RESCORED_ROWS: u64 = (DENSE_CANDIDATES * RESCORE_MAXIMUM) as u64;
 
@@ -915,7 +941,7 @@ impl PreparedReader {
     }
 
     /// Lance's flat KNN applies an external mask after reading the vectors.
-    /// Take the whole selection up to the initial rescore pool. Scoring all
+    /// Take the whole selection up to the tie expansion bound. Scoring all
     /// its rows together resolves cutoff ties without another scan.
     async fn take_dense_rows(&self, query: &[f32], wanted: usize) -> Result<Vec<Candidate>> {
         let selected = self.selected_rows();
@@ -992,7 +1018,7 @@ impl PreparedReader {
             && column == "vector"
             && self.generation_state == GenerationState::WarmReady
             && self.current.filter.is_some()
-            && eligible <= pool
+            && eligible <= bound
             && let Some(query) = query.as_any().downcast_ref::<Float32Array>()
         {
             let rows = self.take_dense_rows(query.values(), wanted).await?;
@@ -1009,6 +1035,12 @@ impl PreparedReader {
                 .with_row_id();
             if self.current.filter.as_ref().is_some_and(|f| f.masked) {
                 scan.with_row_id_prefilter(self.selected_rows().as_ref().clone());
+                if !use_index
+                    && let Some(fragments) =
+                        masked_fragments(self.dataset.manifest(), self.selected_rows(), bound)
+                {
+                    scan.with_fragments(fragments);
+                }
             }
             scan.batch_size(batch_rows);
             scan.batch_readahead(FLAT_READAHEAD);
